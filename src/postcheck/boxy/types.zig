@@ -20,6 +20,7 @@ const std = @import("std");
 const collections = @import("collections");
 const base = @import("base");
 const check = @import("check");
+const Common = @import("../common.zig");
 const boxy_runtime = @import("boxy_runtime");
 
 const Allocator = std.mem.Allocator;
@@ -37,12 +38,12 @@ pub const ModuleView = struct {
     /// What `Modules.linkName` returns.
     link_name: [32]u8,
 
-    pub fn types(self: *const ModuleView) checked.CheckedTypeStoreView {
-        return self.view.checked_types;
+    pub fn types(self: *const ModuleView) *const checked.CheckedTypeStoreView {
+        return &self.view.checked_types;
     }
 
-    pub fn bodies(self: *const ModuleView) checked.CheckedBodies {
-        return self.view.checked_bodies;
+    pub fn bodies(self: *const ModuleView) *const checked.CheckedBodies {
+        return &self.view.checked_bodies;
     }
 
     pub fn nameStore(self: *const ModuleView) *const names.CanonicalNameStore {
@@ -148,7 +149,7 @@ pub const ModuleNames = struct {
         self.content_named.deinit(allocator);
     }
 
-    pub fn of(self: *const ModuleNames, view: checked.ImportedModuleView) [32]u8 {
+    pub fn of(self: *const ModuleNames, view: *const checked.ImportedModuleView) [32]u8 {
         if (self.content_named.contains(view.key.bytes)) return view.module_identity.stable_hash;
         return stableName(view);
     }
@@ -157,7 +158,7 @@ pub const ModuleNames = struct {
     pub fn fromViews(allocator: Allocator, views: []const checked.ImportedModuleView) Allocator.Error!ModuleNames {
         var owners: std.AutoHashMapUnmanaged([32]u8, ?[32]u8) = .empty;
         defer owners.deinit(allocator);
-        for (views) |view| {
+        for (views) |*view| {
             const entry = try owners.getOrPut(allocator, stableName(view));
             if (!entry.found_existing) {
                 entry.value_ptr.* = view.module_identity.stable_hash;
@@ -167,14 +168,14 @@ pub const ModuleNames = struct {
         }
         var result: ModuleNames = .{};
         errdefer result.deinit(allocator);
-        for (views) |view| {
+        for (views) |*view| {
             if (owners.get(stableName(view)).? == null) try result.content_named.put(allocator, view.key.bytes, {});
         }
         return result;
     }
 
     /// The name a body edit leaves alone (`fromViews`).
-    pub fn stableName(view: checked.ImportedModuleView) [32]u8 {
+    pub fn stableName(view: *const checked.ImportedModuleView) [32]u8 {
         var hasher = base.Sha256.init(.{});
         hasher.update("roc.boxy.module_name.v1");
         hasher.update(view.module_env.module_name);
@@ -211,13 +212,13 @@ pub const Modules = struct {
     }
 
     /// Add a module unless one with the same key is present.
-    pub fn add(self: *Modules, view: checked.ImportedModuleView) Allocator.Error!ModuleIndex {
+    pub fn add(self: *Modules, view: *const checked.ImportedModuleView) Allocator.Error!ModuleIndex {
         const entry = try self.by_key.getOrPut(self.allocator, view.key.bytes);
         if (entry.found_existing) return entry.value_ptr.*;
         const index: ModuleIndex = @fromBackingInt(@intCast(self.views.items.len));
         entry.value_ptr.* = index;
         const link_name = if (self.link_names) |link_names| link_names.of(view) else view.module_identity.stable_hash;
-        try self.views.append(self.allocator, .{ .index = index, .key = view.key.digest(), .view = view, .link_name = link_name });
+        try self.views.append(self.allocator, .{ .index = index, .key = view.key.digest(), .view = view.*, .link_name = link_name });
         try self.by_identity.put(self.allocator, view.module_identity.stable_hash, index);
         const named = try self.by_link_name.getOrPut(self.allocator, link_name);
         if (!named.found_existing) named.value_ptr.* = index;
@@ -306,9 +307,11 @@ pub const TypeId = enum(u32) { _ };
 
 /// A nominal declaration: its module and its id in that module's checked
 /// type store.
+/// A nominal's module and its checked declaration, absent for a nominal
+/// whose declaration lowering cannot name.
 pub const NominalDeclKey = struct {
     module: ModuleIndex,
-    decl: checked.CheckedNominalDeclarationId,
+    decl: collections.OptionalId(checked.CheckedNominalDeclarationId),
 };
 
 pub const Primitive = checked.CheckedPrimitive;
@@ -409,7 +412,6 @@ pub const OptionalDeclaredOrder = struct {
     pub const none: OptionalDeclaredOrder = .{};
 
     pub fn some(order: DeclaredOrder) OptionalDeclaredOrder {
-        std.debug.assert(order.slots.start < std.math.maxInt(u32));
         return .{ .padding = order.padding, .stored_slots_start = order.slots.start + 1, .slots_len = order.slots.len };
     }
 
@@ -506,7 +508,7 @@ pub const Env = struct {
         if (module != self.module) return null;
         if (self.positions) |positions| {
             std.debug.assert(positions.vars.ptr == self.vars.ptr and positions.vars.len == self.vars.len);
-            return positions.map.get(id) orelse return null;
+            return positions.get(id) orelse return null;
         }
         for (self.vars, 0..) |variable, index| {
             if (variable == id) return index;
@@ -585,7 +587,7 @@ pub const LazySubstitution = struct {
                 try bindings.append(allocator, .{ .variable = ty, .source = resolved.source });
                 if (!resolved.descend) continue;
             }
-            switch (store.payload(ty)) {
+            switch (store.payloadTag(ty)) {
                 // Use precisely the converter's row flattening and alias
                 // traversal, with the field-kind reads finish performs too.
                 .alias, .record, .tag_union, .tuple, .function, .nominal => {
@@ -703,25 +705,76 @@ pub fn CheckedTypeMap(comptime V: type) type {
 /// The position of each variable of a scope's variable list `vars`, for
 /// `Env.lookup`: a variable listed twice (an enclosing scheme's variable that
 /// a generalized local's scheme lists again) is at its first position, where
-/// a scan finds it.
+/// a scan finds it. A sorted index uses space proportional to the scope's
+/// variable count, independent of how far apart their checked ids are.
 pub const VarPositions = struct {
     vars: []const checked.CheckedTypeId,
-    map: CheckedTypeMap(u32) = .empty,
+    /// The sorted, distinct prefix of an allocation of `vars.len` entries.
+    sorted: []const Entry,
+
+    const Entry = struct {
+        variable: checked.CheckedTypeId,
+        position: u32,
+
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            if (a.variable != b.variable) return @backingInt(a.variable) < @backingInt(b.variable);
+            return a.position < b.position;
+        }
+    };
 
     pub fn init(allocator: Allocator, vars: []const checked.CheckedTypeId) Allocator.Error!VarPositions {
-        var positions: VarPositions = .{ .vars = vars };
-        errdefer positions.deinit(allocator);
-        for (vars, 0..) |variable, index| {
-            const entry = try positions.map.getOrPut(allocator, variable);
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(index);
+        const entries = try allocator.alloc(Entry, vars.len);
+        for (entries, vars, 0..) |*entry, variable, index| {
+            entry.* = .{ .variable = variable, .position = @intCast(index) };
         }
-        return positions;
+        std.mem.sortUnstable(Entry, entries, {}, Entry.lessThan);
+        var len: usize = 0;
+        for (entries) |entry| {
+            if (len != 0 and entries[len - 1].variable == entry.variable) continue;
+            entries[len] = entry;
+            len += 1;
+        }
+        return .{ .vars = vars, .sorted = entries[0..len] };
+    }
+
+    fn get(self: *const VarPositions, variable: checked.CheckedTypeId) ?u32 {
+        var low: usize = 0;
+        var high = self.sorted.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const entry = self.sorted[mid];
+            if (entry.variable == variable) return entry.position;
+            if (@backingInt(entry.variable) < @backingInt(variable)) low = mid + 1 else high = mid;
+        }
+        return null;
     }
 
     pub fn deinit(self: *VarPositions, allocator: Allocator) void {
-        self.map.deinit(allocator);
+        allocator.free(self.sorted.ptr[0..self.vars.len]);
     }
 };
+
+test "Boxy scope lookup preserves first positions across sparse checked ids" {
+    const testing = std.testing;
+    const source = check.CheckedTypeIds.fromVar(@fromBackingInt(17));
+    const distant = check.CheckedTypeIds.fromVar(@fromBackingInt(1 << 24));
+    const synthesized = check.CheckedTypeIds.fromSynthesized(17);
+    const vars = [_]checked.CheckedTypeId{ synthesized, distant, source, distant, synthesized };
+    var positions = try VarPositions.init(testing.allocator, &vars);
+    defer positions.deinit(testing.allocator);
+
+    const bound = [_]TypeId{ @fromBackingInt(10), @fromBackingInt(11), @fromBackingInt(12), @fromBackingInt(13), @fromBackingInt(14) };
+    const env: Env = .{ .module = @fromBackingInt(2), .vars = &vars, .bound = &bound, .positions = &positions };
+    try testing.expectEqual(@as(?TypeId, bound[0]), env.lookup(env.module, synthesized));
+    try testing.expectEqual(@as(?TypeId, bound[1]), env.lookup(env.module, distant));
+    try testing.expectEqual(@as(?TypeId, bound[2]), env.lookup(env.module, source));
+    try testing.expectEqual(null, env.lookup(env.module, check.CheckedTypeIds.fromVar(@fromBackingInt(18))));
+    try testing.expectEqual(null, env.lookup(@fromBackingInt(1), source));
+
+    var empty = try VarPositions.init(testing.allocator, &.{});
+    defer empty.deinit(testing.allocator);
+    try testing.expectEqual(null, empty.get(source));
+}
 
 /// How many erased-callable slots a value of a type holds
 /// (`Converter.erasedResultSlots`).
@@ -758,6 +811,10 @@ pub const Store = struct {
     /// over the module's whole id range; this one keeps its storage across
     /// walks, so a walk pays only for the entries it adds.
     checked_walk: CheckedTypeMap(void) = .empty,
+    /// The work lists of finished `Converter.convert` calls, kept with their
+    /// capacity for later ones. Each conversion takes its own, so one that a
+    /// conversion's step starts never moves the outer one's lists.
+    convert_pool: std.ArrayList(ConvertScratch) = .empty,
     /// The node `intern` gave each primitive, the variable of each low index,
     /// the empty record and the empty tag union, once one was asked for:
     /// these leaves are asked for far more often than they are new, and
@@ -889,7 +946,44 @@ pub const Store = struct {
         self.decl_keys_indexed.deinit(self.allocator);
         self.decl_by_source.deinit(self.allocator);
         self.decl_sources_indexed.deinit(self.allocator);
+        for (self.convert_pool.items) |*scratch| scratch.deinit(self.allocator);
+        self.convert_pool.deinit(self.allocator);
     }
+
+    /// The work lists of one `Converter.convert`.
+    const ConvertScratch = struct {
+        frames: std.ArrayList(Converter.Frame) = .empty,
+        results: std.ArrayList(TypeId) = .empty,
+        pending: std.ArrayList(Converter.Child) = .empty,
+        reaches: std.ArrayList(bool) = .empty,
+        /// The row a `Converter.finish` of a record or tag union builds.
+        fields: std.ArrayList(Field) = .empty,
+        tags: std.ArrayList(TagInput) = .empty,
+
+        fn isEmpty(self: *const ConvertScratch) bool {
+            return self.frames.items.len == 0 and self.results.items.len == 0 and
+                self.pending.items.len == 0 and self.reaches.items.len == 0 and
+                self.fields.items.len == 0 and self.tags.items.len == 0;
+        }
+
+        fn clear(self: *ConvertScratch) void {
+            self.frames.clearRetainingCapacity();
+            self.results.clearRetainingCapacity();
+            self.pending.clearRetainingCapacity();
+            self.reaches.clearRetainingCapacity();
+            self.fields.clearRetainingCapacity();
+            self.tags.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *ConvertScratch, allocator: Allocator) void {
+            self.frames.deinit(allocator);
+            self.results.deinit(allocator);
+            self.pending.deinit(allocator);
+            self.reaches.deinit(allocator);
+            self.fields.deinit(allocator);
+            self.tags.deinit(allocator);
+        }
+    };
 
     /// The declaration with nominal key `key` in `view`'s type store.
     /// The nominal declaration of `view` declared at source statement
@@ -967,16 +1061,9 @@ pub const Store = struct {
         return self.nodes.items[@backingInt(id)];
     }
 
-    /// Whether this is the compiler-owned Iter or Stream nominal.
-    pub fn isSequence(self: *const Store, id: TypeId) bool {
-        const node = self.get(id);
-        if (node != .nominal) return false;
-        return node.nominal.builtin == .iter or node.nominal.builtin == .stream;
-    }
-
     /// Direct payloads whose explicit Box is one erased allocation.
     pub fn isErasedBoxPayload(self: *const Store, id: TypeId) bool {
-        return self.get(id) == .function or self.isSequence(id);
+        return self.get(id) == .function;
     }
 
     pub fn isClosed(self: *const Store, id: TypeId) bool {
@@ -1092,6 +1179,13 @@ pub const Store = struct {
         try self.scratch_key.appendSlice(self.allocator, std.mem.asBytes(&value));
     }
 
+    /// A presence byte, then the value when present, so absence never
+    /// matches a real value.
+    fn keyOptionalU32(self: *Store, value: ?u32) Allocator.Error!void {
+        try self.scratch_key.append(self.allocator, @intFromBool(value != null));
+        if (value) |present| try self.keyU32(present);
+    }
+
     fn keyType(self: *Store, id: TypeId) Allocator.Error!void {
         try self.keyU32(@backingInt(id));
     }
@@ -1131,7 +1225,7 @@ pub const Store = struct {
                     }
                     closed = closed and self.isClosed(field.ty) and field.kind != .variable_slot;
                 }
-                try self.keyU32(if (record.ext) |ext| @backingInt(ext) else std.math.maxInt(u32));
+                try self.keyOptionalU32(if (record.ext) |ext| @backingInt(ext) else null);
                 if (record.ext) |ext| closed = closed and self.isClosed(ext);
                 if (record.declared) |declared| {
                     try self.keySpan(declared.padding);
@@ -1145,7 +1239,7 @@ pub const Store = struct {
                     }
                     for (declared.padding) |padding| closed = closed and self.isClosed(padding);
                 }
-                try self.keyU32(if (record.tail_node) |position| position else std.math.maxInt(u32));
+                try self.keyOptionalU32(record.tail_node);
             },
             .tuple => |items| {
                 try self.keySpan(items);
@@ -1158,9 +1252,9 @@ pub const Store = struct {
                     try self.keySpan(tag.payloads);
                     for (tag.payloads) |payload| closed = closed and self.isClosed(payload);
                 }
-                try self.keyU32(if (tag_union.ext) |ext| @backingInt(ext) else std.math.maxInt(u32));
+                try self.keyOptionalU32(if (tag_union.ext) |ext| @backingInt(ext) else null);
                 if (tag_union.ext) |ext| closed = closed and self.isClosed(ext);
-                try self.keyU32(if (tag_union.tail_node) |position| position else std.math.maxInt(u32));
+                try self.keyOptionalU32(tag_union.tail_node);
             },
             .list => |elem| {
                 try self.keyType(elem);
@@ -1492,17 +1586,18 @@ pub const Converter = struct {
     pub fn convert(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, env: Env) Allocator.Error!TypeId {
         if (env.lazy_substitution != null) return LazySubstitution.convert(self, module, ty, env);
         const allocator = self.store.allocator;
-        var frames: std.ArrayList(Frame) = .empty;
-        defer frames.deinit(allocator);
-        var results: std.ArrayList(TypeId) = .empty;
-        defer results.deinit(allocator);
-        var pending: std.ArrayList(Child) = .empty;
-        defer pending.deinit(allocator);
-
+        var scratch = self.store.convert_pool.pop() orelse Store.ConvertScratch{};
+        std.debug.assert(scratch.isEmpty());
+        defer {
+            scratch.clear();
+            self.store.convert_pool.append(allocator, scratch) catch scratch.deinit(allocator);
+        }
+        const frames = &scratch.frames;
+        const results = &scratch.results;
+        const pending = &scratch.pending;
         // Whether each converted child reaches a record or tag union a scope
         // can name as a closed row node, parallel to `results`.
-        var reaches: std.ArrayList(bool) = .empty;
-        defer reaches.deinit(allocator);
+        const reaches = &scratch.reaches;
 
         // A scope that names closed row nodes converts a type holding one to
         // the node's marked type or to the use's whole value, so a type
@@ -1511,7 +1606,7 @@ pub const Converter = struct {
         var root_reaches = false;
         switch (try self.leaf(module, ty, env, &shared, &root_reaches)) {
             .done => |done| return done,
-            .composite => |composite| try self.pushFrame(&frames, &pending, results.items.len, module, ty, composite),
+            .composite => |composite| try self.pushFrame(frames, pending, results.items.len, module, ty, composite),
         }
         while (frames.items.len > 0) {
             const top = &frames.items[frames.items.len - 1];
@@ -1526,14 +1621,14 @@ pub const Converter = struct {
                     },
                     .composite => |composite| {
                         if (frames.items.len > 1_000_000) invariant("checked type conversion nested past every finite type");
-                        try self.pushFrame(&frames, &pending, results.items.len, child.module, child.ty, composite);
+                        try self.pushFrame(frames, pending, results.items.len, child.module, child.ty, composite);
                     },
                 }
                 continue;
             }
             const frame = frames.pop().?;
             const children = results.items[frame.results_start..];
-            const built = try self.finish(frame.module, frame.ty, frame.payload, children, env);
+            const built = try self.finish(&scratch, frame.module, frame.ty, frame.payload, children, env);
             const built_reaches = frame.ends_in_uncommitted_tail or std.mem.findScalar(bool, reaches.items[frame.results_start..], true) != null;
             results.shrinkRetainingCapacity(frame.results_start);
             reaches.shrinkRetainingCapacity(frame.results_start);
@@ -1671,7 +1766,7 @@ pub const Converter = struct {
             .nominal => |nominal| switch (nominal.representation) {
                 .builtin => |builtin_nominal| switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
                     .primitive => |prim| try self.store.primitive(prim),
-                    .bool_tag_union, .try_nominal, .list, .box, .dict, .set, .iterator, .parse_tag_union_spec, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => null,
+                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec, .fields, .field => null,
                 },
                 .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => null,
             },
@@ -1827,7 +1922,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => break,
                     }
                 }
-                switch (types.payload(current)) {
+                switch (types.payloadTag(current)) {
                     .empty_tag_union => ends_in_uncommitted_tail = types.uncommittedTagTail(current),
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => try pending.append(allocator, .{ .module = module, .ty = current }),
                 }
@@ -1842,7 +1937,9 @@ pub const Converter = struct {
         return ends_in_uncommitted_tail;
     }
 
-    fn finish(self: Converter, module: ModuleIndex, ty: checked.CheckedTypeId, payload: checked.CheckedTypePayload, children: []const TypeId, env: Env) Allocator.Error!TypeId {
+    /// Build `ty` from its converted `children`, its row in the lists of
+    /// `scratch`, the calling conversion's own.
+    fn finish(self: Converter, scratch: *Store.ConvertScratch, module: ModuleIndex, ty: checked.CheckedTypeId, payload: checked.CheckedTypePayload, children: []const TypeId, env: Env) Allocator.Error!TypeId {
         const allocator = self.store.allocator;
         const view = self.modules.get(module);
         const types = view.types();
@@ -1856,8 +1953,8 @@ pub const Converter = struct {
                 .effectful = checked.finalizedFunctionKind(function.kind) == .effectful,
             } }),
             .record => |record| {
-                var fields: std.ArrayList(Field) = .empty;
-                defer fields.deinit(allocator);
+                const fields = &scratch.fields;
+                fields.clearRetainingCapacity();
                 var child_index: usize = 0;
                 var current_fields = record.fields;
                 var current = record.ext;
@@ -1878,7 +1975,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .tuple, .nominal, .function, .empty_record, .tag_union, .empty_tag_union => break,
                     }
                 }
-                var ext: ?TypeId = switch (types.payload(current)) {
+                var ext: ?TypeId = switch (types.payloadTag(current)) {
                     .empty_record => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .tag_union, .empty_tag_union => children[child_index],
                 };
@@ -1903,8 +2000,8 @@ pub const Converter = struct {
                 return try self.store.intern(.{ .record = .{ .fields = fields.items, .ext = ext, .tail_node = tail_node } });
             },
             .tag_union => |tag_union| {
-                var tags: std.ArrayList(TagInput) = .empty;
-                defer tags.deinit(allocator);
+                const tags = &scratch.tags;
+                tags.clearRetainingCapacity();
                 var child_index: usize = 0;
                 var current_tags = tag_union.tags;
                 var current = tag_union.ext;
@@ -1928,7 +2025,7 @@ pub const Converter = struct {
                         .pending, .field_kind, .err, .flex, .rigid, .record, .tuple, .nominal, .function, .empty_record, .empty_tag_union => break,
                     }
                 }
-                var ext: ?TypeId = switch (types.payload(current)) {
+                var ext: ?TypeId = switch (types.payloadTag(current)) {
                     .empty_tag_union => null,
                     .pending, .field_kind, .err, .flex, .rigid, .alias, .record, .tuple, .nominal, .function, .empty_record, .tag_union => children[child_index],
                 };
@@ -1970,7 +2067,7 @@ pub const Converter = struct {
             .nominal => |nominal| {
                 if (nominal.representation == .builtin) switch (checked.builtinRuntimeEncoding(nominal.representation.builtin)) {
                     .primitive => |prim| return try self.store.primitive(prim),
-                    .bool_tag_union, .try_nominal, .list, .box, .dict, .set, .iterator, .parse_tag_union_spec, .fields, .field, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => {},
+                    .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec, .fields, .field => {},
                 };
                 return try self.nominalNode(module, nominal, args);
             },
@@ -2001,12 +2098,12 @@ pub const Converter = struct {
                             // lowering supplies the options-record call signature.
                             return try self.store.intern(.{ .function = .{ .args = children[1..], .ret = children[0], .effectful = false } });
                         },
-                        .bool_tag_union, .try_nominal, .dict, .set, .iterator, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => {},
+                        .bool_tag_union, .try_nominal, .declared_backing => {},
                     },
                     .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => {},
                 }
                 const decl = try self.declarationKey(view, nominal);
-                const decl_key = decl orelse NominalDeclKey{ .module = module, .decl = @fromBackingInt(std.math.maxInt(u32)) };
+                const decl_key = decl orelse NominalDeclKey{ .module = module, .decl = .none };
                 return try self.store.intern(.{ .nominal = .{
                     .decl = decl_key,
                     .args = children,
@@ -2060,8 +2157,8 @@ pub const Converter = struct {
     fn declarationKey(self: Converter, view: *const ModuleView, nominal: checked.CheckedNominalType) Allocator.Error!?NominalDeclKey {
         return switch (nominal.representation) {
             .opaque_without_backing => null,
-            .local_declaration => |decl| .{ .module = view.index, .decl = decl },
-            .imported_declaration => |imported| .{ .module = self.modules.byKey(imported.artifact).index, .decl = imported.declaration },
+            .local_declaration => |decl| .{ .module = view.index, .decl = .some(decl) },
+            .imported_declaration => |imported| .{ .module = self.modules.byKey(imported.artifact).index, .decl = .some(imported.declaration) },
             .builtin => |builtin_nominal| blk: {
                 if (!checked.builtinNominalHasDeclarationBacking(builtin_nominal)) {
                     invariantFmt("builtin nominal {s} has no declaration backing yet reached nominal conversion", .{@tagName(builtin_nominal)});
@@ -2069,20 +2166,20 @@ pub const Converter = struct {
                 const owner = self.modules.byKey(nominal.owner_module.*);
                 const declaration = owner.types().builtinNominalDeclaration(builtin_nominal) orelse
                     invariantFmt("module has no declaration for builtin nominal {s}", .{@tagName(builtin_nominal)});
-                break :blk .{ .module = owner.index, .decl = declaration.id };
+                break :blk .{ .module = owner.index, .decl = .some(declaration.id) };
             },
             .local_box_payload_capability => |cap| blk: {
                 const capability = view.view.interface_capabilities.boxPayloadCapability(cap.capability);
                 const decl = (try self.store.declarationByKey(view, capability.nominal)) orelse
                     invariant("a box payload capability names a nominal its module does not declare");
-                break :blk .{ .module = view.index, .decl = decl };
+                break :blk .{ .module = view.index, .decl = .some(decl) };
             },
             .imported_box_payload_capability => |cap| blk: {
                 const owner = self.modules.byKey(cap.artifact);
                 const capability = owner.view.interface_capabilities.boxPayloadCapability(cap.capability);
                 const decl = (try self.store.declarationByKey(owner, capability.nominal)) orelse
                     invariant("a box payload capability names a nominal its module does not declare");
-                break :blk .{ .module = owner.index, .decl = decl };
+                break :blk .{ .module = owner.index, .decl = .some(decl) };
             },
         };
     }
@@ -2269,12 +2366,13 @@ pub const Converter = struct {
     fn declName(self: Converter, decl: NominalDeclKey, text: []const u8) Allocator.Error!NameId {
         if (self.store.decl_name_ids.get(decl)) |existing| return existing;
         const view = self.modules.get(decl.module);
-        const declaration = view.types().nominalDeclarationById(decl.decl);
+        const decl_id = decl.decl.get().?;
+        const declaration = view.types().nominalDeclarationById(decl_id);
         // Declarations sharing a name are told apart by their order, which
         // the rest of the module's source leaves alone.
         var ordinal: u32 = 0;
         const name = view.types().nominalDeclarationName(declaration);
-        for (view.types().nominal_declarations[0..@backingInt(decl.decl)]) |earlier| {
+        for (view.types().nominal_declarations[0..@backingInt(decl_id)]) |earlier| {
             if (view.types().nominalDeclarationName(earlier) == name) ordinal += 1;
         }
         return try self.store.internDeclName(decl, self.modules.linkName(decl.module), ordinal, text);
@@ -2288,7 +2386,7 @@ pub const Converter = struct {
         };
         if (!nominal.has_backing) invariant("asked for the backing of an opaque type without one");
         const view = self.modules.get(nominal.decl.module);
-        const declaration = view.types().nominalDeclarationById(nominal.decl.decl);
+        const declaration = view.types().nominalDeclarationById(nominal.decl.decl.get().?);
         const formals = declaration.formalArgs(view.types());
         const args = try self.store.allocator.dupe(TypeId, self.store.nominalArgs(nominal));
         defer self.store.allocator.free(args);
@@ -2351,15 +2449,18 @@ test "interning shares structurally equal nodes" {
 test "record interning preserves immutable field default identities" {
     var store = Store.init(std.testing.allocator);
     defer store.deinit();
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(std.testing.allocator);
+    defer empty_modules.deinit(std.testing.allocator);
     var modules: Modules = .{ .allocator = std.testing.allocator };
     defer modules.deinit();
-    var view: checked.ImportedModuleView = undefined;
+    var view = empty_modules.view();
     view.key = .{ .bytes = @splat(1) };
     view.module_identity.stable_hash = view.key.bytes;
-    const first_module = try modules.add(view);
+    const first_module = try modules.add(&view);
     view.key.bytes = @splat(2);
     view.module_identity.stable_hash = view.key.bytes;
-    const second_module = try modules.add(view);
+    const second_module = try modules.add(&view);
     const count = try store.internName("count");
     const u8_ty = try store.primitive(.u8);
     var fields = [_]Field{.{ .name = count, .ty = u8_ty, .kind = .inline_slot }};
@@ -2579,19 +2680,19 @@ fn hasErrorUnmemoized(allocator: Allocator, modules: *const Modules, module: Mod
     return false;
 }
 
-/// Register a distinct fixture module through the real module-ID producer.
-/// Only identity and checked types are consumed by these reachability tests.
-fn addErrorTestModule(modules: *Modules, store: *checked.CheckedTypeStore) Allocator.Error!ModuleIndex {
+/// Register a distinct fixture module through the real module-ID producer:
+/// `empty`'s module under its own identity, holding `store`'s types.
+fn addErrorTestModule(empty: *const Common.EmptyCheckedModulesForTest, modules: *Modules, store: *checked.CheckedTypeStore) Allocator.Error!ModuleIndex {
     if (store.synthesized_keys == null) {
         store.attachSynthesizedKeys(try checked.SynthesizedTypeKeys.create(modules.allocator, std.testing.io, store.roots.items().len));
     }
     var identity: [32]u8 = @splat(0);
     std.mem.writeInt(u64, identity[0..8], @intCast(modules.views.items.len), .little);
-    var view: checked.ImportedModuleView = undefined;
+    var view = empty.view();
     view.key = .{ .bytes = identity };
     view.module_identity.stable_hash = identity;
     view.checked_types = store.view();
-    return try modules.add(view);
+    return try modules.add(&view);
 }
 
 fn errorTestStore(allocator: Allocator) Allocator.Error!checked.CheckedTypeStore {
@@ -2617,9 +2718,12 @@ test "Boxy literal substitution visits only demanded substitutions and preserves
     // Converting this unused argument would violate the record-row invariant.
     const unrelated = try checked_store.appendSyntheticPayloadRoot(a, .{ .record = .{ .fields = &.{}, .ext = tags } });
     const pair = try checked_store.appendSyntheticPayloadRoot(a, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ first, second }) });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &checked_store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
     var store = Store.init(a);
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
@@ -2659,9 +2763,12 @@ test "Boxy literal substitution shares conversion row flattening and binds field
         .ext = empty_record,
     } });
     const whole = try checked_store.appendSyntheticPayloadRoot(a, .{ .record = .{ .fields = &.{}, .ext = row } });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &checked_store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
     modules.views.items[@backingInt(module)].view.canonical_names = &canonical_names;
     var store = Store.init(a);
     defer store.deinit();
@@ -2692,9 +2799,12 @@ test "Boxy literal substitution composes deep chains without native recursion" {
     const variable = try checked_store.reserveSyntheticTypeRoot(a);
     try checked_store.declareIdentityInstance(a, variable);
     try checked_store.fillSyntheticTypeRoot(a, variable, .{ .flex = .{} });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &checked_store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &checked_store);
     var store = Store.init(a);
     defer store.deinit();
     const converter: Converter = .{ .store = &store, .modules = &modules };
@@ -2715,10 +2825,13 @@ test "Boxy error reachability separates modules and preserves proofs across appe
     const bad = try first.appendSyntheticPayloadRoot(a, .err);
     const good = try second.appendSyntheticPayloadRoot(a, .empty_record);
     try std.testing.expectEqual(bad, good); // IDs alone cannot identify a node.
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const first_module = try addErrorTestModule(&modules, &first);
-    const second_module = try addErrorTestModule(&modules, &second);
+    const first_module = try addErrorTestModule(&empty_modules, &modules, &first);
+    const second_module = try addErrorTestModule(&empty_modules, &modules, &second);
     const errors = try ErrorTypes.create(a, &modules);
     defer errors.destroy();
     try std.testing.expect(try errors.hasError(first_module, bad));
@@ -2753,9 +2866,12 @@ test "Boxy error reachability matches old traversal for late-positive cycles and
             try store.fillSyntheticTypeRoot(a, id, .{ .tuple = items });
         }
     }
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &store);
     for (0..2) |order| {
         const errors = try ErrorTypes.create(a, &modules);
         defer errors.destroy();
@@ -2841,9 +2957,12 @@ test "Boxy error reachability preserves value-error edges and field-kind semanti
     tags[0] = .{ .name = tag, .args = try a.dupe(checked.CheckedTypeId, &.{bad}) };
     const tag_bad = try store.appendSyntheticPayloadRoot(a, .{ .tag_union = .{ .tags = tags, .ext = empty_tags } });
     const tag_ext_bad = try store.appendSyntheticPayloadRoot(a, .{ .tag_union = .{ .tags = &.{}, .ext = bad } });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &store);
     const errors = try ErrorTypes.create(a, &modules);
     defer errors.destroy();
     for ([_]checked.CheckedTypeId{ good, empty_tags, pending, flex, rigid, alias_good, nominal_good, kind_only }) |id| {
@@ -2871,9 +2990,12 @@ test "Boxy error reachability propagates OOM and retries without stale proofs" {
     const second = try store.reserveSyntheticTypeRoot(a);
     try store.fillSyntheticTypeRoot(a, first, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ second, bad }) });
     try store.fillSyntheticTypeRoot(a, second, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{first}) });
+    var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+    try empty_modules.init(a);
+    defer empty_modules.deinit(a);
     var modules = Modules{ .allocator = a };
     defer modules.deinit();
-    const module = try addErrorTestModule(&modules, &store);
+    const module = try addErrorTestModule(&empty_modules, &modules, &store);
     try std.testing.checkAllAllocationFailures(a, errorTypesAllocationCase, .{ &modules, module, @as([]const checked.CheckedTypeId, &.{ first, second, bad }) });
     // Fail during edge expansion after retaining a completed leaf proof.
     var failing = std.testing.FailingAllocator.init(a, .{});
@@ -2904,9 +3026,12 @@ test "Boxy error reachability work stays bounded by shared graph nodes" {
             try store.fillSyntheticTypeRoot(a, id, .{ .tuple = try a.dupe(checked.CheckedTypeId, &.{ child, child }) });
         }
         try store.fillSyntheticTypeRoot(a, ids[count - 1], .empty_record);
+        var empty_modules: Common.EmptyCheckedModulesForTest = undefined;
+        try empty_modules.init(a);
+        defer empty_modules.deinit(a);
         var modules = Modules{ .allocator = a };
         defer modules.deinit();
-        const module = try addErrorTestModule(&modules, &store);
+        const module = try addErrorTestModule(&empty_modules, &modules, &store);
         const errors = try ErrorTypes.create(a, &modules);
         defer errors.destroy();
         try std.testing.expect(!try errors.hasError(module, ids[0]));

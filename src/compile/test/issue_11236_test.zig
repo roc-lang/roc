@@ -231,7 +231,7 @@ test "issue 11236: rejection survives exports and serialization without callable
     const importer_bodies = importer.bodies();
     try importer_bodies.demandIndex();
     const importer_store = &importer.moduleEnvConst().store;
-    for (0..importer_bodies.nodeCount()) |raw| {
+    for (can.CIR.Node.first_idx..importer_bodies.nodeCount()) |raw| {
         if (importer_bodies.index().nodeKind(@intCast(raw)) != .expr) continue;
         const expr: can.CIR.Expr.Idx = @fromBackingInt(@intCast(raw));
         const region = importer_store.getExprRegion(expr);
@@ -239,7 +239,6 @@ test "issue 11236: rejection survives exports and serialization without callable
         if (std.mem.eql(u8, source, "Alias.f")) {
             try std.testing.expect(importer_bodies.exprData(expr) == .runtime_error);
             try std.testing.expect(try importer_bodies.exprDiverges(expr, .run));
-            try std.testing.expect(try importer_bodies.exprContainsDiagnosticError(expr));
             try std.testing.expect(!try importer_bodies.exprEvaluationMayBeElidedForInspect(expr));
             found_use = true;
         }

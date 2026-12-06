@@ -796,8 +796,8 @@ fn relocateBodyValue(comptime T: type, value: T, prefix: BodyPrefix, bases: Body
     if (T == CFStmtId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.cf_stmts, bases.cf_stmts)));
     if (T == ErasedCallArgsPlanId) return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.erased_call_arg_plans, bases.erased_call_arg_plans)));
     if (T == base.StringLiteral.Idx) {
-        if (value == base.StringLiteral.Idx.none) return value;
-        return @fromBackingInt(@intCast(movedIndex(@backingInt(value), prefix.string_bytes, bases.string_bytes)));
+        if (value.isNone() or value.isInPrefix(prefix.string_bytes)) return value;
+        return @fromBackingInt(bases.string_bytes + (@backingInt(value) - prefix.string_bytes));
     }
     if (T == StmtSourceId) return @fromBackingInt(movedIndex(@backingInt(value), prefix.stmt_sources, bases.stmt_sources));
     if (T == InlineScopeId) {
@@ -877,6 +877,31 @@ pub fn appendBodyShardWithJoinRelocation(
     frame_locals: LocalSpan,
     relocation: ?JoinPointRelocation,
 ) AppendBodyError!AppendedBody {
+    const reserved = try self.reserveBodyShard(shard, root, frame_locals, relocation);
+    self.fillReservedBodyShard(reserved);
+    return reserved.appended;
+}
+
+/// A body shard whose coordinator identities are assigned and whose rows are
+/// reserved but not yet written (`fillReservedBodyShard`).
+pub const ReservedBodyShard = struct {
+    shard: BodyShard,
+    source_prefix: BodyPrefix,
+    appended: AppendedBody,
+};
+
+/// Assign one body suffix its coordinator identities and reserve its rows,
+/// appending its strings. All capacity is acquired before any logical
+/// mutation, so allocation failure leaves destination lengths and contents
+/// unchanged. The reserved rows hold nothing until `fillReservedBodyShard`
+/// writes them.
+pub fn reserveBodyShard(
+    self: *Self,
+    shard: BodyShard,
+    root: ?CFStmtId,
+    frame_locals: LocalSpan,
+    relocation: ?JoinPointRelocation,
+) AppendBodyError!ReservedBodyShard {
     const source = shard.store;
     const prefix = shard.prefix;
     const source_prefix: BodyPrefix = if (source.body_coordinator != null)
@@ -918,9 +943,8 @@ pub fn appendBodyShardWithJoinRelocation(
     const source_string_bytes = source.strings.encodedBytesFrom(source_prefix.string_bytes);
     const source_string_entries = source.stringEntryCountFrom(source_prefix.string_bytes) orelse
         return error.InvalidBodyPrefix;
-    if (source_string_bytes.len > std.math.maxInt(u32) - bases.string_bytes) {
-        return error.OutOfMemory;
-    }
+    const source_string_len = std.math.cast(u32, source_string_bytes.len) orelse return error.OutOfMemory;
+    _ = std.math.add(u32, bases.string_bytes, source_string_len) catch return error.OutOfMemory;
 
     // Reserve every destination before the first append. Parallel metadata
     // arrays are reserved and appended alongside their owner arrays.
@@ -961,56 +985,27 @@ pub fn appendBodyShardWithJoinRelocation(
         ));
         self.string_builder.registerExistingAssumeCapacity(&self.strings, destination_id);
     }
-    for (source.inline_scopes.unsafeRawItemsForView()[source_prefix.inline_scopes..]) |item| {
-        self.inline_scopes.appendAssumeCapacity(
-            relocateBodyValue(InlineScope, item, prefix, bases),
-        );
+    self.inline_scopes.addManyUninitializedAssumeCapacity(source.inline_scopes.len() - source_prefix.inline_scopes);
+    self.local_ids.addManyUninitializedAssumeCapacity(source.local_ids.len() - source_prefix.local_ids);
+    self.u64s.addManyUninitializedAssumeCapacity(source.u64s.len() - source_prefix.u64s);
+    self.u32s.addManyUninitializedAssumeCapacity(source.u32s.len() - source_prefix.u32s);
+    self.erased_call_arg_plans.addManyUninitializedAssumeCapacity(source.erased_call_arg_plans.len() - source_prefix.erased_call_arg_plans);
+    inline for (0..stmt_row_column_count) |column| {
+        self.stmt_rows[column].addManyUninitializedAssumeCapacity(source.stmt_rows[column].len() - source_prefix.stmt_rows[column]);
     }
-    const local_ids = source.local_ids.unsafeRawItemsForView();
-    for (local_ids[source_prefix.local_ids..]) |item| self.local_ids.appendAssumeCapacity(relocateBodyValue(LocalId, item, prefix, bases));
-    self.u64s.appendSliceAssumeCapacity(source.u64s.unsafeRawItemsForView()[source_prefix.u64s..]);
-    self.u32s.appendSliceAssumeCapacity(source.u32s.unsafeRawItemsForView()[source_prefix.u32s..]);
-    for (source.erased_call_arg_plans.unsafeRawItemsForView()[source_prefix.erased_call_arg_plans..]) |item| self.erased_call_arg_plans.appendAssumeCapacity(relocateBodyValue(ErasedCallArgsPlan, item, prefix, bases));
-    inline for (stmt_row_types, 0..) |Row, column| {
-        for (source.stmt_rows[column].unsafeRawItemsForView()[source_prefix.stmt_rows[column]..]) |item| {
-            self.stmt_rows[column].appendAssumeCapacity(relocateBodyValue(Row, item, prefix, bases));
-        }
-    }
-    for (source.locals.unsafeRawItemsForView()[source_prefix.locals..]) |item| self.locals.appendAssumeCapacity(relocateBodyValue(StoredLocal, item, prefix, bases));
-    for (source.local_names.unsafeRawItemsForView()[source_prefix.locals..]) |name| {
-        self.local_names.appendAssumeCapacity(
-            if (name == no_local_name)
-                no_local_name
-            else
-                @backingInt(relocateBodyValue(
-                    base.StringLiteral.Idx,
-                    @as(base.StringLiteral.Idx, @fromBackingInt(@intCast(name))),
-                    prefix,
-                    bases,
-                )),
-        );
-    }
-    for (source.cf_switch_branches.unsafeRawItemsForView()[source_prefix.cf_switch_branches..]) |item| self.cf_switch_branches.appendAssumeCapacity(relocateBodyValue(CFSwitchBranch, item, prefix, bases));
-    for (source.str_match_steps.unsafeRawItemsForView()[source_prefix.str_match_steps..]) |item| self.str_match_steps.appendAssumeCapacity(relocateBodyValue(StrMatchStep, item, prefix, bases));
-    for (source.str_match_arms.unsafeRawItemsForView()[source_prefix.str_match_arms..]) |item| self.str_match_arms.appendAssumeCapacity(relocateBodyValue(StrMatchArm, item, prefix, bases));
-    for (source.join_points.unsafeRawItemsForView()[source_prefix.join_points..]) |item| self.join_points.appendAssumeCapacity(relocateBodyValue(JoinPoint, item, prefix, bases));
-    for (source.cf_stmts.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |item| self.cf_stmts.appendAssumeCapacity(relocateBodyValue(CFStmt, item, prefix, bases));
-    self.stmt_sources.appendSliceAssumeCapacity(source.stmt_sources.unsafeRawItemsForView()[source_prefix.stmt_sources..]);
-    for (source.cf_stmt_sources.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |source_id| {
-        self.cf_stmt_sources.appendAssumeCapacity(relocateBodyValue(StmtSourceId, source_id, prefix, bases));
-    }
-    for (source.cf_stmt_inline_scopes.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |scope| {
-        self.cf_stmt_inline_scopes.appendAssumeCapacity(
-            relocateBodyValue(InlineScopeId, scope, prefix, bases),
-        );
-    }
-    for (source.cf_stmt_origin_kinds.unsafeRawItemsForView()[source_prefix.cf_stmts..]) |kind| {
-        self.cf_stmt_origin_kinds.appendAssumeCapacity(
-            relocateBodyValue(StoredOriginKind, kind, prefix, bases),
-        );
-    }
+    self.locals.addManyUninitializedAssumeCapacity(local_len);
+    self.local_names.addManyUninitializedAssumeCapacity(local_len);
+    self.cf_switch_branches.addManyUninitializedAssumeCapacity(source.cf_switch_branches.len() - source_prefix.cf_switch_branches);
+    self.str_match_steps.addManyUninitializedAssumeCapacity(source.str_match_steps.len() - source_prefix.str_match_steps);
+    self.str_match_arms.addManyUninitializedAssumeCapacity(source.str_match_arms.len() - source_prefix.str_match_arms);
+    self.join_points.addManyUninitializedAssumeCapacity(source.join_points.len() - source_prefix.join_points);
+    self.cf_stmts.addManyUninitializedAssumeCapacity(stmt_len);
+    self.stmt_sources.addManyUninitializedAssumeCapacity(source.stmt_sources.len() - source_prefix.stmt_sources);
+    self.cf_stmt_sources.addManyUninitializedAssumeCapacity(stmt_len);
+    self.cf_stmt_inline_scopes.addManyUninitializedAssumeCapacity(stmt_len);
+    self.cf_stmt_origin_kinds.addManyUninitializedAssumeCapacity(stmt_len);
 
-    return .{
+    return .{ .shard = shard, .source_prefix = source_prefix, .appended = .{
         .relocation = bases,
         .root = if (root) |id| relocateBodyValue(CFStmtId, id, prefix, bases) else null,
         .frame_locals = relocateBodyValue(LocalSpan, frame_locals, prefix, bases),
@@ -1020,7 +1015,67 @@ pub fn appendBodyShardWithJoinRelocation(
             .str_match_arms = .{ .start = bases.str_match_arms, .len = @intCast(source.str_match_arms.len() - source_prefix.str_match_arms) },
             .join_points = .{ .start = bases.join_points, .len = @intCast(source.join_points.len() - source_prefix.join_points) },
         },
-    };
+    } };
+}
+
+/// Write the rows of a reserved body shard. The rows of different reserved
+/// shards are disjoint, so once every shard of a batch is reserved their
+/// fills may run on different threads; nothing may read the rows or grow the
+/// store until every fill has returned.
+pub fn fillReservedBodyShard(self: *Self, reserved: ReservedBodyShard) void {
+    const source = reserved.shard.store;
+    const prefix = reserved.shard.prefix;
+    const source_prefix = reserved.source_prefix;
+    const bases = reserved.appended.relocation;
+    for (source.inline_scopes.unsafeRawItemsForView()[source_prefix.inline_scopes..], self.inline_scopes.unsafeRawItemsMutForStore()[bases.inline_scopes..][0 .. source.inline_scopes.len() - source_prefix.inline_scopes]) |item, *slot| {
+        slot.* = relocateBodyValue(InlineScope, item, prefix, bases);
+    }
+    for (source.local_ids.unsafeRawItemsForView()[source_prefix.local_ids..], self.local_ids.unsafeRawItemsMutForStore()[bases.local_ids..][0 .. source.local_ids.len() - source_prefix.local_ids]) |item, *slot| {
+        slot.* = relocateBodyValue(LocalId, item, prefix, bases);
+    }
+    @memcpy(self.u64s.unsafeRawItemsMutForStore()[bases.u64s..][0 .. source.u64s.len() - source_prefix.u64s], source.u64s.unsafeRawItemsForView()[source_prefix.u64s..]);
+    @memcpy(self.u32s.unsafeRawItemsMutForStore()[bases.u32s..][0 .. source.u32s.len() - source_prefix.u32s], source.u32s.unsafeRawItemsForView()[source_prefix.u32s..]);
+    for (source.erased_call_arg_plans.unsafeRawItemsForView()[source_prefix.erased_call_arg_plans..], self.erased_call_arg_plans.unsafeRawItemsMutForStore()[bases.erased_call_arg_plans..][0 .. source.erased_call_arg_plans.len() - source_prefix.erased_call_arg_plans]) |item, *slot| {
+        slot.* = relocateBodyValue(ErasedCallArgsPlan, item, prefix, bases);
+    }
+    inline for (stmt_row_types, 0..) |Row, column| {
+        for (source.stmt_rows[column].unsafeRawItemsForView()[source_prefix.stmt_rows[column]..], self.stmt_rows[column].unsafeRawItemsMutForStore()[bases.stmt_rows[column]..][0 .. source.stmt_rows[column].len() - source_prefix.stmt_rows[column]]) |item, *slot| {
+            slot.* = relocateBodyValue(Row, item, prefix, bases);
+        }
+    }
+    const local_len = source.locals.len() - source_prefix.locals;
+    for (source.locals.unsafeRawItemsForView()[source_prefix.locals..], self.locals.unsafeRawItemsMutForStore()[bases.locals..][0..local_len]) |item, *slot| {
+        slot.* = relocateBodyValue(StoredLocal, item, prefix, bases);
+    }
+    for (source.local_names.unsafeRawItemsForView()[source_prefix.locals..], self.local_names.unsafeRawItemsMutForStore()[bases.locals..][0..local_len]) |name, *slot| {
+        slot.* = relocateBodyValue(base.StringLiteral.Idx, name, prefix, bases);
+    }
+    for (source.cf_switch_branches.unsafeRawItemsForView()[source_prefix.cf_switch_branches..], self.cf_switch_branches.unsafeRawItemsMutForStore()[bases.cf_switch_branches..][0 .. source.cf_switch_branches.len() - source_prefix.cf_switch_branches]) |item, *slot| {
+        slot.* = relocateBodyValue(CFSwitchBranch, item, prefix, bases);
+    }
+    for (source.str_match_steps.unsafeRawItemsForView()[source_prefix.str_match_steps..], self.str_match_steps.unsafeRawItemsMutForStore()[bases.str_match_steps..][0 .. source.str_match_steps.len() - source_prefix.str_match_steps]) |item, *slot| {
+        slot.* = relocateBodyValue(StrMatchStep, item, prefix, bases);
+    }
+    for (source.str_match_arms.unsafeRawItemsForView()[source_prefix.str_match_arms..], self.str_match_arms.unsafeRawItemsMutForStore()[bases.str_match_arms..][0 .. source.str_match_arms.len() - source_prefix.str_match_arms]) |item, *slot| {
+        slot.* = relocateBodyValue(StrMatchArm, item, prefix, bases);
+    }
+    for (source.join_points.unsafeRawItemsForView()[source_prefix.join_points..], self.join_points.unsafeRawItemsMutForStore()[bases.join_points..][0 .. source.join_points.len() - source_prefix.join_points]) |item, *slot| {
+        slot.* = relocateBodyValue(JoinPoint, item, prefix, bases);
+    }
+    const stmt_len = source.cf_stmts.len() - source_prefix.cf_stmts;
+    for (source.cf_stmts.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmts.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |item, *slot| {
+        slot.* = relocateBodyValue(CFStmt, item, prefix, bases);
+    }
+    @memcpy(self.stmt_sources.unsafeRawItemsMutForStore()[bases.stmt_sources..][0 .. source.stmt_sources.len() - source_prefix.stmt_sources], source.stmt_sources.unsafeRawItemsForView()[source_prefix.stmt_sources..]);
+    for (source.cf_stmt_sources.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_sources.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |source_id, *slot| {
+        slot.* = relocateBodyValue(StmtSourceId, source_id, prefix, bases);
+    }
+    for (source.cf_stmt_inline_scopes.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_inline_scopes.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |scope, *slot| {
+        slot.* = relocateBodyValue(InlineScopeId, scope, prefix, bases);
+    }
+    for (source.cf_stmt_origin_kinds.unsafeRawItemsForView()[source_prefix.cf_stmts..], self.cf_stmt_origin_kinds.unsafeRawItemsMutForStore()[bases.cf_stmts..][0..stmt_len]) |kind, *slot| {
+        slot.* = relocateBodyValue(StoredOriginKind, kind, prefix, bases);
+    }
 }
 
 /// Guarded immutable span borrow for a named `LirStore` backing list.
@@ -1114,8 +1169,8 @@ proc_locs: GuardedList.List(base.SourceLoc, "LirStore.proc_locs"),
 /// for a proc with no source name.
 proc_debug_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.proc_debug_names"),
 /// Source-level name per local, parallel to `locals`: an index into
-/// `strings`, or `no_local_name` for compiler-generated temporaries.
-local_names: GuardedList.List(u32, "LirStore.local_names"),
+/// `strings`, or `.none` for compiler-generated temporaries.
+local_names: GuardedList.List(base.StringLiteral.Idx, "LirStore.local_names"),
 /// Active procedure-construction scope. Never persisted in LIR images or
 /// transferred into another body worker; completed proofs live in LIR itself.
 tail_call_builder: ?*TailCallBuilder = null,
@@ -1268,9 +1323,6 @@ pub fn deinit(self: *Self) void {
     self.local_names.deinit(self.allocator);
 }
 
-/// Sentinel in `local_names` for locals with no source-level name.
-pub const no_local_name: u32 = std.math.maxInt(u32);
-
 /// Record the source-level name of a local (empty means none).
 pub fn setLocalName(self: *Self, id: LocalId, name: []const u8) Allocator.Error!void {
     if (name.len == 0) return;
@@ -1280,14 +1332,14 @@ pub fn setLocalName(self: *Self, id: LocalId, name: []const u8) Allocator.Error!
         raw - self.body_prefix.locals
     else
         raw;
-    self.local_names.set(local_index, @backingInt(idx));
+    self.local_names.set(local_index, idx);
 }
 
 /// Source-level name of a local, or null for compiler-generated temporaries.
 pub fn localName(self: *const Self, id: LocalId) ?[]const u8 {
-    const raw = self.getLocalNameRaw(id);
-    if (raw == no_local_name) return null;
-    return self.getString(@fromBackingInt(@intCast(raw)));
+    const name = self.getLocalNameRaw(id);
+    if (name == .none) return null;
+    return self.getString(name);
 }
 
 /// Record the source-level debug name of a proc.
@@ -1499,9 +1551,9 @@ fn lookupOrAddStmtSource(self: *Self, source: StmtSource) Allocator.Error!StmtSo
     if (entry.found_existing) return entry.value_ptr.*;
     errdefer self.stmt_source_rows.removeByPtr(entry.key_ptr);
     const index = self.stmt_sources.len() + if (self.body_coordinator != null) self.body_prefix.stmt_sources else 0;
-    if (index > std.math.maxInt(u32)) return error.OutOfMemory;
+    const index32 = std.math.cast(u32, index) orelse return error.OutOfMemory;
     try self.stmt_sources.append(self.allocator, source);
-    entry.value_ptr.* = @fromBackingInt(@intCast(index));
+    entry.value_ptr.* = @fromBackingInt(index32);
     return entry.value_ptr.*;
 }
 
@@ -1607,9 +1659,10 @@ pub fn procLoc(self: *const Self, id: LirProcSpecId) base.SourceLoc {
 /// `existing` stored items. Storage past 32-bit positions has exhausted the
 /// representable memory.
 fn spanRange(existing: usize, count: usize) Allocator.Error!struct { start: u32, len: u32 } {
-    const end = std.math.add(usize, existing, count) catch return error.OutOfMemory;
-    if (end > std.math.maxInt(u32)) return error.OutOfMemory;
-    return .{ .start = @intCast(existing), .len = @intCast(count) };
+    const start = std.math.cast(u32, existing) orelse return error.OutOfMemory;
+    const len = std.math.cast(u32, count) orelse return error.OutOfMemory;
+    _ = std.math.add(u32, start, len) catch return error.OutOfMemory;
+    return .{ .start = start, .len = len };
 }
 
 /// Appends `values` to the `field` backing list and returns the span that
@@ -1725,7 +1778,7 @@ pub fn insertStringViewAligned(
 pub fn getString(self: *const Self, idx: base.StringLiteral.Idx) []const u8 {
     const raw = @backingInt(idx);
     if (self.body_coordinator) |coordinator| {
-        if (raw < self.body_prefix.string_bytes) return coordinator.getString(idx);
+        if (idx.isInPrefix(self.body_prefix.string_bytes)) return coordinator.getString(idx);
         return self.strings.get(@fromBackingInt(@intCast(raw - self.body_prefix.string_bytes)));
     }
     return self.strings.get(idx);
@@ -1778,7 +1831,7 @@ pub fn addLocal(self: *Self, local: Local) Allocator.Error!LocalId {
     try self.locals.ensureUnusedCapacity(self.allocator, 1);
     try self.local_names.ensureUnusedCapacity(self.allocator, 1);
     self.locals.appendAssumeCapacity(StoredLocal.fromLocal(local));
-    self.local_names.appendAssumeCapacity(no_local_name);
+    self.local_names.appendAssumeCapacity(.none);
     return @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
 }
 
@@ -1956,8 +2009,8 @@ pub fn stmtRowCount(self: *const Self, comptime column: usize) usize {
 pub fn addStmtRow(self: *Self, comptime T: type, row: T) Allocator.Error!lir_defs.StmtRowId(T) {
     const column = comptime stmtRowColumn(T);
     const index = self.stmtRowCount(column);
-    // A row's id is its position plus one, so the last position has no id.
-    if (index >= std.math.maxInt(u32)) return error.OutOfMemory;
+    // A row's id is its position plus one, which must fit in a `u32`.
+    if (std.math.cast(u32, index + 1) == null) return error.OutOfMemory;
     try self.stmt_rows[column].append(self.allocator, row);
     return .fromPosition(@intCast(index));
 }
@@ -2729,6 +2782,30 @@ test "body shard appends after its coordinator allocated a symbol" {
     try std.testing.expect(coordinator.getCFStmtImmediate(appended.root.?).* == .ret);
 }
 
+test "body shard preserves a trailing coordinator empty literal backing index" {
+    var coordinator = Self.init(std.testing.allocator);
+    defer coordinator.deinit();
+    const literal = try coordinator.insertStringView("", 0, 0);
+
+    var worker = try coordinator.cloneForBodyShard(std.testing.allocator);
+    defer worker.deinit();
+    try std.testing.expectEqualStrings("", worker.getString(literal.backing));
+    const local = try worker.addLocal(.{ .layout_idx = .str });
+    const ret = try worker.addCFStmt(.{ .ret = .{ .value = local } }, .test_fixture);
+    const root = try worker.addCFStmt(.{ .assign_literal = .{
+        .target = local,
+        .value = .{ .str_literal = literal },
+        .next = ret,
+    } }, .test_fixture);
+    const shard = try worker.captureBodyShard(worker.captureBodyPrefix());
+
+    // An earlier commit advanced the destination, but this backing belongs to the frozen prefix.
+    _ = try coordinator.insertString("x");
+    const appended = try coordinator.appendBodyShard(shard, root, .empty(), null);
+    const relocated = coordinator.getCFStmt(appended.root.?).assign_literal.value.str_literal;
+    try std.testing.expectEqual(literal.backing, relocated.backing);
+}
+
 test "body shard relocates nonzero local and body suffixes" {
     var coordinator = Self.init(std.testing.allocator);
     defer coordinator.deinit();
@@ -2739,8 +2816,8 @@ test "body shard relocates nonzero local and body suffixes" {
         .source_identity = lir_defs.ProcIdentity.forTest(123),
         .copies_site_code = false,
         .source_name = coordinator_name,
-        .source_loc = .{ .file = 1, .line = 2, .column = 3 },
-        .call_site = .{ .file = 4, .line = 5, .column = 6 },
+        .source_loc = .{ .file = .some(1), .line = 2, .column = 3 },
+        .call_site = .{ .file = .some(4), .line = 5, .column = 6 },
         .parent = .none,
     });
 
@@ -2752,13 +2829,13 @@ test "body shard relocates nonzero local and body suffixes" {
 
     const body_local = try worker.addLocal(.{ .layout_idx = .zst });
     try worker.setLocalName(body_local, "body_local");
-    const body_name: base.StringLiteral.Idx = @fromBackingInt(@intCast(worker.getLocalNameRaw(body_local)));
+    const body_name = worker.getLocalNameRaw(body_local);
     const worker_inline_scope = try worker.addInlineScope(.{
         .source_identity = lir_defs.ProcIdentity.forTest(456),
         .copies_site_code = false,
         .source_name = body_name,
-        .source_loc = .{ .file = 2, .line = 3, .column = 4 },
-        .call_site = .{ .file = 5, .line = 6, .column = 7 },
+        .source_loc = .{ .file = .some(2), .line = 3, .column = 4 },
+        .call_site = .{ .file = .some(5), .line = 6, .column = 7 },
         .parent = body_inline_scope,
     });
     const frame = try worker.addLocalSpan(&.{ body_local, global });
@@ -2769,7 +2846,7 @@ test "body shard relocates nonzero local and body suffixes" {
         .size = 16,
         .alignment = 8,
     });
-    const body_loc: base.SourceLoc = .{ .file = 7, .line = 8, .column = 9 };
+    const body_loc: base.SourceLoc = .{ .file = .some(7), .line = 8, .column = 9 };
     const body_region = base.Region.from_raw_offsets(10, 20);
     const ret = try worker.addCFStmt(.{ .ret = .{ .value = body_local } }, .{
         .loc = body_loc,
@@ -2818,8 +2895,8 @@ test "body shard relocates nonzero local and body suffixes" {
         .source_identity = lir_defs.ProcIdentity.forTest(789),
         .copies_site_code = false,
         .source_name = destination_name,
-        .source_loc = .{ .file = 8, .line = 9, .column = 10 },
-        .call_site = .{ .file = 11, .line = 12, .column = 13 },
+        .source_loc = .{ .file = .some(8), .line = 9, .column = 10 },
+        .call_site = .{ .file = .some(11), .line = 12, .column = 13 },
         .parent = body_inline_scope,
     });
 
@@ -3046,7 +3123,7 @@ test "body shard reads coordinator prefix without copying it" {
 }
 
 /// Returns the raw local-name table entry for the given local id.
-pub fn getLocalNameRaw(self: *const Self, id: LocalId) u32 {
+pub fn getLocalNameRaw(self: *const Self, id: LocalId) base.StringLiteral.Idx {
     const index = @backingInt(id);
     if (self.body_coordinator) |coordinator| {
         if (index < self.body_prefix.locals) return coordinator.getLocalNameRaw(id);
@@ -3288,12 +3365,12 @@ fn testTailCallRelocation(existing_join: ?u32) (AppendBodyError || error{ TestEx
     const head = relocated_sites.head;
     try std.testing.expectEqual(100 + loop_id, @backingInt(relocated_sites.loop));
     if (existing_join) |id| {
-        try std.testing.expectEqual(100 + id, @backingInt(coordinator.getCFStmt(appended.root.?).join.id));
+        try std.testing.expectEqual(100 + id, @backingInt(coordinator.getCFStmtImmediate(appended.root.?).join.id));
     }
     try std.testing.expectEqual(appended.relocation.stmt(prefix, second), head);
-    const link = coordinator.getCFStmt(head).assign_call.tail_call.next().?;
+    const link = coordinator.getCFStmtImmediate(head).assign_call.tail_call.next().?;
     try std.testing.expectEqual(appended.relocation.stmt(prefix, first), link);
-    try std.testing.expect(coordinator.getCFStmt(link).assign_call.tail_call.next() == null);
+    try std.testing.expect(coordinator.getCFStmtImmediate(link).assign_call.tail_call.next() == null);
     try std.testing.expect(coordinator.tail_call_builder == null);
 }
 

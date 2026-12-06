@@ -105,10 +105,6 @@ pub const VarMap = std.hash_map.HashMap(Var, Var, std.hash_map.AutoContext(Var),
 /// descriptor's word packs them by kind (`Descriptor.FlagBits`): a new flag
 /// must find room there.
 pub const DescriptorFlags = packed struct(u16) {
-    /// The checker closed this otherwise-unresolved variable to `[]` after
-    /// proving that no runtime constructor can inhabit it. The checked output
-    /// preserves the variable identity and carries `[]` only as its row default.
-    empty_tag_union_is_default: bool = false,
     /// Checking rejected a static-dispatch obligation whose constraint function
     /// type is this equivalence class. The marker rides the class rather than a
     /// raw variable index, so every site whose constraint callable unified into
@@ -190,6 +186,9 @@ pub const DescriptorFlags = packed struct(u16) {
     /// "Uncommitted Tag Tails"). Copies carry it; a merge keeps it unless the
     /// other side is an empty tag union without it.
     uncommitted_tag_tail: bool = false,
+    /// This class occurs as a tag row's suffix, including when another
+    /// position of a scheme names the same variable as an ordinary value.
+    requires_tag_row: bool = false,
     _padding: u1 = 0,
 
     /// The flags a copy of this class carries: those that describe its type.
@@ -201,7 +200,6 @@ pub const DescriptorFlags = packed struct(u16) {
     /// fresh instance (design.md "Concrete dispatch replay").
     pub fn copied(self: DescriptorFlags) DescriptorFlags {
         return .{
-            .empty_tag_union_is_default = self.empty_tag_union_is_default,
             .nominal_backing_structure = self.nominal_backing_structure,
             .host_fixed_row = self.host_fixed_row,
             .uncommitted_record_tail = self.uncommitted_record_tail,
@@ -210,6 +208,7 @@ pub const DescriptorFlags = packed struct(u16) {
             .compared_plain = self.compared_plain,
             .annotation_tag_union = self.annotation_tag_union,
             .uncommitted_tag_tail = self.uncommitted_tag_tail,
+            .requires_tag_row = self.requires_tag_row,
         };
     }
 
@@ -230,7 +229,6 @@ pub const DescriptorFlags = packed struct(u16) {
     pub fn forKind(self: DescriptorFlags, kind: ContentKind) DescriptorFlags {
         var flags = self;
         if (kind == .flex) {
-            flags.empty_tag_union_is_default = false;
             flags.host_fixed_row = false;
             flags.compared_plain = false;
             flags.annotation_tag_union = false;
@@ -251,11 +249,11 @@ pub const DescriptorFlags = packed struct(u16) {
     }
 
     /// Whether any flag meaningful only on structure is set: an empty tag
-    /// union's defaulting and tail marks, a host-boundary row, a compared
-    /// plain commitment, or an annotated tag union. A stored word holds them
-    /// on every kind but a flex (`Descriptor.FlagBits`).
+    /// union's tail mark, a host-boundary row, a compared plain commitment, or
+    /// an annotated tag union. A stored word holds them on every kind but a
+    /// flex (`Descriptor.FlagBits`).
     pub fn nonFlexOnly(self: DescriptorFlags) bool {
-        return self.empty_tag_union_is_default or self.host_fixed_row or self.compared_plain or
+        return self.host_fixed_row or self.compared_plain or
             self.annotation_tag_union or self.uncommitted_tag_tail;
     }
 };
@@ -314,6 +312,10 @@ pub const Descriptor = struct {
             return if (self.kind == .flex) self.bits.flexBits().literal else .none;
         }
 
+        pub fn requiresTagRow(self: Word) bool {
+            return if (self.kind == .flex) self.bits.flexBits().tail == .tag else self.bits.otherBits().requires_tag_row;
+        }
+
         /// Whether either generalization mark is set.
         pub fn marked(self: Word) bool {
             return self.generalizing or self.rank_adjusted;
@@ -359,19 +361,39 @@ pub const Descriptor = struct {
 
         /// The bits only a flex has.
         pub const FlexBits = packed struct(u5) {
-            uncommitted_record_tail: bool = false,
-            uncommitted_copy: bool = false,
-            record_pattern_tail: bool = false,
+            tail: Tail = .ordinary,
             literal: Flex.Literal = .none,
+
+            // A record tail's copy and pattern marks qualify the record
+            // state; neither is an independent property of a non-record.
+            pub const Tail = enum(u3) {
+                ordinary = 0,
+                record = 1,
+                record_copy = 3,
+                record_pattern = 5,
+                tag = 6,
+                record_pattern_copy = 7,
+
+                fn of(flags: DescriptorFlags) Tail {
+                    if (!flags.uncommitted_record_tail) {
+                        std.debug.assert(!flags.uncommitted_copy and !flags.record_pattern_tail);
+                        return if (flags.requires_tag_row) .tag else .ordinary;
+                    }
+                    std.debug.assert(!flags.requires_tag_row);
+                    return if (flags.record_pattern_tail)
+                        if (flags.uncommitted_copy) .record_pattern_copy else .record_pattern
+                    else if (flags.uncommitted_copy) .record_copy else .record;
+                }
+            };
         };
 
         /// The bits every kind but a flex has.
         pub const OtherBits = packed struct(u5) {
-            empty_tag_union_is_default: bool = false,
             host_fixed_row: bool = false,
             compared_plain: bool = false,
             annotation_tag_union: bool = false,
             uncommitted_tag_tail: bool = false,
+            requires_tag_row: bool = false,
         };
 
         /// `flags` and a flex's `literal` packed for a word of kind `kind`.
@@ -388,16 +410,14 @@ pub const Descriptor = struct {
                 .deferred_callable = flags.deferred_callable,
                 .annotation_tag_ext = flags.annotation_tag_ext,
                 .by_kind = if (kind == .flex) @bitCast(FlexBits{
-                    .uncommitted_record_tail = flags.uncommitted_record_tail,
-                    .uncommitted_copy = flags.uncommitted_copy,
-                    .record_pattern_tail = flags.record_pattern_tail,
+                    .tail = FlexBits.Tail.of(flags),
                     .literal = literal,
                 }) else @bitCast(OtherBits{
-                    .empty_tag_union_is_default = flags.empty_tag_union_is_default,
                     .host_fixed_row = flags.host_fixed_row,
                     .compared_plain = flags.compared_plain,
                     .annotation_tag_union = flags.annotation_tag_union,
                     .uncommitted_tag_tail = flags.uncommitted_tag_tail,
+                    .requires_tag_row = flags.requires_tag_row,
                 }),
             };
         }
@@ -415,16 +435,17 @@ pub const Descriptor = struct {
             };
             if (kind == .flex) {
                 const flex = self.flexBits();
-                flags.uncommitted_record_tail = flex.uncommitted_record_tail;
-                flags.uncommitted_copy = flex.uncommitted_copy;
-                flags.record_pattern_tail = flex.record_pattern_tail;
+                flags.requires_tag_row = flex.tail == .tag;
+                flags.uncommitted_record_tail = flex.tail != .ordinary and flex.tail != .tag;
+                flags.uncommitted_copy = flex.tail == .record_copy or flex.tail == .record_pattern_copy;
+                flags.record_pattern_tail = flex.tail == .record_pattern or flex.tail == .record_pattern_copy;
             } else {
                 const other = self.otherBits();
-                flags.empty_tag_union_is_default = other.empty_tag_union_is_default;
                 flags.host_fixed_row = other.host_fixed_row;
                 flags.compared_plain = other.compared_plain;
                 flags.annotation_tag_union = other.annotation_tag_union;
                 flags.uncommitted_tag_tail = other.uncommitted_tag_tail;
+                flags.requires_tag_row = other.requires_tag_row;
             }
             return flags;
         }
@@ -434,6 +455,12 @@ pub const Descriptor = struct {
     /// kind by `encode`. Words a kind does not use are zero, so a row's bytes
     /// are a function of the descriptor alone.
     pub const Payload = [3]u32;
+
+    /// The payload word a function row keeps its return variable in.
+    pub const fn_ret_payload_word = 1;
+    /// The payload word a record or tag union row keeps its extension
+    /// variable in.
+    pub const row_ext_payload_word = 2;
 
     /// A stored descriptor. Every byte belongs to a field.
     pub const Row = struct {
@@ -488,7 +515,7 @@ pub const Descriptor = struct {
             .structure => |flat| switch (flat) {
                 .record => |record| kind: {
                     putRange(&payload, 0, record.fields);
-                    payload[2] = @backingInt(record.ext);
+                    payload[row_ext_payload_word] = @backingInt(record.ext);
                     break :kind .record;
                 },
                 .tuple => |tuple| kind: {
@@ -502,14 +529,15 @@ pub const Descriptor = struct {
                 },
                 inline .fn_pure, .fn_effectful, .fn_unbound => |func, tag| kind: {
                     payload[0] = store.storedVarRange(func.args);
-                    payload[1] = @backingInt(func.ret);
+                    payload[fn_ret_payload_word] = @backingInt(func.ret);
                     payload[2] = store.storedVarRange(func.effect_deps);
                     break :kind @field(ContentKind, @tagName(tag));
                 },
                 .empty_record => .empty_record,
                 .tag_union => |tag_union| kind: {
+                    store.debugAssertTagsInNameOrder(tag_union.tags);
                     putRange(&payload, 0, tag_union.tags);
-                    payload[2] = @backingInt(tag_union.ext);
+                    payload[row_ext_payload_word] = @backingInt(tag_union.ext);
                     break :kind .tag_union;
                 },
                 .empty_tag_union => .empty_tag_union,
@@ -600,7 +628,7 @@ pub const Descriptor = struct {
     /// The record a `.record` row holds.
     pub inline fn decodeRecord(row: Row) Record {
         std.debug.assert(row.word.kind == .record);
-        return .{ .fields = getRange(RecordField.SafeMultiList.Range, row.payload, 0), .ext = @fromBackingInt(row.payload[2]) };
+        return .{ .fields = getRange(RecordField.SafeMultiList.Range, row.payload, 0), .ext = @fromBackingInt(row.payload[row_ext_payload_word]) };
     }
 
     /// The tuple a `.tuple` row holds.
@@ -626,7 +654,7 @@ pub const Descriptor = struct {
         std.debug.assert(row.word.kind == .fn_pure or row.word.kind == .fn_effectful or row.word.kind == .fn_unbound);
         return .{
             .args = store.varRange(row.payload[0]),
-            .ret = @fromBackingInt(row.payload[1]),
+            .ret = @fromBackingInt(row.payload[fn_ret_payload_word]),
             .effect_deps = store.varRange(row.payload[2]),
         };
     }
@@ -634,7 +662,7 @@ pub const Descriptor = struct {
     /// The tag union a `.tag_union` row holds.
     pub inline fn decodeTagUnion(row: Row) TagUnion {
         std.debug.assert(row.word.kind == .tag_union);
-        return .{ .tags = getRange(Tag.SafeMultiList.Range, row.payload, 0), .ext = @fromBackingInt(row.payload[2]) };
+        return .{ .tags = getRange(Tag.SafeMultiList.Range, row.payload, 0), .ext = @fromBackingInt(row.payload[row_ext_payload_word]) };
     }
 
     inline fn putRange(payload: *Payload, at: usize, range: anytype) void {
@@ -1444,10 +1472,8 @@ pub const RecordField = struct {
     pub const Presence = struct {
         /// Every field has a value type variable.
         var_: Var,
-        /// A field-kind variable, or `no_presence_var` for a required field.
-        presence_var: Var,
-
-        const no_presence_var: Var = @fromBackingInt(@intCast(std.math.maxInt(u32)));
+        /// A field-kind variable, absent for a required field.
+        presence_var: collections.OptionalId(Var),
 
         pub const Decoded = union(enum) {
             required: Var,
@@ -1459,22 +1485,18 @@ pub const RecordField = struct {
 
         /// Construct a required field with no kind variable.
         pub fn required(var_: Var) @This() {
-            return .{ .var_ = var_, .presence_var = no_presence_var };
+            return .{ .var_ = var_, .presence_var = .none };
         }
 
         /// Construct a field whose kind is carried by `presence`.
         pub fn unknown(presence: Var, var_: Var) @This() {
-            std.debug.assert(presence != no_presence_var);
-            return .{ .var_ = var_, .presence_var = presence };
+            return .{ .var_ = var_, .presence_var = .some(presence) };
         }
 
         /// Recover the semantic field-kind representation.
         pub fn decode(self: @This()) Decoded {
-            if (self.presence_var == no_presence_var) {
-                return .{ .required = self.var_ };
-            }
-
-            return .{ .unknown = .{ .presence = self.presence_var, .var_ = self.var_ } };
+            const presence = self.presence_var.get() orelse return .{ .required = self.var_ };
+            return .{ .unknown = .{ .presence = presence, .var_ = self.var_ } };
         }
 
         /// The field's value type variable. Every field carries one (unknown
@@ -1493,7 +1515,7 @@ pub const RecordField = struct {
         /// `Content.field_presence` (or stays flex) exactly like a type
         /// variable resolves to a structure.
         pub fn presenceVar(self: @This()) ?Var {
-            return if (self.presence_var == no_presence_var) null else self.presence_var;
+            return self.presence_var.get();
         }
     };
 
@@ -1564,6 +1586,18 @@ pub const Tag = struct {
 
     /// Independently growing columns of tag rows.
     pub const SafeMultiList = collections.ReservedColumns(@This(), .dense);
+
+    /// First occurrence in a descriptor's lexicographically ordered tag run.
+    pub fn findName(store: *const Ident.Store, names: []const Ident.Idx, name: Ident.Idx) ?usize {
+        const text = store.getText(name);
+        var lo: usize = 0;
+        var hi = names.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (Ident.textOrder(store.getText(names[mid]), text) == .lt) lo = mid + 1 else hi = mid;
+        }
+        return if (lo < names.len and names[lo].eql(name)) lo else null;
+    }
 };
 
 /// Two tag union fields
@@ -1712,20 +1746,7 @@ pub const NumeralInfo = struct {
 
     /// A row of a type store's `numeral_infos`, or none. A constraint carries
     /// one exactly when its origin is a numeric literal conversion.
-    pub const OptIdx = enum(u32) {
-        none = std.math.maxInt(u32),
-        _,
-
-        pub fn from(idx: SafeList.Idx) OptIdx {
-            std.debug.assert(@backingInt(idx) != std.math.maxInt(u32));
-            return @fromBackingInt(@backingInt(idx));
-        }
-
-        /// The row, or null when absent.
-        pub fn get(self: OptIdx) ?SafeList.Idx {
-            return if (self == .none) null else @fromBackingInt(@backingInt(self));
-        }
-    };
+    pub const OptIdx = collections.OptionalId(SafeList.Idx);
 
     /// Test-only convenience: facts for an integer literal given as a value,
     /// for unit tests that need a numeral constraint without parsing source.
@@ -1808,41 +1829,25 @@ pub const StaticDispatchConstraint = struct {
 
         /// An optional raw `CIR.Expr.Idx`. `none` marks a synthetic constraint
         /// with no introducing expression.
-        pub const OptExprIdx = enum(u32) {
-            none = std.math.maxInt(u32),
-            _,
-
-            pub fn from(raw: u32) OptExprIdx {
-                std.debug.assert(raw != std.math.maxInt(u32));
-                return @fromBackingInt(@intCast(raw));
-            }
-
-            /// The raw index, or null when absent.
-            pub fn get(self: OptExprIdx) ?u32 {
-                return if (self == .none) null else @backingInt(self);
-            }
-        };
+        pub const OptExprIdx = collections.OptionalU32;
     };
 
-    /// An optional region packed into a `Region` using a `maxInt` start offset
-    /// as the "absent" sentinel (a real region never starts at `maxInt`),
+    /// An optional region whose start offset is stored zero-means-absent,
     /// avoiding the extra tag byte a Zig optional would add.
     pub const OptRegion = struct {
-        region: base.Region,
+        start: collections.OptionalU32,
+        end: base.Region.Position,
 
-        pub const none = OptRegion{ .region = .{
-            .start = .{ .offset = std.math.maxInt(u32) },
-            .end = .{ .offset = std.math.maxInt(u32) },
-        } };
+        pub const none = OptRegion{ .start = .none, .end = .{ .offset = 0 } };
 
         pub fn some(region: base.Region) OptRegion {
-            std.debug.assert(region.start.offset != std.math.maxInt(u32));
-            return .{ .region = region };
+            return .{ .start = .some(region.start.offset), .end = region.end };
         }
 
         /// The region, or null when absent.
         pub fn get(self: OptRegion) ?base.Region {
-            return if (self.region.start.offset == std.math.maxInt(u32)) null else self.region;
+            const start = self.start.get() orelse return null;
+            return .{ .start = .{ .offset = start }, .end = self.end };
         }
     };
 
@@ -1853,21 +1858,12 @@ pub const StaticDispatchConstraint = struct {
         /// Whose source `expr_region` and the parts' regions point into.
         regions: RegionSource,
 
-        const no_var: Var = @fromBackingInt(@intCast(std.math.maxInt(u32)));
-
         /// A module can render only its own source positions. Cross-module
         /// copying keeps the defining module's positions, so a report about an
         /// imported copy points at the use that instantiated it instead.
         pub const RegionSource = enum(u8) {
             this_module,
             imported,
-        };
-
-        pub const none = InterpolationMetadata{
-            .expr_region = OptRegion.none,
-            .item_var = no_var,
-            .interpolated_parts = .empty(),
-            .regions = .this_module,
         };
 
         pub fn isPresent(self: InterpolationMetadata) bool {
@@ -1878,24 +1874,7 @@ pub const StaticDispatchConstraint = struct {
         pub const MetadataList = MkSafeList(@This());
 
         /// Interpolation metadata in its type store's pool, or `none`.
-        pub const OptIdx = enum(u32) {
-            none = std.math.maxInt(u32),
-            _,
-
-            pub fn from(idx: MetadataList.Idx) OptIdx {
-                std.debug.assert(@backingInt(idx) != std.math.maxInt(u32));
-                return @fromBackingInt(@backingInt(idx));
-            }
-
-            /// The pool index, or null when absent.
-            pub fn get(self: OptIdx) ?MetadataList.Idx {
-                return if (self == .none) null else @fromBackingInt(@backingInt(self));
-            }
-
-            pub fn isPresent(self: OptIdx) bool {
-                return self != .none;
-            }
-        };
+        pub const OptIdx = collections.OptionalId(MetadataList.Idx);
     };
 
     /// The kinds of literal that desugar to open literal-conversion constraints.
@@ -1977,6 +1956,14 @@ pub const StaticDispatchConstraint = struct {
     pub const SafeMultiList = MkSafeMultiList(Self);
 };
 
+/// The checking step that closed an inferred tag row to an uncommitted tag
+/// tail (design.md "Uncommitted Tag Tails"): an index into the checker's own
+/// list of closings, which says which match closed the row and which
+/// combination of its patterns no branch covers. The type store keeps one
+/// for each tail class a match closed (`Store.tag_tail_closings`). Only a
+/// type mismatch's report reads it.
+pub const TagTailClosing = enum(u32) { _ };
+
 /// Source-type identity for the payload slot selected by derived mapping.
 /// The type store keeps one for each class of relation callables
 /// (`Store.derived_map_plans`). The checked artifact translates `tag_name`
@@ -2046,9 +2033,9 @@ const FlagDomain = enum { every_kind, flex_only, non_flex_only };
 
 fn flagDomain(comptime flag: std.meta.FieldEnum(DescriptorFlags)) FlagDomain {
     return switch (flag) {
-        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext => .every_kind,
+        .frozen, .static_dispatch_rejected, .default_decided, .nominal_backing_structure, .bounded_row_ext, .deferred_callable, .annotation_tag_ext, .requires_tag_row => .every_kind,
         .uncommitted_record_tail, .uncommitted_copy, .record_pattern_tail => .flex_only,
-        .empty_tag_union_is_default, .host_fixed_row, .compared_plain, .annotation_tag_union, .uncommitted_tag_tail => .non_flex_only,
+        .host_fixed_row, .compared_plain, .annotation_tag_union, .uncommitted_tag_tail => .non_flex_only,
         ._padding => unreachable, // the padding is no flag
     };
 }
@@ -2064,7 +2051,8 @@ test "a descriptor word keeps each flag alone on every kind it applies to" {
                 .non_flex_only => kind != .flex,
             };
             if (!applies) continue;
-            var flags: DescriptorFlags = .{};
+            const base_flags: DescriptorFlags = .{ .uncommitted_record_tail = flag == .uncommitted_copy or flag == .record_pattern_tail };
+            var flags = base_flags;
             @field(flags, field_name) = true;
             const literals: []const Flex.Literal = if (kind == .flex) std.enums.values(Flex.Literal) else &.{.none};
             for (literals) |literal| {
@@ -2074,7 +2062,7 @@ test "a descriptor word keeps each flag alone on every kind it applies to" {
                 try std.testing.expectEqual(kind, word.kind);
                 try std.testing.expectEqual(Rank.outermost, word.rank);
                 word.setFlag(flag, false);
-                try std.testing.expectEqual(DescriptorFlags{}, word.flags());
+                try std.testing.expectEqual(base_flags, word.flags());
                 try std.testing.expectEqual(literal, word.literal());
                 word.setFlag(flag, true);
                 try std.testing.expectEqual(flags, word.flags());
@@ -2096,6 +2084,8 @@ test "a descriptor word keeps every flag its kind holds at once" {
             };
             if (applies) @field(all, field_name) = true;
         }
+        // A flex cannot be both a record tail and a tag tail.
+        if (kind == .flex) all.requires_tag_row = false;
         const literal: Flex.Literal = if (kind == .flex) .quote else .none;
         const word = Descriptor.Word.init(kind, all, literal, Rank.deepest);
         try std.testing.expectEqual(all, word.flags());
@@ -2118,7 +2108,7 @@ test "a write's flags keep only those the new kind holds" {
         if (kind == .flex) continue;
         const on_kind = flags.forKind(kind);
         try std.testing.expect(!on_kind.flexOnly());
-        try std.testing.expect(on_kind.empty_tag_union_is_default and on_kind.host_fixed_row and on_kind.compared_plain and
+        try std.testing.expect(on_kind.host_fixed_row and on_kind.compared_plain and
             on_kind.annotation_tag_union and on_kind.uncommitted_tag_tail);
     }
 }

@@ -801,12 +801,26 @@ pub fn boxDropQueued(
     comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
     roc_ops: *RocOps,
 ) void {
-    stack_guard.check();
-    switch (mode) {
-        .decref_atomic => if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return,
-        .decref_single_thread => if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return,
-        .free => {},
+    if (mode == .decref_single_thread) {
+        @branchHint(.likely);
+        if (!releaseDataPtr(payload_ptr, .single_thread, roc_ops)) return;
+    } else if (mode == .decref_atomic) {
+        if (!releaseDataPtr(payload_ptr, .atomic, roc_ops)) return;
     }
+    @call(.never_inline, boxDropQueuedSlow, .{ payload_ptr, alignment, child, outer, context, dropPayload, roc_ops });
+}
+
+fn boxDropQueuedSlow(
+    payload_ptr: ?[*]u8,
+    alignment: u32,
+    child: usize,
+    outer: ?*DropQueue,
+    context: anytype,
+    comptime dropPayload: fn (@TypeOf(context), [*]u8, *DropQueue) void,
+    roc_ops: *RocOps,
+) void {
+    @branchHint(.cold);
+    stack_guard.check();
     const data: [*]u8 = @ptrFromInt(@intFromPtr(payload_ptr) & ~DATA_PTR_TAG_MASK);
     if (@intFromPtr(data) == 0) return;
     const teardown: DropQueue.Teardown = .{ .child = child, .element_width = 0, .alignment = alignment, .kind = .box };
@@ -930,7 +944,7 @@ pub inline fn checkedByteCount(count: usize, element_width: usize, roc_ops: *Roc
 /// Whether `count * element_width` would overflow `usize`. Separate so tests
 /// can reach it without crashing.
 pub inline fn byteCountOverflows(count: usize, element_width: usize) bool {
-    return element_width != 0 and count > std.math.maxInt(usize) / element_width;
+    return @mulWithOverflow(count, element_width)[1] != 0;
 }
 
 /// Returns `data_bytes + header_bytes`, or crashes if the sum overflows `usize`.
@@ -941,7 +955,7 @@ pub inline fn checkedAllocLen(data_bytes: usize, header_bytes: usize, roc_ops: *
 
 /// Whether `data_bytes + header_bytes` would overflow `usize`.
 pub inline fn allocLenOverflows(data_bytes: usize, header_bytes: usize) bool {
-    return data_bytes > std.math.maxInt(usize) - header_bytes;
+    return @addWithOverflow(data_bytes, header_bytes)[1] != 0;
 }
 
 /// Allocates memory with space for a reference count, for C compatibility

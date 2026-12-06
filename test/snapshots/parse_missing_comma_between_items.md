@@ -119,7 +119,7 @@ items = [1, 2, 3]
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 227)
+			(e-dispatch-call (method "plus") (constraint-fn-var 228)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "a"))))

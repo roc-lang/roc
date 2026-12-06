@@ -46,12 +46,6 @@ pub const Symbol = packed struct(u64) {
     pub fn hash(self: Symbol) u64 {
         return self.id;
     }
-
-    pub const none: Symbol = .{ .id = std.math.maxInt(u64) };
-
-    pub fn isNone(self: Symbol) bool {
-        return self.id == none.id;
-    }
 };
 
 /// Content identity of a lowered procedure: a digest of everything that
@@ -183,22 +177,20 @@ pub const CFStmtId = enum(u32) {
 };
 
 /// Identifier of one virtual source frame introduced by inlining, or `none`.
-/// A frame's id is its row in `LirStore.inline_scopes` plus one, so a zeroed
-/// column holds `none`.
+/// A frame's id is its row in `LirStore.inline_scopes` as a
+/// `collections.OptionalU32`, so a zeroed column holds `none`.
 pub const InlineScopeId = enum(u32) {
     none = 0,
     _,
 
     /// The id of the frame at `inline_scopes` row `row_index`.
     pub fn fromRow(row_index: u32) InlineScopeId {
-        std.debug.assert(row_index < std.math.maxInt(u32));
-        return @fromBackingInt(row_index + 1);
+        return @fromBackingInt(@backingInt(collections.OptionalU32.some(row_index)));
     }
 
     /// The `inline_scopes` row of a frame.
     pub fn row(self: InlineScopeId) u32 {
-        std.debug.assert(self != .none);
-        return @backingInt(self) - 1;
+        return @as(collections.OptionalU32, @fromBackingInt(@backingInt(self))).get().?;
     }
 };
 
@@ -285,9 +277,6 @@ pub const OriginKind = union(enum(u8)) {
     loop_append_promote,
     /// `tag_case_fusion`: fused join and redirected producer edges.
     tag_case_fusion,
-    /// `forwarding_join_inline`: statement produced when inlining a forwarding
-    /// join body.
-    forwarding_join_inline,
     /// `comptime_value_guards`: failure guard wrapped around a compile-time
     /// value use.
     comptime_value_guard,
@@ -308,7 +297,7 @@ pub const OriginKind = union(enum(u8)) {
     pub fn isArcInserted(self: OriginKind) bool {
         return switch (self) {
             .arc_incref, .arc_decref, .arc_dismantle => true,
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => false,
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => false,
         };
     }
 
@@ -332,7 +321,7 @@ pub const OriginKind = union(enum(u8)) {
         return switch (self) {
             .arc_incref, .arc_decref => |rc| .{ .tag = std.meta.activeTag(self), .reason = @backingInt(rc.reason), .subject_local = @backingInt(rc.subject_local) },
             .arc_dismantle => |glue| .{ .tag = .arc_dismantle, .subject_local = @backingInt(glue.subject_local) },
-            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
+            .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => .{ .tag = std.meta.activeTag(self) },
         };
     }
 };
@@ -353,7 +342,7 @@ pub const StoredOriginKind = extern struct {
             .arc_incref => .{ .arc_incref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_decref => .{ .arc_decref = .{ .subject_local = @fromBackingInt(self.subject_local), .reason = @fromBackingInt(self.reason) } },
             .arc_dismantle => .{ .arc_dismantle = .{ .subject_local = @fromBackingInt(self.subject_local) } },
-            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .forwarding_join_inline, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
+            inline .source, .lowering_glue, .derived, .scaffold, .join_scalarize, .box_reuse, .return_slot, .str_append_fuse, .loop_append_promote, .tag_case_fusion, .comptime_value_guard, .trmc, .range_prove => |tag| tag,
         };
     }
 };
@@ -584,6 +573,11 @@ pub const ProductShape = struct {
     slots: U32Span,
     /// One descriptor per field, in the same order as `layouts`.
     descriptors: LocalSpan,
+    /// One word per field, nonzero where the field's stored slot is a
+    /// recursion box in some instantiation: a take of such a field moves its
+    /// value out of the slot and releases the box (`RefExtra`). Empty when
+    /// no field's slot can be boxed.
+    boxable: U32Span = .empty(),
 };
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
@@ -763,7 +757,13 @@ pub fn strMatchStep(source: []const u8, cursor: usize, delimiter: []const u8, ta
         };
     }
 
-    const found = strMatchDelimiter(source, cursor, delimiter) orelse return null;
+    const search = @import("builtins").delimiter;
+    const found = if (delimiter.len <= search.max_inline_len)
+        std.mem.findPos(u8, source, cursor, delimiter) orelse return null
+    else blk: {
+        const pos = search.Plan.init(delimiter).find(source, cursor, delimiter);
+        break :blk if (pos != source.len) pos else return null;
+    };
     return .{
         .capture_start = cursor,
         .capture_end = found,
@@ -777,16 +777,6 @@ pub fn strMatchEndMatches(source_len: usize, cursor: usize, end: StrPatternEnd) 
         .exact => cursor == source_len,
         .tail => cursor <= source_len,
     };
-}
-
-fn strMatchDelimiter(source: []const u8, cursor: usize, delimiter: []const u8) ?usize {
-    if (delimiter.len == 0) return cursor;
-    if (delimiter.len > source.len - cursor) return null;
-
-    const candidate = std.mem.findScalarPos(u8, source, cursor, delimiter[0]) orelse return null;
-    if (delimiter.len > source.len - candidate) return null;
-    if (!std.mem.eql(u8, source[candidate..][0..delimiter.len], delimiter)) return null;
-    return candidate;
 }
 
 /// Span into flat string-match-step storage.
@@ -1221,14 +1211,12 @@ pub fn StmtRowId(comptime T: type) type {
 
         /// The id of position `index` of the row's column.
         pub fn fromPosition(index: u32) Self {
-            std.debug.assert(index < std.math.maxInt(u32));
-            return @fromBackingInt(index + 1);
+            return @fromBackingInt(@backingInt(collections.OptionalU32.some(index)));
         }
 
         /// The position of a row in its column.
         pub fn position(self: Self) u32 {
-            std.debug.assert(self != .none);
-            return @backingInt(self) - 1;
+            return @as(collections.OptionalU32, @fromBackingInt(@backingInt(self))).get().?;
         }
     };
 }
@@ -1242,10 +1230,23 @@ pub const CallExtra = struct {
     /// call-graph SCC whose next statement returns `target`: the caller
     /// frame owns nothing afterwards, so every backend must replace that
     /// frame with the callee's instead of growing the stack.
-    replaces_frame: bool = false,
+    frame_call: FrameCall = .ordinary,
     /// Set by the tail-drive pass on a call whose callee can return with
     /// an erased call pending.
     drive: PendingDrive = .none,
+};
+
+/// The lifetime of dynamic argument addresses on a direct call. A carry
+/// owns raw storage, not an extra reference to any Roc value in that storage.
+pub const FrameCall = enum(u2) {
+    ordinary,
+    /// No carry is passed: every dynamic address outlives this frame.
+    forward,
+    /// Forward the addresses and hand the callee the incoming carry.
+    transfer,
+    /// Copy all dynamic arguments before releasing the old carry: even an
+    /// unchanged argument may name bytes owned by that carry.
+    relocate,
 };
 
 /// The fields of `CFStmt.crash` that most crashes leave unset, stored out of
@@ -1269,6 +1270,17 @@ pub const RefExtra = struct {
     /// this exact path state; evaluators must not inspect those stale
     /// field bytes as live values.
     residual_shell_absent_fields: U32Span = .empty(),
+    /// Set by lowering on a `tag_payload_struct` read of a dynamic tag union
+    /// whose payload slot is a recursion box in some instantiation: the
+    /// counterpart of `ProductShape.boxable` for a tag's only payload.
+    payload_boxable: bool = false,
+    /// Set by ARC on a take out of a dynamic value whose slot can be a
+    /// recursion box: a field its product shape marks `boxable`, or a
+    /// `payload_boxable` tag payload. The read moves the value into the
+    /// target's own storage, and the slot it leaves is released with the
+    /// source's descriptor: a slot that is a recursion box gives up its
+    /// allocation, and any other slot holds nothing further.
+    releases_recursion_box: bool = false,
 };
 
 /// The fields of `CFStmt.assign_low_level` that only particular operations
@@ -1295,7 +1307,7 @@ pub const LowLevelExtra = struct {
     /// Committed output element layout for `list_map_can_reuse`. Consumers
     /// with different storage representations use this explicit fact rather
     /// than reconstructing the transform function return type.
-    map_output_elem: ?layout.Idx = null,
+    map_output_elem: collections.OptionalId(layout.Idx) = .none,
     /// Set on a list operation a `.boxy` generic body emits: its last
     /// argument is the `opaque_ptr` descriptor of the list's elements, which
     /// supplies the element width, alignment, and reference counting the
@@ -1335,17 +1347,20 @@ pub const RcHelperRef = union(enum) {
 /// ARC; no backend tail-call inference is required.
 pub const TailCallLink = enum(u32) {
     /// The call is not a self-tail site.
-    none = std.math.maxInt(u32),
+    none = 0,
     /// The call is the last self-tail site of its chain.
-    last = std.math.maxInt(u32) - 1,
+    last = 1,
     /// The call is a self-tail site; the value is the next site's
-    /// `CFStmtId`.
+    /// `CFStmtId` plus `first_next`.
     _,
+
+    const first_next: u32 = 2;
 
     /// The link of a self-tail site whose chain continues at `next`.
     pub fn site(next_site: ?CFStmtId) TailCallLink {
         const id = next_site orelse return .last;
-        return @fromBackingInt(@backingInt(id));
+        std.debug.assert(@backingInt(id) < max_cf_stmt_count);
+        return @fromBackingInt(@backingInt(id) + first_next);
     }
 
     pub fn isSite(self: TailCallLink) bool {
@@ -1356,12 +1371,12 @@ pub const TailCallLink = enum(u32) {
     pub fn next(self: TailCallLink) ?CFStmtId {
         std.debug.assert(self != .none);
         if (self == .last) return null;
-        return @fromBackingInt(@backingInt(self));
+        return @fromBackingInt(@backingInt(self) - first_next);
     }
 };
 
-/// The largest statement count, leaving the top two `CFStmtId` values for
-/// `TailCallLink`'s tags.
+/// The largest statement count, so every `CFStmtId` plus
+/// `TailCallLink.first_next` fits a `TailCallLink`.
 pub const max_cf_stmt_count: u32 = std.math.maxInt(u32) - 1;
 
 /// The fields of a `LiteralValue.static_data` read set only for a
@@ -1417,18 +1432,18 @@ pub const ErasedCallData = struct {
     /// transparent nominal/tag wrapper of `closure`; both must denote the
     /// same erased-callable allocation, while this local carries its owned
     /// unit. Debug certification proves that allocation identity through
-    /// the exact representation-transparent producer chain. Null names
+    /// the exact representation-transparent producer chain. Absent names
     /// `closure` itself.
-    reuse_source: ?LocalId = null,
+    reuse_source: collections.OptionalId(LocalId) = .none,
     /// The call's result holds exactly one erased-callable slot, so the
     /// callee can repack a transferred allocation as its result. Such a call
     /// is solved as demanding its closure's unit.
     result_reuse: bool = false,
     /// Set by ARC emission on an erased call whose value the procedure
     /// returns: the call is left pending instead of made. The pending call owns the
-    /// reference to `closure` this statement was given, and whoever runs
-    /// it releases that reference afterwards. `target` holds no value
-    /// until a `drive` replaces it.
+    /// reference to `closure` this statement was given. The driver transfers
+    /// it for `reuse_closure`, otherwise releases it after the call.
+    /// `target` holds no value until a `drive` replaces it.
     deferred: bool = false,
     /// Set by the tail-drive pass: where calls pending after this
     /// statement are run.
@@ -1439,13 +1454,13 @@ pub const ErasedCallData = struct {
 /// stored out of line (see `StmtRowId`).
 pub const PackedErasedFnData = struct {
     proc: LirProcSpecId,
-    capture: ?LocalId,
-    capture_layout: ?layout.Idx,
+    capture: collections.OptionalId(LocalId),
+    capture_layout: collections.OptionalId(layout.Idx),
     on_drop: ErasedCallableOnDrop,
     /// Explicit retain callback for copying the inline capture.
     on_copy: ErasedCallableOnDrop = .none,
     /// Frozen callbacks see the runtime prefix too, without a hot-reload adapter.
-    frozen_capture_layout: ?layout.Idx = null,
+    frozen_capture_layout: collections.OptionalId(layout.Idx) = .none,
     /// Optional local containing a consumed erased callable allocation to
     /// repack. The local itself is present statically, but its runtime value
     /// may be null when an ABI caller declined to transfer ownership.
@@ -1455,7 +1470,7 @@ pub const PackedErasedFnData = struct {
     /// consumed allocation is uniquely owned at the statement. Otherwise,
     /// consumers must runtime-check uniqueness and take the fresh allocate
     /// path when the old allocation is shared.
-    reuse: ?LocalId = null,
+    reuse: collections.OptionalId(LocalId) = .none,
     reuse_unique: bool = false,
     /// Set after ARC on a packing whose callable never outlives the frame
     /// building it (design.md "Frame Callables"): the callable lives in
@@ -1541,7 +1556,9 @@ pub const DynOp = union(enum) {
     /// `base_desc` describes, by the update plan `plan` (an `opaque_ptr`
     /// local; `boxy_runtime.desc.update_value_flag`): each field the plan
     /// gives a value takes that one of `values`, and every other field the
-    /// base's field the plan names. `base` and `values` are consumed.
+    /// base's field the plan names. The operation consumes the base before
+    /// it returns and moves the replacements into the result. Supply their
+    /// ownership before entry: a replacement may borrow from the base.
     record_update: struct { base: LocalId, base_desc: LocalId, desc: LocalId, plan: LocalId, values: LocalSpan },
     /// Build the variant whose discriminant is `discriminant` of the tag
     /// union `desc` describes from `payloads`.
@@ -1586,9 +1603,9 @@ pub const DynOp = union(enum) {
         /// when the call is driven.
         reuse_closure: bool = false,
         /// The local whose ownership unit a transfer moves, which denotes
-        /// `closure`'s allocation (`lir/erased_owner.zig`). Null names
+        /// `closure`'s allocation (`lir/erased_owner.zig`). Absent names
         /// `closure` itself.
-        reuse_source: ?LocalId = null,
+        reuse_source: collections.OptionalId(LocalId) = .none,
         /// The call's result holds exactly one erased-callable slot, so the
         /// callee can repack a transferred allocation as its result. Such a
         /// call is solved as demanding its closure's unit.
@@ -1712,6 +1729,8 @@ pub const CFStmt = union(enum) {
     },
     assign_struct: struct {
         target: LocalId,
+        /// One per field in checked field order; none when the target's
+        /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
         next: CFStmtId,
     },
@@ -1923,7 +1942,7 @@ pub const FailureMeaning = union(enum) {
 /// The local whose ownership unit an erased call transfers when its closure
 /// dies at the call: the explicit reuse source, or the closure itself.
 pub fn erasedCallOwner(assign: anytype) LocalId {
-    return assign.reuse_source orelse assign.closure;
+    return assign.reuse_source.get() orelse assign.closure;
 }
 
 /// What a procedure body contains, recorded by whoever emitted its statements.
@@ -1999,10 +2018,6 @@ pub const LirProcSpec = struct {
     /// and emission policy; equal revisions across separate lowers prove nothing.
     native_code_revision: u64 = 0,
     args: LocalSpan,
-    /// Producer-authored provenance for a function normalized from an
-    /// iterator pipeline. Dev-only structural fusion consumes this bit; it
-    /// must never infer the scope from symbols or LIR body shape.
-    iterator_fusion_scope: bool = false,
     /// Hidden erased-callable ownership input. Every erased-callable ABI proc
     /// records its final argument here, regardless of whether its result can
     /// reuse the allocation. Its local has erased-callable layout so ARC always
@@ -2067,11 +2082,9 @@ pub const LirProcSpec = struct {
     exported: bool = false,
     /// Set by `.boxy` lowering on a worker another module's object may call:
     /// an exported worker of a module unit, or a program's worker of the
-    /// kinds a module unit exports. A call from any emission unit may demand
-    /// its outcome-restitution variant (design.md "Outcome-Conditioned
-    /// Argument Restitution", published outcome variants), and an exported
-    /// one's object always emits and exports that variant.
-    outcome_publisher: bool = false,
+    /// kinds a module unit exports. ARC selects the same cross-unit base and
+    /// outcome conventions whether or not the worker has a linker export.
+    module_worker: bool = false,
     /// Exact self-tail sites produced by LIR construction, consumed by TRMC/TCE.
     tail_calls: OptionalTailCalls = .none,
     /// Set by the tail-drive pass on an erased-callable procedure with an
@@ -2095,6 +2108,12 @@ pub const LirProcSpec = struct {
     /// being replaced, so a backend that passes arguments that way gives
     /// every member of a group one storage contract for them.
     tail_group: collections.OptionalId(TailGroupId) = .none,
+    /// Whether this procedure takes a tail carry (`takesTailCarry`). ARC sets
+    /// it on dynamic-parameter members of a group that relocates storage.
+    /// Wholly forwarding groups need no owner to pass or release. A body-less
+    /// `external` proc gets the value its object published, because the
+    /// group is a fact of bodies only the defining unit holds.
+    tail_carry: bool = false,
     /// What the body contains, for pass admission.
     shapes: ProcShapes = .{},
     /// Explicit native-stack probing requirement for this proc.
@@ -2158,6 +2177,15 @@ pub const LirProcSpec = struct {
     /// calls, and an erased-callable one reads the cell from its invocation.
     pub fn takesPendingCell(self: LirProcSpec) bool {
         return self.abi == .roc and self.may_leave_pending;
+    }
+
+    /// Whether this procedure takes a tail carry: a hidden parameter after
+    /// its arguments and dynamic result holding the storage a frame-replacing
+    /// call moved its dynamic arguments into, because their bytes lived in
+    /// the frame it replaced. The procedure releases its carry when it
+    /// returns, or transfers it on a `transfer` edge. Ordinary callers pass null.
+    pub fn takesTailCarry(self: LirProcSpec) bool {
+        return self.abi == .roc and self.tail_carry;
     }
 };
 

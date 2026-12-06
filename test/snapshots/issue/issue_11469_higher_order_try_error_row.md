@@ -144,7 +144,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 301)
+								(e-call (constraint-fn-var 300)
 									(e-lookup-local
 										(p-assign (ident "execute")))
 									(e-string
@@ -173,7 +173,7 @@ NO CHANGE
 															(args
 																(e-lookup-local
 																	(p-assign (ident "#err")))))))))))))))
-				(e-call (constraint-fn-var 339)
+				(e-call (constraint-fn-var 318)
 					(e-lookup-local
 						(p-assign (ident "operation")))
 					(e-empty_record)))))
@@ -182,7 +182,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "execute")))
-			(e-call (constraint-fn-var 410)
+			(e-call (constraint-fn-var 355)
 				(e-lookup-local
 					(p-assign (ident "transaction")))
 				(e-lookup-local
@@ -200,7 +200,7 @@ NO CHANGE
 								(e-match
 									(match
 										(cond
-											(e-call (constraint-fn-var 370)
+											(e-call (constraint-fn-var 334)
 												(e-lookup-local
 													(p-assign (ident "execute")))
 												(e-string
@@ -232,7 +232,7 @@ NO CHANGE
 									(e-empty_record)))))))))
 	(d-let
 		(p-assign (ident "main"))
-		(e-call (constraint-fn-var 442)
+		(e-call (constraint-fn-var 376)
 			(e-lookup-local
 				(p-assign (ident "save")))
 			(e-lambda
@@ -246,7 +246,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "execute")))
-			(e-call (constraint-fn-var 465)
+			(e-call (constraint-fn-var 389)
 				(e-lookup-local
 					(p-assign (ident "transaction")))
 				(e-lookup-local
@@ -258,7 +258,7 @@ NO CHANGE
 						(args
 							(p-record-destructure
 								(destructs)))
-						(e-call (constraint-fn-var 464)
+						(e-call (constraint-fn-var 388)
 							(e-lookup-local
 								(p-assign (ident "execute")))
 							(e-string
@@ -268,13 +268,13 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "(a -> Try(ok, err)), ({} -> Try(ok, b)) -> Try(ok, [BeginFailed(err), ..b]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
-		(patt (type "(a -> Try(ok, err)) -> Try({}, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
-		(patt (type "Try({}, [BeginFailed([])])"))
+		(patt (type "(a -> Try(_ok, err)), ({} -> Try(ok, b)) -> Try(ok, [BeginFailed(err), ..b]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
+		(patt (type "(a -> Try(_ok, err)) -> Try({}, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
+		(patt (type "Try({}, [BeginFailed(err), ..err])"))
 		(patt (type "(a -> Try(ok, err)) -> Try(ok, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]")))
 	(expressions
-		(expr (type "(a -> Try(ok, err)), ({} -> Try(ok, b)) -> Try(ok, [BeginFailed(err), ..b]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
-		(expr (type "(a -> Try(ok, err)) -> Try({}, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
-		(expr (type "Try({}, [BeginFailed([])])"))
+		(expr (type "(a -> Try(_ok, err)), ({} -> Try(ok, b)) -> Try(ok, [BeginFailed(err), ..b]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
+		(expr (type "(a -> Try(_ok, err)) -> Try({}, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))
+		(expr (type "Try({}, [BeginFailed(err), ..err])"))
 		(expr (type "(a -> Try(ok, err)) -> Try(ok, [BeginFailed(err), ..err]) where [a.from_quote : Str -> Try(a, [BadQuotedBytes(Str)])]"))))
 ~~~

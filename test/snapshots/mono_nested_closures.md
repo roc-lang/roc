@@ -94,7 +94,7 @@ EndOfFile,
 						(p-assign (ident "z")))
 					(e-dispatch-call (method "plus") (constraint-fn-var 235)
 						(receiver
-							(e-dispatch-call (method "plus") (constraint-fn-var 233)
+							(e-dispatch-call (method "plus") (constraint-fn-var 234)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "x"))))
@@ -106,13 +106,13 @@ EndOfFile,
 								(p-assign (ident "z")))))))))
 	(d-let
 		(p-assign (ident "add_five"))
-		(e-call (constraint-fn-var 237)
+		(e-call (constraint-fn-var 236)
 			(e-lookup-local
 				(p-assign (ident "make_adder")))
 			(e-num (value "5"))))
 	(d-let
 		(p-assign (ident "result"))
-		(e-call (constraint-fn-var 238)
+		(e-call (constraint-fn-var 237)
 			(e-lookup-local
 				(p-assign (ident "add_five")))
 			(e-num (value "3")))))

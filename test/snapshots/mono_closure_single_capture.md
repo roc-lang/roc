@@ -85,7 +85,7 @@ EndOfFile,
 						(e-lambda
 							(args
 								(p-assign (ident "y")))
-							(e-dispatch-call (method "plus") (constraint-fn-var 229)
+							(e-dispatch-call (method "plus") (constraint-fn-var 230)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "x"))))
@@ -98,7 +98,7 @@ EndOfFile,
 					(e-num (value "10"))))))
 	(d-let
 		(p-assign (ident "result"))
-		(e-call (constraint-fn-var 245)
+		(e-call (constraint-fn-var 240)
 			(e-lookup-local
 				(p-assign (ident "func")))
 			(e-num (value "42")))))

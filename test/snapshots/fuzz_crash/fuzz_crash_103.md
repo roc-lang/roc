@@ -173,17 +173,17 @@ main! = |_| {
 					(p-assign (ident "thunk"))
 					(e-lambda
 						(args)
-						(e-call (constraint-fn-var 265)
+						(e-call (constraint-fn-var 263)
 							(e-lookup-local
 								(p-assign (ident "echo!")))
 							(e-string
 								(e-literal (string ""))))))
 				(s-expr
-					(e-call (constraint-fn-var 266)
+					(e-call (constraint-fn-var 264)
 						(e-lookup-local
 							(p-assign (ident "thunk")))))
 				(s-expr
-					(e-call (constraint-fn-var 271)
+					(e-call (constraint-fn-var 268)
 						(e-lookup-local
 							(p-assign (ident "topThunk")))))
 				(e-tuple

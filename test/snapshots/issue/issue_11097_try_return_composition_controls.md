@@ -281,7 +281,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 563)
+								(e-call (constraint-fn-var 558)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -313,7 +313,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 592)
+								(e-call (constraint-fn-var 569)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -354,7 +354,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 647)
+								(e-call (constraint-fn-var 599)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -388,7 +388,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 677)
+								(e-call (constraint-fn-var 609)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -431,7 +431,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 736)
+								(e-call (constraint-fn-var 640)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -465,7 +465,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 766)
+								(e-call (constraint-fn-var 651)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -507,7 +507,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 821)
+								(e-call (constraint-fn-var 680)
 									(e-lookup-local
 										(p-assign (ident "first")))
 									(e-string
@@ -539,7 +539,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 853)
+								(e-call (constraint-fn-var 693)
 									(e-lookup-local
 										(p-assign (ident "second")))
 									(e-string
@@ -582,7 +582,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 909)
+								(e-call (constraint-fn-var 727)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -614,9 +614,9 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-dispatch-call (method "map_err") (constraint-fn-var 941)
+								(e-dispatch-call (method "map_err") (constraint-fn-var 740)
 									(receiver
-										(e-call (constraint-fn-var 938)
+										(e-call (constraint-fn-var 739)
 											(e-lookup-local
 												(p-assign (ident "save")))
 											(e-string
@@ -665,7 +665,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 1012)
+								(e-call (constraint-fn-var 779)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -697,7 +697,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 1041)
+								(e-call (constraint-fn-var 790)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-string
@@ -748,17 +748,17 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "(c -> Try(ok, err)) -> Try({}, err) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(patt (type "(c -> Try(ok, err)) -> Try({}, [WrappedA(err), WrappedB(err)]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(patt (type "(c -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(patt (type "(c -> Try(ok, err)), (d -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)]), d.from_quote : Str -> Try(d, [BadQuotedBytes(Str)])]"))
-		(patt (type "(c -> Try(ok, a)) -> Try({}, [PersistFailed(a), ..a]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(patt (type "(c -> Try(_ok, err)) -> Try({}, err) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(patt (type "(c -> Try(_ok, err)) -> Try({}, [WrappedA(err), WrappedB(err)]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(patt (type "(c -> Try(_ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(patt (type "(c -> Try(_ok, err)), (d -> Try(_f, g)) -> Try({}, [PersistFailed(g), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)]), d.from_quote : Str -> Try(d, [BadQuotedBytes(Str)])]"))
+		(patt (type "(c -> Try(_ok, a)) -> Try({}, [PersistFailed(a), ..a]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
 		(patt (type "(Str -> Try({}, e)) -> Try({}, [PersistFailed(e), ..e])")))
 	(expressions
-		(expr (type "(c -> Try(ok, err)) -> Try({}, err) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(expr (type "(c -> Try(ok, err)) -> Try({}, [WrappedA(err), WrappedB(err)]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(expr (type "(c -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
-		(expr (type "(c -> Try(ok, err)), (d -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)]), d.from_quote : Str -> Try(d, [BadQuotedBytes(Str)])]"))
-		(expr (type "(c -> Try(ok, a)) -> Try({}, [PersistFailed(a), ..a]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(expr (type "(c -> Try(_ok, err)) -> Try({}, err) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(expr (type "(c -> Try(_ok, err)) -> Try({}, [WrappedA(err), WrappedB(err)]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(expr (type "(c -> Try(_ok, err)) -> Try({}, [PersistFailed(err), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
+		(expr (type "(c -> Try(_ok, err)), (d -> Try(_f, g)) -> Try({}, [PersistFailed(g), ..err]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)]), d.from_quote : Str -> Try(d, [BadQuotedBytes(Str)])]"))
+		(expr (type "(c -> Try(_ok, a)) -> Try({}, [PersistFailed(a), ..a]) where [c.from_quote : Str -> Try(c, [BadQuotedBytes(Str)])]"))
 		(expr (type "(Str -> Try({}, e)) -> Try({}, [PersistFailed(e), ..e])"))))
 ~~~

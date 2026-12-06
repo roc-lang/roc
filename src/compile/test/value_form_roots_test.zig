@@ -63,6 +63,9 @@ const corpus_imports = [_]SourceFile{
     \\point : { x : I32, y : I32 }
     \\point = { x: -3, y: 9 }
     },
+    .{ .path = "embedded.bin", .source = "\x00\x01\x02\xfe\xff bytes a file import embeds, long enough that no target holds them inline" },
+    .{ .path = "empty.bin", .source = "" },
+    .{ .path = "embedded.txt", .source = "text a file import embeds, long enough that no target holds it inline" },
 };
 
 /// Every kind of value-form root: each builtin number type at its extremes,
@@ -70,7 +73,8 @@ const corpus_imports = [_]SourceFile{
 /// lists of numbers, strings, records, tuples, tags and zero-sized values,
 /// records, tuples, single-tag, enum-like and payload unions, `Try`,
 /// nominal tags and records, a recursive nominal, repeated equal long
-/// literals, and a local binding a kept root reads. Each kind also reads
+/// literals, files imported as bytes (one of them empty) and as a string,
+/// and a local binding a kept root reads. Each kind also reads
 /// other constants of its own module and of an imported one: bare, ahead of
 /// their definitions, through a chain of such reads, and as items of packed
 /// and unpacked lists, fields, payloads, and nominal backings. The lists
@@ -80,6 +84,9 @@ const corpus =
     \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
     \\import pf.Echo
     \\import Consts
+    \\import "embedded.bin" as embedded_bytes : List(U8)
+    \\import "empty.bin" as empty_bytes : List(U8)
+    \\import "embedded.txt" as embedded_text : Str
     \\
     \\Color := [Red, Green, Blue(U8)]
     \\Point := { x : I32, y : I32 }
@@ -140,6 +147,12 @@ const corpus =
     \\singles = [0.1, 0.2]
     \\decs : List(Dec)
     \\decs = [1.5, -2.25]
+    \\long_fraction_f64 : F64
+    \\long_fraction_f64 = 0.12345678901234567890123
+    \\long_fractions : List(F32)
+    \\long_fractions = [0.0024237840729631533, -1.0000000000000000001, 0.5]
+    \\long_fraction_products : List({ id : U64, weight : F32 })
+    \\long_fraction_products = [{ id: 1, weight: 0.0024237840729631533 }, { id: 2, weight: 0.25 }]
     \\strings = ["a", "a string long enough that no target holds it inline", "a string long enough that no target holds it inline"]
     \\shared_lists : List(List(U8))
     \\shared_lists = [[1, 2, 3], [1, 2, 3], [4]]
@@ -236,6 +249,8 @@ const corpus =
     \\imported_reading = { limit: Consts.limit, names: Consts.names }
     \\imported_alias : List(Str)
     \\imported_alias = Consts.names
+    \\embedded_reading : { raw : List(U8), none : List(U8), text : Str }
+    \\embedded_reading = { raw: embedded_bytes, none: empty_bytes, text: embedded_text }
     \\
     \\parse : List(U8) -> Try({ x : U8, y : U8 }, [Empty, Long])
     \\parse = |input| {
@@ -471,8 +486,12 @@ fn expectSameType(left: *const Artifact, left_type: ConstStore.ConstTypeId, righ
     defer left_store.deinit();
     var right_store = ConstStore.ConstTypeStore.init(allocator);
     defer right_store.deinit();
-    const left_id = try left_store.cloneTypeFromTranslated(&left.const_store.type_store, &left.canonical_names, &names, left_type);
-    const right_id = try right_store.cloneTypeFromTranslated(&right.const_store.type_store, &right.canonical_names, &names, right_type);
+    var left_translation = ConstStore.ConstTypeStore.Translation.init(allocator);
+    defer left_translation.deinit();
+    var right_translation = ConstStore.ConstTypeStore.Translation.init(allocator);
+    defer right_translation.deinit();
+    const left_id = try left_store.cloneTypeFromTranslated(&left.const_store.type_store, &left.canonical_names, &names, &left_translation, left_type);
+    const right_id = try right_store.cloneTypeFromTranslated(&right.const_store.type_store, &right.canonical_names, &names, &right_translation, right_type);
     try std.testing.expectEqual(left_id, right_id);
     try std.testing.expectEqualDeep(left_store.types.items(), right_store.types.items());
     try std.testing.expectEqualDeep(left_store.named_pool.items(), right_store.named_pool.items());
@@ -518,12 +537,20 @@ fn expectWriterMatchesEvaluator(strategy: base.SpecializationStrategy) WriterMat
     // One source checked twice: the roots line up by id.
     try std.testing.expectEqual(left_roots.len, right_roots.len);
     var constants: usize = 0;
+    var polymorphic: usize = 0;
     var hoisted: usize = 0;
     var readers: usize = 0;
     for (left_roots, right_roots) |left_root, right_root| {
         try std.testing.expectEqual(left_root.kind, right_root.kind);
         try std.testing.expectEqual(left_root.completion, right_root.completion);
-        // Every top-level constant of the corpus is in value form.
+        // A polymorphic constant's own root is never evaluated: each of its
+        // instances is (design.md "Polymorphic Constants").
+        if (right.compile_time_roots.canonicalInstance(right_root.id) != null) {
+            polymorphic += 1;
+            if (right_root.reads_constants) readers += 1;
+            continue;
+        }
+        // Every other top-level constant of the corpus is in value form.
         if (rootName(right, right_root)) |name| if (right_root.completion != .write_value) {
             std.debug.print("corpus constant {s} is not in value form\n", .{name});
             return error.CorpusConstantNotValueForm;
@@ -558,12 +585,14 @@ fn expectWriterMatchesEvaluator(strategy: base.SpecializationStrategy) WriterMat
             return err;
         };
     }
-    try std.testing.expectEqual(@as(usize, 76), constants);
+    try std.testing.expectEqual(@as(usize, 83), constants + polymorphic);
     // `base` and `read_base` in `measure`, which the root computing `total`
     // reads.
     try std.testing.expectEqual(@as(usize, 2), hoisted);
-    // The 21 top-level constants and `read_base` that read other constants.
-    try std.testing.expectEqual(@as(usize, 22), readers);
+    // The top-level constants and `read_base` that read other constants in
+    // value form: 22 and `read_base`, but for the three that read a
+    // polymorphic constant, whose instance is evaluated.
+    try std.testing.expectEqual(@as(usize, 20), readers);
     if (written.rootsCompletedDirectly() < constants + hoisted) {
         std.debug.print("{d} roots were completed directly, fewer than {d}\n", .{ written.rootsCompletedDirectly(), constants + hoisted });
         return error.TooFewRootsCompletedDirectly;
@@ -652,6 +681,83 @@ test "a literal at a custom type, interpolation, an update, an optional field, a
         seen += 1;
     }
     try std.testing.expectEqual(@as(usize, 18), seen);
+}
+
+test "a value-form literal's image holds the module's literal bytes" {
+    if (is_freestanding) return error.SkipZigTest;
+    const embedded = "bytes a file import embeds, long enough that no target holds them inline";
+    const long_text = "a string long enough that no target holds it inline";
+    var checked = try checkApp(std.testing.allocator,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\import "embedded.bin" as embedded_bytes : List(U8)
+        \\long_text = "a string long enough that no target holds it inline"
+        \\main! = |_args| {
+        \\    Echo.line!(Str.inspect(List.len(embedded_bytes)))
+        \\    Echo.line!(long_text)
+        \\    Ok({})
+        \\}
+    , &.{.{ .path = "embedded.bin", .source = embedded }}, .boxy, .write);
+    defer checked.deinit();
+    try checked.expectErrors(false);
+    const app = checked.app();
+    var seen: usize = 0;
+    for (app.compile_time_roots.roots.items()) |root| {
+        const name = rootName(app, root) orelse continue;
+        try std.testing.expectEqual(check.CheckedArtifact.CompileTimeRootCompletion.write_value, root.completion);
+        // A value-form root is data alone, stored as its image (design.md
+        // "Stored Images"), whose allocation holds the literal's bytes.
+        const image = app.const_store.image(app.const_store.imageOf(root.payload.const_node) orelse return error.TestUnexpectedResult);
+        if (std.mem.eql(u8, name, "long_text")) {
+            try std.testing.expectEqualStrings(long_text, image.strAt(0));
+            try std.testing.expectEqual(@as(usize, 0), image.files.len);
+        } else {
+            // `RocList`'s 64-bit words: bytes, length, capacity.
+            const start = std.mem.readInt(u64, image.bytes[0..8], .little);
+            const len = std.mem.readInt(u64, image.bytes[8..16], .little);
+            try std.testing.expectEqualStrings(embedded, image.bytes[@intCast(start)..][0..@intCast(len)]);
+            try std.testing.expectEqual(base.SourceDigest.of(embedded), image.fileAt(@intCast(start), @intCast(len)).?);
+        }
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "constants of one type that one writer stores share one stored type" {
+    if (is_freestanding) return error.SkipZigTest;
+    var checked = try checkApp(std.testing.allocator,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\import pf.Echo
+        \\first : { name : Str, sizes : List(U64) }
+        \\first = { name: "a", sizes: [1, 2] }
+        \\second : { name : Str, sizes : List(U64) }
+        \\second = { name: "b", sizes: [3] }
+        \\other : List(Str)
+        \\other = ["c"]
+        \\main! = |_args| {
+        \\    Echo.line!(Str.inspect(first))
+        \\    Echo.line!(Str.inspect(second))
+        \\    Echo.line!(Str.inspect(other))
+        \\    Ok({})
+        \\}
+    , &.{}, .boxy, .write);
+    defer checked.deinit();
+    try checked.expectErrors(false);
+    const app = checked.app();
+    var first_type: ?ConstStore.ConstTypeId = null;
+    var second_type: ?ConstStore.ConstTypeId = null;
+    var other_type: ?ConstStore.ConstTypeId = null;
+    for (app.compile_time_roots.roots.items()) |root| {
+        const name = rootName(app, root) orelse continue;
+        const slot = if (std.mem.eql(u8, name, "first")) &first_type else if (std.mem.eql(u8, name, "second")) &second_type else if (std.mem.eql(u8, name, "other")) &other_type else continue;
+        try std.testing.expectEqual(check.CheckedArtifact.CompileTimeRootCompletion.write_value, root.completion);
+        slot.* = try storedRootType(app, root);
+    }
+    // The two records are one type of the writer's program, so the module's
+    // type table holds it once and both constants name that copy.
+    try std.testing.expectEqual(first_type.?, second_type.?);
+    try std.testing.expect(first_type.? != other_type.?);
+    try expectSameType(app, first_type.?, app, second_type.?);
 }
 
 test "a literal checking rejects is evaluated and reported" {

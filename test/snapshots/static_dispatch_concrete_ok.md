@@ -91,7 +91,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "x")))
-			(e-dispatch-call (method "to_i128") (constraint-fn-var 242)
+			(e-dispatch-call (method "to_i128") (constraint-fn-var 243)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -130,7 +130,7 @@ NO CHANGE
 				(p-assign (ident "x")))))
 	(d-let
 		(p-assign (ident "poly_no_dispatch"))
-		(e-call (constraint-fn-var 264)
+		(e-call (constraint-fn-var 256)
 			(e-lookup-local
 				(p-assign (ident "id")))
 			(e-string

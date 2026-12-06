@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const base = @import("base");
+const collections = @import("collections");
 const types_mod = @import("types");
 const can = @import("can");
 
@@ -196,7 +197,6 @@ pub const PolymorphicRecursion = struct {
 pub const HostedUnboxedFunction = struct {
     region: base.Region,
     path: ExtraStringIdx,
-    kind: enum { function, iter, stream },
 };
 
 /// Every function the host provides is effectful, so a hosted declaration
@@ -309,8 +309,9 @@ pub const PolymorphicValueAnnotation = struct {
     name_region: ?base.Region,
     /// The whole annotation, name included.
     region: base.Region,
-    /// The annotated type alone, for the suggested thunk signature.
-    type_region: base.Region,
+    /// The annotated type's text as the suggested thunk's result, without
+    /// each `..` that would be redundant there.
+    thunk_result: ExtraStringIdx,
     /// The annotation's where clause, from the end of its type through the
     /// end of its last clause (the closing `]` is not included), for the
     /// suggested thunk signature.
@@ -763,6 +764,9 @@ pub const TypeMismatch = struct {
     actual_region: base.Region,
     /// Where this type mismatch occurred (for contextual error messages)
     context: Context = .none,
+    /// Provenance for a failed method requirement copied from another definition.
+    /// Only the recorded failure needs it, not each expression's expectation.
+    copied_requirement: ?CopiedRequirement = null,
     /// Exact structural evidence retained by unification so reports can show
     /// a nested mismatch hidden behind the root operands. This is populated
     /// only for contexts that consume it.
@@ -793,6 +797,23 @@ pub const TypeMismatch = struct {
     /// How the report suggests turning the actual value into the expected
     /// builtin `Str`.
     str_conversion: StrConversion = .none,
+    /// Set when the relation failed because a tag row a `match` closed by
+    /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
+    /// report shows that match as the reason the row has only its tags.
+    tag_tail_closing: ?TagTailClosing = null,
+};
+
+/// A `match` that closed an inferred tag row to the tags its branches name.
+pub const TagTailClosing = struct {
+    match_expr: CIR.Expr.Idx,
+    /// The values no branch matches once the row holds a tag no branch
+    /// names, written as a pattern whose `<other>` stands for such a
+    /// tag, when that is why the match closed the row rather than its
+    /// branches naming every tag the row can hold.
+    uncovered_row: ?ExtraStringIdx,
+
+    /// What `uncovered_row` writes for a tag no branch names.
+    pub const other_tag = "<other>";
 };
 
 /// Two requirements of one method on the same type that cannot agree. A type
@@ -899,6 +920,8 @@ pub const GeneralizationNestingTooDeep = struct {
 
 /// A conditional expression was known while checking, so it will always make the same choice.
 pub const ComptimeCondition = struct {
+    /// The checked value whose evaluation must succeed for this warning to stand.
+    expr: CIR.Expr.Idx,
     kind: enum {
         if_condition,
         if_guard,
@@ -909,19 +932,19 @@ pub const ComptimeCondition = struct {
 
 /// The part of a match branch that a redundant or unmatchable pattern problem
 /// is about: either every `|` alternative of the branch, or one alternative.
+/// Zero is the whole branch; an alternative stores its index plus one.
 pub const MatchBranchPart = enum(u32) {
-    whole_branch = std.math.maxInt(u32),
+    whole_branch = 0,
     _,
 
     /// The alternative at this zero-based index within its branch.
     pub fn alternative(index: u32) MatchBranchPart {
-        std.debug.assert(index != std.math.maxInt(u32));
-        return @fromBackingInt(index);
+        return @fromBackingInt(@backingInt(collections.OptionalU32.some(index)));
     }
 
     /// The zero-based alternative index, or null for the whole branch.
     pub fn alternativeIndex(self: MatchBranchPart) ?u32 {
-        return if (self == .whole_branch) null else @backingInt(self);
+        return @as(collections.OptionalU32, @fromBackingInt(@backingInt(self))).get();
     }
 };
 

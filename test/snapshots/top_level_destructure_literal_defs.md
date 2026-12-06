@@ -161,7 +161,7 @@ doubled = twice(base)
 					(p-assign (ident "inner"))))))
 	(d-let
 		(p-assign (ident "doubled"))
-		(e-call (constraint-fn-var 267)
+		(e-call (constraint-fn-var 265)
 			(e-lookup-local
 				(p-assign (ident "twice")))
 			(e-lookup-local

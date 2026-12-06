@@ -108,7 +108,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "x"))
 				(p-assign (ident "y")))
-			(e-dispatch-call (method "times") (constraint-fn-var 239)
+			(e-dispatch-call (method "times") (constraint-fn-var 240)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "x"))))
@@ -137,7 +137,7 @@ NO CHANGE
 					(e-num (value "2"))))))
 	(d-let
 		(p-assign (ident "main!"))
-		(e-call (constraint-fn-var 266)
+		(e-call (constraint-fn-var 261)
 			(e-lookup-local
 				(p-assign (ident "process!")))
 			(e-num (value "42"))))

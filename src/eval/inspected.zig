@@ -71,6 +71,7 @@ pub const Error = Allocator.Error || lir.CheckedPipeline.LowerResourceError || s
     VirtualAllocFailed,
     MprotectFailed,
     VirtualProtectFailed,
+    FlushInstructionCacheFailed,
     InvalidHandle,
     CompilationFailed,
     NoBitcodeModules,
@@ -347,11 +348,8 @@ else
 const EVAL_SHARED_MEMORY_MIN_SIZE: usize = 1024 * 1024 * 1024;
 
 fn configuredSharedMemorySize() usize {
-    if (comptime build_options.shared_memory_size > std.math.maxInt(usize)) {
+    return comptime std.math.cast(usize, build_options.shared_memory_size) orelse
         @compileError("-Dshared-memory-size does not fit in usize for this target");
-    }
-
-    return @intCast(build_options.shared_memory_size);
 }
 
 /// LIR image stored in shared memory, ready for an eval backend to execute.
@@ -649,6 +647,9 @@ pub const ParseOptions = struct {
     /// A Builtin artifact the caller already published and keeps owning.
     pre_published_builtin: ?PrePublishedBuiltin = null,
     problem_reporting: ComptimeProblemReporting = .ignore_comptime_problems,
+    /// Inspect the main module before evaluation replaces its pending
+    /// constant templates with stored values. Imports are still finalized.
+    evaluation_phase: @FieldType(check.CheckedArtifact.PublishInputs, "evaluation_phase") = .immediate,
     /// The strategy whose evaluator completes the compile-time roots of the
     /// program and of every import published with it
     /// (`CompileTimeFinalization.Options.strategy`). The harness's runtime
@@ -1234,7 +1235,7 @@ pub fn devEvalTopLevelExpects(
             .symbol_name = symbol_name,
             .proc = root_proc,
             .arg_layouts = arg_layouts,
-            .ret_layout = lowered.lir_result.store.getProcSpec(root_proc).ret_layout,
+            .ret_layout = lowered.lir_result.store.getProcSpecImmediate(root_proc).ret_layout,
         };
         roots_len += 1;
     }
@@ -1292,12 +1293,11 @@ pub fn finalizedComptimeReplStr(resources: *const ParsedResources) Error![]const
         };
         while (true) {
             switch (resources.checked_artifact.const_store.get(node)) {
-                .str => |str| return resources.checked_artifact.const_store.strBytes(str.bytes),
+                // The root is the inspected `Str`, whose image is its descriptor.
+                .image => |image| return resources.checked_artifact.const_store.image(image).strAt(0),
                 .nominal => |nominal| node = nominal.backing,
                 .boxy_fn,
                 .pending,
-                .zst,
-                .scalar,
                 .list,
                 .box,
                 .tuple,
@@ -1364,6 +1364,10 @@ pub fn parseProgram(
         .strategy = options.strategy,
         .event_callback = options.event_callback,
     };
+    const hoisted_roots: check.CheckedArtifact.HoistedRootSelection = switch (options.roots) {
+        .eval, .inspected, .comptime_repl => .top_level,
+        .published_only => .selected,
+    };
     const import_artifacts = try publishImportArtifacts(
         allocator,
         options.io,
@@ -1372,6 +1376,7 @@ pub fn parseProgram(
         checked.extra_modules,
         &builtin_module_owned_by_artifact,
         pre_published_builtin,
+        hoisted_roots,
         options.problem_reporting,
         &import_ctfe_options,
     );
@@ -1403,7 +1408,7 @@ pub fn parseProgram(
             const root_name = evalRootName(source_kind, false);
             const root_def_idx = main_checked.can.explicitRootDefByName(root_name) orelse base.invariant("eval helper invariant violated: compile-time REPL root `{s}` was not found", .{root_name});
             const root_def = main_checked.module_env.store.getDef(root_def_idx);
-            if (main_checked.module_env.store.getExpr(root_def.expr) != .e_runtime_error) {
+            if (main_checked.module_env.store.exprKind(root_def.expr) != .e_runtime_error) {
                 const body_expr = main_checked.checker.compileTimeExecutableRootBody(root_def_idx) orelse base.invariant("eval helper invariant violated: compile-time REPL root body was not recorded", .{});
                 explicit_root_storage[0] = .{
                     .kind = .repl_expr,
@@ -1423,15 +1428,15 @@ pub fn parseProgram(
         0,
         .{
             .module_env_storage = .{ .checked_source = main_checked.module_env },
+            // Builtin is the first import, borrowed or published first.
+            .builtin_artifact = .{ .imported = publish_imports[0].key.digest() },
             .io = options.io,
             .imports = publish_imports,
             .available_artifacts = available_artifacts,
             .explicit_roots = explicit_roots,
-            .hoisted_roots = switch (options.roots) {
-                .eval, .inspected, .comptime_repl => .top_level,
-                .published_only => .selected,
-            },
+            .hoisted_roots = hoisted_roots,
             .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(&ctfe_options),
+            .evaluation_phase = options.evaluation_phase,
             .problem_store = switch (options.problem_reporting) {
                 .ignore_comptime_problems => null,
                 .report_comptime_problems => &main_checked.checker.problems,
@@ -1760,8 +1765,8 @@ fn zeroArgRootInvariant(message: []const u8) noreturn {
 
 fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRootBody {
     const def = module_env.store.getDef(def_idx);
-    const lambda_idx = switch (module_env.store.getExpr(def.expr)) {
-        .e_closure => |closure| closure.lambda_idx,
+    const lambda_idx = switch (module_env.store.exprKind(def.expr)) {
+        .e_closure => module_env.store.exprView(def.expr).e_closure.get(.lambda_idx),
         .e_lambda => def.expr,
         .e_num,
         .e_frac_f32,
@@ -1822,8 +1827,8 @@ fn zeroArgRootBody(module_env: *const ModuleEnv, def_idx: CIR.Def.Idx) ZeroArgRo
         => zeroArgRootInvariant("compile-time REPL root was not a lambda"),
         .e_deferred_import_ref => base.invariant("compiler invariant violated: deferred import reference reached a stage that runs after import resolution", .{}),
     };
-    const lambda = switch (module_env.store.getExpr(lambda_idx)) {
-        .e_lambda => |lambda| lambda,
+    const lambda = switch (module_env.store.exprKind(lambda_idx)) {
+        .e_lambda => module_env.store.exprView(lambda_idx).e_lambda.decode(),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -1898,6 +1903,7 @@ fn publishImportArtifacts(
     extra_modules: []CheckedModule,
     builtin_module_owned_by_artifact: *bool,
     pre_published_builtin: ?PrePublishedBuiltin,
+    hoisted_roots: check.CheckedArtifact.HoistedRootSelection,
     problem_reporting: ComptimeProblemReporting,
     ctfe_options: *const CompileTimeFinalization.Options,
 ) Error![]check.CheckedArtifact.CheckedModuleArtifact {
@@ -1930,6 +1936,7 @@ fn publishImportArtifacts(
             1,
             .{
                 .module_env_storage = .{ .static_builtin = builtin_module.?.env },
+                .builtin_artifact = .this_module,
                 .hoisted_roots = .none,
                 .io = io,
                 .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(ctfe_options),
@@ -1972,10 +1979,12 @@ fn publishImportArtifacts(
                 module_idx,
                 .{
                     .module_env_storage = .{ .checked_source = extra_modules[extra_i].module_env },
+                    // Builtin is published or borrowed before any other module.
+                    .builtin_artifact = .{ .imported = published_keys.items[0].key.digest() },
                     .io = io,
                     .imports = published_keys.items,
                     .available_artifacts = available_artifacts,
-                    .hoisted_roots = .none,
+                    .hoisted_roots = hoisted_roots,
                     .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(ctfe_options),
                     .problem_store = switch (problem_reporting) {
                         .ignore_comptime_problems => null,

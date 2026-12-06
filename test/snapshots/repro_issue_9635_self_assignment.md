@@ -91,7 +91,7 @@ main! = |_args| Ok({})
 					(p-assign (ident "total"))
 					(e-dispatch-call (method "plus") (constraint-fn-var 251)
 						(receiver
-							(e-dispatch-call (method "plus") (constraint-fn-var 249)
+							(e-dispatch-call (method "plus") (constraint-fn-var 250)
 								(receiver
 									(e-lookup-local
 										(p-assign (ident "base"))))

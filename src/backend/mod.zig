@@ -10,6 +10,7 @@ const invariant = @import("base").invariant;
 const roc_target = @import("roc_target");
 
 pub const dev = @import("dev/mod.zig");
+const abiOf = dev.isa.abiOf;
 pub const wasm = @import("wasm/mod.zig");
 
 comptime {
@@ -235,7 +236,7 @@ test "issue 10993: erased callable ABI writes exactly ret_size bytes through the
 
     for (cases) |case| {
         const compiled = codegen.proc_registry.get(@backingInt(case.proc_id)) orelse return error.TestUnexpectedResult;
-        const callable: builtins.erased_callable.ErasedCallableFn = @ptrCast(@alignCast(executable.codePtr() + compiled.code_start));
+        const callable: builtins.erased_callable.ErasedCallableFn = @ptrCast(@alignCast(executable.codePtr() + (compiled.code_start.get() orelse return error.TestUnexpectedResult)));
 
         // Sentinel bytes on both sides of the result slot; the callee owns
         // only ret_buf[8 .. 8 + expected.len].
@@ -276,7 +277,7 @@ test "x86_64 Windows hosted U128 return stores all 16 bytes from XMM0" {
         .hosted = .some(.{ .symbol = symbol, .dispatch_index = 0 }),
     }, .none);
 
-    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(.x64win);
+    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(abiOf(.x64win));
     var codegen = try WinCodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer codegen.deinit();
     codegen.generation_mode = .object_file;
@@ -332,7 +333,7 @@ test "x86_64 Windows U128 entrypoint return loads all 16 bytes into XMM0" {
         .ret_layout = .u128,
     }, .none);
 
-    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(.x64win);
+    const WinCodeGen = dev.LirCodeGenMod.LirCodeGen(abiOf(.x64win));
     var codegen = try WinCodeGen.init(allocator, &store, &layout_store, .{}, .default);
     defer codegen.deinit();
     codegen.generation_mode = .object_file;

@@ -44,7 +44,6 @@ pub fn List(comptime T: type, comptime list_name: []const u8) type {
         /// A list that takes ownership of `backing`'s allocation.
         pub fn fromArrayList(backing: std.ArrayList(T)) Self {
             if (backing.capacity == 0) return .empty;
-            std.debug.assert(backing.capacity <= std.math.maxInt(u32));
             return .{ .__guarded_backing = .{
                 .ptr = backing.items.ptr,
                 .length = @intCast(backing.items.len),
@@ -121,6 +120,13 @@ pub fn List(comptime T: type, comptime list_name: []const u8) type {
             const old = self.moveStateBeforeGrowth();
             try self.__guarded_backing.appendNTimes(allocator, value, n);
             self.bumpIfMoved(old);
+        }
+
+        /// Extend the list by `count` rows within its reserved capacity,
+        /// leaving them for the caller to write before anything reads them.
+        pub fn addManyUninitializedAssumeCapacity(self: *Self, count: usize) void {
+            std.debug.assert(self.__guarded_backing.capacity - self.__guarded_backing.length >= count);
+            self.__guarded_backing.length += @intCast(count);
         }
 
         pub fn appendSliceAssumeCapacity(self: *Self, values: []const T) void {

@@ -88,7 +88,7 @@ test3 = "" |> (|s| if (s.is_empty()) "empty" else "not empty")
 			(e-lambda
 				(args
 					(p-assign (ident "x")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 240)
+				(e-dispatch-call (method "plus") (constraint-fn-var 241)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))
@@ -107,7 +107,7 @@ test3 = "" |> (|s| if (s.is_empty()) "empty" else "not empty")
 				(e-literal (string "hello")))))
 	(d-let
 		(p-assign (ident "test3"))
-		(e-call (constraint-fn-var 247)
+		(e-call (constraint-fn-var 245)
 			(e-lambda
 				(args
 					(p-assign (ident "s")))

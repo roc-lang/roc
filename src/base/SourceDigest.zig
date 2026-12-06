@@ -18,8 +18,21 @@
 //! birthday collision.
 
 const std = @import("std");
+const byte_encoding = @import("byte_encoding.zig");
 
 const SourceDigest = @This();
+
+/// An unchanged whole file embedded in a self-contained block. The range
+/// names the payload, not its descriptor or static reference-count header.
+pub const Range = extern struct {
+    offset: u32,
+    len: u32,
+    digest: [32]u8,
+
+    pub fn orderOffset(offset: u32, entry: Range) std.math.Order {
+        return std.math.order(offset, entry.offset);
+    }
+};
 
 bytes: [32]u8,
 
@@ -31,9 +44,9 @@ pub fn of(source: []const u8) SourceDigest {
     return digest;
 }
 
-/// Whether two digests name the same bytes: a single 256-bit compare.
+/// Whether two digests name the same bytes.
 pub fn eql(a: SourceDigest, b: SourceDigest) bool {
-    return @as(u256, @bitCast(a.bytes)) == @as(u256, @bitCast(b.bytes));
+    return byte_encoding.digestsEql(&a.bytes, &b.bytes);
 }
 
 test "a source digest is the BLAKE3-256 of the bytes" {

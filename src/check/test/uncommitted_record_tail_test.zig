@@ -415,6 +415,9 @@ test "a field-use row still lifts at a call" {
 
 // Value bindings share one type
 
+// A record literal's uncommitted tail is no open row, so a polymorphic
+// constant keeps it weak and its uses share one lift (design.md "Polymorphic
+// Constants"): the accepted side here, the rejected side below.
 test "a value binding's uses share its lift" {
     try expectOk(counter ++
         \\shared = { count: 1.U64 }
@@ -700,4 +703,25 @@ test "a plain record with a field the nominal lacks carries no plain-row refusal
         \\r = { x: 1, y: 2 }
         \\n = take(r)
     );
+}
+
+test "a returned callback's tag pattern parameter lifts into its nominal type in an importer" {
+    var wrap = try TestEnv.init("Wrap",
+        \\Wrap := [W].{
+        \\    mk = |_n| |W, s| s
+        \\}
+    );
+    defer wrap.deinit();
+    try wrap.assertNoErrors();
+
+    var main = try TestEnv.initWithImport("Main",
+        \\import Wrap
+        \\
+        \\Main := [].{
+        \\    five : U64
+        \\    five = Wrap.mk(1)(Wrap.W, 5)
+        \\}
+    , "Wrap", &wrap);
+    defer main.deinit();
+    try main.assertNoErrors();
 }

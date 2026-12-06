@@ -103,10 +103,14 @@ const TestEnv = struct {
             .unify_scratch = &self.scratch,
             .occurs_scratch = &self.occurs_scratch,
         };
-        return try unify_mod.unify(&env, a, b, .{ .actual_region = base.Region.zero() });
+        return try unify_mod.unify(&env, a, b, &.{ .actual_region = base.Region.zero() }, .mismatch);
     }
 
     fn unifyWithOptions(self: *Self, a: Var, b: Var, opts: unify_mod.Options) std.mem.Allocator.Error!Result {
+        return self.unifyRepeatedLabelRows(a, b, opts, .mismatch);
+    }
+
+    fn unifyRepeatedLabelRows(self: *Self, a: Var, b: Var, opts: unify_mod.Options, repeated_label_rows: unify_mod.RepeatedLabelRows) std.mem.Allocator.Error!Result {
         const env = unify_mod.Env{
             .ident_store = self.module_env.getIdentStoreConst(),
             .self_module_identity = self.module_env.selfModuleIdentity(),
@@ -119,7 +123,7 @@ const TestEnv = struct {
         };
         var region_opts = opts;
         region_opts.actual_region = base.Region.zero();
-        return try unify_mod.unify(&env, a, b, region_opts);
+        return try unify_mod.unify(&env, a, b, &region_opts, repeated_label_rows);
     }
 
     /// Helper to call the write-no-report unify variant from TestEnv.
@@ -134,7 +138,7 @@ const TestEnv = struct {
             .unify_scratch = &self.scratch,
             .occurs_scratch = &self.occurs_scratch,
         };
-        return try unify_mod.unify(&env, a, b, .{ .on_mismatch = .write_no_report });
+        return try unify_mod.unify(&env, a, b, &.{ .on_mismatch = .write_no_report }, .mismatch);
     }
 
     fn unifyExact(self: *Self, a: Var, b: Var) std.mem.Allocator.Error!Result {
@@ -148,10 +152,10 @@ const TestEnv = struct {
             .unify_scratch = &self.scratch,
             .occurs_scratch = &self.occurs_scratch,
         };
-        return try unify_mod.unify(&env, a, b, .{
+        return try unify_mod.unify(&env, a, b, &.{
             .on_mismatch = .write_no_report,
             .row_width_relation = .exact,
-        });
+        }, .mismatch);
     }
 
     const Error = error{ VarIsNotRoot, IsNotRecord, IsNotTagUnion };
@@ -527,6 +531,123 @@ test "unify - a shared tag is pattern-only only when both rows' tags are" {
     }
 }
 
+test "unify - records whose merged row is the second row's own fields keep that row's range" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const a_info = try env.mkRecordOpen(&.{
+        try env.mkRecordField("x", try store.fresh()),
+        try env.mkRecordField("y", try store.fresh()),
+    });
+    const b_info = try env.mkRecordOpen(&.{
+        try env.mkRecordField("x", try store.fresh()),
+        try env.mkRecordField("y", try store.fresh()),
+    });
+    const a = try store.freshFromContent(a_info.content);
+    const b = try store.freshFromContent(b_info.content);
+    const fields_before = store.record_fields.len();
+
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+
+    const merged = try TestEnv.getRecordOrErr(store.resolveVar(a).desc);
+    try std.testing.expectEqual(b_info.record.fields, merged.fields);
+    try std.testing.expectEqual(fields_before, store.record_fields.len());
+}
+
+test "unify - a record merge whose merged presence matches neither row stores a new row" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const a_field = try env.mkRecordField("x", try store.fresh());
+    const b_field = try env.mkUnknownRecordField("x", try store.fresh(), try store.fresh());
+    const a_info = try env.mkRecordOpen(&.{a_field});
+    const b_info = try env.mkRecordOpen(&.{b_field});
+    const a = try store.freshFromContent(a_info.content);
+    const b = try store.freshFromContent(b_info.content);
+    const fields_before = store.record_fields.len();
+
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+
+    const merged = try TestEnv.getRecordOrErr(store.resolveVar(a).desc);
+    try std.testing.expect(!std.meta.eql(merged.fields, a_info.record.fields));
+    try std.testing.expect(!std.meta.eql(merged.fields, b_info.record.fields));
+    try std.testing.expectEqual(fields_before + 1, store.record_fields.len());
+    // The rows the operands held are as they were.
+    try std.testing.expectEqual(a_field, store.getRecordFieldAt(a_info.record.fields, 0));
+    try std.testing.expectEqual(b_field, store.getRecordFieldAt(b_info.record.fields, 0));
+}
+
+test "unify - tag unions whose merged row is the second row's own tags keep that row's range" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const a_info = try env.mkTagUnionOpen(&.{
+        try env.mkTag("A", &.{try store.fresh()}),
+        try env.mkTag("B", &.{}),
+    });
+    const b_info = try env.mkTagUnionOpen(&.{
+        try env.mkTag("A", &.{try store.fresh()}),
+        try env.mkTag("B", &.{}),
+    });
+    const a = try store.freshFromContent(a_info.content);
+    const b = try store.freshFromContent(b_info.content);
+    const tags_before = store.tags.len();
+
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+
+    const merged = try TestEnv.getTagUnionOrErr(store.resolveVar(a).desc);
+    try std.testing.expectEqual(b_info.tag_union.tags, merged.tags);
+    try std.testing.expectEqual(tags_before, store.tags.len());
+}
+
+test "unify - a merged row equal to the first row's own tags keeps the first row's range" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    // Neither tag has a payload, so the merged tag (the second row's payload,
+    // unmarked because the first row's tag is) is the first row's tag.
+    const a_tag = try env.mkTag("Shared", &.{});
+    var b_tag = try env.mkTag("Shared", &.{});
+    b_tag.pattern_only = true;
+    const a_info = try env.mkTagUnionOpen(&.{a_tag});
+    const b_info = try env.mkTagUnionOpen(&.{b_tag});
+    const a = try store.freshFromContent(a_info.content);
+    const b = try store.freshFromContent(b_info.content);
+    const tags_before = store.tags.len();
+
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+
+    const merged = try TestEnv.getTagUnionOrErr(store.resolveVar(a).desc);
+    try std.testing.expectEqual(a_info.tag_union.tags, merged.tags);
+    try std.testing.expectEqual(tags_before, store.tags.len());
+    try std.testing.expect(!try rowTagPatternOnly(&env, a, "Shared"));
+    try std.testing.expect(store.getTagAt(b_info.tag_union.tags, 0).pattern_only);
+}
+
+test "unify - a shared tag that stops being pattern-only is stored in a new row, leaving the marked one as it was" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    // Distinct payload variables keep the merged tag, which takes the
+    // second row's payload, from equaling the first row's tag.
+    const a_tag = try env.mkTag("Shared", &.{try store.fresh()});
+    var b_tag = try env.mkTag("Shared", &.{try store.fresh()});
+    b_tag.pattern_only = true;
+    const a_info = try env.mkTagUnionOpen(&.{a_tag});
+    const b_info = try env.mkTagUnionOpen(&.{b_tag});
+    const a = try store.freshFromContent(a_info.content);
+    const b = try store.freshFromContent(b_info.content);
+    const tags_before = store.tags.len();
+
+    try std.testing.expectEqual(.unified, try env.unify(a, b));
+
+    const merged = try TestEnv.getTagUnionOrErr(store.resolveVar(a).desc);
+    try std.testing.expect(!std.meta.eql(merged.tags, b_info.tag_union.tags));
+    try std.testing.expectEqual(tags_before + 1, store.tags.len());
+    try std.testing.expect(!try rowTagPatternOnly(&env, a, "Shared"));
+    try std.testing.expect(store.getTagAt(b_info.tag_union.tags, 0).pattern_only);
+}
+
 /// Whether the store journals `part` as keeping its own entry for the
 /// pattern-only tag `name` that `root`'s row holds a copy of.
 fn journalsPatternOnlyTagCopy(env: *TestEnv, part: Var, root: Var, name: []const u8) std.mem.Allocator.Error!bool {
@@ -557,6 +678,42 @@ test "issue 13105: a producer met through a shared row extension is journaled fo
     try std.testing.expect(!try rowTagPatternOnly(&env, requirement, "Gone"));
     try std.testing.expect(try rowTagPatternOnly(&env, result, "Gone"));
     try std.testing.expect(try journalsPatternOnlyTagCopy(&env, errors, requirement, "Gone"));
+}
+
+test "member demand - growing a row leaves its observed suffix intact" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const initial = try env.mkTagUnionOpen(&.{try env.mkTag("Z", &.{})});
+    const root = try store.freshFromContent(initial.content);
+    const observed_tail = initial.tag_union.ext;
+    for ([_][]const u8{ "D", "A", "C", "B" }) |label| {
+        var tag = try env.mkTag(label, &.{});
+        tag.pattern_only = true;
+        const demand = try env.mkTagUnionOpen(&.{tag});
+        const pattern = try store.freshFromContent(demand.content);
+        try std.testing.expectEqual(.unified, try env.unifyWithOptions(root, pattern, .{ .member_tail = demand.tag_union.ext }));
+        try std.testing.expectEqual(store.resolveDescIdx(root), store.resolveDescIdx(pattern));
+    }
+    const suffix = try env.mkTagUnionClosed(&.{
+        try env.mkTag("A", &.{}), try env.mkTag("B", &.{}), try env.mkTag("C", &.{}), try env.mkTag("D", &.{}),
+    });
+    try std.testing.expectEqual(.unified, try env.unify(observed_tail, try store.freshFromContent(suffix.content)));
+    const extra = try env.mkTagUnionOpen(&.{try env.mkTag("Extra", &.{})});
+    try std.testing.expect((try env.unifyWithOptions(root, try store.freshFromContent(extra.content), .{ .member_tail = extra.tag_union.ext })).isProblem());
+}
+
+test "member demand - an observable tail gets the exact complement" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const whole = try env.mkTagUnionClosed(&.{ try env.mkTag("A", &.{}), try env.mkTag("B", &.{}) });
+    const open = try env.mkTagUnionOpen(&.{try env.mkTag("A", &.{})});
+    // No private-tail evidence: a client of this relation can read `rest`.
+    const rest = open.tag_union.ext;
+    try std.testing.expectEqual(.unified, try env.unify(try store.freshFromContent(whole.content), try store.freshFromContent(open.content)));
+    const just_b = try env.mkTagUnionClosed(&.{try env.mkTag("B", &.{})});
+    try std.testing.expectEqual(.unified, try env.unify(rest, try store.freshFromContent(just_b.content)));
 }
 
 test "unify - both rows' unique pattern-only tags are journaled against the part each extension becomes" {
@@ -671,7 +828,7 @@ test "unify - a repeated label whose occurrences conflict is the repeating row's
                 },
             };
             const a, const b = if (row_is_actual) .{ other, row } else .{ row, other };
-            const result = try env.unifyWithOptions(a, b, .{ .repeated_label_rows = .return_row });
+            const result = try env.unifyRepeatedLabelRows(a, b, .{}, .return_row);
             try std.testing.expectEqual(.mismatch, result);
             try std.testing.expectEqual(store.resolveVar(row).var_, store.resolveVar(env.scratch.repeatedLabelRow().?).var_);
             try std.testing.expectEqual(@as(usize, 0), env.problems.len());
@@ -1502,7 +1659,9 @@ test "unify - issue 11024 - empty nominal row absorption respects field kinds an
                 const omissions = env.scratch.absorbed_record_defaults.items();
                 try std.testing.expectEqual(@as(usize, if (accepts and kind == .defaulted) 1 else 0), omissions.len);
                 if (omissions.len != 0) {
-                    try std.testing.expectEqual(tail, omissions[0].record_var);
+                    // Publication groups by the whole construction, not its
+                    // internal extension or the nominal on the other side.
+                    try std.testing.expectEqual(empty, omissions[0].record_var);
                     try std.testing.expectEqual(default_id, omissions[0].default);
                 }
 
@@ -2681,6 +2840,33 @@ test "unify - tag unions that store the same tags out of name order merge into a
     try std.testing.expectEqualStrings("B", env.module_env.getIdentStore().getText(types.getTagAt(merged.tags, 1).name));
 }
 
+test "unify - tag unions that each hold a tag the other lacks merge into one row in name order" {
+    // The merged row holds the shared tag and each side's own tags. Its order
+    // is the tags' name order, whichever operand comes first and wherever each
+    // side's own tags fall among the shared ones.
+    for ([_]bool{ false, true }) |b_first| {
+        var env = try TestEnv.init(std.testing.allocator);
+        defer env.deinit();
+        const types = &env.module_env.types;
+
+        const a_row = try env.mkTagUnionOpen(&[_]Tag{ try env.mkTag("B", &[_]Var{}), try env.mkTag("D", &[_]Var{}) });
+        const a = try types.freshFromContent(a_row.content);
+        const b_row = try env.mkTagUnionOpen(&[_]Tag{ try env.mkTag("A", &[_]Var{}), try env.mkTag("B", &[_]Var{}), try env.mkTag("C", &[_]Var{}) });
+        const b = try types.freshFromContent(b_row.content);
+
+        const result = if (b_first) try env.unify(b, a) else try env.unify(a, b);
+
+        try std.testing.expectEqual(.unified, result);
+        try std.testing.expectEqual(types.resolveVar(a).var_, types.resolveVar(b).var_);
+        const merged = types.resolveVar(a).desc.content.structure.tag_union;
+        const expected = [_][]const u8{ "A", "B", "C", "D" };
+        try std.testing.expectEqual(@as(u32, expected.len), merged.tags.count);
+        for (expected, 0..) |name, index| {
+            try std.testing.expectEqualStrings(name, env.module_env.getIdentStore().getText(types.getTagAt(merged.tags, @intCast(index)).name));
+        }
+    }
+}
+
 test "unify - tag unions with the same tags commit an uncommitted tag tail that meets a committed one" {
     for (0..2) |order| {
         var env = try TestEnv.init(std.testing.allocator);
@@ -3062,6 +3248,34 @@ test "unify - numeral literal with unchanged facts keeps the receiver's requirem
     try std.testing.expect(resolved.desc.content == .flex);
     try std.testing.expectEqual(receiver_range, resolved.desc.content.flex.constraints);
     try std.testing.expectEqual(recorded_before, types.numeral_infos.len());
+}
+
+test "unify - indexed literal fold keeps independent requirements and records the exact representative" {
+    var env = try TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const store = &env.module_env.types;
+    const names = env.module_env.getIdentStore();
+    const other = try names.insert(env.module_env.gpa, Ident.for_text("z"));
+    const conversion = try names.insert(env.module_env.gpa, Ident.for_text("from_quote"));
+    const arg = try store.fresh();
+    const signature = try env.mkFuncPure(&.{arg}, arg);
+    var held: [32]types_mod.StaticDispatchConstraint = undefined;
+    for (&held) |*slot| slot.* = .{ .fn_name = other, .fn_var = try store.freshFromContent(signature), .origin = .method_call };
+    held[17].fn_name = conversion;
+    held[17].origin = .{ .from_literal = .quote };
+    const range = try store.appendStaticDispatchConstraints(&held);
+    const receiver = try store.freshFromContent(.{ .flex = Flex.init().withConstraints(range) });
+    const call = try store.freshFromContent(signature);
+    const calls = try store.appendStaticDispatchConstraints(&.{.{ .fn_name = conversion, .fn_var = call, .origin = .method_call }});
+    const other_receiver = try store.freshFromContent(.{ .flex = Flex.init().withConstraints(calls) });
+
+    try std.testing.expectEqual(.unified, try env.unify(other_receiver, receiver));
+    try std.testing.expectEqual(range, store.resolveVar(receiver).desc.content.flex.constraints);
+    try std.testing.expectEqual(store.resolveDescIdx(call), store.resolveDescIdx(held[17].fn_var));
+    const merges = store.static_dispatch_relation_merges.items;
+    try std.testing.expectEqual(1, merges.len);
+    try std.testing.expectEqual(call, merges[0].dropped_fn_var);
+    try std.testing.expectEqual(held[17].fn_var, merges[0].retained_fn_var);
 }
 
 test "unify - operator and dot call requirements stay separate until generalization" {
@@ -3479,7 +3693,7 @@ const DeclaringModule = struct {
 };
 
 fn copyIntoConsumer(consumer: *TestEnv, source: *DeclaringModule, var_: Var) std.mem.Allocator.Error!Var {
-    var var_mapping = @import("collections").DenseMap(Var, Var).init(consumer.module_env.gpa);
+    var var_mapping = @import("collections").EpochMap(Var, Var).init(consumer.module_env.gpa);
     defer var_mapping.deinit();
     return try copy_import.copyVar(
         &source.env.types,
@@ -3506,7 +3720,7 @@ test "cross-module copy substitutes exact source vars without conflating equal r
     const source_tuple = try source.module_env.types.freshFromContent(try source.mkTuple(&.{ substituted_source, copied_source }));
 
     const replacement = try consumer.module_env.types.freshFromContent(.{ .structure = .empty_record });
-    var var_mapping = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_mapping = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_mapping.deinit();
     try var_mapping.put(substituted_source, replacement);
 
@@ -3570,7 +3784,7 @@ test "cross-module copy substitutes every application of an explicit alias decla
     );
 
     const replacement = try consumer.module_env.types.freshFromContent(.{ .structure = .empty_record });
-    var var_mapping = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_mapping = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_mapping.deinit();
     var alias_source_mapping = std.AutoHashMap(copy_import.AliasSource, Var).init(gpa);
     defer alias_source_mapping.deinit();
@@ -3707,12 +3921,12 @@ test "content identity: deep hash covers transitive imports (byte-identical modu
     // not share identity: their field layouts could differ.
     var over_v1 = try DeclaringModule.init(gpa, "Api", "T := { x : Dep.X }");
     defer over_v1.deinit();
-    over_v1.env.self_module_identity = base.ModuleIdentity.Idx.NONE;
+    over_v1.env.self_module_identity = .none;
     try over_v1.env.ensureContentIdentity(&.{@as(*const ModuleEnv, dep_v1.env)});
 
     var over_v2 = try DeclaringModule.init(gpa, "Api", "T := { x : Dep.X }");
     defer over_v2.deinit();
-    over_v2.env.self_module_identity = base.ModuleIdentity.Idx.NONE;
+    over_v2.env.self_module_identity = .none;
     try over_v2.env.ensureContentIdentity(&.{@as(*const ModuleEnv, dep_v2.env)});
 
     try std.testing.expect(!std.mem.eql(

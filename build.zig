@@ -6,6 +6,7 @@ const modules = @import("src/build/modules.zig");
 const zig_test_suites = @import("src/build/zig_test_suites.zig");
 const glibc_stub_build = @import("src/build/glibc_stub.zig");
 const ci_steps = @import("src/build/ci_steps.zig");
+const cache_roots = @import("src/build/cache_roots.zig");
 const roc_target = @import("src/target/mod.zig");
 const TestFixturePlan = @import("src/build/test_fixtures.zig").Plan;
 const isImmutableNixStorePath = @import("src/build/nix_path.zig").isImmutableStorePath;
@@ -676,13 +677,15 @@ const TestsSummaryStep = struct {
         self.serialize_runs = true;
     }
 
-    fn addRun(self: *TestsSummaryStep, run_step: *Step) void {
+    /// `name` labels the run's report: the test binary's name, or the suite's
+    /// name when the binary holds several suites.
+    fn addRun(self: *TestsSummaryStep, run_step: *Step, name: []const u8) void {
         const run: *Step.Run = @fieldParentPtr("step", run_step);
         const b = run.step.owner;
-        if (self.finished) std.debug.panic("test report producer registered after its summary finished: {s}", .{run.producer.?.name});
-        const entry = self.producers.getOrPut(b.allocator, run.producer.?.name) catch @panic("OOM");
-        if (entry.found_existing) std.debug.panic("duplicate test report producer: {s}", .{run.producer.?.name});
-        const basename = b.fmt("{s}.tsv", .{run.producer.?.name});
+        if (self.finished) std.debug.panic("test report producer registered after its summary finished: {s}", .{name});
+        const entry = self.producers.getOrPut(b.allocator, name) catch @panic("OOM");
+        if (entry.found_existing) std.debug.panic("duplicate test report producer: {s}", .{name});
+        const basename = b.fmt("{s}.tsv", .{name});
         // Test runs always execute because they accept dynamic passthrough.
         // Each summary owns a temporary destination so concurrent invocations
         // never mutate the same report. Retain an immutable copy only after
@@ -695,7 +698,7 @@ const TestsSummaryStep = struct {
         const retained_reports = b.addWriteFiles();
         const report = retained_reports.addCopyFile(self.mutable_reports.path(b, basename), basename);
         retained_reports.step.dependOn(run_step);
-        self.run.addArg(run.producer.?.name);
+        self.run.addArg(name);
         self.run.addFileArg(report);
         if (self.serialize_runs) {
             if (self.last_run) |last_run| run_step.dependOn(last_run);
@@ -741,8 +744,16 @@ const TestSuiteSpec = struct {
     env: []const TestSuiteEnv = &.{},
     /// Whether a bare `zig build` should also build this test binary.
     default_step: bool = false,
-    /// Run fixture consumers in a private prepared project directory.
+    /// Run in the prepared fixture tree, which the suite only reads, with
+    /// `--roc-scratch-root=<dir>` naming a private directory for its writes.
     fixture_root: bool = false,
+    /// Run in an empty private directory, removed when the build finishes,
+    /// for suites that write files into their working directory.
+    scratch_cwd: bool = false,
+    /// For a suite whose `compile` also holds other suites' tests: the prefix
+    /// of the fully qualified names of this suite's tests. Both runs execute
+    /// only those tests.
+    namespace: ?[]const u8 = null,
     /// Which inventory lists this suite: a per-module suite comes from the
     /// module inventory in `src/build/modules.zig`; every other suite must be
     /// listed in `src/build/zig_test_suites.zig`, which says where CI runs it.
@@ -825,12 +836,15 @@ const TestSuiteRegistry = struct {
         self.build_test_zig_step.dependOn(&spec.compile.step);
         for (spec.deps) |dep| self.build_test_zig_step.dependOn(dep);
         if (spec.default_step) b.default_step.dependOn(&spec.compile.step);
-        if (self.wiring_run) |wiring| wiring.addArtifactArg(spec.compile);
+        // A compile shared by several suites is enumerated once.
+        if (self.wiring_run) |wiring| {
+            if (!runHasArtifactArg(wiring, spec.compile)) wiring.addArtifactArg(spec.compile);
+        }
 
         // Two runs over one compile. Only the summary's run joins the
         // serialization chain (currently enabled only on Windows); the public
         // step gets a run with no chain edges.
-        self.summary.addRun(&self.configuredRun(spec).step);
+        self.summary.addRun(&self.configuredRun(spec).step, if (spec.namespace != null) spec.step_suffix else spec.compile.name);
 
         const public_step = b.step(
             b.fmt("run-test-zig-{s}", .{spec.step_suffix}),
@@ -843,14 +857,29 @@ const TestSuiteRegistry = struct {
     /// never a second copy of the configuration to fall out of sync.
     fn configuredRun(self: TestSuiteRegistry, spec: TestSuiteSpec) *Step.Run {
         const run = self.b.addRunArtifact(spec.compile);
+        if (spec.namespace) |namespace| {
+            run.setName(self.b.fmt("run test {s} {s}", .{ spec.compile.name, spec.step_suffix }));
+            run.addArg(self.b.fmt("--roc-test-suite={s}", .{namespace}));
+        }
         if (self.run_args.len != 0) run.addArgs(self.run_args);
         run.addPassthruArgs();
         for (spec.env) |entry| run.setEnvironmentVariable(entry.key, entry.value);
         for (spec.deps) |dep| run.step.dependOn(dep);
-        if (spec.fixture_root) run.setCwd(test_fixtures.mutableRoot(spec.deps));
+        if (spec.fixture_root) {
+            run.setCwd(test_fixtures.cachedRoot(spec.deps));
+            run.addDirectoryArg2(test_fixtures.scratchDirectory(), .{ .prefix = "--roc-scratch-root=", .make_absolute = true });
+        }
+        if (spec.scratch_cwd) run.setCwd(test_fixtures.scratchDirectory());
         return run;
     }
 };
+
+fn runHasArtifactArg(run: *Step.Run, artifact: *Step.Compile) bool {
+    for (run.argv.items) |arg| {
+        if (arg == .artifact and arg.artifact.artifact == artifact) return true;
+    }
+    return false;
+}
 
 /// Build step that checks for forbidden patterns in the type checker code.
 ///
@@ -1168,20 +1197,7 @@ fn addBuiltinUnitTool(
     optimize: OptimizeMode,
     tracy: ?[]const u8,
 ) *Step.Compile {
-    const lowering_policy = b.createModule(.{
-        .root_source_file = b.path("src/cli/lowering_policy.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
-            .{ .name = "check", .module = roc_modules.check },
-            .{ .name = "lir", .module = roc_modules.lir },
-            .{ .name = "postcheck", .module = roc_modules.postcheck },
-            .{ .name = "backend", .module = roc_modules.backend },
-            .{ .name = "builtins", .module = roc_modules.builtins },
-            .{ .name = "compile", .module = roc_modules.compile },
-            .{ .name = "eval", .module = roc_modules.eval },
-            .{ .name = "roc_target", .module = roc_modules.roc_target },
-        },
-    });
+    const lowering_policy = createLoweringPolicyModule(b, roc_modules);
     const tool = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -1202,6 +1218,49 @@ fn addBuiltinUnitTool(
     add_tracy(b, roc_modules.build_options, tool, target, false, tracy);
     tool.step.dependOn(&write_compiled_builtins.step);
     return tool;
+}
+
+/// The CLI's lowering policy (`src/cli/lowering_policy.zig`) as a module of
+/// its own, for the tools outside the CLI that lower as it does.
+fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/lowering_policy.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "check", .module = roc_modules.check },
+            .{ .name = "lir", .module = roc_modules.lir },
+            .{ .name = "postcheck", .module = roc_modules.postcheck },
+            .{ .name = "backend", .module = roc_modules.backend },
+            .{ .name = "builtins", .module = roc_modules.builtins },
+            .{ .name = "compile", .module = roc_modules.compile },
+            .{ .name = "eval", .module = roc_modules.eval },
+            .{ .name = "roc_target", .module = roc_modules.roc_target },
+        },
+    });
+}
+
+/// The CLI's install manifest parser (`src/cli/install.zig`) as a standalone
+/// module so fuzzers can exercise `parseManifest` without pulling the CLI.
+fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/install.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "ctx", .module = roc_modules.ctx },
+            .{ .name = "unbundle", .module = roc_modules.unbundle },
+        },
+    });
+}
+
+/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
+/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
+fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+        },
+    });
 }
 
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
@@ -1554,19 +1613,43 @@ const PrintBuildSuccessStep = struct {
 const TestPlatformSteps = struct {
     wasm32: *Step,
     wasm32v1: *Step,
+    /// For each of `all_test_platform_dirs`, the step producing that
+    /// platform's host for the `roc` under test's own Roc target (and its
+    /// `v1` twin), or null when `-Dplatform` filtered the platform out.
+    native: [all_test_platform_dirs.len]?*Step,
+
+    fn nativeHost(self: TestPlatformSteps, platform_dir: []const u8) ?*Step {
+        for (all_test_platform_dirs, self.native) |dir, step| {
+            if (std.mem.eql(u8, dir, platform_dir)) return step;
+        }
+        std.debug.panic("not a test platform: {s}", .{platform_dir});
+    }
 };
 
 /// Fixture platforms that reuse another platform's host targets. The prepared
 /// fixture trees receive private copies, so the checkout is never modified.
-const fixture_target_aliases = [_]TestFixturePlan.Alias{
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/static-lib-platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/field_default_root_order/platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/target_config_not_constant/platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/issue_12554_reserved_low_memory/platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/target_config_unknown_field/platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/stack_first_maximum_memory_too_large/platform/targets" },
+const FixtureTargetAlias = struct {
+    source: []const u8,
+    destination: []const u8,
+    has_checked_in_inputs: bool = true,
+    /// The targets the destination's tests build for. `.test_host` covers
+    /// every target with the OS and architecture of the `roc` under test,
+    /// which is all a default `roc build` or `roc run` can select.
+    reach: enum { every_target, test_host } = .test_host,
+    /// Targets a test names explicitly with `--target`.
+    explicit_targets: []const []const u8 = &.{},
+};
+
+const fixture_target_aliases = [_]FixtureTargetAlias{
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/static-lib-platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/field_default_root_order/platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/target_config_not_constant/platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/target_config_memory_size_invalid/platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/issue_12554_reserved_low_memory/platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/target_config_unknown_field/platform/targets" },
+    .{ .reach = .every_target, .has_checked_in_inputs = false, .source = "test/wasm/platform/targets", .destination = "test/wasm/stack_first_maximum_memory_too_large/platform/targets" },
     .{ .source = "test/fx/platform/targets", .destination = "test/hosted_nominal_return/platform/targets" },
-    .{ .has_checked_in_inputs = false, .source = "test/dylib/platform/targets", .destination = "test/missing-host-symbol/platform/targets" },
+    .{ .has_checked_in_inputs = false, .source = "test/dylib/platform/targets", .destination = "test/missing-host-symbol/platform/targets", .explicit_targets = &.{"x64musl"} },
     .{ .source = "test/fx/platform/targets", .destination = "test/cli/issue_9864_static_dispatch_package_nominal/platform/targets" },
     .{ .source = "test/str/platform/targets", .destination = "test/cli/issue_11693_nominal_boxing/targets" },
     .{ .source = "test/str/platform/targets", .destination = "test/cli/issue_11220_required_main_host_entry/platform/targets" },
@@ -1574,14 +1657,30 @@ const fixture_target_aliases = [_]TestFixturePlan.Alias{
     .{ .source = "test/fx/platform/targets", .destination = "test/cli/issue_10379_custom_encoder_field_state/platform/targets" },
 };
 
-fn selectFixtureTargetAliases(b: *std.Build, platform_filter: ?[]const u8) []const TestFixturePlan.Alias {
-    const filter = platform_filter orelse return &fixture_target_aliases;
-    var selected: std.ArrayList(TestFixturePlan.Alias) = .empty;
-    const filtered_source = b.fmt("test/{s}/platform/targets", .{filter});
-    for (fixture_target_aliases) |alias| {
-        if (std.mem.eql(u8, alias.source, "test/wasm/platform/targets") or std.mem.eql(u8, alias.source, filtered_source)) {
-            selected.append(b.allocator, alias) catch @panic("OOM");
+fn selectFixtureTargetAliases(b: *std.Build, target: ResolvedTarget, platform_filter: ?[]const u8) []const TestFixturePlan.Alias {
+    var host_targets: std.ArrayList([]const u8) = .empty;
+    for (std.enums.values(roc_target.RocTarget)) |candidate| {
+        if (candidate.toOsTag() == target.result.os.tag and candidate.toCpuArch() == target.result.cpu.arch) {
+            host_targets.append(b.allocator, candidate.toName()) catch @panic("OOM");
         }
+    }
+
+    var selected: std.ArrayList(TestFixturePlan.Alias) = .empty;
+    const filtered_source = if (platform_filter) |filter| b.fmt("test/{s}/platform/targets", .{filter}) else null;
+    for (fixture_target_aliases) |alias| {
+        if (filtered_source) |source| {
+            if (!std.mem.eql(u8, alias.source, "test/wasm/platform/targets") and !std.mem.eql(u8, alias.source, source)) continue;
+        }
+        const targets: ?[]const []const u8 = switch (alias.reach) {
+            .every_target => null,
+            .test_host => std.mem.concat(b.allocator, []const u8, &.{ host_targets.items, alias.explicit_targets }) catch @panic("OOM"),
+        };
+        selected.append(b.allocator, .{
+            .source = alias.source,
+            .destination = alias.destination,
+            .has_checked_in_inputs = alias.has_checked_in_inputs,
+            .targets = targets,
+        }) catch @panic("OOM");
     }
     return selected.items;
 }
@@ -1605,9 +1704,10 @@ fn setupTestPlatforms(
     const native_in_matrix = for (linux_cross_targets ++ windows_cross_targets) |cross_target| {
         if (std.mem.eql(u8, native_target_name, cross_target.name)) break true;
     } else false;
+    var native_hosts: [all_test_platform_dirs.len]?*Step = @splat(null);
 
     // Build native hosts only when the cross-target matrix does not cover them.
-    for (if (native_in_matrix) &.{} else &all_test_platform_dirs) |platform_dir| {
+    for (if (native_in_matrix) &.{} else &all_test_platform_dirs, 0..) |platform_dir, platform_index| {
         if (platform_filter) |filter| {
             if (!std.mem.eql(u8, platform_dir, filter)) continue;
         }
@@ -1622,6 +1722,7 @@ fn setupTestPlatforms(
             omit_frame_pointer,
         );
         prepared_hosts_step.dependOn(copy_step);
+        native_hosts[platform_index] = copy_step;
     }
 
     // Cross-compile for all Linux targets. `roc build` selects the host
@@ -1630,7 +1731,7 @@ fn setupTestPlatforms(
     for (linux_cross_targets) |cross_target| {
         const cross_resolved_target = b.resolveTargetQuery(cross_target.query);
 
-        for (all_test_platform_dirs) |platform_dir| {
+        for (all_test_platform_dirs, 0..) |platform_dir, platform_index| {
             if (platform_filter) |filter| {
                 if (!std.mem.eql(u8, platform_dir, filter)) continue;
             }
@@ -1645,6 +1746,7 @@ fn setupTestPlatforms(
                 omit_frame_pointer,
             );
             prepared_hosts_step.dependOn(copy_step);
+            if (std.mem.eql(u8, cross_target.name, native_target_name)) native_hosts[platform_index] = copy_step;
 
             // Allocation-sensitive test platforms declare fx's musl runtime
             // objects as link inputs; copy them alongside their host library
@@ -1670,7 +1772,7 @@ fn setupTestPlatforms(
     for (windows_cross_targets) |cross_target| {
         const cross_resolved_target = b.resolveTargetQuery(cross_target.query);
 
-        for (all_test_platform_dirs) |platform_dir| {
+        for (all_test_platform_dirs, 0..) |platform_dir, platform_index| {
             if (platform_filter) |filter| {
                 if (!std.mem.eql(u8, platform_dir, filter)) continue;
             }
@@ -1685,6 +1787,7 @@ fn setupTestPlatforms(
                 omit_frame_pointer,
             );
             prepared_hosts_step.dependOn(copy_step);
+            if (std.mem.eql(u8, cross_target.name, native_target_name)) native_hosts[platform_index] = copy_step;
 
             // Windows targets link only what the platform declares, so each
             // one needs its C runtime alongside its host library.
@@ -1754,6 +1857,16 @@ fn setupTestPlatforms(
         .dest_paths = &.{"test/wasm/wasm_import_conflict/platform/targets/wasm32/host.wasm"},
     }));
 
+    // A wasm host whose export reaches one of its platform's two provides,
+    // and which defines nothing else.
+    prepared_hosts_step.dependOn(buildAndCopyWasmHostObject(b, wasm_target, optimize, strip, omit_frame_pointer, .{
+        .name = "unreached_provide_host",
+        .root_source_file = "test/wasm/issue_13195_unreached_provide/wasm_host.zig",
+        .imports = &.{},
+        .bundle_compiler_rt = false,
+        .dest_paths = &.{"test/wasm/issue_13195_unreached_provide/platform/targets/wasm32/host.wasm"},
+    }));
+
     for (glibc_cross_targets) |cross_target| {
         if (generateGlibcStub(b, b.resolveTargetQuery(cross_target.query), cross_target.name)) |stubs| {
             prepared_hosts_step.dependOn(&stubs.step);
@@ -1762,7 +1875,7 @@ fn setupTestPlatforms(
 
     b.getInstallStep().dependOn(prepared_hosts_step);
 
-    return .{ .wasm32 = wasm_host_step, .wasm32v1 = wasm_v1_host_step };
+    return .{ .wasm32 = wasm_host_step, .wasm32v1 = wasm_v1_host_step, .native = native_hosts };
 }
 
 /// Makes `roc_cache_dir` the whole environment of a cached `roc build` step.
@@ -1795,7 +1908,9 @@ const RocAppBuild = struct {
 
 /// `roc build --opt=speed` of one prebuilt platform-test app for `target_dir`,
 /// with its own isolated roc cache under `cache_dir`, after the platform host
-/// in `host_step` is prepared.
+/// in `host_step` is prepared. The app and its platform read nothing outside
+/// the app's directory, so the build gets a prepared tree of only that
+/// directory.
 fn addPrebuiltRocApp(
     b: *std.Build,
     roc_exe: *Step.Compile,
@@ -1810,7 +1925,7 @@ fn addPrebuiltRocApp(
     run.addArgs(&.{ "build", "--opt=speed", b.fmt("--target={s}", .{target_dir}) });
     setRocBuildEnvironment(run, cache_dir);
     const output = run.addPrefixedOutputFileArg("--output=", exe_name);
-    run.addFileArg(test_fixtures.cachedRoot(&.{host_step}).path(b, app_path));
+    run.addFileArg(test_fixtures.cachedDirectory(std.fs.path.dirname(app_path).?, &.{host_step}).path(b, app_path));
     run.step.dependOn(host_step);
     run.step.dependOn(build_roc_step);
     return .{ .run = run, .output = output };
@@ -1885,32 +2000,30 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12787_derived_parser_static_lib_app.roc", .options = &.{ "--opt=size", "--specialize=yes" }, .output = "issue_12787_derived_parser_specialized_static_lib_app.wasm", .run_args = &.{ "--expected", "ok 14 A 5|ok 14 B text|Missing field: tag|Invalid JSON|rejected before parsing: long enough for the heap" } },
     .{ .app = "str_interp_leading_literal_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "str_interp_leading_literal_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--min-allocs", "1", "--max-allocs", "2" } },
     .{ .app = "str_concat_unique_reuse_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "str_concat_unique_reuse_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--min-allocs", "1", "--max-allocs", "1" } },
-    // End-to-end cart gate for the minted-iterator `for`-loop drive. The
+    // End-to-end cart gate for `for` loops over iterator adapter chains. The
     // size build covers the LLVM cart path, and the dev build covers wasm
-    // composite loop-state rebinding for recursive generated iterators.
-    // "ok" means every inlined `for` over append/map/concat/chained minted
-    // chains ran to completion with correct sums (i.e. the drive advanced its
+    // composite loop-state rebinding for iterators that wrap iterators.
+    // "ok" means every inlined `for` over append/map/concat/chained adapter
+    // chains ran to completion with correct sums (i.e. the loop advanced its
     // inner iterators and terminated). `--assert-alloc-balanced` also catches
-    // a per-step allocate/free leak in the drive. The absolute-size ceiling
-    // catches a gross size blowup of the un-fused minted cart (~48 KB, premium
-    // ~18 KB over the noiter twin); the premium itself is read from the two
-    // printed sizes and is the fusion pass's target, not a hard gate pre-fusion.
+    // a per-step allocate/free leak in the loop. The absolute-size ceiling
+    // catches a gross size blowup of the iterator cart; the premium over the
+    // noiter twin is read from the two printed sizes, not a hard gate.
     .{ .app = "iter_for_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "iter_for_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-bytes", "65536" } },
     .{ .app = "iter_for_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "iter_for_static_lib_app_dev.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
-    // Dev-mode recursive iterator construction must converge at the
-    // explicit forced-dynamic representation tier. With hidden defaultable
-    // evidence resolved at checked edges, the cart is ~723 KB.
+    // Dev-mode recursive iterator construction: a chain whose length is
+    // decided at run time forms a self-containing lambda set, which boxes.
     .{ .app = "iter_recursive_concat_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "iter_recursive_concat_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-bytes", "750000" } },
     // Static-data hoisting gate: a constant list literal consumed via
     // `.iter()` must materialize as static data and allocate nothing, so the
-    // whole minted chain (base list included) is zero-alloc on the cart path.
+    // whole chain (base list included) is zero-alloc on the cart path.
     // `--max-allocs 0` is a strictly stronger assertion than
-    // `--assert-alloc-balanced`. Minted chains are the specialized lowering's
-    // iterator representation, which `--opt=size` selects only when asked.
+    // `--assert-alloc-balanced`. `--specialize=yes` selects the specialized
+    // lowering, whose iterators are by-value records.
     .{ .app = "iter_list_hoist_static_lib_app.roc", .options = &.{ "--opt=size", "--specialize=yes" }, .output = "iter_list_hoist_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--max-allocs", "0" } },
     // Noiter twin: the same sums over plain list literals. The runner prints
     // each cart's byte size, so the iter build minus this baseline is the
-    // minted-adapter premium tracked in CI (the fusion pass's target).
+    // iterator-adapter premium tracked in CI.
     .{ .app = "iter_for_noiter_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "iter_for_noiter_static_lib_app.wasm", .run_args = &.{ "--expected", "ok" } },
     .{ .app = "rc_cleanup_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "rc_cleanup_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--min-allocs", "1" } },
     .{ .app = "rc_cleanup_model_list_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "rc_cleanup_model_list_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--min-allocs", "2" } },
@@ -2066,6 +2179,7 @@ pub fn build(b: *std.Build) void {
     const run_check_baseline_codegen_step = b.step("run-check-baseline-codegen", "Check that v1 targets emit no instruction above the architecture baseline");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
+    const build_valgrind_step = b.step("build-valgrind", "Build roc and the snapshot tool, and copy the native str and int test hosts into the checkout, for the CI Valgrind job");
     const run_check_snapshots_step = b.step("run-check-snapshots", "Regenerate snapshots and fail if tracked snapshots changed");
     const build_test_zig_step = b.step("build-test-zig", "Build Zig unit-test binaries");
     const run_test_zig_step = b.step("run-test-zig", "Run Zig unit tests");
@@ -2150,7 +2264,7 @@ pub fn build(b: *std.Build) void {
     const trace_eval = b.option(bool, "trace-eval", "Enable detailed evaluation tracing for debugging") orelse false;
     const trace_refcount = b.option(bool, "trace-refcount", "Enable detailed refcount tracing for debugging memory issues") orelse false;
     const platform_filter = b.option([]const u8, "platform", "Filter which test platform to build (e.g., fx, str, int, fx-open)");
-    test_fixtures.aliases = selectFixtureTargetAliases(b, platform_filter);
+    test_fixtures.aliases = selectFixtureTargetAliases(b, target, platform_filter);
     const trace_build = b.option(bool, "trace-build", "Enable detailed build pipeline tracing") orelse false;
     const debug_gpa = b.option(bool, "debug-gpa", "Use the leak-checking DebugAllocator for the roc binary even when libc is linked (default: off, so libc's malloc and its ASan/Valgrind/LD_PRELOAD tooling are used)") orelse false;
     const linker_warnings = b.option(bool, "linker-warnings", "Surface all embedded LLD linker warnings (default: off; suppressed with -w)") orelse false;
@@ -2222,8 +2336,7 @@ pub fn build(b: *std.Build) void {
         .system_llvm
     else
         .downloaded_bundle;
-    // Since zig afl is broken currently, default to system afl.
-    const use_system_afl = b.option(bool, "system-afl", "Attempt to automatically detect and use system installed afl++") orelse true;
+    const use_system_afl = b.option(bool, "system-afl", "Use the system's AFL++ for fuzzing instead of building AFL++ from source") orelse true;
 
     if (user_llvm_path) |path| {
         // Even if the llvm backend is not enabled, still add the llvm path.
@@ -2459,6 +2572,7 @@ pub fn build(b: *std.Build) void {
         .build_options = roc_modules.build_options,
         .zig_default_test_runner = b.createModule(.{
             .root_source_file = b.path("vendor/zig_test_runner.zig"),
+            .imports = &.{.{ .name = "stale_borrow_allocator", .module = roc_modules.stale_borrow_allocator }},
         }),
     };
 
@@ -2766,8 +2880,18 @@ pub fn build(b: *std.Build) void {
     roc_modules.eval.addImport("wasm32v1_builtins", wasm32v1_builtins_module);
 
     // Setup test platform host libraries
-    const wasm_test_hosts = setupTestPlatforms(b, target, optimize, roc_modules, build_test_hosts_step, strip, omit_frame_pointer, platform_filter);
-    const wasm_host_step = wasm_test_hosts.wasm32;
+    const test_platform_hosts = setupTestPlatforms(b, target, optimize, roc_modules, build_test_hosts_step, strip, omit_frame_pointer, platform_filter);
+    // The Valgrind job runs `roc` on test/str/app.roc and test/int/app.roc
+    // from the checkout, which link the hosts for `roc`'s own target, and
+    // runs the snapshot tool over every snapshot.
+    build_valgrind_step.dependOn(build_roc_step);
+    build_valgrind_step.dependOn(build_snapshot_tool_step);
+    for ([_][]const u8{ "str", "int" }) |platform_dir| {
+        if (test_platform_hosts.nativeHost(platform_dir)) |host_step| {
+            build_valgrind_step.dependOn(test_fixtures.publication(&.{host_step}));
+        }
+    }
+    const wasm_host_step = test_platform_hosts.wasm32;
     const wasm_host_fixture_files = b.addWriteFiles();
     _ = wasm_host_fixture_files.addCopyFile(
         test_fixtures.output(wasm_host_step, "test/wasm/platform/targets/wasm32/host.wasm"),
@@ -2860,25 +2984,25 @@ pub fn build(b: *std.Build) void {
 
     const run_simd_codegen_check = b.addSystemCommand(&.{ "bash", "ci/check_simd_codegen.sh" });
     run_simd_codegen_check.addFileArg(fixture_roc);
-    run_simd_codegen_check.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_simd_codegen_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_simd_codegen_check.step.dependOn(build_test_hosts_step);
     run_check_simd_codegen_step.dependOn(&run_simd_codegen_check.step);
 
     const run_baseline_codegen_check = b.addSystemCommand(&.{ "bash", "ci/check_baseline_codegen.sh" });
     run_baseline_codegen_check.addFileArg(fixture_roc);
-    run_baseline_codegen_check.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_baseline_codegen_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_baseline_codegen_check.step.dependOn(build_test_hosts_step);
     run_check_baseline_codegen_step.dependOn(&run_baseline_codegen_check.step);
 
     const run_match_extension_codegen_check = b.addSystemCommand(&.{ "bash", "ci/check_match_extension_codegen.sh" });
     run_match_extension_codegen_check.addFileArg(fixture_roc);
-    run_match_extension_codegen_check.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_match_extension_codegen_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_match_extension_codegen_check.step.dependOn(build_test_hosts_step);
     run_check_match_extension_codegen_step.dependOn(&run_match_extension_codegen_check.step);
 
     const run_str_eq_same_allocation_check = b.addSystemCommand(&.{ "bash", "ci/check_str_eq_same_allocation.sh" });
     run_str_eq_same_allocation_check.addFileArg(fixture_roc);
-    run_str_eq_same_allocation_check.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_str_eq_same_allocation_check.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_str_eq_same_allocation_check.step.dependOn(build_test_hosts_step);
     run_check_str_eq_same_allocation_step.dependOn(&run_str_eq_same_allocation_check.step);
 
@@ -3168,7 +3292,8 @@ pub fn build(b: *std.Build) void {
 
         const run_cli = b.addRunArtifact(parallel_cli_runner_exe);
         run_cli.addFileArg(fixture_roc);
-        run_cli.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+        run_cli.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
+        run_cli.addDirectoryArg2(test_fixtures.scratchDirectory(), .{ .prefix = "--scratch-root=", .make_absolute = true });
         for (test_filters) |f| {
             run_cli.addArg("--filter");
             run_cli.addArg(f);
@@ -3183,7 +3308,8 @@ pub fn build(b: *std.Build) void {
         // every other CLI job selects case by case.
         const run_cli_platforms_boxy = b.addRunArtifact(parallel_cli_runner_exe);
         run_cli_platforms_boxy.addFileArg(fixture_roc);
-        run_cli_platforms_boxy.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+        run_cli_platforms_boxy.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
+        run_cli_platforms_boxy.addDirectoryArg2(test_fixtures.scratchDirectory(), .{ .prefix = "--scratch-root=", .make_absolute = true });
         run_cli_platforms_boxy.addArgs(&.{ "--suite", "platforms", "--specialize=no" });
         for (test_filters) |f| {
             run_cli_platforms_boxy.addArg("--filter");
@@ -3384,6 +3510,31 @@ pub fn build(b: *std.Build) void {
         run_snapshot_tool_step,
         run_args,
     );
+    // Check-only benchmark: parse, canonicalize and type-check, nothing after.
+    // Build it with -Doptimize=ReleaseFast to measure; it is never part of the
+    // default install. `build-ci` builds it too, so it keeps compiling as the
+    // checker's API changes even though nothing in CI runs it.
+    const check_bench_exe = b.addExecutable(.{
+        .name = "check_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(check_bench_exe, target);
+    check_bench_exe.root_module.addImport("base", roc_modules.base);
+    check_bench_exe.root_module.addImport("parse", roc_modules.parse);
+    check_bench_exe.root_module.addImport("can", roc_modules.can);
+    check_bench_exe.root_module.addImport("check", roc_modules.check);
+    check_bench_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    check_bench_exe.step.dependOn(&write_compiled_builtins.step);
+    add_tracy(b, roc_modules.build_options, check_bench_exe, target, false, flag_enable_tracy);
+    const build_bench_check_step = b.step("build-bench-check", "Build the check-only benchmark (use -Doptimize=ReleaseFast)");
+    build_bench_check_step.dependOn(&b.addInstallArtifact(check_bench_exe, .{}).step);
+    build_ci_step.dependOn(build_bench_check_step);
+
     const check_snapshot_diff = CheckSnapshotDiffStep.create(b);
     check_snapshot_diff.step.dependOn(run_snapshot_tool_step);
     run_check_snapshots_step.dependOn(&check_snapshot_diff.step);
@@ -3538,7 +3689,7 @@ pub fn build(b: *std.Build) void {
     // commands sequential: each corpus is intentionally large, and running
     // several compiler instances concurrently obscures failures and wastes RAM.
     const run_simd_runtime_dev = b.addRunArtifact(roc_exe);
-    run_simd_runtime_dev.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_simd_runtime_dev.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_simd_runtime_dev.addArgs(&.{ "--opt=dev", "--no-cache", "test/simd/differential.roc" });
     run_simd_runtime_dev.step.dependOn(build_test_hosts_step);
 
@@ -3547,16 +3698,16 @@ pub fn build(b: *std.Build) void {
     // baseline through different sequences.
     const run_simd_runtime_v1_dev = b.addSystemCommand(&.{ "bash", "ci/run_simd_v1_differential.sh" });
     run_simd_runtime_v1_dev.addFileArg(fixture_roc);
-    run_simd_runtime_v1_dev.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_simd_runtime_v1_dev.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_simd_runtime_v1_dev.step.dependOn(&run_simd_runtime_dev.step);
 
     const run_simd_runtime_speed = b.addRunArtifact(roc_exe);
-    run_simd_runtime_speed.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_simd_runtime_speed.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_simd_runtime_speed.addArgs(&.{ "--opt=speed", "--no-cache", "test/simd/differential.roc" });
     run_simd_runtime_speed.step.dependOn(&run_simd_runtime_v1_dev.step);
 
     const run_simd_ctfe = b.addRunArtifact(roc_exe);
-    run_simd_ctfe.setCwd(test_fixtures.mutableRoot(&.{build_test_hosts_step}));
+    run_simd_ctfe.setCwd(test_fixtures.cachedRoot(&.{build_test_hosts_step}));
     run_simd_ctfe.addArgs(&.{ "test", "--opt=speed", "--no-cache", "test/simd/differential.roc" });
     run_simd_ctfe.step.dependOn(&run_simd_runtime_speed.step);
 
@@ -4025,11 +4176,11 @@ pub fn build(b: *std.Build) void {
             .include_extensions = &.{".roc"},
         });
         _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_host_step, "test/wasm/platform/targets/wasm32/host.wasm"), "platform/targets/wasm32/host.wasm");
-        _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_test_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "platform/targets/wasm32v1/host.wasm");
+        _ = wasm_app_sources.addCopyFile(test_fixtures.output(test_platform_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "platform/targets/wasm32v1/host.wasm");
         _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_host_step, "test/wasm/platform/targets/wasm32/host.wasm"), "static-lib-platform/targets/wasm32/host.wasm");
-        _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_test_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "static-lib-platform/targets/wasm32v1/host.wasm");
+        _ = wasm_app_sources.addCopyFile(test_fixtures.output(test_platform_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "static-lib-platform/targets/wasm32v1/host.wasm");
         _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_host_step, "test/wasm/platform/targets/wasm32/host.wasm"), "reserved-low-memory-platform/targets/wasm32/host.wasm");
-        _ = wasm_app_sources.addCopyFile(test_fixtures.output(wasm_test_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "reserved-low-memory-platform/targets/wasm32v1/host.wasm");
+        _ = wasm_app_sources.addCopyFile(test_fixtures.output(test_platform_hosts.wasm32v1, "test/wasm/platform/targets/wasm32v1/host.wasm"), "reserved-low-memory-platform/targets/wasm32v1/host.wasm");
         wasm_app_sources.step.dependOn(wasm_host_step);
 
         const build_wasm_provided_callable_app = addWasmStaticLibAppBuild(b, roc_exe, build_roc_step, build_test_hosts_step, provided_callable_app_sources, "app.roc", &.{}, "app.wasm", "wasm32");
@@ -4726,10 +4877,37 @@ pub fn build(b: *std.Build) void {
         .compile = backend_llvm_test,
     });
 
-    // Add snapshot tool test
-    {
-        const snapshot_test = roc_test_binaries.add(.{ .name = "snapshot_tool_test", .root = "src/snapshot_tool/main.zig", .links_llvm = true });
+    const cli_io_writer_test_helper = b.addExecutable(.{
+        .name = "cli_io_writer_test_helper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/io_writer_test_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    cli_io_writer_test_helper.root_module.addImport("reporting", roc_modules.reporting);
+    cli_io_writer_test_helper.root_module.addImport("ctx", roc_modules.ctx);
+    const install_cli_io_writer_test_helper = b.addInstallArtifact(cli_io_writer_test_helper, .{});
+    const cli_test_helpers = b.addOptions();
+    cli_test_helpers.addOptionPathUntracked("cli_io_writer_test_helper_path", cli_io_writer_test_helper.getEmittedBin());
 
+    // These suites each link the whole compiler, so they share one test binary
+    // instead of each linking a copy of it. Every suite's runs select the tests
+    // under its own namespace in `src/compiler_test_suites.zig`.
+    const compiler_suites_test = roc_test_binaries.add(.{ .name = "compiler_suites_test", .root = "src/compiler_test_suites.zig", .links_llvm = true });
+    // lir-inline and trmc-lir drive the interpreter thousands of frames deep;
+    // trmc-lir proves the Debug call-depth guard fires first, which needs the
+    // same native stack the other interpreter-driving binaries get, otherwise
+    // the stack runs out before the guard does and the fault replaces the
+    // deterministic crash under test.
+    compiler_suites_test.stack_size = stack_budget.roc_stack_size;
+    compiler_suites_test.root_module.addOptions("fixture_options", fixture_options);
+    compiler_suites_test.root_module.addImport("compiler_version", compiler_version_module);
+    compiler_suites_test.root_module.addOptions("cli_test_helpers", cli_test_helpers);
+    modules.linkWatchPlatformLibs(compiler_suites_test, target);
+
+    {
         // The install step is optional, so hoist the dep list into a local with
         // an explicit type: peer-type resolution on an inline
         // `if (c) &.{x} else &.{}` inside a struct literal field is fragile.
@@ -4741,42 +4919,42 @@ pub fn build(b: *std.Build) void {
         test_suites.register(.{
             .step_suffix = "snapshot-tool",
             .description = "Run snapshot tool Zig tests",
-            .compile = snapshot_test,
+            .compile = compiler_suites_test,
+            .namespace = "snapshot_tool.",
             .deps = snapshot_deps,
         });
     }
 
-    // Add Builtin.roc doc code-block tests. Verifies every ```roc block in
-    // src/build/roc/Builtin.roc passes the in-memory equivalent of
-    // `roc check`, and either runs as `roc test` (when the block is only
-    // top-level expects) or evaluates.
-    {
-        const builtin_doc_test = roc_test_binaries.add(.{ .name = "builtin_doc_test", .root = "src/eval/test/builtin_doc_tests.zig", .links_llvm = true });
-        builtin_doc_test.root_module.addOptions("fixture_options", fixture_options);
+    // Verifies every ```roc block in src/build/roc/Builtin.roc passes the
+    // in-memory equivalent of `roc check`, and either runs as `roc test` (when
+    // the block is only top-level expects) or evaluates.
+    test_suites.register(.{
+        .step_suffix = "builtin-doc",
+        .description = "Run Builtin.roc doc code-block Zig tests",
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.builtin_doc_tests.",
+        .scratch_cwd = true,
+    });
 
-        test_suites.register(.{
-            .step_suffix = "builtin-doc",
-            .description = "Run Builtin.roc doc code-block Zig tests",
-            .compile = builtin_doc_test,
-            .fixture_root = true,
-        });
-    }
-
-    const lir_inline_test = roc_test_binaries.add(.{ .name = "lir_inline_test", .root = "src/eval/test/lir_inline_test.zig", .links_llvm = true });
-    lir_inline_test.stack_size = stack_budget.roc_stack_size;
+    test_suites.register(.{
+        .step_suffix = "checked-root-graph",
+        .description = "Run checked root graph Zig tests over source-built programs",
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.checked_root_graph_test.",
+    });
 
     test_suites.register(.{
         .step_suffix = "lir-inline",
         .description = "Run LIR inline Zig tests",
-        .compile = lir_inline_test,
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.lir_inline_test.",
     });
-
-    const rc_conformance_test = roc_test_binaries.add(.{ .name = "rc_conformance_test", .root = "src/eval/test/rc_conformance_tests.zig", .links_llvm = true });
 
     test_suites.register(.{
         .step_suffix = "rc-conformance",
         .description = "Run RcEffect conformance sweep Zig tests",
-        .compile = rc_conformance_test,
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.rc_conformance_tests.",
     });
 
     // The builtins' concurrent-release tests under ThreadSanitizer, which
@@ -4813,48 +4991,20 @@ pub fn build(b: *std.Build) void {
         run_test_builtins_tsan_step.dependOn(&b.addFail("ThreadSanitizer needs a Linux (glibc) or macOS host on x86_64 or aarch64").step);
     }
 
-    const trmc_lir_test = roc_test_binaries.add(.{ .name = "trmc_lir_test", .root = "src/eval/test/trmc_lir_test.zig", .links_llvm = true });
-    // Drives the interpreter thousands of frames deep to prove the Debug
-    // call-depth guard fires first, which needs the same native stack the other
-    // interpreter-driving binaries get; otherwise the stack runs out before the
-    // guard does and the fault replaces the deterministic crash under test.
-    trmc_lir_test.stack_size = stack_budget.roc_stack_size;
-
     test_suites.register(.{
         .step_suffix = "trmc-lir",
         .description = "Run TRMC LIR Zig tests",
-        .compile = trmc_lir_test,
+        .compile = compiler_suites_test,
+        .namespace = "eval.test.trmc_lir_test.",
     });
 
-    const cli_io_writer_test_helper = b.addExecutable(.{
-        .name = "cli_io_writer_test_helper",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/cli/io_writer_test_helper.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
+    test_suites.register(.{
+        .step_suffix = "cli-main",
+        .description = "Run roc CLI main Zig tests",
+        .compile = compiler_suites_test,
+        .namespace = "cli.",
+        .deps = &.{&install_cli_io_writer_test_helper.step},
     });
-    cli_io_writer_test_helper.root_module.addImport("reporting", roc_modules.reporting);
-    cli_io_writer_test_helper.root_module.addImport("ctx", roc_modules.ctx);
-    const install_cli_io_writer_test_helper = b.addInstallArtifact(cli_io_writer_test_helper, .{});
-    const cli_test_helpers = b.addOptions();
-    cli_test_helpers.addOptionPathUntracked("cli_io_writer_test_helper_path", cli_io_writer_test_helper.getEmittedBin());
-
-    // Add CLI test
-    {
-        const cli_test = roc_test_binaries.add(.{ .name = "cli_test", .root = "src/cli/main.zig", .links_llvm = true });
-        cli_test.root_module.addImport("compiler_version", compiler_version_module);
-        cli_test.root_module.addOptions("cli_test_helpers", cli_test_helpers);
-        modules.linkWatchPlatformLibs(cli_test, target);
-
-        test_suites.register(.{
-            .step_suffix = "cli-main",
-            .description = "Run roc CLI main Zig tests",
-            .compile = cli_test,
-            .deps = &.{&install_cli_io_writer_test_helper.step},
-        });
-    }
 
     // Add watch tests
     {
@@ -4909,12 +5059,12 @@ pub fn build(b: *std.Build) void {
         .step_suffix = "minici",
         .description = "MiniCI report isolation fixture",
         .compile = minici_compile,
-    }).step);
+    }).step, minici_compile.name);
     report_isolation_summary.addRun(&test_suites.configuredRun(.{
         .step_suffix = "build-helpers",
         .description = "Build helper report isolation fixture",
         .compile = build_helpers_test,
-    }).step);
+    }).step, build_helpers_test.name);
     b.step("run-check-zig-test-reports", "Check isolated declared reports from two Zig test producers")
         .dependOn(report_isolation_summary.step);
 
@@ -5138,6 +5288,17 @@ pub fn build(b: *std.Build) void {
 
     const fuzz = b.option(bool, "fuzz", "Build fuzz targets including AFL++ and tooling") orelse false;
     const is_windows = target.result.os.tag == .windows;
+    // A distro AFL++'s afl-compiler-rt.o is built against glibc (it calls
+    // glibc's fortified `__snprintf_chk`), so it cannot link into a musl
+    // fuzz executable, the default Linux target.
+    if (fuzz and use_system_afl and !no_bin and isNativeishOrMusl(target) and
+        target.result.os.tag == .linux and target.result.abi.isMusl())
+    {
+        std.log.err("-Dfuzz with system AFL++ needs a glibc target on Linux: the system's afl-compiler-rt.o " ++
+            "cannot link into a musl executable. Pass -Dtarget=native-native-gnu (or -Dsystem-afl=false " ++
+            "to build AFL++ from source).", .{});
+        std.process.exit(1);
+    }
 
     // fx platform effectful functions test - only run when not cross-compiling
     if (isNativeishOrMusl(target)) {
@@ -5451,19 +5612,15 @@ pub fn build(b: *std.Build) void {
         std.log.warn("Cross compilation does not support fuzzing (Only building repro executables)", .{});
     } else if (is_windows) {
         // Windows does not support fuzzing - only build repro executables
-    } else if (use_system_afl) {
-        // If we have system afl, no need for llvm-config.
-        build_afl = true;
     } else {
-        // AFL++ does not work with our prebuilt static llvm.
-        // Check for llvm-config program in user_llvm_path or on the system.
-        // If found, let AFL++ use that.
-        if (b.findProgram(.{ .names = &.{"llvm-config"} })) |_| {
-            build_afl = true;
-        } else {
-            std.log.warn("AFL++ requires a full version of llvm from the system or passed in via -Dllvm-path, but `llvm-config` was not found (Only building repro executables)", .{});
-        }
+        build_afl = true;
     }
+    // Built once and shared by every fuzz target. Null until the lazy AFL++
+    // dependencies have been fetched.
+    const vendored_afl: ?VendoredAfl = if (fuzz and build_afl and !no_bin and !use_system_afl)
+        addVendoredAfl(b, target)
+    else
+        null;
 
     const names: []const []const u8 = &.{
         "tokenize",
@@ -5473,13 +5630,22 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "build-incremental",
+        "cache-decode",
+        "check-syntax",
+        "eval",
     };
+    // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
+    // target's repro executable (see test/fuzzing/README.md). A target without a
+    // corpus directory fails this step, not configuration.
+    const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
     for (names) |name| {
-        add_fuzz_target(
+        const repro_exe = add_fuzz_target(
             b,
             fuzz,
             build_afl,
             use_system_afl,
+            vendored_afl,
             no_bin,
             run_args,
             target,
@@ -5490,6 +5656,15 @@ pub fn build(b: *std.Build) void {
             flag_enable_tracy,
             name,
         );
+        if (!no_bin) {
+            const replay = b.addRunArtifact(repro_exe);
+            replay.setName(b.fmt("replay fuzz corpus {s}", .{name}));
+            replay.addDirectoryArg(b.path(b.fmt("test/fuzzing/corpus/{s}", .{name})));
+            // Re-run whenever asked: the corpus is the input, and a Run step does
+            // not hash a directory argument's contents.
+            replay.has_side_effects = true;
+            run_test_fuzz_corpus_step.dependOn(&replay.step);
+        }
     }
 
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});
@@ -5497,9 +5672,52 @@ pub fn build(b: *std.Build) void {
     // After every suite is registered, so each report precedes the separator.
     tests_summary.finish();
 
+    // CI packs each MiniCI shard's build artifact with this tool, right after
+    // `build-ci` (see src/build/minici_pack.zig). It records where `build-ci`
+    // left every cache entry, so it comes after every other step is defined.
+    const minici_pack_exe = b.addExecutable(.{
+        .name = "minici-pack",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/build/minici_pack.zig"),
+            .target = hostToolTarget(b, .debug),
+            .optimize = .debug,
+        }),
+    });
+    minici_pack_exe.root_module.addImport("build_options", roc_modules.build_options);
+    minici_pack_exe.root_module.addImport("roc_target", roc_modules.roc_target);
+    minici_pack_exe.root_module.addImport("cache_roots", cache_roots.addOptions(b).createModule());
+    b.step("build-minici-pack", "Build the tool that lists what each MiniCI shard's build artifact carries").dependOn(&b.addInstallArtifact(minici_pack_exe, .{}).step);
+
     // Last, so that every top-level step exists -- including the ones created
     // inside addMainExe.
     assertGranularTestStepsAreIsolated(b);
+    splitArm32FunctionSections(b);
+}
+
+/// ARM32 branches reach 32 MB, and LLD places range-extension thunks only
+/// between input sections, so an ARM32 binary whose monolithic `.text` is
+/// larger fails to link with "InputSection too large for range extension
+/// thunk". Debug test binaries and runners that link most of the compiler are
+/// that large, so every ELF compile step for 32-bit ARM emits one section per
+/// function (`splitCompilerSections` does this, and more, for the compiler
+/// executables on every target).
+fn splitArm32FunctionSections(b: *std.Build) void {
+    var visited: std.AutoHashMapUnmanaged(*Step, void) = .empty;
+    defer visited.deinit(b.allocator);
+    var pending: std.ArrayList(*Step) = .empty;
+    defer pending.deinit(b.allocator);
+    for (b.top_level_steps.values()) |top_level| {
+        pending.append(b.allocator, &top_level.step) catch @panic("OOM while walking the build graph");
+    }
+    while (pending.pop()) |step| {
+        const entry = visited.getOrPut(b.allocator, step) catch @panic("OOM while walking the build graph");
+        if (entry.found_existing) continue;
+        if (step.cast(Step.Compile)) |compile| {
+            const compile_target = compile.rootModuleTarget();
+            if (compile_target.cpu.arch.isArm() and compile_target.ofmt == .elf) compile.link_function_sections = true;
+        }
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM while walking the build graph");
+    }
 }
 
 /// Configure-time guard: a public `run-test-zig-*` step must pull exactly the
@@ -5600,6 +5818,7 @@ fn add_fuzz_target(
     fuzz: bool,
     build_afl: bool,
     use_system_afl: bool,
+    vendored_afl: ?VendoredAfl,
     no_bin: bool,
     run_args: []const []const u8,
     target: ResolvedTarget,
@@ -5609,17 +5828,73 @@ fn add_fuzz_target(
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
     name: []const u8,
-) void {
+) *Step.Compile {
+    // Two lanes per target. The main lane (`fuzz-<name>`, `repro-<name>`)
+    // compiles the fuzzed compiler ReleaseSafe for throughput. The Debug lane
+    // (`fuzz-<name>-debug`, `repro-<name>-debug`) compiles it Debug, so every
+    // `builtin.mode == .debug` cross-check (the ARC certifier, the LIR store
+    // and Monotype identity checks, ...) runs and the developer-diagnostic
+    // variables are honored. It is far slower per execution, so it is a second,
+    // lower-volume lane, built only on request rather than by `zig build -Dfuzz`.
+    const lanes = [_]FuzzLane{
+        .{
+            .suffix = "",
+            // Work around instrumentation bugs on mac without giving up perf on linux.
+            .fuzz_optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .repro_optimize = optimize,
+            .default_build = true,
+        },
+        .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
+    };
+    // The main lane's repro executable replays the checked-in corpus.
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lanes[0]);
+    for (lanes[1..]) |lane| {
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lane);
+    }
+    return main_repro;
+}
+
+/// One build of a fuzz target: the fuzz object's optimize mode and the names
+/// its steps and executables get.
+const FuzzLane = struct {
+    /// Appended to `fuzz-<name>`, `repro-<name>` and their step names.
+    suffix: []const u8,
+    /// The optimize mode of the fuzzed code, in both the AFL++ executable and
+    /// the repro executable.
+    fuzz_optimize: OptimizeMode,
+    /// The optimize mode of the repro executable's own command line driver.
+    repro_optimize: OptimizeMode,
+    /// Whether `zig build` installs this lane's repro executable and
+    /// `zig build -Dfuzz` its AFL++ executable. Otherwise only the lane's own
+    /// `build-*` and `run-*` steps build them.
+    default_build: bool,
+};
+
+fn addFuzzLane(
+    b: *std.Build,
+    fuzz: bool,
+    build_afl: bool,
+    use_system_afl: bool,
+    vendored_afl: ?VendoredAfl,
+    no_bin: bool,
+    run_args: []const []const u8,
+    target: ResolvedTarget,
+    roc_modules: modules.RocModules,
+    compiled_builtins_module: *std.Build.Module,
+    write_compiled_builtins: *Step.WriteFile,
+    tracy: ?[]const u8,
+    name: []const u8,
+    lane: FuzzLane,
+) *Step.Compile {
     // We always include the repro scripts (no dependencies).
     // We only include the fuzzing scripts if `-Dfuzz` is set.
     const root_source_file = b.path(b.fmt("test/fuzzing/fuzz-{s}.zig", .{name}));
     const fuzz_obj = b.addObject(.{
-        .name = b.fmt("{s}_obj", .{name}),
+        .name = b.fmt("{s}{s}_obj", .{ name, lane.suffix }),
         .root_module = b.createModule(.{
             .root_source_file = root_source_file,
             .target = target,
-            // Work around instrumentation bugs on mac without giving up perf on linux.
-            .optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .optimize = lane.fuzz_optimize,
         }),
     });
     configureBackend(fuzz_obj, target);
@@ -5627,25 +5902,31 @@ fn add_fuzz_target(
     fuzz_obj.root_module.link_libc = true;
     fuzz_obj.root_module.stack_check = false;
     // Enable coverage instrumentation for AFL++ when building fuzz targets.
+    // Only the LLVM backend emits it: a Debug object built by Zig's
+    // self-hosted backend would have no `__sancov_guards` section to link.
     if (fuzz and build_afl) {
         fuzz_obj.sanitize_coverage_trace_pc_guard = true;
+        fuzz_obj.use_llvm = true;
     }
 
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
-    const name_exe = b.fmt("fuzz-{s}", .{name});
-    const name_repro = b.fmt("repro-{s}", .{name});
-    const build_repro_step = b.step(b.fmt("build-repro-{s}", .{name}), b.fmt("Build fuzz reproduction for {s}", .{name}));
-    const run_repro_step = b.step(b.fmt("run-repro-{s}", .{name}), b.fmt("Run fuzz reproduction for {s}", .{name}));
+    const name_exe = b.fmt("fuzz-{s}{s}", .{ name, lane.suffix });
+    const name_repro = b.fmt("repro-{s}{s}", .{ name, lane.suffix });
+    const build_repro_step = b.step(b.fmt("build-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
+    const run_repro_step = b.step(b.fmt("run-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Run fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
     const repro_exe = b.addExecutable(.{
         .name = name_repro,
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/fuzzing/fuzz-repro.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = lane.repro_optimize,
             .link_libc = true,
         }),
     });
@@ -5653,86 +5934,166 @@ fn add_fuzz_target(
     repro_exe.root_module.addImport("fuzz_test", fuzz_obj.root_module);
     repro_exe.root_module.addImport("build_options", roc_modules.build_options);
 
-    _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    if (lane.default_build) {
+        _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    } else {
+        // Only this lane's own steps build it, so a plain `zig build` (and a
+        // `-Dno-bin` check, which would type-check the same sources again)
+        // does not compile another copy of the compiler per fuzz target.
+        run_repro_step.dependOn(build_repro_step);
+        if (no_bin) {
+            build_repro_step.dependOn(&repro_exe.step);
+        } else {
+            const install_repro = b.addInstallArtifact(repro_exe, .{});
+            build_repro_step.dependOn(&install_repro.step);
+            const run_repro = b.addRunArtifact(repro_exe);
+            run_repro.step.dependOn(&install_repro.step);
+            if (run_args.len != 0) run_repro.addArgs(run_args);
+            run_repro.addPassthruArgs();
+            run_repro_step.dependOn(&run_repro.step);
+        }
+    }
 
     if (fuzz and build_afl and !no_bin) {
-        const fuzz_step = b.step(b.fmt("build-fuzz-{s}", .{name}), b.fmt("Build fuzz executable for {s}", .{name}));
-        b.default_step.dependOn(fuzz_step);
+        const fuzz_step = b.step(b.fmt("build-fuzz-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz executable for {s}{s}", .{ name, lane.suffix }));
+        if (lane.default_build) b.default_step.dependOn(fuzz_step);
 
-        const fuzz_exe = if (target.result.os.tag == .macos)
-            addMacosAflFuzzExe(b, target, .safe, use_system_afl, fuzz_obj) orelse return
-        else
-            addAflFuzzExe(b, target, .safe, use_system_afl, fuzz_obj) orelse return;
+        // Both paths link Zig's own pc-guard instrumentation against
+        // afl-compiler-rt.o, so no afl-cc has to read Zig's LLVM bitcode
+        // (distro AFL++ builds lag Zig's LLVM version). With system AFL++ on
+        // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
+        // so the distro's glibc afl-compiler-rt.o links.
+        const fuzz_exe = if (use_system_afl)
+            addSystemAflFuzzExe(b, target, lane.fuzz_optimize, fuzz_obj) orelse return repro_exe
+        else blk: {
+            const afl = vendored_afl orelse return repro_exe;
+            fuzz_step.dependOn(afl.tools);
+            break :blk linkAflFuzzExe(b, target, lane.fuzz_optimize, afl.afl_kit, afl.compiler_rt, fuzz_obj);
+        };
         const install_fuzz = b.addInstallBinFile(fuzz_exe, name_exe);
         fuzz_step.dependOn(&install_fuzz.step);
-        b.getInstallStep().dependOn(&install_fuzz.step);
+        if (lane.default_build) b.getInstallStep().dependOn(&install_fuzz.step);
     }
+    return repro_exe;
 }
 
-fn addAflFuzzExe(
-    b: *std.Build,
-    target: ResolvedTarget,
-    optimize: OptimizeMode,
-    use_system_afl: bool,
-    fuzz_obj: *Step.Compile,
-) ?std.Build.LazyPath {
+/// AFL++ built from source (`-Dsystem-afl=false`), so fuzzing needs neither
+/// AFL++ nor LLVM installed on the system.
+///
+/// AFL++'s compiler wrapper and LLVM passes are not built: Zig instruments
+/// the fuzz objects itself, so the fuzz executables need only AFL++'s runtime
+/// (`afl-compiler-rt`), which is plain C. Building the passes would require a
+/// system LLVM whose version could read the bitcode of the Zig in use.
+const VendoredAfl = struct {
+    afl_kit: *std.Build.Dependency,
+    compiler_rt: std.Build.LazyPath,
+    /// Installs `afl-fuzz` and the other AFL++ command line tools to
+    /// `zig-out/AFLplusplus/bin`.
+    tools: *Step,
+};
+
+/// Returns null until the lazy AFL++ dependencies have been fetched.
+fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
     const afl_kit = b.lazyDependency("afl_kit", .{}) orelse return null;
+    const afl_src = b.lazyDependency("afl_plusplus", .{}) orelse return null;
 
-    var run_afl_cc: *Step.Run = undefined;
-    if (use_system_afl) {
-        run_afl_cc = b.addSystemCommand(&.{
-            b.findProgram(.{ .names = &.{"afl-cc"} }) orelse @panic("Could not find 'afl-cc', which is required to build"),
-            "-O3",
-        });
-    } else {
-        const afl = afl_kit.builder.lazyDependency("AFLplusplus", .{
+    // Compiled as AFL++'s GNUmakefile.llvm compiles afl-compiler-rt.o.
+    const compiler_rt = b.addObject(.{
+        .name = "afl-compiler-rt",
+        .root_module = b.createModule(.{
             .target = target,
-            .optimize = optimize,
-            .@"llvm-config-path" = &[_][]const u8{},
-        }) orelse return null;
+            .optimize = .fast,
+            .pic = true,
+            .link_libc = true,
+        }),
+    });
+    compiler_rt.root_module.addCSourceFile(.{
+        .file = afl_src.path("instrumentation/afl-compiler-rt.o.c"),
+        .flags = &.{ "-Wno-unused-result", "-Wno-pointer-sign" },
+    });
+    compiler_rt.root_module.addIncludePath(afl_src.path("include"));
+    compiler_rt.root_module.addIncludePath(afl_src.path("instrumentation"));
 
-        const install_tools = b.addInstallDirectory(.{
-            .source_dir = .{ .relative = .{ .base = .install_prefix } },
-            .install_dir = .prefix,
-            .install_subdir = "AFLplusplus",
+    // The tools run on the build host, whatever the fuzz target is. Their
+    // sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
+    const tools = b.step("build-afl-tools", "Build the AFL++ command line tools into zig-out/AFLplusplus/bin");
+    const bin_dir = "AFLplusplus/bin";
+    const tool_flags: []const []const u8 = &.{
+        "-Wno-pointer-sign",
+        "-Wno-variadic-macros",
+        "-Wno-pointer-arith",
+        "-Wno-shift-count-overflow",
+        "-fno-sanitize=undefined",
+        // The install prefix is not known while configuring, so no install
+        // paths are compiled in: the tools find their helpers next to
+        // themselves or through `AFL_PATH`, as AFL++ documents.
+        "-DAFL_PATH=\"\"",
+        "-DBIN_PATH=\"\"",
+        "-DDOC_PATH=\"\"",
+    };
+    const common_sources: []const []const u8 = &.{ "afl-common.c", "afl-sharedmem.c", "afl-forkserver.c", "afl-performance.c" };
+    const fuzz_sources: []const []const u8 = &.{
+        "afl-fuzz.c",       "afl-fuzz-bitmap.c",   "afl-fuzz-cmplog.c", "afl-fuzz-extras.c",
+        "afl-fuzz-init.c",  "afl-fuzz-mutators.c", "afl-fuzz-one.c",    "afl-fuzz-python.c",
+        "afl-fuzz-queue.c", "afl-fuzz-redqueen.c", "afl-fuzz-run.c",    "afl-fuzz-skipdet.c",
+        "afl-fuzz-state.c", "afl-fuzz-stats.c",    "afl-fuzz-statsd.c", "hashmap.c",
+    };
+    const ToolSpec = struct { name: []const u8, sources: []const []const u8 };
+    const tool_specs = [_]ToolSpec{
+        .{ .name = "afl-fuzz", .sources = fuzz_sources },
+        .{ .name = "afl-showmap", .sources = &.{ "afl-showmap.c", "afl-fuzz-mutators.c", "afl-fuzz-python.c" } },
+        .{ .name = "afl-tmin", .sources = &.{"afl-tmin.c"} },
+        .{ .name = "afl-analyze", .sources = &.{"afl-analyze.c"} },
+    };
+    for (tool_specs) |spec| {
+        const tool = b.addExecutable(.{
+            .name = spec.name,
+            .root_module = b.createModule(.{
+                .target = hostToolTarget(b, .fast),
+                .optimize = .fast,
+                .link_libc = true,
+            }),
         });
-
-        install_tools.step.dependOn(afl.builder.getInstallStep());
-        run_afl_cc = Step.Run.create(b, "run afl-cc");
-        run_afl_cc.addFileArg(.{ .relative = .{ .base = .install_bin, .sub_path = "afl-cc" } });
-        run_afl_cc.addArg("-O3");
-        run_afl_cc.step.dependOn(&afl.builder.top_level_steps.get("llvm_exes").?.step);
-        run_afl_cc.step.dependOn(&install_tools.step);
+        tool.root_module.addCSourceFiles(.{ .root = afl_src.path("src"), .files = spec.sources, .flags = tool_flags });
+        tool.root_module.addCSourceFiles(.{ .root = afl_src.path("src"), .files = common_sources, .flags = tool_flags });
+        tool.root_module.addIncludePath(afl_src.path("include"));
+        tool.root_module.linkSystemLibrary("m", .{});
+        const install_tool = b.addInstallArtifact(tool, .{ .dest_dir = .{ .override = .{ .custom = bin_dir } } });
+        tools.dependOn(&install_tool.step);
     }
 
-    run_afl_cc.addArg("-o");
-    const fuzz_exe = run_afl_cc.addOutputFileArg(fuzz_obj.name);
-    run_afl_cc.addFileArg(afl_kit.path("afl.c"));
-    run_afl_cc.addFileArg(bitcodeWithoutObject(fuzz_obj));
-    // ELF linkers resolve libraries left-to-right, so math libraries must follow the bitcode.
-    run_afl_cc.addArg("-lm");
-    run_afl_cc.addArg("-lquadmath");
-
-    return fuzz_exe;
+    return .{
+        .afl_kit = afl_kit,
+        .compiler_rt = compiler_rt.getEmittedBin(),
+        .tools = tools,
+    };
 }
 
-fn addMacosAflFuzzExe(
+fn addSystemAflFuzzExe(
     b: *std.Build,
     target: ResolvedTarget,
     optimize: OptimizeMode,
-    use_system_afl: bool,
     fuzz_obj: *Step.Compile,
 ) ?std.Build.LazyPath {
-    if (!use_system_afl) {
-        std.log.warn("Vendored AFL++ does not currently support macOS fuzz executable linking; use system AFL++", .{});
-        return null;
-    }
-
     const afl_kit = b.lazyDependency("afl_kit", .{}) orelse return null;
     const afl_cc = b.findProgram(.{ .names = &.{"afl-cc"} }) orelse @panic("Could not find 'afl-cc', which is required to build");
     const afl_bin_dir = std.fs.path.dirname(afl_cc) orelse @panic("Could not determine afl-cc directory");
     const afl_compiler_rt = std.Build.LazyPath{ .cwd_relative = b.pathJoin(&.{ afl_bin_dir, "..", "lib", "afl", "afl-compiler-rt.o" }) };
 
+    return linkAflFuzzExe(b, target, optimize, afl_kit, afl_compiler_rt, fuzz_obj);
+}
+
+/// Links a fuzz executable from the fuzz object, instrumented by Zig with
+/// `sanitize_coverage_trace_pc_guard`, AFL++'s runtime, and afl-kit's
+/// `afl.c` driver.
+fn linkAflFuzzExe(
+    b: *std.Build,
+    target: ResolvedTarget,
+    optimize: OptimizeMode,
+    afl_kit: *std.Build.Dependency,
+    afl_compiler_rt: std.Build.LazyPath,
+    fuzz_obj: *Step.Compile,
+) std.Build.LazyPath {
     fuzz_obj.root_module.fuzz = true;
     fuzz_obj.root_module.link_libc = true;
     fuzz_obj.sanitize_coverage_trace_pc_guard = true;
@@ -5881,6 +6242,9 @@ fn addMachineCodeShimLib(
             "udivmodsi4_test.zig", "udivmoddi4_test.zig",     "udivmodti4_test.zig",
             "divti3_test.zig",     "modti3_test.zig",         "float_from_int.zig",
             "int_from_float.zig",  "float_from_int_test.zig", "int_from_float_test.zig",
+            "comparef.zig",        "comparesf2_test.zig",     "comparedf2_test.zig",
+            "extendf.zig",         "extendf_test.zig",        "truncf.zig",
+            "truncf_test.zig",
         }) |file| {
             _ = private_rt.addCopyFile(std.Build.LazyPath.zig_lib.path(b, b.pathJoin(&.{ "compiler_rt", file })), b.pathJoin(&.{ "compiler_rt", file }));
         }
@@ -6898,7 +7262,7 @@ fn addMainExe(
     if (use_bundled_deps) {
         addStaticBinaryenOptionsToModule(exe.root_module);
     }
-    addStaticLlvmOptionsToModule(exe.root_module);
+    addStaticLlvmOptionsToModule(b, exe.root_module, llvm_paths_exe.include);
 
     add_tracy(b, roc_modules.build_options, exe, target, true, tracy);
 
@@ -7030,7 +7394,7 @@ const LlvmSupport = struct {
         }
         step.root_module.addLibraryPath(llvm_paths.lib);
         step.root_module.addIncludePath(llvm_paths.include);
-        addStaticLlvmOptionsToModule(step.root_module);
+        addStaticLlvmOptionsToModule(self.b, step.root_module, llvm_paths.include);
         step.root_module.addImport("llvm_codegen", self.llvm_codegen_module);
         step.root_module.linkLibrary(self.zstd.artifact("zstd"));
         step.root_module.addImport("llvm_compile", self.llvm_compile_module);
@@ -7194,12 +7558,42 @@ const supported_deps_triples = std.StaticStringMap([]const u8).initComptime(.{
 });
 
 // The following is adapted from the Zig compiler at https://codeberg.org/ziglang/zig and licensed under the MIT license. Thanks, Zig team!
-fn addStaticLlvmOptionsToModule(mod: *std.Build.Module) void {
+/// The `zig_llvm.cpp` bindings, compiled once per target and optimize mode and
+/// linked into every binary that links LLVM for that pair.
+const ZigLlvmLibrary = struct {
+    query: std.Target.Query,
+    optimize: OptimizeMode,
+    library: *Step.Compile,
+};
+var zig_llvm_libraries: std.ArrayList(ZigLlvmLibrary) = .empty;
+
+fn zigLlvmLibrary(b: *std.Build, mod: *std.Build.Module, llvm_include: std.Build.LazyPath) *Step.Compile {
+    const target = mod.resolved_target.?;
+    const optimize = mod.optimize.?;
+    for (zig_llvm_libraries.items) |entry| {
+        if (entry.optimize == optimize and entry.query.eql(target.query)) return entry.library;
+    }
     const cpp_cflags = exe_cflags ++ [_][]const u8{"-DNDEBUG=1"};
-    mod.addCSourceFiles(.{
+    const library = b.addLibrary(.{
+        .name = "zig_llvm",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libcpp = if (target.result.os.tag != .windows or target.result.abi != .msvc) true else null,
+        }),
+    });
+    library.root_module.addIncludePath(llvm_include);
+    library.root_module.addCSourceFiles(.{
         .files = &cpp_sources,
         .flags = &cpp_cflags,
     });
+    zig_llvm_libraries.append(b.allocator, .{ .query = target.query, .optimize = optimize, .library = library }) catch @panic("OOM");
+    return library;
+}
+
+fn addStaticLlvmOptionsToModule(b: *std.Build, mod: *std.Build.Module, llvm_include: std.Build.LazyPath) void {
+    mod.linkLibrary(zigLlvmLibrary(b, mod, llvm_include));
 
     const link_static = std.Build.Module.LinkSystemLibraryOptions{
         .preferred_link_mode = .static,

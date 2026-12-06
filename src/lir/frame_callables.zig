@@ -221,12 +221,12 @@ fn builtRecord(store: *const LirStore, stmt: LIR.CFStmt) ?struct { record: Local
 }
 
 /// The capture container `stmt` reads out of `capture`, an erased-callable
-/// procedure's capture argument: a borrowed load of the capture record, or a
-/// view over it.
+/// procedure's capture argument: a load of the capture record, or a view
+/// over it. A frame call passes null, so a take acquires a separate record.
 fn captureContainer(store: *const LirStore, stmt: LIR.CFStmt, capture: LocalId) ?LocalId {
     if (stmt == .assign_low_level) {
         const s = stmt.assign_low_level;
-        if (s.op != .erased_capture_load_borrowed) return null;
+        if (s.op != .erased_capture_load_borrowed and s.op != .erased_capture_take) return null;
         const args = store.getLocalSpan(s.args);
         if (GuardedList.borrowLen(args) == 0 or GuardedList.at(args, 0) != capture) return null;
         return s.target;
@@ -400,7 +400,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             break :blk .{ .direct_arg = .{
                 .callee = s.proc,
                 .positions = positions,
-                .replaces_frame = store.stmtRowOrDefault(s.extra).replaces_frame,
+                .replaces_frame = store.stmtRowOrDefault(s.extra).frame_call != .ordinary,
             } };
         },
         .assign_call_erased => |s| blk: {
@@ -978,7 +978,7 @@ const Packing = struct {
         const stmt = store.getCFStmt(stmt_id);
         if (stmt == .assign_packed_erased_fn) {
             const data = store.stmtRow(stmt.assign_packed_erased_fn.data);
-            return .{ .target = stmt.assign_packed_erased_fn.target, .capture = data.capture, .reuse = data.reuse, .dynamic = false, .frame = data.frame };
+            return .{ .target = stmt.assign_packed_erased_fn.target, .capture = data.capture.get(), .reuse = data.reuse.get(), .dynamic = false, .frame = data.frame };
         }
         if (stmt != .dyn) return null;
         const op = store.stmtRow(stmt.dyn.data);
@@ -1394,7 +1394,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         // longer repacks: release it.
         const packing = Packing.of(store, site.pack) orelse frameInvariant("a frame site that is not a packing");
         if (site.dynamic) {
-            const dyn_stmt = store.getCFStmt(site.pack).dyn;
+            const dyn_stmt = store.getCFStmtImmediate(site.pack).dyn;
             var op = store.stmtRow(dyn_stmt.data);
             const capture_dyn = store.localDyn(op.closure.capture) orelse frameInvariant("a closure whose capture record is not dynamic");
             const storage = try store.addLocal(.{
@@ -1412,10 +1412,10 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
                 .next = next,
             };
         } else {
-            const pack = store.getCFStmt(site.pack).assign_packed_erased_fn;
+            const pack = store.getCFStmtImmediate(site.pack).assign_packed_erased_fn;
             var data = store.stmtRow(pack.data);
             data.frame = true;
-            data.reuse = null;
+            data.reuse = .none;
             data.reuse_unique = false;
             const next = try releaseReuse(store, site.pack, packing.reuse, pack.next);
             store.getCFStmtPtr(site.pack).assign_packed_erased_fn = .{
@@ -1537,7 +1537,7 @@ fn verifyFrames(allocator: Allocator, store: *const LirStore, layouts: *const la
             if (!packing.frame) continue;
             if (packing.reuse != null) frameInvariant("a frame packing repacks an allocation");
             if (packing.dynamic) {
-                const op = store.stmtRow(store.getCFStmt(pack).dyn.data).closure;
+                const op = store.stmtRow(store.getCFStmtImmediate(pack).dyn.data).closure;
                 const storage = store.localDyn(op.frame.?) orelse frameInvariant("a frame closure's storage is not a dynamic local");
                 if (storage.storage != .frame_callable) frameInvariant("a frame closure's storage is not frame-callable storage");
                 const capture = store.localDyn(op.capture) orelse frameInvariant("a frame closure's capture record is not dynamic");
@@ -1742,8 +1742,8 @@ test "returning, storing, or passing a parameter to an erased call lets it escap
                     .target = packed_fn,
                     .data = try f.store.addStmtRow(LIR.PackedErasedFnData, .{
                         .proc = worker,
-                        .capture = record,
-                        .capture_layout = record_layout,
+                        .capture = .some(record),
+                        .capture_layout = .some(record_layout),
                         .on_drop = .none,
                     }),
                     .next = try f.ret(packed_fn),
@@ -1837,8 +1837,8 @@ test "a parameter captured by a callable that keeps it does not escape, wherever
             .target = callable,
             .data = try f.store.addStmtRow(LIR.PackedErasedFnData, .{
                 .proc = lambda,
-                .capture = record,
-                .capture_layout = record_layout,
+                .capture = .some(record),
+                .capture_layout = .some(record_layout),
                 .on_drop = .{ .rc_helper = .{ .op = .decref, .layout_idx = record_layout } },
             }),
             .next = pass,
@@ -1974,13 +1974,13 @@ const PackFixture = struct {
             .target = self.callable,
             .data = try self.f.store.addStmtRow(LIR.PackedErasedFnData, .{
                 .proc = self.worker,
-                .capture = self.capture,
-                .capture_layout = self.capture_layout,
+                .capture = .some(self.capture),
+                .capture_layout = .some(self.capture_layout),
                 .on_drop = if (self.f.layouts.layoutContainsRefcounted(self.f.layouts.getLayout(self.capture_layout)))
                     .{ .rc_helper = .{ .op = .decref, .layout_idx = self.capture_layout } }
                 else
                     .none,
-                .reuse = reuse,
+                .reuse = .of(reuse),
             }),
             .next = next,
         } });
@@ -1999,7 +1999,7 @@ const PackFixture = struct {
     }
 
     fn packData(self: *const PackFixture, pack_stmt: CFStmtId) LIR.PackedErasedFnData {
-        return self.f.store.stmtRow(self.f.store.getCFStmt(pack_stmt).assign_packed_erased_fn.data);
+        return self.f.store.stmtRow(self.f.store.getCFStmtImmediate(pack_stmt).assign_packed_erased_fn.data);
     }
 
     /// The statements of `proc`'s body in flow order along `next` edges,
@@ -2076,7 +2076,7 @@ test "a callable that escapes, or is passed to a frame-replacing call, stays on 
                 .target = result,
                 .proc = p.keeps,
                 .args = try p.f.store.addLocalSpan(&.{p.callable}),
-                .extra = try p.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .replaces_frame = true }),
+                .extra = try p.f.store.addOptionalStmtRow(LIR.CallExtra, .{ .frame_call = .forward }),
                 .next = try p.f.ret(result),
             } }),
             .deferred_call => try p.f.erasedCall(p.callable, &.{}, result, true, try p.f.ret(result)),
@@ -2109,7 +2109,7 @@ test "a frame packing releases the allocation it would have repacked, and calls 
     const proc = try p.packer(&.{reuse}, pack);
     try testing.expectEqual(@as(usize, 1), try p.run());
     const data = p.packData(pack);
-    try testing.expect(data.frame and data.reuse == null);
+    try testing.expect(data.frame and data.reuse == .none);
     // The reuse allocation is released; a capture without reference-counted
     // data needs no release.
     var tags: [8]std.meta.Tag(LIR.CFStmt) = undefined;

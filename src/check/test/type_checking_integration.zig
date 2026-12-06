@@ -18,6 +18,12 @@ const testing = std.testing;
 
 const MethodRegistryTestCheckedTypes = struct {
     store: Store = .{},
+    owner: canonical.NominalTypeKey,
+
+    pub fn nominalMethodOwner(self: *const @This(), _: *const ModuleEnv, stmt: can.CIR.Statement.Idx) ?canonical.NominalTypeKey {
+        std.debug.assert(@backingInt(stmt) == self.owner.source_decl);
+        return self.owner;
+    }
 
     const Store = struct {
         pub fn typeCount(_: Store) usize {
@@ -57,7 +63,7 @@ const MethodRegistryTestModuleIndex = struct {
 /// The source's only associated value is a record, which is not a
 /// reference, so publication resolves it to no method target.
 const MethodRegistryTestReferencedTargets = struct {
-    pub fn methodBindingTarget(_: *@This(), _: ModuleEnv.MethodBinding, _: can.CIR.Expr.Idx, _: static_dispatch.MethodOwner) error{OutOfMemory}!?static_dispatch.ReferencedMethodTarget {
+    pub fn methodBindingTarget(_: *@This(), _: ModuleEnv.MethodBinding, _: can.CIR.Expr.Idx) error{OutOfMemory}!?static_dispatch.ReferencedMethodTarget {
         return null;
     }
 };
@@ -3995,13 +4001,16 @@ test "checked artifact method registry skips nominal associated values" {
         .module_idx = module.moduleIndex(),
         .by_def = &.{},
     };
-    const checked_types = MethodRegistryTestCheckedTypes{};
     const module_index = MethodRegistryTestModuleIndex{};
     var referenced_targets = MethodRegistryTestReferencedTargets{};
 
     var names = canonical.CanonicalNameStore.init(testing.allocator);
     defer names.deinit();
 
+    const checked_types = MethodRegistryTestCheckedTypes{ .owner = .{
+        .module = try names.internModuleIdentity(module.moduleEnvConst().contentIdentityHash().?),
+        .source_decl = @backingInt(module.methodDefEntries()[0].key.owner),
+    } };
     var registry = try static_dispatch.MethodRegistry.fromModule(
         testing.allocator,
         module,
@@ -4245,7 +4254,7 @@ test "check type - nominal - local method type - fail" {
         \\
         \\But I need it to have the type:
         \\
-        \\    Utf8Format, Str -> Try(encoded, err)
+        \\    Utf8Format, Str -> Try(_encoded, _err)
         \\
         \\
         ,
@@ -7539,7 +7548,7 @@ test "check type - record extension - named flex ext from instantiation" {
         \\
         \\bar = use_record
     ;
-    try checkTypesModule(source, .{ .pass = .{ .def = "bar" } }, "{ name: Str, ..others } -> Str");
+    try checkTypesModule(source, .{ .pass = .{ .def = "bar" } }, "{ name: Str, .._others } -> Str");
 }
 
 test "check type - record extension - mismatch should fail" {
@@ -8910,7 +8919,9 @@ test "check type - monomorphic top-level numeric constant cannot be used at mult
     try checkTypesModule(source, .fail_first, "Type Mismatch");
 }
 
-test "check type - monomorphic top-level empty list cannot be used at multiple element types" {
+test "check type - polymorphic top-level empty list is used at multiple element types" {
+    // `xs`'s item type carries no requirement, so `xs` generalizes and each
+    // use instantiates it (design.md "Polymorphic Constants").
     const source =
         \\xs = []
         \\a : List(I64)
@@ -8918,7 +8929,7 @@ test "check type - monomorphic top-level empty list cannot be used at multiple e
         \\b : List(Str)
         \\b = xs
     ;
-    try checkTypesModule(source, .fail_first, "Type Mismatch");
+    try checkTypesModule(source, .{ .pass = .last_def }, "List(Str)");
 }
 
 test "check type - mutually recursive functions - three-way polymorphic" {
@@ -10522,11 +10533,12 @@ test "check type - polarity - annotated value body is bounded" {
     try checkTypesModule(source, .fail_first, "Type Mismatch");
 }
 
-test "check type - value rows - an annotated top-level value keeps its row at every use" {
-    // An annotated value's row is the annotation's, closed as written, and no
-    // use widens it (design.md "Value Rows: Uses Share One Row"): `e` is
-    // `[Boom]`, and a `match` whose patterns name `A` is a mismatch at the
-    // use, reported as the use's own mismatch rather than as `e` producing `A`.
+test "check type - value rows - an annotated top-level constant's row is quantified" {
+    // `e : [Boom]` opens its row implicitly in an output position, and the
+    // row carries no requirement, so `e` quantifies it (design.md
+    // "Polymorphic Constants"): the `match` reads `e` at `[A, Boom, ..]`, and
+    // `A`, which `e` never produces, is unmatchable (design.md "Pattern-Only
+    // Tags").
     const source =
         \\e : [Boom]
         \\e = Boom
@@ -10537,7 +10549,7 @@ test "check type - value rows - an annotated top-level value keeps its row at ev
         \\    _ => "other"
         \\}
     ;
-    try checkTypesModule(source, .fail_first, "Type Mismatch");
+    try checkTypesModule(source, .fail_first, "Unmatchable Pattern");
 }
 
 test "check type - value rows - returning an annotated top-level value widens the function's result" {
@@ -10558,12 +10570,12 @@ test "check type - value rows - returning an annotated top-level value widens th
     try test_env.assertDefType("e", "[Boom]");
 }
 
-test "check type - value rows - an unannotated top-level value's row is shared by its uses" {
-    // Every use of `e` in its module widens one row (design.md "Value Rows:
-    // Uses Share One Row"): a `match` naming `Zed` and a call where
-    // `[Aa, Boom, ..]` is accepted leave `e` at `[Aa, Boom, Zed]`, which the
-    // module closes when it finishes. Nothing produces `Zed`, so its branch is
-    // reported as unmatchable (design.md "Pattern-Only Tags").
+test "check type - value rows - an unannotated top-level constant's row is instantiated by each use" {
+    // `e`'s row carries no requirement, so `e` quantifies it (design.md
+    // "Polymorphic Constants"): the call reads `e` at `[Aa, Boom, ..]` and the
+    // `match` at `[Boom, Zed, ..]`, and `e` itself stays `[Boom]`. Nothing
+    // produces `Zed`, so its branch is reported as unmatchable (design.md
+    // "Pattern-Only Tags").
     const source =
         \\e = Boom
         \\
@@ -10585,14 +10597,12 @@ test "check type - value rows - an unannotated top-level value's row is shared b
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertOneTypeWarning("Unmatchable Pattern");
-    try test_env.assertDefTypeOptions("e", "[Aa, Boom, Zed]", .{ .allow_type_errors = true });
+    try test_env.assertDefTypeOptions("e", "[Boom]", .{ .allow_type_errors = true });
 }
 
-test "check type - value rows - two uses at different closed unions are a mismatch" {
-    // One shared row cannot be both closed unions (design.md "Value Rows:
-    // Uses Share One Row"), exactly as for a local value: the second use is
-    // the mismatch, and the fix is a tag written at each use or an
-    // annotation on the value.
+test "check type - value rows - a constant is used at two different closed unions" {
+    // `e`'s row carries no requirement, so each use instantiates it at its
+    // own closed union (design.md "Polymorphic Constants").
     const source =
         \\e = Boom
         \\
@@ -10604,14 +10614,13 @@ test "check type - value rows - two uses at different closed unions are a mismat
         \\
         \\both = "${first(e)} ${last(e)}"
     ;
-    try checkTypesModule(source, .fail_first, "Type Mismatch");
+    try checkTypesModule(source, .{ .pass = .last_def }, "Str");
 }
 
-test "check type - value rows - an importer reads a top-level value at its closed row" {
-    // `choice` widens `e`'s shared row to `[A, Boom]`, and the module closes it
-    // there, so an importer reads `e : [A, Boom]` exactly (design.md "Value
-    // Rows: Uses Share One Row"): a use at that row is accepted and a use
-    // needing `C` is a mismatch at the importer.
+test "check type - value rows - an importer instantiates a constant's quantified row" {
+    // `e`'s row carries no requirement, so `e` quantifies it (design.md
+    // "Polymorphic Constants"): `choice` reads `e` at `[A, Boom, ..]`, `e`
+    // stays `[Boom]`, and an importer instantiates it at any wider union.
     const source_lib =
         \\module [e, choice]
         \\
@@ -10622,7 +10631,7 @@ test "check type - value rows - an importer reads a top-level value at its close
     var lib_env = try TestEnv.init("Lib", source_lib);
     defer lib_env.deinit();
     try std.testing.expectEqual(@as(usize, 0), try lib_env.typeProblemCount());
-    try lib_env.assertDefTypeOptions("e", "[A, Boom]", .{ .allow_type_errors = false, .allow_can_errors = true });
+    try lib_env.assertDefTypeOptions("e", "[Boom]", .{ .allow_type_errors = false, .allow_can_errors = true });
 
     const source_same =
         \\import Lib
@@ -10642,16 +10651,15 @@ test "check type - value rows - an importer reads a top-level value at its close
     ;
     var wider_env = try TestEnv.initWithImport("Wider", source_wider, "Lib", &lib_env);
     defer wider_env.deinit();
-    try std.testing.expect(try wider_env.typeProblemCount() > 0);
+    try wider_env.assertNoErrors();
 }
 
-test "check type - polarity - a defaulted field use of an annotated value keeps its row" {
+test "check type - polarity - a defaulted field use of an annotated constant instantiates its row" {
     // A defaulted record field's default expression is an ordinary USE SITE
-    // of `e`, and `e : [Boom]` is closed at every use (design.md "Value Rows:
-    // Uses Share One Row"), so a field typed `[A, Boom]` cannot default to it.
-    // The use is checked later than every other use (`checkPendingDefaults`
-    // is the first pass of `finalizeTypes`), and the report is the use's own
-    // mismatch rather than a claim that `e` produces `A`.
+    // of `e`. `e : [Boom]` quantifies its implicitly opened row (design.md
+    // "Polymorphic Constants"), so a field typed `[A, Boom]` defaults to an
+    // instance of it, although that use is checked later than every other
+    // use (`checkPendingDefaults` is the first pass of `finalizeTypes`).
     const source =
         \\e : [Boom]
         \\e = Boom
@@ -10660,7 +10668,7 @@ test "check type - polarity - a defaulted field use of an annotated value keeps 
     ;
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertNoErrors();
 }
 
 test "check type - polarity - a defaulted field use at the annotated width is clean" {
@@ -10974,15 +10982,24 @@ test "check type - polarity - nested widening is rejected even against an open i
     );
 }
 
-test "check type - polarity - a where-method result's closed ok row is widened into the annotated result" {
-    // Per-use opening is withheld from a `Try`'s ok row, so `x.m()` has the
-    // closed ok row the where clause writes. That row is within the row
-    // coercion's reach (a tag payload of `Try`'s backing), so the body's value
-    // relates to the annotated result through a widening copy and crosses
-    // into it through a row coercion (design.md "Row Subsumption").
+test "check type - polarity - a where-method result's closed ok row is not widened into the annotated result" {
+    // A where-method's rows in the arguments of `Try` are generated as
+    // written, and no coercion reaches an argument of a named type, so
+    // `x.m()` does not fit a result whose ok row lists another tag.
     const source =
         \\describe : a -> Try([Some(Str), None], [E1]) where [a.m : a -> Try([Some(Str)], [E1])]
         \\describe = |x| x.m()
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeError("Type Mismatch");
+}
+
+test "check type - polarity - a where-method result's closed ok row is rebuilt into the annotated result" {
+    // Rebuilding the ok value constructs it at the result's row.
+    const source =
+        \\describe : a -> Try([Some(Str), None], [E1]) where [a.m : a -> Try([Some(Str)], [E1])]
+        \\describe = |x| x.m().map_ok(|Some(s)| Some(s))
         \\
         \\closed_try : Try([Some(Str)], [E1])
         \\closed_try = Ok(Some("cv"))
@@ -11019,14 +11036,15 @@ test "check type - polarity - named ext in output position does not warn" {
     try checkTypesModule(source, .{ .pass = .last_def }, "Str -> [Fail, Ok, ..others]");
 }
 
-test "check type - polarity - explicit anonymous ext on a value is rejected" {
-    // A value binding cannot quantify a row, so `..` on its annotation claims
-    // a polymorphism it does not have.
+test "check type - polarity - explicit anonymous ext on a constant is redundant" {
+    // A constant quantifies its implicitly opened output row (design.md
+    // "Polymorphic Constants"), so a written `..` adds nothing, as on a
+    // function's result.
     const source =
         \\e : [Boom, ..]
         \\e = Boom
     ;
-    try checkTypesModule(source, .fail, "Value Is Not Polymorphic");
+    try checkTypesModule(source, .fail, "Redundant Open Tag Union");
 }
 
 test "check type - polarity - explicit anonymous ext in an input position does not warn" {
@@ -11271,7 +11289,7 @@ test "check type - exhaustive match is inferred as closed" {
     try checkTypesModuleDefs(
         source,
         &.{
-            .{ .def = "test", .expected = "[Red] -> Try([Red], err)" },
+            .{ .def = "test", .expected = "[Red] -> Try([Red], _err)" },
         },
     );
 }
@@ -11591,12 +11609,14 @@ test "check type - exhaustive match closes tag union through tag then record" {
 
 test "check type - exhaustive match opens and closes tag unions through tag then record then tuple" {
     // Two record fields inside Ok's payload: `status` is exhaustively matched (On/Off)
-    // so it should be closed, while `mode` always has a wildcard so it stays open.
+    // so it should be closed. Both statuses cover arbitrary speed tags, so
+    // the speed position stays open even though one arm names Fast.
     // Tests that closure traverses tag -> record -> field independently per field.
     const source =
         \\test = |x| {
         \\  match(x) {
         \\    Ok({ status: On, mode: (Big, Fast) }) => "ok-on"
+        \\    Ok({ status: On, mode: (Big, _) }) => "ok-on-other-speed"
         \\    Ok({ status: Off, mode: (Big, _) }) => "ok-off"
         \\    Err(_e) => "err"
         \\  }
@@ -11950,6 +11970,14 @@ test "check type - exhaustive match close with value reuse after match" {
         \\
         \\    [Blue, Red]
         \\
+        \\This `match` limits the tag union to the tags its branches name, because no branch handles any other tag:
+        \\```roc
+        \\  _narrow_result = match val {
+        \\    Red => "red"
+        \\  }
+        \\```
+        \\
+        \\
         \\
     );
 }
@@ -11992,6 +12020,14 @@ test "check type - exhaustive match close with value reuse - no static dispatch"
         \\But `accept_broad` needs the first argument to be:
         \\
         \\    [Blue, Red]
+        \\
+        \\This `match` limits the tag union to the tags its branches name, because no branch handles any other tag:
+        \\```roc
+        \\  _narrow_result = match val {
+        \\    Red => "red"
+        \\  }
+        \\```
+        \\
         \\
         \\
     );
@@ -12130,6 +12166,14 @@ test "check type - annotated open return type still closed by exhaustive match w
         \\But `accept_broad` needs the first argument to be:
         \\
         \\    [Blue, Red]
+        \\
+        \\This `match` limits the tag union to the tags its branches name, because no branch handles any other tag:
+        \\```roc
+        \\  _narrow_result = match val {
+        \\    Red => "red"
+        \\  }
+        \\```
+        \\
         \\
         \\
     );
@@ -14046,7 +14090,7 @@ test "check type - dispatch - weak receiver grounded by a later requirement disc
         \\    step = |_| T2.C2
         \\}
         \\T2 := [C2]
-        \\make : {} -> a
+        \\make : {} -> a where [a.step : a -> b]
         \\make = |_| crash "n"
         \\w = make({})
         \\h = |_u| w.step()
@@ -14301,7 +14345,7 @@ test "check type - def order independence - residual dispatch report with requir
     // residual judgment's excluded-receiver requirement walk visits `shared`'s
     // var before `g`'s plain interface walk does.
     const source =
-        \\make : {} -> a
+        \\make : {} -> a where [a.to_str : a -> Str]
         \\make = |_| crash "no value"
         \\weak = make({})
         \\shared = [weak]
@@ -14317,7 +14361,7 @@ test "check type - def order independence - residual dispatch report with interf
     // Control: identical module with `g` ahead of `f`, so `g`'s plain
     // interface walk reaches `weak` before any requirement walk runs.
     const source =
-        \\make : {} -> a
+        \\make : {} -> a where [a.to_str : a -> Str]
         \\make = |_| crash "no value"
         \\weak = make({})
         \\shared = [weak]
@@ -14358,7 +14402,7 @@ fn expectRejectedDefaultTargetProblemShape(test_env: *TestEnv) TestEnv.TestEnvEr
 
 test "check type - rejected default target leaves merged weak argument polymorphic" {
     const source =
-        \\poly : {} -> a
+        \\poly : {} -> c where [c.wobble : c -> c]
         \\poly = |_| crash "n"
         \\helper : c, d -> d where [c.wobble : c -> c]
         \\helper = |_x, y| y
@@ -14381,7 +14425,7 @@ test "check type - rejected default target leaves merged weak argument polymorph
 
 test "check type - rejected quote default target leaves merged weak argument polymorphic" {
     const source =
-        \\poly : {} -> a
+        \\poly : {} -> c where [c.wobble : c -> c]
         \\poly = |_| crash "n"
         \\helper : c, d -> d where [c.wobble : c -> c]
         \\helper = |_x, y| y
@@ -14404,7 +14448,7 @@ test "check type - rejected default target leaves unreached weak argument polymo
     // this is the exact outcome the test above requires when the argument IS
     // reached.
     const source =
-        \\poly : {} -> a
+        \\poly : {} -> c where [c.wobble : c -> c]
         \\poly = |_| crash "n"
         \\helper : c, d -> d where [c.wobble : c -> c]
         \\helper = |_x, y| y
@@ -14457,7 +14501,7 @@ test "check type - dispatch - cap-free generational discharge across pending sch
         }
     }
     try source_builder.appendSlice(allocator,
-        \\make : {} -> a
+        \\make : {} -> a where [a.step : a -> b]
         \\make = |_| crash "seed"
         \\w1 = make({})
         \\
@@ -15260,9 +15304,10 @@ test "check type - declaration body - bare re-export of a parameterized type has
 
 test "check type - declaration body - bare imported parameterized alias has too few args" {
     var lib = try TestEnv.init("BareLib",
-        \\Pair(a) : (a, a)
+        \\BareLib := [].{ Pair(a) : (a, a) }
     );
     defer lib.deinit();
+    try lib.assertNoErrors();
     var env = try TestEnv.initWithImport("BareMain",
         \\import BareLib
         \\
@@ -15568,6 +15613,27 @@ test "check type - row subsumption - a call widens a forwarded closed result row
     try test_env.assertNoErrors();
 }
 
+test "issue 13297: a bounded output cannot forward an arbitrary input row" {
+    var env = try TestEnv.init("Test",
+        \\forward : [B, ..] -> [B]
+        \\forward = |x| x
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
+}
+
+test "issue 13297: try propagation cannot forward an arbitrary input row into a bounded error" {
+    var env = try TestEnv.init("Test",
+        \\forward : Try(U64, [E, ..]) -> Try(U64, [E])
+        \\forward = |t| {
+        \\    v = t?
+        \\    Ok(v)
+        \\}
+    );
+    defer env.deinit();
+    try env.assertOneTypeError("Type Mismatch");
+}
+
 test "check type - row subsumption - a forwarder's input row stays closed" {
     // Re-opening the forwarded result must not re-open the input row it is
     // one class with: a call at a tag the input does not list is rejected.
@@ -15730,6 +15796,60 @@ test "methods on open rows - the requirement is written on the row variable for 
         .{ .def = "is_red", .expected =
         \\[Red, ..a] -> Bool where [a.is_eq : a, a -> Bool]
         },
+    });
+}
+
+test "methods on open rows - a captured callback result can gain tags after local function generalization" {
+    var test_env = try TestEnv.init("Test",
+        \\check = |field| {
+        \\    on = |p| field(p) == On
+        \\    match field({}) {
+        \\        Unset => on({})
+        \\        _ => False
+        \\    }
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "methods on open rows - a captured record's method is selected by its enclosing binding" {
+    var test_env = try TestEnv.init("Test",
+        \\Named := { name : Str }.{
+        \\    ok : Named -> Bool
+        \\    ok = |_| True
+        \\}
+        \\check = |get| {
+        \\    ask = |p| {
+        \\        r = get(p)
+        \\        _ = r.name
+        \\        r.ok()
+        \\    }
+        \\    named : Named
+        \\    named = get({})
+        \\    (ask({}), named.name)
+        \\}
+    );
+    defer test_env.deinit();
+    try test_env.assertNoErrors();
+}
+
+test "methods on open rows - an escaped row's equality requirement rejects a function payload at the call" {
+    var test_env = try TestEnv.init("Test",
+        \\check = |field| {
+        \\    on = |p| field(p) == On
+        \\    match field({}) {
+        \\        Unset => on({})
+        \\        _ => False
+        \\    }
+        \\}
+        \\bad = check(|_| Fn(|x| x))
+    );
+    defer test_env.deinit();
+    try test_env.assertOneTypeErrorHighlightsWithin("Type Does Not Support Equality", .{
+        .line = 8,
+        .start_column = 7,
+        .end_column = 12,
     });
 }
 

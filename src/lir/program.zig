@@ -40,6 +40,12 @@ pub const StaticDataExport = struct {
     /// link keeps one definition for all of them. Never set with
     /// `is_exported`.
     content_named: bool = false,
+    /// A stored constant's image, named by its digest
+    /// (`poolImageSymbolName`) rather than by the program: every program
+    /// holding the image names it so, and a unit image leaves it to the
+    /// constant pool (design.md "Constant Pool"). Never set with
+    /// `is_exported`.
+    pool_image: bool = false,
     /// Pointer relocations from this symbol's bytes to other symbols.
     relocations: []const StaticDataRelocation = &.{},
 };
@@ -130,11 +136,14 @@ pub const FnVariantId = enum(u32) { _ };
 /// Own captures belong to `source`; solved captures name their producer span.
 pub const FrozenCallableContext = struct {
     abi: enum { finite, erased },
+    /// The function at its instance (`Instances.SpecFnId`).
     source: u32,
     fn_type: u32,
+    /// The instance `fn_type` reads under.
+    fn_type_env: u32 = 0,
     captures: union(enum) {
         own: u32,
-        solved: struct { start: u32, len: u32 },
+        solved: struct { start: u32, len: u32, env: u32 = 0 },
     },
 };
 
@@ -157,7 +166,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 392);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 400);
 }
 
 /// Capture field copied from a checked binding into a callable payload. `id`
@@ -191,7 +200,7 @@ pub const FnVariant = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 424);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 432);
 }
 
 /// Runtime tag-union encoding for a finite callable set.
@@ -210,7 +219,7 @@ pub const ErasedFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 440);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 448);
 }
 
 /// Runtime encoding for an erased callable value type.
@@ -223,7 +232,7 @@ pub const ErasedFns = struct {
 pub const ConstPlanId = enum(u32) { _ };
 
 const ExpectSiteKey = struct {
-    file: u32,
+    file: collections.OptionalU32,
     line: u32,
     column: u32,
     region_start: u32,
@@ -259,8 +268,6 @@ pub const ConstPlan = union(enum) {
     str,
     list: ConstPlanId,
     box: ConstPlanId,
-    /// A semantic Box(sequence), whose record is a view of its erased allocation.
-    boxed_sequence: BoxedSequencePlan,
     tuple: []const ConstPlanId,
     record: []const ConstPlanId,
     tag_union: []const ConstTagVariant,
@@ -273,27 +280,6 @@ pub const ConstPlan = union(enum) {
     /// A function value of a `.boxy` compile-time program, stored by what
     /// it captured (`postcheck.Boxy.StoredFn`).
     boxy_fn,
-};
-
-/// The semantic payload and committed record view of a boxed Iter or Stream.
-pub const BoxedSequencePlan = struct {
-    payload: ConstPlanId,
-    view_layout: layout.Idx,
-
-    /// The length and step plans in the builtin record's canonical logical order.
-    pub fn recordPlans(self: BoxedSequencePlan, plans: []const ConstPlan) [2]ConstPlanId {
-        var current = self.payload;
-        for (0..plans.len) |_| {
-            const plan = plans[@backingInt(current)];
-            if (plan == .named) {
-                current = plan.named.backing;
-                continue;
-            }
-            if (plan != .record or plan.record.len != 2) base.invariant("boxed sequence plan omitted its two-field record", .{});
-            return .{ plan.record[0], plan.record[1] };
-        }
-        base.invariant("boxed sequence plan contains a nominal cycle", .{});
-    }
 };
 
 /// Constant root metadata needed after LIR interpretation finishes.
@@ -311,6 +297,11 @@ pub const ConstRootPlan = struct {
     /// representation evidence from the public checked type.
     ret_type: const_store.ConstTypeId,
     plan: ConstPlanId,
+    /// The shape of `ret_type` when it is not the evaluated value's: a
+    /// Solved program's root is stored at its declaring module's rows, which
+    /// rows the program joined can widen past. An image of the root is
+    /// written at this shape, each tag at its variant of the same name.
+    stored: ?RootShape = null,
     /// Consumer-requested materialization slot, when the root manifest asks
     /// for one. Other reads may declare additional representation-specific
     /// slots; this field is not the complete publication inventory.
@@ -406,8 +397,6 @@ pub const StaticDataParts = struct {
         /// children.
         list: u64,
         box,
-        /// One sequence record child, with its committed step byte offset.
-        boxed_sequence: u32,
         tag: u32,
         callable: struct {
             proc: LIR.LirProcSpecId,
@@ -465,6 +454,17 @@ pub const compiler_symbol_namespace = "roc__";
 /// object-cache pack carries.
 pub const content_data_symbol_prefix = compiler_symbol_namespace ++ "h";
 
+/// Prefix of a stored constant's image named by its digest:
+/// `roc__i{digest}`, the digest in lowercase hex (design.md "Constant
+/// Pool"). A unit image references such an image as a pool import, which a
+/// link resolves to the one copy it places.
+pub const pool_image_symbol_prefix = compiler_symbol_namespace ++ "i";
+
+/// The symbol of the stored image whose digest is `digest`.
+pub fn poolImageSymbolName(allocator: Allocator, digest: [32]u8) Allocator.Error![]u8 {
+    return try std.fmt.allocPrint(allocator, pool_image_symbol_prefix ++ "{s}", .{&std.fmt.bytesToHex(digest, .lower)});
+}
+
 /// Symbol of the value in static-data slot `id`: `roc__d{id}`. The naming
 /// scheme is in design.md, "Object Symbol Names".
 pub fn staticDataSymbolName(allocator: Allocator, id: LIR.StaticDataId) Allocator.Error![]u8 {
@@ -486,14 +486,11 @@ pub const BoxyExport = struct {
     /// For a template's worker, generic or integer list: the template's
     /// position in its module's checked table, which a needs list naming
     /// the worker by identity resolves it to in the module's current
-    /// checked module.
-    template: u32 = no_template,
+    /// checked module. Absent for a worker that is no template's.
+    template: collections.OptionalU32 = .none,
     /// Whether another unit can read the record: only these records are in
     /// the module's export digest, which its importers' keys fold in.
     visible: bool = false,
-
-    /// `template` of a worker that is no template's.
-    pub const no_template = std.math.maxInt(u32);
 };
 
 /// Everything one lowering produced: the procedure store, its layouts, the
@@ -700,7 +697,6 @@ pub fn deinitConstPlans(allocator: Allocator, plans: []const ConstPlan) void {
             .str,
             .list,
             .box,
-            .boxed_sequence,
             .named,
             .boxy_fn,
             => {},

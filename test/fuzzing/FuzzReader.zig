@@ -50,6 +50,32 @@ pub fn intRangeLessThan(self: *Self, comptime T: type, min: T, max: T) T {
     return self.intRangeAtMost(T, min, max - 1);
 }
 
+/// Number of unread bytes remaining in this reader's slice.
+pub fn remaining(self: *const Self) usize {
+    return self.data.len - self.position;
+}
+
+/// Slice off up to `len` bytes into an isolated child reader, advancing this
+/// reader past the window. Reads past the end of the child window return zeros
+/// without consuming any bytes from subsequent windows.
+pub fn subWindow(self: *Self, len: usize) Self {
+    const avail = self.remaining();
+    const take = @min(len, avail);
+    const slice = self.data[self.position .. self.position + take];
+    self.position += take;
+    return Self.init(slice);
+}
+
+/// Read a 1-byte length prefix (clamped to `max_len`) and return an isolated
+/// child reader of that length. When no input remains, returns an empty window
+/// without advancing.
+pub fn readWindow(self: *Self, max_len: usize) Self {
+    if (self.remaining() == 0) return Self.init(&.{});
+    const raw = self.readByte();
+    const len = @min(@as(usize, raw), max_len);
+    return self.subWindow(len);
+}
+
 fn bytesForRange(range: u64) usize {
     if (range <= 0x100) return 1;
     if (range <= 0x10000) return 2;

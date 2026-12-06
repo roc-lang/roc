@@ -95,12 +95,12 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-underscore))
-			(e-call (constraint-fn-var 311)
+			(e-call (constraint-fn-var 291)
 				(e-lookup-local
 					(p-assign (ident "processDict")))
-				(e-dispatch-call (method "insert") (constraint-fn-var 272)
+				(e-dispatch-call (method "insert") (constraint-fn-var 266)
 					(receiver
-						(e-call (constraint-fn-var 268)
+						(e-call (constraint-fn-var 264)
 							(e-lookup-external
 								(builtin))))
 					(args

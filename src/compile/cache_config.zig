@@ -426,10 +426,34 @@ pub const Constants = struct {
     ///      and generalized local scopes record whether their scheme holds an
     ///      uncommitted tag tail.
     /// 199: combines the 198 entry with the 194 entry above.
-    /// 200: combines the two independent 199 entries.
-    /// 201: unary `!` canonicalizes to a call to `Bool.not`, combined with the
-    ///      200 entry.
-    pub const CACHE_VERSION = 201;
+    /// 200: two independent entries. Checked bindings and stored constant
+    ///      types carry no iterator representation fields; and, separately,
+    ///      a combination of the two independent 199 entries.
+    /// 201: unary `!` canonicalizes to a call to `Bool.not`, on top of the 200
+    ///      entry that combines the 199 entries.
+    /// 202: combines the 201 entry with the 200 entry that removes iterator
+    ///      representation fields.
+    /// 203: hoist-root selection judges every closed expression by whether
+    ///      its type holds a function, and a payload-free tag is no root.
+    /// 204: combines the 203 entry with checked envelope versions 51 and 52
+    ///      (compile-time roots the checked-value writer completes when they
+    ///      read only constants it completes, and builtin-conflicting import
+    ///      bindings rejected).
+    /// 205: selected data hoists carry their callable-slot proof and validation
+    /// candidates survive until request eligibility is known.
+    /// 206: absent optional ids and indices are stored as zero.
+    /// 207: each module records the top-level value definition that owns each
+    /// of its nodes.
+    /// 208: remaining absences in backend, runtime and module data are explicit.
+    /// 209: each module records its numeral-node index.
+    /// 210: a default app records its `echo!` among its hosted definitions.
+    /// 211: each module's node store records which expressions are
+    /// literal-only.
+    /// 212: a type store keeps each slot's kind in its payload word, and a
+    /// sealed store keeps only the descriptors and pool entries its classes
+    /// reach.
+    /// 213: whole-file literal nodes name their file dependency.
+    pub const CACHE_VERSION = 213;
 };
 
 /// Configuration for the Roc cache system.

@@ -36,7 +36,7 @@ const NominalType = types_mod.NominalType;
 /// A mapping from source type variables to destination type variables.
 /// Callers may preseed exact source substitutions; copying reuses those
 /// destination roots and memoizes every newly copied root in the same map.
-const VarMapping = @import("collections").DenseMap(Var, Var);
+const VarMapping = @import("collections").EpochMap(Var, Var);
 
 /// Explicit source declaration identity for alias substitutions performed
 /// while copying a type graph between module stores.
@@ -115,7 +115,6 @@ const CopyContext = struct {
 /// from the source var.
 const Fill = struct {
     placeholder: Var,
-    empty_tag_union_is_default: bool,
     nominal_backing_structure: bool,
     /// A tag row a host-boundary annotation wrote is the same host row in
     /// every module that imports it (design.md "Row Joins").
@@ -129,6 +128,7 @@ const Fill = struct {
     compared_plain: bool,
     annotation_tag_union: bool,
     uncommitted_tag_tail: bool,
+    requires_tag_row: bool,
 };
 
 const IdentityResult = enum { flex, rigid };
@@ -382,7 +382,6 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
 
     const fill = Fill{
         .placeholder = placeholder_var,
-        .empty_tag_union_is_default = resolved.desc.flags.empty_tag_union_is_default,
         .nominal_backing_structure = resolved.desc.flags.nominal_backing_structure,
         .host_fixed_row = resolved.desc.flags.host_fixed_row,
         .uncommitted_record_tail = resolved.desc.flags.uncommitted_record_tail,
@@ -391,6 +390,7 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
         .compared_plain = resolved.desc.flags.compared_plain,
         .annotation_tag_union = resolved.desc.flags.annotation_tag_union,
         .uncommitted_tag_tail = resolved.desc.flags.uncommitted_tag_tail,
+        .requires_tag_row = resolved.desc.flags.requires_tag_row,
     };
 
     // NOTE: a copied var whose content is a flex carrying a literal-conversion
@@ -552,7 +552,6 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
         .content = content,
         .rank = types_mod.Rank.generalized,
         .flags = .{
-            .empty_tag_union_is_default = fill.empty_tag_union_is_default,
             .nominal_backing_structure = fill.nominal_backing_structure,
             .host_fixed_row = fill.host_fixed_row,
             .uncommitted_record_tail = fill.uncommitted_record_tail,
@@ -561,6 +560,7 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
             .compared_plain = fill.compared_plain,
             .annotation_tag_union = fill.annotation_tag_union,
             .uncommitted_tag_tail = fill.uncommitted_tag_tail,
+            .requires_tag_row = fill.requires_tag_row,
         },
     });
     try ctx.scratch.values.append(ctx.allocator, fill.placeholder);
@@ -609,7 +609,7 @@ fn stepIdentity(ctx: *CopyContext, frame: *IdentityFrame) std.mem.Allocator.Erro
             },
             .await_fn => {
                 frame.pending.fn_var = machine.values.pop().?;
-                if (!frame.source_constraints[frame.idx].interpolation.isPresent()) {
+                if (frame.source_constraints[frame.idx].interpolation == .none) {
                     frame.stage = .finish_constraint;
                     continue;
                 }

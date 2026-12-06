@@ -1,5 +1,9 @@
 //! Fuzzing for Roc type checking with generated well-typed source.
 //!
+//! The first input byte selects the specialization strategy checking runs
+//! compile-time evaluation under, as `roc check --specialize` does
+//! (`CompileConfig.checkStrategyFromByte`); the rest generates the source.
+//!
 //! To build just the repro executable:
 //!   zig build build-repro-typecheck
 //!
@@ -14,18 +18,24 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const compile = @import("compile");
-const roc_target = @import("roc_target");
+const CompileConfig = @import("CompileConfig.zig");
 const FuzzHarness = @import("FuzzHarness.zig");
 const FuzzReader = @import("FuzzReader.zig");
 const TypedCodeGenerator = @import("TypedCodeGenerator.zig");
 
-const BuildEnv = compile.BuildEnv;
-
-pub export fn zig_fuzz_init() void {}
+pub export fn zig_fuzz_init() void {
+    FuzzHarness.installCrashHandling();
+}
 
 pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     zig_fuzz_test_inner(buf, len, false);
+}
+
+/// Print the compiler configuration `input` selects (read by the repro
+/// executable).
+pub fn describeInput(input: []const u8) void {
+    var reader = FuzzReader.init(input);
+    CompileConfig.printCheck(CompileConfig.checkStrategyFromByte(reader.readByte()));
 }
 
 pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
@@ -37,6 +47,7 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
 
     const input = buf[0..@intCast(len)];
     var reader = FuzzReader.init(input);
+    const strategy = CompileConfig.checkStrategyFromByte(reader.readByte());
 
     var generator = TypedCodeGenerator.init(gpa, &reader);
     defer generator.deinit();
@@ -55,14 +66,17 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     }
 
     const fuzz_io = std.Io.Threaded.global_single_threaded.io();
-    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, "/tmp/roc-fuzz-typecheck", generated_files) catch @panic("failed to write generated typecheck fuzz source");
+    const tmp_root = "/tmp/roc-fuzz-typecheck";
+    const abs_paths = FuzzHarness.writeGeneratedFiles(gpa, fuzz_io, tmp_root, generated_files) catch @panic("failed to write generated typecheck fuzz source");
     defer FuzzHarness.freeGeneratedPaths(gpa, abs_paths);
 
     const cwd = std.Io.Dir.cwd().realPathFileAlloc(fuzz_io, ".", gpa) catch @panic("failed to resolve cwd");
     defer gpa.free(cwd);
 
-    var build_env = BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, fuzz_io, .lss) catch @panic("OOM during BuildEnv init");
+    var build_env = CompileConfig.initBuildEnv(gpa, fuzz_io, cwd, strategy) catch @panic("OOM during BuildEnv init");
     defer build_env.deinit();
+
+    FuzzHarness.isolatePackages(&build_env, tmp_root);
     build_env.setPostCheckPublicationMode(.none);
 
     build_env.build(abs_paths[generator.mainModule()]) catch |err| switch (err) {

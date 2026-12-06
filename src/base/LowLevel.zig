@@ -117,7 +117,13 @@ pub const LowLevel = enum(u16) {
     /// never shared, so unlike `list_sublist` the result is born unique.
     list_clear,
     list_map_prepare_reuse,
+    /// Whether `List.map` may write its output into the prepared list's
+    /// allocation. Its last operand is `typeOnlyOperands`' output list, whose
+    /// item type is the one the in-place loop writes: the transform's result
+    /// type is that of a reference that may never be called.
     list_map_can_reuse,
+    /// Retypes the prepared list to the output list's type, which its
+    /// type-only second operand has.
     list_map_cast_unsafe,
     /// `list_move_out_unsafe` for a buffer retyped to `List.map`'s output item.
     /// Its third operand is `typeOnlyOperands`' input list, the list the
@@ -646,10 +652,10 @@ pub const LowLevel = enum(u16) {
     erased_capture_load,
     /// ARC-only borrowing variant of erased_capture_load.
     erased_capture_load_borrowed,
-    /// Pack an erased step and its length hint into one opaque sequence handle.
-    boxed_sequence_pack,
-    /// Unpack a sequence's record while borrowing the owning handle.
-    boxed_sequence_unpack,
+    /// Acquire a refcounted capture record independently of its owner's
+    /// storage. A unique transferred owner becomes a drop-safe empty shell;
+    /// otherwise retain the result's layout once. Never consumes the shell.
+    erased_capture_take,
 
     // Compiler-internal pointer operations, introduced by the TRMC pass
     // (src/lir/trmc.zig). Never produced by user code or canonicalization.
@@ -732,6 +738,9 @@ pub const LowLevel = enum(u16) {
     /// - `result_unique`: the result's outermost allocation has count 1 on
     ///   return, so ARC records a birth. A result that shares an argument's
     ///   outer allocation is never unique; interior sharing is irrelevant.
+    /// - `args_stored_into`: the op stores its consumed arguments into the
+    ///   memory those arguments hold or address. Host-visibility analysis links
+    ///   each to every argument stored.
     ///
     /// ## What checks the claims
     ///
@@ -766,6 +775,10 @@ pub const LowLevel = enum(u16) {
         /// outermost result—interior sharing described by
         /// `result_shares_args` is irrelevant to the outermost count.
         result_unique: bool = false,
+        /// Argument positions whose memory the op stores its consumed arguments
+        /// into. Host-visibility analysis links them to what is stored, in both
+        /// directions, since a later load reads the one out of the other.
+        args_stored_into: u64 = 0,
 
         pub fn none() RcEffect {
             return .{};
@@ -927,7 +940,7 @@ pub const LowLevel = enum(u16) {
     /// layouts of its operands and result, so every specialization of its
     /// wrapper whose closed request types commit the same layouts emits the
     /// same procedure. An operation whose lowering reads a solved type (for
-    /// example `list_map_can_reuse`, which inspects its transform's function
+    /// example `list_map_can_reuse`, which relates its transform's function
     /// type) or program-wide lowering state (`dict_pseudo_seed`) is not a
     /// member, and neither is any operation whose meaning depends on anything
     /// but its operands' runtime representation.
@@ -940,6 +953,44 @@ pub const LowLevel = enum(u16) {
     /// sees them.
     pub fn typeOnlyOperands(self: LowLevel) u32 {
         return op_info[@backingInt(self)].type_only_operands;
+    }
+
+    /// Whether this primitive is pure and total (never traps, crashes, reads
+    /// non-deterministic state, mutates in-place without copy-on-write, or
+    /// relies on caller-proven preconditions such as bounds, UTF-8 validity,
+    /// or uniqueness). Defaults to `.partial` in `OpInfo` so new operations
+    /// remain conservative until audited.
+    pub const Totality = enum(u2) {
+        /// May trap/crash, perform side effects, read non-deterministic state,
+        /// mutate memory in place, or require a caller-proven precondition.
+        partial,
+        /// Pure and total on non-`Dec` layouts (`F32`/`F64`), but may crash on
+        /// `Dec` inputs (for example `num_sqrt`, `num_pow`, and trig ops).
+        total_non_dec,
+        /// Pure and total on every legal operand layout.
+        total,
+    };
+
+    /// Pure-totality classification of this primitive (`Totality`).
+    pub fn totality(self: LowLevel) Totality {
+        return op_info[@backingInt(self)].totality;
+    }
+
+    /// Whether this primitive mutates existing memory in place without
+    /// copy-on-write (for example TRMC `ptr_store`, unchecked in-place list
+    /// writers, or `box_prepare_update`). Pre-ARC code motion treats these as
+    /// memory-mutation barriers.
+    pub fn mutatesMemory(self: LowLevel) bool {
+        return op_info[@backingInt(self)].mutates_memory;
+    }
+
+    /// Whether this primitive directly observes a value's runtime refcount and
+    /// returns a uniqueness witness that later unchecked mutation primitives
+    /// rely on (`list_owned_unique`, `list_slack_unique`, `list_map_can_reuse`).
+    /// Pre-ARC code motion treats these as hard barriers because moving a
+    /// refcount-retaining expression across them alters the observed count.
+    pub fn observesRefcount(self: LowLevel) bool {
+        return op_info[@backingInt(self)].observes_refcount;
     }
 
     /// Return the explicit RC metadata for this primitive. The masks identify
@@ -981,12 +1032,16 @@ pub const LowLevel = enum(u16) {
     const ElementDemands = [max_element_demand_args]ElementDemand;
 
     /// The per-operation properties behind `procedureKeyedByLayout`,
-    /// `rcEffect`, `elementDemand`, and `typeOnlyOperands`.
+    /// `rcEffect`, `elementDemand`, `typeOnlyOperands`, `totality`,
+    /// `mutatesMemory`, and `observesRefcount`.
     const OpInfo = struct {
         keyed_by_layout: bool,
         rc_effect: RcEffect,
         element_demands: ElementDemands = @splat(.full),
         type_only_operands: u32 = 0,
+        totality: Totality = .partial,
+        mutates_memory: bool = false,
+        observes_refcount: bool = false,
 
         /// This operation with the given argument demands, in argument
         /// order; arguments past the end stay `full`.
@@ -1001,6 +1056,36 @@ pub const LowLevel = enum(u16) {
         fn typeOnly(self: OpInfo, comptime count: u32) OpInfo {
             var out = self;
             out.type_only_operands = count;
+            return out;
+        }
+
+        /// Mark this operation as pure and total on every legal operand layout.
+        fn total(self: OpInfo) OpInfo {
+            var out = self;
+            out.totality = .total;
+            return out;
+        }
+
+        /// Mark this operation as pure and total on non-`Dec` layouts only.
+        fn totalNonDec(self: OpInfo) OpInfo {
+            var out = self;
+            out.totality = .total_non_dec;
+            return out;
+        }
+
+        /// Mark this operation as mutating existing memory in place without
+        /// copy-on-write.
+        fn mutatesMemory(self: OpInfo) OpInfo {
+            var out = self;
+            out.mutates_memory = true;
+            return out;
+        }
+
+        /// Mark this operation as directly observing a runtime refcount to
+        /// produce a uniqueness witness for later unchecked mutation ops.
+        fn observesRefcount(self: OpInfo) OpInfo {
+            var out = self;
+            out.observes_refcount = true;
             return out;
         }
     };
@@ -1018,8 +1103,17 @@ pub const LowLevel = enum(u16) {
     /// The properties of every operation that converts between two machine
     /// number types, which `numeric_conversion.getConversionSpec` classifies
     /// from the operation's name at comptime. Its operands and result are
-    /// scalars, so there is no refcount for it to touch.
-    const numeric_conversion_info = byType(.none());
+    /// scalars, so there is no refcount for it to touch. Only `.exact`,
+    /// `.wrap`, and `.try` conversions are total; `.trunc` and `.try_unsafe`
+    /// stay `.partial`.
+    fn numericConversionInfo(spec: numeric_conversion.Conversion) OpInfo {
+        var info = byType(.none());
+        info.totality = switch (spec.mode) {
+            .exact, .wrap, .@"try" => .total,
+            .trunc, .try_unsafe => .partial,
+        };
+        return info;
+    }
 
     /// Every operation's `OpInfo`, indexed by enum value.
     const op_info = blk: {
@@ -1027,8 +1121,8 @@ pub const LowLevel = enum(u16) {
         const ops = std.enums.values(LowLevel);
         var infos: [ops.len]OpInfo = undefined;
         for (ops) |op| {
-            infos[@backingInt(op)] = if (numeric_conversion.getConversionSpec(op) != null)
-                numeric_conversion_info
+            infos[@backingInt(op)] = if (numeric_conversion.getConversionSpec(op)) |spec|
+                numericConversionInfo(spec)
             else
                 @field(explicit_op_info, @tagName(op));
         }
@@ -1053,105 +1147,105 @@ pub const LowLevel = enum(u16) {
 
     /// The properties of every operation that is not a numeric conversion.
     const explicit_op_info: ExplicitOpInfo = .{
-        .str_concat = byType(.runtimeUniqueness(arg_0)),
-        .str_append = byType(.runtimeUniqueness(arg_0)),
+        .str_concat = byType(.runtimeUniqueness(arg_0)).total(),
+        .str_append = byType(.runtimeUniqueness(arg_0)).total(),
 
         // Trimming a shared string returns a seamless slice of it rather
         // than copying, so the result's outermost allocation is the
         // argument's and its count is whatever the argument's was. Same
         // regime as the list slice ops below.
-        .str_trim = byType(.runtimeUniquenessMaybeSharedResult(arg_0)),
-        .str_trim_start = byType(.runtimeUniquenessMaybeSharedResult(arg_0)),
-        .str_trim_end = byType(.runtimeUniquenessMaybeSharedResult(arg_0)),
+        .str_trim = byType(.runtimeUniquenessMaybeSharedResult(arg_0)).total(),
+        .str_trim_start = byType(.runtimeUniquenessMaybeSharedResult(arg_0)).total(),
+        .str_trim_end = byType(.runtimeUniquenessMaybeSharedResult(arg_0)).total(),
 
-        .str_with_ascii_lowercased = byType(.runtimeUniqueness(arg_0)),
-        .str_with_ascii_uppercased = byType(.runtimeUniqueness(arg_0)),
+        .str_with_ascii_lowercased = byType(.runtimeUniqueness(arg_0)).total(),
+        .str_with_ascii_uppercased = byType(.runtimeUniqueness(arg_0)).total(),
         .str_reserve = byType(.runtimeUniqueness(arg_0)),
-        .str_release_excess_capacity = byType(.runtimeUniqueness(arg_0)),
+        .str_release_excess_capacity = byType(.runtimeUniqueness(arg_0)).total(),
 
-        .str_drop_prefix = byType(.retainsSharingArgs(arg_0)),
-        .str_drop_suffix = byType(.retainsSharingArgs(arg_0)),
+        .str_drop_prefix = byType(.retainsSharingArgs(arg_0)).total(),
+        .str_drop_suffix = byType(.retainsSharingArgs(arg_0)).total(),
         .str_substring_unsafe = byType(.retainsSharingArgs(arg_0)),
 
-        .str_drop_prefix_caseless_ascii = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .str_split_first = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .str_split_last = byType(.retainsOrReleasesSharingArgs(arg_0)),
+        .str_drop_prefix_caseless_ascii = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .str_split_first = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .str_split_last = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
 
         // Prefix number parsing borrows its input and returns `rest` as an
         // owned seamless slice of it: the builtin retains the source
         // allocation itself, exactly like `str_drop_prefix_caseless_ascii`.
-        .u8_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u8_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i8_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i8_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u16_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u16_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i16_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i16_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u128_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .u128_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i128_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .i128_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .dec_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .dec_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .f32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .f32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .f64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
-        .f64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)),
+        .u8_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u8_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i8_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i8_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u16_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u16_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i16_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i16_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u128_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .u128_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i128_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .i128_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .dec_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .dec_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .f32_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .f32_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .f64_from_str_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
+        .f64_from_utf8_prefix = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
 
-        .str_from_utf8 = byType(.retainsOrReleasesSharingArgs(arg_0)),
+        .str_from_utf8 = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
 
         // Valid UTF-8 retains and shares the borrowed list allocation;
         // invalid UTF-8 allocates replacement bytes. Neither path consumes
         // the list, and a shared result is not born unique.
-        .str_from_utf8_lossy = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)),
+        .str_from_utf8_lossy = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)).total(),
 
-        .str_to_utf8 = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)),
+        .str_to_utf8 = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)).total(),
         .str_from_utf8_validated = byType(.retainsOrReleasesSharingArgs(arg_0)),
 
-        .list_drop_at = byLayout(.runtimeUniquenessMaybeSharedResult(arg_0)).elements(&.{ .layout, .none }),
-        .list_sublist = byLayout(.runtimeUniquenessMaybeSharedResult(arg_0)).elements(&.{ .layout, .none }),
+        .list_drop_at = byLayout(.runtimeUniquenessMaybeSharedResult(arg_0)).elements(&.{ .layout, .none }).total(),
+        .list_sublist = byLayout(.runtimeUniquenessMaybeSharedResult(arg_0)).elements(&.{ .layout, .none }).total(),
 
         .list_sublist_borrowed = byType(.retainsResultBorrowingArgs(arg_0)).elements(&.{ .layout, .none }),
 
-        .list_reverse = byType(.runtimeUniqueness(arg_0)).elements(&.{.layout}),
+        .list_reverse = byType(.runtimeUniqueness(arg_0)).elements(&.{.layout}).total(),
         .list_reserve = byLayout(.runtimeUniqueness(arg_0)).elements(&.{ .layout, .none }),
         .list_reserve_for_append = byLayout(.runtimeUniqueness(arg_0)).elements(&.{ .layout, .none }),
-        .list_release_excess_capacity = byLayout(.runtimeUniqueness(arg_0)).elements(&.{.layout}),
-        .list_clear = byType(.runtimeUniqueness(arg_0)).elements(&.{.layout}),
+        .list_release_excess_capacity = byLayout(.runtimeUniqueness(arg_0)).elements(&.{.layout}).total(),
+        .list_clear = byType(.runtimeUniqueness(arg_0)).elements(&.{.layout}).total(),
 
         // SIMD byte stores and appends consume/update their List(U8),
         // which is argument 1 in both primitive signatures.
-        .simd_store_16_unchecked = byType(.runtimeUniqueness(arg_1)),
-        .simd_append_16 = byType(.runtimeUniqueness(arg_1)),
+        .simd_store_16_unchecked = byType(.runtimeUniqueness(arg_1)).mutatesMemory(),
+        .simd_append_16 = byType(.runtimeUniqueness(arg_1)).total(),
 
-        .list_prepend = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }),
+        .list_prepend = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }).total(),
 
-        .list_append_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }),
+        .list_append_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }).mutatesMemory(),
 
         // Like `list_append_unsafe`: stores into a list the loop promotion
         // pass proved uniquely owned, so there is nothing to check at
         // runtime. The displaced element is released inside the builtin.
-        .list_set_in_place_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }),
+        .list_set_in_place_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }).mutatesMemory(),
 
         // Like `list_append_unsafe`: mutates a list the loop-append
         // promotion pass proved uniquely owned with enough capacity, so
         // there is nothing to check at runtime. Copied refcounted
         // elements gain their references inside the builtin.
-        .list_append_range_within_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{ .layout, .none, .none }),
+        .list_append_range_within_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{ .layout, .none, .none }).mutatesMemory(),
 
         // Moves the list's ownership unit into a new local before the
         // reuse query, forcing ARC to preserve every later use first.
         // List.map, List.update, and loop promotion use this transfer.
-        .list_map_prepare_reuse = byLayout(.consumesArgsReturningConsumedArgs(arg_0)).elements(&.{.layout}),
+        .list_map_prepare_reuse = byLayout(.consumesArgsReturningConsumedArgs(arg_0)).elements(&.{.layout}).mutatesMemory(),
 
         // The same list; LIR lowering replaces it with an alias, so this
         // describes the source-level operation only.
@@ -1160,41 +1254,41 @@ pub const LowLevel = enum(u16) {
         // Reads the prepared list's refcount (and slice bit) without
         // changing it. List.map additionally gates this result on item
         // representation compatibility during lowering.
-        .list_map_can_reuse = byType(.none()),
+        .list_map_can_reuse = byType(.none()).observesRefcount().typeOnly(1),
         // The owned flag reads the list's count and nothing else; it is
         // the check a versioned loop dispatches on, so a list proven
         // unique makes it a constant.
-        .list_owned_unique = byType(.{ .may_runtime_uniqueness_check_args = arg_0 }).elements(&.{.none}),
+        .list_owned_unique = byType(.{ .may_runtime_uniqueness_check_args = arg_0 }).elements(&.{.none}).observesRefcount(),
 
         // Retypes a unique non-slice list to the output element type,
         // keeping the same allocation. Only reachable behind a true
         // `list_map_can_reuse`, so the result's count is 1 on return.
-        .list_map_cast_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{.layout}),
+        .list_map_cast_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).elements(&.{ .layout, .none }).typeOnly(1).mutatesMemory(),
 
         // Moves one element's ownership out of a unique list's buffer.
         // The buffer slot keeps stale bytes until `list_map_write_unsafe`
         // stores the replacement; the op itself performs no RC work. Its
         // input list operand exists for its type, so it reads nothing of it.
-        .list_map_extract_unsafe = byLayout(.none()).elements(&.{ .layout, .none, .none }).typeOnly(1),
+        .list_map_extract_unsafe = byLayout(.none()).elements(&.{ .layout, .none, .none }).typeOnly(1).mutatesMemory(),
 
         // The move `list_map_extract_unsafe` performs, on a list whose item
         // type does not change.
-        .list_move_out_unsafe = byLayout(.none()).elements(&.{ .layout, .none }),
+        .list_move_out_unsafe = byLayout(.none()).elements(&.{ .layout, .none }).mutatesMemory(),
 
         // Stores an owned element into the slot vacated by
         // `list_map_extract_unsafe`, mirroring `list_append_unsafe`.
-        .list_map_write_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }),
+        .list_map_write_unsafe = byLayout(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }).mutatesMemory(),
 
         // Reads the bound and the list's layout, never the list itself; the
         // bound is an operand value, so the operation is not layout-keyed.
-        .list_item_size_at_most = byType(.none()).elements(&.{ .layout, .none }),
+        .list_item_size_at_most = byType(.none()).elements(&.{ .layout, .none }).total(),
 
-        .list_swap = byLayout(.runtimeUniqueness(arg_0)).elements(&.{ .layout, .none, .none }),
+        .list_swap = byLayout(.runtimeUniqueness(arg_0)).elements(&.{ .layout, .none, .none }).total(),
 
         .list_set = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }),
-        .list_replace_unsafe = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }),
+        .list_replace_unsafe = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_2)).elements(&.{ .layout, .none, .layout }).mutatesMemory(),
 
-        .list_concat = byLayout(.runtimeUniqueness(argMask(&.{ 0, 1 }))).elements(&.{ .layout, .layout }),
+        .list_concat = byLayout(.runtimeUniqueness(argMask(&.{ 0, 1 }))).elements(&.{ .layout, .layout }).total(),
 
         // Both appends mutate only their first list; `list_append_sublist`
         // reads its source without consuming or retaining it. The
@@ -1206,13 +1300,13 @@ pub const LowLevel = enum(u16) {
         // Like `list_append_unsafe`: stores a word into a list the
         // loop-append promotion pass proved uniquely owned with a word of
         // spare capacity, so there is nothing to check at runtime.
-        .list_append_le_bytes_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)),
+        .list_append_le_bytes_unsafe = byType(.consumesArgsReturningConsumedArgsRetainingArgs(arg_0, 0)).mutatesMemory(),
 
         .list_get_unsafe = byLayout(.retainsResultBorrowingArgs(arg_0)).elements(&.{ .layout, .none }),
 
         // Allocates the list of segments, and counts the source string
         // once per segment it slices out of it.
-        .str_split_on = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)),
+        .str_split_on = byType(.allocatesAndRetainsOrReleasesSharingArgs(arg_0)).total(),
 
         .str_repeat = byType(.allocates()),
         .str_from_utf16_le_short = byType(.allocates()),
@@ -1220,95 +1314,94 @@ pub const LowLevel = enum(u16) {
         .str_from_utf32_le_short = byType(.allocates()),
         .str_from_utf32_be_short = byType(.allocates()),
         .str_with_capacity = byType(.allocates()),
-        .str_inspect = byType(.allocates()),
-        .u8_to_str = byType(.allocates()),
-        .i8_to_str = byType(.allocates()),
-        .u16_to_str = byType(.allocates()),
-        .i16_to_str = byType(.allocates()),
-        .u32_to_str = byType(.allocates()),
-        .i32_to_str = byType(.allocates()),
-        .u64_to_str = byType(.allocates()),
-        .i64_to_str = byType(.allocates()),
-        .u128_to_str = byType(.allocates()),
-        .i128_to_str = byType(.allocates()),
-        .dec_to_str = byType(.allocates()),
-        .f32_to_str = byType(.allocates()),
-        .f64_to_str = byType(.allocates()),
+        .str_inspect = byType(.allocates()).total(),
+        .u8_to_str = byType(.allocates()).total(),
+        .i8_to_str = byType(.allocates()).total(),
+        .u16_to_str = byType(.allocates()).total(),
+        .i16_to_str = byType(.allocates()).total(),
+        .u32_to_str = byType(.allocates()).total(),
+        .i32_to_str = byType(.allocates()).total(),
+        .u64_to_str = byType(.allocates()).total(),
+        .i64_to_str = byType(.allocates()).total(),
+        .u128_to_str = byType(.allocates()).total(),
+        .i128_to_str = byType(.allocates()).total(),
+        .dec_to_str = byType(.allocates()).total(),
+        .f32_to_str = byType(.allocates()).total(),
+        .f64_to_str = byType(.allocates()).total(),
         .list_with_capacity = byLayout(.allocates()).elements(&.{.none}),
-        .crypto_sha256_hash_bytes = byType(.allocates()),
-        .crypto_sha256_hasher_empty = byType(.allocates()),
-        .crypto_sha256_hasher_write = byType(.allocates()),
-        .crypto_sha256_hasher_finish = byType(.allocates()),
-        .crypto_blake3_hash_bytes = byType(.allocates()),
-        .crypto_blake3_hasher_empty = byType(.allocates()),
-        .crypto_blake3_hasher_write = byType(.allocates()),
-        .crypto_blake3_hasher_finish = byType(.allocates()),
+        .crypto_sha256_hash_bytes = byType(.allocates()).total(),
+        .crypto_sha256_hasher_empty = byType(.allocates()).total(),
+        .crypto_sha256_hasher_write = byType(.allocates()).total(),
+        .crypto_sha256_hasher_finish = byType(.allocates()).total(),
+        .crypto_blake3_hash_bytes = byType(.allocates()).total(),
+        .crypto_blake3_hasher_empty = byType(.allocates()).total(),
+        .crypto_blake3_hasher_write = byType(.allocates()).total(),
+        .crypto_blake3_hasher_finish = byType(.allocates()).total(),
 
         .str_join_with = byType(.allocatesConsumingArgs(arg_0)),
-        .str_from_parts = byType(.allocates()),
+        .str_from_parts = byType(.allocates()).total(),
 
-        .box_box = byLayout(.allocatesRetainingArgs(arg_0)).elements(&.{.layout}),
+        .box_box = byLayout(.allocatesRetainingArgs(arg_0)).elements(&.{.layout}).total(),
 
-        .box_unbox = byLayout(.{ .may_retain_or_release = true, .consume_args = arg_0, .result_shares_args = arg_0 }).elements(&.{.layout}),
+        .box_unbox = byLayout(.{ .may_retain_or_release = true, .consume_args = arg_0, .result_shares_args = arg_0 }).elements(&.{.layout}).total(),
 
         .box_unbox_borrowed = byType(.retainsResultBorrowingArgs(arg_0)).elements(&.{.layout}),
 
-        .box_prepare_update = byType(.runtimeUniqueness(arg_0)),
+        .box_prepare_update = byType(.runtimeUniqueness(arg_0)).mutatesMemory(),
 
         .erased_capture_load = byType(.{ .may_retain_or_release = true, .consume_args = arg_1, .result_shares_args = arg_1 }),
         .erased_capture_load_borrowed = byType(.retainsResultBorrowingArgs(arg_1)),
-        .boxed_sequence_pack = byType(.allocatesConsumingArgs(arg_0)),
-        .boxed_sequence_unpack = byType(.retainsResultBorrowingArgs(arg_0)),
+        .erased_capture_take = byType(.{ .may_retain_or_release = true, .result_shares_args = arg_1 }),
 
         .box_alloc_zeroed = byType(.allocates()),
 
         // The stored value's ownership transfers into the pointed-at structure.
         // A ptr address is never refcounted; a Box address is borrowed.
-        .ptr_store = byType(.consumesArgsRetainingArgs(arg_1, 0)),
+        .ptr_store = byType(.{ .may_retain_or_release = true, .consume_args = arg_1, .args_stored_into = arg_0 }).mutatesMemory(),
 
         .ptr_alloca = byType(.none()),
         .ptr_load = byType(.none()),
         .ptr_cast = byType(.none()),
 
-        .str_is_eq = byType(.none()),
-        .str_is_eq_static_small = byType(.none()),
-        .str_static_small_word_eq = byType(.none()),
-        .str_static_small_word_caseless_eq = byType(.none()),
-        .str_contains = byType(.none()),
-        .str_caseless_ascii_equals = byType(.none()),
-        .str_starts_with = byType(.none()),
-        .str_ends_with = byType(.none()),
-        .str_count_utf8_bytes = byType(.none()),
+        .str_is_eq = byType(.none()).total(),
+        .str_is_eq_static_small = byType(.none()).total(),
+        .str_static_small_word_eq = byType(.none()).total(),
+        .str_static_small_word_caseless_eq = byType(.none()).total(),
+        .str_contains = byType(.none()).total(),
+        .str_caseless_ascii_equals = byType(.none()).total(),
+        .str_starts_with = byType(.none()).total(),
+        .str_ends_with = byType(.none()).total(),
+        .str_count_utf8_bytes = byType(.none()).total(),
         .str_get_utf8_byte_unsafe = byType(.none()),
-        .list_len = byLayout(.none()).elements(&.{.none}),
-        .list_capacity = byLayout(.none()).elements(&.{.none}),
+        .list_len = byLayout(.none()).elements(&.{.none}).total(),
+        .list_capacity = byLayout(.none()).elements(&.{.none}).total(),
         .list_prefetch = byLayout(.none()).elements(&.{ .none, .none }),
-        .list_slack_unique = byType(.none()).elements(&.{.none}),
-        .bool_not = byType(.none()),
-        .bool_likely = byType(.none()),
+        .list_slack_unique = byType(.none()).elements(&.{.none}).observesRefcount(),
+        .bool_not = byType(.none()).total(),
+        .bool_likely = byType(.none()).total(),
         .dict_pseudo_seed = byType(.none()),
-        .hasher_finish = byType(.none()),
-        .hasher_write_bool = byType(.none()),
-        .hasher_write_u8 = byType(.none()),
-        .hasher_write_u16 = byType(.none()),
-        .hasher_write_u32 = byType(.none()),
-        .hasher_write_u64 = byType(.none()),
-        .hasher_write_u128 = byType(.none()),
-        .hasher_write_i8 = byType(.none()),
-        .hasher_write_i16 = byType(.none()),
-        .hasher_write_i32 = byType(.none()),
-        .hasher_write_i64 = byType(.none()),
-        .hasher_write_i128 = byType(.none()),
-        .hasher_write_f32 = byType(.none()),
-        .hasher_write_f64 = byType(.none()),
-        .hasher_write_dec = byType(.none()),
-        .hasher_write_bytes = byType(.none()),
-        .hasher_write_str = byType(.none()),
-        .num_is_eq = byType(.none()),
-        .num_is_gt = byType(.none()),
-        .num_is_gte = byType(.none()),
-        .num_is_lt = byType(.none()),
-        .num_is_lte = byType(.none()),
+        .hasher_finish = byType(.none()).total(),
+        .hasher_write_bool = byType(.none()).total(),
+        .hasher_write_u8 = byType(.none()).total(),
+        .hasher_write_u16 = byType(.none()).total(),
+        .hasher_write_u32 = byType(.none()).total(),
+        .hasher_write_u64 = byType(.none()).total(),
+        .hasher_write_u128 = byType(.none()).total(),
+        .hasher_write_i8 = byType(.none()).total(),
+        .hasher_write_i16 = byType(.none()).total(),
+        .hasher_write_i32 = byType(.none()).total(),
+        .hasher_write_i64 = byType(.none()).total(),
+        .hasher_write_i128 = byType(.none()).total(),
+        .hasher_write_f32 = byType(.none()).total(),
+        .hasher_write_f64 = byType(.none()).total(),
+        .hasher_write_dec = byType(.none()).total(),
+        .hasher_write_bytes = byType(.none()).total(),
+        .hasher_write_str = byType(.none()).total(),
+        .num_is_eq = byType(.none()).total(),
+        .num_is_gt = byType(.none()).total(),
+        .num_is_gte = byType(.none()).total(),
+        .num_is_lt = byType(.none()).total(),
+        .num_is_lte = byType(.none()).total(),
         .num_negate = byType(.none()),
         .num_negate_checked = byType(.none()),
         .num_abs = byType(.none()),
@@ -1317,23 +1410,23 @@ pub const LowLevel = enum(u16) {
         .num_plus = byType(.none()),
         .num_minus = byType(.none()),
         .num_times = byType(.none()),
-        .num_int_add_wrap = byType(.none()),
+        .num_int_add_wrap = byType(.none()).total(),
         .num_int_add_crash_on_overflow = byType(.none()),
-        .num_int_add_overflows = byType(.none()),
+        .num_int_add_overflows = byType(.none()).total(),
         .num_int_add_proven_cannot_overflow = byType(.none()),
-        .num_int_sub_wrap = byType(.none()),
+        .num_int_sub_wrap = byType(.none()).total(),
         .num_int_sub_crash_on_overflow = byType(.none()),
-        .num_int_sub_overflows = byType(.none()),
+        .num_int_sub_overflows = byType(.none()).total(),
         .num_int_sub_proven_cannot_overflow = byType(.none()),
-        .num_int_mul_wrap = byType(.none()),
+        .num_int_mul_wrap = byType(.none()).total(),
         .num_int_mul_crash_on_overflow = byType(.none()),
-        .num_int_mul_overflows = byType(.none()),
+        .num_int_mul_overflows = byType(.none()).total(),
         .num_int_mul_proven_cannot_overflow = byType(.none()),
-        .num_float_add = byType(.none()),
-        .num_float_sub = byType(.none()),
-        .num_float_mul = byType(.none()),
+        .num_float_add = byType(.none()).total(),
+        .num_float_sub = byType(.none()).total(),
+        .num_float_mul = byType(.none()).total(),
         .dec_mul = byType(.none()),
-        .dec_mul_saturated = byType(.none()),
+        .dec_mul_saturated = byType(.none()).total(),
         .num_div_by = byType(.none()),
         .num_div_by_checked = byType(.none()),
         .num_div_trunc_by = byType(.none()),
@@ -1342,101 +1435,101 @@ pub const LowLevel = enum(u16) {
         .num_rem_by_checked = byType(.none()),
         .num_mod_by = byType(.none()),
         .num_mod_by_checked = byType(.none()),
-        .num_pow = byType(.none()),
-        .num_atan2 = byType(.none()),
-        .num_sqrt = byType(.none()),
-        .num_sin = byType(.none()),
-        .num_cos = byType(.none()),
-        .num_tan = byType(.none()),
-        .num_asin = byType(.none()),
-        .num_acos = byType(.none()),
-        .num_atan = byType(.none()),
-        .num_floor = byType(.none()),
-        .num_ceiling = byType(.none()),
-        .f32_to_bits = byType(.none()),
-        .f32_from_bits = byType(.none()),
-        .f64_to_bits = byType(.none()),
-        .f64_from_bits = byType(.none()),
-        .dec_to_attos = byType(.none()),
-        .dec_from_attos = byType(.none()),
-        .num_shift_left_by = byType(.none()),
-        .num_shift_right_by = byType(.none()),
-        .num_shift_right_zf_by = byType(.none()),
-        .num_bitwise_and = byType(.none()),
-        .num_bitwise_or = byType(.none()),
-        .num_bitwise_xor = byType(.none()),
-        .num_bitwise_not = byType(.none()),
-        .num_count_one_bits = byType(.none()),
-        .num_count_leading_zero_bits = byType(.none()),
-        .num_count_trailing_zero_bits = byType(.none()),
+        .num_pow = byType(.none()).totalNonDec(),
+        .num_atan2 = byType(.none()).totalNonDec(),
+        .num_sqrt = byType(.none()).totalNonDec(),
+        .num_sin = byType(.none()).totalNonDec(),
+        .num_cos = byType(.none()).totalNonDec(),
+        .num_tan = byType(.none()).totalNonDec(),
+        .num_asin = byType(.none()).totalNonDec(),
+        .num_acos = byType(.none()).totalNonDec(),
+        .num_atan = byType(.none()).totalNonDec(),
+        .num_floor = byType(.none()).totalNonDec(),
+        .num_ceiling = byType(.none()).totalNonDec(),
+        .f32_to_bits = byType(.none()).total(),
+        .f32_from_bits = byType(.none()).total(),
+        .f64_to_bits = byType(.none()).total(),
+        .f64_from_bits = byType(.none()).total(),
+        .dec_to_attos = byType(.none()).total(),
+        .dec_from_attos = byType(.none()).total(),
+        .num_shift_left_by = byType(.none()).total(),
+        .num_shift_right_by = byType(.none()).total(),
+        .num_shift_right_zf_by = byType(.none()).total(),
+        .num_bitwise_and = byType(.none()).total(),
+        .num_bitwise_or = byType(.none()).total(),
+        .num_bitwise_xor = byType(.none()).total(),
+        .num_bitwise_not = byType(.none()).total(),
+        .num_count_one_bits = byType(.none()).total(),
+        .num_count_leading_zero_bits = byType(.none()).total(),
+        .num_count_trailing_zero_bits = byType(.none()).total(),
         .num_from_le_bytes_unchecked = byType(.none()),
         .simd_load_16_unchecked = byType(.none()),
-        .simd_splat = byType(.none()),
+        .simd_splat = byType(.none()).total(),
         .simd_get_lane_unchecked = byType(.none()),
         .simd_with_lane_unchecked = byType(.none()),
-        .simd_to_u128_bits = byType(.none()),
-        .simd_from_u128_bits = byType(.none()),
-        .simd_add_wrap = byType(.none()),
-        .simd_sub_wrap = byType(.none()),
-        .simd_add_sat = byType(.none()),
-        .simd_sub_sat = byType(.none()),
-        .simd_neg_wrap = byType(.none()),
-        .simd_abs_wrap = byType(.none()),
-        .simd_min = byType(.none()),
-        .simd_max = byType(.none()),
-        .simd_abs_diff = byType(.none()),
-        .simd_avg_rounded = byType(.none()),
-        .simd_mul_wrap = byType(.none()),
-        .simd_mul_high = byType(.none()),
-        .simd_mul_q15_sat = byType(.none()),
-        .simd_mul_wide_lo = byType(.none()),
-        .simd_mul_wide_hi = byType(.none()),
-        .simd_dot_pairs = byType(.none()),
-        .simd_dot_pairs_sat = byType(.none()),
-        .simd_sad = byType(.none()),
-        .simd_and = byType(.none()),
-        .simd_or = byType(.none()),
-        .simd_xor = byType(.none()),
-        .simd_not = byType(.none()),
-        .simd_bit_select = byType(.none()),
-        .simd_eq_lanes = byType(.none()),
-        .simd_gt_lanes = byType(.none()),
-        .simd_gte_lanes = byType(.none()),
-        .simd_bitmask = byType(.none()),
-        .simd_shl_wrap = byType(.none()),
-        .simd_shr_wrap = byType(.none()),
-        .simd_shr_zf_wrap = byType(.none()),
-        .simd_shr_rounded = byType(.none()),
-        .simd_interleave_lo = byType(.none()),
-        .simd_interleave_hi = byType(.none()),
-        .simd_even_lanes = byType(.none()),
-        .simd_odd_lanes = byType(.none()),
-        .simd_reverse_lanes = byType(.none()),
-        .simd_table_lookup = byType(.none()),
+        .simd_to_u128_bits = byType(.none()).total(),
+        .simd_from_u128_bits = byType(.none()).total(),
+        .simd_add_wrap = byType(.none()).total(),
+        .simd_sub_wrap = byType(.none()).total(),
+        .simd_add_sat = byType(.none()).total(),
+        .simd_sub_sat = byType(.none()).total(),
+        .simd_neg_wrap = byType(.none()).total(),
+        .simd_abs_wrap = byType(.none()).total(),
+        .simd_min = byType(.none()).total(),
+        .simd_max = byType(.none()).total(),
+        .simd_abs_diff = byType(.none()).total(),
+        .simd_avg_rounded = byType(.none()).total(),
+        .simd_mul_wrap = byType(.none()).total(),
+        .simd_mul_high = byType(.none()).total(),
+        .simd_mul_q15_sat = byType(.none()).total(),
+        .simd_mul_wide_lo = byType(.none()).total(),
+        .simd_mul_wide_hi = byType(.none()).total(),
+        .simd_dot_pairs = byType(.none()).total(),
+        .simd_dot_pairs_sat = byType(.none()).total(),
+        .simd_sad = byType(.none()).total(),
+        .simd_and = byType(.none()).total(),
+        .simd_or = byType(.none()).total(),
+        .simd_xor = byType(.none()).total(),
+        .simd_not = byType(.none()).total(),
+        .simd_bit_select = byType(.none()).total(),
+        .simd_eq_lanes = byType(.none()).total(),
+        .simd_gt_lanes = byType(.none()).total(),
+        .simd_gte_lanes = byType(.none()).total(),
+        .simd_bitmask = byType(.none()).total(),
+        .simd_shl_wrap = byType(.none()).total(),
+        .simd_shr_wrap = byType(.none()).total(),
+        .simd_shr_zf_wrap = byType(.none()).total(),
+        .simd_shr_rounded = byType(.none()).total(),
+        .simd_interleave_lo = byType(.none()).total(),
+        .simd_interleave_hi = byType(.none()).total(),
+        .simd_even_lanes = byType(.none()).total(),
+        .simd_odd_lanes = byType(.none()).total(),
+        .simd_reverse_lanes = byType(.none()).total(),
+        .simd_table_lookup = byType(.none()).total(),
         .simd_concat_shift_bytes = byType(.none()),
-        .simd_widen_lo = byType(.none()),
-        .simd_widen_hi = byType(.none()),
-        .simd_pairwise_add_widen = byType(.none()),
-        .simd_narrow_wrap = byType(.none()),
-        .simd_narrow_sat = byType(.none()),
-        .simd_sum_lanes = byType(.none()),
-        .simd_sum_lanes_wrap = byType(.none()),
-        .simd_clmul_lo = byType(.none()),
-        .simd_clmul_hi = byType(.none()),
-        .u8_from_str = byType(.none()),
-        .i8_from_str = byType(.none()),
-        .u16_from_str = byType(.none()),
-        .i16_from_str = byType(.none()),
-        .u32_from_str = byType(.none()),
-        .i32_from_str = byType(.none()),
-        .u64_from_str = byType(.none()),
-        .i64_from_str = byType(.none()),
-        .u128_from_str = byType(.none()),
-        .i128_from_str = byType(.none()),
-        .dec_from_str = byType(.none()),
-        .f32_from_str = byType(.none()),
-        .f64_from_str = byType(.none()),
-        .compare = byType(.none()),
+        .simd_widen_lo = byType(.none()).total(),
+        .simd_widen_hi = byType(.none()).total(),
+        .simd_pairwise_add_widen = byType(.none()).total(),
+        .simd_narrow_wrap = byType(.none()).total(),
+        .simd_narrow_sat = byType(.none()).total(),
+        .simd_sum_lanes = byType(.none()).total(),
+        .simd_sum_lanes_wrap = byType(.none()).total(),
+        .simd_clmul_lo = byType(.none()).total(),
+        .simd_clmul_hi = byType(.none()).total(),
+        .u8_from_str = byType(.none()).total(),
+        .i8_from_str = byType(.none()).total(),
+        .u16_from_str = byType(.none()).total(),
+        .i16_from_str = byType(.none()).total(),
+        .u32_from_str = byType(.none()).total(),
+        .i32_from_str = byType(.none()).total(),
+        .u64_from_str = byType(.none()).total(),
+        .i64_from_str = byType(.none()).total(),
+        .u128_from_str = byType(.none()).total(),
+        .i128_from_str = byType(.none()).total(),
+        .dec_from_str = byType(.none()).total(),
+        .f32_from_str = byType(.none()).total(),
+        .f64_from_str = byType(.none()).total(),
+        .compare = byType(.none()).total(),
         .crash = byType(.none()),
     };
 
@@ -1569,4 +1662,32 @@ test "elementDemand distinguishes header reads, element moves, and inspection" {
     try std.testing.expectEqual(LowLevel.ElementDemand.full, LowLevel.list_map_can_reuse.elementDemand(0));
     try std.testing.expectEqual(LowLevel.ElementDemand.full, LowLevel.num_plus.elementDemand(0));
     try std.testing.expectEqual(LowLevel.ElementDemand.full, LowLevel.list_len.elementDemand(LowLevel.max_element_demand_args));
+}
+
+test "totality and mutatesMemory exclude crashing, precondition-bearing, and mutating ops" {
+    try std.testing.expectEqual(LowLevel.Totality.total, LowLevel.str_concat.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total, LowLevel.u64_to_str.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total, LowLevel.u64_to_i8_wrap.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total, LowLevel.u64_to_i8_try.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total, LowLevel.u8_to_u64.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total_non_dec, LowLevel.num_sqrt.totality());
+    try std.testing.expectEqual(LowLevel.Totality.total_non_dec, LowLevel.num_pow.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.num_negate_checked.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.num_abs_checked.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.str_repeat.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.list_with_capacity.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.list_append_unsafe.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.list_set.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.num_int_add_proven_cannot_overflow.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.str_from_utf8_validated.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.f64_to_i64_trunc.totality());
+    try std.testing.expectEqual(LowLevel.Totality.partial, LowLevel.dict_pseudo_seed.totality());
+    try std.testing.expect(LowLevel.ptr_store.mutatesMemory());
+    try std.testing.expect(LowLevel.list_append_unsafe.mutatesMemory());
+    try std.testing.expect(LowLevel.box_prepare_update.mutatesMemory());
+    try std.testing.expect(!LowLevel.str_concat.mutatesMemory());
+    try std.testing.expect(LowLevel.list_owned_unique.observesRefcount());
+    try std.testing.expect(LowLevel.list_slack_unique.observesRefcount());
+    try std.testing.expect(LowLevel.list_map_can_reuse.observesRefcount());
+    try std.testing.expect(!LowLevel.str_concat.observesRefcount());
 }

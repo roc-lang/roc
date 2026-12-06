@@ -24,7 +24,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 5;
+pub const format_version: u32 = 8;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -56,11 +56,16 @@ pub const Pieces = struct {
     /// under the content names the unit's code names them by: the roots of
     /// the unit's static data, which no excerpt need reference.
     exported_data: []const CodeExcerpt.DataItem,
+    /// The payload owners `exported_data` shares bytes with, and the keeper
+    /// of the static data exports the pieces were compiled from, each
+    /// retained once.
+    data_owners: []const *CodeExcerpt.DataOwner = &.{},
     helper_aliases: []const HelperAlias,
 
     pub fn deinit(self: *Pieces) void {
         self.set.deinit();
         if (self.graph) |*graph| graph.deinit();
+        CodeExcerpt.releaseOwners(self.data_owners);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -147,13 +152,13 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
             try writer.byte(formByte(ref.form));
             try writer.word(ref.target);
             try writer.word(ref.delta);
-            try writer.word(ref.veneer.get() orelse std.math.maxInt(u32));
+            try writer.word(@backingInt(ref.veneer));
         }
         try writer.word(@intCast(excerpt.symbolic_refs.len));
         for (excerpt.symbolic_refs) |ref| {
             try writer.word(ref.site);
             try writer.byte(formByte(ref.form));
-            try writer.word(ref.veneer orelse std.math.maxInt(u32));
+            try writer.word(@backingInt(collections.OptionalU32.of(ref.veneer)));
             switch (ref.binding) {
                 .unresolved => try writer.byte(0),
                 .absent => try writer.byte(1),
@@ -225,25 +230,31 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     if (!std.mem.eql(u8, header, magic)) return error.MalformedPieces;
     if (try reader.word() != format_version) return error.UnsupportedPiecesVersion;
     const erased_capture_prefix = try reader.word();
-    const source_files = try a.alloc(SourceFile, try reader.word());
-    for (source_files) |*file| {
-        file.* = .{
-            .name = try a.dupe(u8, try reader.str()),
-            .qualified_name = try a.dupe(u8, try reader.str()),
-            .identity = (try reader.raw(32))[0..32].*,
-        };
+    var source_files_list = std.ArrayList(SourceFile).empty;
+    for (0..try reader.word()) |_| {
+        const name = try reader.str();
+        const qualified_name = try reader.str();
+        const identity = (try reader.raw(32))[0..32].*;
+        try source_files_list.append(a, .{
+            .name = try a.dupe(u8, name),
+            .qualified_name = try a.dupe(u8, qualified_name),
+            .identity = identity,
+        });
     }
+    const source_files = source_files_list.items;
     var set_arena = collections.SingleThreadArena.init(allocator);
     errdefer set_arena.deinit();
     const sa = set_arena.allocator();
     const set_files = try sa.alloc([32]u8, source_files.len);
     for (source_files, set_files) |file, *identity| identity.* = file.identity;
-    const table = try readData(a, &reader);
-    var graph = try CodeExcerpt.PreparedData.init(allocator, &.{}, &.{}, table);
+    // The graph copies the table into its own storage, so the table only
+    // views the encoded bytes.
+    const table = try readData(a, &reader, .viewed);
+    var graph = try CodeExcerpt.PreparedData.init(allocator, &.{}, &.{}, .copy, table);
     errdefer graph.deinit();
     const excerpt_count = try reader.word();
-    const excerpts = try sa.alloc(CodeExcerpt.Excerpt, excerpt_count);
-    for (excerpts) |*excerpt| {
+    var excerpts_list = std.ArrayList(CodeExcerpt.Excerpt).empty;
+    for (0..excerpt_count) |_| {
         const kind: CodeExcerpt.Kind = switch (try reader.byte()) {
             0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
             1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
@@ -266,22 +277,23 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             else => return error.MalformedPieces,
         };
         const code = try sa.dupe(u8, try reader.str());
-        const refs = try sa.alloc(CodeExcerpt.Reference, try reader.word());
-        for (refs) |*ref| {
-            ref.* = .{
+        var refs_list = std.ArrayList(CodeExcerpt.Reference).empty;
+        for (0..try reader.word()) |_| {
+            const ref: CodeExcerpt.Reference = .{
                 .site = try reader.word(),
                 .form = try readForm(&reader),
                 .target = try reader.word(),
                 .delta = try reader.word(),
-                .veneer = .of(optionalWord(try reader.word())),
+                .veneer = optionalWord(try reader.word()),
             };
             if (ref.target >= excerpt_count) return error.MalformedPieces;
+            try refs_list.append(sa, ref);
         }
-        const symbolic_refs = try sa.alloc(CodeExcerpt.SymbolicReference, try reader.word());
-        for (symbolic_refs) |*ref| {
+        var symbolic_refs_list = std.ArrayList(CodeExcerpt.SymbolicReference).empty;
+        for (0..try reader.word()) |_| {
             const site = try reader.word();
             const form = try readForm(&reader);
-            const veneer = optionalWord(try reader.word());
+            const veneer = optionalWord(try reader.word()).get();
             const binding: @FieldType(CodeExcerpt.SymbolicReference, "binding") = switch (try reader.byte()) {
                 0 => .unresolved,
                 1 => .absent,
@@ -297,30 +309,35 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                 1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
                 else => return error.MalformedPieces,
             };
-            ref.* = .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target };
+            try symbolic_refs_list.append(sa, .{ .site = site, .form = form, .veneer = veneer, .binding = binding, .target = target });
         }
         const loc = try readLoc(&reader, source_files.len);
         const source_name = try sa.dupe(u8, try reader.str());
-        const lines = try sa.alloc(CodeExcerpt.LineEntry, try reader.word());
-        for (lines) |*line| {
-            line.* = .{
-                .offset = try reader.word(),
-                .loc = try readLoc(&reader, source_files.len),
-                .region = base.Region.from_raw_offsets(try reader.word(), try reader.word()),
-            };
+        var lines_list = std.ArrayList(CodeExcerpt.LineEntry).empty;
+        for (0..try reader.word()) |_| {
+            const offset = try reader.word();
+            const line_loc = try readLoc(&reader, source_files.len);
+            const start = try reader.word();
+            const end = try reader.word();
+            if (start > end) return error.MalformedPieces;
+            try lines_list.append(sa, .{
+                .offset = offset,
+                .loc = line_loc,
+                .region = base.Region.from_raw_offsets(start, end),
+            });
         }
-        const failure_sites = try sa.alloc(CodeExcerpt.FailureSite, try reader.word());
-        for (failure_sites) |*site| {
-            site.* = .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) };
+        var failure_sites_list = std.ArrayList(CodeExcerpt.FailureSite).empty;
+        for (0..try reader.word()) |_| {
+            try failure_sites_list.append(sa, .{ .offset = try reader.word(), .meaning = try readFailureMeaning(&reader) });
         }
-        const relocations = try sa.alloc(CodeExcerpt.NamedRelocation, try reader.word());
-        for (relocations) |*relocation| {
+        var relocations_list = std.ArrayList(CodeExcerpt.NamedRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const kind_tag = try reader.byte();
             const encoding_raw = try reader.byte();
             const name = try sa.dupe(u8, try reader.str());
             const scope = std.enums.fromInt(CodeExcerpt.SymbolScope, try reader.byte()) orelse return error.MalformedPieces;
-            relocation.* = .{
+            try relocations_list.append(sa, .{
                 .offset = offset,
                 .name = name,
                 .scope = scope,
@@ -329,34 +346,40 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
                     1 => .{ .data = std.enums.fromInt(RelocationMod.DataRelocationKind, encoding_raw) orelse return error.MalformedPieces },
                     else => return error.MalformedPieces,
                 },
-            };
+            });
         }
-        const roots = try sa.alloc(u32, try reader.word());
-        for (roots) |*index| {
-            index.* = try reader.word();
-            if (index.* >= table.len) return error.MalformedPieces;
+        var roots_list = std.ArrayList(u32).empty;
+        for (0..try reader.word()) |_| {
+            const index = try reader.word();
+            if (index >= table.len) return error.MalformedPieces;
+            try roots_list.append(sa, index);
         }
-        excerpt.* = .{
+        const roots = roots_list.items;
+        try excerpts_list.append(sa, .{
             .kind = kind,
             .code = code,
             .entry = entry,
             .frame = frame,
-            .refs = refs,
-            .symbolic_refs = symbolic_refs,
-            .lines = lines,
-            .failure_sites = failure_sites,
-            .relocations = relocations,
+            .refs = refs_list.items,
+            .symbolic_refs = symbolic_refs_list.items,
+            .lines = lines_list.items,
+            .failure_sites = failure_sites_list.items,
+            .relocations = relocations_list.items,
             .data = &.{},
             .data_graph = if (roots.len == 0) null else .{ .graph = graph.graph, .roots = roots },
             .loc = loc,
             .name = source_name,
-        };
+        });
     }
-    const exported_data = try readData(a, &reader);
-    const helper_aliases = try a.alloc(HelperAlias, try reader.word());
-    for (helper_aliases) |*alias| {
-        alias.* = .{ .helper = try a.dupe(u8, try reader.str()), .alias = try a.dupe(u8, try reader.str()) };
+    const excerpts = excerpts_list.items;
+    const exported_data = try readData(a, &reader, .owned);
+    var helper_aliases_list = std.ArrayList(HelperAlias).empty;
+    for (0..try reader.word()) |_| {
+        const helper = try reader.str();
+        const alias = try reader.str();
+        try helper_aliases_list.append(a, .{ .helper = try a.dupe(u8, helper), .alias = try a.dupe(u8, alias) });
     }
+    const helper_aliases = helper_aliases_list.items;
     if (reader.at != bytes.len) return error.MalformedPieces;
     const owners = try CodeExcerpt.Set.retainOwners(sa, excerpts);
     return .{
@@ -387,19 +410,20 @@ fn readForm(reader: *Reader) ReadError!CodeExcerpt.Form {
     };
 }
 
-fn optionalWord(value: u32) ?u32 {
-    return if (value == std.math.maxInt(u32)) null else value;
+/// A word the writer stored as `collections.OptionalU32`: zero for absence.
+fn optionalWord(value: u32) collections.OptionalU32 {
+    return @fromBackingInt(value);
 }
 
 fn writeLoc(writer: *Writer, loc: base.SourceLoc) Allocator.Error!void {
-    try writer.word(loc.file);
+    try writer.word(@backingInt(loc.file));
     try writer.word(loc.line);
     try writer.word(loc.column);
 }
 
 fn readLoc(reader: *Reader, file_count: usize) ReadError!base.SourceLoc {
-    const loc: base.SourceLoc = .{ .file = try reader.word(), .line = try reader.word(), .column = try reader.word() };
-    if (loc.hasLocation() and loc.file >= file_count) return error.MalformedPieces;
+    const loc: base.SourceLoc = .{ .file = @fromBackingInt(try reader.word()), .line = try reader.word(), .column = try reader.word() };
+    if (loc.hasLocation() and loc.fileIndex() >= file_count) return error.MalformedPieces;
     return loc;
 }
 
@@ -475,6 +499,7 @@ fn writeData(writer: *Writer, data: []const CodeExcerpt.DataItem) Allocator.Erro
         try writer.word(item.alignment);
         try writer.word(item.symbol_offset);
         try writer.byte(@intFromBool(item.program_local_name));
+        try writer.byte(@intFromBool(item.pool_image));
         try writer.word(@intCast(item.relocations.len));
         for (item.relocations) |relocation| {
             try writer.word(relocation.offset);
@@ -486,38 +511,57 @@ fn writeData(writer: *Writer, data: []const CodeExcerpt.DataItem) Allocator.Erro
     }
 }
 
-fn readData(a: Allocator, reader: *Reader) ReadError![]CodeExcerpt.DataItem {
-    const data = try a.alloc(CodeExcerpt.DataItem, try reader.word());
-    for (data) |*item| {
-        const name = try a.dupe(u8, try reader.str());
-        const item_bytes = try a.dupe(u8, try reader.str());
+/// How `readData` holds what an item's slices name.
+const DataText = enum {
+    /// Copied into the reader's allocator.
+    owned,
+    /// Viewed in the bytes being read, for a caller that copies the items
+    /// before those bytes go away.
+    viewed,
+};
+
+fn readData(a: Allocator, reader: *Reader, text: DataText) ReadError![]CodeExcerpt.DataItem {
+    var data_list = std.ArrayList(CodeExcerpt.DataItem).empty;
+    for (0..try reader.word()) |_| {
+        const name = try readText(a, reader, text);
+        const item_bytes = try readText(a, reader, text);
         const alignment = try reader.word();
         const symbol_offset = try reader.word();
         const program_local_name = try reader.flag();
-        const relocations = try a.alloc(CodeExcerpt.DataRelocation, try reader.word());
-        for (relocations) |*relocation| {
+        const pool_image = try reader.flag();
+        var relocations_list = std.ArrayList(CodeExcerpt.DataRelocation).empty;
+        for (0..try reader.word()) |_| {
             const offset = try reader.word();
             const addend: i64 = @bitCast(try reader.wide());
             const function = try reader.flag();
             const external = try reader.flag();
-            relocation.* = .{
+            try relocations_list.append(a, .{
                 .offset = offset,
-                .name = try a.dupe(u8, try reader.str()),
+                .name = try readText(a, reader, text),
                 .addend = addend,
                 .function = function,
                 .external = external,
-            };
+            });
         }
-        item.* = .{
+        try data_list.append(a, .{
             .name = name,
             .bytes = item_bytes,
             .alignment = alignment,
             .symbol_offset = symbol_offset,
             .program_local_name = program_local_name,
-            .relocations = relocations,
-        };
+            .pool_image = pool_image,
+            .relocations = relocations_list.items,
+        });
     }
-    return data;
+    return data_list.items;
+}
+
+fn readText(a: Allocator, reader: *Reader, text: DataText) ReadError![]const u8 {
+    const viewed = try reader.str();
+    return switch (text) {
+        .owned => try a.dupe(u8, viewed),
+        .viewed => viewed,
+    };
 }
 
 const Writer = struct {
@@ -592,11 +636,11 @@ test "pieces round-trip through their encoding" {
         .frame = .{ .prologue_size = 4, .stack_alloc = 16, .frame_size = 32, .callee_saved_mask = 3, .epilogue_offset = 2, .uses_frame_pointer = true },
         .refs = try sa.dupe(CodeExcerpt.Reference, &.{.{ .site = 0, .form = .call, .target = 1, .delta = 0, .veneer = .none }}),
         .symbolic_refs = try sa.dupe(CodeExcerpt.SymbolicReference, &.{.{ .site = 2, .form = .addr, .target = .{ .rc_helper = try sa.dupe(u8, "roc__helper") } }}),
-        .lines = try sa.dupe(CodeExcerpt.LineEntry, &.{.{ .offset = 0, .loc = .{ .file = 0, .line = 3, .column = 1 }, .region = base.Region.from_raw_offsets(5, 9) }}),
+        .lines = try sa.dupe(CodeExcerpt.LineEntry, &.{.{ .offset = 0, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.from_raw_offsets(5, 9) }}),
         .failure_sites = try sa.dupe(CodeExcerpt.FailureSite, &.{.{ .offset = 4, .meaning = .checked_error }}),
         .relocations = try sa.dupe(CodeExcerpt.NamedRelocation, &.{.{ .offset = 0, .name = try sa.dupe(u8, "roc_alloc"), .scope = .shared, .kind = .{ .function = .aarch64_call26 } }}),
         .data = try sa.dupe(CodeExcerpt.DataItem, &.{.{ .name = try sa.dupe(u8, "roc__hcafe"), .bytes = try sa.dupe(u8, "constant"), .alignment = 8, .symbol_offset = 0 }}),
-        .loc = .{ .file = 0, .line = 2, .column = 0 },
+        .loc = .{ .file = .some(0), .line = 2, .column = 0 },
         .name = "Main.answer",
     };
     excerpts[1] = .{
@@ -642,4 +686,54 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqualStrings("constant", carried[0].bytes);
     try std.testing.expectEqualStrings("roc__helper_static", decoded.helper_aliases[0].alias);
     try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "pieces decode rejects huge section counts before allocating" {
+    const allocator = std.testing.allocator;
+    var malformed: [16]u8 = undefined;
+    @memcpy(malformed[0..4], magic);
+    std.mem.writeInt(u32, malformed[4..8], format_version, .little);
+    std.mem.writeInt(u32, malformed[8..12], 0, .little); // erased_capture_prefix
+    std.mem.writeInt(u32, malformed[12..16], std.math.maxInt(u32), .little); // bogus source_files count
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, &malformed));
+}
+
+test "pieces decode rejects inverted line region offsets" {
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    try bytes.appendSlice(allocator, magic);
+    var word_buf: [4]u8 = undefined;
+    const appendWord = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(u8), buf: *[4]u8, v: u32) std.mem.Allocator.Error!void {
+            std.mem.writeInt(u32, buf, v, .little);
+            try list.appendSlice(alloc, buf);
+        }
+    }.call;
+    try appendWord(allocator, &bytes, &word_buf, format_version);
+    try appendWord(allocator, &bytes, &word_buf, 0); // erased_capture_prefix
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_files len
+    try appendWord(allocator, &bytes, &word_buf, 0); // data graph nodes len
+    try appendWord(allocator, &bytes, &word_buf, 1); // excerpt_count
+    try bytes.append(allocator, 0); // kind = procedure
+    try bytes.appendSlice(allocator, &@as([32]u8, @splat(0))); // proc identity
+    try appendWord(allocator, &bytes, &word_buf, 0); // code len
+    try appendWord(allocator, &bytes, &word_buf, 0); // entry
+    try appendWord(allocator, &bytes, &word_buf, 0); // frame
+    try appendWord(allocator, &bytes, &word_buf, 0); // refs len
+    try appendWord(allocator, &bytes, &word_buf, 0); // symbolic_refs len
+    // excerpt loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0); // source_name len
+    try appendWord(allocator, &bytes, &word_buf, 1); // lines len
+    try appendWord(allocator, &bytes, &word_buf, 0); // line offset
+    // line loc (file=none, line=0, col=0)
+    try appendWord(allocator, &bytes, &word_buf, std.math.maxInt(u32));
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 0);
+    try appendWord(allocator, &bytes, &word_buf, 20); // region start > end!
+    try appendWord(allocator, &bytes, &word_buf, 10); // region end
+    try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes.items));
 }

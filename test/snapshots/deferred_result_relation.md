@@ -139,7 +139,7 @@ UNMATCHABLE PATTERN - deferred_result_relation.md:55:3:55:4
 			(reflow " ")
 			(reflow "should be")
 			(reflow " ")
-			(annotated code "A")
+			(annotated code "B")
 			(reflow "?")))
 	(report
 		(severity runtime_error)
@@ -898,13 +898,13 @@ not_polymorphic = |x| {
 													(p-assign (ident "step"))))))
 									(e-lookup-local
 										(p-assign (ident "r"))))
-								(e-call (constraint-fn-var 636)
+								(e-call (constraint-fn-var 620)
 									(e-lookup-local
 										(p-assign (ident "step"))))))))
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 645)
+							(e-call (constraint-fn-var 625)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -959,7 +959,7 @@ not_polymorphic = |x| {
 						(e-lambda
 							(args
 								(p-underscore))
-							(e-call (constraint-fn-var 685)
+							(e-call (constraint-fn-var 652)
 								(e-field-access
 									(receiver
 										(e-lookup-local
@@ -969,7 +969,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 695)
+							(e-call (constraint-fn-var 658)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1018,7 +1018,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 728)
+							(e-call (constraint-fn-var 682)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1071,7 +1071,7 @@ not_polymorphic = |x| {
 									(pattern (degenerate false)
 										(p-applied-tag)))
 								(value
-									(e-call (constraint-fn-var 784)
+									(e-call (constraint-fn-var 717)
 										(e-lookup-local
 											(p-assign (ident "inner")))
 										(e-empty_record))))
@@ -1109,7 +1109,7 @@ not_polymorphic = |x| {
 				(e-match
 					(match
 						(cond
-							(e-call (constraint-fn-var 825)
+							(e-call (constraint-fn-var 743)
 								(e-lookup-local
 									(p-assign (ident "inner")))
 								(e-empty_record)))
@@ -1173,12 +1173,12 @@ not_polymorphic = |x| {
 									(p-assign (ident "step")))))))
 				(s-let
 					(p-underscore)
-					(e-call (constraint-fn-var 903)
+					(e-call (constraint-fn-var 798)
 						(e-lookup-local
 							(p-assign (ident "optional")))
 						(e-lookup-local
 							(p-assign (ident "r")))))
-				(e-call (constraint-fn-var 914)
+				(e-call (constraint-fn-var 807)
 					(e-lookup-local
 						(p-assign (ident "inner")))
 					(e-empty_record))))
@@ -1237,7 +1237,7 @@ not_polymorphic = |x| {
 									(pattern (degenerate false)
 										(p-applied-tag)))
 								(value
-									(e-call (constraint-fn-var 950)
+									(e-call (constraint-fn-var 829)
 										(e-lookup-local
 											(p-assign (ident "inner")))
 										(e-empty_record))))
@@ -1268,7 +1268,7 @@ not_polymorphic = |x| {
 							(args
 								(p-underscore))
 							(e-runtime-error (tag "erroneous_value_expr")))))
-				(e-call (constraint-fn-var 995)
+				(e-call (constraint-fn-var 862)
 					(e-lookup-local
 						(p-assign (ident "inner")))
 					(e-empty_record)))))
@@ -1293,7 +1293,7 @@ not_polymorphic = |x| {
 		(patt (type "{ step: () -> [A, B] } -> Try(() -> [A, B], [MissingField])"))
 		(patt (type "{ step ?: () -> [A, B] } -> U64"))
 		(patt (type "Error -> [A, B, C]"))
-		(patt (type "Error -> [A(a)]")))
+		(patt (type "Error -> [A(_a)]")))
 	(type_decls
 		(nominal (type "Stepper")
 			(ty-header (name "Stepper"))))
@@ -1306,5 +1306,5 @@ not_polymorphic = |x| {
 		(expr (type "{ step: () -> [A, B] } -> Try(() -> [A, B], [MissingField])"))
 		(expr (type "{ step ?: () -> [A, B] } -> U64"))
 		(expr (type "Error -> [A, B, C]"))
-		(expr (type "Error -> [A(a)]"))))
+		(expr (type "Error -> [A(_a)]"))))
 ~~~

@@ -113,6 +113,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/unify_test.zig"));
     std.testing.refAllDecls(@import("test/instantiate_tag_union_test.zig"));
     std.testing.refAllDecls(@import("test/where_clause_test.zig"));
+    std.testing.refAllDecls(@import("test/marker_choices_memo_test.zig"));
     std.testing.refAllDecls(@import("test/scheme_use_evidence_test.zig"));
     std.testing.refAllDecls(@import("test/dispatch_evidence_test.zig"));
     std.testing.refAllDecls(@import("dispatch_evidence.zig"));
@@ -120,6 +121,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/recursive_alias_test.zig"));
     std.testing.refAllDecls(@import("test/generalize_redirect_test.zig"));
     std.testing.refAllDecls(@import("test/row_union_normalization_test.zig"));
+    std.testing.refAllDecls(@import("test/wide_row_growth_test.zig"));
     std.testing.refAllDecls(@import("test/exhaustiveness_test.zig"));
     std.testing.refAllDecls(@import("test/type_view_test.zig"));
     std.testing.refAllDecls(@import("test/issue_9705_test.zig"));
@@ -131,10 +133,11 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_10093_test.zig"));
     std.testing.refAllDecls(@import("test/generalization_nesting_limit_test.zig"));
     std.testing.refAllDecls(@import("test/repros_test.zig"));
-    std.testing.refAllDecls(@import("effect_solver.zig"));
     std.testing.refAllDecls(@import("test/typed_cir_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10338_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10690_test.zig"));
+    std.testing.refAllDecls(@import("test/try_ordinary_nominal_test.zig"));
+    std.testing.refAllDecls(@import("test/where_method_row_extension_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10695_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10759_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10804_test.zig"));
@@ -143,6 +146,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_11444_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10824_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_local_record_row_test.zig"));
+    std.testing.refAllDecls(@import("test/derived_codec_undetermined_argument_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10853_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10875_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11057_test.zig"));
@@ -153,6 +157,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/closed_operator_test.zig"));
     std.testing.refAllDecls(@import("test/closed_method_call_test.zig"));
     std.testing.refAllDecls(@import("test/deferred_literal_test.zig"));
+    std.testing.refAllDecls(@import("test/literal_typing_rule_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11245_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11587_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11621_test.zig"));
@@ -173,6 +178,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_11948_test.zig"));
     std.testing.refAllDecls(@import("test/rejected_relation_owner_test.zig"));
     std.testing.refAllDecls(@import("test/erroneous_source_binder_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13342_test.zig"));
     std.testing.refAllDecls(@import("test/deferred_rejection_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12016_test.zig"));
     std.testing.refAllDecls(@import("test/value_binding_generalization_test.zig"));
@@ -241,6 +247,8 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13104_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13105_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13113_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13197_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13363_test.zig"));
 
     // Cross-module monomorphization tests
     std.testing.refAllDecls(@import("test/cross_module_mono_test.zig"));

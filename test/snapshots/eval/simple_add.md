@@ -70,7 +70,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-dispatch-call (method "plus") (constraint-fn-var 243)
+			(e-dispatch-call (method "plus") (constraint-fn-var 244)
 				(receiver
 					(e-lookup-local
 						(p-assign (ident "a"))))
@@ -95,7 +95,7 @@ NO CHANGE
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 254)
+				(e-call (constraint-fn-var 252)
 					(e-lookup-local
 						(p-assign (ident "addU8")))
 					(e-num (value "0"))

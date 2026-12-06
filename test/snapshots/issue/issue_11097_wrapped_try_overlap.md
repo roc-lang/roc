@@ -132,7 +132,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 271)
+								(e-call (constraint-fn-var 268)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -163,7 +163,7 @@ NO CHANGE
 					(e-match
 						(match
 							(cond
-								(e-call (constraint-fn-var 306)
+								(e-call (constraint-fn-var 283)
 									(e-lookup-local
 										(p-assign (ident "save")))
 									(e-empty_record)))
@@ -196,7 +196,7 @@ NO CHANGE
 						(e-empty_record))))))
 	(d-let
 		(p-assign (ident "use"))
-		(e-call (constraint-fn-var 366)
+		(e-call (constraint-fn-var 316)
 			(e-lookup-local
 				(p-assign (ident "run")))
 			(e-lambda
@@ -212,9 +212,9 @@ NO CHANGE
 ~~~clojure
 (inferred-types
 	(defs
-		(patt (type "({} -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err])"))
+		(patt (type "({} -> Try(_ok, err)) -> Try({}, [PersistFailed(err), ..err])"))
 		(patt (type "Try({}, Error)")))
 	(expressions
-		(expr (type "({} -> Try(ok, err)) -> Try({}, [PersistFailed(err), ..err])"))
+		(expr (type "({} -> Try(_ok, err)) -> Try({}, [PersistFailed(err), ..err])"))
 		(expr (type "Try({}, Error)"))))
 ~~~

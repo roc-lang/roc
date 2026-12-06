@@ -113,6 +113,7 @@ pub fn run(
         );
         output.comptime_value_roots = Ast.ProgramList(Common.ComptimeValueRoot, "comptime_value_roots").fromArrayList(owned.comptime_value_roots.takeArrayList());
         output.lowering_modules = Ast.ProgramList(checked.ModuleId, "lowering_modules").fromArrayList(owned.lowering_modules.takeArrayList());
+        output.signature_var_steps = Ast.ProgramList(Mono.SignatureVarStep, "signature_var_steps").fromArrayList(owned.signature_var_steps.takeArrayList());
         output.platform_requirement_filling = owned.platform_requirement_filling;
         output.local_name_table = owned.local_name_table;
         owned.local_name_table = .{};
@@ -615,7 +616,7 @@ const Lifter = struct {
                 shapes = self.output.finishFnShapes(outer_shapes);
                 break :blk .{ .roc = body };
             },
-            .hosted => .hosted,
+            .hosted => |vars| .{ .hosted = vars },
         };
         var source = if (def.fn_id.get()) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
         if (source) |*template| template.frozen_fn = def.fn_id;
@@ -625,10 +626,6 @@ const Lifter = struct {
             // A served body already passed this normalization. Its scope is
             // part of source identity even though no body remains to rewrite.
             .root_identity = def.root_identity,
-            .signature = .of(if (def.fn_id.get()) |source_fn_id| switch (self.source.fnSignatureRelation(source_fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.?.mono_fn_ty,
-            } else null),
             .args = def.args,
             .captures = .empty(),
             .body = body,
@@ -648,10 +645,6 @@ const Lifter = struct {
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
             .source = source,
-            .signature = .of(switch (self.source.fnSignatureRelation(def.fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.mono_fn_ty,
-            }),
             .args = def.args,
             .captures = capture_span,
             .body = .{ .roc = def.body },
@@ -1057,7 +1050,6 @@ const Lifter = struct {
         self.output.setExprData(expr_id, .{ .call_proc = .{
             .callee = rewritten.callee,
             .args = call.args,
-            .iterator_procedure = call.iterator_procedure,
             .captures = rewritten.captures,
             .is_cold = call.is_cold,
             .demand_shaped = call.demand_shaped,
@@ -1123,10 +1115,6 @@ const Lifter = struct {
         self.output.setFn(fn_id, .{
             .symbol = self.symbols.fresh(),
             .source = source,
-            .signature = .of(switch (self.source.fnSignatureRelation(lambda.fn_id)) {
-                .independent_roots => null,
-                .exact_graph => source.mono_fn_ty,
-            }),
             .args = lambda.args,
             .captures = capture_span,
             .body = .{ .roc = lambda.body },
@@ -1686,7 +1674,6 @@ const CaptureSet = struct {
         self.program.setExprData(expr_id, .{ .call_proc = .{
             .callee = call.callee,
             .args = call.args,
-            .iterator_procedure = call.iterator_procedure,
             .captures = finalized,
             .is_cold = call.is_cold,
             .demand_shaped = call.demand_shaped,
@@ -2405,7 +2392,6 @@ const CaptureDependencyGraph = struct {
                     self.program.setExprData(expr_id, .{ .call_proc = .{
                         .callee = call.callee,
                         .args = call.args,
-                        .iterator_procedure = call.iterator_procedure,
                         .captures = try self.finalizedSpan(edge_id, expr_id),
                         .is_cold = call.is_cold,
                         .demand_shaped = call.demand_shaped,
@@ -2830,7 +2816,7 @@ test "checkCaptureInvariants accepts a well-formed capture and catches a corrupt
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
         .captures = cap_span,
-        .body = .hosted,
+        .body = .{ .hosted = .empty() },
         .ret = ty,
     });
     const value = try program.addExpr(.{ .ty = ty, .data = .{ .local = cap_local } });

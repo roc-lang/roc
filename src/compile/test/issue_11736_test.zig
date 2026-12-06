@@ -176,7 +176,8 @@ fn expectBlockRequirement(value: []const u8, expected_mismatches: usize, compile
         const platform = coord.executableRootCheckedArtifact();
         const bodies = platform.bodies();
         try bodies.demandIndex();
-        for (platform.resolved_value_refs.records.items()) |ref| {
+        var resolved_refs_1 = platform.resolved_value_refs.iterator();
+        while (resolved_refs_1.next()) |ref| {
             if (ref.ref != .platform_required_checked_error) continue;
             try std.testing.expect(bodies.exprData(ref.expr) == .runtime_error);
             try std.testing.expect(try bodies.exprDiverges(ref.expr, .run));
@@ -184,7 +185,7 @@ fn expectBlockRequirement(value: []const u8, expected_mismatches: usize, compile
             try std.testing.expect(!try bodies.exprEvaluationMayBeElidedForInspect(ref.expr));
         }
         var divergent_statements: usize = 0;
-        for (0..bodies.nodeCount()) |raw| {
+        for (can.CIR.Node.first_idx..bodies.nodeCount()) |raw| {
             if (bodies.index().nodeKind(@intCast(raw)) != .statement) continue;
             const statement: can.CIR.Statement.Idx = @fromBackingInt(@intCast(raw));
             if (try bodies.statementDiverges(statement, .run)) {

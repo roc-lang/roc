@@ -180,6 +180,9 @@ pub const Generalizer = struct {
     rank_frames: std.ArrayList(RankFrame),
     /// Settled child ranks, consumed by the frame that requested them.
     pending_ranks: std.ArrayList(Rank),
+    /// When a walk starts in an enclosing scope, an all-generalized set of
+    /// children contributes no live rank. It cannot quantify the container.
+    empty_child_rank: Rank = .generalized,
     /// The uncommitted record tails the last `adjust` left at the rank it
     /// generalizes (design.md "Uncommitted Record Tails"). The caller commits
     /// those its binding may not quantify before `quantify`; the rest are
@@ -274,7 +277,7 @@ pub const Generalizer = struct {
     /// - `var_pool`: The main variable pool tracking all vars by rank
     /// - `rank_to_generalize`: The rank level to generalize (must be var_pool.current_rank)
     pub fn generalize(self: *Self, var_pool: *VarPool, rank_to_generalize: Rank) std.mem.Allocator.Error!void {
-        try self.adjustMarked(var_pool, rank_to_generalize);
+        try self.adjustMarked(var_pool, rank_to_generalize, .all);
         try self.quantify(var_pool, rank_to_generalize, false);
     }
 
@@ -283,7 +286,20 @@ pub const Generalizer = struct {
     /// tails the pass would quantify. The caller may unify between this and
     /// `quantify`, so no class is left marked (`Descriptor.Word`).
     pub fn adjust(self: *Self, _: std.mem.Allocator, var_pool: *VarPool, rank_to_generalize: Rank) std.mem.Allocator.Error!void {
-        try self.adjustMarked(var_pool, rank_to_generalize);
+        try self.adjustMarked(var_pool, rank_to_generalize, .all);
+        self.clearMarks();
+    }
+
+    /// Propagate ownership from enclosing scopes before a boundary decision
+    /// on a flex variable. A flex keeps the boundary rank unless one of these
+    /// walks reaches it. Do not settle boundary-local structures or quantify
+    /// anything: the decision can add new constraints.
+    pub fn adjustEscapes(self: *Self, var_pool: *VarPool) std.mem.Allocator.Error!void {
+        try self.adjustMarked(var_pool, var_pool.current_rank, .enclosing);
+        self.clearMarks();
+    }
+
+    fn clearMarks(self: *Self) void {
         for (self.tmp_vars.items) |ranked| {
             if (self.store.wordAt(ranked.desc_idx).marked()) self.store.clearGeneralizationMarks(ranked.desc_idx);
         }
@@ -291,7 +307,7 @@ pub const Generalizer = struct {
 
     /// `adjust`, leaving the classes it generalizes and the ones whose rank
     /// it adjusted marked for `quantify`.
-    fn adjustMarked(self: *Self, var_pool: *VarPool, rank_to_generalize: Rank) std.mem.Allocator.Error!void {
+    fn adjustMarked(self: *Self, var_pool: *VarPool, rank_to_generalize: Rank, comptime scope: enum { enclosing, all }) std.mem.Allocator.Error!void {
         if (rank_to_generalize == Rank.generalized) return;
 
         std.debug.assert(var_pool.current_rank == rank_to_generalize);
@@ -336,9 +352,11 @@ pub const Generalizer = struct {
         // Adjust ranks to maintain invariant: ranks never increase going deeper.
         // Process from lowest to highest rank so that lower ranks are finalized first,
         // ensuring we have accurate rank information when processing higher ranks.
-        for (self.tmp_vars.items) |ranked| {
-            _ = try self.adjustRank(ranked.desc_idx, ranked.rank);
+        const starts = if (scope == .enclosing) self.tmp_vars.items[0..self.below_rank_count] else self.tmp_vars.items;
+        for (starts) |ranked| {
+            try self.adjustPooledRank(ranked, rank_to_generalize);
         }
+        if (scope == .enclosing) return;
 
         self.debugAssertQueuedDescriptors();
 
@@ -385,7 +403,7 @@ pub const Generalizer = struct {
                 self.store.clearGeneralizationMarks(ranked.desc_idx);
             };
             for (self.tmp_vars.items) |ranked| {
-                _ = try self.adjustRank(ranked.desc_idx, ranked.rank);
+                try self.adjustPooledRank(ranked, rank_to_generalize);
             }
         } else {
             self.debugAssertQueuedDescriptors();
@@ -424,6 +442,11 @@ pub const Generalizer = struct {
         var_pool.ranks.items[rank_to_generalize_int].clearRetainingCapacity();
     }
     // adjust rank //
+
+    fn adjustPooledRank(self: *Self, ranked: RankedVar, boundary: Rank) std.mem.Allocator.Error!void {
+        self.empty_child_rank = if (ranked.rank == boundary) .generalized else ranked.rank;
+        _ = try self.adjustRank(ranked.desc_idx, ranked.rank);
+    }
 
     /// Adjusts type variable ranks to prepare for generalization.
     ///
@@ -650,8 +673,9 @@ pub const Generalizer = struct {
     /// Record a frame's finished rank and hand it to the frame that
     /// requested its class.
     fn settleRank(self: *Self, desc_idx: DescStoreIdx, new_rank: Rank) std.mem.Allocator.Error!void {
-        try self.store.setDescRank(desc_idx, new_rank);
-        try self.pending_ranks.append(self.gpa, new_rank);
+        const rank = if (new_rank == .generalized) self.empty_child_rank else new_rank;
+        try self.store.setDescRank(desc_idx, rank);
+        try self.pending_ranks.append(self.gpa, rank);
     }
 
     fn stepOverArgs(self: *Self, frame: *OverArgsFrame, group_rank: Rank) std.mem.Allocator.Error!bool {
@@ -931,6 +955,17 @@ pub const VarPool = struct {
         self.ranks.items[@backingInt(rank)].shrinkRetainingCapacity(new_len);
     }
 
+    /// Drop every var from `first` on from the rank lists: the vars a
+    /// discarded probe created and ranked. They were ranked after every older
+    /// var, so they end each list.
+    pub fn dropVarsFrom(self: *Self, first: Var) void {
+        for (self.ranks.items) |*list| {
+            var len = list.items.len;
+            while (len > 0 and @backingInt(list.items[len - 1]) >= @backingInt(first)) len -= 1;
+            list.shrinkRetainingCapacity(len);
+        }
+    }
+
     pub fn getVarsForRank(self: *Self, rank: Rank) []Var {
         if (builtin.mode == .debug) {
             if (@backingInt(rank) > @backingInt(self.current_rank)) {
@@ -1020,6 +1055,32 @@ test "pushRank - a scope inside one at the deepest rank shares that rank until i
 test "Rank - the scope inside the deepest rank is the deepest rank" {
     try std.testing.expectEqual(Rank.deepest, Rank.deepest.innerScope());
     try std.testing.expectEqual(@as(Rank, @fromBackingInt(2)), Rank.outermost.innerScope());
+}
+
+test "issue 13204 - structural rank adjustment does not quantify an escaped container" {
+    const gpa = std.testing.allocator;
+    var store = try TypesStore.initCapacity(gpa, 16, 8);
+    defer store.deinit();
+    var pool = try VarPool.init(gpa);
+    defer pool.deinit();
+    try pool.pushRank();
+    try pool.pushRank();
+    var gen = try Generalizer.init(gpa, &store);
+    defer gen.deinit(gpa);
+
+    // Both containers have the same child. Only one container belongs to
+    // the boundary; the other's slot is shared with an enclosing scope.
+    const child = try store.freshFromContentWithRank(.{ .flex = types.Flex.init() }, .generalized);
+    const tuple: types.Content = .{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{child}) } } };
+    const escaped = try store.freshFromContentWithRank(tuple, .outermost);
+    const owned = try store.freshFromContentWithRank(tuple, pool.current_rank);
+    try pool.addVarToRank(escaped, .outermost);
+    try pool.addVarToRank(escaped, pool.current_rank);
+    try pool.addVarToRank(owned, pool.current_rank);
+
+    try gen.generalize(&pool, pool.current_rank);
+    try std.testing.expectEqual(Rank.outermost, store.resolveVar(escaped).desc.rank);
+    try std.testing.expectEqual(Rank.generalized, store.resolveVar(owned).desc.rank);
 }
 
 test "generalize - effect cycles inherit the enclosing traversal rank" {

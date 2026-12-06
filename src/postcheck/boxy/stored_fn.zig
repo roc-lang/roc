@@ -38,6 +38,7 @@ const types = @import("types.zig");
 const Tables = @import("tables.zig");
 const lower = @import("lower.zig");
 const const_schema = @import("const_schema.zig");
+const const_store = check.ConstStore;
 const Codec = @import("codec.zig");
 const body = @import("body.zig");
 const StaticDescs = @import("static_descs.zig").StaticDescs;
@@ -79,7 +80,7 @@ pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShap
     const values: []const TypeId, const composed = switch (worker.key) {
         .lambda, .adapter => .{ worker.capture_types, false },
         .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
-        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .callable_eval_entry => .{ &.{}, true },
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
         .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
     };
     // A procedure whose calls pass its table captures none.
@@ -122,6 +123,10 @@ fn captureBinding(allocator: Allocator, graph: []const CaptureNode, roots: []con
 pub const Capture = struct {
     plan: LirProgram.ConstPlanId,
     layout_idx: layout.Idx,
+    /// The captured value's type, which the const store writer steps into
+    /// the types of its parts (`partType`) and stores a part holding no
+    /// function at (`storedType`).
+    ty: TypeId,
     ptr: [*]u8,
 };
 
@@ -151,8 +156,8 @@ const CaptureWorker = union(enum) {
         return .{ .program = program, .bytes = encoded.bytes, .modules = encoded.modules, .table = @constCast(encoded.types), .templates = encoded.templates, .link_names = encoded.link_names };
     }
 
-    fn resolve(self: CaptureWorker, program: *Program) Allocator.Error!WorkerId {
-        return switch (self) {
+    fn resolve(self: *const CaptureWorker, program: *Program) Allocator.Error!WorkerId {
+        return switch (self.*) {
             .local => |id| id,
             .encoded => |encoded| blk: {
                 var input = reader(encoded, program);
@@ -392,7 +397,7 @@ pub const Retained = struct {
         const program = self.program;
         program.result = result.*;
         defer result.* = program.result;
-        const worker_id = self.workers.get(result.store.getProcSpec(proc).identity) orelse
+        const worker_id = self.workers.get(result.store.getProcSpecImmediate(proc).identity) orelse
             invariant("a stored function value's code is no worker of its program");
         return try self.describeCapture(allocator, program.moduleByKey(store_module).index, try captureShape(program, worker_id), .{ .local = worker_id }, capture);
     }
@@ -403,6 +408,68 @@ pub const Retained = struct {
         const imported = try self.importMetadata(owner);
         const function = imported.functions.get(identity) orelse invariant("a cached function's metadata has no such worker");
         return try self.describeCapture(allocator, self.program.moduleByKey(store_module).index, function.shape, .{ .imported = .{ .metadata = imported, .function = function } }, capture);
+    }
+
+    /// The type of a captured value (`Capture.ty`) and of its parts.
+    pub const PartTypeId = TypeId;
+
+    /// How a part of a stored value is reached from the value holding it,
+    /// as the value's const plan reaches the part's plan
+    /// (`const_schema.constPlanOf`).
+    pub const PartStep = union(enum) {
+        list_item,
+        box_payload,
+        /// A record's field, as its storage slot, or a tuple's item.
+        component: u32,
+        /// Payload `index` of the tag at position `variant` among its
+        /// type's tags, the variant's discriminant in the type's plan.
+        tag_payload: struct { variant: u32, index: u32 },
+        nominal_backing,
+    };
+
+    /// The type of the part `step` reaches of a value of type `ty`.
+    pub fn partType(self: *Retained, result: *LirProgram.Result, ty: TypeId, step: PartStep) Allocator.Error!TypeId {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        const store = &program.store;
+        return switch (step) {
+            .nominal_backing => try program.layouts.converter.backing(ty),
+            .list_item => switch (store.get(ty)) {
+                .list => |item| item,
+                .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a stored list's type is no list"),
+            },
+            .box_payload => switch (store.get(ty)) {
+                .box => |payload| payload,
+                .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a stored box's type is no box"),
+            },
+            .component => |index| switch (store.get(ty)) {
+                .tuple => |items| store.span(items)[index],
+                .record => |record| try program.layouts.fieldStorage(store.fieldSpan(record.fields)[index]),
+                .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored product's type is no product"),
+            },
+            .tag_payload => |payload| switch (store.get(ty)) {
+                .tag_union => |tag_union| store.span(store.tagSpan(tag_union.tags)[payload.variant].payloads)[payload.index],
+                .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a stored tag's type is no tag union"),
+            },
+        };
+    }
+
+    /// Whether `ty` holds no type variable.
+    pub fn typeIsClosed(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        return program.store.isClosed(ty);
+    }
+
+    /// The stored type of a part of type `ty` holding no function, in
+    /// `result`'s types.
+    pub fn storedType(self: *Retained, result: *LirProgram.Result, ty: TypeId) Allocator.Error!const_store.ConstTypeId {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        return try const_schema.constTypeOf(program, ty);
     }
 
     fn importMetadata(self: *Retained, owner: [32]u8) Allocator.Error!*ImportedMetadata {
@@ -530,6 +597,7 @@ pub const Retained = struct {
             slot.* = .{
                 .plan = try const_schema.constPlanOf(program, concrete),
                 .layout_idx = try program.layouts.layoutOf(concrete),
+                .ty = concrete,
                 .ptr = capture + offset,
             };
         }
@@ -761,8 +829,8 @@ const MetadataReader = struct {
         return count;
     }
     fn ext(self: *MetadataReader) error{InvalidMetadata}!void {
-        const id = try self.word();
-        if (id != no_type and id >= self.types) return error.InvalidMetadata;
+        const id = @as(OptionalTypeIndex, @fromBackingInt(try self.word())).get() orelse return;
+        if (id >= self.types) return error.InvalidMetadata;
     }
     fn typeEntry(self: *MetadataReader) error{InvalidMetadata}!void {
         switch (try self.tag(std.meta.Tag(types.Node))) {
@@ -864,7 +932,7 @@ const MetadataReader = struct {
                 try self.typeRef();
                 _ = try self.word();
             },
-            .root_slot => {
+            .root_slot, .root_restore => {
                 try self.module();
                 _ = try self.word();
                 try self.typeRef();
@@ -1026,7 +1094,7 @@ pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled:
         const record = program.worker(id);
         switch (record.key) {
             .template, .default, .root, .static_data, .inline_literal, .convert => continue,
-            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .callable_eval_entry, .codec => {},
+            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => {},
         }
         const shape = try captureShape(program, id);
         try encoder.bytes.appendSlice(allocator, &function.identity.bytes);
@@ -1059,7 +1127,7 @@ pub fn retain(allocator: Allocator, program: *Program) Allocator.Error!*Retained
     retained.* = .{ .allocator = allocator, .program = program };
     errdefer retained.workers.deinit(allocator);
     for (program.workers.items, 0..) |worker, index| {
-        try retained.workers.put(allocator, program.result.store.getProcSpec(worker.proc).identity, @fromBackingInt(@intCast(index)));
+        try retained.workers.put(allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, @fromBackingInt(@intCast(index)));
     }
     return retained;
 }
@@ -1108,6 +1176,9 @@ const Tag = enum(u8) {
     /// the module and template, then one byte naming the item type
     /// (`lower.ListIntItem`).
     template_list_int,
+    /// A polymorphic constant instance's restore thunk
+    /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
+    root_restore,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -1116,7 +1187,11 @@ fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Alloca
     try list.appendSlice(allocator, &buffer);
 }
 
-const no_type = std.math.maxInt(u32);
+/// A row extension's table word: an optional type table index.
+const OptionalTypeIndex = collections.OptionalU32;
+
+/// A nominal's builtin byte.
+const OptionalBuiltin = collections.OptionalEnum(checked.CheckedBuiltinNominal);
 
 const Encoder = struct {
     allocator: Allocator,
@@ -1348,7 +1423,7 @@ const Encoder = struct {
                 try self.tableTypes(store.nominalArgs(nominal));
                 try self.tableName(nominal.name);
                 try self.table.append(self.allocator, @intFromBool(nominal.is_opaque));
-                try self.table.append(self.allocator, if (nominal.builtin) |builtin| @backingInt(builtin) + 1 else 0);
+                try self.table.append(self.allocator, @backingInt(OptionalBuiltin.of(nominal.builtin)));
                 try self.table.append(self.allocator, @intFromBool(nominal.has_backing));
             },
             .function => |function| {
@@ -1374,7 +1449,7 @@ const Encoder = struct {
     }
 
     fn tableExt(self: *Encoder, ext: ?TypeId) Allocator.Error!void {
-        try self.tableWord(if (ext) |ty| self.table_index.get(ty).? else no_type);
+        try self.tableWord(@backingInt(OptionalTypeIndex.of(if (ext) |ty| self.table_index.get(ty).? else null)));
     }
 
     fn tableName(self: *Encoder, id: types.NameId) Allocator.Error!void {
@@ -1420,7 +1495,7 @@ const Encoder = struct {
                 try self.word(input.word());
                 try self.importWorker(input);
             },
-            .root_slot => {
+            .root_slot, .root_restore => {
                 try self.module(input.module());
                 try self.word(input.word());
                 try self.typeOf(input.typeOf());
@@ -1520,6 +1595,12 @@ const Encoder = struct {
                 try self.word(@backingInt(key.root));
                 try self.typeOf(record.ret);
             },
+            .root_restore => |key| {
+                try self.tag(.root_restore);
+                try self.module(key.module);
+                try self.word(@backingInt(key.root));
+                try self.typeOf(record.ret);
+            },
             .structural => |method| {
                 try self.tag(.structural);
                 try self.module(self.store_module orelse record.module);
@@ -1553,7 +1634,7 @@ const Encoder = struct {
                     .{ record.module, Codec.pieceFamilyRoot(program, piece) };
                 try self.module(module_index);
                 try self.bytes.append(self.allocator, @backingInt(piece.kind));
-                try self.word(root);
+                try self.word(@backingInt(root));
                 switch (Codec.pieceOperands(piece.kind)) {
                     .none => {},
                     .types => {
@@ -1630,8 +1711,8 @@ const Decoder = struct {
     }
 
     fn ext(self: *Decoder) ?TypeId {
-        const index = self.word();
-        return if (index == no_type) null else self.table[index];
+        const index = @as(OptionalTypeIndex, @fromBackingInt(self.word())).get() orelse return null;
+        return self.table[index];
     }
 
     fn readTable(self: *Decoder) Allocator.Error!void {
@@ -1695,7 +1776,7 @@ const Decoder = struct {
             .box => try store.intern(.{ .box = self.typeOf() }),
             .nominal => blk: {
                 const module_index = self.module();
-                const decl: checked.CheckedNominalDeclarationId = @fromBackingInt(self.word());
+                const decl: collections.OptionalId(checked.CheckedNominalDeclarationId) = @fromBackingInt(self.word());
                 const args = try self.typeSpan();
                 const nominal_name = try self.name();
                 const is_opaque = self.byte() != 0;
@@ -1705,7 +1786,7 @@ const Decoder = struct {
                     .args = args,
                     .name = nominal_name,
                     .is_opaque = is_opaque,
-                    .builtin = if (builtin == 0) null else @fromBackingInt(@intCast(builtin - 1)),
+                    .builtin = @as(OptionalBuiltin, @fromBackingInt(builtin)).get(),
                     .has_backing = self.byte() != 0,
                 } });
             },
@@ -1734,8 +1815,8 @@ const Decoder = struct {
             const unit = self.program.moduleUnit() orelse invariant("a link's encoding of a worker was read outside a module unit");
             const interface = unit.imports.get(.{ .bytes = named }) orelse
                 invariant("a link's encoding names a template worker its module's object exports no record of");
-            if (interface.template == LirProgram.BoxyExport.no_template) invariant("a link's encoding names a template worker whose record locates no template");
-            const template_id: checked_names.CheckedProcedureTemplateId = @fromBackingInt(interface.template);
+            const template_raw = interface.template.get() orelse invariant("a link's encoding names a template worker whose record locates no template");
+            const template_id: checked_names.CheckedProcedureTemplateId = @fromBackingInt(template_raw);
             if (std.debug.runtime_safety and !std.mem.eql(u8, &self.program.templateIdentity(module_index, template_id, binding).bytes, &named))
                 invariant("a link's encoding of a template resolved to a template of another identity");
             return template_id;
@@ -1782,10 +1863,13 @@ const Decoder = struct {
     }
 
     /// How a decoded worker is used: as the value the encoding stands for,
-    /// or as the scope of another worker it names (a lambda's outer worker,
-    /// an entry's or a thunk's target, an adapter's outer worker), which
-    /// nothing here calls directly, so an imported one binds no interface.
-    const Role = enum { value, scope };
+    /// or as the scope of another worker it names (an entry's or a thunk's
+    /// target, an adapter's outer worker), which nothing here calls
+    /// directly, so an imported one binds no interface, or as a stored
+    /// lambda's owner, whose scope alone the lambda reads: the owner's body
+    /// ran at compile time, and restoring the lambda lowers none of it (a
+    /// constant's entry wrapper owns the lambdas of its value).
+    const Role = enum { value, scope, lambda_owner };
 
     fn workerAs(self: *Decoder, role: Role) Allocator.Error!WorkerId {
         const program = self.program;
@@ -1797,6 +1881,7 @@ const Decoder = struct {
                 return switch (role) {
                     .value => try program.templateWorker(module_index, template_id),
                     .scope => try program.templateScopeWorker(module_index, template_id),
+                    .lambda_owner => try program.templateScope(module_index, template_id),
                 };
             },
             .template_list_int => {
@@ -1805,13 +1890,14 @@ const Decoder = struct {
                 return switch (role) {
                     .value => try program.listIntTemplateWorker(module_index, ref.id, ref.item),
                     .scope => try program.listIntTemplateScopeWorker(module_index, ref.id, ref.item),
+                    .lambda_owner => try program.listIntTemplateScope(module_index, ref.id, ref.item),
                 };
             },
             .lambda => {
                 const owner = try self.siteOwner();
                 const expr = try program.lambdaAt(owner, self.word());
                 const captured_scheme = self.word() != 0;
-                const outer = try self.workerAs(.scope);
+                const outer = try self.workerAs(.lambda_owner);
                 var builder = try body.Builder.init(program, outer);
                 defer builder.deinit();
                 return try builder.storedLambdaWorker(outer, expr, captured_scheme);
@@ -1836,14 +1922,23 @@ const Decoder = struct {
                 return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
             // The compile-time program read the root's slot; its value is
-            // stored now, and the root's wrapper restores it.
+            // stored now: a polymorphic constant's instance is restored by
+            // the reader's own thunk, any other root's by its wrapper.
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                _ = self.typeOf();
+                const ty = self.typeOf();
+                const compile_time_root = program.module(module_index).view.compile_time_roots.root(root);
+                const argument = compile_time_root.literal_argument orelse invariant("a root slot thunk's root records no literal argument");
+                if (argument.site.kind == .constant_instance) return try program.rootRestoreWorker(module_index, root, ty);
                 const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
+            },
+            .root_restore => {
+                const module_index = self.module();
+                const root: checked.ComptimeRootId = @fromBackingInt(self.word());
+                return try program.rootRestoreWorker(module_index, root, self.typeOf());
             },
             .structural => {
                 const module_index = self.module();
@@ -1869,7 +1964,7 @@ const Decoder = struct {
             .codec => {
                 const module_index = self.module();
                 const kind: Codec.PieceKind = @fromBackingInt(@intCast(self.byte()));
-                const root = self.word();
+                const root: collections.OptionalU32 = @fromBackingInt(self.word());
                 var a: u32 = 0;
                 var b_operand: u32 = 0;
                 switch (Codec.pieceOperands(kind)) {
@@ -1947,32 +2042,38 @@ pub fn decode(b: *body.Builder, recipe: []const u8) Allocator.Error!Decoded {
     return .{ .worker = worker, .bound = bound, .inputs = try captureOperands(arena, words, inputs), .capture_descs = try captureOperands(arena, words, capture_descs) };
 }
 
+/// Set up every worker stored function `recipe` names, exactly as restoring
+/// it does (`decode`): its own worker and the workers of its capture
+/// graph's callables and tables, appended to `out`. A unit whose module
+/// stored the value lowers them for the readers that restore it.
+pub fn recipeWorkers(program: *Program, recipe: []const u8, out: *std.ArrayList(WorkerId)) Allocator.Error!void {
+    var decoder = Decoder{ .program = program, .bytes = recipe };
+    decoder.readModules();
+    try decoder.readTable();
+    defer program.allocator.free(decoder.table);
+    try out.append(program.allocator, try decoder.worker());
+    for (try decodeCaptureGraph(&decoder)) |node| switch (node) {
+        .callable => |callable| try out.append(program.allocator, try callable.worker.resolve(program)),
+        .table => |table| try out.append(program.allocator, try table.worker.resolve(program)),
+        .desc, .zero => {},
+    };
+}
+
 test "stored type metadata preserves field defaults across module reindexing" {
     const allocator = std.testing.allocator;
-    var source: Program = undefined;
-    source.allocator = allocator;
-    source.modules = .{ .allocator = allocator };
-    defer source.modules.deinit();
-    source.store = types.Store.init(allocator);
-    defer source.store.deinit();
-    var destination: Program = undefined;
-    destination.allocator = allocator;
-    destination.modules = .{ .allocator = allocator };
-    defer destination.modules.deinit();
-    destination.store = types.Store.init(allocator);
-    defer destination.store.deinit();
-    destination.arena = std.heap.ArenaAllocator.init(allocator);
-    defer destination.arena.deinit();
+    var source_program: lower.TestProgram = undefined;
+    try source_program.init(allocator, .program);
+    defer source_program.deinit();
+    const source = source_program.program;
+    var destination_program: lower.TestProgram = undefined;
+    try destination_program.init(allocator, .program);
+    defer destination_program.deinit();
+    const destination = destination_program.program;
     var source_modules: [2]types.ModuleIndex = undefined;
     var destination_modules: [2]types.ModuleIndex = undefined;
     for (0..2) |index| {
-        var view: checked.ImportedModuleView = undefined;
-        view.key = .{ .bytes = @splat(@intCast(index + 1)) };
-        view.module_identity.stable_hash = view.key.bytes;
-        source_modules[index] = try source.modules.add(view);
-        view.key.bytes = @splat(@intCast(2 - index));
-        view.module_identity.stable_hash = view.key.bytes;
-        destination_modules[index] = try destination.modules.add(view);
+        source_modules[index] = try source.modules.add(&source_program.view(@intCast(index + 1)));
+        destination_modules[index] = try destination.modules.add(&destination_program.view(@intCast(2 - index)));
     }
     const name = try source.store.internName("count");
     const number = try source.store.primitive(.u8);
@@ -1981,7 +2082,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
     fields[0].default = .some(.{ .module = source_modules[0], .ordinal = 10 });
     const defaulted = try source.store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
     const root = try source.store.intern(.{ .tuple = &.{ required, defaulted } });
-    var encoder: Encoder = .{ .allocator = allocator, .program = &source };
+    var encoder: Encoder = .{ .allocator = allocator, .program = source };
     defer encoder.deinit();
     const root_index = try encoder.tableIndex(root);
     const bytes = try encoder.finish();
@@ -2005,7 +2106,7 @@ test "stored type metadata preserves field defaults across module reindexing" {
         try std.testing.expectError(error.InvalidMetadata, result);
     }
 
-    var decoder: Decoder = .{ .program = &destination, .bytes = bytes };
+    var decoder: Decoder = .{ .program = destination, .bytes = bytes };
     decoder.readModules();
     try decoder.readTable();
     defer allocator.free(decoder.table);
@@ -2075,7 +2176,7 @@ fn paddedRecordEntry(out: *std.ArrayList(u8), entries: []const EncodedDeclaredEn
         try Write.word(out, 0);
         try out.append(allocator, 0); // no default
     }
-    try Write.word(out, no_type);
+    try Write.word(out, @backingInt(OptionalTypeIndex.none));
     try out.append(allocator, 1);
     try Write.word(out, 1); // one unnamed field
     try Write.word(out, 0);
@@ -2431,34 +2532,16 @@ fn selectedCaptureMetadataForTest(allocator: Allocator, retained: *Retained) (Al
 
 fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || error{ InvalidMetadata, TestExpectedEqual })!void {
     const setup = std.testing.allocator;
-    // The test installs explicit producer records; no runtime code or
-    // checked module is needed to encode this graph.
-    var program: Program = undefined;
-    program.allocator = setup;
-    program.input = .{ .modules = undefined, .roots = undefined, .target_usize = .u64 };
-    program.modules = .{ .allocator = setup };
-    defer program.modules.deinit();
-    var view: checked.ImportedModuleView = undefined;
-    view.key = .{ .bytes = @splat(9) };
-    view.module_identity.stable_hash = @splat(9);
-    const module = try program.modules.add(view);
-    program.arena = std.heap.ArenaAllocator.init(setup);
-    defer program.arena.deinit();
-    program.store = types.Store.init(setup);
-    defer program.store.deinit();
-    program.result = try LirProgram.Result.init(setup, .u64);
-    defer program.result.deinit();
-    program.static_descs = StaticDescs.init(setup, &program.store, &program.layouts, &program.result, .u64);
-    defer program.static_descs.deinit();
-    program.workers = .empty;
-    defer program.workers.deinit(setup);
-    program.worker_ids = .empty;
-    defer program.worker_ids.deinit(setup);
-    program.worklist = .empty;
-    defer program.worklist.deinit(setup);
+    // The test installs explicit producer records; no runtime code is
+    // needed to encode this graph.
+    var test_program: lower.TestProgram = undefined;
+    try test_program.init(setup, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
+    const module = try program.modules.add(&test_program.view(9));
     const worker_id = try program.crashDictionaryWorker(module, .checked_error);
-    const identity = program.result.store.getProcSpec(program.worker(worker_id).proc).identity;
-    var retained = Retained{ .allocator = allocator, .program = &program };
+    const identity = program.result.store.getProcSpecImmediate(program.worker(worker_id).proc).identity;
+    var retained = Retained{ .allocator = allocator, .program = program };
     defer retained.workers.deinit(setup);
     try retained.workers.put(setup, identity, worker_id);
     const ty = try program.store.emptyRecord();
@@ -2485,6 +2568,7 @@ fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || err
 
     // Failure injection covers serialization, after producer setup completes.
     program.allocator = allocator;
+    defer program.allocator = setup;
     for (0..3) |_| {
         const bytes = encodeMetadata(&retained, &program.result, &.{}) catch |err| {
             try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());

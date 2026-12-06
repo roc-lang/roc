@@ -2224,7 +2224,6 @@ test "tag case fusion routes exact constructor edges without materializing tags"
         .name = LIR.Symbol.fromRaw(1),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = try store.addLocalSpan(&.{selector}),
-        .iterator_fusion_scope = true,
         .body = .some(body),
         .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, zero, one }),
         .ret_layout = .u64,
@@ -2336,7 +2335,6 @@ test "tag case fusion shares the suffix its arms converge on" {
         .name = LIR.Symbol.fromRaw(1),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = try store.addLocalSpan(&.{selector}),
-        .iterator_fusion_scope = true,
         .body = .some(body),
         .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, zero, one_prefix, two_prefix, shared_default }),
         .ret_layout = .u64,
@@ -2670,7 +2668,7 @@ fn testContinuationJoin(shared_continuation: bool) TestError!void {
     // The continuation is now the outermost declaration, and every jump to it
     // sits inside its remainder.
     const proc_body = store.getProcSpecImmediate(proc).body.get().?;
-    const root = store.getCFStmtImmediate(if (shared_continuation) store.getCFStmt(proc_body).join.remainder else proc_body);
+    const root = store.getCFStmtImmediate(if (shared_continuation) store.getCFStmtImmediate(proc_body).join.remainder else proc_body);
     try testing.expect(root.* == .join);
     if (shared_continuation) {
         try testing.expect(root.join.id != cont_id);

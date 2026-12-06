@@ -36,7 +36,6 @@ const StaticDescs = static_descs_file.StaticDescs;
 
 const Allocator = std.mem.Allocator;
 const LIR = lir_core.LIR;
-const LirProgram = lir_core.Program;
 const TypeId = types.TypeId;
 const NameId = types.NameId;
 const WorkerId = lower.WorkerId;
@@ -499,6 +498,14 @@ pub const Evaluation = struct {
     /// The next visit order. Orders are issued from one, so zero marks an
     /// unvisited recipe.
     visited: u32 = 1,
+    /// The search's frames and, after one another, each frame's operands;
+    /// both empty between searches.
+    frames: std.ArrayList(Frame) = .empty,
+    frame_operands: std.ArrayList(Operand) = .empty,
+    /// The members of the group being evaluated, and the operands
+    /// `readsItself` lists; scratch kept with its capacity.
+    group: std.ArrayList(RecipeId) = .empty,
+    own_operands: std.ArrayList(Operand) = .empty,
 
     const unvisited: u32 = 0;
 
@@ -530,6 +537,10 @@ pub const Evaluation = struct {
         self.low.deinit(self.allocator);
         self.on_stack.deinit(self.allocator);
         self.stack.deinit(self.allocator);
+        self.frames.deinit(self.allocator);
+        self.frame_operands.deinit(self.allocator);
+        self.group.deinit(self.allocator);
+        self.own_operands.deinit(self.allocator);
     }
 
     /// The word of recipe `named` at this instantiation.
@@ -562,22 +573,26 @@ pub const Evaluation = struct {
         @memset(self.on_stack.items[old..], false);
     }
 
-    const Frame = struct { id: RecipeId, operands: []const Operand, next: usize };
+    /// A visited recipe and its operands, `frame_operands[start..end]`.
+    const Frame = struct { id: RecipeId, start: usize, end: usize, next: usize };
 
     /// Evaluate every recipe `root` reaches that has no word yet, a strongly
     /// connected group at a time, each after the groups it reads (Tarjan's
     /// search, with an explicit stack).
     fn search(self: *Evaluation, root: RecipeId) Allocator.Error!void {
-        var frames: std.ArrayList(Frame) = .empty;
+        // A group's evaluation never searches again, so the search's frames
+        // are this evaluation's own.
+        const frames = &self.frames;
+        std.debug.assert(frames.items.len == 0 and self.frame_operands.items.len == 0);
         defer {
-            for (frames.items) |frame| self.allocator.free(frame.operands);
-            frames.deinit(self.allocator);
+            frames.clearRetainingCapacity();
+            self.frame_operands.clearRetainingCapacity();
         }
-        try self.enter(&frames, root);
+        try self.enter(root);
         while (frames.items.len != 0) {
             const top = &frames.items[frames.items.len - 1];
-            if (top.next < top.operands.len) {
-                const operand = top.operands[top.next];
+            if (top.start + top.next < top.end) {
+                const operand = self.frame_operands.items[top.start + top.next];
                 top.next += 1;
                 const next = switch (operand) {
                     .recipe => |id| self.source.resolve(id),
@@ -585,7 +600,7 @@ pub const Evaluation = struct {
                 };
                 if (self.words.items[@backingInt(next)] != null) continue;
                 if (self.visit.items[@backingInt(next)] == unvisited) {
-                    try self.enter(&frames, next);
+                    try self.enter(next);
                 } else if (self.on_stack.items[@backingInt(next)]) {
                     const from = @backingInt(top.id);
                     self.low.items[from] = @min(self.low.items[from], self.visit.items[@backingInt(next)]);
@@ -593,7 +608,7 @@ pub const Evaluation = struct {
                 continue;
             }
             const done = frames.pop().?;
-            self.allocator.free(done.operands);
+            self.frame_operands.shrinkRetainingCapacity(done.start);
             const id = @backingInt(done.id);
             if (frames.items.len != 0) {
                 const parent = @backingInt(frames.items[frames.items.len - 1].id);
@@ -602,26 +617,24 @@ pub const Evaluation = struct {
             if (self.low.items[id] != self.visit.items[id]) continue;
             // `done` heads a group: the stack's recipes from it on.
             const start = std.mem.findScalarLast(RecipeId, self.stack.items, done.id) orelse invariant("a searched recipe left the search's stack");
-            const members = try self.allocator.dupe(RecipeId, self.stack.items[start..]);
-            defer self.allocator.free(members);
+            self.group.clearRetainingCapacity();
+            try self.group.appendSlice(self.allocator, self.stack.items[start..]);
+            const members = self.group.items;
             self.stack.shrinkRetainingCapacity(start);
             for (members) |member| self.on_stack.items[@backingInt(member)] = false;
             try self.evaluateGroup(members);
         }
     }
 
-    fn enter(self: *Evaluation, frames: *std.ArrayList(Frame), id: RecipeId) Allocator.Error!void {
-        var operands: std.ArrayList(Operand) = .empty;
-        errdefer operands.deinit(self.allocator);
-        try appendOperands(self.allocator, &operands, self.source.get(id));
+    fn enter(self: *Evaluation, id: RecipeId) Allocator.Error!void {
+        const start = self.frame_operands.items.len;
+        try appendOperands(self.allocator, &self.frame_operands, self.source.get(id));
         self.visit.items[@backingInt(id)] = self.visited;
         self.low.items[@backingInt(id)] = self.visited;
         self.visited += 1;
         self.on_stack.items[@backingInt(id)] = true;
         try self.stack.append(self.allocator, id);
-        const owned = try operands.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(owned);
-        try frames.append(self.allocator, .{ .id = id, .operands = owned, .next = 0 });
+        try self.frames.append(self.allocator, .{ .id = id, .start = start, .end = self.frame_operands.items.len, .next = 0 });
     }
 
     /// Evaluate the strongly connected group `members`.
@@ -634,9 +647,9 @@ pub const Evaluation = struct {
     }
 
     fn readsItself(self: *Evaluation, id: RecipeId) Allocator.Error!bool {
-        var operands: std.ArrayList(Operand) = .empty;
-        defer operands.deinit(self.allocator);
-        try appendOperands(self.allocator, &operands, self.source.get(id));
+        const operands = &self.own_operands;
+        operands.clearRetainingCapacity();
+        try appendOperands(self.allocator, operands, self.source.get(id));
         for (operands.items) |operand| switch (operand) {
             .recipe => |next| if (self.source.resolve(next) == id) return true,
             .static => {},
@@ -983,7 +996,8 @@ fn hashRecipe(hasher: *std.hash.Wyhash, recipe: Recipe) void {
             for (desc.scoped) |override| {
                 hashWord(hasher, @backingInt(override.nominal));
                 for (override.methods) |method| {
-                    if (method) |operand| hashOperand(hasher, operand) else hashWord(hasher, std.math.maxInt(u32));
+                    hasher.update(&.{@intFromBool(method != null)});
+                    if (method) |operand| hashOperand(hasher, operand);
                 }
             }
         },
@@ -1139,37 +1153,27 @@ test "recipes are interned by content, reserved ones included" {
 
 test "a cyclic group has the same words whichever member its evaluation enters by" {
     const allocator = std.testing.allocator;
-    // An evaluation reads the program's allocator, store, layouts, result,
-    // static data and workers; every other field stays unread.
-    var program: lower.Program = undefined;
-    program.allocator = allocator;
-    program.store = types.Store.init(allocator);
-    defer program.store.deinit();
-    program.modules = .{ .allocator = allocator };
-    defer program.modules.deinit();
-    program.result = try LirProgram.Result.init(allocator, .u64);
-    defer program.result.deinit();
-    program.layouts = .{
-        .allocator = allocator,
-        .store = &program.store,
-        .converter = .{ .store = &program.store, .modules = &program.modules },
-        .layouts = &program.result.layouts,
-    };
-    defer program.layouts.deinit();
-    program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, .u64);
-    defer program.static_descs.deinit();
-    program.workers = .empty;
-    defer program.workers.deinit(allocator);
+    var test_program: lower.TestProgram = undefined;
+    try test_program.init(allocator, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
 
     const store = &program.result.store;
     const target = try store.addLocal(.{ .layout_idx = .u8 });
     const ret = try store.addCFStmt(.{ .ret = .{ .value = target } }, .test_fixture);
     const proc = try store.addProcSpec(.{ .name = .fromRaw(0), .identity = LIR.ProcIdentity.forTest(1), .args = .empty(), .frame_locals = try store.addLocalSpan(&.{target}), .body = .some(ret), .ret_layout = .u8 }, .none);
     // The evaluation reads a callable's worker for its procedure alone.
-    var entry: lower.Worker = undefined;
-    entry.proc = proc;
+    const module = try program.modules.add(&test_program.view(1));
     const entry_id: WorkerId = @fromBackingInt(@intCast(program.workers.items.len));
-    try program.workers.append(allocator, entry);
+    try program.workers.append(allocator, .{
+        .key = .{ .structural = .is_eq },
+        .proc = proc,
+        .module = module,
+        .scheme_vars = &.{},
+        .dictionary_params = &.{},
+        .params = &.{},
+        .ret = try program.store.primitive(.u8),
+    });
 
     // A dictionary capturing a table whose input is that dictionary.
     var recipes = Recipes.init(allocator);
@@ -1178,12 +1182,12 @@ test "a cyclic group has the same words whichever member its evaluation enters b
     const table = try recipes.intern(.{ .table = .{ .worker = @fromBackingInt(1), .inputs = &.{.{ .recipe = callable }} } });
     try recipes.set(callable, .{ .callable = .{ .entry = entry_id, .captures = &.{.{ .recipe = table }} } });
 
-    var from_callable = Evaluation.init(&program, .{ .building = &recipes }, &.{}, .{}, null);
+    var from_callable = Evaluation.init(program, .{ .building = &recipes }, &.{}, .{}, null);
     defer from_callable.deinit();
     const callable_word = try from_callable.word(callable);
     const table_word = try from_callable.word(table);
 
-    var from_table = Evaluation.init(&program, .{ .building = &recipes }, &.{}, .{}, null);
+    var from_table = Evaluation.init(program, .{ .building = &recipes }, &.{}, .{}, null);
     defer from_table.deinit();
     try std.testing.expect(StaticDescs.captureWordsEqual(table_word, try from_table.word(table)));
     try std.testing.expect(StaticDescs.captureWordsEqual(callable_word, try from_table.word(callable)));
@@ -1191,25 +1195,10 @@ test "a cyclic group has the same words whichever member its evaluation enters b
 
 test "position and plan recipes evaluate to the instantiation's positions and plans" {
     const allocator = std.testing.allocator;
-    // An evaluation of these recipes reads the program's allocator, store,
-    // layouts, result, and static data; every other field stays unread.
-    var program: lower.Program = undefined;
-    program.allocator = allocator;
-    program.store = types.Store.init(allocator);
-    defer program.store.deinit();
-    program.modules = .{ .allocator = allocator };
-    defer program.modules.deinit();
-    program.result = try LirProgram.Result.init(allocator, .u64);
-    defer program.result.deinit();
-    program.layouts = .{
-        .allocator = allocator,
-        .store = &program.store,
-        .converter = .{ .store = &program.store, .modules = &program.modules },
-        .layouts = &program.result.layouts,
-    };
-    defer program.layouts.deinit();
-    program.static_descs = StaticDescs.init(allocator, &program.store, &program.layouts, &program.result, .u64);
-    defer program.static_descs.deinit();
+    var test_program: lower.TestProgram = undefined;
+    try test_program.init(allocator, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
     const store = &program.store;
     const desc_format = @import("boxy_runtime").desc;
 
@@ -1238,7 +1227,7 @@ test "position and plan recipes evaluate to the instantiation's positions and pl
     const update = try recipes.intern(.{ .update_plan = .{ .base = .{ .static = .{ .desc = record } }, .result = .{ .static = .{ .desc = record } }, .names = &.{y} } });
     const widen = try recipes.intern(.{ .adapt_plan = .{ .from = .{ .static = .{ .desc = narrow } }, .to = .{ .recipe = input } } });
 
-    var evaluation = Evaluation.init(&program, .{ .building = &recipes }, &.{.{ .desc = wide }}, InputLayout.flat(.{ .descs = 1 }), null);
+    var evaluation = Evaluation.init(program, .{ .building = &recipes }, &.{.{ .desc = wide }}, InputLayout.flat(.{ .descs = 1 }), null);
     defer evaluation.deinit();
     try std.testing.expectEqual(@as(u32, 1), (try evaluation.word(static_tag)).int);
     try std.testing.expectEqual(@as(u32, 2), (try evaluation.word(input_tag)).int);
@@ -1269,8 +1258,8 @@ test "position and plan recipes evaluate to the instantiation's positions and pl
         if (relocation.offset == plan_layout.of(.entries)) break program.static_descs.exports.items[@backingInt(relocation.target.data_symbol)];
     } else return error.TestUnexpectedResult;
     const variant_layout = desc_format.AdaptVariant.layout(.u64);
-    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, entries_node.bytes[variant_layout.of(.discriminant)..][0..4], .little));
-    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, entries_node.bytes[variant_layout.size + variant_layout.of(.discriminant) ..][0..4], .little));
+    try std.testing.expectEqual(@backingInt(desc_format.TargetDiscriminant.of(0)), std.mem.readInt(u32, entries_node.bytes[variant_layout.of(.discriminant)..][0..4], .little));
+    try std.testing.expectEqual(@backingInt(desc_format.TargetDiscriminant.of(2)), std.mem.readInt(u32, entries_node.bytes[variant_layout.size + variant_layout.of(.discriminant) ..][0..4], .little));
     // A has no payload plan; C's is a copy.
     try std.testing.expectEqual(@as(usize, 1), entries_node.relocations.len);
     try std.testing.expectEqual(variant_layout.size + variant_layout.of(.plan), entries_node.relocations[0].offset);
@@ -1278,7 +1267,7 @@ test "position and plan recipes evaluate to the instantiation's positions and pl
     try std.testing.expectEqual(@as(u8, @backingInt(desc_format.AdaptKind.copy)), payload_plan.bytes[plan_layout.of(.kind)]);
 
     // A recipe over no input folds where it is lowered: a static position.
-    var fold = Evaluation.init(&program, .{ .building = &recipes }, &.{}, .{}, null);
+    var fold = Evaluation.init(program, .{ .building = &recipes }, &.{}, .{}, null);
     defer fold.deinit();
     try std.testing.expectEqual(@as(u32, 1), (try fold.word(static_tag)).int);
 }

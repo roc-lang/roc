@@ -41,9 +41,6 @@ pub fn requiresTestUnit(artifact: *const Artifact) bool {
 pub const Unit = struct {
     gpa: Allocator,
     artifact: *const Artifact,
-    /// The platform module whose hosted section binds the hosted functions
-    /// the module declares, when it declares any.
-    platform: ?ImportedView,
     /// The module's imports.
     views: []const ImportedView,
     target: roc_target.RocTarget,
@@ -247,6 +244,42 @@ pub fn objectKeyInput(gpa: Allocator, digests: *boxy_interface.Digests, artifact
     };
 }
 
+/// A library unit's code and cache key consume the very same resolved slots.
+/// Neither the command nor an unrelated hosted module belongs in its key.
+pub fn libraryKey(gpa: Allocator, digests: *boxy_interface.Digests, artifact: *const Artifact, bindings: ?[]const check.CheckedArtifact.UnitHostedBinding, opt: []const u8, inline_expects: bool, target: roc_target.RocTarget, expect_sites: bool, wasm_stack_checks: bool) Allocator.Error!object_cache.Key {
+    var input = try objectKeyInput(gpa, digests, artifact, null, opt, inline_expects, target, &.{}, false, expect_sites, wasm_stack_checks);
+    if (bindings) |slots| {
+        var h = base.Sha256.init(.{});
+        h.update("roc.boxy.unit-hosted-bindings.v1");
+        for (slots) |slot| {
+            for ([_]u32{ @backingInt(slot.template), slot.dispatch_index, @intCast(slot.symbol.len) }) |n| {
+                var bytes: [4]u8 = undefined;
+                std.mem.writeInt(u32, &bytes, n, .little);
+                h.update(&bytes);
+            }
+            h.update(slot.symbol);
+        }
+        input.hosted_bindings = h.finalResult();
+    }
+    return object_cache.key(input);
+}
+
+/// Project the library ABI from a completed platform for clients that
+/// supply checked artifacts rather than source discovery.
+pub fn checkedHostedBindings(arena: Allocator, artifact: *const Artifact, platform: ImportedView) Allocator.Error![]const check.CheckedArtifact.UnitHostedBinding {
+    var slots: std.ArrayList(check.CheckedArtifact.UnitHostedBinding) = .empty;
+    for (platform.hosted_bindings.bindings.items(), 0..) |binding, i| {
+        if (!std.mem.eql(u8, &binding.target_checked_module.bytes, &artifact.key.bytes)) continue;
+        const template = artifact.checked_procedure_templates.lookupByDef(binding.target_def) orelse unreachable; // a checked hosted binding targets a procedure
+        try slots.append(arena, .{
+            .template = template.template,
+            .dispatch_index = @intCast(i),
+            .symbol = platform.canonical_names.externalSymbolNameText(binding.external_symbol_name),
+        });
+    }
+    return slots.items;
+}
+
 /// Restore `key`'s entry, a unit compiled for `target`, from the per-module
 /// Boxy object cache, recording its exports in `interfaces`. Null for a
 /// miss, or for bytes this compiler did not write.
@@ -363,6 +396,7 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .rc_ret_unique_fields = record.rc_ret_unique_fields,
         .rc_ret_conditions = record.rc_ret_conditions,
         .may_leave_pending = record.may_leave_pending,
+        .tail_carry = record.tail_carry,
         .rc_outcomes = record.rc_outcomes,
         .nonescaping_fn_params = record.nonescaping_fn_params,
         .capture_reuse_fn_params = record.capture_reuse_fn_params,
@@ -379,12 +413,12 @@ pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.Lowered
     const records = try gpa.alloc(object_cache.ExportRecord, lowered.lir_result.exported_procs.items.len);
     errdefer gpa.free(records);
     for (lowered.lir_result.exported_procs.items, records) |proc, *record| {
-        const identity = procs.getProcSpec(proc).identity;
+        const identity = procs.getProcSpecImmediate(proc).identity;
         const boxy_export = lowered.lir_result.boxy_exports.get(identity) orelse
             base.invariant("an exported procedure has no export record of its unit", .{});
         const interface = try interfaces.putProc(procs, proc, lowered.lir_result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
         record.* = .{
-            .identity = procs.getProcSpec(proc).identity.bytes,
+            .identity = procs.getProcSpecImmediate(proc).identity.bytes,
             .rc_borrowed_params = interface.rc_borrowed_params,
             .rc_ret_lenders = interface.rc_ret_lenders,
             .rc_read_only_params = interface.rc_read_only_params,
@@ -392,6 +426,7 @@ pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.Lowered
             .rc_ret_borrowed = interface.rc_ret_borrowed,
             .rc_ret_unique = interface.rc_ret_unique,
             .may_leave_pending = interface.may_leave_pending,
+            .tail_carry = interface.tail_carry,
             .rc_ret_conditions = interface.rc_ret_conditions,
             .rc_outcomes = interface.rc_outcomes,
             .nonescaping_fn_params = interface.nonescaping_fn_params,
@@ -733,18 +768,9 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     const gpa = unit.gpa;
     const trace_clock: ?std.Io = if (dev_diagnostics.isSet(.trace_boxy_work)) (if (unit.config.timing) |timing| timing.std_io else null) else null;
     const build_started_ns: i96 = if (trace_clock) |io| std.Io.Timestamp.now(io, .awake).nanoseconds else 0;
-    var views: std.ArrayList(ImportedView) = .empty;
-    defer views.deinit(gpa);
-    try views.appendSlice(gpa, unit.views);
-    if (unit.platform) |platform_view| {
-        const present = for (unit.views) |view| {
-            if (std.meta.eql(view.key, platform_view.key)) break true;
-        } else false;
-        if (!present) try views.append(gpa, platform_view);
-    }
     const modules: lir.CheckedPipeline.CheckedModuleSet = .{
         .root = check.CheckedArtifact.loweringViewWithRelations(unit.artifact, &.{}),
-        .imports = views.items,
+        .imports = unit.views,
     };
     std.debug.assert(unit.test_unit == (if (unit.config.boxy_unit) |module_unit| module_unit.expect_sites else false));
     // A test unit lowers its module's top-level expects as roots too.
@@ -754,7 +780,7 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     defer gpa.free(test_metadata);
     var lowered = try eval.CompileTimeFinalization.lowerBoxyRuntime(gpa, modules, .{ .requests = test_requests, .test_plan_metadata = test_metadata }, unit.config);
     defer lowered.deinit();
-    const module_digest = if (unit.test_unit) unit.config.boxy_unit.?.names.of(check.CheckedArtifact.importedView(unit.artifact)) else @as([32]u8, @splat(0));
+    const module_digest = if (unit.test_unit) unit.config.boxy_unit.?.names.of(&check.CheckedArtifact.importedView(unit.artifact)) else @as([32]u8, @splat(0));
     const test_modules = try gpa.alloc([32]u8, test_requests.len);
     defer gpa.free(test_modules);
     @memset(test_modules, module_digest);
@@ -766,8 +792,11 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     if (trace_clock) |io| std.debug.print("boxy-work: lowered {s} ({d} procs, {d} ms)\n", .{ module_name, lowered.lir_result.store.procSpecCount(), @divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds - build_started_ns, std.time.ns_per_ms) }) else if (dev_diagnostics.isSet(.trace_boxy_work)) std.debug.print("boxy-work: lowered {s} ({d} procs)\n", .{ module_name, lowered.lir_result.store.procSpecCount() });
 
     const static_data_started = PipelineTiming.startDetail(unit.config.timing);
-    const static_data = try static_data_exports.buildStaticData(gpa, .{ .root = modules.root, .imports = views.items }, &lowered, unit.target, .{});
-    defer static_data_exports.deinitStaticData(gpa, static_data);
+    const static_data = try static_data_exports.buildStaticData(gpa, .{ .root = modules.root, .imports = unit.views }, &lowered, unit.target, .{});
+    // Native pieces take the static data, whose payload bytes their
+    // constants share; every other path releases it here.
+    var static_data_owned = true;
+    defer if (static_data_owned) static_data_exports.deinitStaticData(gpa, static_data);
     PipelineTiming.finishUnitStep(unit.config.timing, static_data_started, .static_data);
 
     var codegen_scope = lir.CheckedPipeline.PipelineStageScope.begin(unit.config.timing, .boxy_unit_codegen);
@@ -824,6 +853,7 @@ fn build(unit: Unit, module_name: []const u8) BuildError!Built {
     object_compiler.relocatable_expect_sites = unit.test_unit;
     const pieces = try gpa.create(backend.dev.UnitPieces.Pieces);
     errdefer gpa.destroy(pieces);
+    static_data_owned = false;
     pieces.* = object_compiler.compileToPieces(
         &lowered.lir_result.store,
         &lowered.lir_result.layouts,
@@ -1000,7 +1030,7 @@ pub fn expectSiteRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.Low
     for (sites, records) |site, *record| {
         if (!site.loc.hasLocation()) base.invariant("a test unit's expect site has no source location", .{});
         record.* = .{
-            .module = lowered.lir_result.store.sourceFileModuleIdentity(site.loc.file),
+            .module = lowered.lir_result.store.sourceFileModuleIdentity(site.loc.fileIndex()),
             .region_start = site.region.start.offset,
             .region_end = site.region.end.offset,
         };
@@ -1061,6 +1091,7 @@ fn testRestoredMetadata(gpa: Allocator) (object_cache.DecodeError || error{ Test
                 .rc_ret_borrowed = false,
                 .rc_ret_unique = false,
                 .may_leave_pending = false,
+                .tail_carry = false,
                 .rc_ret_conditions = &.{ 7, 9 },
                 .rc_outcomes = &.{ 0, 1 },
                 .nonescaping_fn_params = 2,

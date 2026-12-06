@@ -20,7 +20,6 @@ const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
 const ErasedOwner = @import("erased_owner.zig");
 const StrAppend = @import("str_append.zig");
-const SingleUseInline = @import("single_use_inline.zig");
 
 /// Completed compile-time scalar roots a forked continuation lowers as literals.
 pub const CompletedScalarValues = postcheck.ComptimeScalarValues.CompletedScalarValues;
@@ -30,8 +29,11 @@ pub const CompletedErasedMembers = postcheck.CompletedErasedMembers;
 /// Which runtime specializations compile-time evaluation must lower.
 pub const LiteralDemand = postcheck.LiteralDemand;
 const TagReachability = @import("tag_reachability.zig");
+const ScopedGvn = @import("scoped_gvn.zig");
+const SinkPure = @import("sink_pure.zig");
 const ReachableProcs = @import("reachable_procs.zig");
 const DebugPrint = @import("debug_print.zig");
+const PassDump = @import("pass_dump.zig");
 const LIR = core.LIR;
 const CheckedArithmetic = core.CheckedArithmetic;
 const LirImage = @import("lir_image.zig");
@@ -96,6 +98,45 @@ pub const BoxyFunctionMetadata = postcheck.Boxy.StoredFn;
 pub const BoxyValueSchema = postcheck.Boxy.ValueSchema;
 /// The names the modules of one link give their workers and nominal types.
 pub const BoxyModuleNames = postcheck.Boxy.Types.ModuleNames;
+
+/// The host boundary of a `.boxy` platform entrypoint: the layouts its
+/// arguments and result are committed at and the named schemas they reach,
+/// for a caller that runs the entrypoint from unit images without lowering
+/// its program (design.md "Unit-Image Glue Execution").
+pub const BoxyEntrypointBoundary = struct {
+    schema: postcheck.Boxy.EntrypointSchema,
+    runtime_value_schemas: RuntimeValueSchemaStore,
+
+    /// The boundary of the entrypoint `request` asks for, a root of the root
+    /// module of `modules`.
+    pub fn init(allocator: Allocator, modules: CheckedModuleSet, request: checked.RootRequest, target_usize: base.target.TargetUsize) Allocator.Error!BoxyEntrypointBoundary {
+        var schema = try postcheck.Boxy.EntrypointSchema.init(allocator, modules, request, target_usize);
+        const named = schema.named;
+        schema.named = postcheck.SolvedLirLower.RuntimeSchemaStore.init(allocator);
+        return .{ .schema = schema, .runtime_value_schemas = convertRuntimeSchemas(allocator, named) };
+    }
+
+    pub fn deinit(self: *BoxyEntrypointBoundary) void {
+        self.runtime_value_schemas.deinit();
+        self.schema.deinit();
+        self.* = undefined;
+    }
+
+    /// The store every layout of the boundary is committed in.
+    pub fn layouts(self: *const BoxyEntrypointBoundary) *const @import("layout").Store {
+        return self.schema.layouts();
+    }
+
+    /// The layout of each argument, in order.
+    pub fn argLayouts(self: *const BoxyEntrypointBoundary) []const @import("layout").Idx {
+        return self.schema.arg_layouts;
+    }
+
+    /// The layout of the result.
+    pub fn retLayout(self: *const BoxyEntrypointBoundary) @import("layout").Idx {
+        return self.schema.ret_layout;
+    }
+};
 
 /// Resource failure while lowering checked modules to LIR, plus the one
 /// checked input this entrance rejects outright: see
@@ -162,7 +203,7 @@ pub const dev_inline_mode: InlineMode = .procedures;
 
 /// SpecConstr's clone-inlining scope for dev builds and compile-time
 /// evaluation.
-pub const dev_spec_constr_clone_inlining: SpecConstrCloneInlining = .iterator_fusion;
+pub const dev_spec_constr_clone_inlining: SpecConstrCloneInlining = .no_calls;
 
 /// Target settings and checked module state for the checked-to-LIR pipeline.
 pub const TargetConfig = struct {
@@ -211,7 +252,7 @@ pub const TargetConfig = struct {
     /// consumers drop them and the rest keep them and skip the analysis.
     immortal_string_literals: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
-    /// Optimized builds use `.all_calls`; dev builds use `.iterator_fusion`
+    /// Optimized builds use `.all_calls`; dev builds use `.no_calls`
     /// so post-check time and emitted program size stay bounded. Consulted
     /// only when `inline_mode` is not `.none`, since that is what gates
     /// SpecConstr itself.
@@ -273,6 +314,15 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     tag_reachability: bool = false,
+    /// Run pre-ARC scoped GVN, copy propagation, aggregate beta-reduction,
+    /// constant/branch-dominance switch folding, and dead pure-def cleanup.
+    /// Enabled for optimized builds (`--opt=speed`, `--opt=size`) and kept off
+    /// for dev and compile-time evaluation.
+    scoped_gvn: bool = false,
+    /// Sink `PureTotal` statements into the single switch arm that consumes
+    /// them before ARC. Enabled for optimized builds and kept off for dev and
+    /// compile-time evaluation.
+    sink_pure: bool = false,
     /// The consumer reads the cold-default marks of switches on `bool_likely`
     /// conditions, so the `branch_expectation` pass runs. Only the LLVM
     /// backend reads them; dev builds, the interpreter and compile-time
@@ -882,12 +932,15 @@ pub const stmt_kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_na
 pub const PassStep = enum {
     /// Resolving `.boxy` erased calls' ownership sources.
     erased_owner,
-    single_use_inline,
     return_slot,
     str_append,
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
+    /// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+    scoped_gvn,
+    /// Sinking `PureTotal` chains into single switch arms before ARC.
+    sink_pure,
     /// Solving which function parameters never outlive their call, and
     /// building the callables passed only to them in their frames.
     frame_callables,
@@ -987,7 +1040,7 @@ pub const UnitRecord = struct {
     }
 
     /// The unit's own work, excluding the time it waited for its imports.
-    pub fn workNs(self: UnitRecord) u64 {
+    pub fn workNs(self: *const UnitRecord) u64 {
         var total: u64 = 0;
         for (self.steps_ns, 0..) |value, index| {
             if (index == @backingInt(UnitStep.import_wait) or index == @backingInt(UnitStep.queue_wait)) continue;
@@ -1203,8 +1256,8 @@ test "pipeline timing aggregates SpecConstr totals and preserves peaks" {
         .bodies_committed = 4,
         .expressions_committed = 30,
         .peak_retained_shards = 2,
-        .committed_by_phase = .{ 1, 2, 3 },
-        .changed_by_phase = .{ 1, 1, 2 },
+        .committed_by_phase = .{ 1, 2 },
+        .changed_by_phase = .{ 1, 1 },
     };
     timing.addSpecConstrParallel(first);
     var aggregate = Timing.init(std.testing.io);
@@ -1452,7 +1505,7 @@ pub const Observers = struct {
         return observers;
     }
 
-    fn applyTo(self: Observers, target: *TargetConfig) void {
+    fn applyTo(self: *const Observers, target: *TargetConfig) void {
         inline for (@typeInfo(Observers).@"struct".field_names) |field_name| {
             @field(target, field_name) = @field(self, field_name);
         }
@@ -1499,6 +1552,8 @@ pub const LirPolicy = struct {
     thread_confined_rc: bool,
     layout_request_const_plans: bool,
     tag_reachability: bool,
+    scoped_gvn: bool,
+    sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
 
@@ -1939,6 +1994,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var lifted_owned = true;
     errdefer if (lifted_owned) lifted.deinit();
     lift_timing_scope.end();
+    const lifted_export_number = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_lift, null);
 
     var local_spec_constr_metrics: SpecConstrParallelMetrics = .{};
     const spec_constr_metrics = specConstrMetricsOutput(target, &local_spec_constr_metrics);
@@ -1952,15 +2008,10 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
         const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
-    } else blk: {
-        var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
-        defer spec_constr_timing_scope.end();
-        try postcheck.MonotypeLifted.SpecConstr.runIteratorFusionWithOptions(allocator, &lifted, spec_constr_options);
-        spec_constr_timing_scope.end();
-        break :blk postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
-    };
+    } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
     defer procedure_usage.deinit();
     if (target.timing) |timing| timing.addSpecConstrParallel(spec_constr_metrics.?.*);
+    _ = try postcheck.MonotypeLifted.IrExport.exportLifted(allocator, &lifted, .after_spec_constr, lifted_export_number);
 
     const lifted_expr_count = lifted.exprCount();
     if (target.lifted_expr_count_out) |slot| slot.* = lifted_expr_count;
@@ -1980,18 +2031,14 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solve)].add(detail.solve_ns);
     }
     errdefer solved.deinit();
-    const specialized = try postcheck.LambdaSolved.Specialize.run(allocator, &solved);
     lambda_solve_timing_scope.end();
-    // Specialization gives some functions copies; the copies' uses are
-    // counted afresh over the specialized program.
-    if (specialized.cloned_fns != 0 and procedure_usage.items.len != 0) {
-        procedure_usage.deinit();
-        procedure_usage = try postcheck.MonotypeLifted.SpecConstr.collectProcedureUsage(allocator, &solved.lifted);
-    }
 
     var inline_plan_timing_scope = PipelineStageScope.begin(target.timing, .inline_plan);
     defer inline_plan_timing_scope.end();
-    const inline_plan = try postcheck.SolvedInline.analyze(allocator, target.inline_mode, procedure_usage.view(), &solved);
+    // Inline decisions are made per function at each instance of its group.
+    const spec_usage = try postcheck.LambdaSolved.Instances.procedureUsage(allocator, &solved, procedure_usage.items);
+    defer allocator.free(spec_usage);
+    const inline_plan = try postcheck.SolvedInline.analyze(allocator, target.inline_mode, spec_usage, &solved);
     inline_plan_timing_scope.end();
 
     return .{
@@ -2269,6 +2316,8 @@ fn finishLoweredOutput(
     frozen: *?LirProgram.FrozenStaticData,
 ) LowerResourceError!LoweredProgram {
     verifyArithmeticBoundary(&lowered.lir_result.store);
+    PassDump.beginRun();
+    PassDump.program(&lowered.lir_result, "lowered");
     var lir_passes_timing_scope = PipelineStageScope.begin(target.timing, .lir_passes);
     defer lir_passes_timing_scope.end();
     var local_pass_metrics: LirPassParallelMetrics = .{};
@@ -2284,8 +2333,7 @@ fn finishLoweredOutput(
     defer if (proc_pass_detail) |*detail| target.timing.?.addProcPasses(detail);
     const pass_timing: ?*ProcPasses.Timing = if (proc_pass_detail) |*detail| detail else null;
     // Consecutive fusible phases share one task per procedure
-    // (`PendingSegment`); each other phase, and each whole-program step,
-    // ends the segment before it.
+    // (`PendingSegment`); each other phase ends the segment before it.
     var segment: PendingSegment = .{};
     // Branch expectations are read off the lowered switches before any
     // rewrite reshapes them.
@@ -2294,21 +2342,16 @@ fn finishLoweredOutput(
     // calls and changes allocation sites, and ARC panics on pre-existing RC
     // statements (see src/lir/trmc.zig).
     segment.add(.trmc);
-    if (target.specialization_strategy == .lss and target.inline_mode == .none) {
-        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
-        var single_use_scope = PassStepScope.begin(target.timing, .single_use_inline);
-        try SingleUseInline.run(&lowered.lir_result);
-        single_use_scope.end();
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .forwarding_join, pass_timing);
-    }
     // Every strategy and inline mode produces tag-valued joins whose body
-    // matches the tag at once: the iterator-fusion clone in `.none`, the
-    // checked wrappers substituted at their call sites in `.wrappers`, whose
-    // `Try` results the caller matches immediately, and a flag loop's merge
-    // join under either strategy, whose header switches on the flag.
+    // matches the tag at once: the checked wrappers substituted at their call
+    // sites in `.wrappers`, whose `Try` results the caller matches
+    // immediately, every inlined call that returns a tag, and a flag loop's
+    // merge join under either strategy, whose header switches on the flag.
     if (target.fuse_tag_cases) {
         try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_trmc_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_tag_fusion");
     }
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
@@ -2326,15 +2369,19 @@ fn finishLoweredOutput(
         // Loop append promotion reads the bodies of the procedures a loop
         // calls, so it runs after every procedure's earlier phases committed.
         try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
+        PassDump.program(&lowered.lir_result, "after_scalarize_prune");
     }
     if (target.promote_loop_appends.enabled()) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_range");
     }
     if (target.reuse_boxes) {
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
+        PassDump.program(&lowered.lir_result, "after_box_reuse");
     }
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
@@ -2342,13 +2389,16 @@ fn finishLoweredOutput(
     var return_slot_scope = PassStepScope.begin(target.timing, .return_slot);
     try ReturnSlot.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     return_slot_scope.end();
+    PassDump.program(&lowered.lir_result, "after_return_slot");
     var str_append_scope = PassStepScope.begin(target.timing, .str_append);
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
+    PassDump.program(&lowered.lir_result, "after_str_append");
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);
         tag_reachability_scope.end();
+        PassDump.program(&lowered.lir_result, "after_tag_reachability");
     }
     var reachable_scope = PassStepScope.begin(target.timing, .reachable_procs_before_arc);
     if (frozen.*) |*data| {
@@ -2357,6 +2407,20 @@ fn finishLoweredOutput(
         try ReachableProcs.run(&lowered.lir_result);
     }
     reachable_scope.end();
+    if (target.scoped_gvn) {
+        var scoped_gvn_scope = PassStepScope.begin(target.timing, .scoped_gvn);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try ScopedGvn.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, if (guarded_reads) |*set| set else null);
+        scoped_gvn_scope.end();
+    }
+    if (target.sink_pure) {
+        var sink_pure_scope = PassStepScope.begin(target.timing, .sink_pure);
+        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+        defer if (guarded_reads) |*set| set.deinit(allocator);
+        _ = try SinkPure.run(allocator, &lowered.lir_result.store, if (guarded_reads) |*set| set else null);
+        sink_pure_scope.end();
+    }
     // Every erased call names the allocation root its closure's unit belongs
     // to, reached through the representation-transparent aliases of the
     // final body: rewrites above (inlining, join forwarding and pruning) can
@@ -2433,9 +2497,9 @@ fn finishLoweredOutput(
         try result.boxy_exports.ensureUnusedCapacity(result.store.allocator, @intCast(published_variants.items.len));
         for (published_variants.items) |published| {
             try result.exported_procs.append(result.store.allocator, published.variant);
-            const worker_export = result.boxy_exports.get(result.store.getProcSpec(published.worker).identity) orelse
+            const worker_export = result.boxy_exports.get(result.store.getProcSpecImmediate(published.worker).identity) orelse
                 checkedPipelineInvariant("an exported worker publishing an outcome variant has no export record of its unit");
-            result.boxy_exports.putAssumeCapacity(result.store.getProcSpec(published.variant).identity, .{ .visible = worker_export.visible });
+            result.boxy_exports.putAssumeCapacity(result.store.getProcSpecImmediate(published.variant).identity, .{ .visible = worker_export.visible });
         }
     }
     if (target.timing) |timing| timing.addArcParallel(arc_metrics.?.*);
@@ -2642,13 +2706,13 @@ pub fn requireHostedProceduresBound(
     }
 
     const root_view = checked.importedView(modules.root.module);
-    const bindings = platformHostedBindings(root_view, modules) orelse return;
+    const bindings = platformHostedBindings(&root_view, modules) orelse return;
 
-    if (!hostedProceduresBound(root_view, bindings)) return error.HostedFunctionNotBound;
-    for (modules.imports) |imported| {
+    if (!hostedProceduresBound(&root_view, bindings)) return error.HostedFunctionNotBound;
+    for (modules.imports) |*imported| {
         if (!hostedProceduresBound(imported, bindings)) return error.HostedFunctionNotBound;
     }
-    for (modules.root.relation_modules) |relation| {
+    for (modules.root.relation_modules) |*relation| {
         if (!hostedProceduresBound(relation, bindings)) return error.HostedFunctionNotBound;
     }
 }
@@ -2656,7 +2720,7 @@ pub fn requireHostedProceduresBound(
 /// The hosted bindings of the one platform module visible to this lowering, or
 /// null when no platform module is in scope and so no section binds anything.
 fn platformHostedBindings(
-    root_view: checked.ImportedModuleView,
+    root_view: *const checked.ImportedModuleView,
     modules: CheckedModuleSet,
 ) ?[]const checked.HostedBinding {
     if (root_view.module_identity.kind == .platform) return root_view.hosted_bindings.bindings.items();
@@ -2670,7 +2734,7 @@ fn platformHostedBindings(
 }
 
 fn hostedProceduresBound(
-    view: checked.ImportedModuleView,
+    view: *const checked.ImportedModuleView,
     bindings: []const checked.HostedBinding,
 ) bool {
     for (view.hosted_procs.procs.items()) |proc| {
@@ -3021,8 +3085,8 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
         if (key.export_name.get()) |export_name| return info.names.exportNameText(export_name);
         const def_idx = key.source_def_idx.get() orelse return "?";
         const def = info.env.store.getDef(@fromBackingInt(@intCast(def_idx)));
-        return switch (info.env.store.getPattern(def.pattern)) {
-            inline .assign, .var_assign => |assign| info.env.getIdent(assign.ident),
+        return switch (info.env.store.patternKind(def.pattern)) {
+            inline .assign, .var_assign => |kind| info.env.getIdent(@field(info.env.store.patternView(def.pattern), @tagName(kind)).get(.ident)),
             .as,
             .applied_tag,
             .nominal,
@@ -3090,7 +3154,7 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
         return null;
     }
 
-    fn checkedTypeHasVariable(allocator: Allocator, types: checked.CheckedTypeStoreView, root: checked.CheckedTypeId) Allocator.Error!bool {
+    fn checkedTypeHasVariable(allocator: Allocator, types: *const checked.CheckedTypeStoreView, root: checked.CheckedTypeId) Allocator.Error!bool {
         var visited = collections.DenseMap(checked.CheckedTypeId, void).init(allocator);
         defer visited.deinit();
         var stack = std.ArrayList(checked.CheckedTypeId).empty;
@@ -3381,7 +3445,7 @@ const SpecCensus = if (!base.dev_diagnostics.available) struct {
                     if (callable_kind_is_template and sub < info.templates.templates.items().len) {
                         const source_fn_ty = info.templates.templates.items()[sub].checked_fn_root;
                         if (info.types.containsId(source_fn_ty)) {
-                            poly = if (try checkedTypeHasVariable(allocator, info.types, source_fn_ty)) 1 else 0;
+                            poly = if (try checkedTypeHasVariable(allocator, &info.types, source_fn_ty)) 1 else 0;
                         }
                     }
                 }

@@ -387,6 +387,12 @@ pub fn roc_builtins_str_substring_unsafe(out: *RocStr, str_bytes: ?[*]u8, str_le
     out.* = str.substringUnsafeC(s, start, length, roc_ops);
 }
 
+/// Search borrowed bytes with the literal's compiled Two-Way plan.
+pub fn roc_builtins_str_find_delimiter(bytes: [*]const u8, len: usize, start: usize, needle: [*]const u8, needle_len: usize, cut: usize, period: usize) callconv(.c) usize {
+    const plan = @import("delimiter.zig").Plan{ .cut = cut, .period = period };
+    return plan.find(bytes[0..len], start, needle[0..needle_len]);
+}
+
 /// Wrapper: splitFirst(RocStr, RocStr, *RocOps) -> { before, found, after }
 pub fn roc_builtins_str_split_first(out: *anyopaque, a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_bytes: ?[*]u8, b_len: usize, b_cap: usize, layout: *const StrSplitFirstLayout) callconv(.c) void {
     const roc_ops = in_process_host.ops();
@@ -1390,21 +1396,16 @@ pub fn roc_builtins_erased_callable_repack(reuse: ?[*]u8, callable_fn_ptr: erase
     );
 }
 
+/// Acquire the worker's record while leaving the nullable reuse unit alive.
+pub fn roc_builtins_erased_capture_take(capture: [*]u8, owner: ?[*]u8, retain: RcIncFn, hot_reload: u8) callconv(.c) [*]u8 {
+    return erased_callable.takeCapture(capture, owner, retain, hot_reload != 0, in_process_host.ops());
+}
+
 /// Free a boxed erased callable payload pointer, running the payload's
 /// `on_drop` callback unconditionally first.
 pub fn roc_builtins_erased_callable_free(payload_ptr: ?[*]u8) callconv(.c) void {
     const roc_ops = in_process_host.ops();
     erased_callable.free(payload_ptr, roc_ops);
-}
-
-/// Consume an erased step into one opaque iterator/stream allocation.
-pub fn roc_builtins_boxed_sequence_pack(record: [*]const u8, record_size: usize, step_offset: usize) callconv(.c) [*]u8 {
-    return @import("boxed_sequence.zig").pack(record, record_size, step_offset, in_process_host.ops());
-}
-
-/// Read the private record view of an opaque iterator/stream allocation.
-pub fn roc_builtins_boxed_sequence_unpack(out: [*]u8, step: [*]u8, record_size: usize) callconv(.c) void {
-    @import("boxed_sequence.zig").unpack(out, step, record_size);
 }
 
 /// Enter the loaded dev-shim code image that contains the generated callsite.
@@ -1785,7 +1786,7 @@ fn decBinaryWrapper(comptime op: anytype) fn (*u64, *u64, u64, u64, u64, u64) ca
         fn wrapper(out_low: *u64, out_high: *u64, a_low: u64, a_high: u64, b_low: u64, b_high: u64) callconv(.c) void {
             const a: i128 = @bitCast(i128h.from_u64_pair(a_low, a_high));
             const b: i128 = @bitCast(i128h.from_u64_pair(b_low, b_high));
-            const raw = op(dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops());
+            const raw = @call(.always_inline, op, .{ dec.RocDec{ .num = a }, dec.RocDec{ .num = b }, in_process_host.ops() });
             const result: u128 = @bitCast(if (@TypeOf(raw) == dec.RocDec) raw.num else raw);
             out_low.* = @truncate(result);
             out_high.* = i128h.hi64(result);

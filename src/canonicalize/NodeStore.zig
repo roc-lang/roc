@@ -49,6 +49,7 @@ fn copiedShapeForCir(comptime shapes: []const CopiedShape, comptime cir: []const
 }
 
 fn copiedShapeForTag(comptime shapes: []const CopiedShape, comptime tag: Node.Tag) CopiedShape {
+    @setEvalBranchQuota(100_000);
     for (shapes) |shape| {
         if (shape.tag == tag) return shape;
     }
@@ -65,21 +66,11 @@ fn copiedNode(comptime shapes: []const CopiedShape, comptime cir_tag: anytype, v
     return node;
 }
 
-/// Reads the `Union` variant copied into a node tagged `narrowed_tag` back
-/// out of the node's payload.
-fn copiedValue(comptime Union: type, comptime shapes: []const CopiedShape, comptime narrowed_tag: anytype, payload: Node.Payload) Union {
-    const shape = comptime copiedShapeForTag(shapes, @field(Node.Tag, @tagName(narrowed_tag)));
-    const V = @FieldType(Union, shape.cir);
-    if (comptime shape.payload) |payload_name| {
-        return @unionInit(Union, shape.cir, decodePayload(V, @field(payload, payload_name)));
-    }
-    return @unionInit(Union, shape.cir, if (V == void) {} else .{});
-}
-
 /// Fills a payload struct from the CIR struct it stores. Each payload field
 /// is matched to a CIR field by name: `x` to the field `x`, `x_start` and
 /// `x_len` to the span `x`, and `x_plus_one` to the optional index `x`
-/// (stored as zero when null). A payload field with no counterpart keeps its
+/// (stored as zero when null). A compact optional word (`collections.OptionalU32`
+/// or `collections.OptionalId`) named `x` stores the optional field `x`. A payload field with no counterpart keeps its
 /// default: the explicit padding, and the data other store operations write
 /// once the node exists (a literal's dispatch plan, a replaced source node).
 fn encodePayload(comptime P: type, value: anytype) P {
@@ -156,6 +147,9 @@ fn isSpan(comptime T: type) bool {
 fn encodeWord(comptime W: type, value: anytype) W {
     const V = @TypeOf(value);
     if (V == W) return value;
+    if (comptime collections.CompactOptionalPayload(W)) |Payload| {
+        return W.of(if (value) |present| encodeWord(Payload, present) else null);
+    }
     return switch (@typeInfo(V)) {
         .@"enum" => @intCast(@backingInt(value)),
         .int => @intCast(value),
@@ -189,6 +183,10 @@ fn encodeWord(comptime W: type, value: anytype) W {
 /// Converts a payload word back to the CIR scalar it stores.
 fn decodeWord(comptime V: type, word: anytype) V {
     if (@TypeOf(word) == V) return word;
+    if (comptime collections.CompactOptionalPayload(@TypeOf(word))) |_| {
+        const present = word.get() orelse return null;
+        return decodeWord(@typeInfo(V).optional.child, present);
+    }
     return switch (@typeInfo(V)) {
         .@"enum" => @fromBackingInt(@intCast(word)),
         .int => @intCast(word),
@@ -674,6 +672,359 @@ const TypeAnnoNodeTag = enum {
 
 const ExposedItemNodeTag = enum { exposed_item };
 
+/// A CIR variant whose node is decoded by hand rather than copied word for
+/// word: the variant's name and a tag its node is stored under.
+const DecodedShape = struct {
+    cir: []const u8,
+    tag: Node.Tag,
+};
+
+const decoded_statement_shapes = [_]DecodedShape{
+    .{ .cir = "s_decl", .tag = .statement_decl },
+    .{ .cir = "s_var", .tag = .statement_var },
+    .{ .cir = "s_var_uninitialized", .tag = .statement_var_uninitialized },
+    .{ .cir = "s_expect", .tag = .statement_expect },
+    .{ .cir = "s_import", .tag = .statement_import },
+    .{ .cir = "s_where_alias_decl", .tag = .statement_where_alias_decl },
+    .{ .cir = "s_type_anno", .tag = .statement_type_anno },
+};
+
+const decoded_expr_shapes = [_]DecodedShape{
+    .{ .cir = "e_lookup_external", .tag = .expr_external_lookup },
+    .{ .cir = "e_deferred_import_ref", .tag = .expr_deferred_import_ref },
+    .{ .cir = "e_deferred_import_ref", .tag = .expr_deferred_nominal_external },
+    .{ .cir = "e_num", .tag = .expr_num },
+    .{ .cir = "e_call", .tag = .expr_call },
+    .{ .cir = "e_frac_f64", .tag = .expr_frac_f64 },
+    .{ .cir = "e_dec", .tag = .expr_dec },
+    .{ .cir = "e_dec_small", .tag = .expr_dec_small },
+    .{ .cir = "e_typed_int", .tag = .expr_typed_int },
+    .{ .cir = "e_typed_frac", .tag = .expr_typed_frac },
+    .{ .cir = "e_str_segment", .tag = .expr_string_segment },
+    .{ .cir = "e_bytes_literal", .tag = .expr_bytes_literal },
+    .{ .cir = "e_str", .tag = .expr_string },
+    .{ .cir = "e_nominal_external", .tag = .expr_nominal_external },
+    .{ .cir = "e_closure", .tag = .expr_closure },
+    .{ .cir = "e_record", .tag = .expr_record },
+    .{ .cir = "e_match", .tag = .expr_match },
+    .{ .cir = "e_zero_argument_tag", .tag = .expr_zero_argument_tag },
+    .{ .cir = "e_hosted_lambda", .tag = .expr_hosted_lambda },
+    .{ .cir = "e_run_low_level", .tag = .expr_run_low_level },
+    .{ .cir = "e_if", .tag = .expr_if_then_else },
+    .{ .cir = "e_field_access", .tag = .expr_field_access },
+    .{ .cir = "e_method_call", .tag = .expr_method_call },
+    .{ .cir = "e_dispatch_call", .tag = .expr_dispatch_call },
+    .{ .cir = "e_interpolation", .tag = .expr_interpolation },
+    .{ .cir = "e_type_method_call", .tag = .expr_type_method_call },
+    .{ .cir = "e_type_dispatch_call", .tag = .expr_type_dispatch_call },
+    .{ .cir = "e_type_dispatch_call", .tag = .expr_type_dispatch_call_dispatcher },
+};
+
+const decoded_pattern_shapes = [_]DecodedShape{
+    .{ .cir = "nominal_external", .tag = .pattern_nominal_external },
+    .{ .cir = "deferred_import_ref", .tag = .pattern_deferred_import_ref },
+    .{ .cir = "list", .tag = .pattern_list },
+    .{ .cir = "num_literal", .tag = .pattern_num_literal },
+    .{ .cir = "frac_f64_literal", .tag = .pattern_f64_literal },
+    .{ .cir = "dec_literal", .tag = .pattern_dec_literal },
+    .{ .cir = "small_dec_literal", .tag = .pattern_small_dec_literal },
+    .{ .cir = "str_interpolation", .tag = .pattern_str_interpolation },
+};
+
+const decoded_type_anno_shapes = [_]DecodedShape{
+    .{ .cir = "apply", .tag = .ty_apply },
+    .{ .cir = "lookup", .tag = .ty_lookup },
+    .{ .cir = "fn", .tag = .ty_fn },
+    .{ .cir = "malformed", .tag = .malformed },
+};
+
+/// A family of CIR nodes decoded into one tagged union: the union, the node
+/// tags its nodes are stored under, and the variant each of those tags
+/// decodes to, from the family's copied and hand-decoded shapes.
+fn NodeFamily(
+    comptime Union_: type,
+    comptime NarrowTag_: type,
+    comptime copied: []const CopiedShape,
+    comptime decoded: []const DecodedShape,
+) type {
+    return struct {
+        const Union = Union_;
+        const NarrowTag = NarrowTag_;
+        const Kind = Union.Kind;
+        const copied_shapes = copied;
+
+        comptime {
+            if (Kind != std.meta.Tag(Union)) @compileError(@typeName(Union) ++ ".Kind is not its tag enum");
+        }
+
+        /// The kind each node tag of the family decodes to. Every tag decodes
+        /// to exactly one kind and every kind is decoded from at least one
+        /// tag, so a variant or node tag added without its shape is a
+        /// compile error.
+        const kinds: std.EnumArray(NarrowTag, Kind) = blk: {
+            @setEvalBranchQuota(200_000);
+            var found = std.EnumArray(NarrowTag, ?Kind).initFill(null);
+            for (copied) |shape| record(&found, shape.tag, shape.cir);
+            for (decoded) |shape| record(&found, shape.tag, shape.cir);
+            var reached: std.EnumSet(Kind) = .empty;
+            var result: std.EnumArray(NarrowTag, Kind) = undefined;
+            for (std.enums.values(NarrowTag)) |tag| {
+                const kind = found.get(tag) orelse @compileError("no shape decodes a ." ++ @tagName(tag) ++ " node to a variant of " ++ @typeName(Union));
+                result.set(tag, kind);
+                reached.insert(kind);
+            }
+            for (std.enums.values(Kind)) |kind| {
+                if (!reached.contains(kind)) @compileError("no node tag decodes to ." ++ @tagName(kind) ++ " of " ++ @typeName(Union));
+            }
+            break :blk result;
+        };
+
+        fn record(found: *std.EnumArray(NarrowTag, ?Kind), comptime tag: Node.Tag, comptime cir: []const u8) void {
+            if (!@hasField(NarrowTag, @tagName(tag))) @compileError("." ++ @tagName(tag) ++ " is not a node tag of " ++ @typeName(Union));
+            if (!@hasField(Kind, cir)) @compileError(@typeName(Union) ++ " has no variant ." ++ cir);
+            const narrowed = @field(NarrowTag, @tagName(tag));
+            if (found.get(narrowed) != null) @compileError("two shapes decode a ." ++ @tagName(tag) ++ " node");
+            found.set(narrowed, @field(Kind, cir));
+        }
+
+        /// The kind of each node tag, null for a tag outside the family.
+        const kind_of_node_tag: std.EnumArray(Node.Tag, ?Kind) = blk: {
+            @setEvalBranchQuota(200_000);
+            var table = std.EnumArray(Node.Tag, ?Kind).initFill(null);
+            for (std.enums.values(NarrowTag)) |tag| table.set(@field(Node.Tag, @tagName(tag)), kinds.get(tag));
+            break :blk table;
+        };
+
+        /// The kind of a node tagged `tag`, or null when `tag` is outside the
+        /// family.
+        inline fn kindOf(tag: Node.Tag) ?Kind {
+            return kind_of_node_tag.get(tag);
+        }
+
+        /// The fields a node tagged `tag` decodes to.
+        fn Variant(comptime tag: NarrowTag) type {
+            return @FieldType(Union, @tagName(kinds.get(tag)));
+        }
+
+        /// The node tags whose nodes decode to `kind`.
+        fn tagsOf(comptime kind: Kind) []const NarrowTag {
+            comptime {
+                @setEvalBranchQuota(100_000);
+                var tags: []const NarrowTag = &.{};
+                for (std.enums.values(NarrowTag)) |tag| {
+                    if (kinds.get(tag) == kind) tags = tags ++ .{tag};
+                }
+                return tags;
+            }
+        }
+
+        /// The copied shape `kind` is stored as, when `kind` is stored under
+        /// one node tag only and that tag copies its fields word for word.
+        fn soleCopiedShape(comptime kind: Kind) ?CopiedShape {
+            comptime {
+                @setEvalBranchQuota(100_000);
+                const tags = tagsOf(kind);
+                if (tags.len != 1) return null;
+                for (copied) |shape| {
+                    if (shape.tag == @field(Node.Tag, @tagName(tags[0]))) return shape;
+                }
+                return null;
+            }
+        }
+
+        /// The kind of the node `node_idx`, read from the tag column alone.
+        inline fn kindAt(store: *const NodeStore, node_idx: Node.Idx) ?Kind {
+            return kindOf(store.nodes.fieldItem(.tag, node_idx));
+        }
+    };
+}
+
+const StatementNodes = NodeFamily(CIR.Statement, StatementNodeTag, &copied_statement_shapes, &decoded_statement_shapes);
+const ExprNodes = NodeFamily(CIR.Expr, ExprNodeTag, &copied_expr_shapes, &decoded_expr_shapes);
+const PatternNodes = NodeFamily(CIR.Pattern, PatternNodeTag, &copied_pattern_shapes, &decoded_pattern_shapes);
+const TypeAnnoNodes = NodeFamily(CIR.TypeAnno, TypeAnnoNodeTag, &copied_type_anno_shapes, &decoded_type_anno_shapes);
+
+/// Reads the fields of the variant copied into a node tagged `tag` back out
+/// of the node's payload.
+inline fn copiedVariant(comptime Family: type, comptime tag: Family.NarrowTag, payload: Node.Payload) Family.Variant(tag) {
+    const shape = comptime copiedShapeForTag(Family.copied_shapes, @field(Node.Tag, @tagName(tag)));
+    const V = Family.Variant(tag);
+    if (comptime shape.payload) |payload_name| return decodePayload(V, @field(payload, payload_name));
+    return if (V == void) {} else .{};
+}
+
+/// Decodes a node of `Family` tagged `tag` into the family's union, decoding
+/// only the variant `tag` decodes to.
+inline fn decodeNode(
+    comptime Family: type,
+    comptime decodeVariant: anytype,
+    store: *const NodeStore,
+    node_idx: Node.Idx,
+    tag: Family.NarrowTag,
+    payload: Node.Payload,
+) Family.Union {
+    inline for (comptime std.enums.values(Family.NarrowTag)) |narrowed| {
+        if (tag == narrowed) return @unionInit(
+            Family.Union,
+            @tagName(Family.kinds.get(narrowed)),
+            decodeVariant(store, node_idx, narrowed, payload),
+        );
+    }
+    unreachable; // `tag` is a node tag of the family, and the loop visits every one
+}
+
+/// A view of one node of `Family` whose kind is `kind`. Each accessor reads
+/// the node's fields on demand: `get` reads one field, from the payload word
+/// or the side-table entry it is stored in, and `decode` reads the whole
+/// variant. A view reads the store it was made from, so it is a transient
+/// value that must not be held across an append to that store.
+fn NodeView(comptime Family: type, comptime decodeVariant: anytype, comptime kind: Family.Kind) type {
+    return struct {
+        store: *const NodeStore,
+        node_idx: Node.Idx,
+
+        const Self = @This();
+
+        /// The variant of the family's union this view reads.
+        pub const Variant = @FieldType(Family.Union, @tagName(kind));
+
+        /// The whole variant, as the family's full decode reads it.
+        pub inline fn decode(self: Self) Variant {
+            const tags = comptime Family.tagsOf(kind);
+            const payload = self.store.nodes.fieldItem(.payload, self.node_idx);
+            if (comptime tags.len == 1) return decodeVariant(self.store, self.node_idx, tags[0], payload);
+            const node_tag = self.store.nodes.fieldItem(.tag, self.node_idx);
+            inline for (tags) |tag| {
+                if (node_tag == @field(Node.Tag, @tagName(tag))) return decodeVariant(self.store, self.node_idx, tag, payload);
+            }
+            unreachable; // the view's kind is the kind of its node's tag, and `tags` lists every tag of that kind
+        }
+
+        /// One field of the variant. A field copied word for word reads that
+        /// one payload word; a hand-decoded field inlines its variant's decode,
+        /// whose other reads are dead.
+        pub inline fn get(self: Self, comptime field: std.meta.FieldEnum(Variant)) @FieldType(Variant, @tagName(field)) {
+            const name = @tagName(field);
+            if (comptime Family.soleCopiedShape(kind)) |shape| {
+                const payload = self.store.nodes.fieldItem(.payload, self.node_idx);
+                return decodePayloadWord(name, @FieldType(Variant, name), @field(payload, shape.payload.?));
+            }
+            return @field(self.decode(), name);
+        }
+    };
+}
+
+/// A view of one node of `Family`: a bare union with one `NodeView` field
+/// per kind, whose active field is the node's kind. Builds with runtime
+/// safety check every field access against it; optimized builds store no
+/// tag at all.
+fn ViewUnion(comptime Family: type, comptime decodeVariant: anytype) type {
+    const names = std.meta.fieldNames(Family.Kind);
+    var field_types: [names.len]type = undefined;
+    for (names, &field_types) |name, *field_type| field_type.* = NodeView(Family, decodeVariant, @field(Family.Kind, name));
+    return @Union(.auto, null, names, &field_types, &@splat(.{}));
+}
+
+/// The view of the node `node_idx` of kind `kind`.
+inline fn nodeView(comptime View: type, store: *const NodeStore, node_idx: Node.Idx, kind: anytype) View {
+    inline for (comptime std.enums.values(@TypeOf(kind))) |k| {
+        if (kind == k) return @unionInit(View, @tagName(k), .{ .store = store, .node_idx = node_idx });
+    }
+    unreachable; // the loop visits every kind
+}
+
+/// A view of one statement, reading its fields on demand; the field for its
+/// `statementKind` is active.
+pub const StatementView = ViewUnion(StatementNodes, statementVariant);
+/// A view of one expression, reading its fields on demand; the field for its
+/// `exprKind` is active.
+pub const ExprView = ViewUnion(ExprNodes, exprVariant);
+/// A view of one pattern, reading its fields on demand; the field for its
+/// `patternKind` is active.
+pub const PatternView = ViewUnion(PatternNodes, patternVariant);
+/// A view of one type annotation, reading its fields on demand; the field for
+/// its `typeAnnoKind` is active.
+pub const TypeAnnoView = ViewUnion(TypeAnnoNodes, typeAnnoVariant);
+
+/// The kind of a statement, read from its node's tag alone.
+pub fn statementKind(store: *const NodeStore, statement: CIR.Statement.Idx) CIR.Statement.Kind {
+    const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(statement)));
+    return StatementNodes.kindAt(store, node_idx) orelse
+        base.invariant("unreachable, node is not a statement tag: {}", .{store.nodes.fieldItem(.tag, node_idx)});
+}
+
+/// The kind of an expression, read from its node's tag alone.
+pub fn exprKind(store: *const NodeStore, expr: CIR.Expr.Idx) CIR.Expr.Kind {
+    const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr)));
+    return ExprNodes.kindAt(store, node_idx) orelse
+        base.invariant("unreachable, node is not an expression tag: {}", .{store.nodes.fieldItem(.tag, node_idx)});
+}
+
+/// The kind of a pattern, read from its node's tag alone. A node of another
+/// family is an underscore, as `getPattern` decodes it.
+pub fn patternKind(store: *const NodeStore, pattern: CIR.Pattern.Idx) CIR.Pattern.Kind {
+    return PatternNodes.kindAt(store, @fromBackingInt(@intCast(@backingInt(pattern)))) orelse .underscore;
+}
+
+/// The kind of a type annotation, read from its node's tag alone.
+pub fn typeAnnoKind(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx) CIR.TypeAnno.Kind {
+    const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(type_anno)));
+    return TypeAnnoNodes.kindAt(store, node_idx) orelse
+        base.invariant("unreachable, node is not a type annotation tag: {}", .{store.nodes.fieldItem(.tag, node_idx)});
+}
+
+/// A view of a statement that reads its fields on demand.
+pub fn statementView(store: *const NodeStore, statement: CIR.Statement.Idx) StatementView {
+    return nodeView(StatementView, store, @fromBackingInt(@intCast(@backingInt(statement))), store.statementKind(statement));
+}
+
+/// A view of an expression that reads its fields on demand.
+pub fn exprView(store: *const NodeStore, expr: CIR.Expr.Idx) ExprView {
+    return nodeView(ExprView, store, @fromBackingInt(@intCast(@backingInt(expr))), store.exprKind(expr));
+}
+
+/// A view of a pattern that reads its fields on demand.
+pub fn patternView(store: *const NodeStore, pattern: CIR.Pattern.Idx) PatternView {
+    return nodeView(PatternView, store, @fromBackingInt(@intCast(@backingInt(pattern))), store.patternKind(pattern));
+}
+
+/// A view of a type annotation that reads its fields on demand.
+pub fn typeAnnoView(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx) TypeAnnoView {
+    return nodeView(TypeAnnoView, store, @fromBackingInt(@intCast(@backingInt(type_anno))), store.typeAnnoKind(type_anno));
+}
+
+/// The fields of the node `node_idx` of `Family` when its kind is `kind`,
+/// decoded at once, or null when its kind is another.
+inline fn nodeAs(comptime Family: type, comptime decodeVariant: anytype, store: *const NodeStore, node_idx: Node.Idx, node_kind: Family.Kind, comptime kind: Family.Kind) ?@FieldType(Family.Union, @tagName(kind)) {
+    if (node_kind != kind) return null;
+    const view: NodeView(Family, decodeVariant, kind) = .{ .store = store, .node_idx = node_idx };
+    return view.decode();
+}
+
+/// The fields of a statement whose kind is `kind`, or null for a statement
+/// of another kind.
+pub inline fn statementAs(store: *const NodeStore, statement: CIR.Statement.Idx, comptime kind: CIR.Statement.Kind) ?@FieldType(CIR.Statement, @tagName(kind)) {
+    return nodeAs(StatementNodes, statementVariant, store, @fromBackingInt(@intCast(@backingInt(statement))), store.statementKind(statement), kind);
+}
+
+/// The fields of an expression whose kind is `kind`, or null for an
+/// expression of another kind.
+pub inline fn exprAs(store: *const NodeStore, expr: CIR.Expr.Idx, comptime kind: CIR.Expr.Kind) ?@FieldType(CIR.Expr, @tagName(kind)) {
+    return nodeAs(ExprNodes, exprVariant, store, @fromBackingInt(@intCast(@backingInt(expr))), store.exprKind(expr), kind);
+}
+
+/// The fields of a pattern whose kind is `kind`, or null for a pattern of
+/// another kind.
+pub inline fn patternAs(store: *const NodeStore, pattern: CIR.Pattern.Idx, comptime kind: CIR.Pattern.Kind) ?@FieldType(CIR.Pattern, @tagName(kind)) {
+    return nodeAs(PatternNodes, patternVariant, store, @fromBackingInt(@intCast(@backingInt(pattern))), store.patternKind(pattern), kind);
+}
+
+/// The fields of a type annotation whose kind is `kind`, or null for an
+/// annotation of another kind.
+pub inline fn typeAnnoAs(store: *const NodeStore, type_anno: CIR.TypeAnno.Idx, comptime kind: CIR.TypeAnno.Kind) ?@FieldType(CIR.TypeAnno, @tagName(kind)) {
+    return nodeAs(TypeAnnoNodes, typeAnnoVariant, store, @fromBackingInt(@intCast(@backingInt(type_anno))), store.typeAnnoKind(type_anno), kind);
+}
+
 const DiagnosticNodeTag = enum {
     diag_not_implemented,
     diag_invalid_num_literal,
@@ -777,7 +1128,7 @@ const DiagnosticNodeTag = enum {
 gpa: Allocator,
 nodes: Node.List,
 /// Source nodes replaced in place by `.malformed` runtime errors, each named
-/// by its replacement's `source_node_plus_one`. Compilation reads the
+/// by its replacement's `source_node`. Compilation reads the
 /// replacement; source-level tools read through it to the code as written.
 replaced_source_nodes: Node.List,
 regions: Region.List,
@@ -802,6 +1153,10 @@ pattern_str_interpolation_data: collections.SafeList(PatternStrInterpolationData
 pattern_str_interpolation_steps: collections.SafeList(PatternStrInterpolationStepData), // Typed storage for string interpolation pattern steps
 where_clause_owners: collections.SafeList(WhereClauseOwnerData), // Canonical receiver ownership for each where-clause scope
 index_data: collections.SafeList(u32), // Storage for variable-length index arrays (tuple elems, tag args, scratch spans)
+/// One bit per node, set for an expression whose whole subtree is literals
+/// and structural constructions (`exprIsLiteralOnly`), decided as the
+/// expression is added. Words past the end read as all clear.
+literal_only_exprs: collections.SafeList(u64),
 scratch: ?*Scratch, // Nullable because when we deserialize a NodeStore, we don't bother to reinitialize scratch.
 
 /// A source name that writes an existing mutable binding. Binding patterns keep
@@ -848,11 +1203,12 @@ pub const SpanWithNode = extern struct {
 pub const LiteralDispatchPlan = extern struct {
     node_idx: u32,
     target_var: u32,
-    /// Zero only for a proved concrete builtin numeral, which needs no
+    /// Absent only for a proved concrete builtin numeral, which needs no
     /// conversion signature. All deferred/custom/pattern conversions name one.
-    fn_var_plus_one: u32,
+    fn_var: collections.OptionalId(types.Var),
     kind_and_resolution: u32,
-    pattern_context_plus_one: u32,
+    /// The row of `literal_pattern_contexts`, for a pattern literal.
+    pattern_context: collections.OptionalU32,
 
     pub const Kind = enum(u32) {
         numeral,
@@ -875,7 +1231,7 @@ pub const LiteralDispatchPlan = extern struct {
 
     /// The conversion obligation, absent for a validated concrete builtin numeral.
     pub fn fnVar(self: LiteralDispatchPlan) ?types.Var {
-        return if (self.fn_var_plus_one == 0) null else @fromBackingInt(@intCast(self.fn_var_plus_one - 1));
+        return self.fn_var.get();
     }
 
     pub fn dispatchKind(self: LiteralDispatchPlan) Kind {
@@ -887,8 +1243,8 @@ pub const LiteralDispatchPlan = extern struct {
     }
 
     pub fn patternContext(self: LiteralDispatchPlan, store: *const NodeStore) ?*const LiteralPatternContext {
-        if (self.pattern_context_plus_one == 0) return null;
-        return store.literal_pattern_contexts.get(@fromBackingInt(@intCast(self.pattern_context_plus_one - 1)));
+        const context = self.pattern_context.get() orelse return null;
+        return store.literal_pattern_contexts.get(@fromBackingInt(@intCast(context)));
     }
 
     pub fn patternFailureOwner(self: LiteralDispatchPlan, store: *const NodeStore) ?u32 {
@@ -904,7 +1260,7 @@ pub const LiteralDispatchPlan = extern struct {
 /// The literal plan owns this row; retired plans retain it for error recovery.
 pub const LiteralPatternContext = extern struct {
     failure_owner: u32,
-    equality_fn_var_plus_one: u32 = 0,
+    equality_fn_var: collections.OptionalId(types.Var) = .none,
 };
 
 comptime {
@@ -914,20 +1270,19 @@ comptime {
 }
 
 /// Canonical and checked data owned by a compiler-created interpolation expression.
-/// Optional type variables use zero for null and otherwise store `@backingInt(var) + 1`.
 pub const InterpolationData = extern struct {
     parts_start: u32,
     parts_len: u32,
     method_region_start: u32,
     method_region_end: u32,
-    constraint_fn_var_plus_one: u32,
-    assembler_fn_var_plus_one: u32,
-    dispatcher_var_plus_one: u32,
-    item_var_plus_one: u32,
-    iterator_var_plus_one: u32,
-    seed_list_var_plus_one: u32,
-    iter_fn_var_plus_one: u32,
-    append_fn_var_plus_one: u32,
+    constraint_fn_var: collections.OptionalId(types.Var),
+    assembler_fn_var: collections.OptionalId(types.Var),
+    dispatcher_var: collections.OptionalId(types.Var),
+    item_var: collections.OptionalId(types.Var),
+    iterator_var: collections.OptionalId(types.Var),
+    seed_list_var: collections.OptionalId(types.Var),
+    iter_fn_var: collections.OptionalId(types.Var),
+    append_fn_var: collections.OptionalId(types.Var),
 };
 
 /// Method-call side data.
@@ -1038,10 +1393,9 @@ pub const PatternStrInterpolationData = extern struct {
     end: u32,
 };
 
-/// One step in a string interpolation pattern.
-/// capture_plus_one is 0 for `${_}`, otherwise pattern index + 1.
+/// One step in a string interpolation pattern. `capture` is absent for `${_}`.
 pub const PatternStrInterpolationStepData = extern struct {
-    capture_plus_one: u32,
+    capture: collections.OptionalU32,
     delimiter: u32,
 };
 
@@ -1226,7 +1580,17 @@ pub fn initCapacity(gpa: Allocator, capacity: usize) Allocator.Error!NodeStore {
         @field(store, name) = try @FieldType(NodeStore, name).initCapacity(gpa, capacity / @field(nodes_per_list_entry, name));
     }
     store.scratch = try Scratch.init(gpa);
+    try store.appendReservedNode();
     return store;
+}
+
+/// Write the reserved node and its region at index zero of a fresh store.
+/// Every node the store issues afterwards has a nonzero index.
+fn appendReservedNode(store: *NodeStore) Allocator.Error!void {
+    std.debug.assert(store.nodes.len() == 0);
+    std.debug.assert(store.regions.len() == 0);
+    _ = try store.nodes.append(store.gpa, Node.init(.reserved));
+    _ = try store.regions.append(store.gpa, Region.zero());
 }
 
 /// Public function `clone`.
@@ -1237,6 +1601,13 @@ pub fn clone(self: *const NodeStore, gpa: Allocator) Allocator.Error!NodeStore {
         @field(cloned, name) = try @field(self, name).clone(gpa);
     }
     return cloned;
+}
+
+/// Move every owned backing list into an allocation that holds exactly its
+/// entries. Checking calls this when it finishes the module; a list that
+/// grows again afterwards regrows from its length.
+pub fn releaseUnusedCapacity(store: *NodeStore) Allocator.Error!void {
+    inline for (comptime backingLists(NodeStore)) |name| try @field(store, name).releaseUnusedCapacity(store.gpa);
 }
 
 /// Deinitializes the NodeStore, freeing any allocated resources.
@@ -1328,29 +1699,30 @@ fn literalDispatchKindForTag(tag: Node.Tag) ?LiteralDispatchPlan.Kind {
     };
 }
 
-fn literalDispatchPlanPlusOne(node: Node) u32 {
+fn literalDispatchPlanIndex(node: Node) ?u32 {
     const payload = node.getPayload();
-    const tag = narrowNodeTag(LiteralNodeTag, node.tag) orelse return 0;
-    return switch (tag) {
-        .expr_num => payload.expr_num.literal_dispatch_plan_plus_one,
-        .expr_frac_f32 => payload.expr_frac_f32.literal_dispatch_plan_plus_one,
-        .expr_frac_f64 => payload.expr_frac_f64.literal_dispatch_plan_plus_one,
-        .expr_dec => payload.expr_dec.literal_dispatch_plan_plus_one,
-        .expr_dec_small => payload.expr_dec_small.literal_dispatch_plan_plus_one,
-        .expr_num_from_numeral => payload.expr_num_from_numeral.literal_dispatch_plan_plus_one,
-        .expr_typed_int => payload.expr_typed_int.literal_dispatch_plan_plus_one,
-        .expr_typed_frac => payload.expr_typed_frac.literal_dispatch_plan_plus_one,
-        .expr_typed_num_from_numeral => payload.expr_typed_num_from_numeral.literal_dispatch_plan_plus_one,
-        .expr_string => payload.expr_string.literal_dispatch_plan_plus_one,
-        .pattern_num_literal => payload.pattern_num_literal.literal_dispatch_plan_plus_one,
-        .pattern_small_dec_literal => payload.pattern_small_dec_literal.literal_dispatch_plan_plus_one,
-        .pattern_dec_literal => payload.pattern_dec_literal.literal_dispatch_plan_plus_one,
-        .pattern_num_from_numeral_literal => payload.pattern_num_from_numeral_literal.literal_dispatch_plan_plus_one,
-        .pattern_str_literal => payload.pattern_str_literal.literal_dispatch_plan_plus_one,
+    const tag = narrowNodeTag(LiteralNodeTag, node.tag) orelse return null;
+    const plan: collections.OptionalU32 = switch (tag) {
+        .expr_num => payload.expr_num.literal_dispatch_plan,
+        .expr_frac_f32 => payload.expr_frac_f32.literal_dispatch_plan,
+        .expr_frac_f64 => payload.expr_frac_f64.literal_dispatch_plan,
+        .expr_dec => payload.expr_dec.literal_dispatch_plan,
+        .expr_dec_small => payload.expr_dec_small.literal_dispatch_plan,
+        .expr_num_from_numeral => payload.expr_num_from_numeral.literal_dispatch_plan,
+        .expr_typed_int => payload.expr_typed_int.literal_dispatch_plan,
+        .expr_typed_frac => payload.expr_typed_frac.literal_dispatch_plan,
+        .expr_typed_num_from_numeral => payload.expr_typed_num_from_numeral.literal_dispatch_plan,
+        .expr_string => payload.expr_string.literal_dispatch_plan,
+        .pattern_num_literal => payload.pattern_num_literal.literal_dispatch_plan,
+        .pattern_small_dec_literal => payload.pattern_small_dec_literal.literal_dispatch_plan,
+        .pattern_dec_literal => payload.pattern_dec_literal.literal_dispatch_plan,
+        .pattern_num_from_numeral_literal => payload.pattern_num_from_numeral_literal.literal_dispatch_plan,
+        .pattern_str_literal => payload.pattern_str_literal.literal_dispatch_plan,
     };
+    return plan.get();
 }
 
-fn setLiteralDispatchPlanPlusOne(store: *NodeStore, node_idx: Node.Idx, plan_plus_one: u32) void {
+fn setLiteralDispatchPlan(store: *NodeStore, node_idx: Node.Idx, plan: collections.OptionalU32) void {
     var node = store.nodes.get(node_idx);
     const payload = node.getPayload();
     const tag = narrowNodeTag(LiteralNodeTag, node.tag) orelse
@@ -1358,77 +1730,77 @@ fn setLiteralDispatchPlanPlusOne(store: *NodeStore, node_idx: Node.Idx, plan_plu
     switch (tag) {
         .expr_num => {
             var data = payload.expr_num;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_num = data });
         },
         .expr_frac_f32 => {
             var data = payload.expr_frac_f32;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_frac_f32 = data });
         },
         .expr_frac_f64 => {
             var data = payload.expr_frac_f64;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_frac_f64 = data });
         },
         .expr_dec => {
             var data = payload.expr_dec;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_dec = data });
         },
         .expr_dec_small => {
             var data = payload.expr_dec_small;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_dec_small = data });
         },
         .expr_num_from_numeral => {
             var data = payload.expr_num_from_numeral;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_num_from_numeral = data });
         },
         .expr_typed_int => {
             var data = payload.expr_typed_int;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_typed_int = data });
         },
         .expr_typed_frac => {
             var data = payload.expr_typed_frac;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_typed_frac = data });
         },
         .expr_typed_num_from_numeral => {
             var data = payload.expr_typed_num_from_numeral;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_typed_num_from_numeral = data });
         },
         .expr_string => {
             var data = payload.expr_string;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .expr_string = data });
         },
         .pattern_num_literal => {
             var data = payload.pattern_num_literal;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .pattern_num_literal = data });
         },
         .pattern_small_dec_literal => {
             var data = payload.pattern_small_dec_literal;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .pattern_small_dec_literal = data });
         },
         .pattern_dec_literal => {
             var data = payload.pattern_dec_literal;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .pattern_dec_literal = data });
         },
         .pattern_num_from_numeral_literal => {
             var data = payload.pattern_num_from_numeral_literal;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .pattern_num_from_numeral_literal = data });
         },
         .pattern_str_literal => {
             var data = payload.pattern_str_literal;
-            data.literal_dispatch_plan_plus_one = plan_plus_one;
+            data.literal_dispatch_plan = plan;
             node.setPayload(.{ .pattern_str_literal = data });
         },
     }
@@ -1449,40 +1821,38 @@ pub fn recordLiteralDispatchPlan(
     std.debug.assert(literalDispatchKindForTag(node.tag) == kind);
     std.debug.assert(narrowNodeTag(PatternNodeTag, node.tag) == null or pattern_failure_owner != null);
 
-    const plan_plus_one = literalDispatchPlanPlusOne(node);
-    const context_plus_one = if (plan_plus_one != 0)
-        store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_plus_one - 1))).pattern_context_plus_one
+    const existing_plan = literalDispatchPlanIndex(node);
+    const context: collections.OptionalU32 = if (existing_plan) |plan_index|
+        store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_index))).pattern_context
     else if (pattern_failure_owner) |owner|
-        @backingInt(try store.literal_pattern_contexts.append(store.gpa, .{ .failure_owner = owner })) + 1
+        .some(@backingInt(try store.literal_pattern_contexts.append(store.gpa, .{ .failure_owner = owner })))
     else
-        0;
+        .none;
     if (pattern_failure_owner) |owner| {
-        std.debug.assert(context_plus_one != 0);
-        store.literal_pattern_contexts.get(@fromBackingInt(@intCast(context_plus_one - 1))).failure_owner = owner;
-    } else std.debug.assert(context_plus_one == 0);
+        store.literal_pattern_contexts.get(@fromBackingInt(@intCast(context.get().?))).failure_owner = owner;
+    } else std.debug.assert(context == .none);
     var plan = LiteralDispatchPlan{
         .node_idx = @backingInt(node_idx),
         .target_var = @backingInt(target_var),
-        .fn_var_plus_one = if (fn_var) |var_| @backingInt(var_) + 1 else 0,
+        .fn_var = .of(fn_var),
         .kind_and_resolution = LiteralDispatchPlan.packKindAndResolution(kind, .unresolved),
-        .pattern_context_plus_one = context_plus_one,
+        .pattern_context = context,
     };
-    if (plan_plus_one != 0) {
-        plan.setResolution(store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_plus_one - 1))).dispatchResolution());
-        store.literal_dispatch_plans.set(@fromBackingInt(@intCast(plan_plus_one - 1)), plan);
+    if (existing_plan) |plan_index| {
+        plan.setResolution(store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_index))).dispatchResolution());
+        store.literal_dispatch_plans.set(@fromBackingInt(@intCast(plan_index)), plan);
         return;
     }
 
     const plan_idx = try store.literal_dispatch_plans.append(store.gpa, plan);
-    setLiteralDispatchPlanPlusOne(store, node_idx, @backingInt(plan_idx) + 1);
+    setLiteralDispatchPlan(store, node_idx, .some(@backingInt(plan_idx)));
 }
 
 /// Retain the exact equality constraint created for this literal pattern.
 pub fn recordLiteralPatternEquality(store: *NodeStore, node_idx: Node.Idx, fn_var: types.Var) void {
     const plan = store.literalDispatchPlanForNode(node_idx) orelse base.invariant("literal pattern node {d} has no literal dispatch plan", .{@backingInt(node_idx)});
-    std.debug.assert(plan.pattern_context_plus_one != 0);
-    const context = store.literal_pattern_contexts.get(@fromBackingInt(@intCast(plan.pattern_context_plus_one - 1)));
-    context.equality_fn_var_plus_one = @backingInt(fn_var) + 1;
+    const context = store.literal_pattern_contexts.get(@fromBackingInt(@intCast(plan.pattern_context.get().?)));
+    context.equality_fn_var = .some(fn_var);
 }
 
 /// Finalize the checker-owned resolution for a live literal plan. An
@@ -1495,10 +1865,9 @@ pub fn finalizeLiteralDispatchResolution(
 ) void {
     std.debug.assert(resolution != .unresolved);
     const node = store.nodes.get(node_idx);
-    const plan_plus_one = literalDispatchPlanPlusOne(node);
-    if (plan_plus_one == 0) return;
+    const plan_index = literalDispatchPlanIndex(node) orelse return;
 
-    var plan = store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_plus_one - 1))).*;
+    var plan = store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_index))).*;
     const previous = plan.dispatchResolution();
     if (previous != .unresolved and previous != resolution) {
         base.invariant(
@@ -1507,15 +1876,14 @@ pub fn finalizeLiteralDispatchResolution(
         );
     }
     plan.setResolution(resolution);
-    store.literal_dispatch_plans.set(@fromBackingInt(@intCast(plan_plus_one - 1)), plan);
+    store.literal_dispatch_plans.set(@fromBackingInt(@intCast(plan_index)), plan);
 }
 
 /// Return the checked dispatch evidence owned by a literal node, if any.
 pub fn literalDispatchPlanForNode(store: *const NodeStore, node_idx: Node.Idx) ?LiteralDispatchPlan {
     const node = store.nodes.get(node_idx);
-    const plan_plus_one = literalDispatchPlanPlusOne(node);
-    if (plan_plus_one == 0) return null;
-    const plan = store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_plus_one - 1))).*;
+    const plan_index = literalDispatchPlanIndex(node) orelse return null;
+    const plan = store.literal_dispatch_plans.get(@fromBackingInt(@intCast(plan_index))).*;
     std.debug.assert(plan.node_idx == @backingInt(node_idx));
     std.debug.assert(plan.dispatchKind() == literalDispatchKindForTag(node.tag).?);
     return plan;
@@ -1527,7 +1895,7 @@ pub fn literalDispatchPlans(store: *const NodeStore) []const LiteralDispatchPlan
     if (@import("builtin").mode == .debug) {
         for (store.literal_dispatch_plans.items(), 0..) |plan, plan_index| {
             const owner = store.nodes.get(@fromBackingInt(@intCast(plan.node_idx)));
-            std.debug.assert(literalDispatchPlanPlusOne(owner) == @as(u32, @intCast(plan_index + 1)));
+            std.debug.assert(literalDispatchPlanIndex(owner) == @as(u32, @intCast(plan_index)));
             std.debug.assert(literalDispatchKindForTag(owner.tag).? == plan.dispatchKind());
         }
     }
@@ -1539,19 +1907,16 @@ pub fn literalDispatchPlans(store: *const NodeStore) []const LiteralDispatchPlan
 /// so no live plan can outlive the source node that would execute it.
 pub fn retireLiteralDispatchPlan(store: *NodeStore, node_idx: Node.Idx) ?LiteralDispatchPlan {
     const node = store.nodes.get(node_idx);
-    const plan_plus_one = literalDispatchPlanPlusOne(node);
-    if (plan_plus_one == 0) return null;
-
-    const plan_index: usize = plan_plus_one - 1;
+    const plan_index: usize = literalDispatchPlanIndex(node) orelse return null;
     const plans = &store.literal_dispatch_plans;
     std.debug.assert(plans.items()[plan_index].node_idx == @backingInt(node_idx));
     const retired = plans.items()[plan_index];
     const last_index = plans.items().len - 1;
-    setLiteralDispatchPlanPlusOne(store, node_idx, 0);
+    setLiteralDispatchPlan(store, node_idx, .none);
     if (plan_index != last_index) {
         const moved = plans.items()[last_index];
         plans.items()[plan_index] = moved;
-        setLiteralDispatchPlanPlusOne(store, @fromBackingInt(@intCast(moved.node_idx)), @intCast(plan_index + 1));
+        setLiteralDispatchPlan(store, @fromBackingInt(@intCast(moved.node_idx)), .some(@intCast(plan_index)));
     }
     _ = plans.pop();
     return retired;
@@ -1666,25 +2031,28 @@ fn getMethodNameRegion(store: *const NodeStore, data_idx: u32) Region {
 /// Retrieves a statement node from the store.
 pub fn getStatement(store: *const NodeStore, statement: CIR.Statement.Idx) CIR.Statement {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(statement)));
-    return @call(.always_inline, statementFromNode, .{ store, store.nodes.get(node_idx) });
+    return @call(.always_inline, statementFromNode, .{ store, node_idx, store.nodes.get(node_idx) });
 }
 
 /// Retrieves a statement as written in source, reading through a runtime
 /// error put in its place.
 pub fn getSourceStatement(store: *const NodeStore, statement: CIR.Statement.Idx) CIR.Statement {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(statement)));
-    return store.statementFromNode(store.sourceNode(node_idx));
+    return store.statementFromNode(node_idx, store.sourceNode(node_idx));
 }
 
-fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
-    const payload = node.getPayload();
-
+fn statementFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Statement {
     const tag = narrowNodeTag(StatementNodeTag, node.tag) orelse
         base.invariant("unreachable, node is not a statement tag: {}", .{node.tag});
+    return decodeNode(StatementNodes, statementVariant, store, node_idx, tag, node.payload);
+}
+
+/// The fields of the variant a node tagged `tag` decodes to.
+inline fn statementVariant(store: *const NodeStore, _: Node.Idx, comptime tag: StatementNodes.NarrowTag, payload: Node.Payload) StatementNodes.Variant(tag) {
     switch (tag) {
         .statement_decl => {
             const p = payload.statement_decl;
-            return CIR.Statement{ .s_decl = .{
+            return .{
                 .pattern = @fromBackingInt(@intCast(p.pattern)),
                 .expr = @fromBackingInt(@intCast(p.expr)),
                 .anno = blk: {
@@ -1695,11 +2063,11 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
                         break :blk null;
                     }
                 },
-            } };
+            };
         },
         .statement_var => {
             const p = payload.statement_var;
-            return CIR.Statement{ .s_var = .{
+            return .{
                 .pattern_idx = @fromBackingInt(@intCast(p.pattern_idx)),
                 .expr = @fromBackingInt(@intCast(p.expr)),
                 .anno = blk: {
@@ -1710,11 +2078,11 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
                         break :blk null;
                     }
                 },
-            } };
+            };
         },
         .statement_var_uninitialized => {
             const p = payload.statement_var_uninitialized;
-            return CIR.Statement{ .s_var_uninitialized = .{
+            return .{
                 .pattern_idx = @fromBackingInt(@intCast(p.pattern_idx)),
                 .anno = blk: {
                     const anno_data = store.span2_data.items()[p.anno_span2_idx];
@@ -1724,13 +2092,13 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
                         break :blk null;
                     }
                 },
-            } };
+            };
         },
         .statement_expect => {
             const p = payload.statement_single_expr;
-            return CIR.Statement{ .s_expect = .{
+            return .{
                 .body = @fromBackingInt(@intCast(p.expr)),
-            } };
+            };
         },
         .statement_import => {
             const p = payload.statement_import;
@@ -1739,39 +2107,33 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
             const alias_tok = if (import.flags & 1 != 0) @as(?Ident.Idx, @bitCast(import.alias_tok)) else null;
             const qualifier_tok = if (import.flags & 2 != 0) @as(?Ident.Idx, @bitCast(import.qualifier_tok)) else null;
 
-            return CIR.Statement{
-                .s_import = .{
-                    .module_name_tok = @bitCast(p.module_name_tok),
-                    .qualifier_tok = qualifier_tok,
-                    .alias_tok = alias_tok,
-                    .exposes = DataSpan.init(import.exposes_start, import.exposes_len).as(CIR.ExposedItem.Span),
-                },
+            return .{
+                .module_name_tok = @bitCast(p.module_name_tok),
+                .qualifier_tok = qualifier_tok,
+                .alias_tok = alias_tok,
+                .exposes = DataSpan.init(import.exposes_start, import.exposes_len).as(CIR.ExposedItem.Span),
             };
         },
         .statement_where_alias_decl => {
             const p = payload.statement_where_alias_decl;
-            return CIR.Statement{
-                .s_where_alias_decl = .{
-                    .header = @fromBackingInt(@intCast(p.header)),
-                    .receiver = @fromBackingInt(@intCast(p.receiver)),
-                    .where = store.loadWhereClauseSpan(p.where_span_idx),
-                },
+            return .{
+                .header = @fromBackingInt(@intCast(p.header)),
+                .receiver = @fromBackingInt(@intCast(p.receiver)),
+                .where = store.loadWhereClauseSpan(p.where_span_idx),
             };
         },
         .statement_type_anno => {
             const p = payload.statement_type_anno;
 
-            const where_clause = if (p.where_span2_idx_plus_one != 0)
-                store.loadWhereClauseSpan(p.where_span2_idx_plus_one - 1)
+            const where_clause = if (p.where_span2_idx.get()) |where_span2_idx|
+                store.loadWhereClauseSpan(where_span2_idx)
             else
                 null;
 
-            return CIR.Statement{
-                .s_type_anno = .{
-                    .name = @bitCast(p.name),
-                    .anno = @fromBackingInt(@intCast(p.anno)),
-                    .where = where_clause,
-                },
+            return .{
+                .name = @bitCast(p.name),
+                .anno = @fromBackingInt(@intCast(p.anno)),
+                .where = where_clause,
             };
         },
         inline .statement_reassign,
@@ -1788,7 +2150,7 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
         .statement_nominal_decl,
         .statement_type_var_alias,
         .malformed,
-        => |node_tag| return copiedValue(CIR.Statement, &copied_statement_shapes, node_tag, payload),
+        => |node_tag| return copiedVariant(StatementNodes, node_tag, payload),
     }
 }
 
@@ -1796,6 +2158,115 @@ fn statementFromNode(store: *const NodeStore, node: Node) CIR.Statement {
 pub fn getExpr(store: *const NodeStore, expr: CIR.Expr.Idx) CIR.Expr {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr)));
     return @call(.always_inline, exprFromNode, .{ store, node_idx, store.nodes.get(node_idx) });
+}
+
+/// Whether an expression's whole subtree is literals and structural
+/// constructions: numeric, string and bytes literals, empty and payload-free
+/// constructions, and lists, tuples, tags and records (with no update base)
+/// built only from such subtrees. It names no definition, calls nothing,
+/// creates no procedure and constructs no nominal value, so a walk that
+/// collects references between definitions finds nothing in it. Only
+/// expressions canonicalization adds through `ModuleEnv.addExpr` are
+/// recorded; any other expression reads as not literal-only. Checking
+/// rewrites no node of such a subtree into a lookup, call, procedure or
+/// nominal construction; it can only replace one with a runtime error whose
+/// evaluated operands are its own literal-only children.
+pub fn exprIsLiteralOnly(store: *const NodeStore, expr: CIR.Expr.Idx) bool {
+    const raw: u32 = @backingInt(expr);
+    const words = store.literal_only_exprs.items();
+    if (raw >> 6 >= words.len) return false;
+    return words[raw >> 6] & (@as(u64, 1) << @intCast(raw & 63)) != 0;
+}
+
+/// Record whether `expr`, just added at `expr_idx` with all its children
+/// added before it, is literal-only (`exprIsLiteralOnly`).
+pub fn recordLiteralOnly(store: *NodeStore, expr_idx: CIR.Expr.Idx, expr: CIR.Expr) Allocator.Error!void {
+    if (store.childrenMakeLiteralOnly(expr)) try store.markLiteralOnly(expr_idx);
+}
+
+fn markLiteralOnly(store: *NodeStore, expr: CIR.Expr.Idx) Allocator.Error!void {
+    const raw: u32 = @backingInt(expr);
+    while (store.literal_only_exprs.len() <= raw >> 6) _ = try store.literal_only_exprs.append(store.gpa, 0);
+    store.literal_only_exprs.items()[raw >> 6] |= @as(u64, 1) << @intCast(raw & 63);
+}
+
+fn allLiteralOnly(store: *const NodeStore, exprs: []const CIR.Expr.Idx) bool {
+    for (exprs) |child| if (!store.exprIsLiteralOnly(child)) return false;
+    return true;
+}
+
+/// Whether an expression being added is literal-only (`exprIsLiteralOnly`),
+/// from its kind and its children, which are added before it.
+fn childrenMakeLiteralOnly(store: *const NodeStore, expr: CIR.Expr) bool {
+    return switch (expr) {
+        .e_num,
+        .e_frac_f32,
+        .e_frac_f64,
+        .e_dec,
+        .e_dec_small,
+        .e_num_from_numeral,
+        .e_typed_int,
+        .e_typed_frac,
+        .e_typed_num_from_numeral,
+        .e_str_segment,
+        .e_bytes_literal,
+        .e_empty_list,
+        .e_empty_record,
+        .e_zero_argument_tag,
+        => true,
+        .e_str => |str| store.allLiteralOnly(store.sliceExpr(str.span)),
+        .e_list => |list| store.allLiteralOnly(store.sliceExpr(list.elems)),
+        .e_tuple => |tuple| store.allLiteralOnly(store.sliceExpr(tuple.elems)),
+        .e_tag => |tag| store.allLiteralOnly(store.sliceExpr(tag.args)),
+        .e_record => |record| blk: {
+            if (record.ext != null) break :blk false;
+            for (store.sliceRecordFields(record.fields)) |field| {
+                if (!store.exprIsLiteralOnly(store.getRecordField(field).value)) break :blk false;
+            }
+            break :blk true;
+        },
+        .e_nominal,
+        .e_nominal_external,
+        .e_lookup_local,
+        .e_lookup_external,
+        .e_deferred_import_ref,
+        .e_lookup_associated_local,
+        .e_lookup_associated,
+        .e_lookup_associated_resolved,
+        .e_lookup_required,
+        .e_match,
+        .e_if,
+        .e_block,
+        .e_closure,
+        .e_lambda,
+        .e_binop,
+        .e_unary_minus,
+        .e_field_access,
+        .e_method_call,
+        .e_structural_eq,
+        .e_structural_hash,
+        .e_type_method_call,
+        .e_tuple_access,
+        .e_crash,
+        .e_dbg,
+        .e_expect_err,
+        .e_expect,
+        .e_ellipsis,
+        .e_anno_only,
+        .e_derived_method,
+        .e_return,
+        .e_break,
+        .e_for,
+        .e_hosted_lambda,
+        .e_run_low_level,
+        .e_runtime_error,
+        .e_call,
+        .e_interpolation,
+        .e_dispatch_call,
+        .e_method_eq,
+        .e_type_dispatch_call,
+        => false,
+    };
 }
 
 /// Retrieves an expression as written in source, reading through a runtime
@@ -1806,38 +2277,41 @@ pub fn getSourceExpr(store: *const NodeStore, expr: CIR.Expr.Idx) CIR.Expr {
 }
 
 fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Expr {
-    const payload = node.getPayload();
-
     const tag = narrowNodeTag(ExprNodeTag, node.tag) orelse
         base.invariant("unreachable, node is not an expression tag: {}", .{node.tag});
+    return decodeNode(ExprNodes, exprVariant, store, node_idx, tag, node.payload);
+}
+
+/// The fields of the variant a node tagged `tag` decodes to.
+inline fn exprVariant(store: *const NodeStore, node_idx: Node.Idx, comptime tag: ExprNodes.NarrowTag, payload: Node.Payload) ExprNodes.Variant(tag) {
     switch (tag) {
         .expr_external_lookup => {
             const p = payload.expr_external_lookup;
             // Handle external lookups
-            return CIR.Expr{ .e_lookup_external = .{
+            return .{
                 .module_idx = @fromBackingInt(@intCast(p.module_idx)),
                 .target_node_idx = @intCast(p.target_node_idx),
                 .ident_idx = @bitCast(p.ident_idx),
                 .region = store.getRegionAt(node_idx),
-            } };
+            };
         },
         .expr_deferred_import_ref => {
             const p = payload.expr_deferred_import_ref;
-            return CIR.Expr{ .e_deferred_import_ref = .{
+            return .{
                 .ref = @fromBackingInt(@intCast(p.ref)),
                 .backing = null,
-            } };
+            };
         },
         .expr_deferred_nominal_external => {
             const p = payload.expr_deferred_nominal_external;
             const backing = store.span2_data.items()[p.backing_span2_idx];
-            return CIR.Expr{ .e_deferred_import_ref = .{
+            return .{
                 .ref = @fromBackingInt(@intCast(p.ref)),
                 .backing = .{
                     .expr = @fromBackingInt(@intCast(backing.start)),
                     .ty = @fromBackingInt(@intCast(backing.len)),
                 },
-            } };
+            };
         },
         .expr_num => {
             const p = payload.expr_num;
@@ -1845,11 +2319,9 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             const val_kind: CIR.IntValue.IntKind = @fromBackingInt(@intCast(p.val_kind));
             const value = store.int128_values.items()[p.int128_idx];
 
-            return CIR.Expr{
-                .e_num = .{
-                    .value = .{ .bytes = @bitCast(value), .kind = val_kind },
-                    .kind = kind,
-                },
+            return .{
+                .value = .{ .bytes = @bitCast(value), .kind = val_kind },
+                .kind = kind,
             };
         },
         .expr_call => {
@@ -1857,36 +2329,32 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             // Retrieve args span from span2_data
             const args_span = store.span2_data.items()[p.args_span2_idx];
 
-            return CIR.Expr{
-                .e_call = .{
-                    .func = @fromBackingInt(@intCast(p.func)),
-                    .args = .{ .span = .{ .start = args_span.start, .len = args_span.len } },
-                    .called_via = @fromBackingInt(@intCast(p.called_via)),
-                    .constraint_fn_var = if (p.constraint_fn_var_plus_one == 0)
-                        null
-                    else
-                        @fromBackingInt(@intCast(p.constraint_fn_var_plus_one - 1)),
-                },
+            return .{
+                .func = @fromBackingInt(@intCast(p.func)),
+                .args = .{ .span = .{ .start = args_span.start, .len = args_span.len } },
+                .called_via = @fromBackingInt(@intCast(p.called_via)),
+                .constraint_fn_var = if (p.constraint_fn_var.get()) |constraint_fn_var|
+                    @fromBackingInt(@intCast(constraint_fn_var))
+                else
+                    null,
             };
         },
         .expr_frac_f64 => {
             const p = payload.expr_frac_f64;
             const raw: [2]u32 = .{ p.value_lo, p.value_hi };
 
-            return CIR.Expr{ .e_frac_f64 = .{
+            return .{
                 .value = @bitCast(raw),
                 .has_suffix = p.has_suffix,
-            } };
+            };
         },
         .expr_dec => {
             const p = payload.expr_dec;
             const value = store.int128_values.items()[p.int128_idx];
 
-            return CIR.Expr{
-                .e_dec = .{
-                    .value = RocDec{ .num = value },
-                    .has_suffix = p.has_suffix,
-                },
+            return .{
+                .value = RocDec{ .num = value },
+                .has_suffix = p.has_suffix,
             };
         },
         .expr_dec_small => {
@@ -1895,66 +2363,58 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             const numerator = @as(i16, @intCast(@as(i32, @bitCast(p.numerator))));
             const denominator_power_of_ten = @as(u8, @truncate(p.denom_power));
 
-            return CIR.Expr{
-                .e_dec_small = .{
-                    .value = .{
-                        .numerator = numerator,
-                        .denominator_power_of_ten = denominator_power_of_ten,
-                    },
-                    .has_suffix = p.has_suffix,
+            return .{
+                .value = .{
+                    .numerator = numerator,
+                    .denominator_power_of_ten = denominator_power_of_ten,
                 },
+                .has_suffix = p.has_suffix,
             };
         },
         .expr_typed_int => {
             const p = payload.expr_typed_int;
             const value = store.int128_values.items()[p.int128_idx];
-            return CIR.Expr{
-                .e_typed_int = .{
-                    .value = .{
-                        .bytes = @bitCast(value),
-                        .kind = @fromBackingInt(@intCast(p.val_kind)),
-                    },
-                    .type_name = @bitCast(p.type_name),
+            return .{
+                .value = .{
+                    .bytes = @bitCast(value),
+                    .kind = @fromBackingInt(@intCast(p.val_kind)),
                 },
+                .type_name = @bitCast(p.type_name),
             };
         },
         .expr_typed_frac => {
             const p = payload.expr_typed_frac;
             const value = store.int128_values.items()[p.int128_idx];
-            return CIR.Expr{
-                .e_typed_frac = .{
-                    .value = .{
-                        .bytes = @bitCast(value),
-                        .kind = @fromBackingInt(@intCast(p.val_kind)),
-                    },
-                    .type_name = @bitCast(p.type_name),
+            return .{
+                .value = .{
+                    .bytes = @bitCast(value),
+                    .kind = @fromBackingInt(@intCast(p.val_kind)),
                 },
+                .type_name = @bitCast(p.type_name),
             };
         },
         .expr_string_segment => {
             const p = payload.expr_string_segment;
-            return CIR.Expr.initStrSegment(@fromBackingInt(@intCast(p.segment_idx)));
+            return .{ .literal = @fromBackingInt(@intCast(p.segment_idx)) };
         },
         .expr_bytes_literal => {
             const p = payload.expr_string_segment;
-            return .{ .e_bytes_literal = .{ .literal = @fromBackingInt(@intCast(p.segment_idx)) } };
+            return .{ .literal = @fromBackingInt(@intCast(p.segment_idx)) };
         },
         .expr_string => {
             const p = payload.expr_string;
-            return CIR.Expr.initStr(DataSpan.init(p.segments_start, p.segments_len).as(CIR.Expr.Span));
+            return .{ .span = DataSpan.init(p.segments_start, p.segments_len).as(CIR.Expr.Span) };
         },
         .expr_nominal_external => {
             const p = payload.expr_nominal_external;
             // Retrieve backing data from span2_data
             const backing = store.span2_data.items()[p.backing_span2_idx];
 
-            return CIR.Expr{
-                .e_nominal_external = .{
-                    .module = decodeNominalExternalModule(p.module_kind, p.module_idx),
-                    .target_node_idx = @intCast(p.target_node_idx),
-                    .backing_expr = @fromBackingInt(@intCast(backing.start)),
-                    .backing_type = @fromBackingInt(@intCast(backing.len)),
-                },
+            return .{
+                .module = decodeNominalExternalModule(p.module_kind, p.module_idx),
+                .target_node_idx = @intCast(p.target_node_idx),
+                .backing_expr = @fromBackingInt(@intCast(backing.start)),
+                .backing_type = @fromBackingInt(@intCast(backing.len)),
             };
         },
         .expr_closure => {
@@ -1962,27 +2422,23 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             // Retrieve closure data from closure_data list
             const cd = store.closure_data.items()[p.closure_data_idx];
 
-            return CIR.Expr{
-                .e_closure = .{
-                    .lambda_idx = @fromBackingInt(@intCast(cd.lambda_idx)),
-                    .captures = .{ .span = .{ .start = cd.captures_start, .len = cd.captures_len } },
-                    .tag_name = @bitCast(cd.tag_name),
-                },
+            return .{
+                .lambda_idx = @fromBackingInt(@intCast(cd.lambda_idx)),
+                .captures = .{ .span = .{ .start = cd.captures_start, .len = cd.captures_len } },
+                .tag_name = @bitCast(cd.tag_name),
             };
         },
         .expr_record => {
             const p = payload.expr_record;
             // Retrieve fields span and ext from span_with_node_data
             const fields_ext = store.span_with_node_data.items()[p.fields_ext_idx];
-            const ext = if (fields_ext.node == 0) null else @as(CIR.Expr.Idx, @fromBackingInt(@intCast(fields_ext.node)));
+            const ext = @as(collections.ZeroSentinelId(CIR.Expr.Idx), @fromBackingInt(fields_ext.node)).get();
             const unsets = store.span2_data.items()[p.unsets_span2_idx];
 
-            return CIR.Expr{
-                .e_record = .{
-                    .fields = .{ .span = .{ .start = fields_ext.start, .len = fields_ext.len } },
-                    .unsets = .{ .span = .{ .start = unsets.start, .len = unsets.len } },
-                    .ext = ext,
-                },
+            return .{
+                .fields = .{ .span = .{ .start = fields_ext.start, .len = fields_ext.len } },
+                .unsets = .{ .span = .{ .start = unsets.start, .len = unsets.len } },
+                .ext = ext,
             };
         },
         .expr_match => {
@@ -1990,14 +2446,12 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             // Retrieve match data from match_data list
             const md = store.match_data.items()[p.match_data_idx];
 
-            return CIR.Expr{
-                .e_match = CIR.Expr.Match{
-                    .cond = @fromBackingInt(@intCast(md.cond)),
-                    .branches = .{ .span = .{ .start = md.branches_start, .len = md.branches_len } },
-                    .exhaustive = @fromBackingInt(@intCast(md.exhaustive)),
-                    .is_try_suffix = md.is_try_suffix != 0,
-                    .skip_exhaustiveness = md.skip_exhaustiveness != 0,
-                },
+            return CIR.Expr.Match{
+                .cond = @fromBackingInt(@intCast(md.cond)),
+                .branches = .{ .span = .{ .start = md.branches_start, .len = md.branches_len } },
+                .exhaustive = @fromBackingInt(@intCast(md.exhaustive)),
+                .is_try_suffix = md.is_try_suffix != 0,
+                .skip_exhaustiveness = md.skip_exhaustiveness != 0,
             };
         },
         .expr_zero_argument_tag => {
@@ -2005,77 +2459,75 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
             // Retrieve zero-arg tag data from zero_arg_tag_data list
             const zat = store.zero_arg_tag_data.items()[p.zero_arg_tag_idx];
 
-            return CIR.Expr{
-                .e_zero_argument_tag = .{
-                    .closure_name = @bitCast(zat.closure_name),
-                    .variant_var = @fromBackingInt(@intCast(zat.variant_var)),
-                    .ext_var = @fromBackingInt(@intCast(zat.ext_var)),
-                    .name = @bitCast(zat.name),
-                },
+            return .{
+                .closure_name = @bitCast(zat.closure_name),
+                .variant_var = @fromBackingInt(@intCast(zat.variant_var)),
+                .ext_var = @fromBackingInt(@intCast(zat.ext_var)),
+                .name = @bitCast(zat.name),
             };
         },
         .expr_hosted_lambda => {
             const p = payload.expr_hosted_lambda;
             const args_span = store.span2_data.items()[p.args_span2_idx];
 
-            return CIR.Expr{ .e_hosted_lambda = .{
+            return .{
                 .symbol_name = @bitCast(p.symbol_name),
                 .args = .{ .span = .{ .start = args_span.start, .len = args_span.len } },
-            } };
+            };
         },
         .expr_run_low_level => {
             const p = payload.expr_run_low_level;
             const args_span = store.span2_data.items()[p.args_span2_idx];
 
-            return CIR.Expr{ .e_run_low_level = .{
+            return .{
                 .op = @fromBackingInt(@intCast(p.op)),
                 .args = .{ .span = .{ .start = args_span.start, .len = args_span.len } },
-            } };
+            };
         },
         .expr_if_then_else => {
             const p = payload.expr_if_then_else;
             const if_data = store.if_data.items()[p.branches_else_idx];
 
-            return CIR.Expr{ .e_if = .{
+            return .{
                 .branches = .{ .span = .{ .start = if_data.branches_start, .len = if_data.branches_len } },
                 .final_else = @fromBackingInt(if_data.final_else),
                 .origin = @fromBackingInt(if_data.origin),
-            } };
+            };
         },
         .expr_field_access => {
             const p = payload.expr_field_access;
-            return CIR.Expr{ .e_field_access = .{
+            return .{
                 .receiver = @fromBackingInt(@intCast(p.receiver)),
                 .segments = .{
                     .start = @fromBackingInt(@intCast(p.segments_start)),
                     .len = p.segments_len,
                 },
-            } };
+            };
         },
         .expr_method_call => {
             const p = payload.expr_method_call;
-            return CIR.Expr{ .e_method_call = .{
+            return .{
                 .receiver = @fromBackingInt(@intCast(p.receiver)),
                 .method_name = @bitCast(p.method_name),
                 .method_name_region = store.getMethodNameRegion(p.method_call_data_idx),
                 .args = store.getMethodCallArgs(p.method_call_data_idx),
-            } };
+            };
         },
         .expr_dispatch_call => {
             const p = payload.expr_dispatch_call;
-            return CIR.Expr{ .e_dispatch_call = .{
+            return .{
                 .receiver = @fromBackingInt(@intCast(p.receiver)),
                 .method_name = @bitCast(p.method_name),
                 .method_name_region = store.getMethodNameRegion(p.method_call_data_idx),
                 .args = store.getMethodCallArgs(p.method_call_data_idx),
                 .constraint_fn_var = @fromBackingInt(@intCast(p.constraint_fn_var)),
                 .surface_origin = store.getMethodCallSurfaceOrigin(p.method_call_data_idx),
-            } };
+            };
         },
         .expr_interpolation => {
             const p = payload.expr_interpolation;
             const data = store.interpolation_data.items()[p.interpolation_data_idx];
-            return CIR.Expr{ .e_interpolation = .{
+            return .{
                 .first = @fromBackingInt(@intCast(p.first)),
                 .parts = .{ .span = .{
                     .start = data.parts_start,
@@ -2085,37 +2537,28 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
                     .start = .{ .offset = data.method_region_start },
                     .end = .{ .offset = data.method_region_end },
                 },
-                .constraint_fn_var = if (data.constraint_fn_var_plus_one == 0)
-                    null
-                else
-                    @fromBackingInt(data.constraint_fn_var_plus_one - 1),
-                .assembler_fn_var = if (data.assembler_fn_var_plus_one == 0)
-                    null
-                else
-                    @fromBackingInt(data.assembler_fn_var_plus_one - 1),
-                .dispatcher_var = if (data.dispatcher_var_plus_one == 0)
-                    null
-                else
-                    @fromBackingInt(@intCast(data.dispatcher_var_plus_one - 1)),
-                .item_var = if (data.item_var_plus_one == 0) null else @fromBackingInt(data.item_var_plus_one - 1),
-                .iterator_var = if (data.iterator_var_plus_one == 0) null else @fromBackingInt(data.iterator_var_plus_one - 1),
-                .seed_list_var = if (data.seed_list_var_plus_one == 0) null else @fromBackingInt(data.seed_list_var_plus_one - 1),
-                .iter_fn_var = if (data.iter_fn_var_plus_one == 0) null else @fromBackingInt(data.iter_fn_var_plus_one - 1),
-                .append_fn_var = if (data.append_fn_var_plus_one == 0) null else @fromBackingInt(data.append_fn_var_plus_one - 1),
-            } };
+                .constraint_fn_var = data.constraint_fn_var.get(),
+                .assembler_fn_var = data.assembler_fn_var.get(),
+                .dispatcher_var = data.dispatcher_var.get(),
+                .item_var = data.item_var.get(),
+                .iterator_var = data.iterator_var.get(),
+                .seed_list_var = data.seed_list_var.get(),
+                .iter_fn_var = data.iter_fn_var.get(),
+                .append_fn_var = data.append_fn_var.get(),
+            };
         },
         .expr_type_method_call => {
             const p = payload.expr_type_method_call;
-            return CIR.Expr{ .e_type_method_call = .{
+            return .{
                 .type_dispatch_stmt = @fromBackingInt(@intCast(p.type_dispatch_stmt)),
                 .method_name = @bitCast(p.method_name),
                 .method_name_region = store.getMethodNameRegion(p.method_call_data_idx),
                 .args = store.getMethodCallArgs(p.method_call_data_idx),
-            } };
+            };
         },
         .expr_type_dispatch_call, .expr_type_dispatch_call_dispatcher => {
             const p = payload.expr_type_dispatch_call;
-            return CIR.Expr{ .e_type_dispatch_call = .{
+            return .{
                 .owner = if (tag == .expr_type_dispatch_call)
                     .{ .statement = @fromBackingInt(@intCast(p.owner)) }
                 else
@@ -2124,7 +2567,7 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
                 .method_name_region = store.getMethodNameRegion(p.method_call_data_idx),
                 .args = store.getMethodCallArgs(p.method_call_data_idx),
                 .constraint_fn_var = @fromBackingInt(@intCast(p.constraint_fn_var)),
-            } };
+            };
         },
         inline .expr_var,
         .expr_associated_lookup_local,
@@ -2159,7 +2602,7 @@ fn exprFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Exp
         .expr_structural_hash,
         .expr_method_eq,
         .malformed,
-        => |node_tag| return copiedValue(CIR.Expr, &copied_expr_shapes, node_tag, payload),
+        => |node_tag| return copiedVariant(ExprNodes, node_tag, payload),
     }
 }
 
@@ -2221,10 +2664,11 @@ pub fn resolveDeferredExprToStringSegment(
     store: *NodeStore,
     expr_idx: CIR.Expr.Idx,
     literal: base.StringLiteral.Idx,
+    dependency: u32,
 ) void {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr_idx)));
     var node = Node.init(.expr_string_segment);
-    node.setPayload(.{ .expr_string_segment = .{ .segment_idx = @backingInt(literal) } });
+    node.setPayload(.{ .expr_string_segment = .{ .segment_idx = @backingInt(literal), .file_dependency = .some(dependency) } });
     store.nodes.set(node_idx, node);
 }
 
@@ -2233,10 +2677,11 @@ pub fn resolveDeferredExprToBytesLiteral(
     store: *NodeStore,
     expr_idx: CIR.Expr.Idx,
     literal: base.StringLiteral.Idx,
+    dependency: u32,
 ) void {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(expr_idx)));
     var node = Node.init(.expr_bytes_literal);
-    node.setPayload(.{ .expr_string_segment = .{ .segment_idx = @backingInt(literal) } });
+    node.setPayload(.{ .expr_string_segment = .{ .segment_idx = @backingInt(literal), .file_dependency = .some(dependency) } });
     store.nodes.set(node_idx, node);
 }
 
@@ -2544,6 +2989,43 @@ pub fn replaceExprWithStructuralHash(
     store.nodes.set(node_idx, node);
 }
 
+/// Hand every type variable checking recorded in this store to `visitor`
+/// (`types.Store.canonicalizeAndSeal`): the checker relations of call,
+/// dispatch and method-equality nodes, including nodes a runtime error
+/// replaced, and the literal and interpolation side tables.
+pub fn visitSealHolders(store: *NodeStore, visitor: anytype) void {
+    visitNodeSealHolders(store.nodes.field(.tag), store.nodes.field(.payload), visitor);
+    visitNodeSealHolders(store.replaced_source_nodes.field(.tag), store.replaced_source_nodes.field(.payload), visitor);
+    for (store.literal_dispatch_plans.items()) |*plan| {
+        visitor.rawVar(&plan.target_var);
+        visitor.optionalVar(&plan.fn_var);
+    }
+    for (store.literal_pattern_contexts.items()) |*context| visitor.optionalVar(&context.equality_fn_var);
+    for (store.interpolation_data.items()) |*data| {
+        inline for (.{ "constraint_fn_var", "assembler_fn_var", "dispatcher_var", "item_var", "iterator_var", "seed_list_var", "iter_fn_var", "append_fn_var" }) |name| {
+            visitor.optionalVar(&@field(data, name));
+        }
+    }
+}
+
+fn visitNodeSealHolders(tags: []const Node.Tag, payloads: []Node.Payload, visitor: anytype) void {
+    // Only these five of the many node tags hold a variable.
+    for (tags, payloads) |tag, *payload| {
+        if (tag == .expr_call) {
+            visitor.optionalRawVar(&payload.expr_call.constraint_fn_var);
+        } else if (tag == .expr_dispatch_call) {
+            visitor.rawVar(&payload.expr_dispatch_call.constraint_fn_var);
+        } else if (tag == .expr_method_eq) {
+            visitor.rawVar(&payload.expr_method_eq.constraint_fn_var);
+        } else if (tag == .expr_type_dispatch_call) {
+            visitor.rawVar(&payload.expr_type_dispatch_call.constraint_fn_var);
+        } else if (tag == .expr_type_dispatch_call_dispatcher) {
+            visitor.rawVar(&payload.expr_type_dispatch_call.owner);
+            visitor.rawVar(&payload.expr_type_dispatch_call.constraint_fn_var);
+        }
+    }
+}
+
 /// Replaces an existing expression with a call node carrying its checker relation.
 pub fn replaceExprWithCallConstraint(
     store: *NodeStore,
@@ -2564,7 +3046,7 @@ pub fn replaceExprWithCallConstraint(
         .func = @backingInt(func),
         .args_span2_idx = args_span2_idx,
         .called_via = @backingInt(called_via),
-        .constraint_fn_var_plus_one = @backingInt(constraint_fn_var) + 1,
+        .constraint_fn_var = .some(@backingInt(constraint_fn_var)),
     } });
     store.nodes.set(node_idx, node);
 }
@@ -2682,14 +3164,14 @@ pub fn replaceExprWithInterpolationConstraint(
         .parts_len = parts.span.len,
         .method_region_start = method_name_region.start.offset,
         .method_region_end = method_name_region.end.offset,
-        .constraint_fn_var_plus_one = @backingInt(constraint_fn_var) + 1,
-        .assembler_fn_var_plus_one = @backingInt(assembler_fn_var) + 1,
-        .dispatcher_var_plus_one = @backingInt(dispatcher_var) + 1,
-        .item_var_plus_one = @backingInt(iterator.item_var) + 1,
-        .iterator_var_plus_one = @backingInt(iterator.iterator_var) + 1,
-        .seed_list_var_plus_one = @backingInt(iterator.seed_list_var) + 1,
-        .iter_fn_var_plus_one = @backingInt(iterator.iter_fn_var) + 1,
-        .append_fn_var_plus_one = @backingInt(iterator.append_fn_var) + 1,
+        .constraint_fn_var = .some(constraint_fn_var),
+        .assembler_fn_var = .some(assembler_fn_var),
+        .dispatcher_var = .some(dispatcher_var),
+        .item_var = .some(iterator.item_var),
+        .iterator_var = .some(iterator.iterator_var),
+        .seed_list_var = .some(iterator.seed_list_var),
+        .iter_fn_var = .some(iterator.iter_fn_var),
+        .append_fn_var = .some(iterator.append_fn_var),
     });
     var node = Node.init(.expr_interpolation);
     node.setPayload(.{ .expr_interpolation = .{
@@ -2797,14 +3279,14 @@ fn replaceSourceNodeWithRuntimeError(
     evaluated: CIR.Expr.Span,
 ) Allocator.Error!void {
     const replaced = store.nodes.get(node_idx);
-    const source_node_plus_one: u32 = if (replaced.tag == .malformed)
-        replaced.getPayload().malformed.source_node_plus_one
+    const source_node: collections.OptionalU32 = if (replaced.tag == .malformed)
+        replaced.getPayload().malformed.source_node
     else
-        @backingInt(try store.replaced_source_nodes.append(store.gpa, replaced)) + 1;
+        .some(@backingInt(try store.replaced_source_nodes.append(store.gpa, replaced)));
     var node = Node.init(.malformed);
     node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
-        .source_node_plus_one = source_node_plus_one,
+        .source_node = source_node,
         .evaluated_start = evaluated.span.start,
         .evaluated_len = evaluated.span.len,
     } });
@@ -2840,11 +3322,11 @@ pub fn settleDeferredPatternAsRuntimeError(
     std.debug.assert(store.nodes.get(node_idx).tag == .pattern_deferred_import_ref);
     const backing_pattern = store.getPattern(pattern_idx).deferred_import_ref.backing_pattern;
     const backing_node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(backing_pattern))));
-    const source_node_plus_one = @backingInt(try store.replaced_source_nodes.append(store.gpa, backing_node)) + 1;
+    const source_node: collections.OptionalU32 = .some(@backingInt(try store.replaced_source_nodes.append(store.gpa, backing_node)));
     var node = Node.init(.malformed);
     node.setPayload(.{ .malformed = .{
         .diagnostic = @backingInt(diagnostic_idx),
-        .source_node_plus_one = source_node_plus_one,
+        .source_node = source_node,
     } });
     store.nodes.set(node_idx, node);
 }
@@ -2854,9 +3336,8 @@ pub fn settleDeferredPatternAsRuntimeError(
 pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     const node = store.nodes.get(node_idx);
     if (node.tag != .malformed) return node;
-    const source_node_plus_one = node.getPayload().malformed.source_node_plus_one;
-    if (source_node_plus_one == 0) return node;
-    return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node_plus_one - 1)));
+    const source_node = node.getPayload().malformed.source_node.get() orelse return node;
+    return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
 }
 
 /// Updates the body of an e_lambda expression.
@@ -2892,7 +3373,7 @@ pub fn getMatchBranch(store: *const NodeStore, branch: CIR.Expr.Match.Branch.Idx
     return CIR.Expr.Match.Branch{
         .patterns = .{ .span = .{ .start = mbd.patterns_start, .len = mbd.patterns_len } },
         .value = @fromBackingInt(@intCast(mbd.value)),
-        .guard = if (mbd.guard == 0) null else @fromBackingInt(@intCast(mbd.guard)),
+        .guard = @as(collections.ZeroSentinelId(CIR.Expr.Idx), @fromBackingInt(mbd.guard)).get(),
         .redundant = @fromBackingInt(@intCast(mbd.redundant)),
     };
 }
@@ -2956,59 +3437,53 @@ pub fn getWhereClause(store: *const NodeStore, whereClause: CIR.WhereClause.Idx)
 }
 
 /// Returns true if the given node tag represents a pattern node.
-fn isPatternTag(tag: Node.Tag) bool {
-    return narrowNodeTag(PatternNodeTag, tag) != null;
-}
-
 /// Retrieves a pattern from the store.
 pub fn getPattern(store: *const NodeStore, pattern_idx: CIR.Pattern.Idx) CIR.Pattern {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(pattern_idx)));
-    return @call(.always_inline, patternFromNode, .{ store, store.nodes.get(node_idx) });
+    return @call(.always_inline, patternFromNode, .{ store, node_idx, store.nodes.get(node_idx) });
 }
 
 /// Retrieves a pattern as written in source, reading through a runtime error
 /// put in its place.
 pub fn getSourcePattern(store: *const NodeStore, pattern_idx: CIR.Pattern.Idx) CIR.Pattern {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(pattern_idx)));
-    return store.patternFromNode(store.sourceNode(node_idx));
+    return store.patternFromNode(node_idx, store.sourceNode(node_idx));
 }
 
-fn patternFromNode(store: *const NodeStore, node: Node) CIR.Pattern {
+fn patternFromNode(store: *const NodeStore, node_idx: Node.Idx, node: Node) CIR.Pattern {
     // Safety check: Handle cross-module node index issues where a pattern index
     // might point to a non-pattern node (e.g., type_header from another module)
-    if (!isPatternTag(node.tag)) {
+    const tag = narrowNodeTag(PatternNodeTag, node.tag) orelse {
         // Return a placeholder pattern to avoid crash
         // This indicates a bug in cross-module canonicalization
         return CIR.Pattern{ .underscore = {} };
-    }
+    };
+    return decodeNode(PatternNodes, patternVariant, store, node_idx, tag, node.payload);
+}
 
-    const payload = node.getPayload();
-
-    const tag = narrowNodeTag(PatternNodeTag, node.tag) orelse
-        base.invariant("unreachable, node is not a pattern tag: {}", .{node.tag});
+/// The fields of the variant a node tagged `tag` decodes to.
+inline fn patternVariant(store: *const NodeStore, _: Node.Idx, comptime tag: PatternNodes.NarrowTag, payload: Node.Payload) PatternNodes.Variant(tag) {
     switch (tag) {
         .pattern_nominal_external => {
             const p = payload.pattern_nominal_external;
             // Retrieve backing data from span2_data
             const backing = store.span2_data.items()[p.backing_span2_idx];
 
-            return CIR.Pattern{
-                .nominal_external = .{
-                    .module = decodeNominalExternalModule(p.module_kind, p.module_idx),
-                    .target_node_idx = @intCast(p.target_node_idx),
-                    .backing_pattern = @fromBackingInt(@intCast(backing.start)),
-                    .backing_type = @fromBackingInt(@intCast(backing.len)),
-                },
+            return .{
+                .module = decodeNominalExternalModule(p.module_kind, p.module_idx),
+                .target_node_idx = @intCast(p.target_node_idx),
+                .backing_pattern = @fromBackingInt(@intCast(backing.start)),
+                .backing_type = @fromBackingInt(@intCast(backing.len)),
             };
         },
         .pattern_deferred_import_ref => {
             const p = payload.pattern_deferred_import_ref;
             const backing = store.span2_data.items()[p.backing_span2_idx];
-            return CIR.Pattern{ .deferred_import_ref = .{
+            return .{
                 .ref = @fromBackingInt(@intCast(p.ref)),
                 .backing_pattern = @fromBackingInt(@intCast(backing.start)),
                 .backing_type = @fromBackingInt(@intCast(backing.len)),
-            } };
+            };
         },
         .pattern_list => {
             const p = payload.pattern_list;
@@ -3025,41 +3500,33 @@ fn patternFromNode(store: *const NodeStore, node: Node) CIR.Pattern {
                 });
             } else null;
 
-            return CIR.Pattern{
-                .list = .{
-                    .patterns = DataSpan.init(list_data.patterns_start, list_data.patterns_len).as(CIR.Pattern.Span),
-                    .rest_info = rest_info,
-                },
+            return .{
+                .patterns = DataSpan.init(list_data.patterns_start, list_data.patterns_len).as(CIR.Pattern.Span),
+                .rest_info = rest_info,
             };
         },
         .pattern_num_literal => {
             const p = payload.pattern_num_literal;
             const value = store.int128_values.items()[p.int128_idx];
 
-            return CIR.Pattern{
-                .num_literal = .{
-                    .value = .{ .bytes = @bitCast(value), .kind = @fromBackingInt(@intCast(p.value_kind)) },
-                    .kind = @fromBackingInt(@intCast(p.kind)),
-                },
+            return .{
+                .value = .{ .bytes = @bitCast(value), .kind = @fromBackingInt(@intCast(p.value_kind)) },
+                .kind = @fromBackingInt(@intCast(p.kind)),
             };
         },
         .pattern_f64_literal => {
             const p = payload.pattern_frac_f64;
             const raw: u64 = (@as(u64, p.value_hi) << 32) | @as(u64, p.value_lo);
 
-            return CIR.Pattern{
-                .frac_f64_literal = .{ .value = @bitCast(raw) },
-            };
+            return .{ .value = @bitCast(raw) };
         },
         .pattern_dec_literal => {
             const p = payload.pattern_dec_literal;
             const value = store.int128_values.items()[p.int128_idx];
 
-            return CIR.Pattern{
-                .dec_literal = .{
-                    .value = RocDec{ .num = value },
-                    .has_suffix = p.has_suffix,
-                },
+            return .{
+                .value = RocDec{ .num = value },
+                .has_suffix = p.has_suffix,
             };
         },
         .pattern_small_dec_literal => {
@@ -3068,24 +3535,22 @@ fn patternFromNode(store: *const NodeStore, node: Node) CIR.Pattern {
             const numerator: i16 = @intCast(@as(i32, @bitCast(p.numerator)));
             const denominator_power_of_ten: u8 = @intCast(p.denominator_power & 0xFF);
 
-            return CIR.Pattern{
-                .small_dec_literal = .{
-                    .value = .{
-                        .numerator = numerator,
-                        .denominator_power_of_ten = denominator_power_of_ten,
-                    },
-                    .has_suffix = p.has_suffix,
+            return .{
+                .value = .{
+                    .numerator = numerator,
+                    .denominator_power_of_ten = denominator_power_of_ten,
                 },
+                .has_suffix = p.has_suffix,
             };
         },
         .pattern_str_interpolation => {
             const p = payload.pattern_str_interpolation;
             const data = store.pattern_str_interpolation_data.items()[p.data_idx];
-            return CIR.Pattern{ .str_interpolation = .{
+            return .{
                 .prefix = @fromBackingInt(@intCast(data.prefix)),
                 .steps = .{ .span = .{ .start = data.steps_start, .len = data.steps_len } },
                 .end = @fromBackingInt(@intCast(data.end)),
-            } };
+            };
         },
         inline .pattern_identifier,
         .pattern_var_identifier,
@@ -3099,7 +3564,7 @@ fn patternFromNode(store: *const NodeStore, node: Node) CIR.Pattern {
         .pattern_str_literal,
         .pattern_underscore,
         .malformed,
-        => |node_tag| return copiedValue(CIR.Pattern, &copied_pattern_shapes, node_tag, payload),
+        => |node_tag| return copiedVariant(PatternNodes, node_tag, payload),
     }
 }
 
@@ -3107,10 +3572,13 @@ fn patternFromNode(store: *const NodeStore, node: Node) CIR.Pattern {
 pub fn getTypeAnno(store: *const NodeStore, typeAnno: CIR.TypeAnno.Idx) CIR.TypeAnno {
     const node_idx: Node.Idx = @fromBackingInt(@intCast(@backingInt(typeAnno)));
     const node = store.nodes.get(node_idx);
-    const payload = node.getPayload();
-
     const tag = narrowNodeTag(TypeAnnoNodeTag, node.tag) orelse
         base.invariant("unreachable, node is not a type annotation tag: {}", .{node.tag});
+    return decodeNode(TypeAnnoNodes, typeAnnoVariant, store, node_idx, tag, node.payload);
+}
+
+/// The fields of the variant a node tagged `tag` decodes to.
+inline fn typeAnnoVariant(store: *const NodeStore, _: Node.Idx, comptime tag: TypeAnnoNodes.NarrowTag, payload: Node.Payload) TypeAnnoNodes.Variant(tag) {
     switch (tag) {
         .ty_apply => {
             const p = payload.ty_apply;
@@ -3133,11 +3601,11 @@ pub fn getTypeAnno(store: *const NodeStore, typeAnno: CIR.TypeAnno.Idx) CIR.Type
                 } },
             };
 
-            return CIR.TypeAnno{ .apply = .{
+            return .{
                 .name = @bitCast(p.name),
                 .base = type_base,
                 .args = .{ .span = .{ .start = p.args_start, .len = apply_data.args_len } },
-            } };
+            };
         },
         .ty_lookup => {
             const p = payload.ty_lookup;
@@ -3160,25 +3628,25 @@ pub fn getTypeAnno(store: *const NodeStore, typeAnno: CIR.TypeAnno.Idx) CIR.Type
                 } },
             };
 
-            return CIR.TypeAnno{ .lookup = .{
+            return .{
                 .name = @bitCast(p.name),
                 .base = type_base,
-            } };
+            };
         },
         .ty_fn => {
             const p = payload.ty_fn;
             const fn_info = store.span2_data.items()[p.fn_info_span2_idx];
-            return CIR.TypeAnno{ .@"fn" = .{
+            return .{
                 .args = .{ .span = .{ .start = p.args_start, .len = p.args_len } },
                 .ret = @fromBackingInt(@intCast(fn_info.len)),
                 .effectful = fn_info.start != 0,
-            } };
+            };
         },
         .malformed => {
             const p = payload.malformed;
-            return CIR.TypeAnno{ .malformed = .{
+            return .{
                 .diagnostic = @fromBackingInt(@intCast(p.diagnostic)),
-            } };
+            };
         },
         inline .ty_rigid_var,
         .ty_rigid_var_lookup,
@@ -3189,7 +3657,7 @@ pub fn getTypeAnno(store: *const NodeStore, typeAnno: CIR.TypeAnno.Idx) CIR.Type
         .ty_record,
         .ty_parens,
         .ty_malformed,
-        => |node_tag| return copiedValue(CIR.TypeAnno, &copied_type_anno_shapes, node_tag, payload),
+        => |node_tag| return copiedVariant(TypeAnnoNodes, node_tag, payload),
     }
 }
 
@@ -3418,15 +3886,15 @@ fn makeStatementNode(store: *NodeStore, statement: CIR.Statement) Allocator.Erro
         .s_type_anno => |s| {
             node.tag = .statement_type_anno;
 
-            const where_span2_idx_plus_one: u32 = if (s.where) |where_clause|
-                (try store.storeWhereClauseSpan(where_clause)) + 1
+            const where_span2_idx: collections.OptionalU32 = if (s.where) |where_clause|
+                .some(try store.storeWhereClauseSpan(where_clause))
             else
-                0;
+                .none;
 
             node.setPayload(.{ .statement_type_anno = .{
                 .anno = @backingInt(s.anno),
                 .name = @bitCast(s.name),
-                .where_span2_idx_plus_one = where_span2_idx_plus_one,
+                .where_span2_idx = where_span2_idx,
             } });
         },
         inline .s_reassign,
@@ -3613,14 +4081,14 @@ pub fn addExpr(store: *NodeStore, expr: CIR.Expr, region: base.Region) Allocator
                 .parts_len = e.parts.span.len,
                 .method_region_start = e.method_name_region.start.offset,
                 .method_region_end = e.method_name_region.end.offset,
-                .constraint_fn_var_plus_one = if (e.constraint_fn_var) |var_| @backingInt(var_) + 1 else 0,
-                .assembler_fn_var_plus_one = if (e.assembler_fn_var) |var_| @backingInt(var_) + 1 else 0,
-                .dispatcher_var_plus_one = if (e.dispatcher_var) |var_| @backingInt(var_) + 1 else 0,
-                .item_var_plus_one = if (e.item_var) |var_| @backingInt(var_) + 1 else 0,
-                .iterator_var_plus_one = if (e.iterator_var) |var_| @backingInt(var_) + 1 else 0,
-                .seed_list_var_plus_one = if (e.seed_list_var) |var_| @backingInt(var_) + 1 else 0,
-                .iter_fn_var_plus_one = if (e.iter_fn_var) |var_| @backingInt(var_) + 1 else 0,
-                .append_fn_var_plus_one = if (e.append_fn_var) |var_| @backingInt(var_) + 1 else 0,
+                .constraint_fn_var = .of(e.constraint_fn_var),
+                .assembler_fn_var = .of(e.assembler_fn_var),
+                .dispatcher_var = .of(e.dispatcher_var),
+                .item_var = .of(e.item_var),
+                .iterator_var = .of(e.iterator_var),
+                .seed_list_var = .of(e.seed_list_var),
+                .iter_fn_var = .of(e.iter_fn_var),
+                .append_fn_var = .of(e.append_fn_var),
             });
             node.setPayload(.{ .expr_interpolation = .{
                 .first = @backingInt(e.first),
@@ -3708,16 +4176,13 @@ pub fn addExpr(store: *NodeStore, expr: CIR.Expr, region: base.Region) Allocator
                 .func = @backingInt(e.func),
                 .args_span2_idx = span2_idx,
                 .called_via = @backingInt(e.called_via),
-                .constraint_fn_var_plus_one = if (e.constraint_fn_var) |var_|
-                    @backingInt(var_) + 1
-                else
-                    0,
+                .constraint_fn_var = .of(if (e.constraint_fn_var) |var_| @backingInt(var_) else null),
             } });
         },
         .e_record => |e| {
             node.tag = .expr_record;
             const fields_ext_idx: u32 = @intCast(store.span_with_node_data.len());
-            const ext_value = if (e.ext) |ext| @backingInt(ext) else 0;
+            const ext_value = @backingInt(collections.ZeroSentinelId(CIR.Expr.Idx).of(e.ext));
             _ = try store.span_with_node_data.append(store.gpa, .{
                 .start = e.fields.span.start,
                 .len = e.fields.span.len,
@@ -3883,7 +4348,7 @@ pub fn addCapture(store: *NodeStore, capture: CIR.Expr.Capture, region: base.Reg
 /// corresponding function in `ModuleEnv`.
 pub fn addMatchBranch(store: *NodeStore, branch: CIR.Expr.Match.Branch, region: base.Region) Allocator.Error!CIR.Expr.Match.Branch.Idx {
     const match_branch_idx: u32 = @intCast(store.match_branch_data.len());
-    const guard_idx = if (branch.guard) |g| @backingInt(g) else 0;
+    const guard_idx = @backingInt(collections.ZeroSentinelId(CIR.Expr.Idx).of(branch.guard));
     _ = try store.match_branch_data.append(store.gpa, .{
         .patterns_start = branch.patterns.span.start,
         .patterns_len = branch.patterns.span.len,
@@ -4472,7 +4937,7 @@ pub fn addDef(store: *NodeStore, def: CIR.Def, region: base.Region) Allocator.Er
 
     const def_data_idx: u32 = @intCast(store.def_data.len());
     const kind_encoded = def.kind.encode();
-    const anno_idx = if (def.annotation) |anno| @backingInt(anno) else 0;
+    const anno_idx = @backingInt(collections.ZeroSentinelId(CIR.Annotation.Idx).of(def.annotation));
     _ = try store.def_data.append(store.gpa, .{
         .pattern = @backingInt(def.pattern),
         .expr = @backingInt(def.expr),
@@ -4502,7 +4967,7 @@ pub fn getDef(store: *const NodeStore, def_idx: CIR.Def.Idx) CIR.Def {
     const dd = store.def_data.items()[payload.def.def_data_idx];
 
     const kind = CIR.Def.Kind.decode(.{ dd.kind_0, dd.kind_1 });
-    const annotation = if (dd.anno_idx == 0) null else @as(CIR.Annotation.Idx, @fromBackingInt(@intCast(dd.anno_idx)));
+    const annotation = @as(collections.ZeroSentinelId(CIR.Annotation.Idx), @fromBackingInt(dd.anno_idx)).get();
 
     return CIR.Def{
         .pattern = @fromBackingInt(@intCast(dd.pattern)),
@@ -4512,8 +4977,9 @@ pub fn getDef(store: *const NodeStore, def_idx: CIR.Def.Idx) CIR.Def {
     };
 }
 
-/// Updates the expression field of an existing definition.
-/// This is used during constant folding to replace expressions with their folded equivalents.
+/// Updates the expression field of an existing definition. Callers that
+/// replace a top-level value def's expression go through
+/// `ModuleEnv.setTopLevelDefExpr`, which keeps the owner table current.
 pub fn setDefExpr(store: *NodeStore, def_idx: CIR.Def.Idx, new_expr: CIR.Expr.Idx) void {
     const nid: Node.Idx = @fromBackingInt(@intCast(@backingInt(def_idx)));
     const node = store.nodes.get(nid);
@@ -4585,9 +5051,9 @@ pub fn getRecordDestruct(store: *const NodeStore, idx: CIR.Pattern.RecordDestruc
     const kind_data = store.span2_data.items()[payload.record_destruct.kind_span2_idx];
 
     const kind = switch (kind_data.start) {
-        0 => CIR.Pattern.RecordDestruct.Kind{ .Required = @fromBackingInt(@intCast(kind_data.len)) },
-        1 => CIR.Pattern.RecordDestruct.Kind{ .SubPattern = @fromBackingInt(@intCast(kind_data.len)) },
-        2 => CIR.Pattern.RecordDestruct.Kind{ .Rest = @fromBackingInt(@intCast(kind_data.len)) },
+        0 => CIR.Pattern.RecordDestruct.FieldKind{ .Required = @fromBackingInt(@intCast(kind_data.len)) },
+        1 => CIR.Pattern.RecordDestruct.FieldKind{ .SubPattern = @fromBackingInt(@intCast(kind_data.len)) },
+        2 => CIR.Pattern.RecordDestruct.FieldKind{ .Rest = @fromBackingInt(@intCast(kind_data.len)) },
         else => unreachable, // addRecordDestruct encodes only kind tags 0, 1, and 2
     };
 
@@ -5172,12 +5638,8 @@ pub fn patternSpanFrom(store: *NodeStore, start: u32) Allocator.Error!CIR.Patter
 pub fn strPatternStepSpanFromSlice(store: *NodeStore, steps: []const CIR.Pattern.StrPatternStep) Allocator.Error!CIR.Pattern.StrPatternStep.Span {
     const start: u32 = @intCast(store.pattern_str_interpolation_steps.len());
     for (steps) |step| {
-        const capture_plus_one: u32 = if (step.capture) |capture|
-            @backingInt(capture) + 1
-        else
-            0;
         _ = try store.pattern_str_interpolation_steps.append(store.gpa, .{
-            .capture_plus_one = capture_plus_one,
+            .capture = .of(if (step.capture) |capture| @backingInt(capture) else null),
             .delimiter = @backingInt(step.delimiter),
         });
     }
@@ -5345,10 +5807,10 @@ pub fn getStrPatternStep(store: *const NodeStore, span: CIR.Pattern.StrPatternSt
     std.debug.assert(offset < span.span.len);
     const item = store.pattern_str_interpolation_steps.items()[span.span.start + offset];
     return .{
-        .capture = if (item.capture_plus_one == 0)
-            null
+        .capture = if (item.capture.get()) |capture|
+            @as(CIR.Pattern.Idx, @fromBackingInt(@intCast(capture)))
         else
-            @as(CIR.Pattern.Idx, @fromBackingInt(@intCast(item.capture_plus_one - 1))),
+            null,
         .delimiter = @fromBackingInt(@intCast(item.delimiter)),
     };
 }
@@ -5753,6 +6215,7 @@ pub const Serialized = extern struct {
     pattern_str_interpolation_steps: collections.SafeList(PatternStrInterpolationStepData).Serialized,
     where_clause_owners: collections.SafeList(WhereClauseOwnerData).Serialized,
     index_data: collections.SafeList(u32).Serialized,
+    literal_only_exprs: collections.SafeList(u64).Serialized,
     scratch: u64, // Reserve enough space for a 64-bit pointer
 
     comptime {
@@ -5868,9 +6331,10 @@ test "NodeStore empty CompactWriter roundtrip" {
     const serialized_ptr: *NodeStore.Serialized = @ptrCast(@alignCast(buffer.ptr));
     const deserialized = serialized_ptr.deserializeInto(@intFromPtr(buffer.ptr), gpa);
 
-    // Verify empty
-    try testing.expectEqual(@as(usize, 0), deserialized.nodes.len());
-    try testing.expectEqual(@as(usize, 0), deserialized.regions.len());
+    // A store with no issued nodes holds only its reserved node.
+    try testing.expectEqual(@as(usize, 1), deserialized.nodes.len());
+    try testing.expectEqual(Node.Tag.reserved, deserialized.nodes.field(.tag)[0]);
+    try testing.expectEqual(@as(usize, 1), deserialized.regions.len());
     try testing.expectEqual(@as(usize, 0), deserialized.int128_values.len());
 }
 
@@ -5934,8 +6398,9 @@ test "NodeStore basic CompactWriter roundtrip" {
     const serialized_ptr: *NodeStore.Serialized = @ptrCast(@alignCast(buffer.ptr));
     const deserialized = serialized_ptr.deserializeInto(@intFromPtr(buffer.ptr), gpa);
 
-    // Verify nodes
-    try testing.expectEqual(@as(usize, 1), deserialized.nodes.len());
+    // Verify nodes: the reserved node and the one added above.
+    try testing.expectEqual(@as(usize, 2), deserialized.nodes.len());
+    try testing.expect(@backingInt(node1_idx) != 0);
     const retrieved_node = deserialized.nodes.get(node1_idx);
     try testing.expectEqual(Node.Tag.expr_num, retrieved_node.tag);
     try testing.expectEqual(@as(u32, 0), retrieved_node.getPayload().expr_num.int128_idx);
@@ -5950,10 +6415,10 @@ test "NodeStore basic CompactWriter roundtrip" {
     try testing.expectEqual(@as(u32, 9), @backingInt(literal_plan.fnVar().?));
     try testing.expectEqual(LiteralDispatchPlan.Resolution.builtin_direct, literal_plan.dispatchResolution());
     try testing.expectEqual(@as(?u32, 11), literal_plan.patternFailureOwner(&deserialized));
-    try testing.expectEqual(@as(u32, 14), literal_plan.patternContext(&deserialized).?.equality_fn_var_plus_one);
+    try testing.expectEqual(@as(?types.Var, @fromBackingInt(13)), literal_plan.patternContext(&deserialized).?.equality_fn_var.get());
 
     // Verify regions
-    try testing.expectEqual(@as(usize, 1), deserialized.regions.len());
+    try testing.expectEqual(@as(usize, 2), deserialized.regions.len());
     const retrieved_region = deserialized.regions.get(region1_idx);
     try testing.expectEqual(region.start.offset, retrieved_region.start.offset);
     try testing.expectEqual(region.end.offset, retrieved_region.end.offset);
@@ -6101,8 +6566,8 @@ test "NodeStore multiple nodes CompactWriter roundtrip" {
     const serialized_ptr: *NodeStore.Serialized = @ptrCast(@alignCast(buffer.ptr));
     const deserialized = serialized_ptr.deserializeInto(@intFromPtr(buffer.ptr), gpa);
 
-    // Verify nodes
-    try testing.expectEqual(@as(usize, 5), deserialized.nodes.len());
+    // Verify nodes: the reserved node and the five added above.
+    try testing.expectEqual(@as(usize, 6), deserialized.nodes.len());
 
     // Verify var node using captured index
     const retrieved_var = deserialized.nodes.get(var_node_idx);
@@ -6132,7 +6597,7 @@ test "NodeStore multiple nodes CompactWriter roundtrip" {
     try testing.expectEqual(CIR.Expr.FieldAccessMode.optional, optional_segment.mode);
 
     // Verify regions using captured indices
-    try testing.expectEqual(@as(usize, 5), deserialized.regions.len());
+    try testing.expectEqual(@as(usize, 6), deserialized.regions.len());
     const retrieved_region1 = deserialized.regions.get(region1_idx);
     try testing.expectEqual(region1.start.offset, retrieved_region1.start.offset);
     try testing.expectEqual(region1.end.offset, retrieved_region1.end.offset);

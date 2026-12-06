@@ -1021,6 +1021,7 @@ pub const ReportBuilder = struct {
                 try self.addStrConversionHint(&report, mismatch.str_conversion, false);
                 if (mismatch.host_fixed_row) try self.appendHostFixedRowHint(&report, mismatch.host_fixed_origin, mismatch.types.actual_snapshot);
                 if (mismatch.record_tail_refusal) |refusal| try self.appendRecordTailRefusal(&report, refusal);
+                if (mismatch.tag_tail_closing) |closing| try self.appendTagTailClosing(&report, closing);
                 return report;
             },
             .type_apply_mismatch_arities => |data| {
@@ -1216,7 +1217,7 @@ pub const ReportBuilder = struct {
                 .value => self.buildInvalidNominalBacking(mismatch.types, mismatch.actual_region, "Invalid Nominal Type", "I'm having trouble with this nominal type.", "The value I found has type:"),
             },
             .fn_args_bound_var => |ctx| self.buildIncompatibleFnArgsBoundVar(mismatch.types, ctx),
-            .method_type => |ctx| self.buildIncompatibleMethodType(mismatch.types, ctx),
+            .method_type => |ctx| self.buildIncompatibleMethodType(mismatch.types, ctx, mismatch.copied_requirement),
             .expect => self.buildNonBoolReport(mismatch.types, mismatch.actual_region, "expect", "statement must evaluate to a"),
             .record_access => |ctx| self.buildRecordAccess(mismatch.types, mismatch.actual_region, mismatch.evidence, ctx),
             .record_update => |ctx| self.buildRecordUpdate(mismatch.types, mismatch.actual_region, mismatch.evidence, ctx),
@@ -3466,7 +3467,7 @@ pub const ReportBuilder = struct {
         // A rejected literal and its access are replaced by runtime errors, so
         // both are read as written in source.
         const store = &self.can_ir.store;
-        var raw: u32 = 0;
+        var raw: u32 = CIR.Node.first_idx;
         while (raw < store.nodes.len()) : (raw += 1) {
             const node_idx: CIR.Node.Idx = @fromBackingInt(raw);
             if (store.sourceNode(node_idx).tag != .expr_field_access) continue;
@@ -3950,11 +3951,12 @@ pub const ReportBuilder = struct {
         self: *Self,
         types: TypePair,
         ctx: Context.MethodTypeContext,
+        copied_requirement: ?CopiedRequirement,
     ) Allocator.Error!Report {
         // Note: The unifier's actual/expected are opposite to display order.
         // We want to show "type has X" (from expected_snapshot) then "expected Y" (from actual_snapshot)
         var report = try self.makeMismatchReport(
-            if (ctx.copied) |copied|
+            if (copied_requirement) |copied|
                 .{ .direct = copied.use_region }
             else if (ctx.source_region) |region|
                 .{ .direct = region }
@@ -3980,7 +3982,7 @@ pub const ReportBuilder = struct {
             },
         );
         errdefer report.deinit();
-        if (ctx.copied) |copied| try self.addCopiedRequirementNotes(&report, copied);
+        if (copied_requirement) |copied| try self.addCopiedRequirementNotes(&report, copied);
         return report;
     }
 
@@ -5617,18 +5619,11 @@ pub const ReportBuilder = struct {
     }
 
     fn buildHostedUnboxedFunctionReport(self: *Self, data: HostedUnboxedFunction) Allocator.Error!Report {
-        return self.buildHighlightedRegionReport("Hosted Function Requires Boxed Lambda", "Host-visible functions, Iter, and Stream must be boxed.", .runtime_error, data.region, &.{
+        return self.buildHighlightedRegionReport("Hosted Function Requires Boxed Lambda", "Host-visible functions must be boxed.", .runtime_error, data.region, &.{
             D.bytes(self.problems.getExtraString(data.path)).withAnnotation(.inline_code),
             D.bytes("contains an unboxed"),
-            D.bytes(switch (data.kind) {
-                .function => "function",
-                .iter => "Iter",
-                .stream => "Stream",
-            }).withAnnotation(.inline_code),
-            D.bytes(switch (data.kind) {
-                .function => "value. Make that value the immediate payload of its own Box, or box a record, tuple, list, tag, or user type that holds it. An argument or result of a boxed function does not count, because the host passes and receives those values itself.",
-                .iter, .stream => "value. Make that value the immediate payload of its own Box. Boxing an enclosing record, tuple, list, tag, or user type does not count.",
-            }),
+            D.bytes("function").withAnnotation(.inline_code),
+            D.bytes("value. Make that value the immediate payload of its own Box, or box a record, tuple, list, tag, or user type that holds it. An argument or result of a boxed function does not count, because the host passes and receives those values itself."),
         });
     }
 
@@ -5733,6 +5728,31 @@ pub const ReportBuilder = struct {
     /// a use may close the record a function built or takes apart, or make
     /// it a nominal type with exactly its fields stored the same way, and
     /// nothing more (design.md "Uncommitted Record Tails").
+    /// Show the `match` that closed the tag row the relation failed on, and
+    /// the case its branches leave open when that is why it closed it.
+    fn appendTagTailClosing(self: *Self, report: *Report, closing: problem_mod.TagTailClosing) Allocator.Error!void {
+        try report.document.addLineBreaks(2);
+        if (closing.uncovered_row) |row| {
+            try D.renderSlice(&.{
+                D.bytes("This"),
+                D.bytes("match").withAnnotation(.inline_code),
+                D.bytes("limits the tag union to the tags its branches name, because no branch handles"),
+                D.bytes(try report.addOwnedString(self.problems.getExtraString(row))).withAnnotation(.inline_code),
+                D.bytes(", where").withNoPrecedingSpace(),
+                D.bytes(problem_mod.TagTailClosing.other_tag).withAnnotation(.inline_code),
+                D.bytes("is a tag no branch names:"),
+            }, self, report);
+        } else {
+            try D.renderSlice(&.{
+                D.bytes("This"),
+                D.bytes("match").withAnnotation(.inline_code),
+                D.bytes("limits the tag union to the tags its branches name, because no branch handles any other tag:"),
+            }, self, report);
+        }
+        try report.document.addLineBreak();
+        try self.addSourceRegionOf(&report.document, self.can_ir.store.getExprRegion(closing.match_expr), .dimmed);
+    }
+
     fn appendRecordTailRefusal(self: *Self, report: *Report, refusal: problem_mod.RecordTailRefusal) Allocator.Error!void {
         try report.document.addLineBreaks(2);
         switch (refusal) {
@@ -6392,7 +6412,7 @@ pub const ReportBuilder = struct {
         }
 
         const name = name_text orelse return report;
-        const type_text = self.source[data.type_region.start.offset..data.type_region.end.offset];
+        const type_text = self.problems.getExtraString(data.thunk_result);
         const rhs_text = self.source[data.rhs_region.start.offset..data.rhs_region.end.offset];
 
         try report.document.addLineBreak();
@@ -6745,9 +6765,10 @@ pub const ReportBuilder = struct {
                 .many = "Each of these patterns matches a type that has no possible values (an uninhabited type), so no value can ever match it.",
             }),
             .tag_never_produced => |tag| {
-                var report = try self.beginUselessPatternReport("Unmatchable Pattern", data.match_expr, data.branch_index, data.part, "can never match.");
+                const branch_patterns = self.uselessPatternBranchPatterns(data.match_expr, data.branch_index);
+                var report = try self.beginUselessPatternReport("Unmatchable Pattern", branch_patterns, data.branch_index, data.part, "can never match.");
                 errdefer report.deinit();
-                if (self.uselessPatternCount(data.match_expr, data.branch_index, data.part) > 1) {
+                if (uselessPatternCount(branch_patterns, data.part) > 1) {
                     try D.renderSlice(&.{
                         D.bytes("Each of these patterns needs a tag that the value it matches never has, such as"),
                         D.ident(tag).withAnnotation(.inline_code),
@@ -6787,22 +6808,30 @@ pub const ReportBuilder = struct {
         verdict: []const u8,
         explanation: struct { one: []const u8, many: []const u8 },
     ) Allocator.Error!Report {
-        var report = try self.beginUselessPatternReport(title, match_expr, branch_index, part, verdict);
+        const branch_patterns = self.uselessPatternBranchPatterns(match_expr, branch_index);
+        var report = try self.beginUselessPatternReport(title, branch_patterns, branch_index, part, verdict);
         errdefer report.deinit();
         try D.renderSlice(&.{
-            D.bytes(if (self.uselessPatternCount(match_expr, branch_index, part) > 1) explanation.many else explanation.one),
+            D.bytes(if (uselessPatternCount(branch_patterns, part) > 1) explanation.many else explanation.one),
         }, self, &report);
         return report;
     }
 
     /// How many patterns a useless-pattern warning is about: one alternative,
     /// or every alternative of its branch.
-    fn uselessPatternCount(self: *Self, match_expr: CIR.Expr.Idx, branch_index: u32, part: problem_mod.MatchBranchPart) usize {
+    fn uselessPatternCount(branch_patterns: []const CIR.Expr.Match.BranchPattern.Idx, part: problem_mod.MatchBranchPart) usize {
         if (part != .whole_branch) return 1;
+        return branch_patterns.len;
+    }
+
+    /// The patterns of the `match` branch a useless-pattern warning is about.
+    /// Error recovery can put a runtime error in place of the `match` after
+    /// the warning is recorded, so this reads the `match` as written.
+    fn uselessPatternBranchPatterns(self: *Self, match_expr: CIR.Expr.Idx, branch_index: u32) []const CIR.Expr.Match.BranchPattern.Idx {
         const store = &self.can_ir.store;
-        const match = store.getExpr(match_expr).e_match;
+        const match = store.getSourceExpr(match_expr).e_match;
         const branch = store.getMatchBranch(store.matchBranchSlice(match.branches)[branch_index]);
-        return store.sliceMatchBranchPatterns(branch.patterns).len;
+        return store.sliceMatchBranchPatterns(branch.patterns);
     }
 
     /// A useless-pattern warning's headline and highlighted patterns, before
@@ -6810,15 +6839,12 @@ pub const ReportBuilder = struct {
     fn beginUselessPatternReport(
         self: *Self,
         title: []const u8,
-        match_expr: CIR.Expr.Idx,
+        branch_patterns: []const CIR.Expr.Match.BranchPattern.Idx,
         branch_index: u32,
         part: problem_mod.MatchBranchPart,
         verdict: []const u8,
     ) Allocator.Error!Report {
         const store = &self.can_ir.store;
-        const match = store.getExpr(match_expr).e_match;
-        const branch = store.getMatchBranch(store.matchBranchSlice(match.branches)[branch_index]);
-        const branch_patterns = store.sliceMatchBranchPatterns(branch.patterns);
 
         var report = try Report.init(self.gpa, title, "", .warning);
         errdefer report.deinit();

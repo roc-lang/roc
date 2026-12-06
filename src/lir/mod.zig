@@ -36,8 +36,6 @@ pub const LocalWrites = @import("LocalWrites.zig");
 /// Struct-typed join parameters split into per-field parameters before ARC.
 pub const PruneJoinParams = @import("prune_join_params.zig");
 pub const ScalarizeJoins = @import("scalarize_joins.zig");
-pub const SingleUseInline = @import("single_use_inline.zig");
-pub const ForwardingJoinInline = @import("forwarding_join_inline.zig");
 pub const TagCaseFusion = @import("tag_case_fusion.zig");
 pub const KnownTagJump = @import("known_tag_jump.zig");
 pub const LoopAppendPromote = @import("loop_append_promote.zig");
@@ -46,6 +44,12 @@ pub const RangeProve = @import("range_prove.zig");
 pub const BranchExpectation = @import("branch_expectation.zig");
 /// Switch branch pruning from explicit possible-tag analysis.
 pub const TagReachability = @import("tag_reachability.zig");
+/// Pre-ARC scoped GVN, beta-reduction, switch folding, and dead-code cleanup.
+pub const ScopedGvn = @import("scoped_gvn.zig");
+/// Exact bottom-up `PureTotal` procedure summary before ARC.
+pub const PureTotal = @import("pure_total.zig");
+/// Exact single-arm `PureTotal` sinking before ARC.
+pub const SinkPure = @import("sink_pure.zig");
 /// Demand-driven proc compaction before ARC and backend emission.
 pub const LiteralBackings = @import("literal_backings.zig");
 pub const ReachableProcs = @import("reachable_procs.zig");
@@ -184,6 +188,9 @@ test "lir tests" {
     std.testing.refAllDecls(ComptimeValueGuards);
     std.testing.refAllDecls(RangeProve);
     std.testing.refAllDecls(TagReachability);
+    std.testing.refAllDecls(ScopedGvn);
+    std.testing.refAllDecls(PureTotal);
+    std.testing.refAllDecls(SinkPure);
     std.testing.refAllDecls(CheckedArithmetic);
     std.testing.refAllDecls(OverflowFusion);
     std.testing.refAllDecls(Arc);

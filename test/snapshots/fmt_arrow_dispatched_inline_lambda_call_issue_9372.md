@@ -46,7 +46,7 @@ test1 = 10 |> (|x| x + 1)
 			(e-lambda
 				(args
 					(p-assign (ident "x")))
-				(e-dispatch-call (method "plus") (constraint-fn-var 216)
+				(e-dispatch-call (method "plus") (constraint-fn-var 217)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))

@@ -235,8 +235,8 @@ pub const BuildEnv = struct {
     /// compile-time roots (`Coordinator.specialization_strategy`).
     specialization_strategy: base.SpecializationStrategy,
     debug_observer: ?eval.CompileTimeFinalization.DebugObserver = null,
-    /// Instrumentation only (`Coordinator.boxy_program_observer`).
-    boxy_program_observer: ?eval.CompileTimeFinalization.BoxyProgramObserver = null,
+    /// Instrumentation only (`Coordinator.compile_time_program_observer`).
+    compile_time_program_observer: ?eval.CompileTimeFinalization.CompileTimeProgramObserver = null,
     /// Instrumentation only; never participates in checked or object identity.
     detailed_monotype_diagnostics: bool = false,
     /// The lowering of the module objects a `.boxy` compile-time evaluation
@@ -641,7 +641,7 @@ pub const BuildEnv = struct {
     /// follows it is appended wiring.
     fn syntheticRootSourceMap(self: *const BuildEnv) base.StagedSourceMap {
         const original = self.synthetic_root_original_source orelse
-            return .{ .header_lines = self.synthetic_root_header_lines, .footer_start = std.math.maxInt(u32) };
+            return .{ .header_lines = self.synthetic_root_header_lines, .footer_start = base.StagedSourceMap.no_footer };
         return .{
             .header_lines = self.synthetic_root_header_lines,
             .footer_start = @intCast(self.synthetic_root_header_len + original.len),
@@ -977,7 +977,7 @@ pub const BuildEnv = struct {
         coord.cancel_request = self.cancel_request;
         coord.runtime_lowering = self.runtime_lowering;
         coord.debug_observer = self.debug_observer;
-        coord.boxy_program_observer = self.boxy_program_observer;
+        coord.compile_time_program_observer = self.compile_time_program_observer;
         coord.setDetailedLoweringTiming(self.detailed_lowering_timing);
         coord.boxy_object_lowering = self.boxy_object_lowering;
         if (self.detailed_monotype_diagnostics) {
@@ -1275,6 +1275,17 @@ pub const BuildEnv = struct {
         // entry module is its package's root, exactly as when it is built
         // without an owning `main.roc`.
         const entry_is_only_root = has_separate_entry and self.entry_closure_only;
+        // Resolve the selected header's slots as their owning modules finish.
+        // This neither checks nor adds the platform root to a module test.
+        if (self.selected_platform_package_name) |platform_name| {
+            coord.markPlatformPackage(platform_name);
+            // A specialized compilation never schedules Boxy library units.
+            // Its hosted calls use the checked platform, not a library plan.
+            if (self.specialization_strategy == .boxy) {
+                const parsed = if (std.mem.eql(u8, platform_name, pkg_name)) self.discovered_root_parse else self.discovered_platform_parse;
+                if (parsed) |platform| coord.hosted_header = try @import("hosted_header.zig").Plan.init(self.gpa, platform.ast);
+            }
+        }
         if (entry_is_only_root) {
             replaceDiscoveredParse(&self.discovered_root_parse, null);
         } else {
@@ -1339,7 +1350,6 @@ pub const BuildEnv = struct {
             const pf_pkg = self.packages.get(platform_name) orelse return error.Internal;
             std.debug.assert(pf_pkg.kind == .platform);
             if (coord.getPackage(platform_name)) |platform_coord_pkg| {
-                coord.markPlatformPackage(platform_coord_pkg.name);
                 // A selected platform that is itself the build root was
                 // already queued above; marking it is sufficient here.
                 if (!entry_is_only_root and !std.mem.eql(u8, platform_name, pkg_name)) {
@@ -2964,7 +2974,7 @@ pub const BuildEnv = struct {
         is_app: bool,
         /// True if this is a platform sibling module (e.g., Stdout, Stderr)
         is_platform_sibling: bool,
-        /// Dependency depth from root
+        /// Dependency depth from root, or `ModuleState.unreached_depth`
         depth: u32,
         /// Platform provides entries (only populated for platform main modules)
         provides_entries: []const ProvidesEntry = &.{},
@@ -3544,9 +3554,25 @@ pub const BuildEnv = struct {
         return artifacts.toOwnedSlice(allocator);
     }
 
+    /// Register the constant store of every checked module of this build
+    /// with `index` (`Coordinator.registerConstStores`).
+    pub fn registerConstStores(self: *BuildEnv, index: *check.ConstStore.ImageIndex) Allocator.Error!void {
+        try self.builtCoordinator().registerConstStores(index);
+    }
+
     /// The digests of every checked module of this build, its link.
     pub fn boxyLinkDigests(self: *BuildEnv) Allocator.Error!boxy_interface.Digests {
         return self.builtCoordinator().boxyLinkDigests();
+    }
+
+    /// The modules whose units `artifact`'s unit waits for
+    /// (`Coordinator.unitDependencyKeys`). The caller owns the result.
+    pub fn unitDependencyKeys(
+        self: *BuildEnv,
+        allocator: Allocator,
+        artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
+    ) Allocator.Error![]const [32]u8 {
+        return self.builtCoordinator().unitDependencyKeys(allocator, artifact);
     }
 
     /// Collect published checked artifacts available to post-check lowering.
@@ -3766,22 +3792,25 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         statement_idx: CIR.Statement.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getStatement(statement_idx)) {
-            inline .s_decl, .s_var, .s_reassign, .s_expr => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+        switch (env.store.statementKind(statement_idx)) {
+            inline .s_decl, .s_var, .s_reassign, .s_expr => |kind| try collectDbgRegionsInExpr(allocator, env, regions, @field(env.store.statementView(statement_idx), @tagName(kind)).get(.expr)),
             .s_expect => {},
-            .s_dbg => |stmt| {
+            .s_dbg => {
+                const stmt = env.store.statementView(statement_idx).s_dbg.decode();
                 try regions.append(allocator, env.store.getStatementRegion(statement_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
             },
-            .s_for => |stmt| {
+            .s_for => {
+                const stmt = env.store.statementView(statement_idx).s_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            inline .s_while, .s_infinite_loop, .s_breakable_loop => |stmt| {
+            inline .s_while, .s_infinite_loop, .s_breakable_loop => |kind| {
+                const stmt = @field(env.store.statementView(statement_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.cond);
                 try collectDbgRegionsInExpr(allocator, env, regions, stmt.body);
             },
-            .s_return => |stmt| try collectDbgRegionsInExpr(allocator, env, regions, stmt.expr),
+            .s_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.statementView(statement_idx).s_return.get(.expr)),
             .s_crash,
             .s_var_uninitialized,
             .s_break,
@@ -3813,24 +3842,27 @@ pub const BuildEnv = struct {
         regions: *std.ArrayList(base.Region),
         expr_idx: CIR.Expr.Idx,
     ) Allocator.Error!void {
-        switch (env.store.getExpr(expr_idx)) {
-            .e_str => |str| try collectDbgRegionsInExprSpan(allocator, env, regions, str.span),
-            .e_list => |list| try collectDbgRegionsInExprSpan(allocator, env, regions, list.elems),
-            .e_tuple => |tuple| try collectDbgRegionsInExprSpan(allocator, env, regions, tuple.elems),
-            .e_record => |record| {
+        switch (env.store.exprKind(expr_idx)) {
+            .e_str => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_str.get(.span)),
+            .e_list => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_list.get(.elems)),
+            .e_tuple => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tuple.get(.elems)),
+            .e_record => {
+                const record = env.store.exprView(expr_idx).e_record.decode();
                 if (record.ext) |ext| try collectDbgRegionsInExpr(allocator, env, regions, ext);
                 for (env.store.sliceRecordFields(record.fields)) |field_idx| {
                     try collectDbgRegionsInExpr(allocator, env, regions, env.store.getRecordField(field_idx).value);
                 }
             },
-            .e_block => |block| {
+            .e_block => {
+                const block = env.store.exprView(expr_idx).e_block.decode();
                 var offset: usize = 0;
                 while (offset < block.stmts.span.len) : (offset += 1) {
                     try collectDbgRegionsInStatement(allocator, env, regions, env.store.statementAt(block.stmts, offset));
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, block.final_expr);
             },
-            .e_if => |if_expr| {
+            .e_if => {
+                const if_expr = env.store.exprView(expr_idx).e_if.decode();
                 for (env.store.sliceIfBranches(if_expr.branches)) |branch_idx| {
                     const branch = env.store.getIfBranch(branch_idx);
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.cond);
@@ -3838,7 +3870,8 @@ pub const BuildEnv = struct {
                 }
                 try collectDbgRegionsInExpr(allocator, env, regions, if_expr.final_else);
             },
-            .e_match => |match_expr| {
+            .e_match => {
+                const match_expr = env.store.exprView(expr_idx).e_match.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, match_expr.cond);
                 for (env.store.sliceMatchBranches(match_expr.branches)) |branch_idx| {
                     const branch = env.store.getMatchBranch(branch_idx);
@@ -3846,56 +3879,65 @@ pub const BuildEnv = struct {
                     try collectDbgRegionsInExpr(allocator, env, regions, branch.value);
                 }
             },
-            .e_call => |call| {
+            .e_call => {
+                const call = env.store.exprView(expr_idx).e_call.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.func);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_lambda => |lambda| try collectDbgRegionsInExpr(allocator, env, regions, lambda.body),
-            .e_closure => |closure| try collectDbgRegionsInExpr(allocator, env, regions, closure.lambda_idx),
-            .e_nominal => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_nominal_external => |nominal| try collectDbgRegionsInExpr(allocator, env, regions, nominal.backing_expr),
-            .e_binop => |binop| {
+            .e_lambda => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_lambda.get(.body)),
+            .e_closure => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_closure.get(.lambda_idx)),
+            .e_nominal => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal.get(.backing_expr)),
+            .e_nominal_external => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_nominal_external.get(.backing_expr)),
+            .e_binop => {
+                const binop = env.store.exprView(expr_idx).e_binop.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, binop.rhs);
             },
-            .e_unary_minus => |unary| try collectDbgRegionsInExpr(allocator, env, regions, unary.expr),
-            .e_field_access => |field| try collectDbgRegionsInExpr(allocator, env, regions, field.receiver),
-            inline .e_method_call, .e_dispatch_call => |call| {
+            .e_unary_minus => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_unary_minus.get(.expr)),
+            .e_field_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_field_access.get(.receiver)),
+            inline .e_method_call, .e_dispatch_call => |kind| {
+                const call = @field(env.store.exprView(expr_idx), @tagName(kind)).decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, call.receiver);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, call.args);
             },
-            .e_interpolation => |interpolation| {
+            .e_interpolation => {
+                const interpolation = env.store.exprView(expr_idx).e_interpolation.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, interpolation.first);
                 try collectDbgRegionsInExprSpan(allocator, env, regions, interpolation.parts);
             },
-            .e_structural_eq => |eq| {
+            .e_structural_eq => {
+                const eq = env.store.exprView(expr_idx).e_structural_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_structural_hash => |hash| {
+            .e_structural_hash => {
+                const hash = env.store.exprView(expr_idx).e_structural_hash.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.value);
                 try collectDbgRegionsInExpr(allocator, env, regions, hash.hasher);
             },
-            .e_method_eq => |eq| {
+            .e_method_eq => {
+                const eq = env.store.exprView(expr_idx).e_method_eq.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.lhs);
                 try collectDbgRegionsInExpr(allocator, env, regions, eq.rhs);
             },
-            .e_type_method_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_type_dispatch_call => |call| try collectDbgRegionsInExprSpan(allocator, env, regions, call.args),
-            .e_tuple_access => |access| try collectDbgRegionsInExpr(allocator, env, regions, access.tuple),
-            .e_dbg => |dbg| {
+            .e_type_method_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_method_call.get(.args)),
+            .e_type_dispatch_call => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_type_dispatch_call.get(.args)),
+            .e_tuple_access => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_tuple_access.get(.tuple)),
+            .e_dbg => {
+                const dbg = env.store.exprView(expr_idx).e_dbg.decode();
                 try regions.append(allocator, env.store.getExprRegion(expr_idx));
                 try collectDbgRegionsInExpr(allocator, env, regions, dbg.expr);
             },
-            .e_expect_err => |expect_err| try collectDbgRegionsInExpr(allocator, env, regions, expect_err.expr),
+            .e_expect_err => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_expect_err.get(.expr)),
             .e_expect => {},
-            .e_return => |ret| try collectDbgRegionsInExpr(allocator, env, regions, ret.expr),
-            .e_for => |for_expr| {
+            .e_return => try collectDbgRegionsInExpr(allocator, env, regions, env.store.exprView(expr_idx).e_return.get(.expr)),
+            .e_for => {
+                const for_expr = env.store.exprView(expr_idx).e_for.decode();
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.expr);
                 try collectDbgRegionsInExpr(allocator, env, regions, for_expr.body);
             },
-            .e_run_low_level => |run| try collectDbgRegionsInExprSpan(allocator, env, regions, run.args),
-            .e_tag => |tag| try collectDbgRegionsInExprSpan(allocator, env, regions, tag.args),
+            .e_run_low_level => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_run_low_level.get(.args)),
+            .e_tag => try collectDbgRegionsInExprSpan(allocator, env, regions, env.store.exprView(expr_idx).e_tag.get(.args)),
             .e_num,
             .e_frac_f32,
             .e_frac_f64,
@@ -3944,6 +3986,85 @@ test "BuildEnv coordinator initialization releases every failed allocation" {
             try env.initCoordinator();
         }
     }.run, .{&builtins});
+}
+
+test "hosted library slots agree with the checked platform for aliased nested targets" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "platform", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.roc", .data =
+        \\app [main!] { pf: platform "./platform/main.roc" }
+        \\main! = || {}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "platform/Device.roc", .data =
+        \\Device := [].{
+        \\    number = |_| 42
+        \\    Port := [].{
+        \\        read! : {} => U8
+        \\    }
+        \\    write! : U8 => {}
+        \\}
+    });
+    const app = try tmp.dir.realPathFileAlloc(io, "app.roc", gpa);
+    defer gpa.free(app);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Probe.roc", .data =
+        \\import pf.Device
+        \\expect Device.number({}) == 42
+    });
+    const probe = try tmp.dir.realPathFileAlloc(io, "Probe.roc", gpa);
+    defer gpa.free(probe);
+    const cwd = std.fs.path.dirname(app).?;
+    var builtins = try BuiltinModules.init(gpa, io);
+    defer builtins.deinit();
+
+    const read = "\"roc_in\": Driver.Port.read!";
+    const write = "\"roc_out\": Driver.write!";
+    for ([_][]const u8{ read ++ ", " ++ write, write ++ ", " ++ read }, 0..) |entries, pass| {
+        const platform = try std.fmt.allocPrint(gpa,
+            \\platform ""
+            \\    requires {{ main! : () => {{}} }}
+            \\    exposes [Driver as Device]
+            \\    packages {{}}
+            \\    provides {{ "roc_main": entry! }}
+            \\    hosted {{ {s} }}
+            \\
+            \\import Device as Driver
+            \\entry! = main!
+        , .{entries});
+        defer gpa.free(platform);
+        try tmp.dir.writeFile(io, .{ .sub_path = "platform/main.roc", .data = platform });
+        var env = BuildEnv.initBorrowingBuiltinModules(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, &builtins, .boxy);
+        defer env.deinit();
+        try env.discoverDependencies(app);
+        try env.compileDiscovered();
+        const coord = env.coordinator.?;
+        try std.testing.expect(!coord.hasUserErrors());
+        const pkg = coord.getPackage(env.selected_platform_package_name.?).?;
+        const device = pkg.getModule(pkg.getModuleId("Device").?).?.checkedArtifact().?;
+        const checked_platform = env.getPlatformSemanticData().?.checked_artifact.?;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const expected = try @import("boxy_unit.zig").checkedHostedBindings(arena.allocator(), device, check.CheckedArtifact.importedView(checked_platform));
+        var module_env = BuildEnv.initBorrowingBuiltinModules(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, &builtins, .boxy);
+        defer module_env.deinit();
+        module_env.setEntryClosureOnly(true);
+        try module_env.buildResolvingMain(probe, app);
+        const module_coord = module_env.coordinator.?;
+        try std.testing.expect(!module_coord.hasUserErrors());
+        try std.testing.expect(module_env.getPlatformSemanticData() == null);
+        const module_pkg = module_coord.getPackage(module_env.selected_platform_package_name.?).?;
+        const module_device = module_pkg.getModule(module_pkg.getModuleId("Device").?).?.checkedArtifact().?;
+        const actual = (try module_coord.libraryHostedBindings(module_device, arena.allocator())).?;
+        try std.testing.expectEqual(@as(usize, 2), expected.len);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual, 0..) |canonical, slot, index| {
+            try std.testing.expectEqualStrings(if (pass == index) "roc_in" else "roc_out", slot.symbol);
+            try std.testing.expectEqual(index, slot.dispatch_index);
+            try std.testing.expectEqualDeep(canonical, slot);
+        }
+    }
 }
 
 test "BuildEnv collectWatchInputStates includes package root state" {
@@ -4152,7 +4273,7 @@ pub const OrderedSink = struct {
     const Entry = struct {
         pkg_name: []const u8, // borrowed from BuildEnv.packages
         module_name: []const u8, // borrowed from Coordinator module state
-        depth: u32, // min dependency depth
+        depth: u32, // min dependency depth, or `ModuleState.unreached_depth`
         reports: std.array_list.Managed(Report), // zero or more reports for this module
         ready: bool,
         emitted: bool,
@@ -4303,7 +4424,7 @@ pub const OrderedSink = struct {
             try self.entries.append(.{
                 .pkg_name = pkg_name,
                 .module_name = module_name,
-                .depth = std.math.maxInt(u32),
+                .depth = coordinator_mod.ModuleState.unreached_depth,
                 .reports = reports_list,
                 .ready = false,
                 .emitted = false,

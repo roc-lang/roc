@@ -66,7 +66,6 @@ const ELF = struct {
     const R_X86_64_PC32 = 2;
     const R_X86_64_PLT32 = 4;
     const R_X86_64_32 = 10;
-    const R_X86_64_32S = 11;
 
     // aarch64 relocation types
     const R_AARCH64_ABS64 = 257;
@@ -182,7 +181,7 @@ pub const ElfWriter = struct {
 
     // Borrowed section contents, valid until write completes
     text: []const u8,
-    rodata: []const u8,
+    rodata: UnitImage.PiecedBytes,
     /// Size of `.bss`, which the file declares without storing bytes.
     zero_fill_size: u64,
 
@@ -217,7 +216,7 @@ pub const ElfWriter = struct {
             .arch = arch,
             .osabi = osabi,
             .text = &.{},
-            .rodata = &.{},
+            .rodata = .{},
             .zero_fill_size = 0,
             .symbols = .empty,
             .text_relocs = .empty,
@@ -250,7 +249,7 @@ pub const ElfWriter = struct {
         self.zero_fill_size = size;
     }
 
-    pub fn setRodata(self: *Self, rodata: []const u8) void {
+    pub fn setRodata(self: *Self, rodata: UnitImage.PiecedBytes) void {
         self.rodata = rodata;
     }
 
@@ -343,12 +342,12 @@ pub const ElfWriter = struct {
                 .addend = @as(i64, 0),
             },
             // The field's own bytes hold the addend.
-            .abs32s => .{
+            .abs32_field => .{
                 .kind = switch (self.arch) {
-                    .x86_64 => ELF.R_X86_64_32S,
-                    .aarch64 => invariant("ELF invariant violated: abs32s data relocation in aarch64 code, which only an x86_64 test unit emits", .{}),
+                    .x86_64 => ELF.R_X86_64_32,
+                    .aarch64 => invariant("ELF invariant violated: abs32_field data relocation in aarch64 code, which only an x86_64 test unit emits", .{}),
                 },
-                .addend = std.mem.readInt(i32, self.text[@intCast(offset)..][0..4], .little),
+                .addend = std.mem.readInt(u32, self.text[@intCast(offset)..][0..4], .little),
             },
             .abs64_field => .{
                 .kind = switch (self.arch) {
@@ -497,7 +496,7 @@ pub const ElfWriter = struct {
         output.appendSliceAssumeCapacity(self.text);
 
         padTo(output, rodata_offset);
-        output.appendSliceAssumeCapacity(self.rodata);
+        self.rodata.appendAssumeCapacity(output);
 
         // Pad to rela sections
         padTo(output, rela_text_offset);
@@ -664,7 +663,7 @@ pub const ElfWriter = struct {
         const sections = try arena.alloc(UnitImage.Section, 14);
         sections[0] = skipped;
         sections[1] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
-        sections[2] = .{ .class = if (pointer_bearing) .data else .rodata, .bytes = self.rodata, .size = self.rodata.len, .addralign = 16 };
+        sections[2] = .{ .class = if (pointer_bearing) .data else .rodata, .bytes = &.{}, .pieced = self.rodata, .size = self.rodata.len, .addralign = 16 };
         for (sections[3..8]) |*section| section.* = skipped;
         sections[8] = .{ .class = debug_class(keep_debug, .debug_line), .bytes = self.debug.line, .size = self.debug.line.len, .addralign = 1 };
         sections[9] = .{ .class = debug_class(keep_debug, .debug_abbrev), .bytes = self.debug.abbrev, .size = self.debug.abbrev.len, .addralign = 1 };

@@ -405,7 +405,7 @@ test "instantiate - alias preserves structure" {
 
     const rigid_a = try env.types.freshFromContentWithRank(try env.mkRigidVar("a"), .generalized);
     const list_ident_idx = try env.idents.insert(gpa, .for_text("List"));
-    const builtin_module_idx = base.ModuleIdentity.Idx.NONE;
+    const builtin_module_idx = @as(base.ModuleIdentity.Idx, @fromBackingInt(1));
     const backing_content = try env.types.mkNominal(
         .{ .ident_idx = list_ident_idx },
         &[_]Var{rigid_a},
@@ -454,7 +454,7 @@ test "instantiate - nominal type application instantiates its args" {
     // Test Box a
     {
         const box_ident_idx = try env.idents.insert(gpa, .for_text("Box"));
-        const builtin_module_idx = base.ModuleIdentity.Idx.NONE;
+        const builtin_module_idx = @as(base.ModuleIdentity.Idx, @fromBackingInt(1));
         const box_content = try env.types.mkNominal(
             .{ .ident_idx = box_ident_idx },
             &[_]Var{rigid_a},
@@ -492,7 +492,7 @@ test "instantiate - multiple instantiations are independent" {
     const original = try env.types.freshFromContentWithRank(func_content, .generalized);
 
     // First instantiation
-    var var_map1 = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_map1 = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_map1.deinit();
 
     var instantiator1 = Instantiator{
@@ -506,7 +506,7 @@ test "instantiate - multiple instantiations are independent" {
     const inst1 = try instantiator1.instantiateVar(original);
 
     // Second instantiation
-    var var_map2 = @import("collections").DenseMap(Var, Var).init(gpa);
+    var var_map2 = @import("collections").EpochMap(Var, Var).init(gpa);
     defer var_map2.deinit();
 
     var instantiator2 = Instantiator{
@@ -542,14 +542,14 @@ const TestEnv = struct {
     gpa: std.mem.Allocator,
     types: Store,
     idents: Ident.Store,
-    var_map: @import("collections").DenseMap(Var, Var),
+    var_map: @import("collections").EpochMap(Var, Var),
 
     fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Self {
         return .{
             .gpa = gpa,
             .types = try Store.initCapacity(gpa, 16, 8),
             .idents = try Ident.Store.initCapacity(gpa, 16),
-            .var_map = @import("collections").DenseMap(Var, Var).init(gpa),
+            .var_map = @import("collections").EpochMap(Var, Var).init(gpa),
         };
     }
 
@@ -676,7 +676,7 @@ test "instantiate - rejected nominal positions produce error and unwind partial 
         defer env.deinit();
         const first = try env.types.freshFromContentWithRank(.{ .flex = Flex.init() }, .generalized);
         const second = try env.types.freshFromContentWithRank(.{ .flex = Flex.init() }, .generalized);
-        const content = try env.types.mkNominal(try env.mkTypeIdent("Rejected"), &.{ first, second }, .NONE, false);
+        const content = try env.types.mkNominal(try env.mkTypeIdent("Rejected"), &.{ first, second }, @fromBackingInt(1), false);
         const original = try env.types.freshFromContentWithRank(content, .generalized);
         var instantiator = Instantiator{
             .store = &env.types,

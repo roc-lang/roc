@@ -358,7 +358,7 @@ top_level = {
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 389)
+							(e-dispatch-call (method "plus") (constraint-fn-var 371)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -416,7 +416,7 @@ top_level = {
 					(e-block
 						(s-reassign
 							(p-var-assign (ident "$total"))
-							(e-dispatch-call (method "plus") (constraint-fn-var 504)
+							(e-dispatch-call (method "plus") (constraint-fn-var 442)
 								(receiver
 									(e-lookup-local
 										(p-var-assign (ident "$total"))))
@@ -443,11 +443,11 @@ top_level = {
 		(patt (type "Stream(Str) => {}"))
 		(patt (type "Stream(U64) -> U64"))
 		(patt (type "Stream(U64) -> U64"))
-		(patt (type "Error")))
+		(patt (type "U64")))
 	(expressions
 		(expr (type "Stream(U64) => U64"))
 		(expr (type "Stream(Str) => {}"))
 		(expr (type "Stream(U64) -> U64"))
 		(expr (type "Stream(U64) -> U64"))
-		(expr (type "Error"))))
+		(expr (type "U64"))))
 ~~~
