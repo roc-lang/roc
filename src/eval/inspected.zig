@@ -4598,6 +4598,56 @@ test "ListFusion preserves exact first-crash message across interpreter, dev, wa
             ,
             .expected_substr = "multiplication",
         },
+        // M1: keep_oks crashes at idx 1 while fold crashes at idx 0 -> MUST report keep_oks crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 1.I64
+            \\    xs = [$k, 2]
+            \\    oks = List.keep_oks(xs, |x| if x == 2 { crash "keep_oks_boom" } else { Ok(x) })
+            \\    List.fold(oks, 0.I64, |acc, x| if x == 1 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "keep_oks_boom",
+        },
+        // M1: keep_if |> map_with_index |> fold — cold_drain must thread the exact filtered index!
+        // Elements kept are [2 (idx=0), 4 (idx=1), 6 (idx=2)]; map_with_index crashes iff idx == 2!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 2.I64
+            \\    xs = [1.I64, $k, 3, 4, 5, 6]
+            \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+            \\    indexed = List.map_with_index(kept, |x, i| if i == 2 { crash "mwi_idx2_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 2 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "mwi_idx2_boom",
+        },
+        // M1: integer List.sum overflow after trapping map -> MUST report earlier map crash first!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [$hi, $hi, 3]
+            \\    mapped = List.map(xs, |x| if x == 3 { crash "map_before_sum" } else { x })
+            \\    List.sum(mapped)
+            \\}
+            ,
+            .expected_substr = "map_before_sum",
+        },
+        // M1: short-circuit find_first after trapping keep_if MUST NOT skip later keep_if crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 2.I64
+            \\    xs = [$k, 99]
+            \\    kept = List.keep_if(xs, |x| if x == 99 { crash "keep_before_find" } else { True })
+            \\    List.find_first(kept, |x| x == 2)
+            \\}
+            ,
+            .expected_substr = "keep_before_find",
+        },
     };
 
     const expectCrashMsg = struct {

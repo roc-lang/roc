@@ -8832,6 +8832,79 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .crash = {} },
     },
+    .{
+        .name = "list fusion: keep_oks and keep_errs producers and consumers",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $bias = 1.I64
+        \\    xs = [1.I64, 2, 3, 4, 5, 6]
+        \\    oks = List.keep_oks(xs, |x| if x % 2 == 0 { Ok(x * 10 + $bias) } else { Err(x) })
+        \\    s1 = List.fold(List.map(oks, |y| y + 1), 0.I64, |acc, v| acc + v)
+        \\    errs = List.keep_errs(xs, |x| if x % 2 == 0 { Ok(x) } else { Err(x * 3) })
+        \\    s2 = List.fold(errs, 0.I64, |acc, v| acc + v)
+        \\    kept = List.keep_if(xs, |x| x > 2)
+        \\    out_oks = List.keep_oks(kept, |x| if x % 2 == 1 { Ok(x * 2) } else { Err({}) })
+        \\    empty_oks = List.keep_oks(List.keep_if(xs, |x| x > 100), |x| Ok(x))
+        \\    (s1, s2, out_oks, empty_oks)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(126, 27, [6, 10], [])" },
+    },
+    .{
+        .name = "list fusion: map_with_index and fold_with_index after filtering",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.I64
+        \\    xs = [1.I64, 2, 3, 4, 5, 6]
+        \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+        \\    indexed = List.map_with_index(kept, |x, i| x * $k + U64.to_i64_wrap(i))
+        \\    s1 = List.fold_with_index(indexed, 0.I64, |acc, v, j| acc + v * (U64.to_i64_wrap(j) + 1))
+        \\    kept2 = List.keep_if(xs, |x| x > 3)
+        \\    out2 = List.map_with_index(kept2, |x, i| x + U64.to_i64_wrap(i) * 100)
+        \\    len3 = List.len(List.map_with_index(List.keep_if(xs, |x| x % 2 == 1), |x, i| U64.plus_wrap(I64.to_u64_wrap(x), i)))
+        \\    (s1, out2, len3)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(288, [4, 105, 206], 3)" },
+    },
+    .{
+        .name = "list fusion: find_first found and not found",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $lim = 10.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, 6]
+        \\    f1 = List.find_first(List.map(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), |x| U64.times_wrap(x, 3)), |y| y > $lim)
+        \\    f2 = List.find_first(List.map(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), |x| U64.times_wrap(x, 3)), |y| y > 100)
+        \\    (f1, f2)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(12), Err(NotFound))" },
+    },
+    .{
+        .name = "list fusion: sum, min, and max on integers and floats including empty",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $d = 2.I64
+        \\    xs = [3.I64, 1, 4, 1, 5, 9]
+        \\    s_int = List.sum(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    s_empty = List.sum(List.keep_if(xs, |x| x > 100))
+        \\    mn_int = List.min(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    mx_int = List.max(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    mn_empty = List.min(List.keep_if(xs, |x| x > 100))
+        \\    mx_empty = List.max(List.keep_if(xs, |x| x > 100))
+        \\    fs = [1.5.F64, -2.5, 4.0]
+        \\    s_f64 = List.sum(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    mn_f64 = List.min(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    mx_f64 = List.max(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    (s_int, s_empty, mn_int, mx_int, mn_empty, mx_empty, s_f64, mn_f64, mx_f64)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(42, 0, Ok(6), Ok(18), Err(ListWasEmpty), Err(ListWasEmpty), 6, Ok(-5), Ok(8))" },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;

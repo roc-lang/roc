@@ -201,6 +201,96 @@ fn primitiveOfType(program: *const Ast.Program, ty: Type.TypeId) ?Type.Primitive
     };
 }
 
+/// Returns the primitive kind only for built-in numeric types (`U8..I128`, `F32`, `F64`),
+/// rejecting user-defined nominal/opaque types that may override `plus`/`min`/`max`/`default`.
+fn builtinNumericPrim(program: *const Ast.Program, ty: Type.TypeId) ?Type.Primitive {
+    return switch (program.types.get(ty)) {
+        .primitive => |p| if (isIntegerPrimitive(p) or isFloatPrimitive(p)) p else null,
+        .named => |n| {
+            if (n.backing.get() == null) return null;
+            const owner = n.builtin_owner.get() orelse return null;
+            return switch (owner) {
+                .u8 => .u8,
+                .i8 => .i8,
+                .u16 => .u16,
+                .i16 => .i16,
+                .u32 => .u32,
+                .i32 => .i32,
+                .u64 => .u64,
+                .i64 => .i64,
+                .u128 => .u128,
+                .i128 => .i128,
+                .f32 => .f32,
+                .f64 => .f64,
+                .list,
+                .box,
+                .dict,
+                .set,
+                .fields,
+                .field,
+                .bool,
+                .str,
+                .dec,
+                .u8x16,
+                .i8x16,
+                .u16x8,
+                .i16x8,
+                .u32x4,
+                .i32x4,
+                .u64x2,
+                .i64x2,
+                .parse_tag_union_spec,
+                .crypto_sha256_digest,
+                .crypto_sha256_hasher,
+                .crypto_blake3_digest,
+                .crypto_blake3_hasher,
+                .iter,
+                .stream,
+                => null,
+            };
+        },
+        .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .erased => null,
+    };
+}
+
+fn isNonOneToOneProducer(op: BuiltinListOp) bool {
+    return switch (op) {
+        .keep_if, .drop_if, .keep_oks, .keep_errs, .join_map, .take_first, .drop_first => true,
+        .none,
+        .map,
+        .map_with_index,
+        .fold,
+        .fold_with_index,
+        .count_if,
+        .any,
+        .all,
+        .len,
+        .find_first,
+        .sum,
+        .min,
+        .max,
+        .repeat,
+        .str_join_with,
+        .map_try,
+        .keep_if_try,
+        .fold_try,
+        .for_each_bang,
+        .map_try_bang,
+        .keep_if_try_bang,
+        => false,
+    };
+}
+
+const TryTypeInfo = struct {
+    try_ty: Type.TypeId,
+    is_named: bool,
+    backing_ty: Type.TypeId,
+    ok_tag: names.TagNameId,
+    ok_payload_ty: Type.TypeId,
+    err_tag: names.TagNameId,
+    err_payload_ty: Type.TypeId,
+};
+
 fn builtinListOpOfExpr(program: *const Ast.Program, expr_id: Ast.ExprId) ?struct { op: BuiltinListOp, callee: Ast.FnId, call: Mono.CallProc } {
     const data = program.getExpr(expr_id).data;
     if (data != .call_proc) return null;
@@ -328,6 +418,138 @@ const Context = struct {
         const ty = self.program.getExpr(value).ty;
         const pat = try self.program.addPat(.{ .ty = ty, .data = .wildcard });
         return try self.program.addStmt(.{ .let_ = .{ .pat = pat, .value = value } });
+    }
+
+    fn inspectTryType(self: *const Context, try_ty: Type.TypeId) ?TryTypeInfo {
+        const ok_label = self.program.names.lookupTagLabel("Ok") orelse return null;
+        const err_label = self.program.names.lookupTagLabel("Err") orelse return null;
+        const is_named = self.program.types.get(try_ty) == .named;
+        const backing_ty: Type.TypeId = if (is_named) blk: {
+            const n = self.program.types.get(try_ty).named;
+            if (n.kind != .nominal) return null;
+            const b = n.backing.get() orelse return null;
+            break :blk b.ty;
+        } else try_ty;
+        const tags_span = switch (self.program.types.get(backing_ty)) {
+            .tag_union => |s| s,
+            .primitive, .named, .record, .tuple, .list, .box, .func, .zst, .hole, .erased => return null,
+        };
+        if (tags_span.len != 2) return null;
+        const tags = self.program.types.tagSpan(tags_span);
+        var ok_payload: ?Type.TypeId = null;
+        var err_payload: ?Type.TypeId = null;
+        var ok_tag: names.TagNameId = undefined;
+        var err_tag: names.TagNameId = undefined;
+        for (0..2) |ti| {
+            const tag = GuardedList.at(tags, ti);
+            if (tag.payloads.len != 1) return null;
+            const p_ty = GuardedList.at(self.program.types.span(tag.payloads), 0);
+            if (tag.name == ok_label) {
+                ok_tag = tag.name;
+                ok_payload = p_ty;
+            } else if (tag.name == err_label) {
+                err_tag = tag.name;
+                err_payload = p_ty;
+            } else {
+                return null;
+            }
+        }
+        return .{
+            .try_ty = try_ty,
+            .is_named = is_named,
+            .backing_ty = backing_ty,
+            .ok_tag = ok_tag,
+            .ok_payload_ty = ok_payload orelse return null,
+            .err_tag = err_tag,
+            .err_payload_ty = err_payload orelse return null,
+        };
+    }
+
+    fn inspectUnitTagUnion(self: *const Context, ty: Type.TypeId, expected_label: []const u8) ?names.TagNameId {
+        const label_id = self.program.names.lookupTagLabel(expected_label) orelse return null;
+        const tags_span = switch (self.program.types.get(ty)) {
+            .tag_union => |s| s,
+            .primitive, .named, .record, .tuple, .list, .box, .func, .zst, .hole, .erased => return null,
+        };
+        if (tags_span.len != 1) return null;
+        const tag = GuardedList.at(self.program.types.tagSpan(tags_span), 0);
+        if (tag.name != label_id or tag.payloads.len != 0) return null;
+        return tag.name;
+    }
+
+    fn addZeroNumericLit(self: *Context, elem_ty: Type.TypeId, prim: Type.Primitive) Allocator.Error!Ast.ExprId {
+        const is_named = self.program.types.get(elem_ty) == .named;
+        const prim_ty: Type.TypeId = if (is_named)
+            self.program.types.get(elem_ty).named.backing.get().?.ty
+        else
+            elem_ty;
+        const lit_expr: Ast.ExprId = if (prim == .f32)
+            try self.program.addExpr(.{ .ty = prim_ty, .data = .{ .frac_f32_lit = 0.0 } })
+        else if (prim == .f64)
+            try self.program.addExpr(.{ .ty = prim_ty, .data = .{ .frac_f64_lit = 0.0 } })
+        else
+            try self.addIntLit(0, prim_ty);
+        if (is_named) {
+            return try self.program.addExpr(.{ .ty = elem_ty, .data = .{ .nominal = lit_expr } });
+        }
+        return lit_expr;
+    }
+
+    fn emitTryOk(self: *Context, info: TryTypeInfo, val_expr: Ast.ExprId) Allocator.Error!Ast.ExprId {
+        const inner = try self.program.addExpr(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = info.ok_tag,
+            .payloads = try self.program.addExprSpan(&.{val_expr}),
+        } } });
+        if (info.is_named) {
+            return try self.program.addExpr(.{ .ty = info.try_ty, .data = .{ .nominal = inner } });
+        }
+        return inner;
+    }
+
+    fn emitTryUnitErr(self: *Context, info: TryTypeInfo, err_inner_tag: names.TagNameId) Allocator.Error!Ast.ExprId {
+        const unit_err = try self.program.addExpr(.{ .ty = info.err_payload_ty, .data = .{ .tag = .{
+            .name = err_inner_tag,
+            .payloads = .empty(),
+        } } });
+        const outer = try self.program.addExpr(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = info.err_tag,
+            .payloads = try self.program.addExprSpan(&.{unit_err}),
+        } } });
+        if (info.is_named) {
+            return try self.program.addExpr(.{ .ty = info.try_ty, .data = .{ .nominal = outer } });
+        }
+        return outer;
+    }
+
+    fn emitTryMatch(
+        self: *Context,
+        info: TryTypeInfo,
+        scrutinee_loc: Ast.LocalId,
+        match_ok: bool,
+        bind_loc: Ast.LocalId,
+        matched_body: Ast.ExprId,
+        unmatched_body: Ast.ExprId,
+        res_ty: Type.TypeId,
+    ) Allocator.Error!Ast.ExprId {
+        const bind_ty = if (match_ok) info.ok_payload_ty else info.err_payload_ty;
+        const bind_pat = try self.program.addPat(.{ .ty = bind_ty, .data = .{ .bind = bind_loc } });
+        const inner_pat = try self.program.addPat(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = if (match_ok) info.ok_tag else info.err_tag,
+            .payloads = try self.program.addPatSpan(&.{bind_pat}),
+        } } });
+        const matched_pat = if (info.is_named)
+            try self.program.addPat(.{ .ty = info.try_ty, .data = .{ .nominal = inner_pat } })
+        else
+            inner_pat;
+        const wildcard_pat = try self.program.addPat(.{ .ty = info.try_ty, .data = .wildcard });
+        const branches = try self.program.addBranchSpan(&.{
+            .{ .pat = matched_pat, .body = matched_body },
+            .{ .pat = wildcard_pat, .body = unmatched_body },
+        });
+        return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .match_ = .{
+            .scrutinee = try self.addLocalExpr(scrutinee_loc),
+            .branches = branches,
+        } } });
     }
 
     fn makePatternDigest(
@@ -1269,14 +1491,49 @@ const Context = struct {
             .map => cb_fn.args.len == 1 and
                 GuardedList.at(args, 0).ty == in_elem_ty and
                 cb_fn.ret == out_elem_ty,
+            .map_with_index => cb_fn.args.len == 2 and
+                GuardedList.at(args, 0).ty == in_elem_ty and
+                GuardedList.at(args, 1).ty == self.u64_ty and
+                cb_fn.ret == out_elem_ty,
+            .keep_oks => blk: {
+                if (cb_fn.args.len != 1 or GuardedList.at(args, 0).ty != in_elem_ty) break :blk false;
+                const info = self.inspectTryType(cb_fn.ret) orelse break :blk false;
+                break :blk info.ok_payload_ty == out_elem_ty;
+            },
+            .keep_errs => blk: {
+                if (cb_fn.args.len != 1 or GuardedList.at(args, 0).ty != in_elem_ty) break :blk false;
+                const info = self.inspectTryType(cb_fn.ret) orelse break :blk false;
+                break :blk info.err_payload_ty == out_elem_ty;
+            },
             .fold => cb_fn.args.len == 2 and
                 GuardedList.at(args, 0).ty == result_ty and
                 GuardedList.at(args, 1).ty == in_elem_ty and
                 cb_fn.ret == result_ty,
-            .count_if, .any, .all => cb_fn.args.len == 1 and
+            .fold_with_index => cb_fn.args.len == 3 and
+                GuardedList.at(args, 0).ty == result_ty and
+                GuardedList.at(args, 1).ty == in_elem_ty and
+                GuardedList.at(args, 2).ty == self.u64_ty and
+                cb_fn.ret == result_ty,
+            .count_if, .any, .all, .find_first => cb_fn.args.len == 1 and
                 GuardedList.at(args, 0).ty == in_elem_ty and
                 cb_fn.ret == self.prim_bool_ty,
-            .len, .none => false,
+            .len,
+            .sum,
+            .min,
+            .max,
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => false,
         };
     }
 
@@ -1504,10 +1761,22 @@ const Context = struct {
         // Parse consumer arguments.
         const cons_args = self.program.exprSpan(cons_call.args);
         const expected_cons_arity: usize = switch (cons_op) {
-            .len => 1,
-            .keep_if, .drop_if, .map, .count_if, .any, .all => 2,
-            .fold => 3,
-            .none => return null,
+            .len, .sum, .min, .max => 1,
+            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first => 2,
+            .fold, .fold_with_index => 3,
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => return null,
         };
         if (cons_call.args.len != expected_cons_arity) return null;
 
@@ -1515,17 +1784,44 @@ const Context = struct {
         const cons_in_elem = self.listElemType(self.program.getExpr(cons_list_arg).ty) orelse return null;
         const cons_res_ty = self.program.getExpr(cons_expr).ty;
         const cons_out_elem: Type.TypeId = switch (cons_op) {
-            .map, .keep_if, .drop_if => self.listElemType(cons_res_ty) orelse return null,
-            .fold, .count_if, .any, .all, .len => cons_res_ty,
-            .none => return null,
+            .map, .map_with_index, .keep_if, .drop_if, .keep_oks, .keep_errs => self.listElemType(cons_res_ty) orelse return null,
+            .fold, .fold_with_index, .count_if, .any, .all, .len, .find_first, .sum, .min, .max => cons_res_ty,
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => return null,
         };
 
         if ((cons_op == .any or cons_op == .all) and cons_res_ty != self.prim_bool_ty) return null;
         if ((cons_op == .len or cons_op == .count_if) and cons_res_ty != self.u64_ty) return null;
+        if (cons_op == .find_first) {
+            const info = self.inspectTryType(cons_res_ty) orelse return null;
+            if (info.ok_payload_ty != cons_in_elem) return null;
+            if (self.inspectUnitTagUnion(info.err_payload_ty, "NotFound") == null) return null;
+        }
+        if (cons_op == .sum) {
+            if (builtinNumericPrim(self.program, cons_in_elem) == null) return null;
+            if (cons_res_ty != cons_in_elem) return null;
+        }
+        if (cons_op == .min or cons_op == .max) {
+            if (builtinNumericPrim(self.program, cons_in_elem) == null) return null;
+            const info = self.inspectTryType(cons_res_ty) orelse return null;
+            if (info.ok_payload_ty != cons_in_elem) return null;
+            if (self.inspectUnitTagUnion(info.err_payload_ty, "ListWasEmpty") == null) return null;
+        }
 
-        // For `List.fold`, `init_expr` is hoisted into `prefix_stmts` ahead of the loop,
-        // so non-local `init_expr` must be pure & total to preserve first-crash / dbg order.
-        const fold_init_expr: ?Ast.ExprId = if (cons_op == .fold) blk_init: {
+        // For `List.fold` / `List.fold_with_index`, `init_expr` is hoisted into `prefix_stmts`
+        // ahead of the loop, so non-local `init_expr` must be pure & total to preserve crash order.
+        const fold_init_expr: ?Ast.ExprId = if (cons_op == .fold or cons_op == .fold_with_index) blk_init: {
             const ie = GuardedList.at(cons_args, 1);
             if (self.program.getExpr(ie).data != .local and !(try self.isExprPureTotal(ie))) return null;
             break :blk_init ie;
@@ -1542,8 +1838,8 @@ const Context = struct {
         defer visiting.deinit();
 
         const cons_cb: ?ResolvedCallback = switch (cons_op) {
-            .len => null,
-            .keep_if, .drop_if, .map, .count_if, .any, .all => blk: {
+            .len, .sum, .min, .max => null,
+            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first => blk: {
                 const ref = self.resolveFnRef(GuardedList.at(cons_args, 1), local_fn_refs, local_aliases) orelse return null;
                 if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
                 var budget: u32 = 0;
@@ -1552,7 +1848,7 @@ const Context = struct {
                 if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
                 break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
             },
-            .fold => blk: {
+            .fold, .fold_with_index => blk: {
                 const ref = self.resolveFnRef(GuardedList.at(cons_args, 2), local_fn_refs, local_aliases) orelse return null;
                 if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
                 var budget: u32 = 0;
@@ -1561,7 +1857,19 @@ const Context = struct {
                 if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
                 break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
             },
-            .none => return null,
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => return null,
         };
 
         try rev_stages.append(self.allocator, .{
@@ -1650,16 +1958,21 @@ const Context = struct {
         const stages = rev_stages.items;
 
         // Verify crash-ordering legality across the whole chain.
-        const is_short_circuit = (cons_op == .any or cons_op == .all);
+        const is_short_circuit = (cons_op == .any or cons_op == .all or cons_op == .find_first);
         var earlier_may_trap = false;
         for (stages, 0..) |st, si| {
-            const st_tc: TrapClass = if (st.callback) |cb| cb.trap_class else .total;
+            const st_tc: TrapClass = if (st.callback) |cb|
+                cb.trap_class
+            else if (st.op == .sum) blk_sum: {
+                const p = builtinNumericPrim(self.program, st.in_elem_ty).?;
+                break :blk_sum if (isIntegerPrimitive(p)) TrapClass.may_trap_guardable else TrapClass.total;
+            } else .total;
             if (is_short_circuit and si + 1 < stages.len and st_tc.mayTrap()) {
                 // Short-circuiting cannot skip a preceding stage that may trap.
                 return null;
             }
-            if (cons_op == .len and st.op == .map and st_tc.mayTrap()) {
-                // Dropping a `map` before `len` cannot skip a trapping transform.
+            if (cons_op == .len and (st.op == .map or st.op == .map_with_index) and st_tc.mayTrap()) {
+                // Dropping a `map` / `map_with_index` before `len` cannot skip a trapping transform.
                 return null;
             }
             if (si > 0 and earlier_may_trap and st_tc == .may_trap_unguardable) {
@@ -1781,6 +2094,154 @@ const Context = struct {
         const one_local = try self.freshLocal(self.u64_ty);
         try prefix_stmts.append(self.allocator, try self.addLetLocal(one_local, try self.addIntLit(1, self.u64_ty)));
 
+        // Pre-allocate `loop_params` / `loop_inits` before building cold drains so
+        // per-stage `u64` index counter params can be threaded through `drain_caps`.
+        const consumer = stages[stages.len - 1];
+        const idx_param = try self.freshLocal(self.u64_ty);
+
+        var loop_params: std.ArrayList(Ast.TypedLocal) = .empty;
+        defer loop_params.deinit(self.allocator);
+        var loop_inits: std.ArrayList(Ast.ExprId) = .empty;
+        defer loop_inits.deinit(self.allocator);
+
+        try loop_params.append(self.allocator, .{ .local = idx_param, .ty = self.u64_ty });
+        try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
+
+        var bool_locals: ?BoolLocals = null;
+        const need_bool_locals = consumer.op == .any or
+            consumer.op == .all or
+            consumer.op == .min or
+            consumer.op == .max or
+            (consumer.op == .sum and isFloatPrimitive(builtinNumericPrim(self.program, consumer.in_elem_ty).?));
+        if (need_bool_locals) {
+            const true_loc = try self.freshLocal(self.prim_bool_ty);
+            const true_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_eq,
+                .args = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(zero_local),
+                    try self.addLocalExpr(zero_local),
+                }),
+            } } });
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(true_loc, true_expr));
+
+            const false_loc = try self.freshLocal(self.prim_bool_ty);
+            const false_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_lt,
+                .args = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(zero_local),
+                    try self.addLocalExpr(zero_local),
+                }),
+            } } });
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(false_loc, false_expr));
+            bool_locals = .{ .true_local = true_loc, .false_local = false_loc };
+        }
+
+        const stage_counter_param = try self.allocator.alloc(?Ast.LocalId, stages.len);
+        defer self.allocator.free(stage_counter_param);
+        @memset(stage_counter_param, null);
+        const stage_counter_slot = try self.allocator.alloc(?usize, stages.len);
+        defer self.allocator.free(stage_counter_slot);
+        @memset(stage_counter_slot, null);
+        var counter_param_to_slot = collections.DenseMap(Ast.LocalId, usize).init(self.allocator);
+        defer counter_param_to_slot.deinit();
+
+        var seen_non_1to1 = false;
+        for (stages, 0..) |st, si| {
+            if ((st.op == .map_with_index or st.op == .fold_with_index) and seen_non_1to1) {
+                const slot = loop_params.items.len - 1;
+                const cp = try self.freshLocal(self.u64_ty);
+                try loop_params.append(self.allocator, .{ .local = cp, .ty = self.u64_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
+                stage_counter_param[si] = cp;
+                stage_counter_slot[si] = slot;
+                try counter_param_to_slot.put(cp, slot);
+            }
+            if (isNonOneToOneProducer(st.op)) seen_non_1to1 = true;
+        }
+
+        var acc_slot: ?usize = null;
+        var has_val_slot: ?usize = null;
+        switch (consumer.op) {
+            .fold, .fold_with_index => {
+                const init_copy = try BodyCopy.copy(self.program, consumer.init_expr.?);
+                const init_loc: Ast.LocalId = if (self.program.getExpr(init_copy).data == .local)
+                    self.program.getExpr(init_copy).data.local
+                else blk: {
+                    const l = try self.freshLocal(consumer.result_ty);
+                    try prefix_stmts.append(self.allocator, try self.addLetLocal(l, init_copy));
+                    break :blk l;
+                };
+                const ap = try self.freshLocal(consumer.result_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(init_loc));
+            },
+            .count_if, .len => {
+                const ap = try self.freshLocal(self.u64_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = self.u64_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
+            },
+            .map, .map_with_index, .keep_if, .drop_if, .keep_oks, .keep_errs => {
+                // Pre-allocate `list_with_capacity(len)` of output list type.
+                const len_ref = try self.addLocalExpr(len_local);
+                const out_init_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .low_level = .{
+                    .op = .list_with_capacity,
+                    .args = try self.program.addExprSpan(&.{len_ref}),
+                } } });
+                const out_init_loc = try self.freshLocal(consumer.result_ty);
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(out_init_loc, out_init_expr));
+                const ap = try self.freshLocal(consumer.result_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(out_init_loc));
+            },
+            .sum => {
+                const prim = builtinNumericPrim(self.program, consumer.in_elem_ty).?;
+                const zero_num = try self.addZeroNumericLit(consumer.in_elem_ty, prim);
+                const zero_num_loc = try self.freshLocal(consumer.in_elem_ty);
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(zero_num_loc, zero_num));
+                if (isFloatPrimitive(prim)) {
+                    const hv = try self.freshLocal(self.prim_bool_ty);
+                    has_val_slot = loop_params.items.len - 1;
+                    try loop_params.append(self.allocator, .{ .local = hv, .ty = self.prim_bool_ty });
+                    try loop_inits.append(self.allocator, try self.addLocalExpr(bool_locals.?.false_local));
+                }
+                const ap = try self.freshLocal(consumer.in_elem_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.in_elem_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_num_loc));
+            },
+            .min, .max => {
+                const prim = builtinNumericPrim(self.program, consumer.in_elem_ty).?;
+                const zero_num = try self.addZeroNumericLit(consumer.in_elem_ty, prim);
+                const zero_num_loc = try self.freshLocal(consumer.in_elem_ty);
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(zero_num_loc, zero_num));
+                const hv = try self.freshLocal(self.prim_bool_ty);
+                has_val_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = hv, .ty = self.prim_bool_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(bool_locals.?.false_local));
+                const ap = try self.freshLocal(consumer.in_elem_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.in_elem_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_num_loc));
+            },
+            .any, .all, .find_first => {},
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => unreachable, // consumer.op.isConsumer() verified
+        }
+
         // Prepare stage callees:
         // - For stage `si` that is `.may_trap_guardable` AND has an earlier `.may_trap` stage:
         //   build `cold_drain_si` (draining stages 0..si-1 sequentially on `start_idx..len-1`)
@@ -1838,16 +2299,67 @@ const Context = struct {
         defer self.allocator.free(plain_clones);
         @memset(plain_clones, null);
 
+        var sum_drain_fn: ?Ast.FnId = null;
+        var sum_drain_caps: []Ast.LocalId = &.{};
+        defer if (sum_drain_caps.len > 0) self.allocator.free(sum_drain_caps);
+
         var earlier_may_trap = false;
         for (stages, 0..) |st, si| {
-            const cb = st.callback orelse {
+            if (st.callback == null) {
+                if (st.op == .sum and earlier_may_trap and isIntegerPrimitive(builtinNumericPrim(self.program, st.in_elem_ty).?)) {
+                    var drain_caps_list: std.ArrayList(Ast.LocalId) = .empty;
+                    defer drain_caps_list.deinit(self.allocator);
+                    var drain_seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
+                    defer drain_seen.deinit();
+                    for (0..si) |pj| {
+                        for (stage_flat_caps[pj]) |cloc| {
+                            if (!drain_seen.contains(cloc)) {
+                                try drain_seen.put(cloc, {});
+                                try drain_caps_list.append(self.allocator, cloc);
+                            }
+                        }
+                        if (stage_counter_param[pj]) |cp| {
+                            if (!drain_seen.contains(cp)) {
+                                try drain_seen.put(cp, {});
+                                try drain_caps_list.append(self.allocator, cp);
+                            }
+                        }
+                        if (plain_clones[pj] == null) {
+                            const pcb = stages[pj].callback.?;
+                            plain_clones[pj] = try self.buildPlainClone(
+                                enclosing_fn,
+                                pcb.fn_id,
+                                pcb.captures,
+                                stage_flat_caps[pj],
+                                local_fn_refs,
+                                local_aliases,
+                                &cap_expr_locals,
+                                chain_ord,
+                                @intCast(pj),
+                            );
+                        }
+                    }
+                    sum_drain_fn = try self.buildColdDrainFn(
+                        enclosing_fn,
+                        xs_ty,
+                        stages[0..si],
+                        plain_clones[0..si],
+                        stage_flat_caps[0..si],
+                        stage_counter_param[0..si],
+                        drain_caps_list.items,
+                        chain_ord,
+                        @intCast(si),
+                    );
+                    sum_drain_caps = try drain_caps_list.toOwnedSlice(self.allocator);
+                }
                 continue;
-            };
+            }
+            const cb = st.callback.?;
             const needs_guard = earlier_may_trap and cb.trap_class == .may_trap_guardable;
             const has_fn_ref_capture = self.hasResolvedFnRefCapture(cb.captures, local_fn_refs, local_aliases);
 
             if (needs_guard) {
-                // Collect union of flat capture locals for stages 0..si-1 needed by `cold_drain`.
+                // Collect union of flat capture locals (and earlier stage counter params) for stages 0..si-1.
                 var drain_caps_list: std.ArrayList(Ast.LocalId) = .empty;
                 defer drain_caps_list.deinit(self.allocator);
                 var drain_seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
@@ -1857,6 +2369,12 @@ const Context = struct {
                         if (!drain_seen.contains(cloc)) {
                             try drain_seen.put(cloc, {});
                             try drain_caps_list.append(self.allocator, cloc);
+                        }
+                    }
+                    if (stage_counter_param[pj]) |cp| {
+                        if (!drain_seen.contains(cp)) {
+                            try drain_seen.put(cp, {});
+                            try drain_caps_list.append(self.allocator, cp);
                         }
                     }
                     // Ensure plain capture-free clone exists for stage `pj`.
@@ -1882,6 +2400,7 @@ const Context = struct {
                     stages[0..si],
                     plain_clones[0..si],
                     stage_flat_caps[0..si],
+                    stage_counter_param[0..si],
                     drain_caps,
                     chain_ord,
                     @intCast(si),
@@ -1956,89 +2475,11 @@ const Context = struct {
             if (cb.trap_class.mayTrap()) earlier_may_trap = true;
         }
 
-        // Now emit the single fused `ExprData.loop_`!
-        const consumer = stages[stages.len - 1];
-        const idx_param = try self.freshLocal(self.u64_ty);
-
-        var loop_params: std.ArrayList(Ast.TypedLocal) = .empty;
-        defer loop_params.deinit(self.allocator);
-        var loop_inits: std.ArrayList(Ast.ExprId) = .empty;
-        defer loop_inits.deinit(self.allocator);
-
-        try loop_params.append(self.allocator, .{ .local = idx_param, .ty = self.u64_ty });
-        try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
-
-        var acc_param: ?Ast.LocalId = null;
-        switch (consumer.op) {
-            .fold => {
-                const init_copy = try BodyCopy.copy(self.program, consumer.init_expr.?);
-                const init_loc: Ast.LocalId = if (self.program.getExpr(init_copy).data == .local)
-                    self.program.getExpr(init_copy).data.local
-                else blk: {
-                    const l = try self.freshLocal(consumer.result_ty);
-                    try prefix_stmts.append(self.allocator, try self.addLetLocal(l, init_copy));
-                    break :blk l;
-                };
-                const ap = try self.freshLocal(consumer.result_ty);
-                acc_param = ap;
-                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
-                try loop_inits.append(self.allocator, try self.addLocalExpr(init_loc));
-            },
-            .count_if, .len => {
-                const ap = try self.freshLocal(self.u64_ty);
-                acc_param = ap;
-                try loop_params.append(self.allocator, .{ .local = ap, .ty = self.u64_ty });
-                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
-            },
-            .map, .keep_if, .drop_if => {
-                // Pre-allocate `list_with_capacity(len)` of output list type.
-                const len_ref = try self.addLocalExpr(len_local);
-                const out_init_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .low_level = .{
-                    .op = .list_with_capacity,
-                    .args = try self.program.addExprSpan(&.{len_ref}),
-                } } });
-                const out_init_loc = try self.freshLocal(consumer.result_ty);
-                try prefix_stmts.append(self.allocator, try self.addLetLocal(out_init_loc, out_init_expr));
-                const ap = try self.freshLocal(consumer.result_ty);
-                acc_param = ap;
-                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
-                try loop_inits.append(self.allocator, try self.addLocalExpr(out_init_loc));
-            },
-            .any, .all => {},
-            .none => unreachable, // consumer.op.isConsumer() verified
-        }
-
-        // Build loop body:
-        //   let cond = num_is_lt(idx_param, len_local)
-        //   if cond {
-        //       let elem0 = list_get_unsafe(xs_local, idx_param)
-        //       let next_idx = num_int_add_wrap(idx_param, one_local)
-        //       <nested stage pipeline>
-        //   } else {
-        //       break(<final result>)
-        //   }
-        var bool_locals: ?BoolLocals = null;
-        if (consumer.op == .any or consumer.op == .all) {
-            const true_loc = try self.freshLocal(self.prim_bool_ty);
-            const true_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
-                .op = .num_is_eq,
-                .args = try self.program.addExprSpan(&.{
-                    try self.addLocalExpr(zero_local),
-                    try self.addLocalExpr(zero_local),
-                }),
-            } } });
-            try prefix_stmts.append(self.allocator, try self.addLetLocal(true_loc, true_expr));
-
-            const false_loc = try self.freshLocal(self.prim_bool_ty);
-            const false_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
-                .op = .num_is_lt,
-                .args = try self.program.addExprSpan(&.{
-                    try self.addLocalExpr(zero_local),
-                    try self.addLocalExpr(zero_local),
-                }),
-            } } });
-            try prefix_stmts.append(self.allocator, try self.addLetLocal(false_loc, false_expr));
-            bool_locals = .{ .true_local = true_loc, .false_local = false_loc };
+        // Initial extra loop state values (`loop_params[1..]`).
+        const init_state_vals = try self.allocator.alloc(Ast.LocalId, loop_params.items.len - 1);
+        defer self.allocator.free(init_state_vals);
+        for (loop_params.items[1..], 0..) |lp, k| {
+            init_state_vals[k] = lp.local;
         }
 
         const elem0_local = try self.freshLocal(stages[0].in_elem_ty);
@@ -2048,7 +2489,14 @@ const Context = struct {
             stages,
             0,
             elem0_local,
-            acc_param,
+            idx_param,
+            init_state_vals,
+            stage_counter_slot,
+            &counter_param_to_slot,
+            acc_slot,
+            has_val_slot,
+            sum_drain_fn,
+            sum_drain_caps,
             xs_local,
             next_idx_local,
             one_local,
@@ -2078,13 +2526,58 @@ const Context = struct {
         }
         const iter_body = try self.wrapBlockIfNeeded(&iter_stmts, pipeline_expr);
 
-        const break_val_expr: Ast.ExprId = switch (consumer.op) {
-            .fold, .count_if, .len, .map, .keep_if, .drop_if => try self.addLocalExpr(acc_param.?),
-            .any => try self.addLocalExpr(bool_locals.?.false_local),
-            .all => try self.addLocalExpr(bool_locals.?.true_local),
-            .none => unreachable, // consumer.op.isConsumer() verified
+        const break_stmt_expr: Ast.ExprId = switch (consumer.op) {
+            .fold, .fold_with_index, .count_if, .len, .map, .map_with_index, .keep_if, .drop_if, .keep_oks, .keep_errs, .sum => try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(init_state_vals[acc_slot.?]) } }),
+            .any => try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(bool_locals.?.false_local) } }),
+            .all => try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(bool_locals.?.true_local) } }),
+            .find_first => blk_ff: {
+                const info = self.inspectTryType(consumer.result_ty).?;
+                const nf_tag = self.inspectUnitTagUnion(info.err_payload_ty, "NotFound").?;
+                const err_loc = try self.freshLocal(consumer.result_ty);
+                const err_e = try self.emitTryUnitErr(info, nf_tag);
+                const brk = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(err_loc) } });
+                break :blk_ff try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(err_loc, err_e)}),
+                    .final_expr = brk,
+                } } });
+            },
+            .min, .max => blk_mm: {
+                const info = self.inspectTryType(consumer.result_ty).?;
+                const empty_tag = self.inspectUnitTagUnion(info.err_payload_ty, "ListWasEmpty").?;
+                const ok_loc = try self.freshLocal(consumer.result_ty);
+                const ok_e = try self.emitTryOk(info, try self.addLocalExpr(init_state_vals[acc_slot.?]));
+                const ok_brk = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(ok_loc, ok_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(ok_loc) } }),
+                } } });
+                const err_loc = try self.freshLocal(consumer.result_ty);
+                const err_e = try self.emitTryUnitErr(info, empty_tag);
+                const err_brk = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(err_loc, err_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(err_loc) } }),
+                } } });
+                break :blk_mm try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(init_state_vals[has_val_slot.?]),
+                        .body = ok_brk,
+                    }}),
+                    .final_else = err_brk,
+                } } });
+            },
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => unreachable, // consumer.op.isConsumer() verified
         };
-        const break_stmt_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = break_val_expr } });
 
         const cond_local = try self.freshLocal(self.prim_bool_ty);
         const cond_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
@@ -2132,19 +2625,44 @@ const Context = struct {
         };
     }
 
-    fn emitContinue(self: *Context, ret_ty: Type.TypeId, next_idx: Ast.LocalId, acc: ?Ast.LocalId) Allocator.Error!Ast.ExprId {
-        if (acc) |a| {
-            return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .continue_ = .{
-                .values = try self.program.addExprSpan(&.{
-                    try self.addLocalExpr(next_idx),
-                    try self.addLocalExpr(a),
-                }),
-            } } });
+    fn emitContinueState(self: *Context, ret_ty: Type.TypeId, next_idx: Ast.LocalId, state_vals: []const Ast.LocalId) Allocator.Error!Ast.ExprId {
+        var vals: std.ArrayList(Ast.ExprId) = .empty;
+        defer vals.deinit(self.allocator);
+        try vals.ensureTotalCapacity(self.allocator, 1 + state_vals.len);
+        vals.appendAssumeCapacity(try self.addLocalExpr(next_idx));
+        for (state_vals) |sv| {
+            vals.appendAssumeCapacity(try self.addLocalExpr(sv));
         }
         return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .continue_ = .{
-            .values = try self.program.addExprSpan(&.{
-                try self.addLocalExpr(next_idx),
-            }),
+            .values = try self.program.addExprSpan(vals.items),
+        } } });
+    }
+
+    fn emitContinueReplacing(
+        self: *Context,
+        ret_ty: Type.TypeId,
+        next_idx: Ast.LocalId,
+        state_vals: []const Ast.LocalId,
+        slot0: usize,
+        val0: Ast.LocalId,
+        maybe_slot1: ?usize,
+        maybe_val1: ?Ast.LocalId,
+    ) Allocator.Error!Ast.ExprId {
+        var vals: std.ArrayList(Ast.ExprId) = .empty;
+        defer vals.deinit(self.allocator);
+        try vals.ensureTotalCapacity(self.allocator, 1 + state_vals.len);
+        vals.appendAssumeCapacity(try self.addLocalExpr(next_idx));
+        for (state_vals, 0..) |sv, k| {
+            const loc = if (k == slot0)
+                val0
+            else if (maybe_slot1 != null and k == maybe_slot1.?)
+                maybe_val1.?
+            else
+                sv;
+            vals.appendAssumeCapacity(try self.addLocalExpr(loc));
+        }
+        return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .continue_ = .{
+            .values = try self.program.addExprSpan(vals.items),
         } } });
     }
 
@@ -2174,6 +2692,8 @@ const Context = struct {
         self: *Context,
         spec: anytype,
         primary_args: []const Ast.LocalId,
+        state_vals: []const Ast.LocalId,
+        counter_param_to_slot: *const collections.DenseMap(Ast.LocalId, usize),
         xs_local: Ast.LocalId,
         next_idx_local: Ast.LocalId,
         cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
@@ -2186,7 +2706,8 @@ const Context = struct {
         }
         if (!spec.uses_raw_captures) {
             for (spec.extra_args) |loc| {
-                try call_args.append(self.allocator, try self.addLocalExpr(loc));
+                const live_loc = if (counter_param_to_slot.get(loc)) |slot| state_vals[slot] else loc;
+                try call_args.append(self.allocator, try self.addLocalExpr(live_loc));
             }
             if (spec.pass_xs_and_next_idx) {
                 try call_args.append(self.allocator, try self.addLocalExpr(xs_local));
@@ -2227,7 +2748,14 @@ const Context = struct {
         stages: []const Stage,
         si: usize,
         cur_elem: Ast.LocalId,
-        acc_param: ?Ast.LocalId,
+        cur_idx_local: Ast.LocalId,
+        state_vals: []const Ast.LocalId,
+        stage_counter_slot: []const ?usize,
+        counter_param_to_slot: *const collections.DenseMap(Ast.LocalId, usize),
+        acc_slot: ?usize,
+        has_val_slot: ?usize,
+        sum_drain_fn: ?Ast.FnId,
+        sum_drain_caps: []const Ast.LocalId,
         xs_local: Ast.LocalId,
         next_idx_local: Ast.LocalId,
         one_local: Ast.LocalId,
@@ -2244,7 +2772,7 @@ const Context = struct {
             switch (st.op) {
                 .keep_if, .drop_if => {
                     const cb_fn = self.program.getFn(st.callback.?.fn_id);
-                    const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                    const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
                     const pred_loc = try self.freshLocal(cb_fn.ret);
                     var stmts: std.ArrayList(Ast.StmtId) = .empty;
                     defer stmts.deinit(self.allocator);
@@ -2254,7 +2782,14 @@ const Context = struct {
                         stages,
                         si + 1,
                         cur_elem,
-                        acc_param,
+                        cur_idx_local,
+                        state_vals,
+                        stage_counter_slot,
+                        counter_param_to_slot,
+                        acc_slot,
+                        has_val_slot,
+                        sum_drain_fn,
+                        sum_drain_caps,
                         xs_local,
                         next_idx_local,
                         one_local,
@@ -2262,7 +2797,7 @@ const Context = struct {
                         cap_expr_locals,
                         bool_locals,
                     );
-                    const skip_body = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+                    const skip_body = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
 
                     const true_arm = if (st.op == .keep_if) keep_body else skip_body;
                     const false_arm = if (st.op == .keep_if) skip_body else keep_body;
@@ -2275,15 +2810,84 @@ const Context = struct {
                     } } });
                     return try self.wrapBlockIfNeeded(&stmts, if_expr);
                 },
-                .map => {
+                .keep_oks, .keep_errs => {
                     const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                    const try_info = self.inspectTryType(cb_fn.ret).?;
+                    const res_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                    const res_loc = try self.freshLocal(cb_fn.ret);
+                    var stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer stmts.deinit(self.allocator);
+                    try stmts.append(self.allocator, try self.addLetLocal(res_loc, res_call));
+
+                    const next_elem = try self.freshLocal(st.out_elem_ty);
+                    const keep_body = try self.emitStagesRecursive(
+                        stages,
+                        si + 1,
+                        next_elem,
+                        cur_idx_local,
+                        state_vals,
+                        stage_counter_slot,
+                        counter_param_to_slot,
+                        acc_slot,
+                        has_val_slot,
+                        sum_drain_fn,
+                        sum_drain_caps,
+                        xs_local,
+                        next_idx_local,
+                        one_local,
+                        call_specs,
+                        cap_expr_locals,
+                        bool_locals,
+                    );
+                    const skip_body = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
+                    const match_expr = try self.emitTryMatch(
+                        try_info,
+                        res_loc,
+                        st.op == .keep_oks,
+                        next_elem,
+                        keep_body,
+                        skip_body,
+                        loop_ret_ty,
+                    );
+                    return try self.wrapBlockIfNeeded(&stmts, match_expr);
+                },
+                .map, .map_with_index => {
+                    const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                    var stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer stmts.deinit(self.allocator);
+
+                    // Advance dedicated stage counter if present (must advance even when skipping total map before `.len`).
+                    const next_state = try self.allocator.dupe(Ast.LocalId, state_vals);
+                    defer self.allocator.free(next_state);
+                    const stage_idx_loc: Ast.LocalId = if (stage_counter_slot[si]) |slot| blk_cnt: {
+                        const cur_c = state_vals[slot];
+                        const next_c = try self.freshLocal(self.u64_ty);
+                        const inc_c = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                            .op = .num_int_add_wrap,
+                            .args = try self.program.addExprSpan(&.{
+                                try self.addLocalExpr(cur_c),
+                                try self.addLocalExpr(one_local),
+                            }),
+                        } } });
+                        try stmts.append(self.allocator, try self.addLetLocal(next_c, inc_c));
+                        next_state[slot] = next_c;
+                        break :blk_cnt cur_c;
+                    } else cur_idx_local;
+
                     // Note: if consumer is `.len` and this map is `.total`, we can skip calling `f`!
                     if (consumer.op == .len and si + 1 == stages.len - 1 and st.callback.?.trap_class == .total) {
-                        return try self.emitStagesRecursive(
+                        const rest = try self.emitStagesRecursive(
                             stages,
                             si + 1,
                             cur_elem,
-                            acc_param,
+                            cur_idx_local,
+                            next_state,
+                            stage_counter_slot,
+                            counter_param_to_slot,
+                            acc_slot,
+                            has_val_slot,
+                            sum_drain_fn,
+                            sum_drain_caps,
                             xs_local,
                             next_idx_local,
                             one_local,
@@ -2291,17 +2895,26 @@ const Context = struct {
                             cap_expr_locals,
                             bool_locals,
                         );
+                        return try self.wrapBlockIfNeeded(&stmts, rest);
                     }
-                    const map_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                    const map_call = if (st.op == .map)
+                        try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret)
+                    else
+                        try self.emitStageCall(call_specs[si], &.{ cur_elem, stage_idx_loc }, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
                     const next_elem = try self.freshLocal(st.out_elem_ty);
-                    var stmts: std.ArrayList(Ast.StmtId) = .empty;
-                    defer stmts.deinit(self.allocator);
                     try stmts.append(self.allocator, try self.addLetLocal(next_elem, map_call));
                     const rest = try self.emitStagesRecursive(
                         stages,
                         si + 1,
                         next_elem,
-                        acc_param,
+                        cur_idx_local,
+                        next_state,
+                        stage_counter_slot,
+                        counter_param_to_slot,
+                        acc_slot,
+                        has_val_slot,
+                        sum_drain_fn,
+                        sum_drain_caps,
                         xs_local,
                         next_idx_local,
                         one_local,
@@ -2311,7 +2924,29 @@ const Context = struct {
                     );
                     return try self.wrapBlockIfNeeded(&stmts, rest);
                 },
-                .none, .fold, .count_if, .any, .all, .len => unreachable, // non-last stages are producers
+                .none,
+                .fold,
+                .fold_with_index,
+                .count_if,
+                .any,
+                .all,
+                .len,
+                .find_first,
+                .sum,
+                .min,
+                .max,
+                .join_map,
+                .take_first,
+                .drop_first,
+                .repeat,
+                .str_join_with,
+                .map_try,
+                .keep_if_try,
+                .fold_try,
+                .for_each_bang,
+                .map_try_bang,
+                .keep_if_try_bang,
+                => unreachable, // non-last stages are producers
             }
         }
 
@@ -2319,43 +2954,79 @@ const Context = struct {
         var stmts: std.ArrayList(Ast.StmtId) = .empty;
         defer stmts.deinit(self.allocator);
         switch (st.op) {
-            .fold => {
-                const next_acc_call = try self.emitStageCall(
-                    call_specs[si],
-                    &.{ acc_param.?, cur_elem },
-                    xs_local,
-                    next_idx_local,
-                    cap_expr_locals,
-                    loop_ret_ty,
-                );
+            .fold, .fold_with_index => {
+                const a_slot = acc_slot.?;
+                const cur_acc = state_vals[a_slot];
+                const next_state = try self.allocator.dupe(Ast.LocalId, state_vals);
+                defer self.allocator.free(next_state);
+                const next_acc_call = if (st.op == .fold)
+                    try self.emitStageCall(
+                        call_specs[si],
+                        &.{ cur_acc, cur_elem },
+                        state_vals,
+                        counter_param_to_slot,
+                        xs_local,
+                        next_idx_local,
+                        cap_expr_locals,
+                        loop_ret_ty,
+                    )
+                else blk_fwi: {
+                    const stage_idx_loc: Ast.LocalId = if (stage_counter_slot[si]) |slot| blk_c: {
+                        const cur_c = state_vals[slot];
+                        const next_c = try self.freshLocal(self.u64_ty);
+                        const inc_c = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                            .op = .num_int_add_wrap,
+                            .args = try self.program.addExprSpan(&.{
+                                try self.addLocalExpr(cur_c),
+                                try self.addLocalExpr(one_local),
+                            }),
+                        } } });
+                        try stmts.append(self.allocator, try self.addLetLocal(next_c, inc_c));
+                        next_state[slot] = next_c;
+                        break :blk_c cur_c;
+                    } else cur_idx_local;
+                    break :blk_fwi try self.emitStageCall(
+                        call_specs[si],
+                        &.{ cur_acc, cur_elem, stage_idx_loc },
+                        state_vals,
+                        counter_param_to_slot,
+                        xs_local,
+                        next_idx_local,
+                        cap_expr_locals,
+                        loop_ret_ty,
+                    );
+                };
                 const next_acc = try self.freshLocal(loop_ret_ty);
                 try stmts.append(self.allocator, try self.addLetLocal(next_acc, next_acc_call));
-                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_acc);
+                next_state[a_slot] = next_acc;
+                const cont = try self.emitContinueState(loop_ret_ty, next_idx_local, next_state);
                 return try self.wrapBlockIfNeeded(&stmts, cont);
             },
             .len => {
+                const a_slot = acc_slot.?;
                 const inc_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
                     .op = .num_int_add_wrap,
                     .args = try self.program.addExprSpan(&.{
-                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(state_vals[a_slot]),
                         try self.addLocalExpr(one_local),
                     }),
                 } } });
                 const next_acc = try self.freshLocal(self.u64_ty);
                 try stmts.append(self.allocator, try self.addLetLocal(next_acc, inc_expr));
-                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_acc);
+                const cont = try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_acc, null, null);
                 return try self.wrapBlockIfNeeded(&stmts, cont);
             },
             .count_if => {
+                const a_slot = acc_slot.?;
                 const cb_fn = self.program.getFn(st.callback.?.fn_id);
-                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
                 const pred_loc = try self.freshLocal(cb_fn.ret);
                 try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
 
                 const inc_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
                     .op = .num_int_add_wrap,
                     .args = try self.program.addExprSpan(&.{
-                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(state_vals[a_slot]),
                         try self.addLocalExpr(one_local),
                     }),
                 } } });
@@ -2363,8 +3034,8 @@ const Context = struct {
                 var inc_stmts: std.ArrayList(Ast.StmtId) = .empty;
                 defer inc_stmts.deinit(self.allocator);
                 try inc_stmts.append(self.allocator, try self.addLetLocal(next_acc, inc_expr));
-                const inc_cont = try self.wrapBlockIfNeeded(&inc_stmts, try self.emitContinue(loop_ret_ty, next_idx_local, next_acc));
-                const keep_cont = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+                const inc_cont = try self.wrapBlockIfNeeded(&inc_stmts, try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_acc, null, null));
+                const keep_cont = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
 
                 const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
                     .branches = try self.program.addIfBranchSpan(&.{.{
@@ -2377,7 +3048,7 @@ const Context = struct {
             },
             .any, .all => {
                 const cb_fn = self.program.getFn(st.callback.?.fn_id);
-                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
                 const pred_loc = try self.freshLocal(cb_fn.ret);
                 try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
 
@@ -2386,7 +3057,7 @@ const Context = struct {
                 else
                     try self.addLocalExpr(bool_locals.?.false_local);
                 const early_break = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = early_val } });
-                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, null);
+                const cont = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
 
                 const true_arm = if (st.op == .any) early_break else cont;
                 const false_arm = if (st.op == .any) cont else early_break;
@@ -2399,34 +3070,81 @@ const Context = struct {
                 } } });
                 return try self.wrapBlockIfNeeded(&stmts, if_expr);
             },
-            .map => {
+            .find_first => {
                 const cb_fn = self.program.getFn(st.callback.?.fn_id);
-                const map_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
+
+                const try_info = self.inspectTryType(loop_ret_ty).?;
+                const ok_loc = try self.freshLocal(loop_ret_ty);
+                const ok_val = try self.emitTryOk(try_info, try self.addLocalExpr(cur_elem));
+                const early_break = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(ok_loc, ok_val)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = try self.addLocalExpr(ok_loc) } }),
+                } } });
+                const cont = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
+
+                const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(pred_loc),
+                        .body = early_break,
+                    }}),
+                    .final_else = cont,
+                } } });
+                return try self.wrapBlockIfNeeded(&stmts, if_expr);
+            },
+            .map, .map_with_index => {
+                const a_slot = acc_slot.?;
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const next_state = try self.allocator.dupe(Ast.LocalId, state_vals);
+                defer self.allocator.free(next_state);
+                const map_call = if (st.op == .map)
+                    try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret)
+                else blk_mwi: {
+                    const stage_idx_loc: Ast.LocalId = if (stage_counter_slot[si]) |slot| blk_c: {
+                        const cur_c = state_vals[slot];
+                        const next_c = try self.freshLocal(self.u64_ty);
+                        const inc_c = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                            .op = .num_int_add_wrap,
+                            .args = try self.program.addExprSpan(&.{
+                                try self.addLocalExpr(cur_c),
+                                try self.addLocalExpr(one_local),
+                            }),
+                        } } });
+                        try stmts.append(self.allocator, try self.addLetLocal(next_c, inc_c));
+                        next_state[slot] = next_c;
+                        break :blk_c cur_c;
+                    } else cur_idx_local;
+                    break :blk_mwi try self.emitStageCall(call_specs[si], &.{ cur_elem, stage_idx_loc }, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                };
                 const mapped_loc = try self.freshLocal(st.out_elem_ty);
                 try stmts.append(self.allocator, try self.addLetLocal(mapped_loc, map_call));
 
                 const append_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .low_level = .{
                     .op = .list_append_unsafe,
                     .args = try self.program.addExprSpan(&.{
-                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(state_vals[a_slot]),
                         try self.addLocalExpr(mapped_loc),
                     }),
                 } } });
                 const next_out = try self.freshLocal(loop_ret_ty);
                 try stmts.append(self.allocator, try self.addLetLocal(next_out, append_expr));
-                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_out);
+                next_state[a_slot] = next_out;
+                const cont = try self.emitContinueState(loop_ret_ty, next_idx_local, next_state);
                 return try self.wrapBlockIfNeeded(&stmts, cont);
             },
             .keep_if, .drop_if => {
+                const a_slot = acc_slot.?;
                 const cb_fn = self.program.getFn(st.callback.?.fn_id);
-                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
                 const pred_loc = try self.freshLocal(cb_fn.ret);
                 try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
 
                 const append_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .low_level = .{
                     .op = .list_append_unsafe,
                     .args = try self.program.addExprSpan(&.{
-                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(state_vals[a_slot]),
                         try self.addLocalExpr(cur_elem),
                     }),
                 } } });
@@ -2434,8 +3152,8 @@ const Context = struct {
                 var app_stmts: std.ArrayList(Ast.StmtId) = .empty;
                 defer app_stmts.deinit(self.allocator);
                 try app_stmts.append(self.allocator, try self.addLetLocal(next_out, append_expr));
-                const app_cont = try self.wrapBlockIfNeeded(&app_stmts, try self.emitContinue(loop_ret_ty, next_idx_local, next_out));
-                const skip_cont = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+                const app_cont = try self.wrapBlockIfNeeded(&app_stmts, try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_out, null, null));
+                const skip_cont = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
 
                 const true_arm = if (st.op == .keep_if) app_cont else skip_cont;
                 const false_arm = if (st.op == .keep_if) skip_cont else app_cont;
@@ -2448,7 +3166,181 @@ const Context = struct {
                 } } });
                 return try self.wrapBlockIfNeeded(&stmts, if_expr);
             },
-            .none => unreachable, // consumer.op.isConsumer() verified
+            .keep_oks, .keep_errs => {
+                const a_slot = acc_slot.?;
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const try_info = self.inspectTryType(cb_fn.ret).?;
+                const res_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const res_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(res_loc, res_call));
+
+                const kept_loc = try self.freshLocal(st.out_elem_ty);
+                const append_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .low_level = .{
+                    .op = .list_append_unsafe,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(state_vals[a_slot]),
+                        try self.addLocalExpr(kept_loc),
+                    }),
+                } } });
+                const next_out = try self.freshLocal(loop_ret_ty);
+                var app_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer app_stmts.deinit(self.allocator);
+                try app_stmts.append(self.allocator, try self.addLetLocal(next_out, append_expr));
+                const app_cont = try self.wrapBlockIfNeeded(&app_stmts, try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_out, null, null));
+                const skip_cont = try self.emitContinueState(loop_ret_ty, next_idx_local, state_vals);
+                const match_expr = try self.emitTryMatch(
+                    try_info,
+                    res_loc,
+                    st.op == .keep_oks,
+                    kept_loc,
+                    app_cont,
+                    skip_cont,
+                    loop_ret_ty,
+                );
+                return try self.wrapBlockIfNeeded(&stmts, match_expr);
+            },
+            .sum => {
+                const a_slot = acc_slot.?;
+                const cur_acc = state_vals[a_slot];
+                const prim = builtinNumericPrim(self.program, st.in_elem_ty).?;
+                if (isFloatPrimitive(prim)) {
+                    const hv_slot = has_val_slot.?;
+                    const add_expr = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .low_level = .{
+                        .op = .num_float_add,
+                        .args = try self.program.addExprSpan(&.{
+                            try self.addLocalExpr(cur_acc),
+                            try self.addLocalExpr(cur_elem),
+                        }),
+                    } } });
+                    const next_acc = try self.freshLocal(st.in_elem_ty);
+                    var add_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer add_stmts.deinit(self.allocator);
+                    try add_stmts.append(self.allocator, try self.addLetLocal(next_acc, add_expr));
+                    const add_cont = try self.wrapBlockIfNeeded(&add_stmts, try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_acc, hv_slot, bool_locals.?.true_local));
+                    const first_cont = try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, cur_elem, hv_slot, bool_locals.?.true_local);
+                    return try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                        .branches = try self.program.addIfBranchSpan(&.{.{
+                            .cond = try self.addLocalExpr(state_vals[hv_slot]),
+                            .body = add_cont,
+                        }}),
+                        .final_else = first_cont,
+                    } } });
+                } else if (sum_drain_fn) |drain_fn| {
+                    const ov_loc = try self.freshLocal(self.prim_bool_ty);
+                    const ov_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                        .op = .num_int_add_overflows,
+                        .args = try self.program.addExprSpan(&.{
+                            try self.addLocalExpr(cur_acc),
+                            try self.addLocalExpr(cur_elem),
+                        }),
+                    } } });
+                    try stmts.append(self.allocator, try self.addLetLocal(ov_loc, ov_expr));
+
+                    var drain_args: std.ArrayList(Ast.ExprId) = .empty;
+                    defer drain_args.deinit(self.allocator);
+                    try drain_args.append(self.allocator, try self.addLocalExpr(xs_local));
+                    try drain_args.append(self.allocator, try self.addLocalExpr(next_idx_local));
+                    for (sum_drain_caps) |dc| {
+                        const live_dc = if (counter_param_to_slot.get(dc)) |sl| state_vals[sl] else dc;
+                        try drain_args.append(self.allocator, try self.addLocalExpr(live_dc));
+                    }
+                    const drain_call = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .call_proc = .{
+                        .callee = .{ .lifted = drain_fn },
+                        .args = try self.program.addExprSpan(drain_args.items),
+                        .captures = .empty(),
+                        .is_cold = true,
+                    } } });
+                    const crash_add = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .low_level = .{
+                        .op = .num_int_add_crash_on_overflow,
+                        .args = try self.program.addExprSpan(&.{
+                            try self.addLocalExpr(cur_acc),
+                            try self.addLocalExpr(cur_elem),
+                        }),
+                    } } });
+                    const trap_block = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .block = .{
+                        .statements = try self.program.addStmtSpan(&.{try self.addLetWildcard(drain_call)}),
+                        .final_expr = crash_add,
+                    } } });
+                    const wrap_add = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .low_level = .{
+                        .op = .num_int_add_wrap,
+                        .args = try self.program.addExprSpan(&.{
+                            try self.addLocalExpr(cur_acc),
+                            try self.addLocalExpr(cur_elem),
+                        }),
+                    } } });
+                    const guarded_add = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .if_ = .{
+                        .branches = try self.program.addIfBranchSpan(&.{.{
+                            .cond = try self.addLocalExpr(ov_loc),
+                            .body = trap_block,
+                        }}),
+                        .final_else = wrap_add,
+                    } } });
+                    const next_acc = try self.freshLocal(st.in_elem_ty);
+                    try stmts.append(self.allocator, try self.addLetLocal(next_acc, guarded_add));
+                    const cont = try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_acc, null, null);
+                    return try self.wrapBlockIfNeeded(&stmts, cont);
+                } else {
+                    const add_expr = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .low_level = .{
+                        .op = .num_int_add_crash_on_overflow,
+                        .args = try self.program.addExprSpan(&.{
+                            try self.addLocalExpr(cur_acc),
+                            try self.addLocalExpr(cur_elem),
+                        }),
+                    } } });
+                    const next_acc = try self.freshLocal(st.in_elem_ty);
+                    try stmts.append(self.allocator, try self.addLetLocal(next_acc, add_expr));
+                    const cont = try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_acc, null, null);
+                    return try self.wrapBlockIfNeeded(&stmts, cont);
+                }
+            },
+            .min, .max => {
+                const a_slot = acc_slot.?;
+                const hv_slot = has_val_slot.?;
+                const cur_best = state_vals[a_slot];
+                const cmp_op: base.LowLevel = if (st.op == .min) .num_is_lt else .num_is_gt;
+                const cmp_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                    .op = cmp_op,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(cur_best),
+                        try self.addLocalExpr(cur_elem),
+                    }),
+                } } });
+                const cmp_loc = try self.freshLocal(self.prim_bool_ty);
+                const pick_expr = try self.program.addExpr(.{ .ty = st.in_elem_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(cmp_loc),
+                        .body = try self.addLocalExpr(cur_best),
+                    }}),
+                    .final_else = try self.addLocalExpr(cur_elem),
+                } } });
+                const next_best = try self.freshLocal(st.in_elem_ty);
+                var cmp_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer cmp_stmts.deinit(self.allocator);
+                try cmp_stmts.append(self.allocator, try self.addLetLocal(cmp_loc, cmp_expr));
+                try cmp_stmts.append(self.allocator, try self.addLetLocal(next_best, pick_expr));
+                const cmp_cont = try self.wrapBlockIfNeeded(&cmp_stmts, try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, next_best, hv_slot, bool_locals.?.true_local));
+                const first_cont = try self.emitContinueReplacing(loop_ret_ty, next_idx_local, state_vals, a_slot, cur_elem, hv_slot, bool_locals.?.true_local);
+                return try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(state_vals[hv_slot]),
+                        .body = cmp_cont,
+                    }}),
+                    .final_else = first_cont,
+                } } });
+            },
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            .none,
+            => unreachable, // consumer.op.isConsumer() verified
         }
     }
 
@@ -2480,6 +3372,7 @@ const Context = struct {
         earlier_stages: []const Stage,
         plain_clones: []const ?Ast.FnId,
         stage_flat_caps: []const []Ast.LocalId,
+        stage_counter_params: []const ?Ast.LocalId,
         drain_caps: []const Ast.LocalId,
         chain_ord: u32,
         stage_ord: u32,
@@ -2543,14 +3436,42 @@ const Context = struct {
             const next_j = try self.freshLocal(self.u64_ty);
             const elem0 = try self.freshLocal(earlier_stages[0].in_elem_ty);
 
+            var d_loop_params: std.ArrayList(Ast.TypedLocal) = .empty;
+            defer d_loop_params.deinit(self.allocator);
+            var d_loop_inits: std.ArrayList(Ast.ExprId) = .empty;
+            defer d_loop_inits.deinit(self.allocator);
+            try d_loop_params.append(self.allocator, .{ .local = j_param, .ty = self.u64_ty });
+            try d_loop_inits.append(self.allocator, try self.addLocalExpr(start_param));
+
+            const d_cnt_slot = try self.allocator.alloc(?usize, t + 1);
+            defer self.allocator.free(d_cnt_slot);
+            @memset(d_cnt_slot, null);
+            for (0..t + 1) |pj| {
+                if (stage_counter_params[pj]) |cp| {
+                    const slot = d_loop_params.items.len - 1;
+                    const dp = try self.freshLocal(self.u64_ty);
+                    try d_loop_params.append(self.allocator, .{ .local = dp, .ty = self.u64_ty });
+                    try d_loop_inits.append(self.allocator, try self.addLocalExpr(cap_to_param.get(cp).?));
+                    d_cnt_slot[pj] = slot;
+                }
+            }
+
+            const d_init_state = try self.allocator.alloc(Ast.LocalId, d_loop_params.items.len - 1);
+            defer self.allocator.free(d_init_state);
+            for (d_loop_params.items[1..], 0..) |dp, k| d_init_state[k] = dp.local;
+
             const step_body = try self.emitDrainPrefixRecursive(
                 earlier_stages[0 .. t + 1],
                 plain_clones[0 .. t + 1],
                 stage_flat_caps[0 .. t + 1],
+                d_cnt_slot,
                 &cap_to_param,
                 0,
                 elem0,
+                j_param,
                 next_j,
+                one_loc,
+                d_init_state,
             );
 
             var iter_stmts: std.ArrayList(Ast.StmtId) = .empty;
@@ -2597,8 +3518,8 @@ const Context = struct {
                 .final_expr = lp_if,
             } } });
             const lp = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .loop_ = .{
-                .params = try self.program.addTypedLocalSpan(&.{.{ .local = j_param, .ty = self.u64_ty }}),
-                .initial_values = try self.program.addExprSpan(&.{try self.addLocalExpr(start_param)}),
+                .params = try self.program.addTypedLocalSpan(d_loop_params.items),
+                .initial_values = try self.program.addExprSpan(d_loop_inits.items),
                 .body = lp_body,
             } } });
             try stmts.append(self.allocator, try self.addLetWildcard(lp));
@@ -2622,18 +3543,45 @@ const Context = struct {
         prefix_stages: []const Stage,
         plain_clones: []const ?Ast.FnId,
         stage_flat_caps: []const []Ast.LocalId,
+        d_cnt_slot: []const ?usize,
         cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
         si: usize,
         cur_elem: Ast.LocalId,
+        j_param: Ast.LocalId,
         next_j: Ast.LocalId,
+        one_loc: Ast.LocalId,
+        d_state: []const Ast.LocalId,
     ) Allocator.Error!Ast.ExprId {
         const st = prefix_stages[si];
         const clone_id = plain_clones[si].?;
         const ret_ty = self.program.getFn(clone_id).ret;
 
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        const next_d_state = try self.allocator.dupe(Ast.LocalId, d_state);
+        defer self.allocator.free(next_d_state);
+
         var call_args: std.ArrayList(Ast.ExprId) = .empty;
         defer call_args.deinit(self.allocator);
         try call_args.append(self.allocator, try self.addLocalExpr(cur_elem));
+        if (st.op == .map_with_index) {
+            const idx_loc: Ast.LocalId = if (d_cnt_slot[si]) |slot| blk_dc: {
+                const cur_c = d_state[slot];
+                const next_c = try self.freshLocal(self.u64_ty);
+                const inc_c = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                    .op = .num_int_add_wrap,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(cur_c),
+                        try self.addLocalExpr(one_loc),
+                    }),
+                } } });
+                try stmts.append(self.allocator, try self.addLetLocal(next_c, inc_c));
+                next_d_state[slot] = next_c;
+                break :blk_dc cur_c;
+            } else j_param;
+            try call_args.append(self.allocator, try self.addLocalExpr(idx_loc));
+        }
         for (stage_flat_caps[si]) |cloc| {
             try call_args.append(self.allocator, try self.addLocalExpr(cap_to_param.get(cloc).?));
         }
@@ -2644,12 +3592,9 @@ const Context = struct {
             .is_cold = true,
         } } });
 
-        var stmts: std.ArrayList(Ast.StmtId) = .empty;
-        defer stmts.deinit(self.allocator);
-
         if (si + 1 == prefix_stages.len) {
             try stmts.append(self.allocator, try self.addLetWildcard(call_e));
-            return try self.wrapBlockIfNeeded(&stmts, try self.emitContinue(self.u64_ty, next_j, null));
+            return try self.wrapBlockIfNeeded(&stmts, try self.emitContinueState(self.u64_ty, next_j, next_d_state));
         }
 
         switch (st.op) {
@@ -2660,12 +3605,16 @@ const Context = struct {
                     prefix_stages,
                     plain_clones,
                     stage_flat_caps,
+                    d_cnt_slot,
                     cap_to_param,
                     si + 1,
                     cur_elem,
+                    j_param,
                     next_j,
+                    one_loc,
+                    next_d_state,
                 );
-                const skip = try self.emitContinue(self.u64_ty, next_j, null);
+                const skip = try self.emitContinueState(self.u64_ty, next_j, next_d_state);
                 const if_e = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .if_ = .{
                     .branches = try self.program.addIfBranchSpan(&.{.{
                         .cond = try self.addLocalExpr(pred_loc),
@@ -2675,21 +3624,77 @@ const Context = struct {
                 } } });
                 return try self.wrapBlockIfNeeded(&stmts, if_e);
             },
-            .map => {
+            .keep_oks, .keep_errs => {
+                const try_info = self.inspectTryType(ret_ty).?;
+                const res_loc = try self.freshLocal(ret_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(res_loc, call_e));
+                const next_elem = try self.freshLocal(st.out_elem_ty);
+                const rest = try self.emitDrainPrefixRecursive(
+                    prefix_stages,
+                    plain_clones,
+                    stage_flat_caps,
+                    d_cnt_slot,
+                    cap_to_param,
+                    si + 1,
+                    next_elem,
+                    j_param,
+                    next_j,
+                    one_loc,
+                    next_d_state,
+                );
+                const skip = try self.emitContinueState(self.u64_ty, next_j, next_d_state);
+                const match_e = try self.emitTryMatch(
+                    try_info,
+                    res_loc,
+                    st.op == .keep_oks,
+                    next_elem,
+                    rest,
+                    skip,
+                    self.u64_ty,
+                );
+                return try self.wrapBlockIfNeeded(&stmts, match_e);
+            },
+            .map, .map_with_index => {
                 const next_elem = try self.freshLocal(st.out_elem_ty);
                 try stmts.append(self.allocator, try self.addLetLocal(next_elem, call_e));
                 const rest = try self.emitDrainPrefixRecursive(
                     prefix_stages,
                     plain_clones,
                     stage_flat_caps,
+                    d_cnt_slot,
                     cap_to_param,
                     si + 1,
                     next_elem,
+                    j_param,
                     next_j,
+                    one_loc,
+                    next_d_state,
                 );
                 return try self.wrapBlockIfNeeded(&stmts, rest);
             },
-            .none, .fold, .count_if, .any, .all, .len => unreachable, // prefix stages are producers
+            .none,
+            .fold,
+            .fold_with_index,
+            .count_if,
+            .any,
+            .all,
+            .len,
+            .find_first,
+            .sum,
+            .min,
+            .max,
+            .join_map,
+            .take_first,
+            .drop_first,
+            .repeat,
+            .str_join_with,
+            .map_try,
+            .keep_if_try,
+            .fold_try,
+            .for_each_bang,
+            .map_try_bang,
+            .keep_if_try_bang,
+            => unreachable, // prefix stages are producers
         }
     }
 

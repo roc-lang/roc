@@ -454,7 +454,8 @@ pub const Constants = struct {
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
     /// 214: `ModuleEnv` records explicit `Builtin.List` combinator identities for fusion.
-    pub const CACHE_VERSION = 214;
+    /// 215: widen `BuiltinListOp` metadata to cover Try-filtering, indexed, slicing, flattening, Str.join_with, and effectful combinators.
+    pub const CACHE_VERSION = 215;
 };
 
 /// Configuration for the Roc cache system.

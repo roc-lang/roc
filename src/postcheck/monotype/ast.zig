@@ -400,8 +400,7 @@ pub const FnTemplate = struct {
         /// source and from nowhere else (`templateHasSingleSourceCall`).
         single_source_call: bool = false,
         /// Producer-owned `Builtin.List` combinator identity for list pipeline fusion.
-        builtin_list_op_raw: u4 = 0,
-        _padding: u2 = 0,
+        builtin_list_op_raw: u6 = 0,
     };
 
     /// Return the producer-owned `Builtin.List` combinator identity for this template.
@@ -416,7 +415,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    std.debug.assert(@typeInfo(base.BuiltinListOp).@"enum".field_names.len <= 16);
+    std.debug.assert(@typeInfo(base.BuiltinListOp).@"enum".field_names.len <= 64);
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
 }
 
