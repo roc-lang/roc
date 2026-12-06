@@ -35857,7 +35857,11 @@ separate drafts. A specialization is keyed by its sealed request interface:
 deferred emission calls one prepared callee per sealed type and requires every
 other callee prepared for that type to be a draft of the same template, with
 equal evidence, codec contract and lexical context, whose request seals to the
-same type.
+same type. Deferred emission adds nothing to the frozen graph: the generated
+recursive helper of a derived inspection, equality or hash has a callee type
+built over the sealed types emission runs at, so it is a final store type, and
+only a derivation lowered while the graph still accepts relations builds that
+callee type as a graph node.
 
 SIMD inspection appends lane text directly into the result string without
 materializing lane or string lists. Eight- and sixteen-lane results always
