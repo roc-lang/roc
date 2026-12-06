@@ -17,7 +17,7 @@ const RocStr = @import("roc_str_view").RocStr;
 const roc_args = @import("roc_args");
 const RocList = @import("roc_str_view").RocList;
 const shim_symbols = @import("shim_symbols");
-const linux_static_pie = @import("linux_static_pie");
+const static_pie = @import("static_pie");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
@@ -175,7 +175,7 @@ const linux_arch: LinuxArch = switch (builtin.cpu.arch) {
 
 fn linuxRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
     @disableInstrumentation();
-    linux_static_pie.relocate(argc, argv);
+    static_pie.relocate(argc, argv);
 }
 
 fn linuxStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {

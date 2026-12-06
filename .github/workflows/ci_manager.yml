@@ -551,8 +551,9 @@ jobs:
 
   # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
   # them), so the BSD smoke test cross-compiles the builtin platform's hello
-  # world on Linux and runs the executables inside BSD VMs below. OpenBSD is
-  # absent because the builtin platform cannot cross-link it.
+  # world on Linux, with the LLVM and dev backends, and runs the executables
+  # inside BSD VMs below. OpenBSD is absent because the builtin platform
+  # cannot cross-link it.
   #
   # The release roc it builds is also the Linux head binary of `perf`.
   bsd-build-hello-world:
@@ -594,9 +595,11 @@ jobs:
 
           mkdir bsd-hello-world
           for target in x64freebsd x64netbsd; do
-            ./zig-out/bin/roc build --opt=speed --no-cache \
-              --target="$target" --output="bsd-hello-world/hello_$target" \
-              test/echo/hello.roc
+            for opt in speed dev; do
+              ./zig-out/bin/roc build --opt="$opt" --no-cache \
+                --target="$target" --output="bsd-hello-world/hello_${target}_$opt" \
+                test/echo/hello.roc
+            done
           done
 
       - name: Upload BSD executables
@@ -644,9 +647,11 @@ jobs:
           - os: freebsd
             version: '15.1'
             target: x64freebsd
+            opts: speed dev
           - os: netbsd
             version: '11.0'
             target: x64netbsd
+            opts: speed dev
     steps:
       - name: Download BSD executables
         uses: actions/download-artifact@v8.0.1 # ratchet:actions/download-artifact@v8.0.1
@@ -664,14 +669,17 @@ jobs:
         run: |
           set -eu
 
-          chmod +x ./hello_${{ matrix.target }}
-          output="$(./hello_${{ matrix.target }})"
-          echo "$output"
+          for opt in ${{ matrix.opts }}; do
+            exe="./hello_${{ matrix.target }}_$opt"
+            chmod +x "$exe"
+            output="$("$exe")"
+            echo "$opt: $output"
 
-          if [ "$output" != "Hello, World!" ]; then
-            echo "Expected 'Hello, World!' but got '$output'."
-            exit 1
-          fi
+            if [ "$output" != "Hello, World!" ]; then
+              echo "Expected 'Hello, World!' from $exe but got '$output'."
+              exit 1
+            fi
+          done
 
   finish:
     needs:
