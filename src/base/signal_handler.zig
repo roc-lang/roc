@@ -192,6 +192,8 @@ fn faultFrame(cpu: anytype) ?FaultFrame {
         @intCast(cpu.gprs.get(.rsp))
     else if (comptime builtin.cpu.arch == .aarch64)
         @intCast(cpu.sp)
+    else if (comptime builtin.cpu.arch == .arm)
+        cpu.r[13]
     else
         return null;
     const stack_low = if (comptime builtin.os.tag == .windows)
@@ -432,6 +434,33 @@ fn stackPointerFromSignalContext(context: ?*anyopaque) ?usize {
             const uc: *const ucontext_t = @ptrCast(@alignCast(raw_context));
             return @intCast(uc.uc_mcontext.sp);
         },
+        .arm => {
+            // Linux arm ucontext_t; uc_mcontext (the kernel's struct
+            // sigcontext) follows uc_stack directly, and uc_sigmask comes
+            // after it.
+            const stack_t = extern struct { ss_sp: ?*anyopaque, ss_flags: i32, ss_size: usize };
+            const mcontext_t = extern struct {
+                trap_no: u32,
+                error_code: u32,
+                oldmask: u32,
+                regs: [11]u32,
+                fp: u32,
+                ip: u32,
+                sp: u32,
+                lr: u32,
+                pc: u32,
+                cpsr: u32,
+                fault_address: u32,
+            };
+            const ucontext_t = extern struct {
+                uc_flags: u32,
+                uc_link: ?*anyopaque,
+                uc_stack: stack_t,
+                uc_mcontext: mcontext_t,
+            };
+            const uc: *const ucontext_t = @ptrCast(@alignCast(raw_context));
+            return @intCast(uc.uc_mcontext.sp);
+        },
         .ez80,
         .m88k,
         .spork8,
@@ -439,7 +468,6 @@ fn stackPointerFromSignalContext(context: ?*anyopaque) ?usize {
         .amdgcn,
         .arc,
         .arceb,
-        .arm,
         .armeb,
         .aarch64_be,
         .avr,
@@ -858,4 +886,16 @@ test "installForCurrentThread records current stack bounds" {
         const bounds = currentThreadStackBoundsForTest() orelse return error.TestUnexpectedResult;
         try std.testing.expect(bounds.low < bounds.high);
     }
+}
+
+test "a fault's frame is known on every CPU that runs generated code natively" {
+    if (comptime !supports_posix_signals) return error.SkipZigTest;
+    const arch = builtin.cpu.arch;
+    if (comptime arch != .x86_64 and arch != .aarch64 and arch != .arm) return error.SkipZigTest;
+
+    const bounds = currentThreadStackBoundsForTest() orelse return error.TestUnexpectedResult;
+    const cpu = std.debug.cpu_context.Native.current();
+    const frame = faultFrame(cpu) orelse return error.NoFaultFrame;
+    try std.testing.expect(frame.low >= bounds.low and frame.low < bounds.high);
+    try std.testing.expect(frame.fp >= frame.low and frame.fp < bounds.high);
 }
