@@ -15477,7 +15477,7 @@ A dict key of a closed union of payload-free tags demands the format method
 a string and calls that method when the string names none of the key type's
 tags. No other shape demands it. A tuple's parser hands the format the expected
 arity through `parse_tuple_start`, `parse_tuple_next` and `parse_tuple_end`, so
-the format reports a wrong element count through those methods and a format
+the format reports a wrong item count through those methods and a format
 that parses tuples need not implement `invalid_value`.
 
 Selected methods still settle their own transitive dispatch requirements before

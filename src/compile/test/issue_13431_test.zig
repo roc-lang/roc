@@ -2,7 +2,7 @@
 //!
 //! A builtin `Try` whose error is neither `[Null]` nor `[Missing]` is an
 //! ordinary tag union to its derived parser, so a tuple in either payload is
-//! part of the parsed shape. A tuple's generated parser reports a wrong element
+//! part of the parsed shape. A tuple's generated parser reports a wrong item
 //! count through the format's own tuple methods, never `invalid_value`.
 
 const expectLowersToLir = @import("lower_to_lir_harness.zig").expectLowersToLir;

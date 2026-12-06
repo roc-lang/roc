@@ -344,7 +344,7 @@ test "format errors: invalid_value cannot infer a narrower error" {
     try env.assertOneTypeError("Parser Error Type Mismatch");
 }
 
-/// A tuple's generated parser reports a wrong element count through the
+/// A tuple's generated parser reports a wrong item count through the
 /// format's own tuple methods, which know the expected arity, so a format that
 /// parses tuples needs no `invalid_value`.
 const tuple_format_without_invalid_value =

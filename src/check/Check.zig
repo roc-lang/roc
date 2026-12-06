@@ -66633,13 +66633,13 @@ fn stepDerivedParse(
             switch (frame.stage) {
                 .start => {
                     frame.stage = .fields;
+                    // The format knows the expected arity from
+                    // `parse_tuple_start`, so it reports a wrong runtime item
+                    // count through these methods; a tuple parser calls no
+                    // other format method.
                     return try self.startParseMethodChecks(frame, &.{
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_start } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_next } },
-                        // The format knows the expected arity from
-                        // `parse_tuple_start`, so it reports a wrong runtime
-                        // element count through these methods; a tuple parser
-                        // calls no other format method.
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_end } },
                     });
                 },
