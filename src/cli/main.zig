@@ -2013,6 +2013,7 @@ fn entrypointAbiDigestFromLirData(
                     updateHashU32(h, @backingInt(std.meta.activeTag(registers.carrier)));
                     switch (registers.carrier) {
                         .array => |alignment| updateHashU32(h, alignment orelse 0),
+                        .words => |word_bytes| updateHashU32(h, word_bytes),
                         .piecewise, .structure, .integer => {},
                     }
                     updateHashU32(h, @intCast(registers.pieces.len));
