@@ -375,7 +375,7 @@ test "format errors: a tuple parser does not require invalid_value" {
 }
 
 test "format errors: a closed unit-tag dict key requires invalid_value" {
-    const input = try std.mem.replaceOwned(u8, std.testing.allocator, error_constructors, "    \\    invalid_value : Format, Str -> [Bad, Absent(Str)]\n    \\    invalid_value = |_, _| Bad\n", "");
+    const input = try std.mem.replaceOwned(u8, std.testing.allocator, error_constructors, "    invalid_value : Format, Str -> [Bad, Absent(Str)]\n    invalid_value = |_, _| Bad\n", "");
     defer std.testing.allocator.free(input);
     try std.testing.expect(!std.mem.eql(u8, input, error_constructors));
     var env = try TestEnv.init("Test", input);
