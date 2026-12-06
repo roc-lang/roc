@@ -106,6 +106,7 @@ pub const Builder = struct {
     pending_cell_vr: ?MachIR.VReg = null,
     caller_drives_vr: ?MachIR.VReg = null,
     hot_reload_code_ref_vr: ?MachIR.VReg = null,
+    proven_trap_stmt: ?ProvenTrapStmt = null,
     arena_ptr_vr: ?MachIR.VReg = null,
     arena_mark_slots: []u32 = &.{},
     call_24b_scratch_slot: ?u32 = null,
@@ -5992,6 +5993,11 @@ pub const Builder = struct {
         return finished;
     }
 
+    const ProvenTrapStmt = struct {
+        stmt: LIR.CFStmtId,
+        trap_block: MachIR.BlockId,
+    };
+
     const CrashOverflowFusion = struct {
         fused: OverflowFusion.Match,
         msg: []const u8,
@@ -6049,6 +6055,117 @@ pub const Builder = struct {
             const st = self.store.getCFStmtImmediate(cur);
             if (std.meta.activeTag(st.*) != .assign_ref) return null;
             cur = st.assign_ref.next;
+        }
+        return null;
+    }
+
+    /// Within a proven-overflowing arm `start`, walk straight-line single-pred statements
+    /// (such as a cold trap-drain call) to find a matching `crash_on_overflow` on the exact
+    /// same `(op_kind, lhs_local, rhs_local)`. That statement unconditionally traps, so the
+    /// arm can terminate directly in `jump trap_block` with no dead edge back into a loop.
+    fn findProvenOverflowTrapStmt(
+        self: *const Builder,
+        start: LIR.CFStmtId,
+        op_kind: CheckedArithmetic.Operation,
+        lhs_local: LIR.LocalId,
+        rhs_local: LIR.LocalId,
+    ) ?struct { stmt: LIR.CFStmtId, op: base.LowLevel } {
+        var cur = start;
+        var remaining = self.store.cfStmtCount();
+        while (remaining > 0) : (remaining -= 1) {
+            if ((self.pred_counts.get(cur) orelse 0) > 1) return null;
+            switch (self.store.getCFStmtImmediate(cur).*) {
+                .assign_low_level => |ll| {
+                    if (CheckedArithmetic.classify(ll.op)) |c| {
+                        if (c.operation == op_kind and c.mode == .crash_on_overflow) {
+                            const args = self.store.getLocalSpan(ll.args);
+                            if (GuardedList.borrowLen(args) == 2) {
+                                const a0 = GuardedList.at(args, 0);
+                                const a1 = GuardedList.at(args, 1);
+                                const same = (a0 == lhs_local and a1 == rhs_local) or
+                                    (op_kind != .sub and a0 == rhs_local and a1 == lhs_local);
+                                if (same) return .{ .stmt = cur, .op = ll.op };
+                            }
+                        }
+                    }
+                    if (ll.target == lhs_local or ll.target == rhs_local) return null;
+                    cur = ll.next;
+                },
+                .assign_call => |ac| {
+                    if (ac.target == lhs_local or ac.target == rhs_local) return null;
+                    cur = ac.next;
+                },
+                .assign_call_erased => |ace| {
+                    if (ace.target == lhs_local or ace.target == rhs_local) return null;
+                    cur = ace.next;
+                },
+                .assign_packed_erased_fn => |ap| {
+                    if (ap.target == lhs_local or ap.target == rhs_local) return null;
+                    cur = ap.next;
+                },
+                .assign_literal => |al| {
+                    if (al.target == lhs_local or al.target == rhs_local) return null;
+                    cur = al.next;
+                },
+                .assign_ref => |ar| {
+                    if (ar.target == lhs_local or ar.target == rhs_local) return null;
+                    cur = ar.next;
+                },
+                .init_uninitialized => |iu| {
+                    if (iu.target == lhs_local or iu.target == rhs_local) return null;
+                    cur = iu.next;
+                },
+                .assign_struct => |as| {
+                    if (as.target == lhs_local or as.target == rhs_local) return null;
+                    cur = as.next;
+                },
+                .assign_tag => |at| {
+                    if (at.target == lhs_local or at.target == rhs_local) return null;
+                    cur = at.next;
+                },
+                .assign_list => |al| {
+                    if (al.target == lhs_local or al.target == rhs_local) return null;
+                    cur = al.next;
+                },
+                .set_local => |sl| {
+                    if (sl.target == lhs_local or sl.target == rhs_local) return null;
+                    cur = sl.next;
+                },
+                .store_struct => |ss| {
+                    if (ss.dest == lhs_local or ss.dest == rhs_local) return null;
+                    cur = ss.next;
+                },
+                .store_tag => |st| {
+                    if (st.dest == lhs_local or st.dest == rhs_local) return null;
+                    cur = st.next;
+                },
+                .dyn => |dy| {
+                    if (dy.target) |t| {
+                        if (t == lhs_local or t == rhs_local) return null;
+                    }
+                    cur = dy.next;
+                },
+                .incref => |ic| cur = ic.next,
+                .decref => |dc| cur = dc.next,
+                .decref_if_initialized => |di| cur = di.next,
+                .free => |fr| cur = fr.next,
+                .arena_enter => |ae| cur = ae.next,
+                .arena_exit => |ae| cur = ae.next,
+                .debug => |db| cur = db.next,
+                .expect => |ex| cur = ex.next,
+                .expect_err,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .join,
+                .jump,
+                .ret,
+                .crash,
+                => return null,
+            }
         }
         return null;
     }
@@ -6131,6 +6248,12 @@ pub const Builder = struct {
         }.run;
 
         while (true) {
+            if (self.proven_trap_stmt) |pt| {
+                if (current == pt.stmt) {
+                    self.func.setTerm(block, .{ .jump = pt.trap_block });
+                    return;
+                }
+            }
             if (!at_shared_entry) {
                 if ((self.pred_counts.get(current) orelse 0) > 1) {
                     if (self.shared_stmt_to_block.get(current)) |existing| {
@@ -9771,7 +9894,24 @@ pub const Builder = struct {
                         } else null;
 
                         try self.func.appendInst(ov_blk, .{ .const_i64 = .{ .dst = dst, .value = 1 } });
-                        try self.lowerChain(ov_blk, br_fused.ov_arm, false);
+                        {
+                            const prev_proven = self.proven_trap_stmt;
+                            defer self.proven_trap_stmt = prev_proven;
+                            if (self.findProvenOverflowTrapStmt(br_fused.ov_arm, entry.operation, lhs_local, rhs_local)) |pt| {
+                                const default_msg = switch (entry.operation) {
+                                    .add => "Integer addition overflowed!",
+                                    .sub => "Integer subtraction overflowed!",
+                                    .mul => "Integer multiplication overflowed!",
+                                };
+                                const msg = CheckedArithmetic.overflowMessageForLayout(pt.op, lhs_layout) orelse
+                                    CheckedArithmetic.overflowMessage(pt.op) orelse default_msg;
+                                const trap_b = try self.getOrCreateTrapBlock(msg);
+                                self.proven_trap_stmt = .{ .stmt = pt.stmt, .trap_block = trap_b };
+                            } else {
+                                self.proven_trap_stmt = null;
+                            }
+                            try self.lowerChain(ov_blk, br_fused.ov_arm, false);
+                        }
 
                         try self.func.appendInst(ok_blk, .{ .const_i64 = .{ .dst = dst, .value = 0 } });
                         var alias_cur = br_fused.false_arm;
