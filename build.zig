@@ -1493,8 +1493,7 @@ fn openBsdLibcStub(b: *std.Build, target: ResolvedTarget) std.Build.LazyPath {
             .root_source_file = b.path("src/default_platform/openbsd_libc_stub.zig"),
             .target = target,
             .optimize = .small,
-            // Keeps `.symtab`, which roc's host symbol check reads.
-            .strip = false,
+            .strip = true,
             .pic = true,
             .single_threaded = true,
         }),
