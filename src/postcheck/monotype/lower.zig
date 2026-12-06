@@ -2507,11 +2507,12 @@ const LookupSubstitution = union(enum) {
 /// The substitution an evidence target carries out of the body that selected
 /// it.
 const EvidenceTargetSubstitution = union(enum) {
-    /// Checked types that need no binding of the recording body: they
-    /// instantiate together in a fresh context of the recording module.
+    /// Checked types materialized outside the lowering of the body whose
+    /// module recorded them: they instantiate together in a fresh context of
+    /// the recording module.
     checked: CheckedTargetSubstitution,
-    /// Checked types the recording body lowering instantiated in its own
-    /// context, composed with that body's instantiation and sealed with it.
+    /// Checked types the recording body instantiated in its own context
+    /// while it lowered, sealed and committed with that body.
     recorded: *RecordedTargetSubstitution,
 };
 
@@ -57040,9 +57041,9 @@ const BodyContext = struct {
     }
 
     /// The form in which a target substitution this context selected travels
-    /// with its evidence. Its checked types are written over this body's
-    /// variables, so lowering this body instantiates them here, where its
-    /// scope binds those variables, and the cells seal with this body.
+    /// with its evidence. Its checked types may mention this body's own
+    /// variables, so a body lowering in their module instantiates them here,
+    /// where its scope binds those variables, and the cells seal with it.
     fn evidenceTargetSubstitution(
         self: *BodyContext,
         substitution: CheckedTargetSubstitution,
