@@ -1610,7 +1610,7 @@ const ValueFormImage = struct {
         self.graph.allocations.clearRetainingCapacity();
         self.graph.source_image = .{ .base = @intFromPtr(memory.ptr), .image = image };
         defer self.graph.source_image = null;
-        try NativeRootExport.imagePart(&self.graph, plan, layout_idx, .{ .ptr = memory.ptr }, dest);
+        try NativeRootExport.imagePart(&self.graph, plan, layout_idx, .{ .ptr = memory.ptr }, .u64, dest);
     }
 
     /// The largest alignment of any layout, and so of any image.
