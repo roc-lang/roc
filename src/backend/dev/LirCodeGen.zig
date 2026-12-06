@@ -18233,7 +18233,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .list, .list_of_zst => RocList.word_count,
                 .struct_, .tag_union => aggregateArgRegisterPressure(size),
                 .scalar => if (layout_val.getScalar().tag == .vector)
-                    2
+                    16 / target_ptr_size
                 else
                     @intCast((size + target_ptr_size - 1) / target_ptr_size),
                 .box, .box_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .dynamic => 1,
@@ -19186,12 +19186,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        /// A free register for a 128-bit vector. On arm32 that is a Q
+        /// register, which only some float registers begin.
+        fn allocVectorReg(self: *Self) ?FloatReg {
+            return switch (isa) {
+                .x86_64, .aarch64 => self.codegen.allocFloat(),
+                .arm32 => self.codegen.allocVector(),
+            };
+        }
+
         /// Allocate a vector temporary, spilling one persistent vector live
         /// range only when the shared FP/vector register file is genuinely
         /// exhausted. Registers in `protected_mask` are operands of the
         /// instruction currently being selected and cannot be spill victims.
         fn allocTempVector(self: *Self, protected_mask: u32) Allocator.Error!FloatReg {
-            if (self.codegen.allocFloat()) |reg| return reg;
+            if (self.allocVectorReg()) |reg| return reg;
 
             const spillable = self.vector_local_mask & ~protected_mask;
             if (spillable != 0) {
@@ -19201,7 +19210,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     base.invariant("LIR/codegen invariant violated: active vector register {s} has no resident local", .{@tagName(reg)});
                 };
                 try self.spillVectorLocalEntry(local_key);
-                return self.codegen.allocFloat() orelse unreachable; // spillVectorLocalEntry frees the spilled local's register
+                return self.allocVectorReg() orelse unreachable; // spillVectorLocalEntry frees the spilled local's register
             }
 
             base.invariant(
