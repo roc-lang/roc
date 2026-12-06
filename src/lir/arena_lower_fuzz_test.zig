@@ -3495,3 +3495,316 @@ test "Stage 1B.4: adversarial TRMC pointer mutation, raw ptr return, and loop_fo
         try testing.expectError(error.PromotedComponentHeapTainted, ArenaLower.verifyLowered(allocator, &store, &layouts));
     }
 }
+
+test "cyclic-only structural arena gate skips O(1) non-cyclic arena scopes while keeping stack promotion" {
+    const allocator = testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+    const list_u64 = try layouts.insertList(.u64);
+    var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+    // Acyclic 1-box returning helper: `make_one(x: U64) -> Box(U64)`.
+    const make_one = blk: {
+        const px = try b.local(.u64);
+        const bx = try b.local(box_u64);
+        const s_ret = try b.stmt(.{ .ret = .{ .value = bx } });
+        const s_bx = try b.ll(bx, .box_box, &.{px}, s_ret);
+        break :blk try b.addProc(&.{px}, &.{ px, bx }, s_bx, box_u64);
+    };
+
+    // Straight-line caller with:
+    //   - non-cyclic `assign_list` (must stay `.heap`),
+    //   - non-cyclic call to acyclic `make_one` (must stay `.heap`),
+    //   - non-cyclic fixed-size `box_box` (must still `.stack_promote`).
+    {
+        const px = try b.local(.u64);
+        const lst = try b.local(list_u64);
+        const n = try b.local(.u64);
+        const b_one = try b.local(box_u64);
+        const v_one = try b.local(.u64);
+        const b_stk = try b.local(box_u64);
+        const v_stk = try b.local(.u64);
+        const sum1 = try b.local(.u64);
+        const sum2 = try b.local(.u64);
+
+        const s_ret = try b.stmt(.{ .ret = .{ .value = sum2 } });
+        const s_sum2 = try b.ll(sum2, .num_int_add_wrap, &.{ sum1, v_stk }, s_ret);
+        const s_sum1 = try b.ll(sum1, .num_int_add_wrap, &.{ n, v_one }, s_sum2);
+        const s_u_stk = try b.ll(v_stk, .box_unbox_borrowed, &.{b_stk}, s_sum1);
+        const s_b_stk = try b.ll(b_stk, .box_box, &.{px}, s_u_stk);
+        const s_u_one = try b.ll(v_one, .box_unbox_borrowed, &.{b_one}, s_b_stk);
+        const s_c_one = try b.stmt(.{ .assign_call = .{
+            .target = b_one,
+            .proc = make_one,
+            .args = try store.addLocalSpan(&.{px}),
+            .next = s_u_one,
+        } });
+        const s_len = try b.ll(n, .list_len, &.{lst}, s_c_one);
+        const s_lst = try b.stmt(.{ .assign_list = .{
+            .target = lst,
+            .elems = try store.addLocalSpan(&.{px}),
+            .next = s_len,
+        } });
+        _ = try b.addProc(&.{px}, &.{ px, lst, n, b_one, v_one, b_stk, v_stk, sum1, sum2 }, s_lst, .u64);
+    }
+
+    _ = try Arc.insert(&store, &layouts, .{});
+
+    const stats = try ArenaLower.run(allocator, &store, &layouts);
+    try ArenaLower.verifyLowered(allocator, &store, &layouts);
+
+    // Non-cyclic fixed-size box still stack-promotes; neither the single-shot list nor
+    // the acyclic 1-box helper materializes a ScopedArena.
+    try testing.expectEqual(@as(u32, 1), stats.stack_promoted_allocs);
+    try testing.expectEqual(@as(u32, 0), stats.proc_arena_allocs);
+    try testing.expectEqual(@as(u32, 0), stats.loop_arena_allocs);
+    try testing.expectEqual(@as(u32, 0), stats.pass_arena_calls);
+    try testing.expectEqual(@as(u32, 0), stats.callee_arena_clones);
+}
+
+test "growable list/str ops in cyclic loop and mutual-recursion SCC pass cyclic gate and verifyLowered" {
+    const allocator = testing.allocator;
+
+    // Part A: cyclic loop using `list_with_capacity` + `list_reserve_for_append` + `list_append_unsafe`
+    // and `str_with_capacity` + `str_append` must promote to loop_iter_arena and pass `verifyLowered`.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+
+        const list_u64 = try layouts.insertList(.u64);
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const pn = try b.local(.u64);
+        const pi = try b.local(.u64);
+        const pacc = try b.local(.u64);
+        const cond = try b.local(.bool);
+        const c0 = try b.local(.u64);
+        const c1 = try b.local(.u64);
+        const l0 = try b.local(list_u64);
+        const l1 = try b.local(list_u64);
+        const l2 = try b.local(list_u64);
+        const llen = try b.local(.u64);
+        const s0 = try b.local(.str);
+        const s_lit = try b.local(.str);
+        const s1 = try b.local(.str);
+        const slen = try b.local(.u64);
+        const sum1 = try b.local(.u64);
+        const acc_next = try b.local(.u64);
+        const i_next = try b.local(.u64);
+
+        const jp: JoinPointId = @fromBackingInt(1);
+        const s_ret = try b.stmt(.{ .ret = .{ .value = pacc } });
+        const s_jmp = try b.stmt(.{ .jump = .{ .target = jp } });
+        const s_set_acc = try b.stmt(.{ .set_local = .{ .target = pacc, .value = acc_next, .mode = .initialize_join_param, .next = s_jmp } });
+        const s_set_i = try b.stmt(.{ .set_local = .{ .target = pi, .value = i_next, .mode = .initialize_join_param, .next = s_set_acc } });
+        const s_inext = try b.ll(i_next, .num_int_add_wrap, &.{ pi, c1 }, s_set_i);
+        const s_anext = try b.ll(acc_next, .num_int_add_wrap, &.{ pacc, sum1 }, s_inext);
+        const s_sum1 = try b.ll(sum1, .num_int_add_wrap, &.{ llen, slen }, s_anext);
+        const s_slen = try b.ll(slen, .str_count_utf8_bytes, &.{s1}, s_sum1);
+        const s_s1 = try b.ll(s1, .str_append, &.{ s0, s_lit }, s_slen);
+        const str_payload = "growable-arena-string-payload!!";
+        const s_slit = try b.stmt(.{ .assign_literal = .{
+            .target = s_lit,
+            .value = .{ .str_literal = try store.insertStringView(str_payload, 0, str_payload.len) },
+            .next = s_s1,
+        } });
+        const s_s0 = try b.ll(s0, .str_with_capacity, &.{c1}, s_slit);
+        const s_llen = try b.ll(llen, .list_len, &.{l2}, s_s0);
+        const s_l2 = try b.ll(l2, .list_append_unsafe, &.{ l1, pi }, s_llen);
+        const s_l1 = try b.ll(l1, .list_reserve_for_append, &.{ l0, c1 }, s_l2);
+        const s_l0 = try b.ll(l0, .list_with_capacity, &.{c0}, s_l1);
+        const s_c1 = try b.litU64(c1, 1, s_l0);
+        const s_c0 = try b.litU64(c0, 0, s_c1);
+
+        const branches = try store.addCFSwitchBranches(&.{
+            .{ .value = 1, .body = s_c0 },
+        });
+        const s_sw = try b.stmt(.{ .switch_stmt = .{
+            .cond = cond,
+            .branches = branches,
+            .default_branch = s_ret,
+        } });
+        const s_cmp = try b.ll(cond, .num_is_lt, &.{ pi, pn }, s_sw);
+
+        const init_zero = try b.local(.u64);
+        const s_enter = try b.stmt(.{ .jump = .{ .target = jp } });
+        const s_init_acc = try b.stmt(.{ .set_local = .{ .target = pacc, .value = init_zero, .mode = .initialize_join_param, .next = s_enter } });
+        const s_init_i = try b.stmt(.{ .set_local = .{ .target = pi, .value = init_zero, .mode = .initialize_join_param, .next = s_init_acc } });
+        const s_iz = try b.litU64(init_zero, 0, s_init_i);
+        const s_join = try b.stmt(.{ .join = .{
+            .id = jp,
+            .params = try store.addLocalSpan(&.{ pi, pacc }),
+            .body = s_cmp,
+            .remainder = s_iz,
+        } });
+        _ = try b.addProc(
+            &.{pn},
+            &.{ pn, pi, pacc, cond, c0, c1, l0, l1, l2, llen, s0, s_lit, s1, slen, sum1, acc_next, i_next, init_zero },
+            s_join,
+            .u64,
+        );
+
+        _ = try Arc.insert(&store, &layouts, .{});
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expectEqual(@as(u32, 4), stats.loop_arena_allocs);
+    }
+
+    // Part B: mutual recursion SCC (`even_make <-> odd_make`) building a recursive
+    // `Chain := [Nil, Cons(Box(Chain))]` must be classified `return_arena_unbounded = true`
+    // via Tarjan SCC (size 2, no self-loop, no CFG loop) so a non-cyclic caller opens a `proc_scope` arena.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout_mod.Store.init(allocator, base.target.TargetUsize.native);
+        defer layouts.deinit();
+
+        const chain_idx = try layouts.insertLayout(layout_mod.Layout.zst());
+        const box_chain = try layouts.insertBox(chain_idx);
+        const chain_tag = try layouts.putTagUnion(&.{ .zst, box_chain });
+        layouts.layouts.set(@fromBackingInt(@as(u32, @backingInt(chain_idx))), layouts.getLayout(chain_tag));
+
+        var b: Builder = .{ .store = &store, .layouts = &layouts };
+
+        const even_pn = try b.local(.u64);
+        const even_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(100),
+            .args = try store.addLocalSpan(&.{even_pn}),
+            .frame_locals = try store.addLocalSpan(&.{even_pn}),
+            .body = .none,
+            .ret_layout = chain_idx,
+        }, .none);
+        const odd_pn = try b.local(.u64);
+        const odd_id = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(101),
+            .args = try store.addLocalSpan(&.{odd_pn}),
+            .frame_locals = try store.addLocalSpan(&.{odd_pn}),
+            .body = .none,
+            .ret_layout = chain_idx,
+        }, .none);
+
+        // Build `even_make(n)`: if n == 0 -> Nil else Cons(Box(odd_make(n - 1)))
+        {
+            const c0 = try b.local(.u64);
+            const c1 = try b.local(.u64);
+            const is_z = try b.local(.bool);
+            const nil_val = try b.local(chain_idx);
+            const nm1 = try b.local(.u64);
+            const child = try b.local(chain_idx);
+            const boxed = try b.local(box_chain);
+            const cons_val = try b.local(chain_idx);
+
+            const s_ret0 = try b.stmt(.{ .ret = .{ .value = nil_val } });
+            const s_nil = try b.stmt(.{ .assign_tag = .{
+                .target = nil_val,
+                .variant_index = 0,
+                .discriminant = 0,
+                .payload = null,
+                .next = s_ret0,
+            } });
+            const s_ret1 = try b.stmt(.{ .ret = .{ .value = cons_val } });
+            const s_cons = try b.stmt(.{ .assign_tag = .{
+                .target = cons_val,
+                .variant_index = 1,
+                .discriminant = 1,
+                .payload = boxed,
+                .next = s_ret1,
+            } });
+            const s_box = try b.ll(boxed, .box_box, &.{child}, s_cons);
+            const s_call = try b.stmt(.{ .assign_call = .{
+                .target = child,
+                .proc = odd_id,
+                .args = try store.addLocalSpan(&.{nm1}),
+                .next = s_box,
+            } });
+            const s_sub = try b.ll(nm1, .num_int_sub_wrap, &.{ even_pn, c1 }, s_call);
+            const branches = try store.addCFSwitchBranches(&.{
+                .{ .value = 1, .body = s_nil },
+            });
+            const s_sw = try b.stmt(.{ .switch_stmt = .{ .cond = is_z, .branches = branches, .default_branch = s_sub } });
+            const s_cmp = try b.ll(is_z, .num_is_eq, &.{ even_pn, c0 }, s_sw);
+            const s_c1 = try b.litU64(c1, 1, s_cmp);
+            const s_c0 = try b.litU64(c0, 0, s_c1);
+
+            const spec = store.getProcSpecPtr(even_id);
+            spec.frame_locals = try store.addLocalSpan(&.{ even_pn, c0, c1, is_z, nil_val, nm1, child, boxed, cons_val });
+            spec.body = .some(s_c0);
+        }
+        // Build `odd_make(n)`: if n == 0 -> Nil else Cons(Box(even_make(n - 1)))
+        {
+            const c0 = try b.local(.u64);
+            const c1 = try b.local(.u64);
+            const is_z = try b.local(.bool);
+            const nil_val = try b.local(chain_idx);
+            const nm1 = try b.local(.u64);
+            const child = try b.local(chain_idx);
+            const boxed = try b.local(box_chain);
+            const cons_val = try b.local(chain_idx);
+
+            const s_ret0 = try b.stmt(.{ .ret = .{ .value = nil_val } });
+            const s_nil = try b.stmt(.{ .assign_tag = .{
+                .target = nil_val,
+                .variant_index = 0,
+                .discriminant = 0,
+                .payload = null,
+                .next = s_ret0,
+            } });
+            const s_ret1 = try b.stmt(.{ .ret = .{ .value = cons_val } });
+            const s_cons = try b.stmt(.{ .assign_tag = .{
+                .target = cons_val,
+                .variant_index = 1,
+                .discriminant = 1,
+                .payload = boxed,
+                .next = s_ret1,
+            } });
+            const s_box = try b.ll(boxed, .box_box, &.{child}, s_cons);
+            const s_call = try b.stmt(.{ .assign_call = .{
+                .target = child,
+                .proc = even_id,
+                .args = try store.addLocalSpan(&.{nm1}),
+                .next = s_box,
+            } });
+            const s_sub = try b.ll(nm1, .num_int_sub_wrap, &.{ odd_pn, c1 }, s_call);
+            const branches = try store.addCFSwitchBranches(&.{
+                .{ .value = 1, .body = s_nil },
+            });
+            const s_sw = try b.stmt(.{ .switch_stmt = .{ .cond = is_z, .branches = branches, .default_branch = s_sub } });
+            const s_cmp = try b.ll(is_z, .num_is_eq, &.{ odd_pn, c0 }, s_sw);
+            const s_c1 = try b.litU64(c1, 1, s_cmp);
+            const s_c0 = try b.litU64(c0, 0, s_c1);
+
+            const spec = store.getProcSpecPtr(odd_id);
+            spec.frame_locals = try store.addLocalSpan(&.{ odd_pn, c0, c1, is_z, nil_val, nm1, child, boxed, cons_val });
+            spec.body = .some(s_c0);
+        }
+        // Non-cyclic caller calling `even_make(n)` and inspecting its discriminant.
+        {
+            const pn = try b.local(.u64);
+            const ch = try b.local(chain_idx);
+            const disc = try b.local(.u8);
+            const s_ret = try b.stmt(.{ .ret = .{ .value = disc } });
+            const s_disc = try b.stmt(.{ .assign_ref = .{ .target = disc, .op = .discriminant(ch), .next = s_ret } });
+            const s_call = try b.stmt(.{ .assign_call = .{
+                .target = ch,
+                .proc = even_id,
+                .args = try store.addLocalSpan(&.{pn}),
+                .next = s_disc,
+            } });
+            _ = try b.addProc(&.{pn}, &.{ pn, ch, disc }, s_call, .u8);
+        }
+
+        _ = try Arc.insert(&store, &layouts, .{});
+        const stats = try ArenaLower.run(allocator, &store, &layouts);
+        try ArenaLower.verifyLowered(allocator, &store, &layouts);
+        try testing.expect(stats.pass_arena_calls >= 1);
+        try testing.expectEqual(@as(u32, 2), stats.callee_arena_clones);
+    }
+}

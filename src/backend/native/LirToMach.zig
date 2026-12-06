@@ -8868,8 +8868,16 @@ pub const Builder = struct {
                     } else if (s.op == .str_reserve) {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const sw = try self.loadStrWords(block, lhs);
-                        const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_reserve), dst_ptr, &.{ sw[0], sw[1], sw[2], rhs, um });
+                        if (extra.alloc_storage == .scoped_arena) {
+                            const arena_ptr = self.arena_ptr_vr orelse unreachable; // ArenaLower.verifyLowered guarantees active arena for scoped_arena str_reserve
+                            const um = try self.emitConstI64(block, @intCast(extra.unique_args & 1));
+                            try self.emitCallBuiltin24BOut(block, .scoped_arena_str_reserve, dst_ptr, &.{ arena_ptr, sw[0], sw[1], sw[2], rhs, um });
+                        } else if (extra.alloc_storage == .stack_frame) {
+                            unreachable; // ArenaLower.verifyLowered rejects stack_frame on str_reserve
+                        } else {
+                            const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(.str_reserve), dst_ptr, &.{ sw[0], sw[1], sw[2], rhs, um });
+                        }
                         current = s.next;
                         continue;
                     } else if (s.op == .str_drop_prefix or s.op == .str_drop_suffix) {
@@ -8894,8 +8902,17 @@ pub const Builder = struct {
                         const dst_ptr = try self.getOrCreateAggregateSlot(block, s.target);
                         const aw = try self.loadStrWords(block, lhs);
                         const bw = try self.loadStrWords(block, rhs);
-                        const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
-                        try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um });
+                        if (extra.alloc_storage == .scoped_arena) {
+                            const arena_ptr = self.arena_ptr_vr orelse unreachable; // ArenaLower.verifyLowered guarantees active arena for scoped_arena str_concat/str_append
+                            const flags_imm: i64 = @intCast((extra.unique_args & 1) | (if (s.op == .str_append) @as(u64, 2) else 0));
+                            const flags_vr = try self.emitConstI64(block, flags_imm);
+                            try self.emitCallBuiltin24BOut(block, .scoped_arena_str_concat, dst_ptr, &.{ arena_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], flags_vr });
+                        } else if (extra.alloc_storage == .stack_frame) {
+                            unreachable; // ArenaLower.verifyLowered rejects stack_frame on str_concat/str_append
+                        } else {
+                            const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
+                            try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um });
+                        }
                         current = s.next;
                         continue;
                     } else if (s.op == .hasher_write_bool or s.op == .hasher_write_u8 or s.op == .hasher_write_u16 or
@@ -9020,6 +9037,45 @@ pub const Builder = struct {
                             try self.func.appendInst(block, .{ .select = .{ .dst = bounded, .cond = .lt_u, .lhs = sat_sum, .rhs = max_cap, .true_val = sat_sum, .false_val = max_cap } });
                             try self.func.appendInst(block, .{ .select = .{ .dst = final_cap, .cond = .gt_u, .lhs = held, .rhs = bounded, .true_val = held, .false_val = bounded } });
                             try self.emitZstListStore(block, dst_ptr, len_vr, final_cap);
+                        } else if (extra.alloc_storage == .scoped_arena) {
+                            const arena_ptr = self.arena_ptr_vr orelse unreachable; // ArenaLower.verifyLowered guarantees active arena for scoped_arena list_reserve
+                            const lw = try self.loadListWords(block, lhs);
+                            const flags_imm: i64 = @intCast((extra.unique_args & 1) | (if (s.op == .list_reserve_for_append) @as(u64, 2) else 0));
+                            if ((extra.unique_args & 1) != 0) {
+                                // Fast path: statically unique non-slice arena list with sufficient slack.
+                                const chk_ptr_blk = try self.func.newBlock(false);
+                                const chk_slack_blk = try self.func.newBlock(false);
+                                const fast_blk = try self.func.newBlock(false);
+                                const slow_blk = try self.func.newBlock(true);
+                                const done_blk = try self.func.newBlock(false);
+
+                                self.func.setTerm(block, .{ .branch_bit = .{ .lhs = lw[2], .bit = 0, .if_set = slow_blk, .if_clear = chk_ptr_blk } });
+                                self.func.setTerm(chk_ptr_blk, .{ .branch_nz = .{ .cond = lw[0], .if_nonzero = chk_slack_blk, .if_zero = slow_blk } });
+
+                                const cap_elems = self.func.newVReg();
+                                const slack_vr = self.func.newVReg();
+                                try self.func.appendInst(chk_slack_blk, .{ .lsr_imm = .{ .dst = cap_elems, .lhs = lw[2], .shift = RocList.capacity_shift } });
+                                try self.func.appendInst(chk_slack_blk, .{ .sub_wrap = .{ .dst = slack_vr, .lhs = cap_elems, .rhs = lw[1] } });
+                                self.func.setTerm(chk_slack_blk, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = slack_vr, .rhs = rhs, .if_true = fast_blk, .if_false = slow_blk } });
+
+                                try self.emitStoreListWords(fast_blk, dst_ptr, lw[0], lw[1], lw[2]);
+                                self.func.setTerm(fast_blk, .{ .jump = done_blk });
+
+                                const al_vr = try self.emitConstI64(slow_blk, @intCast(list_abi.elem_alignment));
+                                const sz_vr = try self.emitConstI64(slow_blk, @intCast(list_abi.elem_size));
+                                const fl_vr = try self.emitConstI64(slow_blk, flags_imm);
+                                try self.emitCallBuiltin24BOut(slow_blk, .scoped_arena_list_reserve, dst_ptr, &.{ arena_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, rhs, fl_vr });
+                                self.func.setTerm(slow_blk, .{ .jump = done_blk });
+
+                                block = done_blk;
+                            } else {
+                                const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
+                                const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
+                                const fl_vr = try self.emitConstI64(block, flags_imm);
+                                try self.emitCallBuiltin24BOut(block, .scoped_arena_list_reserve, dst_ptr, &.{ arena_ptr, lw[0], lw[1], lw[2], al_vr, sz_vr, rhs, fl_vr });
+                            }
+                        } else if (extra.alloc_storage == .stack_frame) {
+                            unreachable; // ArenaLower.verifyLowered rejects stack_frame on list_reserve
                         } else {
                             // Z3 #269: Inline `list_reserve` / `list_reserve_for_append` fast path when
                             // already unique non-slice with `(cap >> 1) - len >= spare`.
@@ -9100,6 +9156,16 @@ pub const Builder = struct {
                             const rhs_len = self.func.newVReg();
                             try self.func.appendInst(block, .{ .load_mem = .{ .dst = rhs_len, .base = rhs, .offset_bytes = list_len_offset, .kind = .u64 } });
                             try self.emitZstListGrownBy(block, dst_ptr, lhs, rhs_len);
+                        } else if (extra.alloc_storage == .scoped_arena) {
+                            const arena_ptr = self.arena_ptr_vr orelse unreachable; // ArenaLower.verifyLowered guarantees active arena for scoped_arena list_concat
+                            const aw = try self.loadListWords(block, lhs);
+                            const bw = try self.loadListWords(block, rhs);
+                            const al_vr = try self.emitConstI64(block, @intCast(list_abi.elem_alignment));
+                            const sz_vr = try self.emitConstI64(block, @intCast(list_abi.elem_size));
+                            const um_vr = try self.emitConstI64(block, @intCast(extra.unique_args & 0b11));
+                            try self.emitCallBuiltin24BOut(block, .scoped_arena_list_concat, dst_ptr, &.{ arena_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], al_vr, sz_vr, um_vr });
+                        } else if (extra.alloc_storage == .stack_frame) {
+                            unreachable; // ArenaLower.verifyLowered rejects stack_frame on list_concat
                         } else {
                             const aw = try self.loadListWords(block, lhs);
                             const bw = try self.loadListWords(block, rhs);

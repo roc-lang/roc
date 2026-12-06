@@ -5402,6 +5402,36 @@ pub const Interpreter = struct {
         if (info.width == 0) {
             return self.listResult(ll, list_val.zeroSizedReserving(ll.args[1].read(u64)));
         }
+        switch (ll.alloc_storage) {
+            .heap => {},
+            .scoped_arena => {
+                const spare = ll.args[1].read(u64);
+                const spare_usize = std.math.cast(usize, spare) orelse return self.triggerCrash("List capacity overflowed address space");
+                const needed = std.math.add(usize, list_val.length, spare_usize) catch return self.triggerCrash("List capacity overflowed address space");
+                const is_in_place = (ll.unique_args & 1) != 0;
+                if (is_in_place and !list_val.isSeamlessSlice() and list_val.bytes != null and list_val.getCapacity() >= needed) {
+                    return self.listResult(ll, list_val);
+                }
+                if (needed == 0) return self.listResult(ll, RocList.empty());
+                const grown: usize = if (ll.op == .list_reserve_for_append and spare_usize > 0) blk: {
+                    const growth_base: usize = if (is_in_place and !list_val.isSeamlessSlice()) list_val.getCapacity() else list_val.length;
+                    break :blk @max(needed, builtins.utils.geometricGrowth(growth_base, info.width));
+                } else needed;
+                if (grown > RocList.max_zero_sized_capacity) return self.triggerCrash("List capacity overflowed capacity word");
+                const total_bytes = std.math.mul(usize, grown, info.width) catch return self.triggerCrash("List allocation size overflowed address space");
+                const new_bytes = try self.allocFromScopedArena(ll.arena, total_bytes, @max(@as(usize, info.alignment), @alignOf(usize)));
+                if (list_val.length > 0) {
+                    const copy_bytes = list_val.length * info.width;
+                    @memcpy(new_bytes[0..copy_bytes], list_val.bytes.?[0..copy_bytes]);
+                }
+                return self.listResult(ll, .{
+                    .bytes = new_bytes,
+                    .length = list_val.length,
+                    .capacity_or_alloc_ptr = RocList.encodeCapacity(grown),
+                });
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_reserve
+        }
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
         if (crash_boundary.set() != 0) return error.Crash;
@@ -5476,7 +5506,47 @@ pub const Interpreter = struct {
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
             },
-            .str_concat, .str_append => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+            .str_concat, .str_append => switch (ll.alloc_storage) {
+                .heap => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+                .scoped_arena => blk: {
+                    const a = valueToRocStr(args[0]);
+                    const b = valueToRocStr(args[1]);
+                    const a_slice = a.asSlice();
+                    const b_slice = b.asSlice();
+                    const total_len = std.math.add(usize, a_slice.len, b_slice.len) catch return self.triggerCrash("Str concat length overflowed address space");
+                    const is_in_place = (ll.unique_args & 1) != 0;
+                    if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice() and a.bytes != null and a.getCapacity() >= total_len) {
+                        if (b_slice.len > 0) @memcpy(a.bytes.?[a_slice.len..total_len], b_slice);
+                        break :blk self.rocStrToValue(.{
+                            .bytes = a.bytes,
+                            .capacity_or_alloc_ptr = a.capacity_or_alloc_ptr,
+                            .length = total_len,
+                        }, ll.ret_layout);
+                    }
+                    if (total_len < @sizeOf(RocStr)) {
+                        var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+                        if (a_slice.len > 0) @memcpy(small_bytes[0..a_slice.len], a_slice);
+                        if (b_slice.len > 0) @memcpy(small_bytes[a_slice.len..total_len], b_slice);
+                        small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(total_len);
+                        var out_str: RocStr = undefined;
+                        @memcpy(std.mem.asBytes(&out_str), &small_bytes);
+                        break :blk self.rocStrToValue(out_str, ll.ret_layout);
+                    }
+                    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+                    const growth_base: usize = if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice()) a.getCapacity() else a_slice.len;
+                    const new_cap: usize = if (ll.op == .str_append and b_slice.len > 0) @max(total_len, builtins.utils.geometricGrowth(growth_base, 1)) else total_len;
+                    if (new_cap > max_str_capacity) return self.triggerCrash("Str capacity overflowed capacity word");
+                    const new_bytes = try self.allocFromScopedArena(ll.arena, new_cap, @sizeOf(usize));
+                    if (a_slice.len > 0) @memcpy(new_bytes[0..a_slice.len], a_slice);
+                    if (b_slice.len > 0) @memcpy(new_bytes[a_slice.len..total_len], b_slice);
+                    break :blk self.rocStrToValue(.{
+                        .bytes = new_bytes,
+                        .capacity_or_alloc_ptr = RocStr.encodeCapacity(new_cap),
+                        .length = total_len,
+                    }, ll.ret_layout);
+                },
+                .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_concat/str_append
+            },
             .str_contains => blk: {
                 const result = builtins.str.strContains(valueToRocStr(args[0]), valueToRocStr(args[1]));
                 const val = try self.alloc(ll.ret_layout);
@@ -5734,11 +5804,43 @@ pub const Interpreter = struct {
                 }
             },
             .str_reserve => blk: {
-                var crash_boundary = self.enterCrashBoundary();
-                defer crash_boundary.deinit();
-                if (crash_boundary.set() != 0) return self.crashError();
-                const result = builtins.str.reserveC(valueToRocStr(args[0]), args[1].read(u64), updateModeForArg0(ll.unique_args), &self.roc_ops);
-                break :blk self.rocStrToValue(result, ll.ret_layout);
+                switch (ll.alloc_storage) {
+                    .heap => {
+                        var crash_boundary = self.enterCrashBoundary();
+                        defer crash_boundary.deinit();
+                        if (crash_boundary.set() != 0) return self.crashError();
+                        const result = builtins.str.reserveC(valueToRocStr(args[0]), args[1].read(u64), updateModeForArg0(ll.unique_args), &self.roc_ops);
+                        break :blk self.rocStrToValue(result, ll.ret_layout);
+                    },
+                    .scoped_arena => {
+                        const s = valueToRocStr(args[0]);
+                        const spare = args[1].read(u64);
+                        const s_slice = s.asSlice();
+                        const spare_usize = std.math.cast(usize, spare) orelse return self.triggerCrash("Str capacity overflowed address space");
+                        const needed = std.math.add(usize, s_slice.len, spare_usize) catch return self.triggerCrash("Str capacity overflowed address space");
+                        if ((ll.unique_args & 1) != 0 and !s.isSmallStr() and !s.isSeamlessSlice() and s.bytes != null and s.getCapacity() >= needed) {
+                            break :blk self.rocStrToValue(s, ll.ret_layout);
+                        }
+                        if (needed < @sizeOf(RocStr)) {
+                            var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+                            if (s_slice.len > 0) @memcpy(small_bytes[0..s_slice.len], s_slice);
+                            small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(s_slice.len);
+                            var out_str: RocStr = undefined;
+                            @memcpy(std.mem.asBytes(&out_str), &small_bytes);
+                            break :blk self.rocStrToValue(out_str, ll.ret_layout);
+                        }
+                        const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+                        if (needed > max_str_capacity) return self.triggerCrash("Str capacity overflowed capacity word");
+                        const new_bytes = try self.allocFromScopedArena(ll.arena, needed, @sizeOf(usize));
+                        if (s_slice.len > 0) @memcpy(new_bytes[0..s_slice.len], s_slice);
+                        break :blk self.rocStrToValue(.{
+                            .bytes = new_bytes,
+                            .capacity_or_alloc_ptr = RocStr.encodeCapacity(needed),
+                            .length = s_slice.len,
+                        }, ll.ret_layout);
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_reserve
+                }
             },
             .str_release_excess_capacity => self.callBuiltinStr1(builtins.str.strReleaseExcessCapacity, valueToRocStr(args[0]), updateModeForArg0(ll.unique_args), ll.ret_layout),
             .str_inspect => blk: {
@@ -5852,6 +5954,39 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     const total_len = list_a.len() + list_b.len();
                     break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
+                }
+                switch (ll.alloc_storage) {
+                    .heap => {},
+                    .scoped_arena => {
+                        const total_len = std.math.add(usize, list_a.length, list_b.length) catch return self.triggerCrash("List concat length overflowed address space");
+                        if (total_len > RocList.max_zero_sized_capacity) return self.triggerCrash("List concat length overflowed capacity word");
+                        const a_unique = (ll.unique_args & 1) != 0;
+                        const b_unique = (ll.unique_args & 2) != 0;
+                        const a_byte_len = list_a.length * info.width;
+                        const b_byte_len = list_b.length * info.width;
+                        if (a_unique and !list_a.isSeamlessSlice() and list_a.bytes != null and list_a.getCapacity() >= total_len) {
+                            if (b_byte_len > 0) @memcpy(list_a.bytes.?[a_byte_len .. a_byte_len + b_byte_len], list_b.bytes.?[0..b_byte_len]);
+                            break :blk self.listResult(ll, .{
+                                .bytes = list_a.bytes,
+                                .length = total_len,
+                                .capacity_or_alloc_ptr = list_a.capacity_or_alloc_ptr,
+                            });
+                        }
+                        if (list_a.length == 0 and b_unique and !list_b.isSeamlessSlice() and list_b.bytes != null) {
+                            break :blk self.listResult(ll, list_b);
+                        }
+                        if (total_len == 0) break :blk self.listResult(ll, RocList.empty());
+                        const total_bytes = std.math.mul(usize, total_len, info.width) catch return self.triggerCrash("List concat allocation size overflowed address space");
+                        const new_bytes = try self.allocFromScopedArena(ll.arena, total_bytes, @max(@as(usize, info.alignment), @alignOf(usize)));
+                        if (a_byte_len > 0) @memcpy(new_bytes[0..a_byte_len], list_a.bytes.?[0..a_byte_len]);
+                        if (b_byte_len > 0) @memcpy(new_bytes[a_byte_len .. a_byte_len + b_byte_len], list_b.bytes.?[0..b_byte_len]);
+                        break :blk self.listResult(ll, .{
+                            .bytes = new_bytes,
+                            .length = total_len,
+                            .capacity_or_alloc_ptr = RocList.encodeCapacity(total_len),
+                        });
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_concat
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();

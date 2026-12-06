@@ -965,17 +965,32 @@ fn emitStrDropLowLevel(self: *Self, args: anytype, kind: BuiltinKind) Allocator.
 
 /// `op` is `str_concat` or `str_append`: the same two-string join through the
 /// builtin wrapper of that name.
-fn emitStrJoinLowLevel(self: *Self, comptime op: lir.LowLevel, args: anytype, unique_args: u64) Allocator.Error!void {
+fn emitStrJoinLowLevel(self: *Self, comptime op: lir.LowLevel, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const lhs = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
     const rhs = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
     const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
-    try self.emitStrBinaryResultCall(
-        lhs,
-        rhs,
-        result_offset,
-        BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(op)),
-        updateModeImmForArg(unique_args, 0),
-    );
+    switch (alloc_storage) {
+        .heap => try self.emitStrBinaryResultCall(
+            lhs,
+            rhs,
+            result_offset,
+            BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(op)),
+            updateModeImmForArg(unique_args, 0),
+        ),
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_concat without active arena", .{});
+            const lhs_fields = try self.loadRocStrFields(lhs);
+            const rhs_fields = try self.loadRocStrFields(rhs);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocStrFields(lhs_fields);
+            try self.emitRocStrFields(rhs_fields);
+            const flags: i64 = @intCast((unique_args & 1) | (if (op == .str_append) @as(u64, 2) else 0));
+            try self.emitI64Const(flags);
+            try self.emitBuiltinCall(.scoped_arena_str_concat);
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_concat/str_append
+    }
     try self.emitFpOffset(result_offset);
 }
 
@@ -13947,7 +13962,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         .list_concat => {
             // list_concat(list_a, list_b) -> concatenated list
-            try self.generateLLListConcat(args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListConcat(args, ll.ret_layout, ll.unique_args, ll.alloc_storage);
         },
         .list_append_range_within_unsafe => {
             // list_append_range_within_unsafe(list, start, count) -> extended list
@@ -14002,11 +14017,11 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         // list_reserve(list, spare) -> list with room for exactly spare more
         .list_reserve => {
-            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve)), args, ll.ret_layout, ll.unique_args, ll.target);
+            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve)), args, ll.ret_layout, ll.unique_args, ll.target, ll.alloc_storage);
         },
         // list_reserve_for_append(list, spare) -> the same, growing geometrically
         .list_reserve_for_append => {
-            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append)), args, ll.ret_layout, ll.unique_args, ll.target);
+            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append)), args, ll.ret_layout, ll.unique_args, ll.target, ll.alloc_storage);
         },
         // list_release_excess_capacity(list) -> list with capacity = length
         .list_release_excess_capacity => {
@@ -14231,8 +14246,8 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_static_small_word_caseless_eq => {
             try self.generateLLStrStaticSmallWordCaselessEq(args);
         },
-        .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
-        .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
+        .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args, ll.alloc_storage),
+        .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args, ll.alloc_storage),
         .str_contains => {
             // Check if string a contains substring b
             try self.generateLLStrSearch(args, .contains);
@@ -14535,7 +14550,24 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             try self.emitFpOffset(result_offset);
         },
         .str_repeat => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_repeat)), null),
-        .str_reserve => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_reserve)), updateModeImmForArg(ll.unique_args, 0)),
+        .str_reserve => switch (ll.alloc_storage) {
+            .heap => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_reserve)), updateModeImmForArg(ll.unique_args, 0)),
+            .scoped_arena => {
+                const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_reserve without active arena", .{});
+                const str_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+                const spare = try self.emitU64ArgToNewLocal(GuardedList.at(args, 1));
+                const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
+                const fields = try self.loadRocStrFields(str_ptr);
+                try self.emitFpOffset(result_offset);
+                try self.emitBindingGet(arena_ptr);
+                try self.emitRocStrFields(fields);
+                try self.emitLocalGet(spare);
+                try self.emitI64Const(@intCast(ll.unique_args & 1));
+                try self.emitBuiltinCall(.scoped_arena_str_reserve);
+                try self.emitFpOffset(result_offset);
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_reserve
+        },
         .str_with_capacity => {
             const int_local = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
             const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
@@ -20421,7 +20453,7 @@ fn generateLLListAppendSublist(self: *Self, args: anytype, ret_layout: layout.Id
 }
 
 /// Generate LowLevel list_concat: concatenate two lists.
-fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64) Allocator.Error!void {
+fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListConcat.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
     const elem_align = list_abi.elem_align;
@@ -20451,15 +20483,31 @@ fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, uniq
     self.requireBuiltinCalls("list_concat");
     const a_fields = try self.loadRocListFields(a_ptr);
     const b_fields = try self.loadRocListFields(b_ptr);
-    const rc = try self.listElementCallbacks(list_abi);
-    try self.emitFpOffset(result_offset);
-    try self.emitRocListFields(a_fields);
-    try self.emitRocListFields(b_fields);
-    try self.emitI32Const(@intCast(elem_align));
-    try self.emitI32Const(@intCast(elem_size));
-    try self.emitListElementCallbackArgs(rc);
-    try self.emitI64Const(@intCast(unique_args & 0b11));
-    try self.emitBuiltinCall(.list_concat);
+    switch (alloc_storage) {
+        .heap => {
+            const rc = try self.listElementCallbacks(list_abi);
+            try self.emitFpOffset(result_offset);
+            try self.emitRocListFields(a_fields);
+            try self.emitRocListFields(b_fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitListElementCallbackArgs(rc);
+            try self.emitI64Const(@intCast(unique_args & 0b11));
+            try self.emitBuiltinCall(.list_concat);
+        },
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_concat without active arena", .{});
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocListFields(a_fields);
+            try self.emitRocListFields(b_fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitI64Const(@intCast(unique_args & 0b11));
+            try self.emitBuiltinCall(.scoped_arena_list_concat);
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_concat
+    }
     try self.emitFpOffset(result_offset);
 }
 
@@ -20967,7 +21015,7 @@ fn generateLLListSwap(self: *Self, args: anytype, ret_layout: layout.Idx, unique
 
 /// Generate list_reserve or list_reserve_for_append: ensure the list has room
 /// for the given number of additional elements, calling the builtin `kind`.
-fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layout: layout.Idx, unique_args: u64, target: ProcLocalId) Allocator.Error!void {
+fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layout: layout.Idx, unique_args: u64, target: ProcLocalId, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListReserve.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
 
@@ -21007,6 +21055,25 @@ fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layo
 
     self.requireBuiltinCalls("list_reserve");
     const fields = try self.loadRocListFields(list_ptr);
+    switch (alloc_storage) {
+        .heap => {},
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_reserve without active arena", .{});
+            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocListFields(fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitLocalGet(spare_local);
+            const for_append: u64 = if (kind == BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append))) 2 else 0;
+            try self.emitI64Const(@intCast((unique_args & 1) | for_append));
+            try self.emitBuiltinCall(.scoped_arena_list_reserve);
+            try self.emitFpOffset(result_offset);
+            return;
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_reserve
+    }
     if (self.optimize_wasm) {
         // Inline no-growth fast path: when the list is non-empty, not a seamless slice,
         // has `spare <= cap - len`, and is uniquely owned (`rc == 1`), copy `fields` to

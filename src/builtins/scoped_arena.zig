@@ -25,15 +25,17 @@
 //!   while still freeing any overflow slabs created during an iteration.
 //! - Arena-allocated objects carry no reference count and are never passed to
 //!   `roc_dealloc` individually; lifetime safety is guaranteed statically by
-//!   `src/lir/escape_arena.zig`.
+//!   `src/lir/arena_lower.zig`.
 
 const std = @import("std");
 const host_abi = @import("host_abi.zig");
 
 const RocOps = host_abi.RocOps;
 
-/// Default initial slab size (16 KiB) for a fresh scoped arena.
-pub const default_slab_bytes: usize = 16 * 1024;
+/// Default initial slab size (2 KiB) for a fresh scoped arena; subsequent slabs
+/// double geometrically up to `max_slab_bytes` so short-lived loop scopes avoid
+/// paying a large initial slab while heavy workloads amortize quickly.
+pub const default_slab_bytes: usize = 2 * 1024;
 
 /// Maximum geometric slab size (1 MiB) before slabs stay fixed at 1 MiB
 /// (oversized single requests still allocate an exact-sized dedicated slab).
@@ -344,11 +346,12 @@ test "scoped arena C1 regression: over-aligned alloc near slab limit and after o
     var arena = ScopedArena.init();
     defer arena.deinit(ops);
 
-    // Case 1: fill the active slab close to `limit`, then request an over-aligned
-    // allocation whose rounded `aligned` address exceeds `self.limit`.
+    // Case 1: fill the active slab close to `limit` (`limit` is always 16-byte aligned,
+    // so leaving 15 bytes ensures any >=16B-aligned request rounds `aligned >= self.limit`),
+    // then request an over-aligned allocation whose rounded `aligned` address exceeds `self.limit`.
     const slab1_payload = default_slab_bytes - @sizeOf(SlabHeader);
-    _ = arena.alloc(slab1_payload - 17, 1, ops);
-    try std.testing.expect(arena.limit - arena.cursor == 17);
+    _ = arena.alloc(slab1_payload - 15, 1, ops);
+    try std.testing.expect(arena.limit - arena.cursor == 15);
     const p1 = arena.alloc(8, 64, ops);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(p1) % 64);
     @memset(p1[0..8], 0xAB);

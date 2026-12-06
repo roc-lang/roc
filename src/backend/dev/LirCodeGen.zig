@@ -2647,12 +2647,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
 
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    // Concat passes both lists' update modes.
-                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
-                    try self.callListBuiltin(list_abi, rc, &.{
-                        .{ .lea = result_offset }, .{ .list = list_a_off }, .{ .list = list_b_off },
-                        .elem_abi,                 .elem_rc,                .{ .imm_wide64 = @intCast(ll.unique_args & 0b11) },
-                    }, LowLevelBuiltins.listOp(.list_concat));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            // Concat passes both lists' update modes.
+                            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
+                            try self.callListBuiltin(list_abi, rc, &.{
+                                .{ .lea = result_offset }, .{ .list = list_a_off }, .{ .list = list_b_off },
+                                .elem_abi,                 .elem_rc,                .{ .imm_wide64 = @intCast(ll.unique_args & 0b11) },
+                            }, LowLevelBuiltins.listOp(.list_concat));
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addListBytesLenCapMemArgs(frame_ptr, list_a_off);
+                            try builder.addListBytesLenCapMemArgs(frame_ptr, list_b_off);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try builder.addImmArgWide64(@intCast(ll.unique_args & 0b11));
+                            try self.callBuiltin(&builder, .scoped_arena_list_concat);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_concat
+                    }
                     return listStackAt(result_offset);
                 },
                 .list_append_range_within => {
@@ -3510,7 +3527,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     const a_off = try self.ensureOnStack(a_loc, roc_str_size);
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
-                    return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(ll.op), updateModeImmForArg0(ll.unique_args));
+                    switch (ll.alloc_storage) {
+                        .heap => return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(ll.op), updateModeImmForArg0(ll.unique_args)),
+                        .scoped_arena => {
+                            const result_offset = self.codegen.allocStackSlot(roc_str_size);
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, a_off);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, b_off);
+                            const flags: i64 = @intCast((ll.unique_args & 1) | (if (ll.op == .str_append) @as(u64, 2) else 0));
+                            try builder.addImmArgWide64(flags);
+                            try self.callBuiltin(&builder, .scoped_arena_str_concat);
+                            return .{ .stack_str = result_offset };
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_concat/str_append
+                    }
                 },
                 .str_contains => {
                     expectArgCount(ll.op, args, 2);
@@ -3732,7 +3765,22 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const str_loc, const spare_loc = try self.emitValueLocals(2, args);
                     const str_off = try self.ensureOnStack(str_loc, roc_str_size);
                     const spare_off = try self.ensureOnStack(spare_loc, 8);
-                    return try self.callStr1U64RocOpsToStr(str_off, spare_off, LowLevelBuiltins.strOp(.str_reserve), updateModeImmForArg0(ll.unique_args));
+                    switch (ll.alloc_storage) {
+                        .heap => return try self.callStr1U64RocOpsToStr(str_off, spare_off, LowLevelBuiltins.strOp(.str_reserve), updateModeImmForArg0(ll.unique_args)),
+                        .scoped_arena => {
+                            const result_offset = self.codegen.allocStackSlot(roc_str_size);
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
+                            try builder.addMemArgWide64(frame_ptr, spare_off);
+                            try builder.addImmArgWide64(@intCast(ll.unique_args & 1));
+                            try self.callBuiltin(&builder, .scoped_arena_str_reserve);
+                            return .{ .stack_str = result_offset };
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_reserve
+                    }
                 },
                 .str_release_excess_capacity => {
                     expectArgCount(ll.op, args, 1);
@@ -8485,11 +8533,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
-            try self.callListBuiltin(list_abi, rc, &.{
-                .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .mem = spare_off },
-                .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, builtin_fn);
+            switch (ll.alloc_storage) {
+                .heap => {
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
+                    try self.callListBuiltin(list_abi, rc, &.{
+                        .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .mem = spare_off },
+                        .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
+                    }, builtin_fn);
+                },
+                .scoped_arena => {
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try builder.addLeaArg(frame_ptr, result_offset);
+                    try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
+                    try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                    try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                    try builder.addMemArgWide64(frame_ptr, spare_off);
+                    const for_append: u64 = if (builtin_fn == LowLevelBuiltins.listOp(.list_reserve_for_append)) 2 else 0;
+                    try builder.addImmArgWide64(@intCast((ll.unique_args & 1) | for_append));
+                    try self.callBuiltin(&builder, .scoped_arena_list_reserve);
+                },
+                .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_reserve
+            }
             return listStackAt(result_offset);
         }
 

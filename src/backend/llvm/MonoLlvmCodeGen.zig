@@ -6475,7 +6475,7 @@ pub const MonoLlvmCodeGen = struct {
             .list_prefetch => try self.emitListPrefetch(arg_locals),
             .list_with_capacity => try self.emitListWithCapacity(target, arg_locals, alloc_storage),
             .list_append_unsafe => try self.emitListAppendUnsafe(target, arg_locals),
-            .list_concat => try self.emitListConcat(target, arg_locals, unique_args),
+            .list_concat => try self.emitListConcat(target, arg_locals, unique_args, alloc_storage),
             .list_append_range_within => try self.emitListAppendRangeWithin(target, arg_locals, unique_args),
             .list_copy_range_within => try self.emitListCopyRangeWithin(target, arg_locals),
             .list_append_range_within_unsafe => try self.emitListAppendRangeWithinUnsafe(target, arg_locals),
@@ -6500,8 +6500,8 @@ pub const MonoLlvmCodeGen = struct {
             .list_map_extract_unsafe, .list_move_out_unsafe => try self.emitListMapExtractUnsafe(target, arg_locals),
             .list_map_write_unsafe => try self.emitListMapWriteUnsafe(target, arg_locals),
             .list_reverse => try self.emitListReverse(target, arg_locals, unique_args),
-            .list_reserve => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve), arg_locals, unique_args),
-            .list_reserve_for_append => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve_for_append), arg_locals, unique_args),
+            .list_reserve => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve), arg_locals, unique_args, alloc_storage),
+            .list_reserve_for_append => try self.emitListReserve(target, LowLevelBuiltins.listOp(.list_reserve_for_append), arg_locals, unique_args, alloc_storage),
             .list_release_excess_capacity => try self.emitListReleaseExcess(target, arg_locals, unique_args),
             .str_is_eq => try self.emitStrIsEq(target, arg_locals),
             .str_is_eq_static_small => try self.emitStrEqStaticSmall(target, arg_locals),
@@ -6517,8 +6517,8 @@ pub const MonoLlvmCodeGen = struct {
             .str_split_first => try self.emitStrSplit(target, arg_locals, .str_split_first, builtins.dev_wrappers.StrSplitFirstLayout),
             .str_split_last => try self.emitStrSplit(target, arg_locals, .str_split_last, builtins.dev_wrappers.StrSplitLastLayout),
             .str_drop_prefix_caseless_ascii => try self.emitStrDropPrefixCaselessAscii(target, arg_locals),
-            .str_concat => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_concat), arg_locals, unique_args),
-            .str_append => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(.str_append), arg_locals, unique_args),
+            .str_concat => try self.emitStrConcat(target, .str_concat, arg_locals, unique_args, alloc_storage),
+            .str_append => try self.emitStrConcat(target, .str_append, arg_locals, unique_args, alloc_storage),
             .str_trim => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim), GuardedList.at(arg_locals, 0), unique_args),
             .str_trim_start => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim_start), GuardedList.at(arg_locals, 0), unique_args),
             .str_trim_end => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_trim_end), GuardedList.at(arg_locals, 0), unique_args),
@@ -6531,7 +6531,7 @@ pub const MonoLlvmCodeGen = struct {
             .str_from_parts => try self.emitStrFromParts(target, arg_locals),
             .str_repeat => try self.emitStrRepeat(target, arg_locals),
             .str_with_capacity => try self.emitStrWithCapacity(target, GuardedList.at(arg_locals, 0), alloc_storage),
-            .str_reserve => try self.emitStrReserve(target, arg_locals, unique_args),
+            .str_reserve => try self.emitStrReserve(target, arg_locals, unique_args, alloc_storage),
             .str_release_excess_capacity => try self.emitStrUnaryRetBuiltin(target, LowLevelBuiltins.strOp(.str_release_excess_capacity), GuardedList.at(arg_locals, 0), unique_args),
             .str_to_utf8 => try self.emitStrToUtf8(target, GuardedList.at(arg_locals, 0)),
             .str_from_utf8_lossy => try self.emitStrFromByteList(.str_from_utf8_lossy, target, GuardedList.at(arg_locals, 0)),
@@ -11798,14 +11798,48 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
-    fn emitStrReserve(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
+    fn emitStrConcat(self: *MonoLlvmCodeGen, target: LocalId, comptime op: lir.LowLevel, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Error!void {
+        switch (alloc_storage) {
+            .heap => try self.emitStrRetBuiltin(target, LowLevelBuiltins.strOp(op), args, unique_args),
+            .scoped_arena => {
+                const builder = self.builder orelse return error.CompilationFailed;
+                const ptr_ty = try self.ptrType();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena str_concat without active arena", .{});
+                var call_args = try self.rocStrArgs2(GuardedList.at(args, 0), GuardedList.at(args, 1), true);
+                defer call_args.deinit(self.allocator);
+                try call_args.prepend(self.allocator, ptr_ty, arena_ptr);
+                try call_args.prepend(self.allocator, ptr_ty, self.slot(target).ptr);
+                const flags: u64 = (unique_args & 1) | (if (op == .str_append) @as(u64, 2) else 0);
+                try call_args.append(self.allocator, .i64, builder.intValue(.i64, flags) catch return error.OutOfMemory);
+                try self.callBuiltinVoid(.scoped_arena_str_concat, call_args.types.items, call_args.values.items);
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_concat/str_append
+        }
+    }
+
+    fn emitStrReserve(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Error!void {
         var call_args = try self.rocStrArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
         const spare = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false);
-        try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
-        try call_args.append(self.allocator, .i64, spare);
-        try self.appendUpdateModeArg(&call_args, unique_args);
-        try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_reserve), call_args.types.items, call_args.values.items);
+        switch (alloc_storage) {
+            .heap => {
+                try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
+                try call_args.append(self.allocator, .i64, spare);
+                try self.appendUpdateModeArg(&call_args, unique_args);
+                try self.callBuiltinVoid(LowLevelBuiltins.strOp(.str_reserve), call_args.types.items, call_args.values.items);
+            },
+            .scoped_arena => {
+                const builder = self.builder orelse return error.CompilationFailed;
+                const ptr_ty = try self.ptrType();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena str_reserve without active arena", .{});
+                try call_args.prepend(self.allocator, ptr_ty, arena_ptr);
+                try call_args.prepend(self.allocator, ptr_ty, self.slot(target).ptr);
+                try call_args.append(self.allocator, .i64, spare);
+                try call_args.append(self.allocator, .i64, builder.intValue(.i64, unique_args & 1) catch return error.OutOfMemory);
+                try self.callBuiltinVoid(.scoped_arena_str_reserve, call_args.types.items, call_args.values.items);
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_reserve
+        }
     }
 
     fn emitStrToUtf8(self: *MonoLlvmCodeGen, target: LocalId, arg: LocalId) Error!void {
@@ -12421,7 +12455,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.storeListCapacity(out_ptr, capacity);
     }
 
-    fn emitListConcat(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
+    fn emitListConcat(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
         const lhs_local = GuardedList.at(args, 0);
         const rhs_local = GuardedList.at(args, 1);
@@ -12438,16 +12472,33 @@ pub const MonoLlvmCodeGen = struct {
             var owned = rhs;
             owned.deinit(self.allocator);
         }
-        try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
-        try call_args.types.appendSlice(self.allocator, rhs.types.items);
-        try call_args.values.appendSlice(self.allocator, rhs.values.items);
-        try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
-        try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
-        try self.appendListElementRcArgs(&call_args, abi, true, true);
-        // One bit per list argument (bit 0 = lhs, bit 1 = rhs), as one 8-byte
-        // parameter so no two sub-8-byte parameters land adjacent on the stack.
-        try call_args.append(self.allocator, .i64, builder.intValue(.i64, unique_args & 0b11) catch return error.OutOfMemory);
-        try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_concat), call_args.types.items, call_args.values.items);
+        switch (alloc_storage) {
+            .heap => {
+                try call_args.prepend(self.allocator, try self.ptrType(), self.slot(target).ptr);
+                try call_args.types.appendSlice(self.allocator, rhs.types.items);
+                try call_args.values.appendSlice(self.allocator, rhs.values.items);
+                try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
+                try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
+                try self.appendListElementRcArgs(&call_args, abi, true, true);
+                // One bit per list argument (bit 0 = lhs, bit 1 = rhs), as one 8-byte
+                // parameter so no two sub-8-byte parameters land adjacent on the stack.
+                try call_args.append(self.allocator, .i64, builder.intValue(.i64, unique_args & 0b11) catch return error.OutOfMemory);
+                try self.callBuiltinVoid(LowLevelBuiltins.listOp(.list_concat), call_args.types.items, call_args.values.items);
+            },
+            .scoped_arena => {
+                const ptr_ty = try self.ptrType();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena list_concat without active arena", .{});
+                try call_args.prepend(self.allocator, ptr_ty, arena_ptr);
+                try call_args.prepend(self.allocator, ptr_ty, self.slot(target).ptr);
+                try call_args.types.appendSlice(self.allocator, rhs.types.items);
+                try call_args.values.appendSlice(self.allocator, rhs.values.items);
+                try call_args.append(self.allocator, .i32, builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
+                try call_args.append(self.allocator, self.ptrSizedIntType(), builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
+                try call_args.append(self.allocator, .i64, builder.intValue(.i64, unique_args & 0b11) catch return error.OutOfMemory);
+                try self.callBuiltinVoid(.scoped_arena_list_concat, call_args.types.items, call_args.values.items);
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_concat
+        }
     }
 
     fn emitListAppendRangeWithin(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, unique_args: u64) Error!void {
@@ -12937,7 +12988,7 @@ pub const MonoLlvmCodeGen = struct {
     /// already has the requested spare untouched; they differ only in the
     /// capacity their builtin picks when
     /// the list has to grow.
-    fn emitListReserve(self: *MonoLlvmCodeGen, target: LocalId, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64) Error!void {
+    fn emitListReserve(self: *MonoLlvmCodeGen, target: LocalId, comptime builtin_fn: BuiltinSymbol, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Error!void {
         const abi = self.layouts().builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
         // A list of zero-sized elements owns no allocation, so a reservation
         // allocates nothing and the capacity alone records it: room for
@@ -12957,6 +13008,27 @@ pub const MonoLlvmCodeGen = struct {
             const held = try self.loadZstListCapacity(list_local);
             const smaller = zst_wip.icmp(.ult, wanted, held, "") catch return error.OutOfMemory;
             return self.storeZstListWithCapacity(target, len, zst_wip.select(.normal, smaller, held, wanted, "") catch return error.OutOfMemory);
+        }
+
+        switch (alloc_storage) {
+            .heap => {},
+            .scoped_arena => {
+                const arena_builder = self.builder orelse return error.CompilationFailed;
+                const ptr_ty = try self.ptrType();
+                const arena_ptr = self.current_arena_ptr orelse llvmInvariantFmt("scoped_arena list_reserve without active arena", .{});
+                var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
+                defer call_args.deinit(self.allocator);
+                const spare = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 1), self.localLayout(GuardedList.at(args, 1))), .i64, false);
+                try call_args.prepend(self.allocator, ptr_ty, arena_ptr);
+                try call_args.prepend(self.allocator, ptr_ty, self.slot(target).ptr);
+                try call_args.append(self.allocator, .i32, arena_builder.intValue(.i32, abi.elem_alignment) catch return error.OutOfMemory);
+                try call_args.append(self.allocator, self.ptrSizedIntType(), arena_builder.intValue(self.ptrSizedIntType(), abi.elem_size) catch return error.OutOfMemory);
+                try call_args.append(self.allocator, .i64, spare);
+                const for_append: u64 = if (builtin_fn == LowLevelBuiltins.listOp(.list_reserve_for_append)) 2 else 0;
+                try call_args.append(self.allocator, .i64, arena_builder.intValue(.i64, (unique_args & 1) | for_append) catch return error.OutOfMemory);
+                return self.callBuiltinVoid(.scoped_arena_list_reserve, call_args.types.items, call_args.values.items);
+            },
+            .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_reserve
         }
 
         const builder, const wip = try self.builderAndWip();

@@ -133,6 +133,11 @@ const ProcSummary = struct {
     return_may_carry_param: bool = true,
     has_local_allocs: bool = false,
     has_return_arena_alloc: bool = false,
+    /// True iff this caller-arena callee performs asymptotically unbounded arena allocation
+    /// (via a CFG cycle, recursive SCC, or transitive call to an unbounded caller-arena callee).
+    /// Non-cyclic callers only materialize a `ScopedArena` when calling an unbounded callee,
+    /// avoiding slab allocation overhead for O(1) single-shot allocations.
+    return_arena_unbounded: bool = false,
     param_count: u32 = 0,
 
     fn paramEscape(self: *const ProcSummary, idx: usize) EscapeState {
@@ -174,6 +179,7 @@ const ProcSummary = struct {
             a.return_may_carry_param != b.return_may_carry_param or
             a.has_local_allocs != b.has_local_allocs or
             a.has_return_arena_alloc != b.has_return_arena_alloc or
+            a.return_arena_unbounded != b.return_arena_unbounded or
             a.param_count != b.param_count)
         {
             return false;
@@ -321,10 +327,10 @@ fn classifyAllocStmt(
         if (s.op == .box_box or s.op == .box_alloc_zeroed) {
             return if (isNonZstBoxLayout(store, layouts, s.target)) .fixed_box else .none;
         }
-        if (s.op == .list_with_capacity) {
+        if (s.op == .list_with_capacity or s.op == .list_reserve or s.op == .list_reserve_for_append or s.op == .list_concat) {
             return if (isNonZstListLayout(store, layouts, s.target)) .dynamic_container else .none;
         }
-        if (s.op == .str_with_capacity) {
+        if (s.op == .str_with_capacity or s.op == .str_concat or s.op == .str_append or s.op == .str_reserve) {
             return if (isStrLayout(store, layouts, s.target)) .dynamic_container else .none;
         }
     }
@@ -340,7 +346,14 @@ fn isPostArcArenaCompatibleLowLevel(op: LIR.LowLevel, rc: LIR.LowLevel.RcEffect)
     if (op == .box_box or
         op == .box_alloc_zeroed or
         op == .list_with_capacity or
+        op == .list_reserve or
+        op == .list_reserve_for_append or
+        op == .list_append_unsafe or
+        op == .list_concat or
         op == .str_with_capacity or
+        op == .str_concat or
+        op == .str_append or
+        op == .str_reserve or
         op == .box_unbox_borrowed or
         op == .list_get_unsafe or
         op == .ptr_alloca or
@@ -1308,9 +1321,10 @@ fn buildProcGraph(
             .assign_literal => |s| {
                 const dst = interner.get(s.target).?;
                 taintRawPtr(&graph, dst);
-                // Frozen `.static_data` literals (e.g. `Tree.Leaf`) are immortal (rc=0,
-                // zero heap allocation) and safely coexist with promoted arena/stack values.
-                if (graph.local_is_ptr[dst] and s.value != .static_data) {
+                // Frozen `.static_data`, `.str_literal`, and `.bytes_literal` values
+                // are immortal (rc=0 or inline small string, zero heap allocation)
+                // and safely coexist with promoted arena/stack values.
+                if (graph.local_is_ptr[dst] and s.value != .static_data and s.value != .str_literal and s.value != .bytes_literal) {
                     graph.base_taint_no_params[dst] = true;
                     graph.base_non_param_heap_source[dst] = true;
                 }
@@ -1360,7 +1374,7 @@ fn buildProcGraph(
                         .in_cycle = in_cycle,
                         .enclosing_loop = enclosing_loop,
                     });
-                } else if (graph.local_is_ptr[dst] and (s.op == .box_box or s.op == .box_alloc_zeroed or s.op == .list_with_capacity or s.op == .str_with_capacity)) {
+                } else if (graph.local_is_ptr[dst] and (s.op == .box_box or s.op == .box_alloc_zeroed or s.op == .list_with_capacity or s.op == .list_reserve or s.op == .list_reserve_for_append or s.op == .list_concat or s.op == .str_with_capacity or s.op == .str_concat or s.op == .str_append or s.op == .str_reserve)) {
                     graph.base_taint_no_params[dst] = true;
                     graph.base_non_param_heap_source[dst] = true;
                 }
@@ -2143,6 +2157,7 @@ fn solveProcPhase1(
         .return_may_carry_param = ret_has_param,
         .has_local_allocs = graph.allocs.len > 0,
         .has_return_arena_alloc = false,
+        .return_arena_unbounded = false,
         .param_count = graph.param_count,
     };
 
@@ -2225,6 +2240,159 @@ const ProcDecision = struct {
     }
 };
 
+/// Exact structural classification of which pure caller-arena callees perform an
+/// asymptotically unbounded number of arena allocations per call:
+///   1. A promotable allocation or caller-arena call inside a CFG loop (`in_cycle`),
+///   2. Membership in a returning-caller-arena call cycle (self-recursion or mutual
+///      recursion SCC of size >= 2), or
+///   3. Transitive reachability along returning-caller-arena edges to an unbounded callee.
+fn computeReturnArenaUnbounded(
+    allocator: Allocator,
+    graphs: []const ProcGraph,
+    phase1_results: []const ?ProcPhase1Result,
+    summaries: []ProcSummary,
+) Allocator.Error!void {
+    const proc_count = graphs.len;
+    if (proc_count == 0) return;
+
+    var edges = std.ArrayList(FlowEdgeDense).empty;
+    defer edges.deinit(allocator);
+
+    for (0..proc_count) |pi| {
+        if (!graphs[pi].is_analyzable or !summaries[pi].isCallerArenaCallee()) continue;
+        const g = &graphs[pi];
+        const res = &phase1_results[pi].?;
+
+        // 1. CFG-cyclic returning allocation or inner loop-iteration dynamic container.
+        for (g.allocs) |a| {
+            if (!a.in_cycle) continue;
+            const d = a.target_dense;
+            if (res.local_taint[d]) continue;
+            const e = res.escape[d];
+            if (e.escapes_extern) continue;
+            if (e.may_return or (!a.escapes_enclosing_loop and a.enclosing_loop != null and a.kind == .dynamic_container)) {
+                summaries[pi].return_arena_unbounded = true;
+                break;
+            }
+        }
+
+        // 2. Returning-caller-arena call edges and CFG-cyclic caller-arena calls.
+        for (g.calls) |c| {
+            if (!c.is_ordinary) continue;
+            const d = c.target_dense;
+            if (!g.local_is_ptr[d] or res.local_taint[d]) continue;
+            const e = res.escape[d];
+            if (e.escapes_extern) continue;
+            const callee_idx: usize = @backingInt(c.callee);
+            if (!summaries[callee_idx].isCallerArenaCallee()) continue;
+
+            if (c.in_cycle and (e.may_return or (!c.escapes_enclosing_loop and c.enclosing_loop != null))) {
+                summaries[pi].return_arena_unbounded = true;
+            }
+            if (e.may_return) {
+                try edges.append(allocator, .{ .src = @intCast(pi), .dst = @intCast(callee_idx) });
+                if (callee_idx == pi) {
+                    summaries[pi].return_arena_unbounded = true;
+                }
+            }
+        }
+    }
+
+    if (edges.items.len == 0) return;
+
+    var call_csr = try buildCsr(allocator, proc_count, edges.items);
+    defer call_csr.deinit(allocator);
+
+    // Iterative Tarjan SCC to detect mutual-recursion cycles (SCC size >= 2).
+    const unvisited = std.math.maxInt(u32);
+    const index_of = try allocator.alloc(u32, proc_count);
+    defer allocator.free(index_of);
+    @memset(index_of, unvisited);
+    const lowlink = try allocator.alloc(u32, proc_count);
+    defer allocator.free(lowlink);
+    const on_stack = try allocator.alloc(bool, proc_count);
+    defer allocator.free(on_stack);
+    @memset(on_stack, false);
+
+    var tarjan_stack = std.ArrayList(u32).empty;
+    defer tarjan_stack.deinit(allocator);
+    const DfsFrame = struct { node: u32, edge_idx: u32 };
+    var dfs_stack = std.ArrayList(DfsFrame).empty;
+    defer dfs_stack.deinit(allocator);
+
+    var next_index: u32 = 0;
+    for (0..proc_count) |root_usize| {
+        if (!summaries[root_usize].isCallerArenaCallee()) continue;
+        if (index_of[root_usize] != unvisited) continue;
+
+        const root: u32 = @intCast(root_usize);
+        index_of[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        try tarjan_stack.append(allocator, root);
+        on_stack[root] = true;
+        try dfs_stack.append(allocator, .{ .node = root, .edge_idx = 0 });
+
+        while (dfs_stack.items.len > 0) {
+            const top = &dfs_stack.items[dfs_stack.items.len - 1];
+            const v = top.node;
+            const nbrs = call_csr.neighbors(v);
+            if (top.edge_idx < nbrs.len) {
+                const w = nbrs[top.edge_idx];
+                top.edge_idx += 1;
+                if (index_of[w] == unvisited) {
+                    index_of[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    try tarjan_stack.append(allocator, w);
+                    on_stack[w] = true;
+                    try dfs_stack.append(allocator, .{ .node = w, .edge_idx = 0 });
+                } else if (on_stack[w]) {
+                    lowlink[v] = @min(lowlink[v], index_of[w]);
+                }
+            } else {
+                _ = dfs_stack.pop();
+                if (dfs_stack.items.len > 0) {
+                    const parent = dfs_stack.items[dfs_stack.items.len - 1].node;
+                    lowlink[parent] = @min(lowlink[parent], lowlink[v]);
+                }
+                if (lowlink[v] == index_of[v]) {
+                    const scc_end = tarjan_stack.items.len;
+                    var scc_start = scc_end;
+                    while (scc_start > 0) {
+                        scc_start -= 1;
+                        const w = tarjan_stack.items[scc_start];
+                        on_stack[w] = false;
+                        if (w == v) break;
+                    }
+                    if (scc_end - scc_start >= 2) {
+                        for (tarjan_stack.items[scc_start..scc_end]) |w| {
+                            summaries[w].return_arena_unbounded = true;
+                        }
+                    }
+                    tarjan_stack.shrinkRetainingCapacity(scc_start);
+                }
+            }
+        }
+    }
+
+    // 3. Monotone backward propagation along returning-caller-arena edges.
+    while (true) {
+        var changed = false;
+        for (0..proc_count) |pi| {
+            if (!summaries[pi].isCallerArenaCallee() or summaries[pi].return_arena_unbounded) continue;
+            for (call_csr.neighbors(@intCast(pi))) |callee_u32| {
+                if (summaries[callee_u32].return_arena_unbounded) {
+                    summaries[pi].return_arena_unbounded = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+}
+
 fn buildProcDecision(
     allocator: Allocator,
     graph: *const ProcGraph,
@@ -2306,7 +2474,9 @@ fn buildProcDecision(
         if (!a.in_cycle) {
             dec.alloc_classes[ai] = switch (a.kind) {
                 .fixed_box => .stack_promote,
-                .dynamic_container => .proc_scoped_arena,
+                // Non-cyclic dynamic containers perform O(1) allocations; keep them on
+                // the heap instead of opening a ScopedArena slab for one site.
+                .dynamic_container => .heap,
                 .none => .heap,
             };
         } else if (!a.escapes_enclosing_loop) {
@@ -2336,7 +2506,11 @@ fn buildProcDecision(
         if (e.escapes_extern or e.may_return) continue;
 
         if (!c.in_cycle) {
-            dec.call_scopes[ci] = .proc_scope;
+            // Only open a proc-scoped arena for a non-cyclic call when the callee's
+            // transitive arena workload is asymptotically unbounded (cyclic/recursive).
+            if (callee_sum.return_arena_unbounded) {
+                dec.call_scopes[ci] = .proc_scope;
+            }
         } else if (!c.escapes_enclosing_loop) {
             if (c.enclosing_loop) |li| {
                 if (!loop_forbids_reset[li]) {
@@ -3632,6 +3806,7 @@ pub fn run(
                 .return_may_carry_param = false,
                 .has_local_allocs = graphs[pi].allocs.len > 0,
                 .has_return_arena_alloc = false,
+                .return_arena_unbounded = false,
                 .param_count = graphs[pi].param_count,
             };
         } else {
@@ -3704,6 +3879,13 @@ pub fn run(
         }
         if (!changed) break;
     }
+
+    // Phase 2b: Exact cyclic-amortization classification (`return_arena_unbounded`).
+    // A caller-arena callee has an asymptotically unbounded arena workload iff it allocates
+    // inside a CFG cycle (returning loop or inner `loop_iter_arena`), participates in a
+    // returning-caller-arena call cycle (self or mutual recursion), or transitively calls
+    // an unbounded caller-arena callee.
+    try computeReturnArenaUnbounded(allocator, graphs, phase1_results, summaries);
 
     // Phase 3: Compute per-procedure promotion & RC-elision decisions.
     const decisions = try allocator.alloc(ProcDecision, orig_proc_count);
@@ -4157,7 +4339,14 @@ fn certLowLevelArenaSafe(op: LIR.LowLevel, rc: LIR.LowLevel.RcEffect) bool {
     if (op == .box_box or
         op == .box_alloc_zeroed or
         op == .list_with_capacity or
+        op == .list_reserve or
+        op == .list_reserve_for_append or
+        op == .list_append_unsafe or
+        op == .list_concat or
         op == .str_with_capacity or
+        op == .str_concat or
+        op == .str_append or
+        op == .str_reserve or
         op == .box_unbox_borrowed or
         op == .list_get_unsafe or
         op == .ptr_alloca or
@@ -4520,8 +4709,8 @@ pub fn verifyLowered(
                             }
                             if (extra.dyn_elem_desc) return error.InvalidArenaMetadata;
                             const valid_op = ((ll.op == .box_box or ll.op == .box_alloc_zeroed) and certIsNonZstBoxLayout(store, layouts, ll.target)) or
-                                (ll.op == .list_with_capacity and certIsNonZstListLayout(store, layouts, ll.target)) or
-                                (ll.op == .str_with_capacity and certIsStrLayout(store, layouts, ll.target));
+                                ((ll.op == .list_with_capacity or ll.op == .list_reserve or ll.op == .list_reserve_for_append or ll.op == .list_concat) and certIsNonZstListLayout(store, layouts, ll.target)) or
+                                ((ll.op == .str_with_capacity or ll.op == .str_concat or ll.op == .str_append or ll.op == .str_reserve) and certIsStrLayout(store, layouts, ll.target));
                             if (!valid_op) return error.InvalidArenaMetadata;
                         } else if (storage == .stack_frame) {
                             if (extra.dyn_elem_desc or (ll.op != .box_box and ll.op != .box_alloc_zeroed) or !certIsNonZstBoxLayout(store, layouts, ll.target)) {
@@ -4778,7 +4967,7 @@ pub fn verifyLowered(
                 .assign_literal => |s| {
                     const dst = lmap.get(s.target).?;
                     certTaintRawPtr(local_is_raw_ptr, base_extern, base_taint, base_heap_src, dst);
-                    if (lptr.items[dst] and s.value != .static_data) {
+                    if (lptr.items[dst] and s.value != .static_data and s.value != .str_literal and s.value != .bytes_literal) {
                         base_taint[dst] = true;
                         base_heap_src[dst] = true;
                     }
@@ -4820,7 +5009,7 @@ pub fn verifyLowered(
                     const safe = certLowLevelArenaSafe(s.op, rc);
                     if (storage != .heap) {
                         try prom_sites.append(allocator, .{ .node = @intCast(ni), .target_dense = dst, .storage = storage, .is_call = false });
-                    } else if (lptr.items[dst] and (s.op == .box_box or s.op == .box_alloc_zeroed or s.op == .list_with_capacity or s.op == .str_with_capacity)) {
+                    } else if (lptr.items[dst] and (s.op == .box_box or s.op == .box_alloc_zeroed or s.op == .list_with_capacity or s.op == .list_reserve or s.op == .list_reserve_for_append or s.op == .list_concat or s.op == .str_with_capacity or s.op == .str_concat or s.op == .str_append or s.op == .str_reserve)) {
                         base_taint[dst] = true;
                         base_heap_src[dst] = true;
                     }

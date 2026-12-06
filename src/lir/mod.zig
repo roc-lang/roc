@@ -90,8 +90,6 @@ pub const ImmortalLocals = @import("immortal_locals.zig");
 pub const TailDrive = @import("tail_drive.zig");
 /// Function values built in their caller's frame.
 pub const FrameCallables = @import("frame_callables.zig");
-/// Exact interprocedural escape and scoped bump-arena inference over LIR.
-pub const EscapeArena = @import("escape_arena.zig");
 /// Post-ARC scoped-arena lowering, callee specialization, RC elision, and certification.
 pub const ArenaLower = @import("arena_lower.zig");
 /// Exact post-RangeProve counted-loop auto-vectorization planner, certifier, and SIMD rewriter.
@@ -180,7 +178,6 @@ pub fn hasherU64Width(op: LowLevel) u8 {
 test "lir tests" {
     _ = @import("proc_passes_test.zig");
     _ = @import("arc_parallel_test.zig");
-    _ = @import("escape_arena_fuzz_test.zig");
     _ = @import("arena_lower_fuzz_test.zig");
     _ = @import("loop_vectorize_fuzz_test.zig");
     _ = @import("loop_interchange_fuzz_test.zig");
@@ -216,7 +213,6 @@ test "lir tests" {
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
     std.testing.refAllDecls(PureGvnLicm);
-    std.testing.refAllDecls(EscapeArena);
     std.testing.refAllDecls(ArenaLower);
     std.testing.refAllDecls(LoopVectorize);
     std.testing.refAllDecls(LoopInterchange);
