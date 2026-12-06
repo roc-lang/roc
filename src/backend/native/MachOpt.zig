@@ -16058,7 +16058,7 @@ fn hoistLoopDivZeroChecks(allocator: Allocator, func: *MachIR.Func) Allocator.Er
                 if (inst.operands().is_call) has_call = true;
             }
         }
-        if (!has_call and loop_count <= 8) {
+        if (!has_call and loop_count <= loop_blocks.len) {
             const vc_d: usize = func.vreg_count;
             const dc_d = try allocator.alloc(u32, vc_d);
             defer allocator.free(dc_d);
@@ -18572,6 +18572,10 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
             const bi = bid.index();
             const blk = &func.blocks.items[bi];
             if (in_loop[bi]) {
+                if (blk.term == .jump_table) {
+                    has_call = true;
+                    break;
+                }
                 if (!blk.is_cold) {
                     for (blk.insts.items) |inst| {
                         if (inst.operands().is_call) {
@@ -18613,7 +18617,7 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
         if (func.blocks.items[pre_i].term == .jump_table) continue;
 
         // Find candidate `(iv, base)` pairs (at most 4 per loop to preserve register pressure).
-        const Pair = struct { iv: MachIR.VReg, base: MachIR.VReg };
+        const Pair = struct { iv: MachIR.VReg, base: MachIR.VReg, step_next: ?MachIR.VReg };
         var pairs: [4]Pair = undefined;
         var pair_cnt: usize = 0;
 
@@ -18641,11 +18645,16 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                 if (dup) continue;
 
                 // Verify `cand_base` is strictly loop-invariant and `cand_iv` is ONLY defined inside `L`
-                // by `cand_iv = add_imm(cand_iv, 1)` or `cand_iv = uadd_trap_imm(cand_iv, 1)` (at least once).
+                // either directly by `cand_iv = add_imm/uadd_trap_imm(cand_iv, 1)` or indirectly by
+                // `cand_iv = mov(cand_next)` (at most once per block) where `cand_next` is uniquely
+                // defined in `hdr_i` before any def of `cand_iv` as `add_imm/uadd_trap_imm(cand_iv, 1)`.
                 var base_mod = false;
-                var iv_step_cnt: u32 = 0;
+                var direct_step_cnt: u32 = 0;
+                var mov_step_cnt: u32 = 0;
+                var cand_next: ?MachIR.VReg = null;
                 var iv_bad_def = false;
                 for (loop_blks[0..loop_cnt]) |cbi| {
+                    var block_mov_defs: u32 = 0;
                     for (func.blocks.items[cbi].insts.items) |ci| {
                         if (ci == .mov and ci.mov.dst == ci.mov.src) continue;
                         for (ci.operands().defSlice()) |d| {
@@ -18654,7 +18663,16 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                                 const is_inc1 = (ci == .add_imm and ci.add_imm.dst == cand_iv and ci.add_imm.lhs == cand_iv and ci.add_imm.imm == 1) or
                                     (ci == .uadd_trap_imm and ci.uadd_trap_imm.dst == cand_iv and ci.uadd_trap_imm.lhs == cand_iv and ci.uadd_trap_imm.imm == 1);
                                 if (is_inc1) {
-                                    iv_step_cnt += 1;
+                                    direct_step_cnt += 1;
+                                } else if (ci == .mov and ci.mov.dst == cand_iv and ci.mov.src != cand_iv and ci.mov.src != cand_base) {
+                                    if (cand_next) |cn| {
+                                        if (cn != ci.mov.src) iv_bad_def = true;
+                                    } else {
+                                        cand_next = ci.mov.src;
+                                    }
+                                    mov_step_cnt += 1;
+                                    block_mov_defs += 1;
+                                    if (block_mov_defs > 1) iv_bad_def = true;
                                 } else {
                                     iv_bad_def = true;
                                 }
@@ -18662,24 +18680,50 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                         }
                     }
                 }
-                if (!base_mod and !iv_bad_def and iv_step_cnt > 0 and pair_cnt < pairs.len) {
-                    pairs[pair_cnt] = .{ .iv = cand_iv, .base = cand_base };
+                if (base_mod or iv_bad_def) continue;
+                var step_next: ?MachIR.VReg = null;
+                if (direct_step_cnt > 0 and mov_step_cnt == 0) {
+                    step_next = null;
+                } else if (mov_step_cnt > 0 and direct_step_cnt == 0) {
+                    const cn = cand_next orelse continue;
+                    // Verify `cn` has exactly one def in `L`, inside `hdr_i` before any def of `cand_iv`,
+                    // and that def is `cn = add_imm(cand_iv, 1)` or `cn = uadd_trap_imm(cand_iv, 1)`.
+                    var cn_defs: u32 = 0;
+                    var cn_ok_in_hdr = false;
+                    for (loop_blks[0..loop_cnt]) |cbi| {
+                        var iv_seen_in_blk = false;
+                        for (func.blocks.items[cbi].insts.items) |ci| {
+                            if (ci == .mov and ci.mov.dst == ci.mov.src) continue;
+                            for (ci.operands().defSlice()) |d| {
+                                if (d == cn) {
+                                    cn_defs += 1;
+                                    const is_cn_inc1 = (ci == .add_imm and ci.add_imm.dst == cn and ci.add_imm.lhs == cand_iv and ci.add_imm.imm == 1) or
+                                        (ci == .uadd_trap_imm and ci.uadd_trap_imm.dst == cn and ci.uadd_trap_imm.lhs == cand_iv and ci.uadd_trap_imm.imm == 1);
+                                    if (cbi == hdr_i and !iv_seen_in_blk and is_cn_inc1) {
+                                        cn_ok_in_hdr = true;
+                                    }
+                                }
+                                if (d == cand_iv) iv_seen_in_blk = true;
+                            }
+                        }
+                    }
+                    if (cn_defs != 1 or !cn_ok_in_hdr) continue;
+                    step_next = cn;
+                } else {
+                    continue;
+                }
+                if (pair_cnt < pairs.len) {
+                    pairs[pair_cnt] = .{ .iv = cand_iv, .base = cand_base, .step_next = step_next };
                     pair_cnt += 1;
                 }
             }
         }
         if (pair_cnt == 0) continue;
 
-        var init_pre_i = pre_i;
-        if (func.blocks.items[pre_i].term != .jump or func.blocks.items[pre_i].term.jump != hdr_bid) {
-            const new_pre = try func.newBlock(false);
-            func.blocks.items[new_pre.index()].term = .{ .jump = hdr_bid };
-            redirectEdge(func, @fromBackingInt(@as(u32, @intCast(pre_i))), hdr_bid, new_pre);
-            init_pre_i = new_pre.index();
-        }
+        var init_pre_i: ?usize = null;
 
         for (pairs[0..pair_cnt]) |pr| {
-            // Compute `iv_clean`: blocks inside `L` reachable from `hdr` before any `iv += 1`.
+            // Compute `iv_clean`: blocks inside `L` reachable from `hdr` before any `iv` step.
             @memset(iv_clean, true);
             var changed = true;
             while (changed) {
@@ -18688,6 +18732,7 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                     var mod = !iv_clean[lbi];
                     if (!mod) {
                         for (func.blocks.items[lbi].insts.items) |ci| {
+                            if (ci == .mov and ci.mov.dst == ci.mov.src) continue;
                             for (ci.operands().defSlice()) |d| {
                                 if (d == pr.iv) {
                                     mod = true;
@@ -18710,12 +18755,45 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                 }
             }
 
-            // Allocate pointer IV `p_iv`, initialize in `init_pre_i`, rewrite `base + (iv*3)*8` -> `mov p_iv`,
-            // and step `p_iv += 24` right after every `iv += 1` inside the loop.
+            // For indirect `iv = mov(step_next)` steps, every block defining `iv` must be reached
+            // with `iv_clean` true so each iteration executes at most one step (`k -> k + 1`).
+            if (pr.step_next != null) {
+                var clean_steps = true;
+                for (loop_blks[0..loop_cnt]) |lbi| {
+                    if (iv_clean[lbi]) continue;
+                    for (func.blocks.items[lbi].insts.items) |ci| {
+                        if (ci == .mov and ci.mov.dst == ci.mov.src) continue;
+                        for (ci.operands().defSlice()) |d| {
+                            if (d == pr.iv) {
+                                clean_steps = false;
+                                break;
+                            }
+                        }
+                        if (!clean_steps) break;
+                    }
+                    if (!clean_steps) break;
+                }
+                if (!clean_steps) continue;
+            }
+
+            const pre_target: usize = if (init_pre_i) |pi| pi else blk_pre: {
+                var target = pre_i;
+                if (func.blocks.items[pre_i].term != .jump or func.blocks.items[pre_i].term.jump != hdr_bid) {
+                    const new_pre = try func.newBlock(false);
+                    func.blocks.items[new_pre.index()].term = .{ .jump = hdr_bid };
+                    redirectEdge(func, @fromBackingInt(@as(u32, @intCast(pre_i))), hdr_bid, new_pre);
+                    target = new_pre.index();
+                }
+                init_pre_i = target;
+                break :blk_pre target;
+            };
+
+            // Allocate pointer IV `p_iv`, initialize in `pre_target`, rewrite `base + (iv*3)*8` -> `mov p_iv`,
+            // and step `p_iv += 24` right after every `iv` step inside the loop.
             const t0 = func.newVReg();
             const p_iv = func.newVReg();
-            try func.blocks.items[init_pre_i].insts.append(func.allocator, .{ .add_shl_imm = .{ .dst = t0, .lhs = pr.iv, .rhs = pr.iv, .shift = 1 } });
-            try func.blocks.items[init_pre_i].insts.append(func.allocator, .{ .add_shl_imm = .{ .dst = p_iv, .lhs = pr.base, .rhs = t0, .shift = 3 } });
+            try func.blocks.items[pre_target].insts.append(func.allocator, .{ .add_shl_imm = .{ .dst = t0, .lhs = pr.iv, .rhs = pr.iv, .shift = 1 } });
+            try func.blocks.items[pre_target].insts.append(func.allocator, .{ .add_shl_imm = .{ .dst = p_iv, .lhs = pr.base, .rhs = t0, .shift = 3 } });
 
             for (loop_blks[0..loop_cnt]) |lbi| {
                 const blk = &func.blocks.items[lbi];
@@ -18736,9 +18814,12 @@ fn strengthReduceStride24Loops(allocator: Allocator, func: *MachIR.Func) Allocat
                             blk.insts.items[ii + 1] = .{ .mov = .{ .dst = nxt.add_shl_imm.dst, .src = p_iv } };
                         }
                     }
-                    const is_inc1 = (inst == .add_imm and inst.add_imm.dst == pr.iv and inst.add_imm.lhs == pr.iv and inst.add_imm.imm == 1) or
-                        (inst == .uadd_trap_imm and inst.uadd_trap_imm.dst == pr.iv and inst.uadd_trap_imm.lhs == pr.iv and inst.uadd_trap_imm.imm == 1);
-                    if (is_inc1) {
+                    const is_step = if (pr.step_next) |sn|
+                        (inst == .mov and inst.mov.dst == pr.iv and inst.mov.src == sn)
+                    else
+                        ((inst == .add_imm and inst.add_imm.dst == pr.iv and inst.add_imm.lhs == pr.iv and inst.add_imm.imm == 1) or
+                            (inst == .uadd_trap_imm and inst.uadd_trap_imm.dst == pr.iv and inst.uadd_trap_imm.lhs == pr.iv and inst.uadd_trap_imm.imm == 1));
+                    if (is_step) {
                         try blk.insts.insert(func.allocator, ii + 1, .{ .add_imm = .{ .dst = p_iv, .lhs = p_iv, .imm = 24 } });
                         ii += 1;
                         iv_mod_here = true;
