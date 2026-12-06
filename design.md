@@ -25229,13 +25229,13 @@ type-only operand for the same reason. `List.map` binds an empty list that only
 these operands read and passes it to both. The cast's result has that list's
 type, so every callable set that reaches the returned list's items reaches the
 operand's item type, and the reuse decision compares the input's items with
-exactly the items the in-place loop writes. The transform's result type cannot
-be what it compares: the reference the reuse test holds is an instance of its
-own that is never called, so it lacks the callables that reach the returned
-items from elsewhere, and an item laid out without their captures can be
-smaller than the one written. Neither operation takes the transform: its
-parameter meets the input's items where the in-place loop calls it on an
-extracted item. The binding is a value no runtime operation reads: `.lss`
+exactly the items the in-place loop writes. Neither operation takes the
+transform. Its result type cannot be what the decision compares: a reference
+to it held by the reuse test would be an instance of its own that is never
+called, so it would lack the callables that reach the returned items from
+elsewhere, and an item laid out without their captures can be smaller than the
+one written. Its parameter meets the input's items where the in-place loop
+calls it on an extracted item. The binding is a value no runtime operation reads: `.lss`
 lowering emits nothing for it, while `.boxy`, which lowers every statement,
 builds and drops the empty list on each call.
 
