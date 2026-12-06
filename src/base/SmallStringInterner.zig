@@ -704,15 +704,15 @@ test "SmallStringInterner multiple interners CompactWriter roundtrip" {
     // Serialize all three into one buffer, recording where each struct starts.
     // appendAlloc pads to the struct's alignment before writing it, so pad first
     // and then record the offset.
-    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner));
+    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner.Serialized));
     const offset1 = writer.total_bytes;
     try (try writer.appendAlloc(arena_allocator, SmallStringInterner.Serialized)).serialize(&interner1, arena_allocator, &writer);
 
-    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner));
+    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner.Serialized));
     const offset2 = writer.total_bytes;
     try (try writer.appendAlloc(arena_allocator, SmallStringInterner.Serialized)).serialize(&interner2, arena_allocator, &writer);
 
-    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner));
+    try writer.padToAlignment(arena_allocator, @alignOf(SmallStringInterner.Serialized));
     const offset3 = writer.total_bytes;
     try (try writer.appendAlloc(arena_allocator, SmallStringInterner.Serialized)).serialize(&interner3, arena_allocator, &writer);
 
