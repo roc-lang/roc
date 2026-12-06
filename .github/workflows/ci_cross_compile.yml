@@ -121,6 +121,52 @@ jobs:
             int_app_${{ matrix.target }}_*
           retention-days: 1
 
+  # The eval corpus on a 32-bit host: the eval test runner built for
+  # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a
+  # 32-bit host evaluates compile-time constants with the interpreter, which
+  # no 64-bit host runs, and runs the interpreter at its own pointer width.
+  # The lane is optional, like the other arm32 lanes.
+  arm32-eval-corpus:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+      # The optimized runner's compile peaks near the runner's RAM; the swap
+      # file and two build jobs keep it from exhausting it.
+      - name: Enlarge swap
+        uses: ./.github/actions/enlarge-linux-swap
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # See ci_zig.yml.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install qemu (arm32)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static
+          qemu-arm-static -cpu help | grep -E '^ *cortex-a9$'
+
+      - name: Build the eval test runner for arm32musl
+        uses: ./.github/actions/flaky-retry
+        with:
+          command: zig build build-test-eval-runner -j2 -Dtarget=arm-linux-musleabihf -Dcpu=generic+v7a+vfp3+neon -Doptimize=ReleaseSafe --prefix eval-runner-arm32
+          retry_count: 3
+
+      - name: Run the eval corpus under qemu
+        run: qemu-arm-static -cpu cortex-a9 eval-runner-arm32/bin/eval-test-runner --threads "$(nproc)"
+
   # Test cross-compiled int platform executables on actual target platforms
   test-int-on-target:
     needs: [roc-cross-compile]
