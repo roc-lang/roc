@@ -421,7 +421,7 @@ const InlineAnalyzer = struct {
     fn sourceSingleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) ?Lifted.ExprId {
         const source_fn = self.solved.lifted.getFn(self.source(fn_id));
         const template = source_fn.source orelse return null;
-        if (!template.single_source_call) return null;
+        if (!template.flags.single_source_call) return null;
         return switch (source_fn.body) {
             .roc => |body_expr| body_expr,
             .hosted => null,

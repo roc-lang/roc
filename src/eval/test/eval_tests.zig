@@ -8685,6 +8685,153 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "Ok({})" },
     },
+    .{
+        .name = "list fusion: keep_if |> map |> fold with capturing higher-order pipeline",
+        .source_kind = .module,
+        .source =
+        \\apply_pipe = |xs, pred, transform, combine| {
+        \\    filtered = List.keep_if(xs, pred)
+        \\    mapped = List.map(filtered, transform)
+        \\    List.fold(mapped, 0.I64, combine)
+        \\}
+        \\
+        \\main = {
+        \\    var $bias = 5.I64
+        \\    var $scale = 3.I64
+        \\    var $mod_d = 2.U64
+        \\    weight_fn = |r| r.val * $scale + r.tag.to_i64() * 7
+        \\    xs = [
+        \\        { id: 0.U64, val: 10.I64, tag: 1.U8 },
+        \\        { id: 1.U64, val: -5.I64, tag: 2.U8 },
+        \\        { id: 2.U64, val: 20.I64, tag: 3.U8 },
+        \\        { id: 3.U64, val: 100.I64, tag: 4.U8 },
+        \\    ]
+        \\    r1 = apply_pipe(xs, |r| r.id % $mod_d == 0 or r.val > 50, |r| weight_fn(r) + $bias, |acc, x| acc + x)
+        \\    r2 = apply_pipe([], |r| r.id % $mod_d == 0, |r| weight_fn(r) + $bias, |acc, x| acc + x)
+        \\    r3 = apply_pipe(xs, |_| False, |r| weight_fn(r), |acc, x| acc + x)
+        \\    (r1, r2, r3)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(461, 0, 0)" },
+    },
+    .{
+        .name = "list fusion: drop_if |> count_if, keep_if |> len, map |> len, any, all, list-returning",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $n = 6.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, $n]
+        \\    c1 = xs |> List.drop_if(|x| x % 2 == 0) |> List.count_if(|x| x >= 3)
+        \\    l1 = xs |> List.keep_if(|x| x > 2) |> List.len()
+        \\    l2 = xs |> List.map(|x| x % 3) |> List.len()
+        \\    a1 = xs |> List.keep_if(|x| x > 3) |> List.any(|x| x == 5)
+        \\    a2 = xs |> List.keep_if(|x| x > 3) |> List.all(|x| x >= 4)
+        \\    m1 = xs |> List.keep_if(|x| x % 2 == 1) |> List.map(|x| x * 10)
+        \\    m2 = xs |> List.map(|x| x + 1) |> List.map(|x| x * 2)
+        \\    k1 = xs |> List.keep_if(|x| x >= 2) |> List.keep_if(|x| x <= 4)
+        \\    (c1, l1, l2, a1, a2, m1, m2, k1)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(2, 4, 6, True, True, [10, 30, 50], [4, 6, 8, 10, 12, 14], [2, 3, 4])" },
+    },
+    .{
+        .name = "list fusion: shared intermediate list is preserved intact",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.U64
+        \\    xs = [1.U64, 2, 3, 4]
+        \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+        \\    sum = List.fold(kept, $k, |acc, x| acc + x)
+        \\    (kept, sum)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([2, 4], 16)" },
+    },
+    .{
+        .name = "list fusion: short-circuit any/all with trapping prefix does not skip earlier trap",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $z = 0.U64
+        \\    xs = [1.U64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { 10 // $z } else { x })
+        \\    List.any(mapped, |x| x == 1)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: map |> len with trapping map does not drop map crash",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $z = 0.U64
+        \\    xs = [1.U64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { 10 // $z } else { x })
+        \\    List.len(mapped)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: exact first-crash ordering map crashes at idx 1 before fold crashes at idx 0",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $hi = 9_000_000_000_000_000_000.I64
+        \\    xs = [1.I64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { crash "map_boom" } else { x + $hi })
+        \\    List.fold(mapped, $hi, |acc, x| acc + x)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: exact 3-stage crash ordering keep_if idx 2 before map idx 1 before fold idx 0",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $lim = 2.I64
+        \\    xs = [0.I64, 1, $lim]
+        \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_if_boom" } else { True })
+        \\    mapped = List.map(kept, |x| if x == 1 { crash "map_boom" } else { x })
+        \\    List.fold(mapped, 0.I64, |acc, x| if x == 0 { crash "fold_boom" } else { acc + x })
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: returning captured closure or passing to nested helper does not dangle",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.I64
+        \\    f = |y| y + $k
+        \\    xs = [1.I64, 2, 3]
+        \\    fns = xs |> List.keep_if(|x| x > 0) |> List.map(|_| f)
+        \\    ys = xs |> List.keep_if(|x| x > 0) |> List.map(|x| {
+        \\        helper = |z| f(z) + 1
+        \\        helper(x)
+        \\    })
+        \\    (List.len(fns), ys)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(3, [12, 13, 14])" },
+    },
+    .{
+        .name = "list fusion: fold with non-local crashing init preserves producer crash first",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 1.I64
+        \\    xs = [$k, 2]
+        \\    mapped = List.map(xs, |x| if x > 0 { crash "map_first" } else { x })
+        \\    List.fold(mapped, if $k > 0 { crash "init_second" } else { 0.I64 }, |acc, x| acc + x)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;

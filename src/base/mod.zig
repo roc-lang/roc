@@ -11,6 +11,8 @@ pub const Ident = @import("Ident.zig");
 pub const Region = @import("Region.zig");
 pub const StringLiteral = @import("StringLiteral.zig");
 pub const LowLevel = @import("LowLevel.zig").LowLevel;
+/// Explicit identities of fusible `Builtin.List` combinators.
+pub const BuiltinListOp = @import("BuiltinListOp.zig").BuiltinListOp;
 pub const LowLevelBuiltins = @import("LowLevelBuiltins.zig");
 /// Structural rules for `LowLevel.rcEffect()` rows, enforced over the whole
 /// table by the comptime block below.

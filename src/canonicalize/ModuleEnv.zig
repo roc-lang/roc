@@ -479,6 +479,16 @@ pub const ProvidedLowLevelDef = extern struct {
     pub const SafeList = collections.SafeList(@This());
 };
 
+/// A `Builtin.List` combinator definition recorded by canonicalization so
+/// post-check fusion passes consume explicit producer-owned identities.
+pub const BuiltinListOpDef = extern struct {
+    def_idx: u32,
+    op: base.BuiltinListOp,
+    _padding: [3]u8 = .{ 0, 0, 0 },
+
+    pub const SafeList = collections.SafeList(@This());
+};
+
 /// Exact checker-owned shape of an iterator step result.
 pub const IteratorStepTopology = extern struct {
     done_tag_ident: u32,
@@ -1297,6 +1307,8 @@ method_idents: MethodIdents,
 method_defs: MethodDefs,
 /// Compiler-authored low-level implementations, ordered by definition index.
 provided_low_level_defs: ProvidedLowLevelDef.SafeList,
+/// Producer-owned `Builtin.List` combinator identities, ordered by definition index.
+builtin_list_op_defs: BuiltinListOpDef.SafeList,
 
 /// Dispatch plans attached by checking to source `for` loop nodes.
 for_loop_dispatch_plans: ForLoopDispatchPlan.SafeList,
@@ -1761,6 +1773,7 @@ pub fn initWithSourceDigest(
         .method_idents = MethodIdents.init(),
         .method_defs = MethodDefs.init(),
         .provided_low_level_defs = try ProvidedLowLevelDef.SafeList.initCapacity(gpa, 4),
+        .builtin_list_op_defs = try BuiltinListOpDef.SafeList.initCapacity(gpa, 4),
         .for_loop_dispatch_plans = try ForLoopDispatchPlan.SafeList.initCapacity(gpa, 4),
         .numeral_digit_bytes = try collections.SafeList(u8).initCapacity(gpa, 32),
         .numeral_literals = try NumeralLiteral.SafeList.initCapacity(gpa, 8),
@@ -1829,6 +1842,7 @@ pub fn deinit(self: *Self) void {
     self.method_idents.deinit(self.gpa);
     self.method_defs.deinit(self.gpa);
     self.provided_low_level_defs.deinit(self.gpa);
+    self.builtin_list_op_defs.deinit(self.gpa);
     self.for_loop_dispatch_plans.deinit(self.gpa);
     self.numeral_digit_bytes.deinit(self.gpa);
     self.numeral_literals.deinit(self.gpa);
@@ -2026,6 +2040,26 @@ pub fn providedLowLevelForDef(self: *const Self, def_idx: CIR.Def.Idx) ?base.Low
         }
     }
     return null;
+}
+
+/// Return the producer-authored `Builtin.List` combinator identity for `def_idx`.
+pub fn builtinListOpForDef(self: *const Self, def_idx: CIR.Def.Idx) base.BuiltinListOp {
+    const entries = self.builtin_list_op_defs.items();
+    const wanted: u32 = @backingInt(def_idx);
+    var low: usize = 0;
+    var high: usize = entries.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const candidate = entries[mid];
+        if (candidate.def_idx < wanted) {
+            low = mid + 1;
+        } else if (candidate.def_idx > wanted) {
+            high = mid;
+        } else {
+            return candidate.op;
+        }
+    }
+    return .none;
 }
 
 /// Return the current producer-authored exact strict-demand relation.
@@ -4371,6 +4405,7 @@ pub const Serialized = extern struct {
     method_idents: MethodIdents.Serialized,
     method_defs: MethodDefs.Serialized,
     provided_low_level_defs: ProvidedLowLevelDef.SafeList.Serialized,
+    builtin_list_op_defs: BuiltinListOpDef.SafeList.Serialized,
     for_loop_dispatch_plans: ForLoopDispatchPlan.SafeList.Serialized,
     numeral_digit_bytes: collections.SafeList(u8).Serialized,
     numeral_literals: NumeralLiteral.SafeList.Serialized,
@@ -4507,6 +4542,7 @@ pub const Serialized = extern struct {
         try self.method_idents.serialize(&env.method_idents, allocator, writer);
         try self.method_defs.serialize(&env.method_defs, allocator, writer);
         try self.provided_low_level_defs.serialize(&env.provided_low_level_defs, allocator, writer);
+        try self.builtin_list_op_defs.serialize(&env.builtin_list_op_defs, allocator, writer);
         try self.for_loop_dispatch_plans.serialize(&env.for_loop_dispatch_plans, allocator, writer);
         try self.numeral_digit_bytes.serialize(&env.numeral_digit_bytes, allocator, writer);
         try self.numeral_literals.serialize(&env.numeral_literals, allocator, writer);
@@ -4626,6 +4662,7 @@ pub const Serialized = extern struct {
             .method_idents = self.method_idents.deserializeInto(base_addr),
             .method_defs = self.method_defs.deserializeInto(base_addr),
             .provided_low_level_defs = self.provided_low_level_defs.deserializeInto(base_addr),
+            .builtin_list_op_defs = self.builtin_list_op_defs.deserializeInto(base_addr),
             .for_loop_dispatch_plans = self.for_loop_dispatch_plans.deserializeInto(base_addr),
             .numeral_digit_bytes = self.numeral_digit_bytes.deserializeInto(base_addr),
             .numeral_literals = self.numeral_literals.deserializeInto(base_addr),

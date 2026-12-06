@@ -9848,6 +9848,50 @@ test "dijkstra MachOpt soundness regressions: Bugs 1-6" {
     }
 }
 
+test "smulh computes exact signed 64x64 high bits across ISAs and executes live on AArch64" {
+    const allocator = std.testing.allocator;
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+    const b0 = try func.newBlock(false);
+    const a = func.newVReg();
+    const b = func.newVReg();
+    const hi = func.newVReg();
+    try func.params.append(allocator, a);
+    try func.params.append(allocator, b);
+    try func.appendInst(b0, .{ .smulh = .{ .dst = hi, .lhs = a, .rhs = b } });
+    func.setTerm(b0, .{ .ret = .{ .values = .{ hi, .none, .none }, .count = 1 } });
+
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows, .riscv64 }) |isa| {
+        var compiled = try EmitPipeline.compileMachFunc(allocator, isa, &func);
+        defer compiled.deinit();
+        try std.testing.expect(compiled.code.len > 0);
+    }
+
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFunc(allocator, .aarch64, &func);
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn (i64, i64) callconv(.c) i64;
+        const smulhFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+        const pairs = [_][2]i64{
+            .{ 0, 0 },
+            .{ 7, -3 },
+            .{ std.math.maxInt(i64), 2 },
+            .{ std.math.minInt(i64), -1 },
+            .{ std.math.minInt(i64), std.math.minInt(i64) },
+            .{ std.math.maxInt(i64), std.math.maxInt(i64) },
+            .{ -0x1234_5678_9ABC_DEF0, 0x0F0E_0D0C_0B0A_0908 },
+        };
+        for (pairs) |pair| {
+            const wide: i128 = @as(i128, pair[0]) * @as(i128, pair[1]);
+            const expected: i64 = @truncate(wide >> 64);
+            try std.testing.expectEqual(expected, smulhFn(pair[0], pair[1]));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

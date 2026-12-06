@@ -2846,6 +2846,13 @@ fn emitAArch64(
                     try a64Emit32(&buf, allocator, a64_enc.umulhReg(rr, lr, dr));
                     try loadVReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
                 },
+                .smulh => |i| {
+                    const lr = try loadVReg.load(&buf, allocator, plan, i.lhs, ip0, spill_base_slots);
+                    const rr = try loadVReg.load(&buf, allocator, plan, i.rhs, ip1, spill_base_slots);
+                    const dr = loadVReg.dstReg(plan, i.dst, ip0);
+                    try a64Emit32(&buf, allocator, a64_enc.smulhReg(rr, lr, dr));
+                    try loadVReg.commitDst(&buf, allocator, plan, i.dst, dr, spill_base_slots);
+                },
                 .add_imm => |i| {
                     const lr = try loadVReg.load(&buf, allocator, plan, i.lhs, ip0, spill_base_slots);
                     const dr = loadVReg.dstReg(plan, i.dst, ip0);
@@ -6030,10 +6037,31 @@ fn emitX86_64(
                     const dr = getReg.dstReg(plan, i.dst, scratch);
                     if (dr != 0) try x64Push(&buf, allocator, x64_enc.pushReg(0));
                     if (dr != 2) try x64Push(&buf, allocator, x64_enc.pushReg(2));
-                    const rr = try getReg.load(&buf, allocator, plan, i.rhs, scratch, saved_count);
+                    var rr = try getReg.load(&buf, allocator, plan, i.rhs, scratch, saved_count);
+                    if (rr == 0) {
+                        try x64Push(&buf, allocator, x64_enc.movRR(scratch, 0));
+                        rr = scratch;
+                    }
                     const lr = try getReg.load(&buf, allocator, plan, i.lhs, 0, saved_count);
                     if (lr != 0) try x64Push(&buf, allocator, x64_enc.movRR(0, lr));
                     try x64Push(&buf, allocator, x64_enc.mulR(rr));
+                    if (dr != 2) try x64Push(&buf, allocator, x64_enc.movRR(dr, 2));
+                    if (dr != 2) try x64Push(&buf, allocator, x64_enc.popReg(2));
+                    if (dr != 0) try x64Push(&buf, allocator, x64_enc.popReg(0));
+                    try getReg.commit(&buf, allocator, plan, i.dst, dr, saved_count);
+                },
+                .smulh => |i| {
+                    const dr = getReg.dstReg(plan, i.dst, scratch);
+                    if (dr != 0) try x64Push(&buf, allocator, x64_enc.pushReg(0));
+                    if (dr != 2) try x64Push(&buf, allocator, x64_enc.pushReg(2));
+                    var rr = try getReg.load(&buf, allocator, plan, i.rhs, scratch, saved_count);
+                    if (rr == 0) {
+                        try x64Push(&buf, allocator, x64_enc.movRR(scratch, 0));
+                        rr = scratch;
+                    }
+                    const lr = try getReg.load(&buf, allocator, plan, i.lhs, 0, saved_count);
+                    if (lr != 0) try x64Push(&buf, allocator, x64_enc.movRR(0, lr));
+                    try x64Push(&buf, allocator, x64_enc.imulR(rr));
                     if (dr != 2) try x64Push(&buf, allocator, x64_enc.movRR(dr, 2));
                     if (dr != 2) try x64Push(&buf, allocator, x64_enc.popReg(2));
                     if (dr != 0) try x64Push(&buf, allocator, x64_enc.popReg(0));
@@ -8374,6 +8402,7 @@ fn emitRiscv64(
                 .sub_wrap => |i| try a64Emit32(&buf, allocator, rv64_enc.sub(regOf.r(plan, i.rhs, t6), regOf.r(plan, i.lhs, t5), regOf.r(plan, i.dst, t5))),
                 .mul_wrap => |i| try a64Emit32(&buf, allocator, rv64_enc.mul(regOf.r(plan, i.rhs, t6), regOf.r(plan, i.lhs, t5), regOf.r(plan, i.dst, t5))),
                 .umulh => |i| try a64Emit32(&buf, allocator, rv64_enc.mulhu(regOf.r(plan, i.rhs, t6), regOf.r(plan, i.lhs, t5), regOf.r(plan, i.dst, t5))),
+                .smulh => |i| try a64Emit32(&buf, allocator, rv64_enc.mulh(regOf.r(plan, i.rhs, t6), regOf.r(plan, i.lhs, t5), regOf.r(plan, i.dst, t5))),
                 .add_imm => |i| try a64Emit32(&buf, allocator, rv64_enc.addi(i.imm, regOf.r(plan, i.lhs, t5), regOf.r(plan, i.dst, t5))),
                 .sub_imm => |i| {
                     try a64Emit32(&buf, allocator, rv64_enc.addi(i.imm, 0, t6));

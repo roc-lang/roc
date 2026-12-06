@@ -905,6 +905,7 @@ fn analyzeSingleDefs(
                 .udiv_trap,
                 .urem_trap,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .udiv_unchecked,
@@ -1124,7 +1125,7 @@ pub fn rewriteInstUses(inst: *MachIR.Inst, copy_src: []const ?MachIR.VReg) void 
         .const_i64, .const_f64, .const_f32, .stack_addr, .load_caller_arg, .caller_arg_addr, .load_addr => {},
         .mov => |*i| i.src = resolveCopy(copy_src, i.src),
         .fmov => |*i| i.src = resolveCopy(copy_src, i.src),
-        .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |*i| {
+        .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .smulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |*i| {
             i.lhs = resolveCopy(copy_src, i.lhs);
             i.rhs = resolveCopy(copy_src, i.rhs);
         },
@@ -1466,6 +1467,7 @@ fn forwardLocalStackSlots(
                 .udiv_trap,
                 .urem_trap,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .udiv_unchecked,
@@ -2335,6 +2337,7 @@ fn foldAndPropagate(
                 .add_shl_imm,
                 .sub_shl_imm,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .sadd_trap_imm,
@@ -2592,6 +2595,7 @@ fn foldAndPropagate(
                 .udiv_trap,
                 .urem_trap,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .udiv_unchecked,
@@ -2768,6 +2772,7 @@ fn fuseCompareBranches(
                         .udiv_trap,
                         .urem_trap,
                         .umulh,
+                        .smulh,
                         .sdiv_trap,
                         .srem_trap,
                         .udiv_unchecked,
@@ -4957,6 +4962,7 @@ fn eliminateLocalCse(func: *MachIR.Func, def_count: []const u32) bool {
                 .udiv_trap,
                 .urem_trap,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .udiv_unchecked,
@@ -5921,6 +5927,7 @@ fn fuseIdiomsAndAddressing(
                     .udiv_trap,
                     .urem_trap,
                     .umulh,
+                    .smulh,
                     .sdiv_trap,
                     .srem_trap,
                     .udiv_unchecked,
@@ -6378,6 +6385,7 @@ fn fuseIdiomsAndAddressing(
                 .udiv_trap,
                 .urem_trap,
                 .umulh,
+                .smulh,
                 .sdiv_trap,
                 .srem_trap,
                 .udiv_unchecked,
@@ -8771,7 +8779,7 @@ fn rewriteInstUsesFn(
         .int_to_float => |*i| i.src = mapFn(ctx, i.src),
         .float_to_float => |*i| i.src = mapFn(ctx, i.src),
         inline .small_str_is_inline, .small_str_len => |*i| i.word2 = mapFn(ctx, i.word2),
-        inline .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |*i| {
+        inline .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .smulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |*i| {
             i.lhs = mapFn(ctx, i.lhs);
             i.rhs = mapFn(ctx, i.rhs);
         },
@@ -11014,6 +11022,7 @@ fn setAnySingleDst(inst: *MachIR.Inst, new_dst: MachIR.VReg) bool {
         .sub_wrap,
         .mul_wrap,
         .umulh,
+        .smulh,
         .udiv_unchecked,
         .urem_unchecked,
         .add_shl_imm,
@@ -13088,6 +13097,7 @@ fn setInstSingleDst(inst: *MachIR.Inst, new_dst: MachIR.VReg) bool {
         .sub_wrap,
         .mul_wrap,
         .umulh,
+        .smulh,
         .udiv_unchecked,
         .urem_unchecked,
         .add_shl_imm,

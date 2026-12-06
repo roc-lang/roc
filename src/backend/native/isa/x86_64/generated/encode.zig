@@ -97,6 +97,15 @@ pub inline fn mulR(src: u4) EncodedBytes {
     return out;
 }
 
+/// IMUL r64 (RDX:RAX = signed RAX * src, sets OF=CF iff RDX != sign_extend(RAX))
+pub inline fn imulR(src: u4) EncodedBytes {
+    var out = EncodedBytes{};
+    out.push(rex(1, 0, 0, @truncate(src >> 3)));
+    out.push(0xF7);
+    out.push(modrm(0b11, 5, @truncate(src)));
+    return out;
+}
+
 /// AND r64, r64
 pub inline fn andRR(dst: u4, src: u4) EncodedBytes {
     return emitAluRR(0x21, dst, src);

@@ -835,6 +835,7 @@ pub fn allocateWithLayout(
                 .ssub_trap,
                 .usub_trap,
                 .umulh,
+                .smulh,
                 .udiv_unchecked,
                 .urem_unchecked,
                 .umul_trap,

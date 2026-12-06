@@ -917,6 +917,27 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
     // Iterate through all defs and replace matching anno-only defs with low-level implementations
     // NOTE: We copy def indices to a separate list first, because operations inside the loop
     // may reallocate extra_data, which would invalidate any slice taken from it.
+    const builtin_list_op_names = [_]struct { []const u8, base.BuiltinListOp }{
+        .{ "Builtin.List.keep_if", .keep_if },
+        .{ "Builtin.List.drop_if", .drop_if },
+        .{ "Builtin.List.map", .map },
+        .{ "Builtin.List.fold", .fold },
+        .{ "Builtin.List.count_if", .count_if },
+        .{ "Builtin.List.any", .any },
+        .{ "Builtin.List.all", .all },
+        .{ "Builtin.List.len", .len },
+    };
+    const ListOpTarget = struct {
+        ident: base.Ident.Idx,
+        op: base.BuiltinListOp,
+        found: bool = false,
+    };
+    var list_op_targets: [builtin_list_op_names.len]ListOpTarget = undefined;
+    for (builtin_list_op_names, 0..) |entry, idx| {
+        const ident = env.common.findIdent(entry[0]) orelse return error.LowLevelOperationsNotFound;
+        list_op_targets[idx] = .{ .ident = ident, .op = entry[1] };
+    }
+
     const all_defs_slice = env.store.sliceDefs(env.all_defs);
     var def_indices = std.ArrayList(CIR.Def.Idx).empty;
     defer def_indices.deinit(gpa);
@@ -925,6 +946,23 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
     for (def_indices.items) |def_idx| {
         const def = env.store.getDef(def_idx);
         const expr_kind = env.store.exprKind(def.expr);
+
+        if (env.store.patternAs(def.pattern, .assign)) |assign_pat| {
+            for (&list_op_targets) |*target| {
+                if (!target.found and target.ident == assign_pat.ident) {
+                    target.found = true;
+                    if (env.builtin_list_op_defs.items().len > 0) {
+                        const previous = env.builtin_list_op_defs.items()[env.builtin_list_op_defs.items().len - 1];
+                        std.debug.assert(previous.def_idx < @backingInt(def_idx));
+                    }
+                    _ = try env.builtin_list_op_defs.append(gpa, .{
+                        .def_idx = @backingInt(def_idx),
+                        .op = target.op,
+                    });
+                    break;
+                }
+            }
+        }
 
         // Check if this is an anno-only def (e_anno_only expression)
         if (expr_kind == .e_anno_only and def.annotation != null) {
@@ -999,9 +1037,12 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         }
     }
 
-    // Verify all low-level operations were found in the builtins
+    // Verify all low-level operations and fusible list combinators were found in the builtins
     if (low_level_map.count() > 0) {
         return error.LowLevelOperationsNotFound;
+    }
+    for (list_op_targets) |target| {
+        if (!target.found) return error.LowLevelOperationsNotFound;
     }
 
     return new_def_indices;

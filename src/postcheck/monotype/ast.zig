@@ -357,24 +357,13 @@ pub const FnTemplate = struct {
     /// for, computed before the body exists. Null for functions that are not template
     /// specializations.
     spec_key: ?names.TypeDigest = null,
-    /// Set for a closed specialization of a Builtin template whose checked
-    /// provided low-level operation is on `LowLevel.procedureKeyedByLayout`'s
-    /// allow list. Direct LIR identifies the plain procedure of such a
-    /// specialization by its argument and result layouts, so specializations
-    /// whose closed types commit the same layouts share one procedure
-    /// (design.md "Layout-Keyed Builtin Procedures").
-    procedure_keyed_by_layout: bool = false,
+    flags: Flags = .{},
     /// Whether this is a specialization of a Builtin template whose body is
     /// its checked provided low-level operation
     /// (`CheckedProcedureTemplate.provided_low_level`). The compiler defines
     /// that body, so a caller that substitutes it at a call depends on no
     /// source but its own.
     provided_low_level: ProvidedLowLevel = .none,
-    /// The checked template is called at exactly one site of its module's
-    /// source and from nowhere else (`templateHasSingleSourceCall`), stamped
-    /// when Monotype finalizes the program. Dev inline analysis decides
-    /// single-use inlining by this flag, which is the same in every program.
-    single_source_call: bool = false,
     /// For a function of the root app module: the template it comes from (its
     /// own, or its nested owner's) named by module name and definition name
     /// rather than by the module's content key and template ordinals, so an
@@ -400,9 +389,34 @@ pub const FnTemplate = struct {
     const_evidence: ConstEvidenceSpans = .{},
     const_evidence_frames: Span(check.ConstStore.ConstFnEvidenceFrame) = Span(check.ConstStore.ConstFnEvidenceFrame).empty(),
     const_evidence_frame_head: collections.OptionalU32 = .none,
+
+    /// Bit-packed metadata flags so `FnTemplate` stays within its 464-byte budget.
+    pub const Flags = packed struct(u8) {
+        /// Set for a closed specialization of a Builtin template whose checked
+        /// provided low-level operation is on `LowLevel.procedureKeyedByLayout`'s
+        /// allow list (design.md "Layout-Keyed Builtin Procedures").
+        procedure_keyed_by_layout: bool = false,
+        /// The checked template is called at exactly one site of its module's
+        /// source and from nowhere else (`templateHasSingleSourceCall`).
+        single_source_call: bool = false,
+        /// Producer-owned `Builtin.List` combinator identity for list pipeline fusion.
+        builtin_list_op_raw: u4 = 0,
+        _padding: u2 = 0,
+    };
+
+    /// Return the producer-owned `Builtin.List` combinator identity for this template.
+    pub fn builtinListOp(self: FnTemplate) base.BuiltinListOp {
+        return @fromBackingInt(@intCast(self.flags.builtin_list_op_raw));
+    }
+
+    /// Record the producer-owned `Builtin.List` combinator identity for this template.
+    pub fn setBuiltinListOp(self: *FnTemplate, op: base.BuiltinListOp) void {
+        self.flags.builtin_list_op_raw = @intCast(@backingInt(op));
+    }
 };
 
 comptime {
+    std.debug.assert(@typeInfo(base.BuiltinListOp).@"enum".field_names.len <= 16);
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
 }
 

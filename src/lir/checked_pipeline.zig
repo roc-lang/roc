@@ -2025,7 +2025,21 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var procedure_usage = if (target.inline_mode != .none and target.inline_mode != .procedures) blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
+        const usage = if (postcheck.MonotypeLifted.ListFusion.hasCandidateCombinators(&lifted)) fuse_blk: {
+            var pass1_metrics: SpecConstrParallelMetrics = .{};
+            var pass1_options = spec_constr_options;
+            pass1_options.hold_builtin_list_ops = true;
+            pass1_options.metrics_out = if (spec_constr_metrics != null) &pass1_metrics else null;
+            var pass1_usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, pass1_options);
+            pass1_usage.deinit();
+            const fn_count_after_pass1: u32 = @intCast(lifted.fnCount());
+            _ = try postcheck.MonotypeLifted.ListFusion.run(allocator, &lifted);
+            var pass2_options = spec_constr_options;
+            pass2_options.freeze_existing_workers_below = fn_count_after_pass1;
+            const pass2_usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, pass2_options);
+            if (spec_constr_metrics) |metrics| metrics.add(pass1_metrics);
+            break :fuse_blk pass2_usage;
+        } else try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);

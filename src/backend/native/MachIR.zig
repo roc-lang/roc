@@ -293,6 +293,8 @@ pub const Inst = union(enum) {
     mul_wrap: BinOperands,
     /// Unsigned high 64 bits of 64x64->128 product (`(u128(lhs) * u128(rhs)) >> 64`; Z3 #273).
     umulh: BinOperands,
+    /// Signed high 64 bits of 64x64->128 product (`(i128(lhs) * i128(rhs)) >> 64`).
+    smulh: BinOperands,
     /// Wrapping / proven-safe arithmetic with 12-bit unsigned immediate.
     add_imm: ImmBinOperands,
     sub_imm: ImmBinOperands,
@@ -631,7 +633,7 @@ pub const Inst = union(enum) {
                 out.uses[0] = i.src;
                 out.use_count = 1;
             },
-            .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |i| {
+            .add_wrap, .add_wrap32, .sub_wrap, .mul_wrap, .umulh, .smulh, .udiv_unchecked, .urem_unchecked, .bit_and, .bit_bic, .bit_or, .bit_xor, .shl, .lsr, .asr, .ror => |i| {
                 out.defs[0] = i.dst;
                 out.def_count = 1;
                 out.uses[0] = i.lhs;
@@ -1184,6 +1186,7 @@ pub const Inst = union(enum) {
             .sub_wrap,
             .mul_wrap,
             .umulh,
+            .smulh,
             .madd,
             .msub,
             .add_wrap128,
@@ -1285,6 +1288,7 @@ pub const Inst = union(enum) {
             .sub_wrap,
             .mul_wrap,
             .umulh,
+            .smulh,
             .madd,
             .msub,
             .add_wrap128,
@@ -1424,6 +1428,7 @@ pub const Inst = union(enum) {
             .sub_wrap,
             .mul_wrap,
             .umulh,
+            .smulh,
             .madd,
             .msub,
             .add_wrap128,
@@ -1536,6 +1541,7 @@ pub const Inst = union(enum) {
             .sub_wrap,
             .mul_wrap,
             .umulh,
+            .smulh,
             .madd,
             .msub,
             .add_imm,
@@ -1660,6 +1666,7 @@ pub const Inst = union(enum) {
             .sub_wrap,
             .mul_wrap,
             .umulh,
+            .smulh,
             .madd,
             .msub,
             .add_imm,
@@ -1772,7 +1779,7 @@ pub const Inst = union(enum) {
     /// Approximate execution latency in cycles used by scheduling.
     pub fn latency(self: Inst) u8 {
         return switch (self) {
-            .mul_wrap, .umulh, .umul_trap, .smul_trap, .madd, .msub, .fadd, .fsub, .int_to_float, .float_to_float, .vunop, .vbinop, .vbit_select, .vext_imm, .vshift, .vbitmask, .vsum_lanes => 3,
+            .mul_wrap, .umulh, .smulh, .umul_trap, .smul_trap, .madd, .msub, .fadd, .fsub, .int_to_float, .float_to_float, .vunop, .vbinop, .vbit_select, .vext_imm, .vshift, .vbitmask, .vsum_lanes => 3,
             .load64, .load_mem, .load_mem_idx, .load_stack, .load_caller_arg, .vload128, .fmul => 4,
             .store64, .store_mem, .store_mem_idx, .store_stack, .vstore128, .vconst, .vsplat, .vpack_f64x2, .vfrom_u128, .vto_u128, .vextract_lane, .float_to_bits, .bits_to_float, .check_narrow, .sabs_trap, .add_wrap128, .sub_wrap128, .cmp128, .load_addr => 2,
             .call_direct, .call_rc_helper, .call_builtin, .call_runtime_symbol, .call_indirect, .mem_copy, .udiv_trap, .urem_trap, .sdiv_trap, .srem_trap, .udiv_unchecked, .urem_unchecked => 8,

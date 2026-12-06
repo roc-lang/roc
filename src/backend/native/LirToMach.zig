@@ -5997,6 +5997,62 @@ pub const Builder = struct {
         msg: []const u8,
     };
 
+    const BranchOverflowFusion = struct {
+        fused: OverflowFusion.Match,
+        ov_arm: LIR.CFStmtId,
+        false_arm: LIR.CFStmtId,
+        join_stmt: ?LIR.CFStmtId = null,
+    };
+
+    fn findBranchOverflowFusion(self: *const Builder, pred_stmt: LIR.CFStmtId) ?BranchOverflowFusion {
+        const pred_cf = self.store.getCFStmtImmediate(pred_stmt);
+        if (std.meta.activeTag(pred_cf.*) != .assign_low_level) return null;
+        const pred = pred_cf.assign_low_level;
+        if ((self.pred_counts.get(pred.next) orelse 0) > 1) return null;
+
+        var switch_stmt = pred.next;
+        var join_stmt: ?LIR.CFStmtId = null;
+        const next_cf = self.store.getCFStmtImmediate(pred.next);
+        if (std.meta.activeTag(next_cf.*) == .join) {
+            const jp = next_cf.join;
+            if ((self.pred_counts.get(jp.remainder) orelse 0) > 1) return null;
+            join_stmt = pred.next;
+            switch_stmt = jp.remainder;
+        }
+
+        const fused = OverflowFusion.findResultConsumerInSwitch(self.store, pred_stmt, switch_stmt) orelse return null;
+        const sw = self.store.getCFStmtImmediate(switch_stmt).switch_stmt;
+        var true_arm: ?LIR.CFStmtId = null;
+        var false_arm: ?LIR.CFStmtId = null;
+        const branches = self.store.getCFSwitchBranches(sw.branches);
+        for (0..GuardedList.borrowLen(branches)) |idx| {
+            const br = GuardedList.at(branches, idx);
+            if (br.value == 1) {
+                true_arm = br.body;
+            } else if (br.value == 0) {
+                false_arm = br.body;
+            }
+        }
+        const ov_arm = true_arm orelse (if (false_arm != null) sw.default_branch else return null);
+        const ok_arm = false_arm orelse (if (true_arm != null) sw.default_branch else return null);
+
+        // Every statement from `ok_arm` through `fused.consumer_stmt` must have at most
+        // one predecessor so skipping directly to `fused.consumer_stmt.next` in `ok_blk`
+        // cannot bypass any other incoming CFG edge.
+        var cur = ok_arm;
+        var remaining = self.store.cfStmtCount();
+        while (remaining > 0) : (remaining -= 1) {
+            if ((self.pred_counts.get(cur) orelse 0) > 1) return null;
+            if (cur == fused.consumer_stmt) {
+                return .{ .fused = fused, .ov_arm = ov_arm, .false_arm = ok_arm, .join_stmt = join_stmt };
+            }
+            const st = self.store.getCFStmtImmediate(cur);
+            if (std.meta.activeTag(st.*) != .assign_ref) return null;
+            cur = st.assign_ref.next;
+        }
+        return null;
+    }
+
     fn findCrashOnOverflowFusion(self: *const Builder, pred_stmt: LIR.CFStmtId) ?CrashOverflowFusion {
         const fused = OverflowFusion.findResultConsumer(self.store, pred_stmt) orelse return null;
         const pred = self.store.getCFStmtImmediate(pred_stmt).assign_low_level;
@@ -9606,6 +9662,141 @@ pub const Builder = struct {
                         continue;
                     }
 
+                    // Fuse overflow-predicate + Bool switch + wrapping op when the overflow arm
+                    // is a general CFG block (e.g. cold drain + crash, saturating arithmetic):
+                    // computes the wrapping result once, branches to a cold `ov_blk` on overflow,
+                    // and reuses the result in `ok_blk` without recomputing the arithmetic.
+                    if (self.findBranchOverflowFusion(current)) |br_fused| {
+                        const fused = br_fused.fused;
+                        const entry = CheckedArithmetic.classify(s.op).?;
+                        const ov_blk = try self.func.newBlock(true);
+                        const ok_blk = try self.func.newBlock(false);
+
+                        const tmp = self.func.newVReg();
+                        switch (entry.operation) {
+                            .add => try self.func.appendInst(block, .{ .add_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } }),
+                            .sub => try self.func.appendInst(block, .{ .sub_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } }),
+                            .mul => try self.func.appendInst(block, .{ .mul_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } }),
+                        }
+
+                        var ok_val = tmp;
+                        if (bits < 64) {
+                            const norm = self.func.newVReg();
+                            try self.normalizeNarrowValue(block, norm, tmp, lhs_layout);
+                            ok_val = norm;
+                            self.func.setTerm(block, .{ .branch_cmp = .{
+                                .cond = .ne,
+                                .lhs = norm,
+                                .rhs = tmp,
+                                .if_true = ov_blk,
+                                .if_false = ok_blk,
+                            } });
+                        } else {
+                            switch (entry.operation) {
+                                .add => if (!signed) {
+                                    self.func.setTerm(block, .{ .branch_cmp = .{
+                                        .cond = .lt_u,
+                                        .lhs = tmp,
+                                        .rhs = lhs,
+                                        .if_true = ov_blk,
+                                        .if_false = ok_blk,
+                                    } });
+                                } else {
+                                    const x1 = self.func.newVReg();
+                                    const x2 = self.func.newVReg();
+                                    const both = self.func.newVReg();
+                                    try self.func.appendInst(block, .{ .bit_xor = .{ .dst = x1, .lhs = lhs, .rhs = tmp } });
+                                    try self.func.appendInst(block, .{ .bit_xor = .{ .dst = x2, .lhs = rhs, .rhs = tmp } });
+                                    try self.func.appendInst(block, .{ .bit_and = .{ .dst = both, .lhs = x1, .rhs = x2 } });
+                                    self.func.setTerm(block, .{ .branch_bit = .{
+                                        .lhs = both,
+                                        .bit = 63,
+                                        .if_set = ov_blk,
+                                        .if_clear = ok_blk,
+                                    } });
+                                },
+                                .sub => if (!signed) {
+                                    self.func.setTerm(block, .{ .branch_cmp = .{
+                                        .cond = .lt_u,
+                                        .lhs = lhs,
+                                        .rhs = rhs,
+                                        .if_true = ov_blk,
+                                        .if_false = ok_blk,
+                                    } });
+                                } else {
+                                    const x1 = self.func.newVReg();
+                                    const x2 = self.func.newVReg();
+                                    const both = self.func.newVReg();
+                                    try self.func.appendInst(block, .{ .bit_xor = .{ .dst = x1, .lhs = lhs, .rhs = rhs } });
+                                    try self.func.appendInst(block, .{ .bit_xor = .{ .dst = x2, .lhs = lhs, .rhs = tmp } });
+                                    try self.func.appendInst(block, .{ .bit_and = .{ .dst = both, .lhs = x1, .rhs = x2 } });
+                                    self.func.setTerm(block, .{ .branch_bit = .{
+                                        .lhs = both,
+                                        .bit = 63,
+                                        .if_set = ov_blk,
+                                        .if_clear = ok_blk,
+                                    } });
+                                },
+                                .mul => if (!signed) {
+                                    const hi = self.func.newVReg();
+                                    try self.func.appendInst(block, .{ .umulh = .{ .dst = hi, .lhs = lhs, .rhs = rhs } });
+                                    self.func.setTerm(block, .{ .branch_cmp_imm = .{
+                                        .cond = .ne,
+                                        .lhs = hi,
+                                        .imm = 0,
+                                        .if_true = ov_blk,
+                                        .if_false = ok_blk,
+                                    } });
+                                } else {
+                                    const hi = self.func.newVReg();
+                                    const sign = self.func.newVReg();
+                                    try self.func.appendInst(block, .{ .smulh = .{ .dst = hi, .lhs = lhs, .rhs = rhs } });
+                                    try self.func.appendInst(block, .{ .asr_imm = .{ .dst = sign, .lhs = tmp, .shift = 63 } });
+                                    self.func.setTerm(block, .{ .branch_cmp = .{
+                                        .cond = .ne,
+                                        .lhs = hi,
+                                        .rhs = sign,
+                                        .if_true = ov_blk,
+                                        .if_false = ok_blk,
+                                    } });
+                                },
+                            }
+                        }
+
+                        const join_block: ?MachIR.BlockId = if (br_fused.join_stmt) |js| blk_j: {
+                            const jp = self.store.getCFStmtImmediate(js).join;
+                            const jb = try self.func.newBlock(false);
+                            try self.join_to_block.put(self.allocator, jp.id, jb);
+                            break :blk_j jb;
+                        } else null;
+
+                        try self.func.appendInst(ov_blk, .{ .const_i64 = .{ .dst = dst, .value = 1 } });
+                        try self.lowerChain(ov_blk, br_fused.ov_arm, false);
+
+                        try self.func.appendInst(ok_blk, .{ .const_i64 = .{ .dst = dst, .value = 0 } });
+                        var alias_cur = br_fused.false_arm;
+                        while (alias_cur != fused.consumer_stmt) {
+                            const aref = self.store.getCFStmtImmediate(alias_cur).assign_ref;
+                            const src_vr = try self.getOrCreateVReg(aref.op.source);
+                            const tgt_vr = try self.getOrCreateVReg(aref.target);
+                            try self.func.appendInst(ok_blk, .{ .mov = .{ .dst = tgt_vr, .src = src_vr } });
+                            alias_cur = aref.next;
+                        }
+                        const res_vr = try self.getOrCreateVReg(fused.result_target);
+                        try self.func.appendInst(ok_blk, .{ .mov = .{ .dst = res_vr, .src = ok_val } });
+                        const consumer_stmt = self.store.getCFStmtImmediate(fused.consumer_stmt).assign_low_level;
+                        if (br_fused.join_stmt) |js| {
+                            try self.lowerChain(ok_blk, consumer_stmt.next, false);
+                            const jp = self.store.getCFStmtImmediate(js).join;
+                            try self.lowerChain(join_block.?, jp.body, true);
+                            return;
+                        }
+                        block_extracts.clearRetainingCapacity();
+                        block = ok_blk;
+                        current = consumer_stmt.next;
+                        continue;
+                    }
+
                     if (s.op == .num_int_add_proven_cannot_overflow) {
                         try self.func.appendInst(block, .{ .add_wrap = .{ .dst = dst, .lhs = lhs, .rhs = rhs } });
                     } else if (s.op == .num_int_add_wrap) {
@@ -9720,52 +9911,24 @@ pub const Builder = struct {
                             try self.func.appendInst(block, .{ .cmp = .{ .dst = dst, .cond = .lt_s, .lhs = both, .rhs = zero } });
                         }
                     } else if (s.op == .num_int_mul_overflows) {
-                        const tmp = self.func.newVReg();
-                        try self.func.appendInst(block, .{ .mul_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } });
                         if (bits < 64) {
+                            const tmp = self.func.newVReg();
                             const norm = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .mul_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } });
                             try self.normalizeNarrowValue(block, norm, tmp, lhs_layout);
                             try self.func.appendInst(block, .{ .cmp = .{ .dst = dst, .cond = .ne, .lhs = norm, .rhs = tmp } });
                         } else if (!signed) {
-                            const one = try self.emitConstI64(block, 1);
-                            const zero = try self.emitConstI64(block, 0);
-                            const safe_d = self.func.newVReg();
-                            const q = self.func.newVReg();
-                            const ne_b = self.func.newVReg();
-                            const nz_a = self.func.newVReg();
-                            const trap_b = try self.getOrCreateTrapBlock("Integer multiplication overflowed!");
-                            try self.func.appendInst(block, .{ .select_imm = .{ .dst = safe_d, .cond = .eq, .lhs = lhs, .imm = 0, .true_val = one, .false_val = lhs } });
-                            try self.func.appendInst(block, .{ .udiv_trap = .{ .dst = q, .lhs = tmp, .rhs = safe_d, .trap_block = trap_b } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = ne_b, .cond = .ne, .lhs = q, .rhs = rhs } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = nz_a, .cond = .ne, .lhs = lhs, .rhs = zero } });
-                            try self.func.appendInst(block, .{ .bit_and = .{ .dst = dst, .lhs = nz_a, .rhs = ne_b } });
+                            const hi = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .umulh = .{ .dst = hi, .lhs = lhs, .rhs = rhs } });
+                            try self.func.appendInst(block, .{ .cmp_imm = .{ .dst = dst, .cond = .ne, .lhs = hi, .imm = 0 } });
                         } else {
-                            const one = try self.emitConstI64(block, 1);
-                            const zero = try self.emitConstI64(block, 0);
-                            const neg1 = try self.emitConstI64(block, -1);
-                            const min_i64 = try self.emitConstI64(block, std.math.minInt(i64));
-                            const is_neg1 = self.func.newVReg();
-                            const is_min = self.func.newVReg();
-                            const min_case = self.func.newVReg();
-                            const is_z = self.func.newVReg();
-                            const unsafe_d = self.func.newVReg();
-                            const safe_d = self.func.newVReg();
-                            const q = self.func.newVReg();
-                            const ne_b = self.func.newVReg();
-                            const nz_a = self.func.newVReg();
-                            const prod_ov = self.func.newVReg();
-                            const trap_b = try self.getOrCreateTrapBlock("Integer multiplication overflowed!");
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = is_neg1, .cond = .eq, .lhs = lhs, .rhs = neg1 } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = is_min, .cond = .eq, .lhs = rhs, .rhs = min_i64 } });
-                            try self.func.appendInst(block, .{ .bit_and = .{ .dst = min_case, .lhs = is_neg1, .rhs = is_min } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = is_z, .cond = .eq, .lhs = lhs, .rhs = zero } });
-                            try self.func.appendInst(block, .{ .bit_or = .{ .dst = unsafe_d, .lhs = is_z, .rhs = min_case } });
-                            try self.func.appendInst(block, .{ .select_imm = .{ .dst = safe_d, .cond = .ne, .lhs = unsafe_d, .imm = 0, .true_val = one, .false_val = lhs } });
-                            try self.func.appendInst(block, .{ .sdiv_trap = .{ .dst = q, .lhs = tmp, .rhs = safe_d, .zero_trap = trap_b, .overflow_trap = trap_b } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = ne_b, .cond = .ne, .lhs = q, .rhs = rhs } });
-                            try self.func.appendInst(block, .{ .cmp = .{ .dst = nz_a, .cond = .ne, .lhs = lhs, .rhs = zero } });
-                            try self.func.appendInst(block, .{ .bit_and = .{ .dst = prod_ov, .lhs = nz_a, .rhs = ne_b } });
-                            try self.func.appendInst(block, .{ .bit_or = .{ .dst = dst, .lhs = min_case, .rhs = prod_ov } });
+                            const tmp = self.func.newVReg();
+                            const hi = self.func.newVReg();
+                            const sign = self.func.newVReg();
+                            try self.func.appendInst(block, .{ .mul_wrap = .{ .dst = tmp, .lhs = lhs, .rhs = rhs } });
+                            try self.func.appendInst(block, .{ .smulh = .{ .dst = hi, .lhs = lhs, .rhs = rhs } });
+                            try self.func.appendInst(block, .{ .asr_imm = .{ .dst = sign, .lhs = tmp, .shift = 63 } });
+                            try self.func.appendInst(block, .{ .cmp = .{ .dst = dst, .cond = .ne, .lhs = hi, .rhs = sign } });
                         }
                     } else if (s.op == .num_div_by or s.op == .num_div_by_checked or s.op == .num_div_trunc_by or s.op == .num_div_trunc_by_checked) {
                         const z_msg = CheckedArithmetic.zeroDenominatorMessage(s.op, lhs_layout) orelse "Integer division by 0!";

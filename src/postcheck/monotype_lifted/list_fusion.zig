@@ -1,0 +1,3788 @@
+//! Exact, crash-preserving List pipeline fusion (deforestation) over
+//! `monotype_lifted` IR.
+//!
+//! Fuses single-use, pure, acyclic chains of `Builtin.List` combinators
+//! (`keep_if`, `drop_if`, `map` feeding `fold`, `count_if`, `any`, `all`,
+//! `len`, `map`, `keep_if`, `drop_if`) into a single counted `loop_` over the
+//! root list, eliminating intermediate list allocations.
+//!
+//! Soundness & exact crash-ordering contract:
+//! - Only pure, terminating (loop-free, recursion-free), `dbg`/`expect`-free,
+//!   concrete callbacks (including capture-resolved `fn_ref`s) participate.
+//! - Short-circuiting (`any`, `all`) and dropping (`map |> len`) consumers
+//!   require every skipped preceding stage to be `.total`.
+//! - When a stage `m > 0` may trap and at least one preceding stage `0..m-1`
+//!   may also trap, every trap site in stage `m` is guarded so the hot path
+//!   executes the non-trapping op (fusing with `OverflowFusion` in backends),
+//!   and the cold trap arm calls an out-of-line `is_cold` drain helper that
+//!   evaluates stages `0..m-1` on `idx + 1 .. len - 1` in strict stage order
+//!   before firing stage `m`'s exact original crash. Thus both non-crashing
+//!   values and first-crash error messages/locations are bit-for-bit preserved.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const base = @import("base");
+const can = @import("can");
+const check = @import("check");
+const collections = @import("collections");
+
+const Ast = @import("ast.zig");
+const BodyCopy = @import("body_copy.zig");
+const Lift = @import("lift.zig");
+const Common = @import("../common.zig");
+const Mono = @import("../monotype/ast.zig");
+const Type = @import("../monotype/type.zig");
+
+const Allocator = std.mem.Allocator;
+const BuiltinListOp = base.BuiltinListOp;
+const GuardedList = collections.GuardedList;
+const names = check.CheckedNames;
+
+/// Summary statistics from one `ListFusion.run` pass.
+pub const Stats = struct {
+    /// Number of multi-stage list pipelines fused into a single loop.
+    fused_chains: u32 = 0,
+    /// Number of intermediate producer stages eliminated.
+    eliminated_stages: u32 = 0,
+};
+
+/// Fast O(fns) pre-check: true iff the program contains any fusible `Builtin.List`
+/// producer specialization (`keep_if`, `drop_if`, `map`).
+pub fn hasCandidateCombinators(program: *const Ast.Program) bool {
+    const fn_count = program.fnCount();
+    for (0..fn_count) |index| {
+        const fn_ = program.getFnAt(index);
+        if (fn_.source) |src| {
+            if (src.builtinListOp().isProducer()) return true;
+        }
+    }
+    return false;
+}
+
+/// Fuse eligible single-use `Builtin.List` pipelines across `program`.
+pub fn run(allocator: Allocator, program: *Ast.Program) Allocator.Error!Stats {
+    var stats: Stats = .{};
+    if (!hasCandidateCombinators(program)) return stats;
+
+    const u64_ty = findPrimitiveType(program, .u64) orelse return stats;
+    const prim_bool_ty = findBoolType(program) orelse return stats;
+
+    var ctx = Context{
+        .allocator = allocator,
+        .program = program,
+        .symbols = .{ .next = program.next_symbol },
+        .u64_ty = u64_ty,
+        .prim_bool_ty = prim_bool_ty,
+    };
+    defer ctx.deinit();
+
+    const orig_fn_count = program.fnCount();
+    for (0..orig_fn_count) |fn_index| {
+        const fn_id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(fn_index))));
+        const fn_ = program.getFn(fn_id);
+        if (fn_.source) |src| {
+            if (src.builtinListOp() != .none) continue;
+        }
+        const body_expr = switch (fn_.body) {
+            .roc => |expr_id| expr_id,
+            .hosted => continue,
+        };
+        const fn_stats = try ctx.fuseInFunction(fn_id, body_expr);
+        stats.fused_chains += fn_stats.fused_chains;
+        stats.eliminated_stages += fn_stats.eliminated_stages;
+    }
+
+    if (stats.fused_chains > 0) {
+        program.next_symbol = ctx.symbols.next;
+        try Lift.recomputeCaptures(allocator, program);
+    }
+
+    return stats;
+}
+
+fn findBoolType(program: *const Ast.Program) ?Type.TypeId {
+    const type_count = program.types.types.len();
+    var prim_fallback: ?Type.TypeId = null;
+    for (0..type_count) |idx| {
+        const ty: Type.TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
+        switch (program.types.get(ty)) {
+            .named => |n| {
+                if (n.builtin_owner.get()) |owner| {
+                    if (owner == .bool) return ty;
+                }
+            },
+            .primitive => |p| if (p == .bool) {
+                prim_fallback = ty;
+            },
+            .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .erased => {},
+        }
+    }
+    return prim_fallback;
+}
+
+fn findPrimitiveType(program: *const Ast.Program, prim: Type.Primitive) ?Type.TypeId {
+    const type_count = program.types.types.len();
+    for (0..type_count) |idx| {
+        const ty: Type.TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(idx))));
+        switch (program.types.get(ty)) {
+            .primitive => |p| if (p == prim) return ty,
+            .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .erased => {},
+        }
+    }
+    return null;
+}
+
+fn intLiteralValue(val: u64) can.CIR.IntValue {
+    const wide: u128 = val;
+    return .{
+        .bytes = @bitCast(wide),
+        .kind = .u128,
+    };
+}
+
+fn signedIntMinValue(prim: Type.Primitive) ?can.CIR.IntValue {
+    const val: i128 = switch (prim) {
+        .i8 => std.math.minInt(i8),
+        .i16 => std.math.minInt(i16),
+        .i32 => std.math.minInt(i32),
+        .i64 => std.math.minInt(i64),
+        .i128 => std.math.minInt(i128),
+        .bool, .str, .u8, .u16, .u32, .u64, .u128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return null,
+    };
+    return .{ .bytes = @bitCast(val), .kind = .i128 };
+}
+
+fn signedIntNegOneValue() can.CIR.IntValue {
+    const val: i128 = -1;
+    return .{ .bytes = @bitCast(val), .kind = .i128 };
+}
+
+fn isIntegerPrimitive(prim: Type.Primitive) bool {
+    return switch (prim) {
+        .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 => true,
+        .bool, .str, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => false,
+    };
+}
+
+fn isSignedIntPrimitive(prim: Type.Primitive) bool {
+    return switch (prim) {
+        .i8, .i16, .i32, .i64, .i128 => true,
+        .bool, .str, .u8, .u16, .u32, .u64, .u128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => false,
+    };
+}
+
+fn isFloatPrimitive(prim: Type.Primitive) bool {
+    return prim == .f32 or prim == .f64;
+}
+
+fn unwrapNamedBacking(program: *const Ast.Program, ty: Type.TypeId) Type.TypeId {
+    var cur = ty;
+    var depth: u32 = 0;
+    while (depth < 32) : (depth += 1) {
+        switch (program.types.get(cur)) {
+            .named => |n| {
+                if (n.backing.get()) |b| {
+                    cur = b.ty;
+                    continue;
+                }
+                return cur;
+            },
+            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .erased => return cur,
+        }
+    }
+    return cur;
+}
+
+fn primitiveOfType(program: *const Ast.Program, ty: Type.TypeId) ?Type.Primitive {
+    const resolved = unwrapNamedBacking(program, ty);
+    return switch (program.types.get(resolved)) {
+        .primitive => |p| p,
+        .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .erased => null,
+    };
+}
+
+fn builtinListOpOfExpr(program: *const Ast.Program, expr_id: Ast.ExprId) ?struct { op: BuiltinListOp, callee: Ast.FnId, call: Mono.CallProc } {
+    const data = program.getExpr(expr_id).data;
+    if (data != .call_proc) return null;
+    const call = data.call_proc;
+    if (call.captures.len != 0) return null;
+    const callee = Ast.localDirectCallee(call) orelse return null;
+    const callee_fn = program.getFn(callee);
+    if (callee_fn.spec_constr_pattern != null) return null;
+    const src = callee_fn.source orelse return null;
+    const op = src.builtinListOp();
+    if (op == .none) return null;
+    return .{ .op = op, .callee = callee, .call = call };
+}
+
+fn sanitizedCloneSource(maybe_src: ?Mono.FnTemplate) ?Mono.FnTemplate {
+    var src = maybe_src orelse return null;
+    src.flags = .{};
+    src.provided_low_level = .none;
+    return src;
+}
+
+const TrapClass = enum {
+    /// Pure, terminating, `dbg`/`expect`-free, guaranteed never to trap.
+    total,
+    /// Pure, terminating, `dbg`/`expect`-free; every trap site can be guarded
+    /// with a pre-crash drain without hot-path penalty.
+    may_trap_guardable,
+    /// Pure, terminating, `dbg`/`expect`-free, but contains an unguardable trap
+    /// (e.g. `Dec` op or `comptime_value`). Legal as stage 0 or after `.total` stages.
+    may_trap_unguardable,
+    /// Contains side effects, loops/recursion, unresolved indirect call, or unsupported form.
+    rejected,
+
+    fn merge(a: TrapClass, b: TrapClass) TrapClass {
+        if (a == .rejected or b == .rejected) return .rejected;
+        if (a == .may_trap_unguardable or b == .may_trap_unguardable) return .may_trap_unguardable;
+        if (a == .may_trap_guardable or b == .may_trap_guardable) return .may_trap_guardable;
+        return .total;
+    }
+
+    fn mayTrap(self: TrapClass) bool {
+        return self == .may_trap_guardable or self == .may_trap_unguardable;
+    }
+};
+
+const ResolvedFnRef = struct {
+    fn_id: Ast.FnId,
+    captures: Ast.Span(Ast.CaptureOperand),
+};
+
+const ResolvedCallback = struct {
+    fn_id: Ast.FnId,
+    captures: Ast.Span(Ast.CaptureOperand),
+    trap_class: TrapClass,
+};
+
+const Stage = struct {
+    op: BuiltinListOp,
+    callee: Ast.FnId,
+    call_expr: Ast.ExprId,
+    /// Index in enclosing block's statements (`null` when consumer is `final_expr`).
+    stmt_index: ?usize,
+    /// Bound intermediate local (`null` for consumer).
+    bound_local: ?Ast.LocalId,
+    /// Callback (`null` for `.len`).
+    callback: ?ResolvedCallback,
+    /// Initial accumulator expression (only for `.fold`).
+    init_expr: ?Ast.ExprId,
+    /// Result type of this stage's call expression.
+    result_ty: Type.TypeId,
+    /// Input element type of this stage.
+    in_elem_ty: Type.TypeId,
+    /// Output element type (for producers) or result type (for consumers).
+    out_elem_ty: Type.TypeId,
+};
+
+const BoolLocals = struct {
+    true_local: Ast.LocalId,
+    false_local: Ast.LocalId,
+};
+
+const MaxCallbackDepth = 8;
+const MaxGuardableBodyExprs = 128;
+
+const Context = struct {
+    allocator: Allocator,
+    program: *Ast.Program,
+    symbols: Common.SymbolGen,
+    u64_ty: Type.TypeId,
+    prim_bool_ty: Type.TypeId,
+    chain_ordinal: u32 = 0,
+
+    fn deinit(self: *Context) void {
+        _ = self;
+    }
+
+    fn freshSymbol(self: *Context) Common.Symbol {
+        return self.symbols.fresh();
+    }
+
+    fn freshLocal(self: *Context, ty: Type.TypeId) Allocator.Error!Ast.LocalId {
+        return try self.program.addLocal(self.freshSymbol(), ty);
+    }
+
+    fn addLocalExpr(self: *Context, local: Ast.LocalId) Allocator.Error!Ast.ExprId {
+        const ty = self.program.getLocal(local).ty;
+        return try self.program.addExpr(.{ .ty = ty, .data = .{ .local = local } });
+    }
+
+    fn addIntLit(self: *Context, val: u64, ty: Type.TypeId) Allocator.Error!Ast.ExprId {
+        return try self.program.addExpr(.{ .ty = ty, .data = .{ .int_lit = intLiteralValue(val) } });
+    }
+
+    fn addSignedIntLit(self: *Context, val: can.CIR.IntValue, ty: Type.TypeId) Allocator.Error!Ast.ExprId {
+        return try self.program.addExpr(.{ .ty = ty, .data = .{ .int_lit = val } });
+    }
+
+    fn addLetLocal(self: *Context, local: Ast.LocalId, value: Ast.ExprId) Allocator.Error!Ast.StmtId {
+        const ty = self.program.getLocal(local).ty;
+        const pat = try self.program.addPat(.{ .ty = ty, .data = .{ .bind = local } });
+        return try self.program.addStmt(.{ .let_ = .{ .pat = pat, .value = value } });
+    }
+
+    fn addLetWildcard(self: *Context, value: Ast.ExprId) Allocator.Error!Ast.StmtId {
+        const ty = self.program.getExpr(value).ty;
+        const pat = try self.program.addPat(.{ .ty = ty, .data = .wildcard });
+        return try self.program.addStmt(.{ .let_ = .{ .pat = pat, .value = value } });
+    }
+
+    fn makePatternDigest(
+        self: *const Context,
+        tag: []const u8,
+        enclosing_fn: Ast.FnId,
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: u32,
+    ) names.TypeDigest {
+        var hasher = base.TypeDigestHasher.init();
+        hasher.update(tag);
+        const ids = [4]u32{ @backingInt(enclosing_fn), chain_ord, stage_ord, sub_ord };
+        hasher.update(std.mem.asBytes(&ids));
+        _ = self;
+        return .{ .bytes = hasher.finalResult() };
+    }
+
+    /// Fuse all eligible list pipelines inside `fn_id`.
+    fn fuseInFunction(self: *Context, fn_id: Ast.FnId, root_expr: Ast.ExprId) Allocator.Error!Stats {
+        var stats: Stats = .{};
+
+        // Quick check: does this function call any fusible `Builtin.List` producer?
+        if (!try self.exprContainsListProducer(root_expr)) return stats;
+
+        // Collect exact LocalId use counts across the entire function.
+        var use_counts = collections.DenseMap(Ast.LocalId, u32).init(self.allocator);
+        defer use_counts.deinit();
+        try self.countLocalUses(root_expr, &use_counts);
+
+        // Collect all blocks and top-of-chain `let_` expressions in post-order.
+        var scopes: std.ArrayList(Ast.ExprId) = .empty;
+        defer scopes.deinit(self.allocator);
+        try self.collectScopesPostOrder(root_expr, &scopes);
+
+        var any_changed = false;
+        const outer_shapes = self.program.beginFnShapes(fn_id);
+        var shapes_finished = false;
+        errdefer if (!shapes_finished) {
+            _ = self.program.finishFnShapes(outer_shapes);
+        };
+
+        for (scopes.items) |scope_expr_id| {
+            const scope_data = self.program.getExpr(scope_expr_id).data;
+            const bstats: Stats = if (scope_data == .block)
+                try self.fuseInBlock(fn_id, scope_expr_id, &use_counts)
+            else if (scope_data == .let_)
+                try self.fuseInLetChain(fn_id, scope_expr_id, &use_counts)
+            else
+                .{};
+            if (bstats.fused_chains > 0) {
+                any_changed = true;
+                stats.fused_chains += bstats.fused_chains;
+                stats.eliminated_stages += bstats.eliminated_stages;
+            }
+        }
+
+        const new_shapes = self.program.finishFnShapes(outer_shapes);
+        shapes_finished = true;
+        if (any_changed) {
+            var fn_ = self.program.getFn(fn_id);
+            fn_.shapes = fn_.shapes.merged(new_shapes);
+            self.program.setFn(fn_id, fn_);
+        }
+
+        return stats;
+    }
+
+    fn exprContainsListProducer(self: *const Context, root: Ast.ExprId) Allocator.Error!bool {
+        var stack: std.ArrayList(Ast.ExprId) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, root);
+        while (stack.pop()) |eid| {
+            if (builtinListOpOfExpr(self.program, eid)) |info| {
+                if (info.op.isProducer()) return true;
+            }
+            try self.pushExprChildren(eid, &stack);
+        }
+        return false;
+    }
+
+    fn collectScopesPostOrder(self: *const Context, root: Ast.ExprId, out: *std.ArrayList(Ast.ExprId)) Allocator.Error!void {
+        const Frame = struct { expr: Ast.ExprId, expanded: bool, parent_is_let_rest: bool };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, .{ .expr = root, .expanded = false, .parent_is_let_rest = false });
+        var children: std.ArrayList(Ast.ExprId) = .empty;
+        defer children.deinit(self.allocator);
+
+        while (stack.pop()) |frame| {
+            const data = self.program.getExpr(frame.expr).data;
+            if (frame.expanded) {
+                if (data == .block or (data == .let_ and !frame.parent_is_let_rest)) {
+                    try out.append(self.allocator, frame.expr);
+                }
+                continue;
+            }
+            try stack.append(self.allocator, .{ .expr = frame.expr, .expanded = true, .parent_is_let_rest = frame.parent_is_let_rest });
+            if (data == .let_) {
+                try stack.append(self.allocator, .{ .expr = data.let_.rest, .expanded = false, .parent_is_let_rest = true });
+                try stack.append(self.allocator, .{ .expr = data.let_.value, .expanded = false, .parent_is_let_rest = false });
+                continue;
+            }
+            children.clearRetainingCapacity();
+            try self.pushExprChildren(frame.expr, &children);
+            var i = children.items.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(self.allocator, .{ .expr = children.items[i], .expanded = false, .parent_is_let_rest = false });
+            }
+        }
+    }
+
+    fn pushExprChildren(self: *const Context, expr_id: Ast.ExprId, out: *std.ArrayList(Ast.ExprId)) Allocator.Error!void {
+        switch (self.program.getExpr(expr_id).data) {
+            .local,
+            .unit,
+            .@"unreachable",
+            .int_lit,
+            .frac_f32_lit,
+            .frac_f64_lit,
+            .dec_lit,
+            .str_lit,
+            .bytes_lit,
+            .uninitialized,
+            .uninitialized_payload,
+            .crash,
+            .checked_error,
+            .comptime_exhaustiveness_failed,
+            => {},
+            .let_ => |l| {
+                try out.append(self.allocator, l.value);
+                try out.append(self.allocator, l.rest);
+            },
+            .lambda, .def_ref, .fn_def => unreachable, // lifted IR has no unlifted function forms
+            .block => |b| {
+                const stmts = self.program.stmtSpan(b.statements);
+                for (0..b.statements.len) |i| {
+                    try self.pushStmtChildren(GuardedList.at(stmts, i), out);
+                }
+                try out.append(self.allocator, b.final_expr);
+            },
+            .list, .tuple => |items| try self.pushExprSpan(items, out),
+            .tag => |tag| try self.pushExprSpan(tag.payloads, out),
+            .low_level => |ll| try self.pushExprSpan(ll.args, out),
+            .continue_ => |c| try self.pushExprSpan(c.values, out),
+            .jump => |j| {
+                try self.pushExprSpan(j.loop_values, out);
+                try self.pushExprSpan(j.args, out);
+            },
+            .record => |fields| {
+                const span = self.program.fieldExprSpan(fields);
+                for (0..fields.len) |i| try out.append(self.allocator, GuardedList.at(span, i).value);
+            },
+            .record_update => |upd| {
+                try out.append(self.allocator, upd.base);
+                const span = self.program.fieldExprSpan(upd.fields);
+                for (0..upd.fields.len) |i| try out.append(self.allocator, GuardedList.at(span, i).value);
+            },
+            .fn_ref => |fr| {
+                const caps = self.program.captureOperandSpan(fr.captures);
+                for (0..fr.captures.len) |i| try out.append(self.allocator, GuardedList.at(caps, i).value);
+            },
+            .call_value => |cv| {
+                try out.append(self.allocator, cv.callee);
+                try self.pushExprSpan(cv.args, out);
+            },
+            .call_proc => |cp| {
+                try self.pushExprSpan(cp.args, out);
+                const caps = self.program.captureOperandSpan(cp.captures);
+                for (0..cp.captures.len) |i| try out.append(self.allocator, GuardedList.at(caps, i).value);
+            },
+            .structural_eq => |eq| {
+                try out.append(self.allocator, eq.lhs);
+                try out.append(self.allocator, eq.rhs);
+            },
+            .structural_hash => |h| {
+                try out.append(self.allocator, h.value);
+                try out.append(self.allocator, h.hasher);
+            },
+            .loop_ => |lp| {
+                try self.pushExprSpan(lp.initial_values, out);
+                try out.append(self.allocator, lp.body);
+            },
+            .nominal => |v| try out.append(self.allocator, v),
+            .field_access => |fa| try out.append(self.allocator, fa.receiver),
+            .tuple_access => |ta| try out.append(self.allocator, ta.tuple),
+            inline .expect_err, .literal_rejected => |f| try out.append(self.allocator, f.msg),
+            .break_ => |mv| if (mv) |v| try out.append(self.allocator, v),
+            .dbg => |v| try out.append(self.allocator, v),
+            .typed_boundary => |tb| try out.append(self.allocator, tb.value),
+            .row_widen => |rw| try out.append(self.allocator, rw.value),
+            .return_ => |r| try out.append(self.allocator, r.value),
+            .static_data_candidate => |sc| if (sc.value.subexpression()) |v| try out.append(self.allocator, v),
+            .comptime_value => |cv| try out.append(self.allocator, cv.initializer),
+            .expect => |c| try out.append(self.allocator, c),
+            .join_point => |jp| {
+                try out.append(self.allocator, jp.body);
+                try out.append(self.allocator, jp.remainder);
+            },
+            .if_initialized_payload => |ip| {
+                try out.append(self.allocator, ip.cond);
+                try out.append(self.allocator, ip.initialized);
+                try out.append(self.allocator, ip.uninitialized);
+            },
+            inline .try_sequence, .try_record_sequence => |ts| {
+                try out.append(self.allocator, ts.try_expr);
+                try out.append(self.allocator, ts.ok_body);
+            },
+            .match_ => |m| {
+                try out.append(self.allocator, m.scrutinee);
+                const branches = self.program.branchSpan(m.branches);
+                for (0..m.branches.len) |i| {
+                    const br = GuardedList.at(branches, i);
+                    const bstmts = self.program.stmtSpan(br.bindings);
+                    for (0..br.bindings.len) |si| try self.pushStmtChildren(GuardedList.at(bstmts, si), out);
+                    if (br.guard.get()) |g| try out.append(self.allocator, g);
+                    try out.append(self.allocator, br.body);
+                }
+            },
+            .if_ => |cond| {
+                const branches = self.program.ifBranchSpan(cond.branches);
+                for (0..cond.branches.len) |i| {
+                    const br = GuardedList.at(branches, i);
+                    try out.append(self.allocator, br.cond);
+                    try out.append(self.allocator, br.body);
+                }
+                try out.append(self.allocator, cond.final_else);
+            },
+        }
+    }
+
+    fn pushExprSpan(self: *const Context, span: Ast.Span(Ast.ExprId), out: *std.ArrayList(Ast.ExprId)) Allocator.Error!void {
+        const items = self.program.exprSpan(span);
+        for (0..span.len) |i| try out.append(self.allocator, GuardedList.at(items, i));
+    }
+
+    fn pushStmtChildren(self: *const Context, stmt_id: Ast.StmtId, out: *std.ArrayList(Ast.ExprId)) Allocator.Error!void {
+        switch (self.program.getStmt(stmt_id)) {
+            .let_ => |l| try out.append(self.allocator, l.value),
+            .expr => |e| try out.append(self.allocator, e),
+            .expect => |e| try out.append(self.allocator, e),
+            .dbg => |e| try out.append(self.allocator, e),
+            .return_ => |r| try out.append(self.allocator, r.value),
+            .uninitialized, .crash, .checked_error => {},
+        }
+    }
+
+    fn countLocalUses(
+        self: *const Context,
+        root: Ast.ExprId,
+        counts: *collections.DenseMap(Ast.LocalId, u32),
+    ) Allocator.Error!void {
+        var stack: std.ArrayList(Ast.ExprId) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, root);
+        while (stack.pop()) |eid| {
+            const data = self.program.getExpr(eid).data;
+            switch (data) {
+                .local => |l| {
+                    const gop = try counts.getOrPut(l);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                },
+                .if_initialized_payload => |ip| {
+                    const gop = try counts.getOrPut(ip.payload);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                },
+                .join_point => |jp| {
+                    const retained = self.program.typedLocalSpan(jp.retained);
+                    for (0..jp.retained.len) |i| {
+                        const l = GuardedList.at(retained, i).local;
+                        const gop = try counts.getOrPut(l);
+                        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                    }
+                },
+                .uninitialized_payload => |up| {
+                    const gop = try counts.getOrPut(up.condition);
+                    gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+                },
+                .unit,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .block,
+                .list,
+                .tuple,
+                .tag,
+                .low_level,
+                .continue_,
+                .jump,
+                .record,
+                .record_update,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .structural_eq,
+                .structural_hash,
+                .loop_,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .expect_err,
+                .literal_rejected,
+                .break_,
+                .dbg,
+                .typed_boundary,
+                .row_widen,
+                .return_,
+                .static_data_candidate,
+                .comptime_value,
+                .expect,
+                .try_sequence,
+                .try_record_sequence,
+                .match_,
+                .if_,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => {},
+            }
+            try self.pushExprChildren(eid, &stack);
+        }
+    }
+
+    /// True iff `expr_id` is pure, terminating, `dbg`/`expect`-free, and cannot trap.
+    /// Used to verify intervening statements between a producer and consumer may be
+    /// reordered ahead of the fused loop without altering observable behavior.
+    fn isExprPureTotal(self: *const Context, root: Ast.ExprId) Allocator.Error!bool {
+        var stack: std.ArrayList(Ast.ExprId) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, root);
+        while (stack.pop()) |eid| {
+            const expr = self.program.getExpr(eid);
+            switch (expr.data) {
+                .local,
+                .unit,
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .uninitialized_payload,
+                .list,
+                .tuple,
+                .tag,
+                .record,
+                .record_update,
+                .fn_ref,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .typed_boundary,
+                .row_widen,
+                .static_data_candidate,
+                => {},
+                .low_level => |ll| {
+                    if (!self.isLowLevelPureTotal(ll.op, ll.args, expr.ty, null)) return false;
+                },
+                .@"unreachable",
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .literal_rejected,
+                .expect_err,
+                .expect,
+                .dbg,
+                .return_,
+                .break_,
+                .continue_,
+                .jump,
+                .join_point,
+                .loop_,
+                .call_proc,
+                .call_value,
+                .structural_eq,
+                .structural_hash,
+                .comptime_value,
+                .block,
+                .if_,
+                .if_initialized_payload,
+                .match_,
+                .try_sequence,
+                .try_record_sequence,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => return false,
+            }
+            try self.pushExprChildren(eid, &stack);
+        }
+        return true;
+    }
+
+    fn isStmtPureTotal(self: *const Context, stmt_id: Ast.StmtId) Allocator.Error!bool {
+        return switch (self.program.getStmt(stmt_id)) {
+            .let_ => |l| !l.recursive and l.comptime_site == .none and try self.isExprPureTotal(l.value),
+            .uninitialized => true,
+            .expr, .expect, .dbg, .return_, .crash, .checked_error => false,
+        };
+    }
+
+    fn stmtReadsAny(
+        self: *const Context,
+        stmt_id: Ast.StmtId,
+        forbidden: *const collections.DenseMap(Ast.LocalId, void),
+    ) Allocator.Error!bool {
+        var stack: std.ArrayList(Ast.ExprId) = .empty;
+        defer stack.deinit(self.allocator);
+        try self.pushStmtChildren(stmt_id, &stack);
+        while (stack.pop()) |eid| {
+            switch (self.program.getExpr(eid).data) {
+                .local => |l| if (forbidden.contains(l)) return true,
+                .if_initialized_payload => |ip| if (forbidden.contains(ip.payload)) return true,
+                .join_point => |jp| {
+                    const retained = self.program.typedLocalSpan(jp.retained);
+                    for (0..jp.retained.len) |i| {
+                        if (forbidden.contains(GuardedList.at(retained, i).local)) return true;
+                    }
+                },
+                .uninitialized_payload => |up| if (forbidden.contains(up.condition)) return true,
+                .unit,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .block,
+                .list,
+                .tuple,
+                .tag,
+                .low_level,
+                .continue_,
+                .jump,
+                .record,
+                .record_update,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .structural_eq,
+                .structural_hash,
+                .loop_,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .expect_err,
+                .literal_rejected,
+                .break_,
+                .dbg,
+                .typed_boundary,
+                .row_widen,
+                .return_,
+                .static_data_candidate,
+                .comptime_value,
+                .expect,
+                .try_sequence,
+                .try_record_sequence,
+                .match_,
+                .if_,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => {},
+            }
+            try self.pushExprChildren(eid, &stack);
+        }
+        return false;
+    }
+
+    fn isNonZeroConstInt(
+        self: *const Context,
+        expr_id: Ast.ExprId,
+        forbid_neg_one: bool,
+        local_int_lits: ?*const collections.DenseMap(Ast.LocalId, can.CIR.IntValue),
+    ) bool {
+        var cur = expr_id;
+        var hops: u32 = 0;
+        const val: can.CIR.IntValue = while (hops < 8) : (hops += 1) {
+            switch (self.program.getExpr(cur).data) {
+                .int_lit => |iv| break iv,
+                .local => |l| {
+                    const lits = local_int_lits orelse return false;
+                    break lits.get(l) orelse return false;
+                },
+                .typed_boundary => |tb| cur = tb.value,
+                .unit,
+                .@"unreachable",
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .uninitialized_payload,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .block,
+                .list,
+                .tuple,
+                .tag,
+                .low_level,
+                .continue_,
+                .jump,
+                .record,
+                .record_update,
+                .fn_ref,
+                .call_value,
+                .call_proc,
+                .structural_eq,
+                .structural_hash,
+                .loop_,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .expect_err,
+                .literal_rejected,
+                .break_,
+                .dbg,
+                .row_widen,
+                .return_,
+                .static_data_candidate,
+                .comptime_value,
+                .expect,
+                .join_point,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .match_,
+                .if_,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => return false,
+            }
+        } else return false;
+
+        switch (val.kind) {
+            .u128 => {
+                const u: u128 = @bitCast(val.bytes);
+                return u != 0;
+            },
+            .i128 => {
+                const s: i128 = @bitCast(val.bytes);
+                if (s == 0) return false;
+                if (forbid_neg_one and s == -1) return false;
+                return true;
+            },
+        }
+    }
+
+    fn isLowLevelPureTotal(
+        self: *const Context,
+        op: base.LowLevel,
+        args: Ast.Span(Ast.ExprId),
+        result_ty: Type.TypeId,
+        local_int_lits: ?*const collections.DenseMap(Ast.LocalId, can.CIR.IntValue),
+    ) bool {
+        if (op.mutatesMemory() or op.observesRefcount()) return false;
+        switch (op.totality()) {
+            .total => return true,
+            .total_non_dec => {
+                if (primitiveOfType(self.program, result_ty)) |p| {
+                    if (p == .dec) return false;
+                }
+                const arg_items = self.program.exprSpan(args);
+                for (0..args.len) |i| {
+                    if (primitiveOfType(self.program, self.program.getExpr(GuardedList.at(arg_items, i)).ty)) |p| {
+                        if (p == .dec) return false;
+                    }
+                }
+                return true;
+            },
+            .partial => {
+                // IEEE-754 float arithmetic never traps.
+                if (args.len > 0) {
+                    const first_arg = GuardedList.at(self.program.exprSpan(args), 0);
+                    if (primitiveOfType(self.program, self.program.getExpr(first_arg).ty)) |p| {
+                        if (isFloatPrimitive(p)) {
+                            return op == .num_plus or
+                                op == .num_minus or
+                                op == .num_times or
+                                op == .num_div_by or
+                                op == .num_negate or
+                                op == .num_abs;
+                        }
+                        if (args.len == 2 and isIntegerPrimitive(p)) {
+                            const divisor = GuardedList.at(self.program.exprSpan(args), 1);
+                            if (op == .num_rem_by or op == .num_rem_by_checked or op == .num_mod_by or op == .num_mod_by_checked) {
+                                return self.isNonZeroConstInt(divisor, false, local_int_lits);
+                            }
+                            if (op == .num_div_by or op == .num_div_by_checked or op == .num_div_trunc_by or op == .num_div_trunc_by_checked) {
+                                return self.isNonZeroConstInt(divisor, isSignedIntPrimitive(p), local_int_lits);
+                            }
+                        }
+                    }
+                }
+                return false;
+            },
+        }
+    }
+
+    fn isLowLevelGuardableTrap(
+        self: *const Context,
+        op: base.LowLevel,
+        args: Ast.Span(Ast.ExprId),
+    ) bool {
+        if (op == .crash) return true;
+        if (args.len == 2) {
+            const arg0 = GuardedList.at(self.program.exprSpan(args), 0);
+            const prim = primitiveOfType(self.program, self.program.getExpr(arg0).ty) orelse return false;
+            if (!isIntegerPrimitive(prim)) return false;
+            return op == .num_plus or
+                op == .num_minus or
+                op == .num_times or
+                op == .num_int_add_crash_on_overflow or
+                op == .num_int_sub_crash_on_overflow or
+                op == .num_int_mul_crash_on_overflow or
+                op == .num_rem_by or
+                op == .num_rem_by_checked or
+                op == .num_mod_by or
+                op == .num_mod_by_checked or
+                op == .num_div_by or
+                op == .num_div_by_checked or
+                op == .num_div_trunc_by or
+                op == .num_div_trunc_by_checked;
+        }
+        if (args.len == 1) {
+            const arg0 = GuardedList.at(self.program.exprSpan(args), 0);
+            const prim = primitiveOfType(self.program, self.program.getExpr(arg0).ty) orelse return false;
+            if (!isSignedIntPrimitive(prim)) return false;
+            return op == .num_negate or
+                op == .num_negate_checked or
+                op == .num_abs or
+                op == .num_abs_checked;
+        }
+        return false;
+    }
+
+    fn resolveFnRef(
+        self: *const Context,
+        expr_id: Ast.ExprId,
+        local_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        local_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+    ) ?ResolvedFnRef {
+        var cur = expr_id;
+        var hops: u32 = 0;
+        while (hops < 16) : (hops += 1) {
+            switch (self.program.getExpr(cur).data) {
+                .fn_ref => |fr| return .{ .fn_id = fr.fn_id, .captures = fr.captures },
+                .local => |l| {
+                    var loc = l;
+                    var ahops: u32 = 0;
+                    while (ahops < 16) : (ahops += 1) {
+                        if (local_fn_refs.get(loc)) |ref| return ref;
+                        loc = local_aliases.get(loc) orelse return null;
+                    }
+                    return null;
+                },
+                .typed_boundary => |tb| cur = tb.value,
+                .unit,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .uninitialized_payload,
+                .crash,
+                .checked_error,
+                .comptime_exhaustiveness_failed,
+                .block,
+                .list,
+                .tuple,
+                .tag,
+                .low_level,
+                .continue_,
+                .jump,
+                .record,
+                .record_update,
+                .call_value,
+                .call_proc,
+                .structural_eq,
+                .structural_hash,
+                .loop_,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .expect_err,
+                .literal_rejected,
+                .break_,
+                .dbg,
+                .row_widen,
+                .return_,
+                .static_data_candidate,
+                .comptime_value,
+                .expect,
+                .join_point,
+                .if_initialized_payload,
+                .try_sequence,
+                .try_record_sequence,
+                .match_,
+                .if_,
+                .let_,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => return null,
+            }
+        }
+        return null;
+    }
+
+    /// Analyze a callback function + its capture bindings for purity, acyclicity,
+    /// and trap guardability. Recursively resolves capture-bound `fn_ref`s.
+    fn analyzeCallback(
+        self: *const Context,
+        fn_id: Ast.FnId,
+        captures: Ast.Span(Ast.CaptureOperand),
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        visiting: *collections.DenseMap(Ast.FnId, void),
+        depth: u32,
+        expr_budget: *u32,
+    ) Allocator.Error!TrapClass {
+        if (depth > MaxCallbackDepth) return .rejected;
+        if (visiting.contains(fn_id)) return .rejected; // recursive callback
+        const fn_ = self.program.getFn(fn_id);
+        const body = switch (fn_.body) {
+            .roc => |b| b,
+            .hosted => return .rejected,
+        };
+
+        try visiting.put(fn_id, {});
+        defer _ = visiting.remove(fn_id);
+
+        // Map this function's capture slot locals to resolved fn_refs when their
+        // capture operand in the caller resolves to a known fn_ref.
+        var local_fn_refs = collections.DenseMap(Ast.LocalId, ResolvedFnRef).init(self.allocator);
+        defer local_fn_refs.deinit();
+        var local_aliases = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+        defer local_aliases.deinit();
+        var local_int_lits = collections.DenseMap(Ast.LocalId, can.CIR.IntValue).init(self.allocator);
+        defer local_int_lits.deinit();
+
+        const fn_caps = self.program.typedLocalSpan(fn_.captures);
+        const op_caps = self.program.captureOperandSpan(captures);
+        if (fn_.captures.len != captures.len) return .rejected;
+        for (0..fn_.captures.len) |ci| {
+            const slot = GuardedList.at(fn_caps, ci);
+            const op = GuardedList.at(op_caps, ci);
+            if (self.resolveFnRef(op.value, outer_fn_refs, outer_aliases)) |resolved| {
+                try local_fn_refs.put(slot.local, resolved);
+            } else if (self.program.getExpr(op.value).data != .local) {
+                if (!(try self.isExprPureTotal(op.value))) return .rejected;
+            }
+        }
+
+        // Iterative walk of `body`, tracking block-local aliases/int_lits as we go.
+        var stack: std.ArrayList(Ast.ExprId) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, body);
+
+        var result: TrapClass = .total;
+
+        while (stack.pop()) |eid| {
+            expr_budget.* +|= 1;
+            const expr = self.program.getExpr(eid);
+            var skip_default_children = false;
+            switch (expr.data) {
+                .local => |l| {
+                    // A capture-bound `fn_ref` slot is devirtualized only at `call_value.callee`;
+                    // any other read (return, aggregate, arg, nested capture) would dangle.
+                    if (local_fn_refs.contains(l)) return .rejected;
+                },
+                .uninitialized_payload => |up| {
+                    if (local_fn_refs.contains(up.condition)) return .rejected;
+                },
+                .if_initialized_payload => |ip| {
+                    if (local_fn_refs.contains(ip.payload)) return .rejected;
+                },
+                .unit,
+                .@"unreachable",
+                .int_lit,
+                .frac_f32_lit,
+                .frac_f64_lit,
+                .dec_lit,
+                .str_lit,
+                .bytes_lit,
+                .uninitialized,
+                .list,
+                .tuple,
+                .tag,
+                .record,
+                .record_update,
+                .fn_ref,
+                .nominal,
+                .field_access,
+                .tuple_access,
+                .typed_boundary,
+                .row_widen,
+                .return_,
+                .if_,
+                .match_,
+                .try_sequence,
+                .try_record_sequence,
+                .structural_eq,
+                .structural_hash,
+                .static_data_candidate,
+                => {},
+                .block => |b| {
+                    const stmts = self.program.stmtSpan(b.statements);
+                    for (0..b.statements.len) |si| {
+                        const stmt_id = GuardedList.at(stmts, si);
+                        switch (self.program.getStmt(stmt_id)) {
+                            .let_ => |l| {
+                                if (l.recursive or l.comptime_site != .none) return .rejected;
+                                if (self.program.getPat(l.pat).data == .bind) {
+                                    const bound = self.program.getPat(l.pat).data.bind;
+                                    const val_data = self.program.getExpr(l.value).data;
+                                    if (val_data == .int_lit) {
+                                        try local_int_lits.put(bound, val_data.int_lit);
+                                    }
+                                }
+                            },
+                            .expr, .return_, .uninitialized => {},
+                            .crash, .checked_error => result = result.merge(.may_trap_guardable),
+                            .dbg, .expect => return .rejected,
+                        }
+                    }
+                },
+                .crash, .checked_error, .comptime_exhaustiveness_failed, .literal_rejected => {
+                    result = result.merge(.may_trap_guardable);
+                },
+                .low_level => |ll| {
+                    if (ll.op.mutatesMemory() or ll.op.observesRefcount()) return .rejected;
+                    if (!self.isLowLevelPureTotal(ll.op, ll.args, expr.ty, &local_int_lits)) {
+                        if (self.isLowLevelGuardableTrap(ll.op, ll.args)) {
+                            result = result.merge(.may_trap_guardable);
+                        } else {
+                            result = result.merge(.may_trap_unguardable);
+                        }
+                    }
+                },
+                .call_proc => |cp| {
+                    const callee = Ast.localDirectCallee(cp) orelse return .rejected;
+                    const sub = try self.analyzeCallback(callee, cp.captures, &local_fn_refs, &local_aliases, visiting, depth + 1, expr_budget);
+                    // Only capture-free direct callees are recursively cloned with drain params.
+                    const effective = if (sub == .may_trap_guardable and cp.captures.len > 0) .may_trap_unguardable else sub;
+                    result = result.merge(effective);
+                    if (result == .rejected) return .rejected;
+                },
+                .call_value => |cv| {
+                    const resolved = self.resolveFnRef(cv.callee, &local_fn_refs, &local_aliases) orelse return .rejected;
+                    // Only capture-slot fn_refs (whose captures live in outer scope) or capture-free fn_refs can be cloned.
+                    var unwrapped_callee = cv.callee;
+                    while (self.program.getExpr(unwrapped_callee).data == .typed_boundary) {
+                        unwrapped_callee = self.program.getExpr(unwrapped_callee).data.typed_boundary.value;
+                    }
+                    if (self.program.getExpr(unwrapped_callee).data == .fn_ref and resolved.captures.len > 0) return .rejected;
+                    const sub = try self.analyzeCallback(resolved.fn_id, resolved.captures, outer_fn_refs, outer_aliases, visiting, depth + 1, expr_budget);
+                    result = result.merge(sub);
+                    if (result == .rejected) return .rejected;
+                    // Push only arguments (not `cv.callee`) so `local_fn_refs` reads at `cv.callee` are permitted.
+                    try self.pushExprSpan(cv.args, &stack);
+                    skip_default_children = true;
+                },
+                .comptime_value => {
+                    result = result.merge(.may_trap_unguardable);
+                },
+                .let_ => |l| {
+                    if (l.comptime_site != null) return .rejected;
+                    if (self.program.getPat(l.bind).data == .bind) {
+                        const bound = self.program.getPat(l.bind).data.bind;
+                        const val_data = self.program.getExpr(l.value).data;
+                        if (val_data == .int_lit) {
+                            try local_int_lits.put(bound, val_data.int_lit);
+                        }
+                    }
+                },
+                .dbg,
+                .expect,
+                .expect_err,
+                .loop_,
+                .continue_,
+                .break_,
+                .join_point,
+                .jump,
+                .lambda,
+                .def_ref,
+                .fn_def,
+                => return .rejected,
+            }
+            if (!skip_default_children) {
+                try self.pushExprChildren(eid, &stack);
+            }
+        }
+
+        return result;
+    }
+
+    /// Verify exact callback parameter count and parameter/return `TypeId`s.
+    fn callbackSignatureMatches(
+        self: *const Context,
+        op: BuiltinListOp,
+        fn_id: Ast.FnId,
+        in_elem_ty: Type.TypeId,
+        out_elem_ty: Type.TypeId,
+        result_ty: Type.TypeId,
+    ) bool {
+        const cb_fn = self.program.getFn(fn_id);
+        const args = self.program.typedLocalSpan(cb_fn.args);
+        return switch (op) {
+            .keep_if, .drop_if => cb_fn.args.len == 1 and
+                GuardedList.at(args, 0).ty == in_elem_ty and
+                cb_fn.ret == self.prim_bool_ty and
+                out_elem_ty == in_elem_ty,
+            .map => cb_fn.args.len == 1 and
+                GuardedList.at(args, 0).ty == in_elem_ty and
+                cb_fn.ret == out_elem_ty,
+            .fold => cb_fn.args.len == 2 and
+                GuardedList.at(args, 0).ty == result_ty and
+                GuardedList.at(args, 1).ty == in_elem_ty and
+                cb_fn.ret == result_ty,
+            .count_if, .any, .all => cb_fn.args.len == 1 and
+                GuardedList.at(args, 0).ty == in_elem_ty and
+                cb_fn.ret == self.prim_bool_ty,
+            .len, .none => false,
+        };
+    }
+
+    fn fuseInLetChain(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        let_expr_id: Ast.ExprId,
+        use_counts: *collections.DenseMap(Ast.LocalId, u32),
+    ) Allocator.Error!Stats {
+        // Flatten `let_ { bind, value, rest }` (plus any trailing `.block`) into a statement list,
+        // run the exact same block fusion matcher, and write back as a `.block` only if fusion fired.
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+        var cur = let_expr_id;
+        while (self.program.getExpr(cur).data == .let_) {
+            const l = self.program.getExpr(cur).data.let_;
+            const sid = try self.program.addStmt(.{ .let_ = .{
+                .pat = l.bind,
+                .value = l.value,
+                .recursive = false,
+                .comptime_site = if (l.comptime_site) |cs| .some(cs) else .none,
+            } });
+            try stmts.append(self.allocator, sid);
+            cur = l.rest;
+        }
+        if (self.program.getExpr(cur).data == .block) {
+            const b = self.program.getExpr(cur).data.block;
+            const span = self.program.stmtSpan(b.statements);
+            for (0..b.statements.len) |i| try stmts.append(self.allocator, GuardedList.at(span, i));
+            cur = b.final_expr;
+        }
+        return try self.fuseInStmtList(enclosing_fn, let_expr_id, &stmts, cur, use_counts);
+    }
+
+    fn fuseInBlock(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        block_expr_id: Ast.ExprId,
+        use_counts: *collections.DenseMap(Ast.LocalId, u32),
+    ) Allocator.Error!Stats {
+        const block = self.program.getExpr(block_expr_id).data.block;
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+        {
+            const span = self.program.stmtSpan(block.statements);
+            try stmts.ensureTotalCapacity(self.allocator, block.statements.len);
+            for (0..block.statements.len) |i| {
+                stmts.appendAssumeCapacity(GuardedList.at(span, i));
+            }
+        }
+        return try self.fuseInStmtList(enclosing_fn, block_expr_id, &stmts, block.final_expr, use_counts);
+    }
+
+    fn fuseInStmtList(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        block_expr_id: Ast.ExprId,
+        stmts: *std.ArrayList(Ast.StmtId),
+        initial_final_expr: Ast.ExprId,
+        use_counts: *collections.DenseMap(Ast.LocalId, u32),
+    ) Allocator.Error!Stats {
+        var stats: Stats = .{};
+        var final_expr = initial_final_expr;
+
+        var changed = true;
+        while (changed) {
+            changed = false;
+
+            // Rebuild block-local maps for the current statement list.
+            var local_fn_refs = collections.DenseMap(Ast.LocalId, ResolvedFnRef).init(self.allocator);
+            defer local_fn_refs.deinit();
+            var local_aliases = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+            defer local_aliases.deinit();
+            var local_def_stmt = collections.DenseMap(Ast.LocalId, usize).init(self.allocator);
+            defer local_def_stmt.deinit();
+
+            for (stmts.items, 0..) |sid, si| {
+                switch (self.program.getStmt(sid)) {
+                    .let_ => |l| {
+                        if (!l.recursive and l.comptime_site == .none and self.program.getPat(l.pat).data == .bind) {
+                            const bound = self.program.getPat(l.pat).data.bind;
+                            try local_def_stmt.put(bound, si);
+                            if (self.resolveFnRef(l.value, &local_fn_refs, &local_aliases)) |r| {
+                                try local_fn_refs.put(bound, r);
+                            } else if (self.program.getExpr(l.value).data == .local) {
+                                try local_aliases.put(bound, self.program.getExpr(l.value).data.local);
+                            }
+                        }
+                    },
+                    .uninitialized, .expr, .expect, .dbg, .return_, .crash, .checked_error => {},
+                }
+            }
+
+            // Scan from the end (final_expr, then statements backward) so we match maximal chains first.
+            var candidate_count: usize = stmts.items.len + 1;
+            while (candidate_count > 0) {
+                candidate_count -= 1;
+                const is_final = (candidate_count == stmts.items.len);
+                const cand_stmt_idx: ?usize = if (is_final) null else candidate_count;
+                const cand_expr: Ast.ExprId = if (is_final)
+                    final_expr
+                else switch (self.program.getStmt(stmts.items[candidate_count])) {
+                    .let_ => |l| if (!l.recursive and l.comptime_site == .none) l.value else continue,
+                    .expr => |e| e,
+                    .uninitialized, .expect, .dbg, .return_, .crash, .checked_error => continue,
+                };
+
+                const cons_info = builtinListOpOfExpr(self.program, cand_expr) orelse continue;
+                if (!cons_info.op.isConsumer()) continue;
+
+                // Try to build a chain ending at `cand_expr`.
+                if (try self.tryFuseChain(
+                    enclosing_fn,
+                    stmts,
+                    cand_stmt_idx,
+                    cand_expr,
+                    cons_info.op,
+                    cons_info.callee,
+                    cons_info.call,
+                    &local_fn_refs,
+                    &local_aliases,
+                    &local_def_stmt,
+                    use_counts,
+                )) |fused| {
+                    defer self.allocator.free(fused.prefix_stmts);
+                    var elim = fused.eliminated_stmts;
+                    defer elim.deinit();
+
+                    // Replace consumer expression and remove eliminated producer statements.
+                    if (is_final) {
+                        final_expr = fused.replacement_expr;
+                    } else {
+                        const sidx = cand_stmt_idx.?;
+                        switch (self.program.getStmt(stmts.items[sidx])) {
+                            .let_ => |l| {
+                                const new_stmt = try self.program.addStmt(.{ .let_ = .{
+                                    .pat = l.pat,
+                                    .value = fused.replacement_expr,
+                                    .recursive = l.recursive,
+                                    .comptime_site = l.comptime_site,
+                                } });
+                                stmts.items[sidx] = new_stmt;
+                            },
+                            .expr => {
+                                stmts.items[sidx] = try self.program.addStmt(.{ .expr = fused.replacement_expr });
+                            },
+                            .uninitialized, .expect, .dbg, .return_, .crash, .checked_error => unreachable, // only .let_ and .expr candidates enter tryFuseChain
+                        }
+                    }
+
+                    // Rebuild `stmts`: drop eliminated producer statements and insert any prep statements
+                    // right before the consumer.
+                    var next_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer next_stmts.deinit(self.allocator);
+                    const insert_pos = cand_stmt_idx orelse stmts.items.len;
+                    for (stmts.items, 0..) |sid, si| {
+                        if (si == insert_pos) {
+                            try next_stmts.appendSlice(self.allocator, fused.prefix_stmts);
+                        }
+                        if (!elim.contains(@intCast(si))) {
+                            try next_stmts.append(self.allocator, sid);
+                        }
+                    }
+                    if (insert_pos == stmts.items.len) {
+                        try next_stmts.appendSlice(self.allocator, fused.prefix_stmts);
+                    }
+
+                    stmts.clearRetainingCapacity();
+                    try stmts.appendSlice(self.allocator, next_stmts.items);
+
+                    stats.fused_chains += 1;
+                    stats.eliminated_stages += fused.eliminated_count;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        if (stats.fused_chains > 0) {
+            if (stmts.items.len == 0) {
+                // `sequenced.zig` forbids empty blocks; unwrap to `final_expr`.
+                const f = self.program.getExpr(final_expr);
+                self.program.setExprData(block_expr_id, f.data);
+            } else {
+                const new_span = try self.program.addStmtSpan(stmts.items);
+                self.program.setExprData(block_expr_id, .{ .block = .{
+                    .statements = new_span,
+                    .final_expr = final_expr,
+                } });
+            }
+        }
+
+        return stats;
+    }
+
+    const FusedResult = struct {
+        replacement_expr: Ast.ExprId,
+        prefix_stmts: []Ast.StmtId,
+        eliminated_stmts: collections.DenseMap(u32, void),
+        eliminated_count: u32,
+    };
+
+    fn listElemType(self: *const Context, list_ty: Type.TypeId) ?Type.TypeId {
+        const resolved = unwrapNamedBacking(self.program, list_ty);
+        return switch (self.program.types.get(resolved)) {
+            .list => |elem| elem,
+            .primitive, .named, .record, .tuple, .tag_union, .box, .func, .zst, .hole, .erased => null,
+        };
+    }
+
+    fn tryFuseChain(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        stmts: *const std.ArrayList(Ast.StmtId),
+        cons_stmt_idx: ?usize,
+        cons_expr: Ast.ExprId,
+        cons_op: BuiltinListOp,
+        cons_callee: Ast.FnId,
+        cons_call: Mono.CallProc,
+        local_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        local_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        local_def_stmt: *const collections.DenseMap(Ast.LocalId, usize),
+        use_counts: *const collections.DenseMap(Ast.LocalId, u32),
+    ) Allocator.Error!?FusedResult {
+        // Parse consumer arguments.
+        const cons_args = self.program.exprSpan(cons_call.args);
+        const expected_cons_arity: usize = switch (cons_op) {
+            .len => 1,
+            .keep_if, .drop_if, .map, .count_if, .any, .all => 2,
+            .fold => 3,
+            .none => return null,
+        };
+        if (cons_call.args.len != expected_cons_arity) return null;
+
+        const cons_list_arg = GuardedList.at(cons_args, 0);
+        const cons_in_elem = self.listElemType(self.program.getExpr(cons_list_arg).ty) orelse return null;
+        const cons_res_ty = self.program.getExpr(cons_expr).ty;
+        const cons_out_elem: Type.TypeId = switch (cons_op) {
+            .map, .keep_if, .drop_if => self.listElemType(cons_res_ty) orelse return null,
+            .fold, .count_if, .any, .all, .len => cons_res_ty,
+            .none => return null,
+        };
+
+        if ((cons_op == .any or cons_op == .all) and cons_res_ty != self.prim_bool_ty) return null;
+        if ((cons_op == .len or cons_op == .count_if) and cons_res_ty != self.u64_ty) return null;
+
+        // For `List.fold`, `init_expr` is hoisted into `prefix_stmts` ahead of the loop,
+        // so non-local `init_expr` must be pure & total to preserve first-crash / dbg order.
+        const fold_init_expr: ?Ast.ExprId = if (cons_op == .fold) blk_init: {
+            const ie = GuardedList.at(cons_args, 1);
+            if (self.program.getExpr(ie).data != .local and !(try self.isExprPureTotal(ie))) return null;
+            break :blk_init ie;
+        } else null;
+
+        // Collect stages in reverse order (consumer first, walking back through single-use producers).
+        var rev_stages: std.ArrayList(Stage) = .empty;
+        defer rev_stages.deinit(self.allocator);
+
+        var eliminated_locals = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
+        defer eliminated_locals.deinit();
+
+        var visiting = collections.DenseMap(Ast.FnId, void).init(self.allocator);
+        defer visiting.deinit();
+
+        const cons_cb: ?ResolvedCallback = switch (cons_op) {
+            .len => null,
+            .keep_if, .drop_if, .map, .count_if, .any, .all => blk: {
+                const ref = self.resolveFnRef(GuardedList.at(cons_args, 1), local_fn_refs, local_aliases) orelse return null;
+                if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
+                var budget: u32 = 0;
+                const tc = try self.analyzeCallback(ref.fn_id, ref.captures, local_fn_refs, local_aliases, &visiting, 0, &budget);
+                if (tc == .rejected) return null;
+                if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
+                break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
+            },
+            .fold => blk: {
+                const ref = self.resolveFnRef(GuardedList.at(cons_args, 2), local_fn_refs, local_aliases) orelse return null;
+                if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
+                var budget: u32 = 0;
+                const tc = try self.analyzeCallback(ref.fn_id, ref.captures, local_fn_refs, local_aliases, &visiting, 0, &budget);
+                if (tc == .rejected) return null;
+                if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
+                break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
+            },
+            .none => return null,
+        };
+
+        try rev_stages.append(self.allocator, .{
+            .op = cons_op,
+            .callee = cons_callee,
+            .call_expr = cons_expr,
+            .stmt_index = cons_stmt_idx,
+            .bound_local = null,
+            .callback = cons_cb,
+            .init_expr = fold_init_expr,
+            .result_ty = cons_res_ty,
+            .in_elem_ty = cons_in_elem,
+            .out_elem_ty = cons_out_elem,
+        });
+
+        var cur_list_expr = cons_list_arg;
+        var cur_upper_stmt_idx: usize = cons_stmt_idx orelse stmts.items.len;
+
+        while (true) {
+            const list_data = self.program.getExpr(cur_list_expr).data;
+            if (list_data != .local) break;
+            const list_local = list_data.local;
+            if ((use_counts.get(list_local) orelse 0) != 1) break;
+            const def_idx = local_def_stmt.get(list_local) orelse break;
+            if (def_idx >= cur_upper_stmt_idx) break;
+
+            // Verify every intervening statement between `def_idx` and `cur_upper_stmt_idx`
+            // is pure & total and does not read any eliminated intermediate list local.
+            var intervening_ok = true;
+            for (def_idx + 1..cur_upper_stmt_idx) |mid| {
+                if (!(try self.isStmtPureTotal(stmts.items[mid]))) {
+                    intervening_ok = false;
+                    break;
+                }
+                if (try self.stmtReadsAny(stmts.items[mid], &eliminated_locals)) {
+                    intervening_ok = false;
+                    break;
+                }
+            }
+            if (!intervening_ok) break;
+
+            const def_stmt = self.program.getStmt(stmts.items[def_idx]);
+            const prod_expr = switch (def_stmt) {
+                .let_ => |l| l.value,
+                .uninitialized, .expr, .expect, .dbg, .return_, .crash, .checked_error => break,
+            };
+            const prod_info = builtinListOpOfExpr(self.program, prod_expr) orelse break;
+            if (!prod_info.op.isProducer()) break;
+            if (prod_info.call.args.len != 2) break;
+
+            const prod_args = self.program.exprSpan(prod_info.call.args);
+            const prod_list_arg = GuardedList.at(prod_args, 0);
+            const prod_in_elem = self.listElemType(self.program.getExpr(prod_list_arg).ty) orelse break;
+            const prod_res_ty = self.program.getExpr(prod_expr).ty;
+            const prod_out_elem = self.listElemType(prod_res_ty) orelse break;
+
+            const ref = self.resolveFnRef(GuardedList.at(prod_args, 1), local_fn_refs, local_aliases) orelse break;
+            if (!self.callbackSignatureMatches(prod_info.op, ref.fn_id, prod_in_elem, prod_out_elem, prod_res_ty)) break;
+            var budget: u32 = 0;
+            const tc = try self.analyzeCallback(ref.fn_id, ref.captures, local_fn_refs, local_aliases, &visiting, 0, &budget);
+            if (tc == .rejected) break;
+            if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) break;
+
+            try eliminated_locals.put(list_local, {});
+            try rev_stages.append(self.allocator, .{
+                .op = prod_info.op,
+                .callee = prod_info.callee,
+                .call_expr = prod_expr,
+                .stmt_index = def_idx,
+                .bound_local = list_local,
+                .callback = .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc },
+                .init_expr = null,
+                .result_ty = prod_res_ty,
+                .in_elem_ty = prod_in_elem,
+                .out_elem_ty = prod_out_elem,
+            });
+            cur_list_expr = prod_list_arg;
+            cur_upper_stmt_idx = def_idx;
+        }
+
+        // Need at least 1 eliminated producer + 1 consumer (`len >= 2`).
+        if (rev_stages.items.len < 2) return null;
+
+        // Reverse into execution order: stages[0..k-2] are producers, stages[k-1] is consumer.
+        std.mem.reverse(Stage, rev_stages.items);
+        const stages = rev_stages.items;
+
+        // Verify crash-ordering legality across the whole chain.
+        const is_short_circuit = (cons_op == .any or cons_op == .all);
+        var earlier_may_trap = false;
+        for (stages, 0..) |st, si| {
+            const st_tc: TrapClass = if (st.callback) |cb| cb.trap_class else .total;
+            if (is_short_circuit and si + 1 < stages.len and st_tc.mayTrap()) {
+                // Short-circuiting cannot skip a preceding stage that may trap.
+                return null;
+            }
+            if (cons_op == .len and st.op == .map and st_tc.mayTrap()) {
+                // Dropping a `map` before `len` cannot skip a trapping transform.
+                return null;
+            }
+            if (si > 0 and earlier_may_trap and st_tc == .may_trap_unguardable) {
+                return null;
+            }
+            if (st_tc.mayTrap()) earlier_may_trap = true;
+        }
+
+        // Build fused loop + any cold-drain & guarded helpers!
+        return try self.emitFusedPipeline(
+            enclosing_fn,
+            cur_list_expr,
+            stages,
+            local_fn_refs,
+            local_aliases,
+        );
+    }
+
+    /// Flatten all non-`fn_ref` leaf capture locals needed by a callback (recursively
+    /// expanding any capture-bound `fn_ref`s) into `out_locals` (deduplicated).
+    fn collectFlatCaptureLocals(
+        self: *Context,
+        fn_id: Ast.FnId,
+        captures: Ast.Span(Ast.CaptureOperand),
+        local_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        local_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        prefix_stmts: *std.ArrayList(Ast.StmtId),
+        cap_expr_locals: *collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        out_locals: *std.ArrayList(Ast.LocalId),
+        seen_locals: *collections.DenseMap(Ast.LocalId, void),
+        depth: u32,
+    ) Allocator.Error!void {
+        if (depth > MaxCallbackDepth) return;
+        const op_caps = self.program.captureOperandSpan(captures);
+        for (0..captures.len) |ci| {
+            const op = GuardedList.at(op_caps, ci);
+            if (self.resolveFnRef(op.value, local_fn_refs, local_aliases)) |nested| {
+                try self.collectFlatCaptureLocals(
+                    nested.fn_id,
+                    nested.captures,
+                    local_fn_refs,
+                    local_aliases,
+                    prefix_stmts,
+                    cap_expr_locals,
+                    out_locals,
+                    seen_locals,
+                    depth + 1,
+                );
+            } else {
+                const loc = try self.materializeCaptureLocal(op.value, prefix_stmts, cap_expr_locals);
+                if (!seen_locals.contains(loc)) {
+                    try seen_locals.put(loc, {});
+                    try out_locals.append(self.allocator, loc);
+                }
+            }
+        }
+        _ = fn_id;
+    }
+
+    fn materializeCaptureLocal(
+        self: *Context,
+        expr_id: Ast.ExprId,
+        prefix_stmts: *std.ArrayList(Ast.StmtId),
+        cap_expr_locals: *collections.DenseMap(Ast.ExprId, Ast.LocalId),
+    ) Allocator.Error!Ast.LocalId {
+        if (self.program.getExpr(expr_id).data == .local) {
+            return self.program.getExpr(expr_id).data.local;
+        }
+        if (cap_expr_locals.get(expr_id)) |existing| return existing;
+        const copy_expr = try BodyCopy.copy(self.program, expr_id);
+        const loc = try self.freshLocal(self.program.getExpr(copy_expr).ty);
+        try prefix_stmts.append(self.allocator, try self.addLetLocal(loc, copy_expr));
+        try cap_expr_locals.put(expr_id, loc);
+        return loc;
+    }
+
+    fn emitFusedPipeline(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        root_list_expr: Ast.ExprId,
+        stages: []const Stage,
+        local_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        local_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+    ) Allocator.Error!FusedResult {
+        const chain_ord = self.chain_ordinal;
+        self.chain_ordinal += 1;
+
+        var prefix_stmts: std.ArrayList(Ast.StmtId) = .empty;
+        errdefer prefix_stmts.deinit(self.allocator);
+
+        var cap_expr_locals = collections.DenseMap(Ast.ExprId, Ast.LocalId).init(self.allocator);
+        defer cap_expr_locals.deinit();
+
+        // Bind root list once if not already a local.
+        const xs_local: Ast.LocalId = if (self.program.getExpr(root_list_expr).data == .local)
+            self.program.getExpr(root_list_expr).data.local
+        else blk: {
+            const copy_xs = try BodyCopy.copy(self.program, root_list_expr);
+            const loc = try self.freshLocal(self.program.getExpr(copy_xs).ty);
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(loc, copy_xs));
+            break :blk loc;
+        };
+        const xs_ty = self.program.getLocal(xs_local).ty;
+
+        // `let len = list_len(xs)`
+        const len_local = try self.freshLocal(self.u64_ty);
+        {
+            const xs_ref = try self.addLocalExpr(xs_local);
+            const len_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                .op = .list_len,
+                .args = try self.program.addExprSpan(&.{xs_ref}),
+            } } });
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(len_local, len_expr));
+        }
+
+        // `let zero_u64 = 0`, `let one_u64 = 1`
+        const zero_local = try self.freshLocal(self.u64_ty);
+        try prefix_stmts.append(self.allocator, try self.addLetLocal(zero_local, try self.addIntLit(0, self.u64_ty)));
+        const one_local = try self.freshLocal(self.u64_ty);
+        try prefix_stmts.append(self.allocator, try self.addLetLocal(one_local, try self.addIntLit(1, self.u64_ty)));
+
+        // Prepare stage callees:
+        // - For stage `si` that is `.may_trap_guardable` AND has an earlier `.may_trap` stage:
+        //   build `cold_drain_si` (draining stages 0..si-1 sequentially on `start_idx..len-1`)
+        //   and `guarded_cb_si` (cloning stage `si`'s callback with trap guards calling `cold_drain_si`).
+        // - For any stage whose callback captures a `fn_ref` (like `weight_fn` in `closure_pipe`):
+        //   even if unguarded, build a devirtualized capture-free clone so `call_value` becomes `call_proc`!
+        const StageCallSpec = struct {
+            callee: ?Ast.FnId = null,
+            extra_args: []Ast.LocalId = &.{},
+            pass_xs_and_next_idx: bool = false,
+            raw_captures: Ast.Span(Ast.CaptureOperand) = .empty(),
+            uses_raw_captures: bool = false,
+        };
+        const call_specs = try self.allocator.alloc(StageCallSpec, stages.len);
+        defer {
+            for (call_specs) |sp| {
+                if (sp.extra_args.len > 0) self.allocator.free(sp.extra_args);
+            }
+            self.allocator.free(call_specs);
+        }
+        for (call_specs) |*sp| sp.* = .{};
+
+        // Pre-collect flat capture locals per stage for cold drains & clones.
+        const stage_flat_caps = try self.allocator.alloc([]Ast.LocalId, stages.len);
+        @memset(stage_flat_caps, &.{});
+        defer {
+            for (stage_flat_caps) |s| {
+                if (s.len > 0) self.allocator.free(s);
+            }
+            self.allocator.free(stage_flat_caps);
+        }
+        for (stages, 0..) |st, si| {
+            if (st.callback) |cb| {
+                var cap_list: std.ArrayList(Ast.LocalId) = .empty;
+                defer cap_list.deinit(self.allocator);
+                var seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
+                defer seen.deinit();
+                try self.collectFlatCaptureLocals(
+                    cb.fn_id,
+                    cb.captures,
+                    local_fn_refs,
+                    local_aliases,
+                    &prefix_stmts,
+                    &cap_expr_locals,
+                    &cap_list,
+                    &seen,
+                    0,
+                );
+                stage_flat_caps[si] = try cap_list.toOwnedSlice(self.allocator);
+            }
+        }
+
+        // Plain capture-free clones for stages (built lazily for `cold_drain` or devirtualization).
+        const plain_clones = try self.allocator.alloc(?Ast.FnId, stages.len);
+        defer self.allocator.free(plain_clones);
+        @memset(plain_clones, null);
+
+        var earlier_may_trap = false;
+        for (stages, 0..) |st, si| {
+            const cb = st.callback orelse {
+                continue;
+            };
+            const needs_guard = earlier_may_trap and cb.trap_class == .may_trap_guardable;
+            const has_fn_ref_capture = self.hasResolvedFnRefCapture(cb.captures, local_fn_refs, local_aliases);
+
+            if (needs_guard) {
+                // Collect union of flat capture locals for stages 0..si-1 needed by `cold_drain`.
+                var drain_caps_list: std.ArrayList(Ast.LocalId) = .empty;
+                defer drain_caps_list.deinit(self.allocator);
+                var drain_seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
+                defer drain_seen.deinit();
+                for (0..si) |pj| {
+                    for (stage_flat_caps[pj]) |cloc| {
+                        if (!drain_seen.contains(cloc)) {
+                            try drain_seen.put(cloc, {});
+                            try drain_caps_list.append(self.allocator, cloc);
+                        }
+                    }
+                    // Ensure plain capture-free clone exists for stage `pj`.
+                    if (plain_clones[pj] == null) {
+                        const pcb = stages[pj].callback.?;
+                        plain_clones[pj] = try self.buildPlainClone(
+                            enclosing_fn,
+                            pcb.fn_id,
+                            pcb.captures,
+                            stage_flat_caps[pj],
+                            local_fn_refs,
+                            local_aliases,
+                            &cap_expr_locals,
+                            chain_ord,
+                            @intCast(pj),
+                        );
+                    }
+                }
+                const drain_caps = drain_caps_list.items;
+                const drain_fn = try self.buildColdDrainFn(
+                    enclosing_fn,
+                    xs_ty,
+                    stages[0..si],
+                    plain_clones[0..si],
+                    stage_flat_caps[0..si],
+                    drain_caps,
+                    chain_ord,
+                    @intCast(si),
+                );
+
+                // Collect union of stage `si`'s own caps + `drain_caps` for `guarded_cb`.
+                var g_caps_list: std.ArrayList(Ast.LocalId) = .empty;
+                defer g_caps_list.deinit(self.allocator);
+                var g_seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
+                defer g_seen.deinit();
+                for (stage_flat_caps[si]) |cloc| {
+                    if (!g_seen.contains(cloc)) {
+                        try g_seen.put(cloc, {});
+                        try g_caps_list.append(self.allocator, cloc);
+                    }
+                }
+                for (drain_caps) |cloc| {
+                    if (!g_seen.contains(cloc)) {
+                        try g_seen.put(cloc, {});
+                        try g_caps_list.append(self.allocator, cloc);
+                    }
+                }
+
+                const guarded_fn = try self.buildGuardedClone(
+                    enclosing_fn,
+                    cb.fn_id,
+                    cb.captures,
+                    g_caps_list.items,
+                    drain_fn,
+                    drain_caps,
+                    xs_ty,
+                    local_fn_refs,
+                    local_aliases,
+                    &cap_expr_locals,
+                    chain_ord,
+                    @intCast(si),
+                );
+                call_specs[si] = .{
+                    .callee = guarded_fn,
+                    .extra_args = try g_caps_list.toOwnedSlice(self.allocator),
+                    .pass_xs_and_next_idx = true,
+                    .uses_raw_captures = false,
+                };
+            } else if (has_fn_ref_capture) {
+                if (plain_clones[si] == null) {
+                    plain_clones[si] = try self.buildPlainClone(
+                        enclosing_fn,
+                        cb.fn_id,
+                        cb.captures,
+                        stage_flat_caps[si],
+                        local_fn_refs,
+                        local_aliases,
+                        &cap_expr_locals,
+                        chain_ord,
+                        @intCast(si),
+                    );
+                }
+                call_specs[si] = .{
+                    .callee = plain_clones[si].?,
+                    .extra_args = try self.allocator.dupe(Ast.LocalId, stage_flat_caps[si]),
+                    .pass_xs_and_next_idx = false,
+                    .uses_raw_captures = false,
+                };
+            } else {
+                call_specs[si] = .{
+                    .callee = cb.fn_id,
+                    .raw_captures = cb.captures,
+                    .uses_raw_captures = true,
+                };
+            }
+
+            if (cb.trap_class.mayTrap()) earlier_may_trap = true;
+        }
+
+        // Now emit the single fused `ExprData.loop_`!
+        const consumer = stages[stages.len - 1];
+        const idx_param = try self.freshLocal(self.u64_ty);
+
+        var loop_params: std.ArrayList(Ast.TypedLocal) = .empty;
+        defer loop_params.deinit(self.allocator);
+        var loop_inits: std.ArrayList(Ast.ExprId) = .empty;
+        defer loop_inits.deinit(self.allocator);
+
+        try loop_params.append(self.allocator, .{ .local = idx_param, .ty = self.u64_ty });
+        try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
+
+        var acc_param: ?Ast.LocalId = null;
+        switch (consumer.op) {
+            .fold => {
+                const init_copy = try BodyCopy.copy(self.program, consumer.init_expr.?);
+                const init_loc: Ast.LocalId = if (self.program.getExpr(init_copy).data == .local)
+                    self.program.getExpr(init_copy).data.local
+                else blk: {
+                    const l = try self.freshLocal(consumer.result_ty);
+                    try prefix_stmts.append(self.allocator, try self.addLetLocal(l, init_copy));
+                    break :blk l;
+                };
+                const ap = try self.freshLocal(consumer.result_ty);
+                acc_param = ap;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(init_loc));
+            },
+            .count_if, .len => {
+                const ap = try self.freshLocal(self.u64_ty);
+                acc_param = ap;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = self.u64_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(zero_local));
+            },
+            .map, .keep_if, .drop_if => {
+                // Pre-allocate `list_with_capacity(len)` of output list type.
+                const len_ref = try self.addLocalExpr(len_local);
+                const out_init_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .low_level = .{
+                    .op = .list_with_capacity,
+                    .args = try self.program.addExprSpan(&.{len_ref}),
+                } } });
+                const out_init_loc = try self.freshLocal(consumer.result_ty);
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(out_init_loc, out_init_expr));
+                const ap = try self.freshLocal(consumer.result_ty);
+                acc_param = ap;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(out_init_loc));
+            },
+            .any, .all => {},
+            .none => unreachable, // consumer.op.isConsumer() verified
+        }
+
+        // Build loop body:
+        //   let cond = num_is_lt(idx_param, len_local)
+        //   if cond {
+        //       let elem0 = list_get_unsafe(xs_local, idx_param)
+        //       let next_idx = num_int_add_wrap(idx_param, one_local)
+        //       <nested stage pipeline>
+        //   } else {
+        //       break(<final result>)
+        //   }
+        var bool_locals: ?BoolLocals = null;
+        if (consumer.op == .any or consumer.op == .all) {
+            const true_loc = try self.freshLocal(self.prim_bool_ty);
+            const true_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_eq,
+                .args = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(zero_local),
+                    try self.addLocalExpr(zero_local),
+                }),
+            } } });
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(true_loc, true_expr));
+
+            const false_loc = try self.freshLocal(self.prim_bool_ty);
+            const false_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_lt,
+                .args = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(zero_local),
+                    try self.addLocalExpr(zero_local),
+                }),
+            } } });
+            try prefix_stmts.append(self.allocator, try self.addLetLocal(false_loc, false_expr));
+            bool_locals = .{ .true_local = true_loc, .false_local = false_loc };
+        }
+
+        const elem0_local = try self.freshLocal(stages[0].in_elem_ty);
+        const next_idx_local = try self.freshLocal(self.u64_ty);
+
+        const pipeline_expr = try self.emitStagesRecursive(
+            stages,
+            0,
+            elem0_local,
+            acc_param,
+            xs_local,
+            next_idx_local,
+            one_local,
+            call_specs,
+            &cap_expr_locals,
+            bool_locals,
+        );
+
+        var iter_stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer iter_stmts.deinit(self.allocator);
+        {
+            const xs_ref = try self.addLocalExpr(xs_local);
+            const idx_ref = try self.addLocalExpr(idx_param);
+            const get_expr = try self.program.addExpr(.{ .ty = stages[0].in_elem_ty, .data = .{ .low_level = .{
+                .op = .list_get_unsafe,
+                .args = try self.program.addExprSpan(&.{ xs_ref, idx_ref }),
+            } } });
+            try iter_stmts.append(self.allocator, try self.addLetLocal(elem0_local, get_expr));
+
+            const idx_ref2 = try self.addLocalExpr(idx_param);
+            const one_ref = try self.addLocalExpr(one_local);
+            const inc_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                .op = .num_int_add_wrap,
+                .args = try self.program.addExprSpan(&.{ idx_ref2, one_ref }),
+            } } });
+            try iter_stmts.append(self.allocator, try self.addLetLocal(next_idx_local, inc_expr));
+        }
+        const iter_body = try self.wrapBlockIfNeeded(&iter_stmts, pipeline_expr);
+
+        const break_val_expr: Ast.ExprId = switch (consumer.op) {
+            .fold, .count_if, .len, .map, .keep_if, .drop_if => try self.addLocalExpr(acc_param.?),
+            .any => try self.addLocalExpr(bool_locals.?.false_local),
+            .all => try self.addLocalExpr(bool_locals.?.true_local),
+            .none => unreachable, // consumer.op.isConsumer() verified
+        };
+        const break_stmt_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = break_val_expr } });
+
+        const cond_local = try self.freshLocal(self.prim_bool_ty);
+        const cond_expr = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+            .op = .num_is_lt,
+            .args = try self.program.addExprSpan(&.{
+                try self.addLocalExpr(idx_param),
+                try self.addLocalExpr(len_local),
+            }),
+        } } });
+        const cond_stmt = try self.addLetLocal(cond_local, cond_expr);
+        const if_branch = try self.program.addIfBranchSpan(&.{.{
+            .cond = try self.addLocalExpr(cond_local),
+            .body = iter_body,
+        }});
+        const loop_if = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .if_ = .{
+            .branches = if_branch,
+            .final_else = break_stmt_expr,
+        } } });
+        const loop_body = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .block = .{
+            .statements = try self.program.addStmtSpan(&.{cond_stmt}),
+            .final_expr = loop_if,
+        } } });
+
+        const loop_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .loop_ = .{
+            .params = try self.program.addTypedLocalSpan(loop_params.items),
+            .initial_values = try self.program.addExprSpan(loop_inits.items),
+            .body = loop_body,
+        } } });
+
+        var eliminated_stmts = collections.DenseMap(u32, void).init(self.allocator);
+        errdefer eliminated_stmts.deinit();
+        var eliminated_count: u32 = 0;
+        for (stages[0 .. stages.len - 1]) |st| {
+            if (st.stmt_index) |sidx| {
+                try eliminated_stmts.put(@intCast(sidx), {});
+                eliminated_count += 1;
+            }
+        }
+
+        return .{
+            .replacement_expr = loop_expr,
+            .prefix_stmts = try prefix_stmts.toOwnedSlice(self.allocator),
+            .eliminated_stmts = eliminated_stmts,
+            .eliminated_count = eliminated_count,
+        };
+    }
+
+    fn emitContinue(self: *Context, ret_ty: Type.TypeId, next_idx: Ast.LocalId, acc: ?Ast.LocalId) Allocator.Error!Ast.ExprId {
+        if (acc) |a| {
+            return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .continue_ = .{
+                .values = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(next_idx),
+                    try self.addLocalExpr(a),
+                }),
+            } } });
+        }
+        return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .continue_ = .{
+            .values = try self.program.addExprSpan(&.{
+                try self.addLocalExpr(next_idx),
+            }),
+        } } });
+    }
+
+    fn wrapBlockIfNeeded(self: *Context, stmts: *std.ArrayList(Ast.StmtId), final_expr: Ast.ExprId) Allocator.Error!Ast.ExprId {
+        // `sequenced.zig` forbids a `.block` as another block's `final_expr`: flatten if needed.
+        if (self.program.getExpr(final_expr).data == .block) {
+            const inner = self.program.getExpr(final_expr).data.block;
+            const inner_stmts = self.program.stmtSpan(inner.statements);
+            for (0..inner.statements.len) |i| {
+                try stmts.append(self.allocator, GuardedList.at(inner_stmts, i));
+            }
+            const res_ty = self.program.getExpr(inner.final_expr).ty;
+            return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+                .statements = try self.program.addStmtSpan(stmts.items),
+                .final_expr = inner.final_expr,
+            } } });
+        }
+        if (stmts.items.len == 0) return final_expr;
+        const res_ty = self.program.getExpr(final_expr).ty;
+        return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+            .statements = try self.program.addStmtSpan(stmts.items),
+            .final_expr = final_expr,
+        } } });
+    }
+
+    fn emitStageCall(
+        self: *Context,
+        spec: anytype,
+        primary_args: []const Ast.LocalId,
+        xs_local: Ast.LocalId,
+        next_idx_local: Ast.LocalId,
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        ret_ty: Type.TypeId,
+    ) Allocator.Error!Ast.ExprId {
+        var call_args: std.ArrayList(Ast.ExprId) = .empty;
+        defer call_args.deinit(self.allocator);
+        for (primary_args) |loc| {
+            try call_args.append(self.allocator, try self.addLocalExpr(loc));
+        }
+        if (!spec.uses_raw_captures) {
+            for (spec.extra_args) |loc| {
+                try call_args.append(self.allocator, try self.addLocalExpr(loc));
+            }
+            if (spec.pass_xs_and_next_idx) {
+                try call_args.append(self.allocator, try self.addLocalExpr(xs_local));
+                try call_args.append(self.allocator, try self.addLocalExpr(next_idx_local));
+            }
+            return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .call_proc = .{
+                .callee = .{ .lifted = spec.callee.? },
+                .args = try self.program.addExprSpan(call_args.items),
+                .captures = .empty(),
+            } } });
+        } else {
+            const raw = self.program.captureOperandSpan(spec.raw_captures);
+            var copied_caps = try self.allocator.alloc(Ast.CaptureOperand, spec.raw_captures.len);
+            defer self.allocator.free(copied_caps);
+            for (0..spec.raw_captures.len) |ci| {
+                const op = GuardedList.at(raw, ci);
+                const cap_val = if (self.program.getExpr(op.value).data == .local)
+                    try self.addLocalExpr(self.program.getExpr(op.value).data.local)
+                else if (cap_expr_locals.get(op.value)) |hoisted_loc|
+                    try self.addLocalExpr(hoisted_loc)
+                else
+                    try BodyCopy.copy(self.program, op.value);
+                copied_caps[ci] = .{
+                    .id = op.id,
+                    .value = cap_val,
+                };
+            }
+            return try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .call_proc = .{
+                .callee = .{ .lifted = spec.callee.? },
+                .args = try self.program.addExprSpan(call_args.items),
+                .captures = try self.program.addCaptureOperandSpan(copied_caps),
+            } } });
+        }
+    }
+
+    fn emitStagesRecursive(
+        self: *Context,
+        stages: []const Stage,
+        si: usize,
+        cur_elem: Ast.LocalId,
+        acc_param: ?Ast.LocalId,
+        xs_local: Ast.LocalId,
+        next_idx_local: Ast.LocalId,
+        one_local: Ast.LocalId,
+        call_specs: anytype,
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        bool_locals: ?BoolLocals,
+    ) Allocator.Error!Ast.ExprId {
+        const consumer = stages[stages.len - 1];
+        const loop_ret_ty = consumer.result_ty;
+        const st = stages[si];
+        const is_last = (si + 1 == stages.len);
+
+        if (!is_last) {
+            switch (st.op) {
+                .keep_if, .drop_if => {
+                    const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                    const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                    const pred_loc = try self.freshLocal(cb_fn.ret);
+                    var stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer stmts.deinit(self.allocator);
+                    try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
+
+                    const keep_body = try self.emitStagesRecursive(
+                        stages,
+                        si + 1,
+                        cur_elem,
+                        acc_param,
+                        xs_local,
+                        next_idx_local,
+                        one_local,
+                        call_specs,
+                        cap_expr_locals,
+                        bool_locals,
+                    );
+                    const skip_body = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+
+                    const true_arm = if (st.op == .keep_if) keep_body else skip_body;
+                    const false_arm = if (st.op == .keep_if) skip_body else keep_body;
+                    const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                        .branches = try self.program.addIfBranchSpan(&.{.{
+                            .cond = try self.addLocalExpr(pred_loc),
+                            .body = true_arm,
+                        }}),
+                        .final_else = false_arm,
+                    } } });
+                    return try self.wrapBlockIfNeeded(&stmts, if_expr);
+                },
+                .map => {
+                    const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                    // Note: if consumer is `.len` and this map is `.total`, we can skip calling `f`!
+                    if (consumer.op == .len and si + 1 == stages.len - 1 and st.callback.?.trap_class == .total) {
+                        return try self.emitStagesRecursive(
+                            stages,
+                            si + 1,
+                            cur_elem,
+                            acc_param,
+                            xs_local,
+                            next_idx_local,
+                            one_local,
+                            call_specs,
+                            cap_expr_locals,
+                            bool_locals,
+                        );
+                    }
+                    const map_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                    const next_elem = try self.freshLocal(st.out_elem_ty);
+                    var stmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer stmts.deinit(self.allocator);
+                    try stmts.append(self.allocator, try self.addLetLocal(next_elem, map_call));
+                    const rest = try self.emitStagesRecursive(
+                        stages,
+                        si + 1,
+                        next_elem,
+                        acc_param,
+                        xs_local,
+                        next_idx_local,
+                        one_local,
+                        call_specs,
+                        cap_expr_locals,
+                        bool_locals,
+                    );
+                    return try self.wrapBlockIfNeeded(&stmts, rest);
+                },
+                .none, .fold, .count_if, .any, .all, .len => unreachable, // non-last stages are producers
+            }
+        }
+
+        // Consumer stage (`si == stages.len - 1`).
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+        switch (st.op) {
+            .fold => {
+                const next_acc_call = try self.emitStageCall(
+                    call_specs[si],
+                    &.{ acc_param.?, cur_elem },
+                    xs_local,
+                    next_idx_local,
+                    cap_expr_locals,
+                    loop_ret_ty,
+                );
+                const next_acc = try self.freshLocal(loop_ret_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(next_acc, next_acc_call));
+                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_acc);
+                return try self.wrapBlockIfNeeded(&stmts, cont);
+            },
+            .len => {
+                const inc_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                    .op = .num_int_add_wrap,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(one_local),
+                    }),
+                } } });
+                const next_acc = try self.freshLocal(self.u64_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(next_acc, inc_expr));
+                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_acc);
+                return try self.wrapBlockIfNeeded(&stmts, cont);
+            },
+            .count_if => {
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
+
+                const inc_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                    .op = .num_int_add_wrap,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(one_local),
+                    }),
+                } } });
+                const next_acc = try self.freshLocal(self.u64_ty);
+                var inc_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer inc_stmts.deinit(self.allocator);
+                try inc_stmts.append(self.allocator, try self.addLetLocal(next_acc, inc_expr));
+                const inc_cont = try self.wrapBlockIfNeeded(&inc_stmts, try self.emitContinue(loop_ret_ty, next_idx_local, next_acc));
+                const keep_cont = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+
+                const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(pred_loc),
+                        .body = inc_cont,
+                    }}),
+                    .final_else = keep_cont,
+                } } });
+                return try self.wrapBlockIfNeeded(&stmts, if_expr);
+            },
+            .any, .all => {
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
+
+                const early_val = if (st.op == .any)
+                    try self.addLocalExpr(bool_locals.?.true_local)
+                else
+                    try self.addLocalExpr(bool_locals.?.false_local);
+                const early_break = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = early_val } });
+                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, null);
+
+                const true_arm = if (st.op == .any) early_break else cont;
+                const false_arm = if (st.op == .any) cont else early_break;
+                const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(pred_loc),
+                        .body = true_arm,
+                    }}),
+                    .final_else = false_arm,
+                } } });
+                return try self.wrapBlockIfNeeded(&stmts, if_expr);
+            },
+            .map => {
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const map_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const mapped_loc = try self.freshLocal(st.out_elem_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(mapped_loc, map_call));
+
+                const append_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .low_level = .{
+                    .op = .list_append_unsafe,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(mapped_loc),
+                    }),
+                } } });
+                const next_out = try self.freshLocal(loop_ret_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(next_out, append_expr));
+                const cont = try self.emitContinue(loop_ret_ty, next_idx_local, next_out);
+                return try self.wrapBlockIfNeeded(&stmts, cont);
+            },
+            .keep_if, .drop_if => {
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const pred_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, xs_local, next_idx_local, cap_expr_locals, cb_fn.ret);
+                const pred_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(pred_loc, pred_call));
+
+                const append_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .low_level = .{
+                    .op = .list_append_unsafe,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(acc_param.?),
+                        try self.addLocalExpr(cur_elem),
+                    }),
+                } } });
+                const next_out = try self.freshLocal(loop_ret_ty);
+                var app_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer app_stmts.deinit(self.allocator);
+                try app_stmts.append(self.allocator, try self.addLetLocal(next_out, append_expr));
+                const app_cont = try self.wrapBlockIfNeeded(&app_stmts, try self.emitContinue(loop_ret_ty, next_idx_local, next_out));
+                const skip_cont = try self.emitContinue(loop_ret_ty, next_idx_local, acc_param);
+
+                const true_arm = if (st.op == .keep_if) app_cont else skip_cont;
+                const false_arm = if (st.op == .keep_if) skip_cont else app_cont;
+                const if_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(pred_loc),
+                        .body = true_arm,
+                    }}),
+                    .final_else = false_arm,
+                } } });
+                return try self.wrapBlockIfNeeded(&stmts, if_expr);
+            },
+            .none => unreachable, // consumer.op.isConsumer() verified
+        }
+    }
+
+    fn hasResolvedFnRefCapture(
+        self: *const Context,
+        captures: Ast.Span(Ast.CaptureOperand),
+        local_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        local_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+    ) bool {
+        const ops = self.program.captureOperandSpan(captures);
+        for (0..captures.len) |i| {
+            if (self.resolveFnRef(GuardedList.at(ops, i).value, local_fn_refs, local_aliases) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Build a capture-free cold drain helper function:
+    ///   `drain(xs, start_idx, cap_0, cap_1, ...) -> U64`
+    /// For each trapping stage `t` in `0..earlier_stages.len` (in strict stage order!),
+    /// runs a loop `j = start_idx .. len - 1` executing stages `0..t` (discarding result).
+    /// Because earlier loops already proved stages `0..t-1` never crash on `start_idx..len-1`,
+    /// the very first crash encountered is guaranteed to be the exact earliest stage & index.
+    fn buildColdDrainFn(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        xs_ty: Type.TypeId,
+        earlier_stages: []const Stage,
+        plain_clones: []const ?Ast.FnId,
+        stage_flat_caps: []const []Ast.LocalId,
+        drain_caps: []const Ast.LocalId,
+        chain_ord: u32,
+        stage_ord: u32,
+    ) Allocator.Error!Ast.FnId {
+        const enc = self.program.getFn(enclosing_fn);
+        const xs_param = try self.freshLocal(xs_ty);
+        const start_param = try self.freshLocal(self.u64_ty);
+
+        var params: std.ArrayList(Ast.TypedLocal) = .empty;
+        defer params.deinit(self.allocator);
+        try params.append(self.allocator, .{ .local = xs_param, .ty = xs_ty });
+        try params.append(self.allocator, .{ .local = start_param, .ty = self.u64_ty });
+
+        var cap_to_param = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+        defer cap_to_param.deinit();
+        for (drain_caps) |cloc| {
+            const cty = self.program.getLocal(cloc).ty;
+            const p = try self.freshLocal(cty);
+            try params.append(self.allocator, .{ .local = p, .ty = cty });
+            try cap_to_param.put(cloc, p);
+        }
+
+        const fn_id = try self.program.addFn(.{
+            .symbol = self.freshSymbol(),
+            .source = sanitizedCloneSource(enc.source),
+            .root_identity = enc.root_identity,
+            .spec_constr_pattern = self.makePatternDigest("list_fusion_drain", enclosing_fn, chain_ord, stage_ord, 0),
+            .args = try self.program.addTypedLocalSpan(params.items),
+            .captures = .empty(),
+            .body = .{ .hosted = .empty() },
+            .ret = self.u64_ty,
+        });
+
+        const outer_shapes = self.program.beginFnShapes(fn_id);
+        var shapes_open = true;
+        errdefer if (shapes_open) {
+            _ = self.program.finishFnShapes(outer_shapes);
+        };
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        const len_loc = try self.freshLocal(self.u64_ty);
+        {
+            const len_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                .op = .list_len,
+                .args = try self.program.addExprSpan(&.{try self.addLocalExpr(xs_param)}),
+            } } });
+            try stmts.append(self.allocator, try self.addLetLocal(len_loc, len_expr));
+        }
+        const one_loc = try self.freshLocal(self.u64_ty);
+        try stmts.append(self.allocator, try self.addLetLocal(one_loc, try self.addIntLit(1, self.u64_ty)));
+        const zero_loc = try self.freshLocal(self.u64_ty);
+        try stmts.append(self.allocator, try self.addLetLocal(zero_loc, try self.addIntLit(0, self.u64_ty)));
+
+        // Emit one sequential drain loop per trapping earlier stage `t`.
+        for (earlier_stages, 0..) |st, t| {
+            const cb = st.callback orelse continue;
+            if (!cb.trap_class.mayTrap()) continue;
+
+            const j_param = try self.freshLocal(self.u64_ty);
+            const next_j = try self.freshLocal(self.u64_ty);
+            const elem0 = try self.freshLocal(earlier_stages[0].in_elem_ty);
+
+            const step_body = try self.emitDrainPrefixRecursive(
+                earlier_stages[0 .. t + 1],
+                plain_clones[0 .. t + 1],
+                stage_flat_caps[0 .. t + 1],
+                &cap_to_param,
+                0,
+                elem0,
+                next_j,
+            );
+
+            var iter_stmts: std.ArrayList(Ast.StmtId) = .empty;
+            defer iter_stmts.deinit(self.allocator);
+            {
+                const get_e = try self.program.addExpr(.{ .ty = earlier_stages[0].in_elem_ty, .data = .{ .low_level = .{
+                    .op = .list_get_unsafe,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(xs_param),
+                        try self.addLocalExpr(j_param),
+                    }),
+                } } });
+                try iter_stmts.append(self.allocator, try self.addLetLocal(elem0, get_e));
+
+                const inc_e = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .low_level = .{
+                    .op = .num_int_add_wrap,
+                    .args = try self.program.addExprSpan(&.{
+                        try self.addLocalExpr(j_param),
+                        try self.addLocalExpr(one_loc),
+                    }),
+                } } });
+                try iter_stmts.append(self.allocator, try self.addLetLocal(next_j, inc_e));
+            }
+            const iter_block = try self.wrapBlockIfNeeded(&iter_stmts, step_body);
+
+            const cond_loc = try self.freshLocal(self.prim_bool_ty);
+            const cond_e = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_lt,
+                .args = try self.program.addExprSpan(&.{
+                    try self.addLocalExpr(j_param),
+                    try self.addLocalExpr(len_loc),
+                }),
+            } } });
+            const break_e = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .break_ = try self.addLocalExpr(zero_loc) } });
+            const lp_if = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .if_ = .{
+                .branches = try self.program.addIfBranchSpan(&.{.{
+                    .cond = try self.addLocalExpr(cond_loc),
+                    .body = iter_block,
+                }}),
+                .final_else = break_e,
+            } } });
+            const lp_body = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .block = .{
+                .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(cond_loc, cond_e)}),
+                .final_expr = lp_if,
+            } } });
+            const lp = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .loop_ = .{
+                .params = try self.program.addTypedLocalSpan(&.{.{ .local = j_param, .ty = self.u64_ty }}),
+                .initial_values = try self.program.addExprSpan(&.{try self.addLocalExpr(start_param)}),
+                .body = lp_body,
+            } } });
+            try stmts.append(self.allocator, try self.addLetWildcard(lp));
+        }
+
+        const body_expr = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .block = .{
+            .statements = try self.program.addStmtSpan(stmts.items),
+            .final_expr = try self.addLocalExpr(zero_loc),
+        } } });
+        shapes_open = false;
+        const shapes = self.program.finishFnShapes(outer_shapes);
+        var fn_ = self.program.getFn(fn_id);
+        fn_.body = .{ .roc = body_expr };
+        fn_.shapes = shapes;
+        self.program.setFn(fn_id, fn_);
+        return fn_id;
+    }
+
+    fn emitDrainPrefixRecursive(
+        self: *Context,
+        prefix_stages: []const Stage,
+        plain_clones: []const ?Ast.FnId,
+        stage_flat_caps: []const []Ast.LocalId,
+        cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        si: usize,
+        cur_elem: Ast.LocalId,
+        next_j: Ast.LocalId,
+    ) Allocator.Error!Ast.ExprId {
+        const st = prefix_stages[si];
+        const clone_id = plain_clones[si].?;
+        const ret_ty = self.program.getFn(clone_id).ret;
+
+        var call_args: std.ArrayList(Ast.ExprId) = .empty;
+        defer call_args.deinit(self.allocator);
+        try call_args.append(self.allocator, try self.addLocalExpr(cur_elem));
+        for (stage_flat_caps[si]) |cloc| {
+            try call_args.append(self.allocator, try self.addLocalExpr(cap_to_param.get(cloc).?));
+        }
+        const call_e = try self.program.addExpr(.{ .ty = ret_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = clone_id },
+            .args = try self.program.addExprSpan(call_args.items),
+            .captures = .empty(),
+            .is_cold = true,
+        } } });
+
+        var stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer stmts.deinit(self.allocator);
+
+        if (si + 1 == prefix_stages.len) {
+            try stmts.append(self.allocator, try self.addLetWildcard(call_e));
+            return try self.wrapBlockIfNeeded(&stmts, try self.emitContinue(self.u64_ty, next_j, null));
+        }
+
+        switch (st.op) {
+            .keep_if, .drop_if => {
+                const pred_loc = try self.freshLocal(ret_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(pred_loc, call_e));
+                const rest = try self.emitDrainPrefixRecursive(
+                    prefix_stages,
+                    plain_clones,
+                    stage_flat_caps,
+                    cap_to_param,
+                    si + 1,
+                    cur_elem,
+                    next_j,
+                );
+                const skip = try self.emitContinue(self.u64_ty, next_j, null);
+                const if_e = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(pred_loc),
+                        .body = if (st.op == .keep_if) rest else skip,
+                    }}),
+                    .final_else = if (st.op == .keep_if) skip else rest,
+                } } });
+                return try self.wrapBlockIfNeeded(&stmts, if_e);
+            },
+            .map => {
+                const next_elem = try self.freshLocal(st.out_elem_ty);
+                try stmts.append(self.allocator, try self.addLetLocal(next_elem, call_e));
+                const rest = try self.emitDrainPrefixRecursive(
+                    prefix_stages,
+                    plain_clones,
+                    stage_flat_caps,
+                    cap_to_param,
+                    si + 1,
+                    next_elem,
+                    next_j,
+                );
+                return try self.wrapBlockIfNeeded(&stmts, rest);
+            },
+            .none, .fold, .count_if, .any, .all, .len => unreachable, // prefix stages are producers
+        }
+    }
+
+    const GuardInfo = struct {
+        drain_fn: Ast.FnId,
+        xs_param: Ast.LocalId,
+        next_idx_param: Ast.LocalId,
+        drain_cap_params: []const Ast.LocalId,
+    };
+
+    /// Build a capture-free plain clone of `src_fn` (devirtualizing any capture-bound
+    /// `call_value`s to direct `call_proc`s).
+    fn buildPlainClone(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        src_fn_id: Ast.FnId,
+        src_captures: Ast.Span(Ast.CaptureOperand),
+        flat_caps: []const Ast.LocalId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+    ) Allocator.Error!Ast.FnId {
+        var sub_ord: u32 = 1;
+        return try self.buildClonedCallback(
+            enclosing_fn,
+            src_fn_id,
+            src_captures,
+            flat_caps,
+            null,
+            null,
+            null,
+            outer_fn_refs,
+            outer_aliases,
+            cap_expr_locals,
+            chain_ord,
+            stage_ord,
+            &sub_ord,
+            0,
+        );
+    }
+
+    /// Build a capture-free guarded clone of `src_fn` where every trap site calls
+    /// `drain_fn(xs, next_idx, ...)` before executing the original trapping op/crash.
+    fn buildGuardedClone(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        src_fn_id: Ast.FnId,
+        src_captures: Ast.Span(Ast.CaptureOperand),
+        flat_caps: []const Ast.LocalId,
+        drain_fn: Ast.FnId,
+        drain_caps: []const Ast.LocalId,
+        xs_ty: Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+    ) Allocator.Error!Ast.FnId {
+        var sub_ord: u32 = 100;
+        return try self.buildClonedCallback(
+            enclosing_fn,
+            src_fn_id,
+            src_captures,
+            flat_caps,
+            drain_fn,
+            drain_caps,
+            xs_ty,
+            outer_fn_refs,
+            outer_aliases,
+            cap_expr_locals,
+            chain_ord,
+            stage_ord,
+            &sub_ord,
+            0,
+        );
+    }
+
+    fn buildClonedCallback(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        src_fn_id: Ast.FnId,
+        src_captures: Ast.Span(Ast.CaptureOperand),
+        flat_caps: []const Ast.LocalId,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error!Ast.FnId {
+        const src_fn = self.program.getFn(src_fn_id);
+        const src_body = switch (src_fn.body) {
+            .roc => |b| b,
+            .hosted => unreachable, // analyzeCallback rejects hosted
+        };
+        const my_sub_ord = sub_ord.*;
+        sub_ord.* += 1;
+
+        var params: std.ArrayList(Ast.TypedLocal) = .empty;
+        defer params.deinit(self.allocator);
+
+        var renames: BodyCopy.Renames = .empty;
+        defer renames.deinit(self.allocator);
+
+        // Original parameters.
+        const orig_args = self.program.typedLocalSpan(src_fn.args);
+        for (0..src_fn.args.len) |ai| {
+            const a = GuardedList.at(orig_args, ai);
+            const p = try self.freshLocal(a.ty);
+            try params.append(self.allocator, .{ .local = p, .ty = a.ty });
+            try renames.put(self.allocator, a.local, p);
+        }
+
+        // Flattened capture parameters (mapped from caller local -> new param local).
+        var flat_cap_to_param = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+        defer flat_cap_to_param.deinit();
+        for (flat_caps) |cloc| {
+            const cty = self.program.getLocal(cloc).ty;
+            const p = try self.freshLocal(cty);
+            try params.append(self.allocator, .{ .local = p, .ty = cty });
+            try flat_cap_to_param.put(cloc, p);
+        }
+
+        // Optional `(xs, next_idx)` parameters for guarded clones.
+        var guard_info: ?GuardInfo = null;
+        var drain_cap_params: std.ArrayList(Ast.LocalId) = .empty;
+        defer drain_cap_params.deinit(self.allocator);
+        if (maybe_drain_fn) |drain_fn| {
+            const xs_p = try self.freshLocal(maybe_xs_ty.?);
+            const idx_p = try self.freshLocal(self.u64_ty);
+            try params.append(self.allocator, .{ .local = xs_p, .ty = maybe_xs_ty.? });
+            try params.append(self.allocator, .{ .local = idx_p, .ty = self.u64_ty });
+            for (maybe_drain_caps.?) |dc| {
+                try drain_cap_params.append(self.allocator, flat_cap_to_param.get(dc).?);
+            }
+            guard_info = .{
+                .drain_fn = drain_fn,
+                .xs_param = xs_p,
+                .next_idx_param = idx_p,
+                .drain_cap_params = drain_cap_params.items,
+            };
+        }
+
+        // Bind `src_fn.captures` to either `flat_cap_to_param` (for value captures)
+        // or `slot_fn_refs` (for capture-bound `fn_ref`s to be devirtualized!).
+        var slot_fn_refs = collections.DenseMap(Ast.LocalId, ResolvedFnRef).init(self.allocator);
+        defer slot_fn_refs.deinit();
+        const fn_caps = self.program.typedLocalSpan(src_fn.captures);
+        const op_caps = self.program.captureOperandSpan(src_captures);
+        for (0..src_fn.captures.len) |ci| {
+            const slot = GuardedList.at(fn_caps, ci);
+            const op = GuardedList.at(op_caps, ci);
+            if (self.resolveFnRef(op.value, outer_fn_refs, outer_aliases)) |resolved| {
+                try slot_fn_refs.put(slot.local, resolved);
+            } else {
+                const caller_loc: Ast.LocalId = if (self.program.getExpr(op.value).data == .local)
+                    self.program.getExpr(op.value).data.local
+                else
+                    cap_expr_locals.get(op.value).?;
+                try renames.put(self.allocator, slot.local, flat_cap_to_param.get(caller_loc).?);
+            }
+        }
+
+        const fn_id = try self.program.addFn(.{
+            .symbol = self.freshSymbol(),
+            .source = sanitizedCloneSource(src_fn.source),
+            .root_identity = src_fn.root_identity,
+            .spec_constr_pattern = self.makePatternDigest(
+                if (maybe_drain_fn != null) "list_fusion_guarded" else "list_fusion_plain",
+                enclosing_fn,
+                chain_ord,
+                stage_ord,
+                my_sub_ord,
+            ),
+            .args = try self.program.addTypedLocalSpan(params.items),
+            .captures = .empty(),
+            .body = .{ .hosted = .empty() },
+            .ret = src_fn.ret,
+        });
+
+        const outer_shapes = self.program.beginFnShapes(fn_id);
+        var shapes_open = true;
+        errdefer if (shapes_open) {
+            _ = self.program.finishFnShapes(outer_shapes);
+        };
+        var cloned_body = try BodyCopy.copyBindingOwnLocals(self.program, src_body, &self.symbols);
+        cloned_body = try BodyCopy.copyRenamingReads(self.program, cloned_body, &renames);
+
+        // Rewrite `call_value`s on capture-bound `fn_ref`s AND (if guarded) wrap all trap sites!
+        const rewritten = try self.rewriteCloneBody(
+            enclosing_fn,
+            cloned_body,
+            .scope,
+            &slot_fn_refs,
+            flat_caps,
+            &flat_cap_to_param,
+            guard_info,
+            maybe_drain_fn,
+            maybe_drain_caps,
+            maybe_xs_ty,
+            outer_fn_refs,
+            outer_aliases,
+            cap_expr_locals,
+            chain_ord,
+            stage_ord,
+            sub_ord,
+            depth,
+        );
+
+        shapes_open = false;
+        const shapes = self.program.finishFnShapes(outer_shapes);
+        var fn_ = self.program.getFn(fn_id);
+        fn_.body = .{ .roc = rewritten };
+        fn_.shapes = shapes;
+        self.program.setFn(fn_id, fn_);
+        return fn_id;
+    }
+
+    const RewritePos = enum { scope, operand, final };
+
+    fn emitColdDrainStmt(self: *Context, gi: GuardInfo) Allocator.Error!Ast.StmtId {
+        var args: std.ArrayList(Ast.ExprId) = .empty;
+        defer args.deinit(self.allocator);
+        try args.append(self.allocator, try self.addLocalExpr(gi.xs_param));
+        try args.append(self.allocator, try self.addLocalExpr(gi.next_idx_param));
+        for (gi.drain_cap_params) |p| {
+            try args.append(self.allocator, try self.addLocalExpr(p));
+        }
+        const call_e = try self.program.addExpr(.{ .ty = self.u64_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = gi.drain_fn },
+            .args = try self.program.addExprSpan(args.items),
+            .captures = .empty(),
+            .is_cold = true,
+        } } });
+        return try self.addLetWildcard(call_e);
+    }
+
+    fn rewriteCloneBody(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        expr_id: Ast.ExprId,
+        pos: RewritePos,
+        slot_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        flat_caps: []const Ast.LocalId,
+        flat_cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        guard_info: ?GuardInfo,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error!Ast.ExprId {
+        var extra_stmts: std.ArrayList(Ast.StmtId) = .empty;
+        defer extra_stmts.deinit(self.allocator);
+        const res = try self.rewriteExprInto(
+            enclosing_fn,
+            expr_id,
+            pos,
+            &extra_stmts,
+            slot_fn_refs,
+            flat_caps,
+            flat_cap_to_param,
+            guard_info,
+            maybe_drain_fn,
+            maybe_drain_caps,
+            maybe_xs_ty,
+            outer_fn_refs,
+            outer_aliases,
+            cap_expr_locals,
+            chain_ord,
+            stage_ord,
+            sub_ord,
+            depth,
+        );
+        if (extra_stmts.items.len == 0) return res;
+        // `pos == .scope` allows wrapping in a block.
+        std.debug.assert(pos == .scope);
+        return try self.wrapBlockIfNeeded(&extra_stmts, res);
+    }
+
+    fn rewriteExprInto(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        expr_id: Ast.ExprId,
+        pos: RewritePos,
+        hoist_stmts: *std.ArrayList(Ast.StmtId),
+        slot_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        flat_caps: []const Ast.LocalId,
+        flat_cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        guard_info: ?GuardInfo,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error!Ast.ExprId {
+        const expr = self.program.getExpr(expr_id);
+        switch (expr.data) {
+            .local,
+            .unit,
+            .@"unreachable",
+            .int_lit,
+            .frac_f32_lit,
+            .frac_f64_lit,
+            .dec_lit,
+            .str_lit,
+            .bytes_lit,
+            .uninitialized,
+            .uninitialized_payload,
+            => return expr_id,
+            .crash, .checked_error, .comptime_exhaustiveness_failed => {
+                if (guard_info) |gi| {
+                    try hoist_stmts.append(self.allocator, try self.emitColdDrainStmt(gi));
+                }
+                return expr_id;
+            },
+            .literal_rejected => |lr| {
+                const new_msg = try self.rewriteExprInto(enclosing_fn, lr.msg, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                if (new_msg != lr.msg) {
+                    self.program.setExprData(expr_id, .{ .literal_rejected = .{ .msg = new_msg, .site = lr.site } });
+                }
+                if (guard_info) |gi| {
+                    try hoist_stmts.append(self.allocator, try self.emitColdDrainStmt(gi));
+                }
+                return expr_id;
+            },
+            .block => |b| {
+                var new_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer new_stmts.deinit(self.allocator);
+                try self.rewriteStmtSpan(enclosing_fn, b.statements, &new_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const new_final = try self.rewriteExprInto(enclosing_fn, b.final_expr, .final, &new_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                if (pos == .final) {
+                    try hoist_stmts.appendSlice(self.allocator, new_stmts.items);
+                    return new_final;
+                }
+                self.program.setExprData(expr_id, .{ .block = .{
+                    .statements = try self.program.addStmtSpan(new_stmts.items),
+                    .final_expr = new_final,
+                } });
+                return expr_id;
+            },
+            .if_ => |cond| {
+                const br_span = self.program.ifBranchSpan(cond.branches);
+                var new_branches = try self.allocator.alloc(Ast.IfBranch, cond.branches.len);
+                defer self.allocator.free(new_branches);
+                for (0..cond.branches.len) |bi| {
+                    const br = GuardedList.at(br_span, bi);
+                    const new_cond = if (bi == 0)
+                        try self.rewriteExprInto(enclosing_fn, br.cond, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth)
+                    else
+                        try self.rewriteCloneBody(enclosing_fn, br.cond, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    const new_then = try self.rewriteCloneBody(enclosing_fn, br.body, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    new_branches[bi] = .{ .cond = new_cond, .body = new_then };
+                }
+                const new_else = try self.rewriteCloneBody(enclosing_fn, cond.final_else, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(new_branches),
+                    .final_else = new_else,
+                } });
+                return expr_id;
+            },
+            .match_ => |m| {
+                const new_scrut = try self.rewriteExprInto(enclosing_fn, m.scrutinee, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const branches_span = self.program.branchSpan(m.branches);
+                var new_branches = try self.allocator.alloc(Ast.Branch, m.branches.len);
+                defer self.allocator.free(new_branches);
+                for (0..m.branches.len) |bi| {
+                    const br = GuardedList.at(branches_span, bi);
+                    var bstmts: std.ArrayList(Ast.StmtId) = .empty;
+                    defer bstmts.deinit(self.allocator);
+                    try self.rewriteStmtSpan(enclosing_fn, br.bindings, &bstmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    var new_guard = br.guard;
+                    if (br.guard.get()) |g| {
+                        const ng = try self.rewriteExprInto(enclosing_fn, g, .operand, &bstmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                        new_guard = .some(ng);
+                    }
+                    const new_body = try self.rewriteCloneBody(enclosing_fn, br.body, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    new_branches[bi] = .{
+                        .pat = br.pat,
+                        .bindings = try self.program.addStmtSpan(bstmts.items),
+                        .guard = new_guard,
+                        .body = new_body,
+                    };
+                }
+                self.program.setExprData(expr_id, .{ .match_ = .{
+                    .scrutinee = new_scrut,
+                    .branches = try self.program.addBranchSpan(new_branches),
+                    .comptime_site = m.comptime_site,
+                } });
+                return expr_id;
+            },
+            .call_value => |cv| {
+                // Rewrite arguments first.
+                const new_args = try self.rewriteExprSpan(enclosing_fn, cv.args, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(new_args);
+
+                // Resolve capture-bound `fn_ref` callee -> direct `call_proc`!
+                const empty_aliases = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+                if (self.resolveFnRef(cv.callee, slot_fn_refs, &empty_aliases)) |resolved| {
+                    const target_clone = try self.buildClonedCallback(
+                        enclosing_fn,
+                        resolved.fn_id,
+                        resolved.captures,
+                        flat_caps,
+                        maybe_drain_fn,
+                        maybe_drain_caps,
+                        maybe_xs_ty,
+                        outer_fn_refs,
+                        outer_aliases,
+                        cap_expr_locals,
+                        chain_ord,
+                        stage_ord,
+                        sub_ord,
+                        depth + 1,
+                    );
+                    var all_args: std.ArrayList(Ast.ExprId) = .empty;
+                    defer all_args.deinit(self.allocator);
+                    try all_args.appendSlice(self.allocator, new_args);
+                    for (flat_caps) |cloc| {
+                        try all_args.append(self.allocator, try self.addLocalExpr(flat_cap_to_param.get(cloc).?));
+                    }
+                    if (guard_info) |gi| {
+                        try all_args.append(self.allocator, try self.addLocalExpr(gi.xs_param));
+                        try all_args.append(self.allocator, try self.addLocalExpr(gi.next_idx_param));
+                    }
+                    self.program.setExprData(expr_id, .{ .call_proc = .{
+                        .callee = .{ .lifted = target_clone },
+                        .args = try self.program.addExprSpan(all_args.items),
+                        .captures = .empty(),
+                    } });
+                    return expr_id;
+                }
+                unreachable; // analyzeCallback guaranteed all call_values resolve
+            },
+            .call_proc => |cp| {
+                const new_args = try self.rewriteExprSpan(enclosing_fn, cp.args, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(new_args);
+                const callee = Ast.localDirectCallee(cp).?;
+                if (guard_info) |gi| {
+                    if (cp.captures.len == 0) {
+                        // Check if capture-free callee itself may trap; if so, clone callee with guard!
+                        var vis = collections.DenseMap(Ast.FnId, void).init(self.allocator);
+                        defer vis.deinit();
+                        var empty_refs = collections.DenseMap(Ast.LocalId, ResolvedFnRef).init(self.allocator);
+                        defer empty_refs.deinit();
+                        var empty_aliases = collections.DenseMap(Ast.LocalId, Ast.LocalId).init(self.allocator);
+                        defer empty_aliases.deinit();
+                        var budget: u32 = 0;
+                        const tc = try self.analyzeCallback(callee, cp.captures, &empty_refs, &empty_aliases, &vis, depth + 1, &budget);
+                        if (tc == .may_trap_guardable) {
+                            const target_clone = try self.buildClonedCallback(
+                                enclosing_fn,
+                                callee,
+                                cp.captures,
+                                flat_caps,
+                                maybe_drain_fn,
+                                maybe_drain_caps,
+                                maybe_xs_ty,
+                                outer_fn_refs,
+                                outer_aliases,
+                                cap_expr_locals,
+                                chain_ord,
+                                stage_ord,
+                                sub_ord,
+                                depth + 1,
+                            );
+                            var all_args: std.ArrayList(Ast.ExprId) = .empty;
+                            defer all_args.deinit(self.allocator);
+                            try all_args.appendSlice(self.allocator, new_args);
+                            for (flat_caps) |cloc| {
+                                try all_args.append(self.allocator, try self.addLocalExpr(flat_cap_to_param.get(cloc).?));
+                            }
+                            try all_args.append(self.allocator, try self.addLocalExpr(gi.xs_param));
+                            try all_args.append(self.allocator, try self.addLocalExpr(gi.next_idx_param));
+                            self.program.setExprData(expr_id, .{ .call_proc = .{
+                                .callee = .{ .lifted = target_clone },
+                                .args = try self.program.addExprSpan(all_args.items),
+                                .captures = .empty(),
+                                .is_cold = cp.is_cold,
+                            } });
+                            return expr_id;
+                        }
+                    }
+                }
+                const new_caps = try self.rewriteCaptureSpan(enclosing_fn, cp.captures, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(new_caps);
+                self.program.setExprData(expr_id, .{ .call_proc = .{
+                    .callee = cp.callee,
+                    .args = try self.program.addExprSpan(new_args),
+                    .captures = try self.program.addCaptureOperandSpan(new_caps),
+                    .is_cold = cp.is_cold,
+                    .demand_shaped = cp.demand_shaped,
+                } });
+                return expr_id;
+            },
+            .low_level => |ll| {
+                const new_args = try self.rewriteExprSpan(enclosing_fn, ll.args, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(new_args);
+
+                if (guard_info) |gi| {
+                    if (!self.isLowLevelPureTotal(ll.op, ll.args, expr.ty, null)) {
+                        return try self.emitGuardedLowLevel(expr_id, pos, expr.ty, ll.op, new_args, hoist_stmts, gi);
+                    }
+                }
+                self.program.setExprData(expr_id, .{ .low_level = .{
+                    .op = ll.op,
+                    .args = try self.program.addExprSpan(new_args),
+                } });
+                return expr_id;
+            },
+            .field_access => |fa| {
+                const nr = try self.rewriteExprInto(enclosing_fn, fa.receiver, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .field_access = .{ .receiver = nr, .segments = fa.segments } });
+                return expr_id;
+            },
+            .tuple_access => |ta| {
+                const nt = try self.rewriteExprInto(enclosing_fn, ta.tuple, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .tuple_access = .{ .tuple = nt, .elem_index = ta.elem_index } });
+                return expr_id;
+            },
+            .nominal => |v| {
+                const nv = try self.rewriteExprInto(enclosing_fn, v, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .nominal = nv });
+                return expr_id;
+            },
+            .typed_boundary => |tb| {
+                const nv = try self.rewriteExprInto(enclosing_fn, tb.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .typed_boundary = .{ .value = nv } });
+                return expr_id;
+            },
+            .row_widen => |rw| {
+                const nv = try self.rewriteExprInto(enclosing_fn, rw.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .row_widen = .{ .value = nv } });
+                return expr_id;
+            },
+            .return_ => |r| {
+                const nv = try self.rewriteExprInto(enclosing_fn, r.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .return_ = .{ .value = nv, .target = r.target } });
+                return expr_id;
+            },
+            .list => |items| {
+                const ni = try self.rewriteExprSpan(enclosing_fn, items, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(ni);
+                self.program.setExprData(expr_id, .{ .list = try self.program.addExprSpan(ni) });
+                return expr_id;
+            },
+            .tuple => |items| {
+                const ni = try self.rewriteExprSpan(enclosing_fn, items, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(ni);
+                self.program.setExprData(expr_id, .{ .tuple = try self.program.addExprSpan(ni) });
+                return expr_id;
+            },
+            .tag => |tag| {
+                const ni = try self.rewriteExprSpan(enclosing_fn, tag.payloads, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(ni);
+                self.program.setExprData(expr_id, .{ .tag = .{ .name = tag.name, .payloads = try self.program.addExprSpan(ni) } });
+                return expr_id;
+            },
+            .record => |fields| {
+                const span = self.program.fieldExprSpan(fields);
+                var nf = try self.allocator.alloc(Ast.FieldExpr, fields.len);
+                defer self.allocator.free(nf);
+                for (0..fields.len) |i| {
+                    const fe = GuardedList.at(span, i);
+                    nf[i] = .{ .name = fe.name, .value = try self.rewriteExprInto(enclosing_fn, fe.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth) };
+                }
+                self.program.setExprData(expr_id, .{ .record = try self.program.addFieldExprSpan(nf) });
+                return expr_id;
+            },
+            .record_update => |upd| {
+                const nb = try self.rewriteExprInto(enclosing_fn, upd.base, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const span = self.program.fieldExprSpan(upd.fields);
+                var nf = try self.allocator.alloc(Ast.FieldExpr, upd.fields.len);
+                defer self.allocator.free(nf);
+                for (0..upd.fields.len) |i| {
+                    const fe = GuardedList.at(span, i);
+                    nf[i] = .{ .name = fe.name, .value = try self.rewriteExprInto(enclosing_fn, fe.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth) };
+                }
+                self.program.setExprData(expr_id, .{ .record_update = .{ .base = nb, .fields = try self.program.addFieldExprSpan(nf) } });
+                return expr_id;
+            },
+            .structural_eq => |eq| {
+                const nl = try self.rewriteExprInto(enclosing_fn, eq.lhs, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const nr = try self.rewriteExprInto(enclosing_fn, eq.rhs, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .structural_eq = .{ .lhs = nl, .rhs = nr, .negated = eq.negated } });
+                return expr_id;
+            },
+            .structural_hash => |h| {
+                const nv = try self.rewriteExprInto(enclosing_fn, h.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const nh = try self.rewriteExprInto(enclosing_fn, h.hasher, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .structural_hash = .{ .value = nv, .hasher = nh } });
+                return expr_id;
+            },
+            .if_initialized_payload => |ip| {
+                const nc = try self.rewriteExprInto(enclosing_fn, ip.cond, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const ni = try self.rewriteCloneBody(enclosing_fn, ip.initialized, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const nu = try self.rewriteCloneBody(enclosing_fn, ip.uninitialized, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .if_initialized_payload = .{
+                    .cond = nc,
+                    .cond_mask = ip.cond_mask,
+                    .payload = ip.payload,
+                    .uninitialized_is_cold = ip.uninitialized_is_cold,
+                    .initialized = ni,
+                    .uninitialized = nu,
+                } });
+                return expr_id;
+            },
+            .try_sequence => |ts| {
+                const nt = try self.rewriteExprInto(enclosing_fn, ts.try_expr, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const nb = try self.rewriteCloneBody(enclosing_fn, ts.ok_body, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .try_sequence = .{
+                    .try_expr = nt,
+                    .ok_local = ts.ok_local,
+                    .err_is_cold = ts.err_is_cold,
+                    .err_target = ts.err_target,
+                    .ok_body = nb,
+                } });
+                return expr_id;
+            },
+            .try_record_sequence => |ts| {
+                const nt = try self.rewriteExprInto(enclosing_fn, ts.try_expr, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const nb = try self.rewriteCloneBody(enclosing_fn, ts.ok_body, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .try_record_sequence = .{
+                    .try_expr = nt,
+                    .value_local = ts.value_local,
+                    .value_field = ts.value_field,
+                    .rest_local = ts.rest_local,
+                    .rest_field = ts.rest_field,
+                    .err_is_cold = ts.err_is_cold,
+                    .err_target = ts.err_target,
+                    .ok_body = nb,
+                } });
+                return expr_id;
+            },
+            .let_ => |l| {
+                const new_val = try self.rewriteExprInto(enclosing_fn, l.value, .operand, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                const new_rest = try self.rewriteCloneBody(enclosing_fn, l.rest, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                self.program.setExprData(expr_id, .{ .let_ = .{
+                    .bind = l.bind,
+                    .value = new_val,
+                    .rest = new_rest,
+                    .comptime_site = l.comptime_site,
+                } });
+                return expr_id;
+            },
+            .fn_ref => |fr| {
+                if (fr.captures.len == 0) return expr_id;
+                const new_caps = try self.rewriteCaptureSpan(enclosing_fn, fr.captures, hoist_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                defer self.allocator.free(new_caps);
+                self.program.setExprData(expr_id, .{ .fn_ref = .{
+                    .fn_id = fr.fn_id,
+                    .captures = try self.program.addCaptureOperandSpan(new_caps),
+                } });
+                return expr_id;
+            },
+            .static_data_candidate => |sc| {
+                switch (sc.value) {
+                    .stored => return expr_id,
+                    .runtime => |sub_e| {
+                        const new_sub = try self.rewriteCloneBody(enclosing_fn, sub_e, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                        if (new_sub != sub_e) {
+                            self.program.setExprData(expr_id, .{ .static_data_candidate = .{
+                                .storage = sc.storage,
+                                .static_data = sc.static_data,
+                                .value = .{ .runtime = new_sub },
+                            } });
+                        }
+                        return expr_id;
+                    },
+                }
+            },
+            .comptime_value => |cv| {
+                std.debug.assert(guard_info == null);
+                const new_init = try self.rewriteCloneBody(enclosing_fn, cv.initializer, .scope, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                if (new_init != cv.initializer) {
+                    self.program.setExprData(expr_id, .{ .comptime_value = .{
+                        .root = cv.root,
+                        .initializer = new_init,
+                    } });
+                }
+                return expr_id;
+            },
+            .dbg,
+            .expect,
+            .expect_err,
+            .loop_,
+            .continue_,
+            .break_,
+            .join_point,
+            .jump,
+            .lambda,
+            .def_ref,
+            .fn_def,
+            => unreachable, // rejected by analyzeCallback for guardable callbacks
+        }
+    }
+
+    fn rewriteStmtSpan(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        span: Ast.Span(Ast.StmtId),
+        out_stmts: *std.ArrayList(Ast.StmtId),
+        slot_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        flat_caps: []const Ast.LocalId,
+        flat_cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        guard_info: ?GuardInfo,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error!void {
+        const stmts = self.program.stmtSpan(span);
+        for (0..span.len) |si| {
+            const sid = GuardedList.at(stmts, si);
+            switch (self.program.getStmt(sid)) {
+                .let_ => |l| {
+                    const new_val = try self.rewriteExprInto(enclosing_fn, l.value, .operand, out_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    if (new_val != l.value) {
+                        try out_stmts.append(self.allocator, try self.program.addStmt(.{ .let_ = .{
+                            .pat = l.pat,
+                            .value = new_val,
+                            .recursive = l.recursive,
+                            .comptime_site = l.comptime_site,
+                        } }));
+                    } else {
+                        try out_stmts.append(self.allocator, sid);
+                    }
+                },
+                .expr => |e| {
+                    const new_e = try self.rewriteExprInto(enclosing_fn, e, .operand, out_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    try out_stmts.append(self.allocator, if (new_e != e) try self.program.addStmt(.{ .expr = new_e }) else sid);
+                },
+                .return_ => |r| {
+                    const new_v = try self.rewriteExprInto(enclosing_fn, r.value, .operand, out_stmts, slot_fn_refs, flat_caps, flat_cap_to_param, guard_info, maybe_drain_fn, maybe_drain_caps, maybe_xs_ty, outer_fn_refs, outer_aliases, cap_expr_locals, chain_ord, stage_ord, sub_ord, depth);
+                    try out_stmts.append(self.allocator, if (new_v != r.value) try self.program.addStmt(.{ .return_ = .{ .value = new_v, .target = r.target } }) else sid);
+                },
+                .crash, .checked_error => {
+                    if (guard_info) |gi| {
+                        try out_stmts.append(self.allocator, try self.emitColdDrainStmt(gi));
+                    }
+                    try out_stmts.append(self.allocator, sid);
+                },
+                .uninitialized => try out_stmts.append(self.allocator, sid),
+                .dbg, .expect => unreachable, // rejected by analyzeCallback
+            }
+        }
+    }
+
+    fn rewriteCaptureSpan(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        span: Ast.Span(Ast.CaptureOperand),
+        hoist_stmts: *std.ArrayList(Ast.StmtId),
+        slot_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        flat_caps: []const Ast.LocalId,
+        flat_cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        guard_info: ?GuardInfo,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error![]Ast.CaptureOperand {
+        const items = self.program.captureOperandSpan(span);
+        const out = try self.allocator.alloc(Ast.CaptureOperand, span.len);
+        errdefer self.allocator.free(out);
+        for (0..span.len) |i| {
+            const op = GuardedList.at(items, i);
+            out[i] = .{
+                .id = op.id,
+                .value = try self.rewriteExprInto(
+                    enclosing_fn,
+                    op.value,
+                    .operand,
+                    hoist_stmts,
+                    slot_fn_refs,
+                    flat_caps,
+                    flat_cap_to_param,
+                    guard_info,
+                    maybe_drain_fn,
+                    maybe_drain_caps,
+                    maybe_xs_ty,
+                    outer_fn_refs,
+                    outer_aliases,
+                    cap_expr_locals,
+                    chain_ord,
+                    stage_ord,
+                    sub_ord,
+                    depth,
+                ),
+            };
+        }
+        return out;
+    }
+
+    fn rewriteExprSpan(
+        self: *Context,
+        enclosing_fn: Ast.FnId,
+        span: Ast.Span(Ast.ExprId),
+        hoist_stmts: *std.ArrayList(Ast.StmtId),
+        slot_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        flat_caps: []const Ast.LocalId,
+        flat_cap_to_param: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        guard_info: ?GuardInfo,
+        maybe_drain_fn: ?Ast.FnId,
+        maybe_drain_caps: ?[]const Ast.LocalId,
+        maybe_xs_ty: ?Type.TypeId,
+        outer_fn_refs: *const collections.DenseMap(Ast.LocalId, ResolvedFnRef),
+        outer_aliases: *const collections.DenseMap(Ast.LocalId, Ast.LocalId),
+        cap_expr_locals: *const collections.DenseMap(Ast.ExprId, Ast.LocalId),
+        chain_ord: u32,
+        stage_ord: u32,
+        sub_ord: *u32,
+        depth: u32,
+    ) Allocator.Error![]Ast.ExprId {
+        const items = self.program.exprSpan(span);
+        const out = try self.allocator.alloc(Ast.ExprId, span.len);
+        errdefer self.allocator.free(out);
+        for (0..span.len) |i| {
+            out[i] = try self.rewriteExprInto(
+                enclosing_fn,
+                GuardedList.at(items, i),
+                .operand,
+                hoist_stmts,
+                slot_fn_refs,
+                flat_caps,
+                flat_cap_to_param,
+                guard_info,
+                maybe_drain_fn,
+                maybe_drain_caps,
+                maybe_xs_ty,
+                outer_fn_refs,
+                outer_aliases,
+                cap_expr_locals,
+                chain_ord,
+                stage_ord,
+                sub_ord,
+                depth,
+            );
+        }
+        return out;
+    }
+
+    fn ensureLocalOperand(
+        self: *Context,
+        expr_id: Ast.ExprId,
+        hoist_stmts: *std.ArrayList(Ast.StmtId),
+    ) Allocator.Error!Ast.LocalId {
+        if (self.program.getExpr(expr_id).data == .local) {
+            return self.program.getExpr(expr_id).data.local;
+        }
+        const loc = try self.freshLocal(self.program.getExpr(expr_id).ty);
+        try hoist_stmts.append(self.allocator, try self.addLetLocal(loc, expr_id));
+        return loc;
+    }
+
+    /// Rewrite one guardable trapping `low_level` into:
+    ///   `if <trap_cond> { _ = cold_drain(...); <original_op> } else { <non_trapping_op> }`
+    /// When `pos == .operand`, binds the `if_` immediately in `hoist_stmts` so sibling
+    /// operands do not interleave their overflow predicates ahead of this `if_`.
+    fn emitGuardedLowLevel(
+        self: *Context,
+        orig_expr_id: Ast.ExprId,
+        pos: RewritePos,
+        res_ty: Type.TypeId,
+        op: base.LowLevel,
+        args: []const Ast.ExprId,
+        hoist_stmts: *std.ArrayList(Ast.StmtId),
+        gi: GuardInfo,
+    ) Allocator.Error!Ast.ExprId {
+        if (op == .crash) {
+            try hoist_stmts.append(self.allocator, try self.emitColdDrainStmt(gi));
+            self.program.setExprData(orig_expr_id, .{ .low_level = .{
+                .op = op,
+                .args = try self.program.addExprSpan(args),
+            } });
+            return orig_expr_id;
+        }
+
+        // Bind operands to locals so we can use them in predicate, cold trap, and fast path
+        // without sharing non-leaf expressions.
+        if (args.len == 2) {
+            const a_loc = try self.ensureLocalOperand(args[0], hoist_stmts);
+            const b_loc = try self.ensureLocalOperand(args[1], hoist_stmts);
+            const int_ty = self.program.getLocal(a_loc).ty;
+            const prim = primitiveOfType(self.program, int_ty).?;
+
+            const OvPair = struct { ov_op: base.LowLevel, wrap_op: base.LowLevel };
+            const maybe_ov: ?OvPair = if (op == .num_plus or op == .num_int_add_crash_on_overflow)
+                .{ .ov_op = .num_int_add_overflows, .wrap_op = .num_int_add_wrap }
+            else if (op == .num_minus or op == .num_int_sub_crash_on_overflow)
+                .{ .ov_op = .num_int_sub_overflows, .wrap_op = .num_int_sub_wrap }
+            else if (op == .num_times or op == .num_int_mul_crash_on_overflow)
+                .{ .ov_op = .num_int_mul_overflows, .wrap_op = .num_int_mul_wrap }
+            else
+                null;
+
+            if (maybe_ov) |ov| {
+                const ov_pred = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                    .op = ov.ov_op,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+                } } });
+                const ov_loc = try self.freshLocal(self.prim_bool_ty);
+                try hoist_stmts.append(self.allocator, try self.addLetLocal(ov_loc, ov_pred));
+
+                const drain_stmt = try self.emitColdDrainStmt(gi);
+                const crash_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                    .op = op,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+                } } });
+                const true_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{drain_stmt}),
+                    .final_expr = crash_op,
+                } } });
+                const fast_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                    .op = ov.wrap_op,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+                } } });
+
+                self.program.setExprData(orig_expr_id, .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(ov_loc),
+                        .body = true_block,
+                    }}),
+                    .final_else = fast_op,
+                } });
+                if (pos == .operand) {
+                    const res_loc = try self.freshLocal(res_ty);
+                    try hoist_stmts.append(self.allocator, try self.addLetLocal(res_loc, orig_expr_id));
+                    return try self.addLocalExpr(res_loc);
+                }
+                return orig_expr_id;
+            }
+
+            // Division / remainder / modulo by zero (and signed MIN / -1 for div).
+            const is_div = (op == .num_div_by or op == .num_div_by_checked or op == .num_div_trunc_by or op == .num_div_trunc_by_checked);
+            const zero_e = try self.addIntLit(0, int_ty);
+            const zero_loc = try self.freshLocal(int_ty);
+            try hoist_stmts.append(self.allocator, try self.addLetLocal(zero_loc, zero_e));
+
+            const eq_zero = try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                .op = .num_is_eq,
+                .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(b_loc), try self.addLocalExpr(zero_loc) }),
+            } } });
+            const eq_zero_loc = try self.freshLocal(self.prim_bool_ty);
+            try hoist_stmts.append(self.allocator, try self.addLetLocal(eq_zero_loc, eq_zero));
+
+            const drain_stmt1 = try self.emitColdDrainStmt(gi);
+            const crash_op1 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                .op = op,
+                .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+            } } });
+            const zero_trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+                .statements = try self.program.addStmtSpan(&.{drain_stmt1}),
+                .final_expr = crash_op1,
+            } } });
+
+            const fast_div_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                .op = op,
+                .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+            } } });
+
+            var non_zero_branch = fast_div_op;
+            if (is_div and isSignedIntPrimitive(prim)) {
+                const min_val = signedIntMinValue(prim).?;
+                const min_loc = try self.freshLocal(int_ty);
+                const neg1_loc = try self.freshLocal(int_ty);
+                const is_min_loc = try self.freshLocal(self.prim_bool_ty);
+                const is_neg1_loc = try self.freshLocal(self.prim_bool_ty);
+                var nz_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer nz_stmts.deinit(self.allocator);
+                try nz_stmts.append(self.allocator, try self.addLetLocal(min_loc, try self.addSignedIntLit(min_val, int_ty)));
+                try nz_stmts.append(self.allocator, try self.addLetLocal(neg1_loc, try self.addSignedIntLit(signedIntNegOneValue(), int_ty)));
+                try nz_stmts.append(self.allocator, try self.addLetLocal(is_min_loc, try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                    .op = .num_is_eq,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(min_loc) }),
+                } } })));
+                try nz_stmts.append(self.allocator, try self.addLetLocal(is_neg1_loc, try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+                    .op = .num_is_eq,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(b_loc), try self.addLocalExpr(neg1_loc) }),
+                } } })));
+
+                const drain_stmt2 = try self.emitColdDrainStmt(gi);
+                const crash_op2 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                    .op = op,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+                } } });
+                const ov_trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{drain_stmt2}),
+                    .final_expr = crash_op2,
+                } } });
+                const fast_div_op2 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+                    .op = op,
+                    .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
+                } } });
+                const inner_if = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(is_neg1_loc),
+                        .body = ov_trap_block,
+                    }}),
+                    .final_else = fast_div_op2,
+                } } });
+                const outer_if = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(is_min_loc),
+                        .body = inner_if,
+                    }}),
+                    .final_else = fast_div_op,
+                } } });
+                non_zero_branch = try self.wrapBlockIfNeeded(&nz_stmts, outer_if);
+            }
+
+            self.program.setExprData(orig_expr_id, .{ .if_ = .{
+                .branches = try self.program.addIfBranchSpan(&.{.{
+                    .cond = try self.addLocalExpr(eq_zero_loc),
+                    .body = zero_trap_block,
+                }}),
+                .final_else = non_zero_branch,
+            } });
+            if (pos == .operand) {
+                const res_loc = try self.freshLocal(res_ty);
+                try hoist_stmts.append(self.allocator, try self.addLetLocal(res_loc, orig_expr_id));
+                return try self.addLocalExpr(res_loc);
+            }
+            return orig_expr_id;
+        }
+
+        // Unary signed `num_negate` / `num_abs`: traps iff `a == MIN`.
+        std.debug.assert(args.len == 1);
+        const a_loc = try self.ensureLocalOperand(args[0], hoist_stmts);
+        const int_ty = self.program.getLocal(a_loc).ty;
+        const prim = primitiveOfType(self.program, int_ty).?;
+        const min_val = signedIntMinValue(prim).?;
+        const min_loc = try self.freshLocal(int_ty);
+        try hoist_stmts.append(self.allocator, try self.addLetLocal(min_loc, try self.addSignedIntLit(min_val, int_ty)));
+        const is_min_loc = try self.freshLocal(self.prim_bool_ty);
+        try hoist_stmts.append(self.allocator, try self.addLetLocal(is_min_loc, try self.program.addExpr(.{ .ty = self.prim_bool_ty, .data = .{ .low_level = .{
+            .op = .num_is_eq,
+            .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(min_loc) }),
+        } } })));
+
+        const drain_stmt = try self.emitColdDrainStmt(gi);
+        const crash_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+            .op = op,
+            .args = try self.program.addExprSpan(&.{try self.addLocalExpr(a_loc)}),
+        } } });
+        const trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+            .statements = try self.program.addStmtSpan(&.{drain_stmt}),
+            .final_expr = crash_op,
+        } } });
+        const fast_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
+            .op = op,
+            .args = try self.program.addExprSpan(&.{try self.addLocalExpr(a_loc)}),
+        } } });
+        self.program.setExprData(orig_expr_id, .{ .if_ = .{
+            .branches = try self.program.addIfBranchSpan(&.{.{
+                .cond = try self.addLocalExpr(is_min_loc),
+                .body = trap_block,
+            }}),
+            .final_else = fast_op,
+        } });
+        if (pos == .operand) {
+            const res_loc = try self.freshLocal(res_ty);
+            try hoist_stmts.append(self.allocator, try self.addLetLocal(res_loc, orig_expr_id));
+            return try self.addLocalExpr(res_loc);
+        }
+        return orig_expr_id;
+    }
+};

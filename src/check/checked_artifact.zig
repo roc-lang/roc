@@ -19112,6 +19112,8 @@ pub const CheckedProcedureTemplate = struct {
     /// Post-check stages read the operation from here; they never recognize a
     /// low-level wrapper from its body.
     provided_low_level: ?base.LowLevel = null,
+    /// Producer-owned `Builtin.List` combinator identity for list pipeline fusion.
+    builtin_list_op: base.BuiltinListOp = .none,
     /// The scheme's dispatch obligations in canonical order (a range into
     /// `CheckedProcedureTemplateTable.evidence_params_pool`). Every
     /// specialization of this template receives one evidence entry per param.
@@ -19415,6 +19417,7 @@ pub const CheckedProcedureTemplateTable = struct {
                 else
                     .roc,
                 .provided_low_level = module.moduleEnvConst().providedLowLevelForDef(def_idx),
+                .builtin_list_op = module.moduleEnvConst().builtinListOpForDef(def_idx),
             });
         }
 
@@ -41116,8 +41119,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xDD, 0x18, 0x32, 0xF9, 0x05, 0x92, 0x4C, 0xCC, 0xE3, 0xAF, 0xA6, 0xED, 0x2B, 0x0B, 0xA7, 0x9D,
-        0x0A, 0xF4, 0x2E, 0xA1, 0x8B, 0x8E, 0xA7, 0xAE, 0xC8, 0x95, 0xE6, 0x07, 0x27, 0xD5, 0xB1, 0xE7,
+        0x63, 0x15, 0xC5, 0x39, 0x31, 0x3F, 0x3B, 0xBF, 0x8A, 0x39, 0x25, 0xC2, 0x40, 0xCD, 0xA3, 0xF2,
+        0xDF, 0x74, 0xC1, 0xA0, 0x65, 0x09, 0x7B, 0x9B, 0xB5, 0x42, 0x05, 0xE9, 0x33, 0xF3, 0x00, 0x3A,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

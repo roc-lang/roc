@@ -396,10 +396,20 @@ pub const ParallelMetrics = struct {
     }
 };
 
-/// Scheduling and observation only; neither changes optimization decisions.
+/// Scheduling, observation, and pre-fusion combinator holding options.
 pub const Options = struct {
     executor: ?TaskExecutor.Executor = null,
     metrics_out: ?*ParallelMetrics = null,
+    /// When true, hold fusible `Builtin.List` combinators as residual direct
+    /// calls so outer user wrappers and concrete closures specialize first,
+    /// leaving clean combinator chains for `ListFusion` before pass 2 inlines
+    /// callbacks and any remaining unfused combinators.
+    hold_builtin_list_ops: bool = false,
+    /// When set, pre-existing specialized workers (`spec_constr_pattern != null`)
+    /// below this function index are kept residual (not re-inlined or re-specialized)
+    /// during the post-fusion cleanup pass so Pass 2 does not double-inline workers
+    /// already finalized by Pass 1.
+    freeze_existing_workers_below: ?u32 = null,
 };
 
 /// Specialize recursive direct calls whose arguments are known constructor shapes.
@@ -8859,10 +8869,22 @@ const Cloner = struct {
         const arena = self.arena.allocator();
         switch (@as(CallProcCursor, @fromBackingInt(frame.cursor))) {
             CallProcCursor.start => {
-                const rewrites = if (Ast.localDirectCallee(call)) |callee|
-                    !call.is_cold and !call.demand_shaped and self.rewrite_call_patterns and @backingInt(callee) < self.pass.plans.len
-                else
-                    false;
+                const rewrites = if (Ast.localDirectCallee(call)) |callee| blk_rw: {
+                    const callee_fn = self.pass.program.getFn(callee);
+                    if (self.pass.options.hold_builtin_list_ops) {
+                        if (callee_fn.spec_constr_pattern == null) {
+                            if (callee_fn.source) |src| {
+                                if (src.builtinListOp() != .none) break :blk_rw false;
+                            }
+                        }
+                    }
+                    if (self.pass.options.freeze_existing_workers_below) |limit| {
+                        if (@backingInt(callee) < limit and callee_fn.spec_constr_pattern != null) {
+                            break :blk_rw false;
+                        }
+                    }
+                    break :blk_rw !call.is_cold and !call.demand_shaped and self.rewrite_call_patterns and @backingInt(callee) < self.pass.plans.len;
+                } else false;
                 if (!rewrites) {
                     frame.cursor = @backingInt(CallProcCursor.plain_args);
                     return .{ .call = .{ .expr_span = .{ .span = call.args } } };
@@ -11856,6 +11878,24 @@ const Cloner = struct {
             .roc => |body| if (Ast.layoutResolvedOpOf(self.pass.program, body) != null) return .residual,
             .hosted => {},
         }
+        // Hold fusible `Builtin.List` combinators during the pre-fusion SpecConstr
+        // pass so outer wrappers inline and expose concrete combinator chains.
+        const callee_fn = self.pass.program.getFn(callee);
+        if (self.pass.options.hold_builtin_list_ops and callee_fn.spec_constr_pattern == null) {
+            if (callee_fn.source) |src| {
+                if (src.builtinListOp() != .none) return .residual;
+            }
+        }
+        // Do not re-inline out-of-line workers finalized by Pass 1 during Pass 2
+        // unless their captures are foreign in the current substituted context.
+        if (self.pass.options.freeze_existing_workers_below) |limit| {
+            if (@backingInt(callee) < limit and callee_fn.spec_constr_pattern != null and !self.callCapturesAreForeign(call.captures)) {
+                return .residual;
+            }
+        }
+        // Keep explicitly cold calls (such as `ListFusion` cold trap-drain helpers)
+        // out of line when they carry no foreign substituted captures.
+        if (call.is_cold and !self.callCapturesAreForeign(call.captures)) return .residual;
         if (!self.inline_direct_requires_productivity) return .required;
         const index = self.crossingIndex();
         if (index.isWrapper(callee)) return .required;

@@ -9885,10 +9885,11 @@ const Builder = struct {
             std.debug.print("CENSUS_UNKEYED\t{s}\t{s}{d}\t{s}\n", .{ name, where, position, @tagName(spec_identity.callable) });
         }
         fn_template.provided_low_level = .of(template.provided_low_level);
+        fn_template.setBuiltinListOp(template.builtin_list_op);
         if (template.target != .hosted and !try self.monoFnTypeMentionsFunction(lower_fn_ty)) {
             const key = Ast.specIdentityKey(spec_identity);
             fn_template.spec_key = key;
-            if (template.provided_low_level) |op| fn_template.procedure_keyed_by_layout = op.procedureKeyedByLayout();
+            if (template.provided_low_level) |op| fn_template.flags.procedure_keyed_by_layout = op.procedureKeyedByLayout();
             if (dev_diagnostics.isSet(.spec_census)) {
                 const proc_base = view.names.procBase(template_ref.proc_base);
                 const name: []const u8 = if (proc_base.export_name.get()) |e| view.names.exportNameText(e) else "?";
@@ -10436,7 +10437,7 @@ const Builder = struct {
         var marked = template;
         marked.discovery = true;
         marked.spec_key = null;
-        marked.procedure_keyed_by_layout = false;
+        marked.flags.procedure_keyed_by_layout = false;
         return marked;
     }
 
@@ -12958,7 +12959,7 @@ const Builder = struct {
             const id: Ast.FnId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             var source = self.program.getFn(id).source;
             if (try self.singleSourceCall(source)) {
-                source.single_source_call = true;
+                source.flags.single_source_call = true;
                 self.program.setFnSource(id, source);
             }
         }
@@ -12967,7 +12968,7 @@ const Builder = struct {
             var def = self.program.getDef(id);
             var fn_def = def.fn_def orelse continue;
             if (!try self.singleSourceCall(fn_def)) continue;
-            fn_def.single_source_call = true;
+            fn_def.flags.single_source_call = true;
             def.fn_def = fn_def;
             self.program.setDef(id, def);
         }
@@ -12975,7 +12976,7 @@ const Builder = struct {
             const id: Ast.NestedDefId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
             var source = self.program.getNestedDef(id).fn_def;
             if (!try self.singleSourceCall(source)) continue;
-            source.single_source_call = true;
+            source.flags.single_source_call = true;
             self.program.setNestedDefSource(id, source);
         }
     }

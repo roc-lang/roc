@@ -4535,3 +4535,110 @@ test "Stage 2B.1c: real Roc 2D affine F64 i-k-j matmul auto-vectorizes and match
         try std.testing.expectEqualStrings(expected, actual);
     }
 }
+
+test "ListFusion preserves exact first-crash message across interpreter, dev, wasm, and llvm" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct {
+        source: []const u8,
+        expected_substr: []const u8,
+    };
+
+    const cases = [_]Case{
+        // Stage 1 (map) crashes at index 1 while Stage 2 (fold) overflows at index 0 ->
+        // MUST report Stage 1's "map_boom", NOT Stage 2's integer overflow!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [1.I64, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_boom" } else { x + $hi })
+            \\    List.fold(mapped, $hi, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "map_boom",
+        },
+        // 3-stage pipeline: Stage 0 (keep_if) crashes at index 2, Stage 1 (map) crashes at index 1,
+        // Stage 2 (fold) crashes at index 0 -> MUST report Stage 0's "keep_if_boom"!
+        .{
+            .source =
+            \\main = {
+            \\    var $lim = 2.I64
+            \\    xs = [0.I64, 1, $lim]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_if_boom" } else { True })
+            \\    mapped = List.map(kept, |x| if x == 1 { crash "map_boom" } else { x })
+            \\    List.fold(mapped, 0.I64, |acc, x| if x == 0 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "keep_if_boom",
+        },
+        // Non-local fold init crash MUST NOT preempt earlier producer crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 1.I64
+            \\    xs = [$k, 2]
+            \\    mapped = List.map(xs, |x| if x > 0 { crash "map_first" } else { x })
+            \\    List.fold(mapped, if $k > 0 { crash "init_second" } else { 0.I64 }, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "map_first",
+        },
+        // Arithmetic overflow ordering: Stage 1 (map) multiplies and overflows at idx 1,
+        // while Stage 2 (fold) adds and overflows at idx 0 -> MUST report multiplication overflow!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [1.I64, $hi]
+            \\    mapped = List.map(xs, |x| x * 2)
+            \\    List.fold(mapped, $hi, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "multiplication",
+        },
+    };
+
+    const expectCrashMsg = struct {
+        fn check(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+            expected_substr: []const u8,
+        ) (Error || error{TestUnexpectedResult})!void {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            switch (res.outcome) {
+                .crashed => |msg| {
+                    if (std.mem.find(u8, msg, expected_substr) == null) {
+                        std.debug.print("expected crash containing '{s}', got '{s}'\n", .{ expected_substr, msg });
+                        return error.TestUnexpectedResult;
+                    }
+                },
+                .returned => return error.TestUnexpectedResult,
+            }
+        }
+    }.check;
+
+    for (cases) |c| {
+        var compiled = try compileInspectedProgram(allocator, io, .module, c.source, &.{});
+        defer compiled.deinit(allocator);
+        try expectCrashMsg(allocator, .interpreter, &compiled.lowered, c.expected_substr);
+        if (backend.host_lir_codegen_available) {
+            try expectCrashMsg(allocator, .dev, &compiled.lowered, c.expected_substr);
+        }
+        try expectCrashMsg(allocator, .wasm, &compiled.wasm_lowered.?, c.expected_substr);
+        if (builtin.target.os.tag != .freestanding) {
+            try expectCrashMsg(allocator, .llvm, &compiled.lowered, c.expected_substr);
+        }
+    }
+}
