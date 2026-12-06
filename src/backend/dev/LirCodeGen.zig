@@ -9884,6 +9884,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         fn emitCrashOnCond(self: *Self, cond: Condition, message: []const u8) Allocator.Error!void {
+            // The crash call saves every vector local and records it as
+            // saved. Saving them before the branch makes that record true on
+            // the path that continues too, as `captureStmtEnv` does for
+            // statement branches.
+            try self.spillAllVectorLocals();
             const crash_patch = try self.emitCondJump(cond);
             const done_patch = try self.emitJump();
             try self.codegen.patchJump(crash_patch, self.codegen.currentOffset());
@@ -25054,6 +25059,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 if (site_reg) |reg| self.codegen.freeGeneral(reg);
                                 self.codegen.freeGeneral(cond_reg);
                             } else {
+                                // The failure call saves every vector local
+                                // and records it as saved; saving them before
+                                // the branch makes that true on both paths.
+                                try self.spillAllVectorLocals();
                                 try self.emitCmpImm(widths.word_width, cond_reg, 0);
                                 const skip_patch = try self.emitJumpIfNotEqual();
                                 self.codegen.freeGeneral(cond_reg);
@@ -34561,6 +34570,46 @@ test "statement environments spill vectors before marks and undo arm spills in r
     try std.testing.expectEqual(@as(u32, 0), codegen.vector_local_mask);
     try std.testing.expectEqual(@as(?u32, null), codegen.vector_local_by_reg.get(arm_reg));
     try std.testing.expectEqual(outer.free_float, codegen.codegen.free_float);
+}
+
+test "a crash on a condition saves vector locals before its branch" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    // The same vector local, resident in the same register, in two code
+    // generators: one emits a crash on a condition, the other only saves
+    // the vector locals.
+    const local = try addLocal(&store, .u8x16);
+    var crashing = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer crashing.deinit();
+    var saving = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, .default);
+    defer saving.deinit();
+    for ([_]*HostLirCodeGen{ &crashing, &saving }) |codegen| {
+        const reg = codegen.codegen.allocFloat().?;
+        try codegen.setLocalLocation(@backingInt(local), .{ .vector_reg = .{ .reg = reg, .kind = .u8x16 } });
+        codegen.trackVectorLocal(@backingInt(local), reg);
+    }
+
+    const crash_start = crashing.codegen.currentOffset();
+    try crashing.emitCrashOnCond(HostLirCodeGen.condCode(.equal), "a crash");
+    const save_start = saving.codegen.currentOffset();
+    try saving.spillAllVectorLocals();
+    const save_bytes = saving.codegen.emit.buf.items[save_start..];
+    try std.testing.expect(save_bytes.len > 0);
+
+    // The crash path's code starts with the save, so the save runs on the
+    // path that continues as well as on the one that crashes, and the
+    // driver's record of the local as saved holds on both.
+    const crash_bytes = crashing.codegen.emit.buf.items[crash_start..];
+    try std.testing.expect(crash_bytes.len > save_bytes.len);
+    try std.testing.expectEqualSlices(u8, save_bytes, crash_bytes[0..save_bytes.len]);
+    try std.testing.expect(crashing.local_locations.get(@backingInt(local)).? == .stack);
+    try std.testing.expectEqual(@as(u32, 0), crashing.vector_local_mask);
 }
 
 test "statement environment journal survives procedure scopes" {
