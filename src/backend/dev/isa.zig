@@ -31,9 +31,7 @@ pub fn isaOfOrNull(target: RocTarget) ?Isa {
 /// compiler runs the code it generates there, or null. Read from the CPU
 /// architecture itself, not from `RocTarget.detectNative`, which maps an
 /// unknown architecture to an x64 target. An arm32 compiler runs none of
-/// its code yet: the code generators that run inside the compiler
-/// (compile-time evaluation, eval, glue) do not mark the procedures that
-/// hold a vector (`vector_procs`), which arm32 compiles to traps.
+/// its code yet.
 pub const host: ?Isa = if (isaOfCpuArch(builtin.cpu.arch)) |isa| switch (isa) {
     .x86_64, .aarch64 => isa,
     .arm32 => null,

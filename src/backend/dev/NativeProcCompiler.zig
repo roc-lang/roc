@@ -231,7 +231,6 @@ fn Shared(comptime CG: type) type {
             cg.generation_mode = source.generation_mode;
             cg.enable_default_platform_runtime = source.enable_default_platform_runtime;
             cg.relocatable_expect_sites = source.relocatable_expect_sites;
-            cg.vector_procs = source.vector_procs;
             cg.borrowStaticDataSymbolsFrom(source);
             if (self.timing) |timing| cg.stmt_histogram = &timing.lanes[worker.id].histogram;
             slot.cg = cg;
