@@ -29235,7 +29235,9 @@ const BodyContext = struct {
         if (self.graph.acceptsRelationMutation()) {
             return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
         }
-        return DraftTypeCell.fromSealed(try self.functionType(arg_tys, ret_ty));
+        const fn_ty = try self.functionType(arg_tys, ret_ty);
+        if (std.debug.runtime_safety) try self.graph.assertTypeHasNoActiveSnapshots(fn_ty);
+        return DraftTypeCell.fromSealed(fn_ty);
     }
 
     fn hashFnTypeCell(self: *BodyContext, value_ty: Type.TypeId, hasher_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
