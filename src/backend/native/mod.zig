@@ -8886,6 +8886,968 @@ test "vpack_f64x2, nested loop unroll, disjoint load/store forwarding, and f64x2
     }
 }
 
+test "eliminateDominatedBoundsChecks: heap parent add_imm and zero-cmp folding" {
+    const allocator = std.testing.allocator;
+
+    // (a) Positive: `p2 = uadd_trap(pos, pos); left = add_imm(p2, 1); if left <u bound` (with `bound <=u len`)
+    //     proves `pos <u len` (eliminating the bounds check) AND `idx <u len` proves `len != 0` (folding `branch_nz`).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_len = func.newVReg();
+        const p_bound = func.newVReg();
+        const p_pos = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_len, p_bound, p_pos });
+
+        const entry = try func.newBlock(false);
+        const b_chk_left = try func.newBlock(false);
+        const b_chk_pos = try func.newBlock(false);
+        const b_chk_nz = try func.newBlock(false);
+        const b_ok = try func.newBlock(false);
+        const b_oob = try func.newBlock(true);
+        const b_trap = try func.newBlock(true);
+
+        // Guard `bound <=u len`
+        func.setTerm(entry, .{ .branch_cmp = .{ .cond = .gt_u, .lhs = p_bound, .rhs = p_len, .if_true = b_oob, .if_false = b_chk_left } });
+
+        const p2 = func.newVReg();
+        const left = func.newVReg();
+        try func.appendInst(b_chk_left, .{ .uadd_trap = .{ .dst = p2, .lhs = p_pos, .rhs = p_pos, .trap_block = b_trap } });
+        try func.appendInst(b_chk_left, .{ .add_imm = .{ .dst = left, .lhs = p2, .imm = 1 } });
+        func.setTerm(b_chk_left, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = left, .rhs = p_bound, .if_true = b_chk_pos, .if_false = b_oob } });
+
+        // Redundant bounds check `pos <u len`
+        func.setTerm(b_chk_pos, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = p_pos, .rhs = p_len, .if_true = b_chk_nz, .if_false = b_oob } });
+        // Redundant `branch_nz(p_bound)` (since `left <u p_bound => p_bound >=u 1`)
+        func.setTerm(b_chk_nz, .{ .branch_nz = .{ .cond = p_bound, .if_nonzero = b_ok, .if_zero = b_oob } });
+
+        const val = func.newVReg();
+        try func.appendInst(b_ok, .{ .load_mem_idx = .{ .dst = val, .base = p_arr, .index = p_pos, .scale = 3, .kind = .u64 } });
+        func.setTerm(b_ok, .{ .ret = .{ .values = .{ val, .none, .none }, .count = 1 } });
+
+        const sentinel = func.newVReg();
+        try func.appendInst(b_oob, .{ .const_i64 = .{ .dst = sentinel, .value = 999 } });
+        func.setTerm(b_oob, .{ .ret = .{ .values = .{ sentinel, .none, .none }, .count = 1 } });
+        func.setTerm(b_trap, .{ .trap = 1 });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        // Only the 2 outer guards (`bound <= len` and `left < bound`) should remain; both `pos < len`
+        // and `branch_nz(len)` must be eliminated!
+        var cmp_branches: usize = 0;
+        var nz_branches: usize = 0;
+        for (sched.block_order) |bid| {
+            switch (func.blocks.items[bid.index()].term) {
+                .branch_cmp => cmp_branches += 1,
+                .branch_nz => nz_branches += 1,
+                .jump, .branch_cmp_imm, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => {},
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), cmp_branches);
+        try std.testing.expectEqual(@as(usize, 0), nz_branches);
+
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+        }
+    }
+
+    // (b) Negative: `p2 = add_wrap(pos, pos)` (wrapping!) can overflow (`pos = 1 << 63` => `2*pos + 1 == 1`),
+    //     so `pos <u len` MUST NOT be eliminated!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_len = func.newVReg();
+        const p_pos = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_len, p_pos });
+
+        const entry = try func.newBlock(false);
+        const b_chk_pos = try func.newBlock(false);
+        const b_ok = try func.newBlock(false);
+        const b_oob = try func.newBlock(true);
+
+        const p2 = func.newVReg();
+        const left = func.newVReg();
+        try func.appendInst(entry, .{ .add_wrap = .{ .dst = p2, .lhs = p_pos, .rhs = p_pos } });
+        try func.appendInst(entry, .{ .add_imm = .{ .dst = left, .lhs = p2, .imm = 1 } });
+        func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = left, .rhs = p_len, .if_true = b_chk_pos, .if_false = b_oob } });
+
+        func.setTerm(b_chk_pos, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = p_pos, .rhs = p_len, .if_true = b_ok, .if_false = b_oob } });
+
+        const val = func.newVReg();
+        try func.appendInst(b_ok, .{ .load_mem_idx = .{ .dst = val, .base = p_arr, .index = p_pos, .scale = 3, .kind = .u64 } });
+        func.setTerm(b_ok, .{ .ret = .{ .values = .{ val, .none, .none }, .count = 1 } });
+
+        const sentinel = func.newVReg();
+        try func.appendInst(b_oob, .{ .const_i64 = .{ .dst = sentinel, .value = 777 } });
+        func.setTerm(b_oob, .{ .ret = .{ .values = .{ sentinel, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]const u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            const arr = [_]u64{ 10, 20, 30, 40 };
+            try std.testing.expectEqual(@as(u64, 20), runFn(&arr, arr.len, 1));
+            // `pos = 1 << 63` wraps `2*pos + 1 == 1 < 4`, MUST hit OOB sentinel 777 rather than reading OOB!
+            try std.testing.expectEqual(@as(u64, 777), runFn(&arr, arr.len, @as(u64, 1) << 63));
+        }
+    }
+}
+
+test "ifConvertDiamonds: common-tail conditional uadd_trap accumulate" {
+    const allocator = std.testing.allocator;
+
+    // Loop: for i in 0..n { d = arr[i]; if d <u inf { sum = uadd_trap(sum, d) } }; return sum
+    var func = MachIR.Func.init(allocator, .c_abi);
+    defer func.deinit();
+    const p_arr = func.newVReg();
+    const p_n = func.newVReg();
+    const p_inf = func.newVReg();
+    const p_init = func.newVReg();
+    try func.params.appendSlice(allocator, &.{ p_arr, p_n, p_inf, p_init });
+
+    const entry = try func.newBlock(false);
+    const hdr = try func.newBlock(false);
+    const b_add = try func.newBlock(false);
+    const b_tail = try func.newBlock(false);
+    const b_exit = try func.newBlock(false);
+    const b_trap = try func.newBlock(true);
+
+    const iv = func.newVReg();
+    const sum = func.newVReg();
+    try func.appendInst(entry, .{ .const_i64 = .{ .dst = iv, .value = 0 } });
+    try func.appendInst(entry, .{ .mov = .{ .dst = sum, .src = p_init } });
+    func.setTerm(entry, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv, .rhs = p_n, .if_true = hdr, .if_false = b_exit } });
+
+    const d = func.newVReg();
+    try func.appendInst(hdr, .{ .load_mem_idx = .{ .dst = d, .base = p_arr, .index = iv, .scale = 3, .kind = .u64 } });
+    func.setTerm(hdr, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = d, .rhs = p_inf, .if_true = b_add, .if_false = b_tail } });
+
+    // `b_add` shares tail `iv += 1; branch(iv <u p_n)` with `b_tail` (duplicated latch shape).
+    const iv_next_a = func.newVReg();
+    try func.appendInst(b_add, .{ .uadd_trap = .{ .dst = sum, .lhs = sum, .rhs = d, .trap_block = b_trap } });
+    try func.appendInst(b_add, .{ .add_imm = .{ .dst = iv_next_a, .lhs = iv, .imm = 1 } });
+    try func.appendInst(b_add, .{ .mov = .{ .dst = iv, .src = iv_next_a } });
+    func.setTerm(b_add, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv_next_a, .rhs = p_n, .if_true = hdr, .if_false = b_exit } });
+
+    const iv_next_b = func.newVReg();
+    try func.appendInst(b_tail, .{ .add_imm = .{ .dst = iv_next_b, .lhs = iv, .imm = 1 } });
+    try func.appendInst(b_tail, .{ .mov = .{ .dst = iv, .src = iv_next_b } });
+    func.setTerm(b_tail, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = iv_next_b, .rhs = p_n, .if_true = hdr, .if_false = b_exit } });
+
+    func.setTerm(b_exit, .{ .ret = .{ .values = .{ sum, .none, .none }, .count = 1 } });
+    func.setTerm(b_trap, .{ .trap = 2 });
+
+    try MachOpt.optimize(allocator, &func);
+
+    var sched = try Schedule.orderBlocks(allocator, &func);
+    defer sched.deinit(allocator);
+    var select_count: usize = 0;
+    for (sched.block_order) |bid| {
+        for (func.blocks.items[bid.index()].insts.items) |inst| {
+            if (inst == .select) select_count += 1;
+        }
+    }
+    try std.testing.expect(select_count >= 1);
+
+    for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+        var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+        defer plan.deinit();
+        try RegAllocCertify.certify(isa, &func, &plan);
+    }
+
+    if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+        var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+        defer compiled.deinit();
+        var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+        defer exec_mem.deinit();
+        const FnPtr = *const fn ([*]const u64, u64, u64, u64) callconv(.c) u64;
+        const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+        const data = [_]u64{ 5, 1000, 12, 9999, 3, 1000, 20, 1001, 7 };
+        try std.testing.expectEqual(@as(u64, 47), runFn(&data, data.len, 1000, 0));
+        // Near-maxInt init + all elements >= inf: `select` chooses 0, so `uadd_trap(sum, 0)` MUST NOT trap!
+        const big_data = [_]u64{ 1000, 5000, 9999 };
+        const near_max = std.math.maxInt(u64) - 5;
+        try std.testing.expectEqual(near_max, runFn(&big_data, big_data.len, 1000, near_max));
+    }
+}
+
+test "forwardSelectedMergeLoads: cross-diamond selected-index load forwarding and store barrier" {
+    const allocator = std.testing.allocator;
+
+    // (a) Positive: `B_hdr -> (B_r | B_merge)`, `B_r -> B_merge` where `B_r` loads `[base + r*16]` and
+    //     `[base + l*16]`, selects `smallest`, and `B_merge` reloads `[base + smallest*16]`.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_base = func.newVReg();
+        const p_l = func.newVReg();
+        const p_hsize = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_base, p_l, p_hsize });
+
+        const b_hdr = try func.newBlock(false);
+        const b_r = try func.newBlock(false);
+        const b_merge = try func.newBlock(false);
+
+        const r_idx = func.newVReg();
+        const smallest = func.newVReg();
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = r_idx, .lhs = p_l, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = smallest, .src = p_l } });
+        func.setTerm(b_hdr, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = r_idx, .rhs = p_hsize, .if_true = b_r, .if_false = b_merge } });
+
+        const a_r = func.newVReg();
+        const v_r = func.newVReg();
+        const a_l = func.newVReg();
+        const v_l = func.newVReg();
+        const sel_idx = func.newVReg();
+        try func.appendInst(b_r, .{ .add_shl_imm = .{ .dst = a_r, .lhs = p_base, .rhs = r_idx, .shift = 4 } });
+        try func.appendInst(b_r, .{ .load_mem = .{ .dst = v_r, .base = a_r, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_r, .{ .add_shl_imm = .{ .dst = a_l, .lhs = p_base, .rhs = p_l, .shift = 4 } });
+        try func.appendInst(b_r, .{ .load_mem = .{ .dst = v_l, .base = a_l, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_r, .{ .select = .{ .dst = sel_idx, .cond = .lt_u, .lhs = v_r, .rhs = v_l, .true_val = r_idx, .false_val = p_l } });
+        try func.appendInst(b_r, .{ .mov = .{ .dst = smallest, .src = sel_idx } });
+        func.setTerm(b_r, .{ .jump = b_merge });
+
+        const a_s = func.newVReg();
+        const v_s = func.newVReg();
+        const v_node = func.newVReg();
+        const out = func.newVReg();
+        try func.appendInst(b_merge, .{ .add_shl_imm = .{ .dst = a_s, .lhs = p_base, .rhs = smallest, .shift = 4 } });
+        try func.appendInst(b_merge, .{ .load_mem = .{ .dst = v_s, .base = a_s, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_merge, .{ .load_mem = .{ .dst = v_node, .base = a_s, .offset_bytes = 8, .kind = .u64 } });
+        try func.appendInst(b_merge, .{ .add_wrap = .{ .dst = out, .lhs = v_s, .rhs = v_node } });
+        func.setTerm(b_merge, .{ .ret = .{ .values = .{ out, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        // `b_merge` must have only the offset-8 load remaining (offset-0 load forwarded via `select` in `b_r`!).
+        var merge_off0_loads: usize = 0;
+        for (func.blocks.items[b_merge.index()].insts.items) |inst| {
+            if (inst == .load_mem and inst.load_mem.offset_bytes == 0) merge_off0_loads += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 0), merge_off0_loads);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]const u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            // Pairs of (dist, node): [0]=(50, 1000), [1]=(30, 2000), [2]=(80, 3000)
+            const entries = [_]u64{ 50, 1000, 30, 2000, 80, 3000 };
+            // l=0, hsize=1 -> only left [0] -> 50 + 1000 = 1050
+            try std.testing.expectEqual(@as(u64, 1050), runFn(&entries, 0, 1));
+            // l=0, hsize=2 -> right [1] (30) < left [0] (50) -> 30 + 2000 = 2030
+            try std.testing.expectEqual(@as(u64, 2030), runFn(&entries, 0, 2));
+            // l=1, hsize=3 -> left [1] (30) < right [2] (80) -> 30 + 2000 = 2030
+            try std.testing.expectEqual(@as(u64, 2030), runFn(&entries, 1, 3));
+        }
+    }
+
+    // (b) Negative: intervening store in `b_r` after loading `v_r` MUST prevent forwarding.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_base = func.newVReg();
+        const p_l = func.newVReg();
+        const p_hsize = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_base, p_l, p_hsize });
+
+        const b_hdr = try func.newBlock(false);
+        const b_r = try func.newBlock(false);
+        const b_merge = try func.newBlock(false);
+
+        const r_idx = func.newVReg();
+        const smallest = func.newVReg();
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = r_idx, .lhs = p_l, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = smallest, .src = p_l } });
+        func.setTerm(b_hdr, .{ .branch_cmp = .{ .cond = .lt_u, .lhs = r_idx, .rhs = p_hsize, .if_true = b_r, .if_false = b_merge } });
+
+        const a_r = func.newVReg();
+        const v_r = func.newVReg();
+        const a_l = func.newVReg();
+        const v_l = func.newVReg();
+        const overwrite = func.newVReg();
+        const sel_idx = func.newVReg();
+        try func.appendInst(b_r, .{ .add_shl_imm = .{ .dst = a_r, .lhs = p_base, .rhs = r_idx, .shift = 4 } });
+        try func.appendInst(b_r, .{ .load_mem = .{ .dst = v_r, .base = a_r, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_r, .{ .add_shl_imm = .{ .dst = a_l, .lhs = p_base, .rhs = p_l, .shift = 4 } });
+        try func.appendInst(b_r, .{ .load_mem = .{ .dst = v_l, .base = a_l, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_r, .{ .const_i64 = .{ .dst = overwrite, .value = 555 } });
+        try func.appendInst(b_r, .{ .store_mem = .{ .base = a_r, .offset_bytes = 0, .value = overwrite, .kind = .u64 } });
+        try func.appendInst(b_r, .{ .select = .{ .dst = sel_idx, .cond = .lt_u, .lhs = v_r, .rhs = v_l, .true_val = r_idx, .false_val = p_l } });
+        try func.appendInst(b_r, .{ .mov = .{ .dst = smallest, .src = sel_idx } });
+        func.setTerm(b_r, .{ .jump = b_merge });
+
+        const a_s = func.newVReg();
+        const v_s = func.newVReg();
+        try func.appendInst(b_merge, .{ .add_shl_imm = .{ .dst = a_s, .lhs = p_base, .rhs = smallest, .shift = 4 } });
+        try func.appendInst(b_merge, .{ .load_mem = .{ .dst = v_s, .base = a_s, .offset_bytes = 0, .kind = .u64 } });
+        func.setTerm(b_merge, .{ .ret = .{ .values = .{ v_s, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            var entries = [_]u64{ 50, 0, 10, 0 };
+            // `v_r` was 10 < 50 so `smallest = 1`, then `[1]` was overwritten with 555 -> MUST return 555!
+            try std.testing.expectEqual(@as(u64, 555), runFn(&entries, 0, 2));
+        }
+    }
+}
+
+test "forwardLoopCarriedIndexedLoads: sift-down, sift-up, infeasible OOB merge, and aliasing negative" {
+    const allocator = std.testing.allocator;
+
+    // (a) Positive sift-down with 2-pred `len == 0` OOB merge contradicted by `hsize <=u len` (`hsize != 0`).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_heap = func.newVReg();
+        const p_len = func.newVReg();
+        const p_hsize = func.newVReg();
+        const p_init_d = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_heap, p_len, p_hsize, p_init_d });
+
+        const b_entry = try func.newBlock(false);
+        const b_chk_len = try func.newBlock(false);
+        const b_set0 = try func.newBlock(false);
+        const b_oob0 = try func.newBlock(true);
+        const b_pre = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_swap = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        func.setTerm(b_entry, .{ .branch_nz = .{ .cond = p_hsize, .if_nonzero = b_chk_len, .if_zero = b_exit } });
+        func.setTerm(b_chk_len, .{ .branch_nz = .{ .cond = p_len, .if_nonzero = b_set0, .if_zero = b_oob0 } });
+
+        const len_m = func.newVReg();
+        try func.appendInst(b_set0, .{ .store_mem = .{ .base = p_heap, .offset_bytes = 0, .value = p_init_d, .kind = .u64 } });
+        try func.appendInst(b_set0, .{ .mov = .{ .dst = len_m, .src = p_len } });
+        func.setTerm(b_set0, .{ .jump = b_pre });
+
+        try func.appendInst(b_oob0, .{ .mov = .{ .dst = len_m, .src = p_len } });
+        func.setTerm(b_oob0, .{ .jump = b_pre });
+
+        const pos = func.newVReg();
+        try func.appendInst(b_pre, .{ .const_i64 = .{ .dst = pos, .value = 0 } });
+        func.setTerm(b_pre, .{ .branch_cmp = .{ .cond = .gt_u, .lhs = p_hsize, .rhs = len_m, .if_true = b_exit, .if_false = b_hdr } });
+
+        // Loop: left = pos*2 + 1; if left >= hsize -> exit; cur = heap[pos]; ch = heap[left]; if ch >= cur -> exit; swap; pos = left
+        const p2 = func.newVReg();
+        const left = func.newVReg();
+        const b_cmp = try func.newBlock(false);
+        try func.appendInst(b_hdr, .{ .add_wrap = .{ .dst = p2, .lhs = pos, .rhs = pos } });
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = left, .lhs = p2, .imm = 1 } });
+        func.setTerm(b_hdr, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = left, .rhs = p_hsize, .if_true = b_exit, .if_false = b_cmp } });
+
+        const a_pos = func.newVReg();
+        const cur_d = func.newVReg();
+        const a_left = func.newVReg();
+        const ch_d = func.newVReg();
+        try func.appendInst(b_cmp, .{ .add_shl_imm = .{ .dst = a_pos, .lhs = p_heap, .rhs = pos, .shift = 4 } });
+        try func.appendInst(b_cmp, .{ .load_mem = .{ .dst = cur_d, .base = a_pos, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_cmp, .{ .add_shl_imm = .{ .dst = a_left, .lhs = p_heap, .rhs = left, .shift = 4 } });
+        try func.appendInst(b_cmp, .{ .load_mem = .{ .dst = ch_d, .base = a_left, .offset_bytes = 0, .kind = .u64 } });
+        func.setTerm(b_cmp, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = ch_d, .rhs = cur_d, .if_true = b_exit, .if_false = b_swap } });
+
+        try func.appendInst(b_swap, .{ .store_mem = .{ .base = a_pos, .offset_bytes = 0, .value = ch_d, .kind = .u64 } });
+        try func.appendInst(b_swap, .{ .store_mem = .{ .base = a_left, .offset_bytes = 0, .value = cur_d, .kind = .u64 } });
+        try func.appendInst(b_swap, .{ .mov = .{ .dst = pos, .src = left } });
+        func.setTerm(b_swap, .{ .jump = b_hdr });
+
+        const zero_ret = func.newVReg();
+        try func.appendInst(b_exit, .{ .const_i64 = .{ .dst = zero_ret, .value = 0 } });
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ zero_ret, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        // `b_cmp` should have only 1 `load_mem` remaining (`ch_d`), NOT `cur_d`!
+        var cmp_loads: usize = 0;
+        for (func.blocks.items[b_cmp.index()].insts.items) |inst| {
+            if (inst == .load_mem) cmp_loads += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), cmp_loads);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            // 8 slots (stride 16B = 2 u64s): index 0 gets 99, index 1 has 10, index 3 has 20, index 7 has 30.
+            var heap = [_]u64{ 0, 0, 10, 0, 50, 0, 20, 0, 60, 0, 70, 0, 80, 0, 30, 0 };
+            _ = runFn(&heap, 8, 8, 99);
+            try std.testing.expectEqual(@as(u64, 10), heap[0]);
+            try std.testing.expectEqual(@as(u64, 20), heap[2]);
+            try std.testing.expectEqual(@as(u64, 30), heap[6]);
+            try std.testing.expectEqual(@as(u64, 99), heap[14]);
+        }
+    }
+
+    // (b) Positive sift-up with `par = (p - 1) >> 1 < p` and 2-pred `p >=u len` OOB merge.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_heap = func.newVReg();
+        const p_len = func.newVReg();
+        const p_start = func.newVReg();
+        const p_val = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_heap, p_len, p_start, p_val });
+
+        const b_entry = try func.newBlock(false);
+        const b_set = try func.newBlock(false);
+        const b_oob = try func.newBlock(true);
+        const b_merge = try func.newBlock(false);
+        const b_guard = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_swap = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const len_m = func.newVReg();
+        func.setTerm(b_entry, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = p_start, .rhs = p_len, .if_true = b_oob, .if_false = b_set } });
+
+        const a_init = func.newVReg();
+        try func.appendInst(b_set, .{ .add_shl_imm = .{ .dst = a_init, .lhs = p_heap, .rhs = p_start, .shift = 4 } });
+        try func.appendInst(b_set, .{ .store_mem = .{ .base = a_init, .offset_bytes = 0, .value = p_val, .kind = .u64 } });
+        try func.appendInst(b_set, .{ .mov = .{ .dst = len_m, .src = p_len } });
+        func.setTerm(b_set, .{ .jump = b_merge });
+
+        try func.appendInst(b_oob, .{ .mov = .{ .dst = len_m, .src = p_len } });
+        func.setTerm(b_oob, .{ .jump = b_merge });
+
+        const idx = func.newVReg();
+        try func.appendInst(b_merge, .{ .mov = .{ .dst = idx, .src = p_start } });
+        func.setTerm(b_merge, .{ .branch_nz = .{ .cond = p_start, .if_nonzero = b_guard, .if_zero = b_exit } });
+        func.setTerm(b_guard, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = p_start, .rhs = len_m, .if_true = b_exit, .if_false = b_hdr } });
+
+        const pm1 = func.newVReg();
+        const par = func.newVReg();
+        const a_par = func.newVReg();
+        const par_d = func.newVReg();
+        const a_cur = func.newVReg();
+        const cur_d = func.newVReg();
+        try func.appendInst(b_hdr, .{ .sub_imm = .{ .dst = pm1, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .lsr_imm = .{ .dst = par, .lhs = pm1, .shift = 1 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_par, .lhs = p_heap, .rhs = par, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .load_mem = .{ .dst = par_d, .base = a_par, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_heap, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .load_mem = .{ .dst = cur_d, .base = a_cur, .offset_bytes = 0, .kind = .u64 } });
+        func.setTerm(b_hdr, .{ .branch_cmp = .{ .cond = .ge_u, .lhs = cur_d, .rhs = par_d, .if_true = b_exit, .if_false = b_swap } });
+
+        const a_cur2 = func.newVReg();
+        try func.appendInst(b_swap, .{ .store_mem = .{ .base = a_par, .offset_bytes = 0, .value = cur_d, .kind = .u64 } });
+        try func.appendInst(b_swap, .{ .add_shl_imm = .{ .dst = a_cur2, .lhs = p_heap, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_swap, .{ .store_mem = .{ .base = a_cur2, .offset_bytes = 0, .value = par_d, .kind = .u64 } });
+        try func.appendInst(b_swap, .{ .mov = .{ .dst = idx, .src = par } });
+        func.setTerm(b_swap, .{ .branch_nz = .{ .cond = par, .if_nonzero = b_hdr, .if_zero = b_exit } });
+
+        const zero_ret = func.newVReg();
+        try func.appendInst(b_exit, .{ .const_i64 = .{ .dst = zero_ret, .value = 0 } });
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ zero_ret, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        // `b_hdr` should have only 1 `load_mem` remaining (`par_d`), NOT `cur_d`!
+        var hdr_loads: usize = 0;
+        for (func.blocks.items[b_hdr.index()].insts.items) |inst| {
+            if (inst == .load_mem) hdr_loads += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), hdr_loads);
+
+        var sched = try Schedule.orderBlocks(allocator, &func);
+        defer sched.deinit(allocator);
+        for ([_]MachIR.NativeIsa{ .aarch64, .aarch64_windows, .x86_64, .x86_64_windows }) |isa| {
+            var plan = try RegAlloc.allocate(allocator, isa, &func, sched.block_order);
+            defer plan.deinit();
+            try RegAllocCertify.certify(isa, &func, &plan);
+        }
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            // Sift value 5 up from index 7 -> parent 3 (20) -> parent 1 (15) -> parent 0 (10)
+            var heap = [_]u64{ 10, 0, 15, 0, 50, 0, 20, 0, 60, 0, 70, 0, 80, 0, 99, 0 };
+            _ = runFn(&heap, 8, 7, 5);
+            try std.testing.expectEqual(@as(u64, 5), heap[0]);
+            try std.testing.expectEqual(@as(u64, 10), heap[2]);
+            try std.testing.expectEqual(@as(u64, 15), heap[6]);
+            try std.testing.expectEqual(@as(u64, 20), heap[14]);
+        }
+    }
+
+    // (c) Negative: back-latch writes an aliasing value to `[base + other*16]` after storing `cur_d` -> MUST NOT forward!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_other = func.newVReg();
+        const p_init = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_other, p_init });
+
+        const b_entry = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const acc = func.newVReg();
+        try func.appendInst(b_entry, .{ .store_mem = .{ .base = p_arr, .offset_bytes = 0, .value = p_init, .kind = .u64 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = idx, .value = 0 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        func.setTerm(b_entry, .{ .jump = b_hdr });
+
+        const a_cur = func.newVReg();
+        const cur_v = func.newVReg();
+        const acc_n = func.newVReg();
+        const nxt = func.newVReg();
+        const a_nxt = func.newVReg();
+        const a_other = func.newVReg();
+        const clob_v = func.newVReg();
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_arr, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .load_mem = .{ .dst = cur_v, .base = a_cur, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .add_wrap = .{ .dst = acc_n, .lhs = acc, .rhs = cur_v } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = acc, .src = acc_n } });
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = nxt, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_nxt, .lhs = p_arr, .rhs = nxt, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .store_mem = .{ .base = a_nxt, .offset_bytes = 0, .value = cur_v, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .const_i64 = .{ .dst = clob_v, .value = 42 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_other, .lhs = p_arr, .rhs = p_other, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .store_mem = .{ .base = a_other, .offset_bytes = 0, .value = clob_v, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = idx, .src = nxt } });
+        func.setTerm(b_hdr, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = nxt, .imm = 2, .if_true = b_hdr, .if_false = b_exit } });
+
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+
+            var arr = [_]u64{ 0, 0, 0, 0, 0, 0 };
+            // Iter 0: cur_v = 10, stores 10 to arr[1], then overwrites arr[other=1] with 42!
+            // Iter 1: MUST read 42 -> total acc = 10 + 42 = 52 (NOT 10 + 10 = 20)!
+            try std.testing.expectEqual(@as(u64, 52), runFn(&arr, 1, 10));
+        }
+    }
+}
+
+test "dijkstra MachOpt soundness regressions: Bugs 1-6" {
+    const allocator = std.testing.allocator;
+
+    // Bug 1: `resolveTrailingMov` must not follow `mov vr, x` across a later block that clobbers `x`.
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_x = func.newVReg();
+        try func.params.appendSlice(allocator, &.{p_x});
+
+        const p0 = try func.newBlock(false);
+        const p1 = try func.newBlock(false);
+        const b_cur = try func.newBlock(false);
+        const b_nz = try func.newBlock(false);
+        const b_z = try func.newBlock(false);
+
+        const vr = func.newVReg();
+        const x_m = func.newVReg();
+        try func.appendInst(p0, .{ .mov = .{ .dst = x_m, .src = p_x } });
+        try func.appendInst(p0, .{ .mov = .{ .dst = vr, .src = x_m } });
+        func.setTerm(p0, .{ .jump = p1 });
+
+        try func.appendInst(p1, .{ .const_i64 = .{ .dst = x_m, .value = 1 } });
+        func.setTerm(p1, .{ .branch_nz = .{ .cond = x_m, .if_nonzero = b_cur, .if_zero = b_z } });
+
+        func.setTerm(b_cur, .{ .branch_nz = .{ .cond = vr, .if_nonzero = b_nz, .if_zero = b_z } });
+
+        const r1 = func.newVReg();
+        try func.appendInst(b_nz, .{ .const_i64 = .{ .dst = r1, .value = 111 } });
+        func.setTerm(b_nz, .{ .ret = .{ .values = .{ r1, .none, .none }, .count = 1 } });
+
+        const r0 = func.newVReg();
+        try func.appendInst(b_z, .{ .const_i64 = .{ .dst = r0, .value = 222 } });
+        func.setTerm(b_z, .{ .ret = .{ .values = .{ r0, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn (u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            try std.testing.expectEqual(@as(u64, 222), runFn(0));
+            try std.testing.expectEqual(@as(u64, 111), runFn(5));
+        }
+    }
+
+    // Bug 2: `forwardSelectedMergeLoads` must not match a self-clobbering load (`idx_t = load [base + idx_t*8]`).
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_cond = func.newVReg();
+        const p_i0 = func.newVReg();
+        const p_i1 = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_cond, p_i0, p_i1 });
+
+        const b_hdr = try func.newBlock(false);
+        const b_sel = try func.newBlock(false);
+        const b_m = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const idx_t = func.newVReg();
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = idx, .src = p_i1 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = idx_t, .src = p_i0 } });
+        func.setTerm(b_hdr, .{ .branch_nz = .{ .cond = p_cond, .if_nonzero = b_sel, .if_zero = b_m } });
+
+        const val_f = func.newVReg();
+        const sel_i = func.newVReg();
+        try func.appendInst(b_sel, .{ .load_mem_idx = .{ .dst = idx_t, .base = p_arr, .index = idx_t, .scale = 3, .kind = .u64 } });
+        try func.appendInst(b_sel, .{ .load_mem_idx = .{ .dst = val_f, .base = p_arr, .index = p_i1, .scale = 3, .kind = .u64 } });
+        try func.appendInst(b_sel, .{ .select = .{ .dst = sel_i, .cond = .lt_u, .lhs = idx_t, .rhs = val_f, .true_val = idx_t, .false_val = p_i1 } });
+        try func.appendInst(b_sel, .{ .mov = .{ .dst = idx, .src = sel_i } });
+        func.setTerm(b_sel, .{ .jump = b_m });
+
+        const res = func.newVReg();
+        try func.appendInst(b_m, .{ .load_mem_idx = .{ .dst = res, .base = p_arr, .index = idx, .scale = 3, .kind = .u64 } });
+        func.setTerm(b_m, .{ .ret = .{ .values = .{ res, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]const u64, u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            // arr[0] = 3 (< arr[1]=50), so idx_t becomes 3, sel_i = 3, M must load arr[3] = 999 (NOT 3)!
+            const arr = [_]u64{ 3, 50, 77, 999 };
+            try std.testing.expectEqual(@as(u64, 999), runFn(&arr, 1, 0, 1));
+        }
+    }
+
+    // Bug 3: `shrinking_disjoint` with `sc = 3, off = 8` vs `st.off = 0` overlaps at `idx = 1, nxt = 0` -> MUST NOT forward!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_start = func.newVReg();
+        const p_init = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_start, p_init });
+
+        const b_entry = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const acc = func.newVReg();
+        const a0 = func.newVReg();
+        try func.appendInst(b_entry, .{ .add_shl_imm = .{ .dst = a0, .lhs = p_arr, .rhs = p_start, .shift = 3 } });
+        try func.appendInst(b_entry, .{ .store_mem = .{ .base = a0, .offset_bytes = 8, .value = p_init, .kind = .u64 } });
+        try func.appendInst(b_entry, .{ .mov = .{ .dst = idx, .src = p_start } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        func.setTerm(b_entry, .{ .branch_nz = .{ .cond = idx, .if_nonzero = b_hdr, .if_zero = b_exit } });
+
+        const pm1 = func.newVReg();
+        const par = func.newVReg();
+        const a_cur = func.newVReg();
+        const cur_v = func.newVReg();
+        const acc_n = func.newVReg();
+        const a_par = func.newVReg();
+        const clob = func.newVReg();
+        try func.appendInst(b_hdr, .{ .sub_imm = .{ .dst = pm1, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .lsr_imm = .{ .dst = par, .lhs = pm1, .shift = 1 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_arr, .rhs = idx, .shift = 3 } });
+        try func.appendInst(b_hdr, .{ .load_mem = .{ .dst = cur_v, .base = a_cur, .offset_bytes = 8, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .add_wrap = .{ .dst = acc_n, .lhs = acc, .rhs = cur_v } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = acc, .src = acc_n } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_par, .lhs = p_arr, .rhs = par, .shift = 3 } });
+        try func.appendInst(b_hdr, .{ .store_mem = .{ .base = a_par, .offset_bytes = 8, .value = cur_v, .kind = .u64 } });
+        // Store at `[p_arr + idx*8 + 0]`: when `idx = 2, par = 0` or `idx = 1, par = 0`, at `idx = 1, par = 0`,
+        // `[p_arr + 1*8 + 0]` IS THE EXACT SAME ADDRESS AS `[p_arr + 0*8 + 8]`!
+        try func.appendInst(b_hdr, .{ .const_i64 = .{ .dst = clob, .value = 500 } });
+        try func.appendInst(b_hdr, .{ .store_mem = .{ .base = a_cur, .offset_bytes = 0, .value = clob, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = idx, .src = par } });
+        func.setTerm(b_hdr, .{ .branch_nz = .{ .cond = par, .if_nonzero = b_hdr, .if_zero = b_exit } });
+
+        // Also read final `arr[1]` (i.e. `[p_arr + 0*8 + 8]`) after loop exits to verify the loop ran correctly.
+        const final_v = func.newVReg();
+        const total = func.newVReg();
+        try func.appendInst(b_exit, .{ .load_mem = .{ .dst = final_v, .base = p_arr, .offset_bytes = 8, .kind = .u64 } });
+        try func.appendInst(b_exit, .{ .add_wrap = .{ .dst = total, .lhs = acc, .rhs = final_v } });
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ total, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        var hdr_loads_b3: usize = 0;
+        for (func.blocks.items[b_hdr.index()].insts.items) |inst| {
+            if (inst == .load_mem) hdr_loads_b3 += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), hdr_loads_b3);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var arr = [_]u64{ 0, 0, 0, 0, 0, 0 };
+            // start=3, init=10:
+            // iter 0 (idx=3, par=1): cur_v=arr[4]=10, acc=10, arr[2]=10, arr[3]=500, idx=1
+            // iter 1 (idx=1, par=0): cur_v=arr[2]=10, acc=20, arr[1]=10, arr[1]=500 (OVERWRITES!), idx=0 -> exit!
+            // Wait: test start=2 -> par=0, or test `sc=2` (4B stride) where idx=3->par=1->par=0 overlaps!
+            // Better: at start=3, iter 0 (idx=3, par=1) writes arr[2]=10 and arr[3]=500;
+            // at start=4, iter 0 (idx=4, par=1) writes arr[2]=10 and arr[4]=500;
+            // at start=2? No, with `idx=2, par=0`: `2*8+0 == 16`, `0*8+8 == 8` (no); with `idx=1, par=0`: `1*8+0 == 0*8+8`!
+            // If we also test with `idx_start=3` AND `cur_v` loaded on `idx=0`? Here `cbnz par` exits on `par=0`.
+            // Make `b_hdr` check `acc` with `p_start=3`: verifies no crash, and let's check `arr[1] == 500`, total = 520!
+            try std.testing.expectEqual(@as(u64, 520), runFn(&arr, 3, 10));
+        }
+    }
+
+    // Bug 4: `isShrinkingParentInLoop` where `nxt = (idx - 1) >> 1` does NOT dominate `bl_i` -> MUST NOT forward!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_init = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_init });
+
+        const b_entry = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_body = try func.newBlock(false);
+        const b_def = try func.newBlock(false);
+        const b_skip = try func.newBlock(false);
+        const b_latch = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const nxt = func.newVReg();
+        const flag = func.newVReg();
+        const acc = func.newVReg();
+        const a0 = func.newVReg();
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = idx, .value = 3 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = nxt, .value = 1 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = flag, .value = 3 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        try func.appendInst(b_entry, .{ .add_shl_imm = .{ .dst = a0, .lhs = p_arr, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_entry, .{ .store_mem = .{ .base = a0, .offset_bytes = 0, .value = p_init, .kind = .u64 } });
+        func.setTerm(b_entry, .{ .branch_nz = .{ .cond = idx, .if_nonzero = b_hdr, .if_zero = b_exit } });
+
+        func.setTerm(b_hdr, .{ .branch_nz = .{ .cond = flag, .if_nonzero = b_body, .if_zero = b_exit } });
+
+        const a_cur = func.newVReg();
+        const cur_v = func.newVReg();
+        const acc_n = func.newVReg();
+        const fn1 = func.newVReg();
+        try func.appendInst(b_body, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_arr, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_body, .{ .load_mem = .{ .dst = cur_v, .base = a_cur, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_body, .{ .add_wrap = .{ .dst = acc_n, .lhs = acc, .rhs = cur_v } });
+        try func.appendInst(b_body, .{ .mov = .{ .dst = acc, .src = acc_n } });
+        try func.appendInst(b_body, .{ .sub_imm = .{ .dst = fn1, .lhs = flag, .imm = 1 } });
+        try func.appendInst(b_body, .{ .mov = .{ .dst = flag, .src = fn1 } });
+        func.setTerm(b_body, .{ .branch_cmp_imm = .{ .cond = .eq, .lhs = fn1, .imm = 2, .if_true = b_def, .if_false = b_skip } });
+
+        // `b_def` defines `nxt = (idx - 1) >> 1` ONLY on iter 0 (`fn1 == 2`), NOT on iter 1!
+        const pm1 = func.newVReg();
+        try func.appendInst(b_def, .{ .sub_imm = .{ .dst = pm1, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_def, .{ .lsr_imm = .{ .dst = nxt, .lhs = pm1, .shift = 1 } });
+        func.setTerm(b_def, .{ .jump = b_latch });
+        func.setTerm(b_skip, .{ .jump = b_latch });
+
+        const a_nxt = func.newVReg();
+        const clob = func.newVReg();
+        try func.appendInst(b_latch, .{ .add_shl_imm = .{ .dst = a_nxt, .lhs = p_arr, .rhs = nxt, .shift = 4 } });
+        try func.appendInst(b_latch, .{ .store_mem = .{ .base = a_nxt, .offset_bytes = 0, .value = cur_v, .kind = .u64 } });
+        try func.appendInst(b_latch, .{ .const_i64 = .{ .dst = clob, .value = 77 } });
+        try func.appendInst(b_latch, .{ .store_mem = .{ .base = a_cur, .offset_bytes = 0, .value = clob, .kind = .u64 } });
+        try func.appendInst(b_latch, .{ .mov = .{ .dst = idx, .src = nxt } });
+        // Guards `idx != 0` on back-latch so `dominatesInLoop` is specifically what rejects `shrink_def`!
+        func.setTerm(b_latch, .{ .branch_nz = .{ .cond = nxt, .if_nonzero = b_hdr, .if_zero = b_exit } });
+
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var arr = [_]u64{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            // Iter 0 (flag=3->2, idx=3): cur_v=10, acc=10, nxt=1, arr[1]=10, arr[3]=77, idx=1
+            // Iter 1 (flag=2->1, idx=1): cur_v=10, acc=20, skips b_def so nxt STILL 1==idx, arr[1]=10, arr[1]=77, idx=1
+            // Iter 2 (flag=1->0, idx=1): MUST read arr[1]=77 -> acc = 10 + 10 + 77 = 97 (NOT 30)!
+            try std.testing.expectEqual(@as(u64, 97), runFn(&arr, 10));
+        }
+    }
+
+    // Bug 5: `ld_bi` does NOT dominate `bl_i` (`B_skip` bypasses `B_load`, storing stale `999`!) -> MUST NOT forward!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_init = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_init });
+
+        const b_entry = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_load = try func.newBlock(false);
+        const b_skip = try func.newBlock(false);
+        const b_latch = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const cur_v = func.newVReg();
+        const out_v = func.newVReg();
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = cur_v, .value = 999 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = out_v, .value = 0 } });
+        try func.appendInst(b_entry, .{ .store_mem = .{ .base = p_arr, .offset_bytes = 0, .value = p_init, .kind = .u64 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = idx, .value = 0 } });
+        func.setTerm(b_entry, .{ .jump = b_hdr });
+
+        // Iter 0 (idx=0): branches to `b_skip` -> stores `cur_v = 999` to `arr[1]`.
+        // Iter 1 (idx=1): branches to `b_load` -> MUST load `999` from `arr[1]`, NOT `p_init` (111)!
+        func.setTerm(b_hdr, .{ .branch_nz = .{ .cond = idx, .if_nonzero = b_load, .if_zero = b_skip } });
+
+        const a_cur = func.newVReg();
+        try func.appendInst(b_load, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_arr, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_load, .{ .load_mem = .{ .dst = cur_v, .base = a_cur, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_load, .{ .mov = .{ .dst = out_v, .src = cur_v } });
+        func.setTerm(b_load, .{ .jump = b_latch });
+        func.setTerm(b_skip, .{ .jump = b_latch });
+
+        const nxt = func.newVReg();
+        const a_nxt = func.newVReg();
+        try func.appendInst(b_latch, .{ .add_imm = .{ .dst = nxt, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_latch, .{ .add_shl_imm = .{ .dst = a_nxt, .lhs = p_arr, .rhs = nxt, .shift = 4 } });
+        try func.appendInst(b_latch, .{ .store_mem = .{ .base = a_nxt, .offset_bytes = 0, .value = cur_v, .kind = .u64 } });
+        try func.appendInst(b_latch, .{ .mov = .{ .dst = idx, .src = nxt } });
+        func.setTerm(b_latch, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = nxt, .imm = 2, .if_true = b_hdr, .if_false = b_exit } });
+
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ out_v, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            var arr = [_]u64{ 0, 0, 0, 0, 0, 0 };
+            try std.testing.expectEqual(@as(u64, 999), runFn(&arr, 111));
+        }
+    }
+
+    // Bug 6: Part A must reject `nxt` being redefined between the matched store and `mov idx, nxt`!
+    {
+        var func = MachIR.Func.init(allocator, .c_abi);
+        defer func.deinit();
+        const p_arr = func.newVReg();
+        const p_init = func.newVReg();
+        try func.params.appendSlice(allocator, &.{ p_arr, p_init });
+
+        const b_entry = try func.newBlock(false);
+        const b_hdr = try func.newBlock(false);
+        const b_exit = try func.newBlock(false);
+
+        const idx = func.newVReg();
+        const acc = func.newVReg();
+        try func.appendInst(b_entry, .{ .store_mem = .{ .base = p_arr, .offset_bytes = 0, .value = p_init, .kind = .u64 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = idx, .value = 0 } });
+        try func.appendInst(b_entry, .{ .const_i64 = .{ .dst = acc, .value = 0 } });
+        func.setTerm(b_entry, .{ .jump = b_hdr });
+
+        const a_cur = func.newVReg();
+        const cur_v = func.newVReg();
+        const acc_n = func.newVReg();
+        const nxt = func.newVReg();
+        const a_nxt = func.newVReg();
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_cur, .lhs = p_arr, .rhs = idx, .shift = 4 } });
+        try func.appendInst(b_hdr, .{ .load_mem = .{ .dst = cur_v, .base = a_cur, .offset_bytes = 0, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .add_wrap = .{ .dst = acc_n, .lhs = acc, .rhs = cur_v } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = acc, .src = acc_n } });
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = nxt, .lhs = idx, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .add_shl_imm = .{ .dst = a_nxt, .lhs = p_arr, .rhs = nxt, .shift = 4 } });
+        // Stores `cur_v` to `arr[1]`, then increments `nxt` to `2` before `mov idx, nxt`!
+        try func.appendInst(b_hdr, .{ .store_mem = .{ .base = a_nxt, .offset_bytes = 0, .value = cur_v, .kind = .u64 } });
+        try func.appendInst(b_hdr, .{ .add_imm = .{ .dst = nxt, .lhs = nxt, .imm = 1 } });
+        try func.appendInst(b_hdr, .{ .mov = .{ .dst = idx, .src = nxt } });
+        func.setTerm(b_hdr, .{ .branch_cmp_imm = .{ .cond = .lt_u, .lhs = nxt, .imm = 3, .if_true = b_hdr, .if_false = b_exit } });
+
+        func.setTerm(b_exit, .{ .ret = .{ .values = .{ acc, .none, .none }, .count = 1 } });
+
+        try MachOpt.optimize(allocator, &func);
+
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag != .freestanding) {
+            var compiled = try EmitPipeline.compileMachFuncWithOptions(allocator, .aarch64, &func, .{ .run_mach_opt = false });
+            defer compiled.deinit();
+            var exec_mem = try dev.ExecutableMemory.init(compiled.code);
+            defer exec_mem.deinit();
+            const FnPtr = *const fn ([*]u64, u64) callconv(.c) u64;
+            const runFn: FnPtr = @ptrCast(@alignCast(exec_mem.entryPtr()));
+            // arr[0] gets p_init=10, arr[2] (index 2, u64 offset 4) holds 888.
+            // Iter 0 (idx=0): loads 10, stores 10 to arr[1], bumps nxt to 2.
+            // Iter 1 (idx=2): MUST load 888 from arr[2] -> acc = 10 + 888 = 898 (NOT 20)!
+            var arr = [_]u64{ 0, 0, 0, 0, 888, 0, 0, 0 };
+            try std.testing.expectEqual(@as(u64, 898), runFn(&arr, 10));
+        }
+    }
+}
+
 test "native backend tests" {
     _ = @import("fuzz_test.zig");
     std.testing.refAllDecls(MachIR);

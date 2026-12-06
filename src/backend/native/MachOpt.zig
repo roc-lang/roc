@@ -226,6 +226,21 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     }
     try hoistLoopBoundsChecks(allocator, func);
     try eliminateDominatedBoundsChecks(allocator, func);
+    try canonicalizeTrapBranchesAndMerge(allocator, func);
+    {
+        const vc_hb: usize = func.vreg_count;
+        const dc_hb = try allocator.alloc(u32, vc_hb);
+        defer allocator.free(dc_hb);
+        const cv_hb = try allocator.alloc(?i64, vc_hb);
+        defer allocator.free(cv_hb);
+        const cs_hb = try allocator.alloc(?MachIR.VReg, vc_hb);
+        defer allocator.free(cs_hb);
+        try analyzeSingleDefs(allocator, func, dc_hb, cv_hb, cs_hb);
+        if (eliminateLocalCse(func, dc_hb)) {
+            try analyzeSingleDefs(allocator, func, dc_hb, cv_hb, cs_hb);
+            try foldAndPropagate(allocator, func, dc_hb, cv_hb, cs_hb);
+        }
+    }
     try hoistLoopBoundsChecks(allocator, func);
     try hoistLoopDivZeroChecks(allocator, func);
     try canonicalizeTrapBranchesAndMerge(allocator, func);
@@ -306,6 +321,7 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     }
     try eliminateDeadPureInsts(allocator, func);
     try pruneUnreachableBlocks(allocator, func);
+    try foldKnownStackAddrAccesses(allocator, func);
     if (try promoteNonEscapingStackSlots(allocator, func)) {
         try forwardAndCleanStackSlots(allocator, func);
         for (0..2) |_| {
@@ -334,6 +350,8 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
         try eliminateDeadPureInsts(allocator, func);
     }
     try canonicalizeTrapBranchesAndMerge(allocator, func);
+    try duplicateTinyLoopLatches(allocator, func);
+    threadJumps(func);
     try hoistLoopInvariants(allocator, func);
     try strengthReduceStride24Loops(allocator, func);
     try eliminateAddShlCse(allocator, func);
@@ -353,6 +371,10 @@ pub fn optimize(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
     try hoistLoopInvariants(allocator, func);
     try coalesceDeadTempMoves(allocator, func);
     try eliminateRedundantMergeLoads(allocator, func);
+    try forwardSelectedMergeLoads(allocator, func);
+    try forwardLoopCarriedIndexedLoads(allocator, func);
+    try propagateLocalCopies(allocator, func);
+    try eliminateDeadPureInsts(allocator, func);
     try sinkLoadsIntoUniqueSucc(allocator, func);
     try tailDuplicateJumpTableHeaders(allocator, func);
     try propagateLocalCopies(allocator, func);
@@ -3843,7 +3865,8 @@ fn ifConvertDiamonds(
         }
 
         // Z3 #305: Common-tail 1-arm conditional `+1` (`t_blk = [uadd_trap_imm(d, d, 1), tail...]` vs
-        // `f_blk = [tail...]` with identical terminators, e.g. `sieve_2m` counting loop after latch dup!).
+        // `f_blk = [tail...]`) OR conditional `+val` (`uadd_trap(d, d, val)` / `add_wrap(d, d, val)`,
+        // exact because `uadd_trap(d, 0)` never traps and returns `d` — e.g. `dijkstra_512` `sum` loop!).
         if (ci.t_blk.index() < n and ci.f_blk.index() < n and
             pred_counts[ci.t_blk.index()] == 1 and pred_counts[ci.f_blk.index()] == 1)
         {
@@ -3851,48 +3874,95 @@ fn ifConvertDiamonds(
             const fb_blk = &func.blocks.items[ci.f_blk.index()];
             if (std.meta.eql(tb_blk.term, fb_blk.term)) {
                 const matchHeadInc = struct {
-                    fn check(longer: *const MachIR.Block, shorter: *const MachIR.Block) ?struct { dst: MachIR.VReg, trap_block: ?MachIR.BlockId } {
+                    fn check(f: *const MachIR.Func, longer: *const MachIR.Block, shorter: *const MachIR.Block) ?struct { dst: MachIR.VReg, val_vr: ?MachIR.VReg, trap_block: ?MachIR.BlockId } {
                         if (longer.insts.items.len != shorter.insts.items.len + 1) return null;
                         for (longer.insts.items[1..], shorter.insts.items) |la, sa| {
                             if (!std.meta.eql(la, sa)) return null;
                         }
                         const first = longer.insts.items[0];
                         if (first == .uadd_trap_imm and first.uadd_trap_imm.dst == first.uadd_trap_imm.lhs and first.uadd_trap_imm.imm == 1) {
-                            return .{ .dst = first.uadd_trap_imm.dst, .trap_block = first.uadd_trap_imm.trap_block };
+                            return .{ .dst = first.uadd_trap_imm.dst, .val_vr = null, .trap_block = first.uadd_trap_imm.trap_block };
                         }
                         if (first == .add_imm and first.add_imm.dst == first.add_imm.lhs and first.add_imm.imm == 1) {
-                            return .{ .dst = first.add_imm.dst, .trap_block = null };
+                            return .{ .dst = first.add_imm.dst, .val_vr = null, .trap_block = null };
+                        }
+                        if (first == .uadd_trap) {
+                            const u = first.uadd_trap;
+                            if (u.lhs == u.dst and u.rhs != u.dst and f.vregClass(u.dst) == .gpr and f.vregClass(u.rhs) == .gpr) {
+                                return .{ .dst = u.dst, .val_vr = u.rhs, .trap_block = u.trap_block };
+                            }
+                            if (u.rhs == u.dst and u.lhs != u.dst and f.vregClass(u.dst) == .gpr and f.vregClass(u.lhs) == .gpr) {
+                                return .{ .dst = u.dst, .val_vr = u.lhs, .trap_block = u.trap_block };
+                            }
+                        }
+                        if (first == .add_wrap) {
+                            const a = first.add_wrap;
+                            if (a.lhs == a.dst and a.rhs != a.dst and f.vregClass(a.dst) == .gpr and f.vregClass(a.rhs) == .gpr) {
+                                return .{ .dst = a.dst, .val_vr = a.rhs, .trap_block = null };
+                            }
+                            if (a.rhs == a.dst and a.lhs != a.dst and f.vregClass(a.dst) == .gpr and f.vregClass(a.lhs) == .gpr) {
+                                return .{ .dst = a.dst, .val_vr = a.lhs, .trap_block = null };
+                            }
                         }
                         return null;
                     }
                 }.check;
-                if (matchHeadInc(tb_blk, fb_blk)) |inc_info| {
-                    const inc_vr = func.newVReg();
-                    if (ci.rhs) |rhs| {
-                        try blk.insts.append(func.allocator, .{ .cmp = .{ .dst = inc_vr, .cond = ci.cond, .lhs = ci.lhs, .rhs = rhs } });
-                    } else {
-                        try blk.insts.append(func.allocator, .{ .cmp_imm = .{ .dst = inc_vr, .cond = ci.cond, .lhs = ci.lhs, .imm = ci.imm.? } });
+                const emitHeadInc = struct {
+                    fn emit(
+                        f: *MachIR.Func,
+                        b: *MachIR.Block,
+                        cond: MachIR.CondKind,
+                        lhs: MachIR.VReg,
+                        rhs_opt: ?MachIR.VReg,
+                        imm_opt: ?u12,
+                        dst: MachIR.VReg,
+                        val_opt: ?MachIR.VReg,
+                        trap_blk: ?MachIR.BlockId,
+                    ) Allocator.Error!void {
+                        const addend_vr = f.newVReg();
+                        if (val_opt) |val_vr| {
+                            const z_vr = f.newVReg();
+                            try b.insts.append(f.allocator, .{ .const_i64 = .{ .dst = z_vr, .value = 0 } });
+                            if (rhs_opt) |rhs| {
+                                try b.insts.append(f.allocator, .{ .select = .{
+                                    .dst = addend_vr,
+                                    .cond = cond,
+                                    .lhs = lhs,
+                                    .rhs = rhs,
+                                    .true_val = val_vr,
+                                    .false_val = z_vr,
+                                } });
+                            } else {
+                                try b.insts.append(f.allocator, .{ .select_imm = .{
+                                    .dst = addend_vr,
+                                    .cond = cond,
+                                    .lhs = lhs,
+                                    .imm = imm_opt.?,
+                                    .true_val = val_vr,
+                                    .false_val = z_vr,
+                                } });
+                            }
+                        } else {
+                            if (rhs_opt) |rhs| {
+                                try b.insts.append(f.allocator, .{ .cmp = .{ .dst = addend_vr, .cond = cond, .lhs = lhs, .rhs = rhs } });
+                            } else {
+                                try b.insts.append(f.allocator, .{ .cmp_imm = .{ .dst = addend_vr, .cond = cond, .lhs = lhs, .imm = imm_opt.? } });
+                            }
+                        }
+                        if (trap_blk) |tb| {
+                            try b.insts.append(f.allocator, .{ .uadd_trap = .{ .dst = dst, .lhs = dst, .rhs = addend_vr, .trap_block = tb } });
+                        } else {
+                            try b.insts.append(f.allocator, .{ .add_wrap = .{ .dst = dst, .lhs = dst, .rhs = addend_vr } });
+                        }
                     }
-                    if (inc_info.trap_block) |tb| {
-                        try blk.insts.append(func.allocator, .{ .uadd_trap = .{ .dst = inc_info.dst, .lhs = inc_info.dst, .rhs = inc_vr, .trap_block = tb } });
-                    } else {
-                        try blk.insts.append(func.allocator, .{ .add_wrap = .{ .dst = inc_info.dst, .lhs = inc_info.dst, .rhs = inc_vr } });
-                    }
+                }.emit;
+                if (matchHeadInc(func, tb_blk, fb_blk)) |inc_info| {
+                    try emitHeadInc(func, blk, ci.cond, ci.lhs, ci.rhs, ci.imm, inc_info.dst, inc_info.val_vr, inc_info.trap_block);
                     blk.term = .{ .jump = ci.f_blk };
                     continue;
                 }
-                if (matchHeadInc(fb_blk, tb_blk)) |inc_info| {
-                    const inc_vr = func.newVReg();
-                    if (ci.rhs) |rhs| {
-                        try blk.insts.append(func.allocator, .{ .cmp = .{ .dst = inc_vr, .cond = ci.cond.invert(), .lhs = ci.lhs, .rhs = rhs } });
-                    } else {
-                        try blk.insts.append(func.allocator, .{ .cmp_imm = .{ .dst = inc_vr, .cond = ci.cond.invert(), .lhs = ci.lhs, .imm = ci.imm.? } });
-                    }
-                    if (inc_info.trap_block) |tb| {
-                        try blk.insts.append(func.allocator, .{ .uadd_trap = .{ .dst = inc_info.dst, .lhs = inc_info.dst, .rhs = inc_vr, .trap_block = tb } });
-                    } else {
-                        try blk.insts.append(func.allocator, .{ .add_wrap = .{ .dst = inc_info.dst, .lhs = inc_info.dst, .rhs = inc_vr } });
-                    }
+                if (matchHeadInc(func, fb_blk, tb_blk)) |inc_info| {
+                    try emitHeadInc(func, blk, ci.cond.invert(), ci.lhs, ci.rhs, ci.imm, inc_info.dst, inc_info.val_vr, inc_info.trap_block);
                     blk.term = .{ .jump = ci.t_blk };
                     continue;
                 }
@@ -4791,11 +4861,30 @@ fn eliminateLocalCse(func: *MachIR.Func, def_count: []const u32) bool {
         dst: MachIR.VReg,
     };
 
-    const isSingle = struct {
-        fn ok(dc: []const u32, vr: MachIR.VReg) bool {
-            return vr != .none and vr.index() < dc.len and dc[vr.index()] == 1;
+    const isValid = struct {
+        fn ok(vr: MachIR.VReg) bool {
+            return vr != .none;
         }
     }.ok;
+    const keyUsesVReg = struct {
+        fn check(key: CseKey, vr: MachIR.VReg) bool {
+            return switch (key) {
+                .const_i64, .const_f64, .const_f32, .stack_addr => false,
+                .add_imm => |k| k.lhs == vr,
+                .sub_imm => |k| k.lhs == vr,
+                .shl_imm => |k| k.lhs == vr,
+                .lsr_imm => |k| k.lhs == vr,
+                .asr_imm => |k| k.lhs == vr,
+                .bit_and_imm => |k| k.lhs == vr,
+                .bit_or_imm => |k| k.lhs == vr,
+                .bit_xor_imm => |k| k.lhs == vr,
+                .zext => |k| k.src == vr,
+                .sext => |k| k.src == vr,
+                .bin => |k| k.a == vr or k.b == vr,
+            };
+        }
+    }.check;
+    _ = def_count;
 
     const comm = struct {
         fn pair(a: MachIR.VReg, b: MachIR.VReg) struct { a: MachIR.VReg, b: MachIR.VReg } {
@@ -4811,42 +4900,42 @@ fn eliminateLocalCse(func: *MachIR.Func, def_count: []const u32) bool {
 
         for (blk.insts.items) |*inst| {
             const maybe_info: ?struct { key: CseKey, dst: MachIR.VReg, is_fp: bool } = switch (inst.*) {
-                .const_i64 => |i| if (isSingle(def_count, i.dst)) .{ .key = .{ .const_i64 = i.value }, .dst = i.dst, .is_fp = false } else null,
-                .const_f64 => |i| if (isSingle(def_count, i.dst)) .{ .key = .{ .const_f64 = i.bits }, .dst = i.dst, .is_fp = true } else null,
-                .const_f32 => |i| if (isSingle(def_count, i.dst)) .{ .key = .{ .const_f32 = i.bits }, .dst = i.dst, .is_fp = true } else null,
-                .stack_addr => |i| if (isSingle(def_count, i.dst)) .{ .key = .{ .stack_addr = i.slot_offset }, .dst = i.dst, .is_fp = false } else null,
-                .add_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .add_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
-                .sub_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .sub_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
-                .shl_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .shl_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
-                .lsr_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .lsr_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
-                .asr_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .asr_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
-                .bit_and_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .bit_and_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
-                .bit_or_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .bit_or_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
-                .bit_xor_imm => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs)) .{ .key = .{ .bit_xor_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
-                .zext => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.src)) .{ .key = .{ .zext = .{ .src = i.src, .bits = i.from_bits } }, .dst = i.dst, .is_fp = false } else null,
-                .sext => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.src)) .{ .key = .{ .sext = .{ .src = i.src, .bits = i.from_bits } }, .dst = i.dst, .is_fp = false } else null,
-                .add_wrap => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .const_i64 => |i| if (isValid(i.dst)) .{ .key = .{ .const_i64 = i.value }, .dst = i.dst, .is_fp = false } else null,
+                .const_f64 => |i| if (isValid(i.dst)) .{ .key = .{ .const_f64 = i.bits }, .dst = i.dst, .is_fp = true } else null,
+                .const_f32 => |i| if (isValid(i.dst)) .{ .key = .{ .const_f32 = i.bits }, .dst = i.dst, .is_fp = true } else null,
+                .stack_addr => |i| if (isValid(i.dst)) .{ .key = .{ .stack_addr = i.slot_offset }, .dst = i.dst, .is_fp = false } else null,
+                .add_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .add_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
+                .sub_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .sub_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
+                .shl_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .shl_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
+                .lsr_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .lsr_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
+                .asr_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .asr_imm = .{ .lhs = i.lhs, .shift = i.shift } }, .dst = i.dst, .is_fp = false } else null,
+                .bit_and_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .bit_and_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
+                .bit_or_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .bit_or_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
+                .bit_xor_imm => |i| if (isValid(i.dst) and isValid(i.lhs)) .{ .key = .{ .bit_xor_imm = .{ .lhs = i.lhs, .imm = i.imm } }, .dst = i.dst, .is_fp = false } else null,
+                .zext => |i| if (isValid(i.dst) and isValid(i.src)) .{ .key = .{ .zext = .{ .src = i.src, .bits = i.from_bits } }, .dst = i.dst, .is_fp = false } else null,
+                .sext => |i| if (isValid(i.dst) and isValid(i.src)) .{ .key = .{ .sext = .{ .src = i.src, .bits = i.from_bits } }, .dst = i.dst, .is_fp = false } else null,
+                .add_wrap => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 0, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
-                .add_wrap32 => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .add_wrap32 => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 6, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
-                .sub_wrap => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) .{ .key = .{ .bin = .{ .op = 1, .a = i.lhs, .b = i.rhs } }, .dst = i.dst, .is_fp = false } else null,
-                .mul_wrap => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .sub_wrap => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) .{ .key = .{ .bin = .{ .op = 1, .a = i.lhs, .b = i.rhs } }, .dst = i.dst, .is_fp = false } else null,
+                .mul_wrap => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 2, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
-                .bit_and => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .bit_and => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 3, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
-                .bit_or => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .bit_or => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 4, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
-                .bit_xor => |i| if (isSingle(def_count, i.dst) and isSingle(def_count, i.lhs) and isSingle(def_count, i.rhs)) blk_k: {
+                .bit_xor => |i| if (isValid(i.dst) and isValid(i.lhs) and isValid(i.rhs)) blk_k: {
                     const p = comm(i.lhs, i.rhs);
                     break :blk_k .{ .key = .{ .bin = .{ .op = 5, .a = p.a, .b = p.b } }, .dst = i.dst, .is_fp = false };
                 } else null,
@@ -5029,7 +5118,7 @@ fn eliminateLocalCse(func: *MachIR.Func, def_count: []const u32) bool {
                 }
                 count = wi;
             }
-            if (hit == null and count < table.len) {
+            if (hit == null and !keyUsesVReg(info.key, info.dst) and count < table.len) {
                 table[count] = .{ .key = info.key, .dst = info.dst };
                 count += 1;
             }
@@ -8076,7 +8165,7 @@ fn duplicateTinyLoopLatches(allocator: Allocator, func: *MachIR.Func) Allocator.
         if (is_trap_target[li] or sched.loop_depth[li] == 0) continue;
         const lbid: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(li)));
         const lblk = &func.blocks.items[li];
-        if (lblk.is_cold or lblk.insts.items.len == 0 or lblk.insts.items.len > 3) continue;
+        if (lblk.is_cold or lblk.insts.items.len > 3) continue;
         const is_two_way = switch (lblk.term) {
             .branch_nz, .branch_cmp, .branch_cmp_imm, .branch_bit => true,
             .jump, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => false,
@@ -8086,6 +8175,18 @@ fn duplicateTinyLoopLatches(allocator: Allocator, func: *MachIR.Func) Allocator.
         var succ_buf: [2]MachIR.BlockId = undefined;
         const lsuccs = func.termSuccs(lblk.term, &succ_buf);
         if (lsuccs.len != 2 or lsuccs[0] == lbid or lsuccs[1] == lbid) continue;
+        // Only duplicate genuine loop latches (at least one successor exits the loop or jumps to a
+        // loop header), not interior diamond merges before another bounds check.
+        const is_latch_branch = blk_lb: {
+            for (lsuccs) |s| {
+                const si = s.index();
+                if (si < b_count and (sched.loop_depth[si] < sched.loop_depth[li] or sched.loop_header[si] == s)) {
+                    break :blk_lb true;
+                }
+            }
+            break :blk_lb false;
+        };
+        if (!is_latch_branch) continue;
 
         // Require every instruction in the latch to be tiny arithmetic/mov (no calls, no memory ops).
         var all_tiny = true;
@@ -8114,7 +8215,9 @@ fn duplicateTinyLoopLatches(allocator: Allocator, func: *MachIR.Func) Allocator.
                 }
             }
             if (!targets_l) continue;
-            if (bid == lbid or pblk.term != .jump) {
+            // Never duplicate a loop header (a block with an entry from a shallower loop depth)
+            // into its preheader; only duplicate interior merge/latch blocks.
+            if (bid == lbid or pblk.term != .jump or sched.loop_depth[bid.index()] < sched.loop_depth[li]) {
                 all_jump_preds = false;
                 break;
             }
@@ -13741,6 +13844,7 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
         fn resolveTrailingMov(self: @This(), bi_in: usize, vr_in: MachIR.VReg) MachIR.VReg {
             var cur = vr_in;
             var bi = bi_in;
+            var visited: [3]usize = undefined;
             var hops: u8 = 0;
             while (hops < 3) : (hops += 1) {
                 const insts = self.func.blocks.items[bi].insts.items;
@@ -13750,7 +13854,16 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                     k -= 1;
                     const inst = insts[k];
                     if (inst == .mov and inst.mov.dst == cur) {
-                        if (vregRedefinedAfter(insts, k + 1, inst.mov.src)) {
+                        var src_clob = vregRedefinedAfter(insts, k + 1, inst.mov.src);
+                        if (!src_clob) {
+                            for (visited[0..hops]) |vbi| {
+                                if (vregRedefinedAfter(self.func.blocks.items[vbi].insts.items, 0, inst.mov.src)) {
+                                    src_clob = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (src_clob) {
                             clob = true;
                             break;
                         }
@@ -13766,8 +13879,13 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                     if (clob) break;
                 }
                 if (clob or self.pred_count[bi] != 1) break;
+                visited[hops] = bi;
                 const pi: usize = self.pred0[bi];
-                if (pi == bi) break;
+                var seen = false;
+                for (visited[0 .. hops + 1]) |vbi| {
+                    if (vbi == pi) seen = true;
+                }
+                if (seen) break;
                 bi = pi;
             }
             return cur;
@@ -13863,7 +13981,9 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                     }
                     // Z3 #321(b) & #334(a): Binary-heap parent bound `2*p + 1 <u bound <=u len => p <u len`:
                     if (pbc.lhs != idx_vr_in and pbc.lhs != idx_e and depth >= 1) {
-                        // Match `pbc.lhs = uadd_trap_imm(p2, 1)` + `p2 = uadd_trap(idx_vr_in, idx_vr_in)` in `pblk`.
+                        // Match `pbc.lhs = uadd_trap_imm/add_imm(p2, 1)` + `p2 = uadd_trap(idx, idx)` in `pblk`.
+                        // Since `p2 = uadd_trap(idx, idx)` is even and did not overflow (`p2 <= 2^64 - 2`),
+                        // `p2 + 1 <= 2^64 - 1` cannot overflow even when lowered to plain `add_imm(p2, 1)`.
                         var want_p2: MachIR.VReg = .none;
                         var matched_parent = false;
                         var m: usize = pblk.insts.items.len;
@@ -13875,18 +13995,23 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                                     want_p2 = mi.uadd_trap_imm.lhs;
                                     continue;
                                 }
+                                if (mi == .add_imm and mi.add_imm.dst == pbc.lhs and mi.add_imm.imm == 1) {
+                                    want_p2 = mi.add_imm.lhs;
+                                    continue;
+                                }
                                 for (mi.operands().defSlice()) |d| {
-                                    if (d == pbc.lhs or d == idx_vr_in) break :parent_scan;
+                                    if (d == pbc.lhs or d == idx_vr_in or d == idx_e) break :parent_scan;
                                 }
                             } else {
                                 if (mi == .uadd_trap and mi.uadd_trap.dst == want_p2 and
-                                    mi.uadd_trap.lhs == idx_vr_in and mi.uadd_trap.rhs == idx_vr_in)
+                                    ((mi.uadd_trap.lhs == idx_vr_in and mi.uadd_trap.rhs == idx_vr_in) or
+                                        (mi.uadd_trap.lhs == idx_e and mi.uadd_trap.rhs == idx_e)))
                                 {
                                     matched_parent = true;
                                     break :parent_scan;
                                 }
                                 for (mi.operands().defSlice()) |d| {
-                                    if (d == want_p2 or d == idx_vr_in) break :parent_scan;
+                                    if (d == want_p2 or d == idx_vr_in or d == idx_e) break :parent_scan;
                                 }
                             }
                         }
@@ -14172,6 +14297,19 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                         if (edge_gt and pbc.imm < std.math.maxInt(i64) and pbc.imm + 1 >= k) return true;
                     }
                 }
+            } else if (need_ge and k == 1 and pblk.term == .branch_nz) {
+                const bn = pblk.term.branch_nz;
+                const vr_e = self.resolveTrailingMov(pi, vr);
+                if ((bn.cond == vr or bn.cond == vr_e) and bn.if_nonzero == cur_bid and bn.if_zero != cur_bid) {
+                    return true;
+                }
+            } else if (need_ge and k == 1 and pblk.term == .branch_cmp) {
+                // Any unsigned `a <u b` proves `b >=u 1`.
+                const pbc = pblk.term.branch_cmp;
+                const vr_e = self.resolveTrailingMov(pi, vr);
+                const edge_lt = (pbc.cond == .lt_u and pbc.if_true == cur_bid and pbc.if_false != cur_bid) or
+                    (pbc.cond == .ge_u and pbc.if_false == cur_bid and pbc.if_true != cur_bid);
+                if (edge_lt and (pbc.rhs == vr or pbc.rhs == vr_e)) return true;
             }
             return self.provenImmInBlockPrefix(pi, pblk.insts.items.len, vr, k, need_ge, depth);
         }
@@ -14374,6 +14512,11 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                                 changed = true;
                             }
                         }
+                    } else if (constOf(const_val, bc.lhs)) |kv| {
+                        if (kv == 0 and chk.provenImmInBlockPrefix(bi, blk.insts.items.len, bc.rhs, 1, true, 14)) {
+                            blk.term = .{ .jump = lt_tgt };
+                            changed = true;
+                        }
                     }
                 }
             } else if (blk.term == .branch_cmp_imm) {
@@ -14388,10 +14531,203 @@ fn eliminateDominatedBoundsChecks(allocator: Allocator, func: *MachIR.Func) Allo
                         blk.term = .{ .jump = ge_tgt };
                         changed = true;
                     }
+                } else if (bc.imm == 0 and (bc.cond == .eq or bc.cond == .ne or bc.cond == .gt_u or bc.cond == .le_u)) {
+                    if (chk.provenImmInBlockPrefix(bi, blk.insts.items.len, bc.lhs, 1, true, 14)) {
+                        const nz_tgt = if (bc.cond == .ne or bc.cond == .gt_u) bc.if_true else bc.if_false;
+                        blk.term = .{ .jump = nz_tgt };
+                        changed = true;
+                    }
+                }
+            } else if (blk.term == .branch_nz) {
+                const bn = blk.term.branch_nz;
+                if (bn.if_nonzero != bn.if_zero and chk.provenImmInBlockPrefix(bi, blk.insts.items.len, bn.cond, 1, true, 14)) {
+                    blk.term = .{ .jump = bn.if_nonzero };
+                    changed = true;
                 }
             }
         }
         if (!changed) break;
+    }
+}
+
+/// Lightweight late `stack_addr` -> `load_stack`/`store_stack` folding after dead OOB/slow-path
+/// pruning removes conflicting `stack_addr` definitions on join-param VRegs.
+fn foldKnownStackAddrAccesses(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const vreg_count: usize = func.vreg_count;
+    if (vreg_count == 0 or func.stack_slots.items.len == 0) return;
+
+    var has_sa = false;
+    for (func.blocks.items) |blk| {
+        for (blk.insts.items) |inst| {
+            if (inst == .stack_addr) {
+                has_sa = true;
+                break;
+            }
+        }
+        if (has_sa) break;
+    }
+    if (!has_sa) return;
+
+    const SaState = enum(u8) { unvisited, known, conflict };
+    const sa_state = try allocator.alloc(SaState, vreg_count);
+    defer allocator.free(sa_state);
+    @memset(sa_state, .unvisited);
+    const sa_val = try allocator.alloc(u32, vreg_count);
+    defer allocator.free(sa_val);
+    @memset(sa_val, 0);
+    for (func.params.items) |p| {
+        if (p.index() < vreg_count) sa_state[p.index()] = .conflict;
+    }
+
+    while (true) {
+        var sa_changed = false;
+        for (func.blocks.items) |blk| {
+            for (blk.insts.items) |inst| {
+                const ops = inst.operands();
+                if (ops.def_count == 0) continue;
+                if (inst == .stack_addr) {
+                    const di = inst.stack_addr.dst.index();
+                    if (di >= vreg_count) continue;
+                    const off = inst.stack_addr.slot_offset;
+                    switch (sa_state[di]) {
+                        .unvisited => {
+                            sa_state[di] = .known;
+                            sa_val[di] = off;
+                            sa_changed = true;
+                        },
+                        .known => if (sa_val[di] != off) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        },
+                        .conflict => {},
+                    }
+                } else if (inst == .mov) {
+                    const m = inst.mov;
+                    const di = m.dst.index();
+                    const si = m.src.index();
+                    if (di >= vreg_count) continue;
+                    if (si >= vreg_count or sa_state[si] == .conflict) {
+                        if (sa_state[di] != .conflict) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    } else if (sa_state[si] == .known) {
+                        const off = sa_val[si];
+                        switch (sa_state[di]) {
+                            .unvisited => {
+                                sa_state[di] = .known;
+                                sa_val[di] = off;
+                                sa_changed = true;
+                            },
+                            .known => if (sa_val[di] != off) {
+                                sa_state[di] = .conflict;
+                                sa_changed = true;
+                            },
+                            .conflict => {},
+                        }
+                    }
+                } else if (inst == .add_imm) {
+                    const ai = inst.add_imm;
+                    const di = ai.dst.index();
+                    const si = ai.lhs.index();
+                    if (di >= vreg_count) continue;
+                    if (si >= vreg_count or sa_state[si] == .conflict) {
+                        if (sa_state[di] != .conflict) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    } else if (sa_state[si] == .known) {
+                        const sum_u64: u64 = @as(u64, sa_val[si]) + @as(u64, ai.imm);
+                        if (sum_u64 <= std.math.maxInt(u32)) {
+                            const off: u32 = @intCast(sum_u64);
+                            switch (sa_state[di]) {
+                                .unvisited => {
+                                    sa_state[di] = .known;
+                                    sa_val[di] = off;
+                                    sa_changed = true;
+                                },
+                                .known => if (sa_val[di] != off) {
+                                    sa_state[di] = .conflict;
+                                    sa_changed = true;
+                                },
+                                .conflict => {},
+                            }
+                        } else if (sa_state[di] != .conflict) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    }
+                } else {
+                    for (ops.defSlice()) |d| {
+                        const di = d.index();
+                        if (di < vreg_count and sa_state[di] != .conflict) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!sa_changed) {
+            for (func.blocks.items) |blk| {
+                for (blk.insts.items) |inst| {
+                    if (inst == .mov) {
+                        const di = inst.mov.dst.index();
+                        const si = inst.mov.src.index();
+                        if (di < vreg_count and sa_state[di] == .known and (si >= vreg_count or sa_state[si] != .known)) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    } else if (inst == .add_imm) {
+                        const di = inst.add_imm.dst.index();
+                        const si = inst.add_imm.lhs.index();
+                        if (di < vreg_count and sa_state[di] == .known and (si >= vreg_count or sa_state[si] != .known)) {
+                            sa_state[di] = .conflict;
+                            sa_changed = true;
+                        }
+                    }
+                }
+            }
+            if (!sa_changed) break;
+        }
+    }
+
+    for (func.blocks.items) |*blk| {
+        for (blk.insts.items) |*inst_ptr| {
+            if (inst_ptr.* == .load_mem) {
+                const ld = inst_ptr.load_mem;
+                if (ld.base.index() < vreg_count and sa_state[ld.base.index()] == .known) {
+                    const sum: i64 = @as(i64, sa_val[ld.base.index()]) + @as(i64, ld.offset_bytes);
+                    if (sum >= 0 and sum <= std.math.maxInt(i32)) {
+                        inst_ptr.* = .{ .load_stack = .{ .dst = ld.dst, .slot_offset = @intCast(sum), .kind = ld.kind } };
+                    }
+                }
+            } else if (inst_ptr.* == .load64) {
+                const ld = inst_ptr.load64;
+                if (ld.base.index() < vreg_count and sa_state[ld.base.index()] == .known) {
+                    const sum: i64 = @as(i64, sa_val[ld.base.index()]) + @as(i64, ld.offset_bytes);
+                    if (sum >= 0 and sum <= std.math.maxInt(i32)) {
+                        inst_ptr.* = .{ .load_stack = .{ .dst = ld.dst, .slot_offset = @intCast(sum), .kind = .u64 } };
+                    }
+                }
+            } else if (inst_ptr.* == .store_mem) {
+                const st = inst_ptr.store_mem;
+                if (st.base.index() < vreg_count and sa_state[st.base.index()] == .known) {
+                    const sum: i64 = @as(i64, sa_val[st.base.index()]) + @as(i64, st.offset_bytes);
+                    if (sum >= 0 and sum <= std.math.maxInt(i32)) {
+                        inst_ptr.* = .{ .store_stack = .{ .slot_offset = @intCast(sum), .value = st.value, .kind = st.kind } };
+                    }
+                }
+            } else if (inst_ptr.* == .store64) {
+                const st = inst_ptr.store64;
+                if (st.base.index() < vreg_count and sa_state[st.base.index()] == .known) {
+                    const sum: i64 = @as(i64, sa_val[st.base.index()]) + @as(i64, st.offset_bytes);
+                    if (sum >= 0 and sum <= std.math.maxInt(i32)) {
+                        inst_ptr.* = .{ .store_stack = .{ .slot_offset = @intCast(sum), .value = st.value, .kind = .u64 } };
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -15371,7 +15707,7 @@ fn promoteLoopLocalStackSlots(allocator: Allocator, func: *MachIR.Func) Allocato
         var dead_self_offs: [16]u32 = undefined;
         var dead_self_count: usize = 0;
         var any_stored = false;
-        const max_promo: usize = 9;
+        const max_promo: usize = 12;
         for (cands[0..cand_count]) |c| {
             if (c.bad or slot_aliased[c.si]) continue;
             var overlap_bad = false;
@@ -16999,6 +17335,1179 @@ fn eliminateRedundantMergeLoads(allocator: Allocator, func: *MachIR.Func) Alloca
                         load_cnt += 1;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Cross-diamond selected-index load forwarding:
+/// When a 2-predecessor merge block `M` (`P_sel`, `P_alt`) loads `[base + idx * (1<<sc) + off]`
+/// before any store/call/trap, and `P_sel` (`.jump = M`) selects `idx = select(cond, idx_t, idx_f)`
+/// after already loading BOTH `[base + idx_t * (1<<sc) + off]` (`val_t`) and
+/// `[base + idx_f * (1<<sc) + off]` (`val_f`) with no intervening stores/calls/traps:
+///   - In `P_sel` (right before the index `select`), emit `fwd = select(cond, val_t, val_f)` (0 loads!).
+///   - On edge `P_alt -> M` (splitting the edge if `P_alt` is a 2-way branch), load `fwd` once.
+///   - In `M`, replace the indexed load with `mov dst, fwd`.
+/// Removes dependent L1 loads on mispredicted-branch critical paths (e.g. binary-heap sift-down).
+fn forwardSelectedMergeLoads(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const orig_n = func.blocks.items.len;
+    if (orig_n < 3 or func.vreg_count == 0) return;
+
+    // Fast-skip: require at least one non-cold `.select` or `.select_imm`.
+    var any_sel = false;
+    for (func.blocks.items) |*blk| {
+        if (blk.is_cold) continue;
+        for (blk.insts.items) |inst| {
+            if (inst == .select or inst == .select_imm) {
+                any_sel = true;
+                break;
+            }
+        }
+        if (any_sel) break;
+    }
+    if (!any_sel) return;
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    const pred_count = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred_count);
+    const pred0 = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred0);
+    const pred1 = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred1);
+    const is_trap_target = try allocator.alloc(bool, orig_n);
+    defer allocator.free(is_trap_target);
+    const touched = try allocator.alloc(bool, orig_n);
+    defer allocator.free(touched);
+    @memset(pred_count, 0);
+    @memset(pred0, 0);
+    @memset(pred1, 0);
+    @memset(is_trap_target, false);
+    @memset(touched, false);
+    pred_count[0] = 1; // implicit function-entry edge
+
+    for (sched.block_order) |pbid| {
+        const pi = pbid.index();
+        if (pi >= orig_n) continue;
+        const pblk = &func.blocks.items[pi];
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(pblk.term, &sbuf)) |s| {
+            const si = s.index();
+            if (si >= orig_n) continue;
+            if (pred_count[si] == 0) {
+                pred0[si] = @intCast(pi);
+            } else if (pred_count[si] == 1) {
+                pred1[si] = @intCast(pi);
+            }
+            pred_count[si] +|= 1;
+        }
+        if (pblk.term == .jump_table) {
+            const jt = pblk.term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                const si = s.index();
+                if (si < orig_n) pred_count[si] +|= 2;
+            }
+        }
+        var tb_buf: [2]MachIR.BlockId = undefined;
+        for (pblk.insts.items) |inst| {
+            for (inst.trapBlocks(&tb_buf)) |tb| {
+                const si = tb.index();
+                if (si < orig_n) {
+                    is_trap_target[si] = true;
+                    pred_count[si] +|= 2;
+                }
+            }
+        }
+    }
+
+    const SelHelpers = struct {
+        fn hasHazard(inst: MachIR.Inst) bool {
+            if (inst.writesMemory() or inst.operands().is_call) return true;
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            return inst.trapBlocks(&tb_buf).len > 0;
+        }
+        fn defsVReg(inst: MachIR.Inst, vr: MachIR.VReg) bool {
+            for (inst.operands().defSlice()) |d| {
+                if (d == vr) return true;
+            }
+            return false;
+        }
+        fn matchIndexedLoadAt(
+            insts: []const MachIR.Inst,
+            ii: usize,
+        ) ?struct { dst: MachIR.VReg, base: MachIR.VReg, idx: MachIR.VReg, sc: u6, off: i32, kind: MachIR.MemKind } {
+            const inst = insts[ii];
+            if (inst == .load_mem_idx) {
+                const l = inst.load_mem_idx;
+                return .{ .dst = l.dst, .base = l.base, .idx = l.index, .sc = l.scale, .off = 0, .kind = l.kind };
+            }
+            if (inst == .load_mem) {
+                const l = inst.load_mem;
+                var k: usize = ii;
+                while (k > 0) {
+                    k -= 1;
+                    const prev = insts[k];
+                    if (prev == .add_shl_imm and prev.add_shl_imm.dst == l.base and prev.add_shl_imm.shift <= 4) {
+                        const a = prev.add_shl_imm;
+                        if (vregRedefinedAfter(insts[0..ii], k + 1, a.lhs) or vregRedefinedAfter(insts[0..ii], k + 1, a.rhs)) {
+                            return null;
+                        }
+                        return .{ .dst = l.dst, .base = a.lhs, .idx = a.rhs, .sc = a.shift, .off = l.offset_bytes, .kind = l.kind };
+                    }
+                    if (defsVReg(prev, l.base)) return null;
+                }
+            }
+            return null;
+        }
+        fn findLoadBefore(
+            f: *const MachIR.Func,
+            insts: []const MachIR.Inst,
+            limit: usize,
+            base_vr: MachIR.VReg,
+            cand_idx: MachIR.VReg,
+            sc: u6,
+            off: i32,
+            kind: MachIR.MemKind,
+        ) ?MachIR.VReg {
+            var k: usize = limit;
+            while (k > 0) {
+                k -= 1;
+                const inst = insts[k];
+                if (hasHazard(inst)) return null;
+                if (defsVReg(inst, base_vr) or defsVReg(inst, cand_idx)) return null;
+                if (matchIndexedLoadAt(insts, k)) |m| {
+                    if (m.base == base_vr and m.idx == cand_idx and m.sc == sc and m.off == off and m.kind == kind and
+                        f.vregClass(m.dst) == .gpr and !vregRedefinedAfter(insts[0..limit], k + 1, m.dst))
+                    {
+                        return m.dst;
+                    }
+                }
+            }
+            return null;
+        }
+    };
+
+    for (sched.block_order) |m_bid| {
+        const m_i = m_bid.index();
+        if (m_i == 0 or m_i >= orig_n or touched[m_i]) continue;
+        if (pred_count[m_i] != 2 or is_trap_target[m_i]) continue;
+        if (func.blocks.items[m_i].is_cold) continue;
+
+        const p0: usize = pred0[m_i];
+        const p1: usize = pred1[m_i];
+        if (p0 >= orig_n or p1 >= orig_n or p0 == p1 or p0 == m_i or p1 == m_i) continue;
+        if (touched[p0] or touched[p1]) continue;
+        if (func.blocks.items[p0].is_cold or func.blocks.items[p1].is_cold) continue;
+        if (func.blocks.items[p0].term == .jump_table or func.blocks.items[p1].term == .jump_table) continue;
+
+        const m_insts = func.blocks.items[m_i].insts.items;
+        var ld_ii: usize = 0;
+        while (ld_ii < m_insts.len) : (ld_ii += 1) {
+            if (SelHelpers.hasHazard(m_insts[ld_ii])) break;
+            const ld_m = SelHelpers.matchIndexedLoadAt(m_insts, ld_ii) orelse continue;
+            if (func.vregClass(ld_m.dst) != .gpr or ld_m.base == ld_m.idx) continue;
+            // Require `base` and `idx` come unmodified from entry of `m_bid`.
+            var entry_clob = false;
+            for (m_insts[0..ld_ii]) |prev| {
+                if (SelHelpers.defsVReg(prev, ld_m.base) or SelHelpers.defsVReg(prev, ld_m.idx)) {
+                    entry_clob = true;
+                    break;
+                }
+            }
+            if (entry_clob) continue;
+
+            // Try `(p_sel, p_alt)` in both orientations.
+            var matched = false;
+            for ([_][2]usize{ .{ p0, p1 }, .{ p1, p0 } }) |pair| {
+                const ps = pair[0];
+                const pa = pair[1];
+                const ps_blk = &func.blocks.items[ps];
+                const pa_blk = &func.blocks.items[pa];
+                if (ps_blk.term != .jump or ps_blk.term.jump != m_bid) continue;
+                const pa_valid_term = switch (pa_blk.term) {
+                    .jump => |j| j == m_bid,
+                    .branch_nz => |b| (b.if_nonzero == m_bid) != (b.if_zero == m_bid),
+                    .branch_bit => |b| (b.if_set == m_bid) != (b.if_clear == m_bid),
+                    .branch_cmp => |b| (b.if_true == m_bid) != (b.if_false == m_bid),
+                    .branch_cmp_imm => |b| (b.if_true == m_bid) != (b.if_false == m_bid),
+                    .branch_fcmp => |b| (b.if_true == m_bid) != (b.if_false == m_bid),
+                    .jump_table, .ret, .tail_call, .trap => false,
+                };
+                if (!pa_valid_term) continue;
+
+                // Walk backwards in `ps_blk` from end to find `select`/`select_imm` defining `ld_m.idx`
+                // with zero intervening hazards or defs of `ld_m.base`.
+                const ps_insts = ps_blk.insts.items;
+                var cur_idx = ld_m.idx;
+                var sel_ii_opt: ?usize = null;
+                var k: usize = ps_insts.len;
+                while (k > 0) {
+                    k -= 1;
+                    const pi = ps_insts[k];
+                    if (SelHelpers.hasHazard(pi) or SelHelpers.defsVReg(pi, ld_m.base)) break;
+                    if (pi == .mov and pi.mov.dst == cur_idx) {
+                        if (vregRedefinedAfter(ps_insts, k + 1, pi.mov.src)) break;
+                        cur_idx = pi.mov.src;
+                        continue;
+                    }
+                    if ((pi == .select and pi.select.dst == cur_idx) or (pi == .select_imm and pi.select_imm.dst == cur_idx)) {
+                        sel_ii_opt = k;
+                        break;
+                    }
+                    if (SelHelpers.defsVReg(pi, cur_idx)) break;
+                }
+                const sel_ii = sel_ii_opt orelse continue;
+                const sel_inst = ps_insts[sel_ii];
+                const idx_t = if (sel_inst == .select) sel_inst.select.true_val else sel_inst.select_imm.true_val;
+                const idx_f = if (sel_inst == .select) sel_inst.select.false_val else sel_inst.select_imm.false_val;
+                if (idx_t == idx_f) continue;
+
+                const val_t = SelHelpers.findLoadBefore(func, ps_insts, sel_ii, ld_m.base, idx_t, ld_m.sc, ld_m.off, ld_m.kind) orelse continue;
+                const val_f = SelHelpers.findLoadBefore(func, ps_insts, sel_ii, ld_m.base, idx_f, ld_m.sc, ld_m.off, ld_m.kind) orelse continue;
+
+                // Emit `fwd_val = select(cond, val_t, val_f)` right before `sel_ii` in `ps_blk`.
+                const fwd_val = func.newVReg();
+                const fwd_sel: MachIR.Inst = if (sel_inst == .select)
+                    .{ .select = .{
+                        .dst = fwd_val,
+                        .cond = sel_inst.select.cond,
+                        .lhs = sel_inst.select.lhs,
+                        .rhs = sel_inst.select.rhs,
+                        .true_val = val_t,
+                        .false_val = val_f,
+                    } }
+                else
+                    .{ .select_imm = .{
+                        .dst = fwd_val,
+                        .cond = sel_inst.select_imm.cond,
+                        .lhs = sel_inst.select_imm.lhs,
+                        .imm = sel_inst.select_imm.imm,
+                        .true_val = val_t,
+                        .false_val = val_f,
+                    } };
+                try func.blocks.items[ps].insts.insert(func.allocator, sel_ii, fwd_sel);
+
+                // Emit the exact load on edge `pa -> m_bid` (splitting if `pa` has 2 successors).
+                const load_target_bid: MachIR.BlockId = if (func.blocks.items[pa].term == .jump)
+                    @fromBackingInt(@as(u32, @intCast(pa)))
+                else blk_e: {
+                    const edge_bid = try func.newBlock(false);
+                    func.blocks.items[edge_bid.index()].term = .{ .jump = m_bid };
+                    replaceTermTarget(&func.blocks.items[pa].term, m_bid, edge_bid);
+                    break :blk_e edge_bid;
+                };
+                if (ld_m.off == 0 and ld_m.sc <= 3) {
+                    try func.appendInst(load_target_bid, .{ .load_mem_idx = .{
+                        .dst = fwd_val,
+                        .base = ld_m.base,
+                        .index = ld_m.idx,
+                        .scale = @intCast(ld_m.sc),
+                        .kind = ld_m.kind,
+                    } });
+                } else {
+                    const tmp_a = func.newVReg();
+                    try func.appendInst(load_target_bid, .{ .add_shl_imm = .{
+                        .dst = tmp_a,
+                        .lhs = ld_m.base,
+                        .rhs = ld_m.idx,
+                        .shift = ld_m.sc,
+                    } });
+                    try func.appendInst(load_target_bid, .{ .load_mem = .{
+                        .dst = fwd_val,
+                        .base = tmp_a,
+                        .offset_bytes = ld_m.off,
+                        .kind = ld_m.kind,
+                    } });
+                }
+
+                // Replace `m_bid[ld_ii]` with `mov ld_dst, fwd_val`.
+                func.blocks.items[m_i].insts.items[ld_ii] = .{ .mov = .{ .dst = ld_m.dst, .src = fwd_val } };
+                touched[m_i] = true;
+                touched[ps] = true;
+                touched[pa] = true;
+                matched = true;
+                break;
+            }
+            if (matched) break;
+        }
+    }
+}
+
+/// Loop-carried indexed store-to-load forwarding:
+/// Inside a call-free natural loop `L` with a unique external entry `pre` and back-latches `B_1..B_k`,
+/// when a single-def `.u64` load `ld_dst = load [base + idx*(1<<sc) + off]` executes on a store-free
+/// prefix from the header (with loop-invariant `base` and `idx` updated only by `mov(idx, idx_next)`
+/// on back-latches), AND:
+///   1. Every back-latch stores `ld_dst` to `[base + idx_next*(1<<sc) + off]` before `mov(idx, idx_next)`
+///      with zero intervening potentially-aliasing writes (either the final store, non-overlapping offset,
+///      or followed only by `[base + idx*(1<<sc) + ...]` where `idx_next = (idx - 1) >> s < idx` with `idx > 0`).
+///   2. The preheader entry stores `init_val` to `[base + idx_0*(1<<sc) + off]` with zero intervening
+///      potentially-aliasing writes.
+/// Then `[base + idx*(1<<sc) + off] == init_val` is a loop invariant: save `init_val` into a fresh VReg
+/// at the preheader store and replace the in-loop reload with `mov ld_dst, saved`.
+fn forwardLoopCarriedIndexedLoads(allocator: Allocator, func: *MachIR.Func) Allocator.Error!void {
+    const orig_n = func.blocks.items.len;
+    const orig_vc: usize = func.vreg_count;
+    if (orig_n < 3 or orig_vc == 0) return;
+
+    var sched = try Schedule.orderBlocks(allocator, func);
+    defer sched.deinit(allocator);
+
+    // Fast-skip: require at least one non-cold loop block with `.store_mem`.
+    var any_loop_store = false;
+    for (sched.block_order) |bid| {
+        const bi = bid.index();
+        if (bi >= orig_n or sched.loop_depth[bi] == 0 or func.blocks.items[bi].is_cold) continue;
+        for (func.blocks.items[bi].insts.items) |inst| {
+            if (inst == .store_mem) {
+                any_loop_store = true;
+                break;
+            }
+        }
+        if (any_loop_store) break;
+    }
+    if (!any_loop_store) return;
+
+    const pred_count = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred_count);
+    const pred0 = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred0);
+    const pred1 = try allocator.alloc(u32, orig_n);
+    defer allocator.free(pred1);
+    @memset(pred_count, 0);
+    @memset(pred0, 0);
+    @memset(pred1, 0);
+    pred_count[0] = 1; // implicit caller entry
+    for (sched.block_order) |pbid| {
+        const pi = pbid.index();
+        if (pi >= orig_n) continue;
+        const pblk = &func.blocks.items[pi];
+        var sbuf: [2]MachIR.BlockId = undefined;
+        for (func.termSuccs(pblk.term, &sbuf)) |s| {
+            const si = s.index();
+            if (si >= orig_n) continue;
+            if (pred_count[si] == 0)
+                pred0[si] = @intCast(pi)
+            else if (pred_count[si] == 1)
+                pred1[si] = @intCast(pi);
+            pred_count[si] +|= 1;
+        }
+        if (pblk.term == .jump_table) {
+            const jt = pblk.term.jump_table;
+            for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                const si = s.index();
+                if (si < orig_n) pred_count[si] +|= 3;
+            }
+        }
+        var tb_buf: [2]MachIR.BlockId = undefined;
+        for (pblk.insts.items) |inst| {
+            for (inst.trapBlocks(&tb_buf)) |tb| {
+                const si = tb.index();
+                if (si < orig_n) pred_count[si] +|= 3;
+            }
+        }
+    }
+
+    const in_loop = try allocator.alloc(bool, orig_n);
+    defer allocator.free(in_loop);
+    const has_prior_store = try allocator.alloc(bool, orig_n);
+    defer allocator.free(has_prior_store);
+    const blk_has_store = try allocator.alloc(bool, orig_n);
+    defer allocator.free(blk_has_store);
+
+    const LcHelpers = struct {
+        fn defsVReg(inst: MachIR.Inst, vr: MachIR.VReg) bool {
+            for (inst.operands().defSlice()) |d| {
+                if (d == vr) return true;
+            }
+            return false;
+        }
+        fn rangesOverlap(off1: i32, sz1: u32, off2: i32, sz2: u32) bool {
+            const s1: i64 = off1;
+            const e1: i64 = s1 + @as(i64, sz1);
+            const s2: i64 = off2;
+            const e2: i64 = s2 + @as(i64, sz2);
+            return s1 < e2 and s2 < e1;
+        }
+        const AddrMatch = struct { base: MachIR.VReg, idx: MachIR.VReg, sc: u6 };
+        fn matchAddr(insts: []const MachIR.Inst, limit: usize, addr_vr: MachIR.VReg) ?AddrMatch {
+            var cur = addr_vr;
+            var k: usize = limit;
+            while (k > 0) {
+                k -= 1;
+                const prev = insts[k];
+                if (prev == .mov and prev.mov.dst == cur) {
+                    if (vregRedefinedAfter(insts[0..limit], k + 1, prev.mov.src)) return null;
+                    cur = prev.mov.src;
+                    continue;
+                }
+                if (prev == .add_shl_imm and prev.add_shl_imm.dst == cur and prev.add_shl_imm.shift <= 4) {
+                    const a = prev.add_shl_imm;
+                    if (vregRedefinedAfter(insts[0..limit], k + 1, a.lhs) or vregRedefinedAfter(insts[0..limit], k + 1, a.rhs)) {
+                        return null;
+                    }
+                    return .{ .base = a.lhs, .idx = a.rhs, .sc = a.shift };
+                }
+                if (defsVReg(prev, cur)) return null;
+            }
+            return null;
+        }
+        fn resolvesTo(insts: []const MachIR.Inst, limit: usize, vr: MachIR.VReg, target: MachIR.VReg) bool {
+            var cur = vr;
+            if (cur == target) return true;
+            var k: usize = limit;
+            while (k > 0) {
+                k -= 1;
+                const prev = insts[k];
+                if (prev == .mov and prev.mov.dst == cur) {
+                    if (vregRedefinedAfter(insts[0..limit], k + 1, prev.mov.src)) return false;
+                    cur = prev.mov.src;
+                    if (cur == target) return true;
+                    continue;
+                }
+                if (defsVReg(prev, cur)) return false;
+            }
+            return false;
+        }
+        fn guardsNonZero(blk: *const MachIR.Block, tgt: MachIR.BlockId, vr_in: MachIR.VReg) bool {
+            // Walk trailing `mov`s in `blk` to find alias checked by terminator.
+            var vr = vr_in;
+            const insts = blk.insts.items;
+            var k: usize = insts.len;
+            while (k > 0) {
+                k -= 1;
+                const pi = insts[k];
+                if (pi == .mov and pi.mov.dst == vr) {
+                    if (vregRedefinedAfter(insts, k + 1, pi.mov.src)) break;
+                    vr = pi.mov.src;
+                    continue;
+                }
+                if (defsVReg(pi, vr)) break;
+            }
+            return switch (blk.term) {
+                .branch_nz => |bn| bn.if_nonzero == tgt and bn.if_zero != tgt and (bn.cond == vr_in or bn.cond == vr),
+                .branch_cmp_imm => |bc| bc.imm == 0 and bc.if_true != bc.if_false and (bc.lhs == vr_in or bc.lhs == vr) and
+                    ((bc.if_true == tgt and (bc.cond == .gt_u or bc.cond == .ne)) or
+                        (bc.if_false == tgt and (bc.cond == .le_u or bc.cond == .eq))),
+                .jump, .branch_cmp, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => false,
+            };
+        }
+        fn loopDefCount(f: *const MachIR.Func, lbs: []const usize, vr: MachIR.VReg) u32 {
+            var cnt: u32 = 0;
+            for (lbs) |lbi| {
+                for (f.blocks.items[lbi].insts.items) |inst| {
+                    if (defsVReg(inst, vr)) cnt +|= 1;
+                }
+            }
+            return cnt;
+        }
+        fn matchAddrCrossBlock(
+            f: *const MachIR.Func,
+            bl_i: usize,
+            limit: usize,
+            addr_vr: MachIR.VReg,
+            p_cnt: []const u32,
+            p0: []const u32,
+            in_l: []const bool,
+        ) ?AddrMatch {
+            const binsts = f.blocks.items[bl_i].insts.items;
+            if (matchAddr(binsts, limit, addr_vr)) |am| return am;
+            if (p_cnt[bl_i] != 1) return null;
+            const pbi: usize = p0[bl_i];
+            if (pbi >= in_l.len or !in_l[pbi] or pbi == bl_i) return null;
+            // Trace `addr_vr` backwards through `mov`s in `binsts[0..limit]` to entry of `bl_i`.
+            var cur = addr_vr;
+            var k: usize = limit;
+            while (k > 0) {
+                k -= 1;
+                const prev = binsts[k];
+                if (prev == .mov and prev.mov.dst == cur) {
+                    if (vregRedefinedAfter(binsts[0..limit], k + 1, prev.mov.src)) return null;
+                    cur = prev.mov.src;
+                    continue;
+                }
+                if (defsVReg(prev, cur)) return null;
+            }
+            const pinsts = f.blocks.items[pbi].insts.items;
+            const am = matchAddr(pinsts, pinsts.len, cur) orelse return null;
+            if (vregRedefinedAfter(binsts[0..limit], 0, am.base) or vregRedefinedAfter(binsts[0..limit], 0, am.idx)) {
+                return null;
+            }
+            return am;
+        }
+        fn dominatesInLoop(
+            f: *const MachIR.Func,
+            hdr_i: usize,
+            dom_bi: usize,
+            target_bi: usize,
+            lbs: []const usize,
+            in_l: []const bool,
+        ) bool {
+            if (dom_bi == hdr_i or dom_bi == target_bi) return true;
+            var vis: [32]bool = @splat(false);
+            var q: [32]usize = undefined;
+            var qh: usize = 0;
+            var qt: usize = 0;
+            const findSlot = struct {
+                fn at(arr: []const usize, bi: usize) ?usize {
+                    for (arr, 0..) |v, i| {
+                        if (v == bi) return i;
+                    }
+                    return null;
+                }
+            }.at;
+            const hdr_slot = findSlot(lbs, hdr_i) orelse return false;
+            vis[hdr_slot] = true;
+            q[qt] = hdr_i;
+            qt += 1;
+            while (qh < qt) : (qh += 1) {
+                const cur = q[qh];
+                if (cur == target_bi) return false;
+                var sbuf: [2]MachIR.BlockId = undefined;
+                for (f.termSuccs(f.blocks.items[cur].term, &sbuf)) |s| {
+                    const si = s.index();
+                    if (si >= in_l.len or !in_l[si] or si == dom_bi) continue;
+                    const slot = findSlot(lbs, si) orelse continue;
+                    if (!vis[slot]) {
+                        vis[slot] = true;
+                        q[qt] = si;
+                        qt += 1;
+                    }
+                }
+            }
+            return true;
+        }
+        fn findShrinkingParentInLoop(
+            f: *const MachIR.Func,
+            lbs: []const usize,
+            idx_vr: MachIR.VReg,
+            next_vr: MachIR.VReg,
+        ) ?struct { bi: usize, ii: usize } {
+            if (loopDefCount(f, lbs, next_vr) != 1) return null;
+            for (lbs) |lbi| {
+                const insts = f.blocks.items[lbi].insts.items;
+                for (insts, 0..) |inst, ii| {
+                    if (inst == .lsr_imm and inst.lsr_imm.dst == next_vr and inst.lsr_imm.shift >= 1) {
+                        const t_vr = inst.lsr_imm.lhs;
+                        var j: usize = ii;
+                        while (j > 0) {
+                            j -= 1;
+                            const prev = insts[j];
+                            if ((prev == .sub_imm and prev.sub_imm.dst == t_vr and prev.sub_imm.lhs == idx_vr and prev.sub_imm.imm == 1) or
+                                (prev == .usub_trap_imm and prev.usub_trap_imm.dst == t_vr and prev.usub_trap_imm.lhs == idx_vr and prev.usub_trap_imm.imm == 1))
+                            {
+                                if (!vregRedefinedAfter(insts[0..ii], j + 1, idx_vr)) {
+                                    return .{ .bi = lbi, .ii = ii };
+                                }
+                                return null;
+                            }
+                            if (defsVReg(prev, t_vr) or defsVReg(prev, idx_vr)) return null;
+                        }
+                        return null;
+                    }
+                }
+            }
+            return null;
+        }
+    };
+
+    var hdr_i: usize = 1;
+    while (hdr_i < orig_n) : (hdr_i += 1) {
+        const hdr_bid: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(hdr_i)));
+        if (func.blocks.items[hdr_i].is_cold) continue;
+
+        var back_latches: [4]MachIR.BlockId = undefined;
+        var back_count: usize = 0;
+        var back_overflow = false;
+        var ext_pred: ?MachIR.BlockId = null;
+        var ext_count: u32 = 0;
+        var has_trap_into_hdr = false;
+        for (sched.block_order) |pbid| {
+            const pi = pbid.index();
+            if (pi >= orig_n) continue;
+            const pblk = &func.blocks.items[pi];
+            var tb_buf: [2]MachIR.BlockId = undefined;
+            for (pblk.insts.items) |inst| {
+                for (inst.trapBlocks(&tb_buf)) |tb| {
+                    if (tb == hdr_bid) has_trap_into_hdr = true;
+                }
+            }
+            if (pblk.term == .jump_table) {
+                const jt = pblk.term.jump_table;
+                for (func.jump_table_targets.items[jt.targets_start .. jt.targets_start + jt.targets_len + 1]) |s| {
+                    if (s == hdr_bid) has_trap_into_hdr = true;
+                }
+            }
+            var sbuf: [2]MachIR.BlockId = undefined;
+            for (func.termSuccs(pblk.term, &sbuf)) |s| {
+                if (s == hdr_bid) {
+                    if (sched.isInLoop(pbid, hdr_bid)) {
+                        if (back_count < back_latches.len) {
+                            back_latches[back_count] = pbid;
+                            back_count += 1;
+                        } else back_overflow = true;
+                    } else {
+                        ext_count += 1;
+                        ext_pred = pbid;
+                    }
+                }
+            }
+        }
+        if (has_trap_into_hdr or back_count == 0 or back_overflow or ext_count != 1) continue;
+        const pre_bid = ext_pred orelse continue;
+        if (pre_bid.index() >= orig_n) continue;
+
+        @memset(in_loop, false);
+        var loop_blocks: [32]usize = undefined;
+        var loop_count: usize = 0;
+        var total_insts: usize = 0;
+        var bad_loop = false;
+        for (sched.block_order) |bid| {
+            const bi = bid.index();
+            if (bi >= orig_n or !sched.isInLoop(bid, hdr_bid)) continue;
+            if (loop_count >= loop_blocks.len) {
+                bad_loop = true;
+                break;
+            }
+            in_loop[bi] = true;
+            loop_blocks[loop_count] = bi;
+            loop_count += 1;
+            const b = &func.blocks.items[bi];
+            total_insts += b.insts.items.len;
+            if (b.term == .jump_table) {
+                bad_loop = true;
+                break;
+            }
+            var has_st = false;
+            for (b.insts.items) |inst| {
+                if (inst.operands().is_call) {
+                    bad_loop = true;
+                    break;
+                }
+                if (inst.writesMemory()) {
+                    if (inst != .store_mem) {
+                        bad_loop = true;
+                        break;
+                    }
+                    has_st = true;
+                }
+            }
+            blk_has_store[bi] = has_st;
+            if (bad_loop) break;
+        }
+        if (bad_loop or loop_count == 0 or total_insts > 160) continue;
+
+        // Compute `has_prior_store[bi]` for all blocks in `L` (exact forward propagation from `hdr_bid`).
+        for (loop_blocks[0..loop_count]) |lbi| has_prior_store[lbi] = false;
+        while (true) {
+            var ch = false;
+            for (loop_blocks[0..loop_count]) |lbi| {
+                if (!has_prior_store[lbi] and !blk_has_store[lbi]) continue;
+                var sbuf: [2]MachIR.BlockId = undefined;
+                for (func.termSuccs(func.blocks.items[lbi].term, &sbuf)) |s| {
+                    const si = s.index();
+                    if (si < orig_n and in_loop[si] and si != hdr_i and !has_prior_store[si]) {
+                        has_prior_store[si] = true;
+                        ch = true;
+                    }
+                }
+            }
+            if (!ch) break;
+        }
+
+        // Scan store-free prefixes in `L` for `.u64` indexed loads whose value is preserved across iterations.
+        for (loop_blocks[0..loop_count]) |ld_bi| {
+            if (has_prior_store[ld_bi]) continue;
+            const ld_insts = func.blocks.items[ld_bi].insts.items;
+            for (ld_insts, 0..) |inst, ld_ii| {
+                if (inst.writesMemory()) break;
+                const cand: ?struct { dst: MachIR.VReg, base: MachIR.VReg, idx: MachIR.VReg, sc: u6, off: i32 } = if (inst == .load_mem and inst.load_mem.kind == .u64) blk_lm: {
+                    const lm = inst.load_mem;
+                    const am = LcHelpers.matchAddr(ld_insts, ld_ii, lm.base) orelse break :blk_lm null;
+                    break :blk_lm .{ .dst = lm.dst, .base = am.base, .idx = am.idx, .sc = am.sc, .off = lm.offset_bytes };
+                } else if (inst == .load_mem_idx and inst.load_mem_idx.kind == .u64) blk_lmi: {
+                    const lm = inst.load_mem_idx;
+                    break :blk_lmi .{ .dst = lm.dst, .base = lm.base, .idx = lm.index, .sc = lm.scale, .off = 0 };
+                } else null;
+                const c = cand orelse continue;
+                if (c.base == c.idx or c.dst == c.base or c.dst == c.idx) continue;
+                if (c.dst.index() >= orig_vc or LcHelpers.loopDefCount(func, loop_blocks[0..loop_count], c.dst) != 1) continue;
+                if (func.vregClass(c.dst) != .gpr) continue;
+
+                // Verify `c.base` is loop-invariant in `L` and `c.idx` is updated ONLY by `mov(idx, idx_next)`
+                // on every back-latch (with no stores after that `mov`).
+                var base_inv = true;
+                var idx_ok = true;
+                var bl_next: [4]MachIR.VReg = undefined;
+                var bl_mov_i: [4]usize = undefined;
+                var bl_has_mov: [4]bool = @splat(false);
+                for (loop_blocks[0..loop_count]) |lbi| {
+                    var bl_slot: ?usize = null;
+                    for (back_latches[0..back_count], 0..) |bl, bi_k| {
+                        if (bl.index() == lbi) bl_slot = bi_k;
+                    }
+                    const binsts = func.blocks.items[lbi].insts.items;
+                    for (binsts, 0..) |bi_inst, ii| {
+                        if (bi_inst == .mov and bi_inst.mov.dst == bi_inst.mov.src) continue;
+                        if (LcHelpers.defsVReg(bi_inst, c.base)) {
+                            base_inv = false;
+                            break;
+                        }
+                        if (LcHelpers.defsVReg(bi_inst, c.idx)) {
+                            const slot = bl_slot orelse {
+                                idx_ok = false;
+                                break;
+                            };
+                            if (bl_has_mov[slot] or bi_inst != .mov or bi_inst.mov.dst != c.idx or bi_inst.mov.src == c.idx) {
+                                idx_ok = false;
+                                break;
+                            }
+                            if (vregRedefinedAfter(binsts, ii + 1, bi_inst.mov.src)) {
+                                idx_ok = false;
+                                break;
+                            }
+                            for (binsts[ii + 1 ..]) |after| {
+                                if (after.writesMemory()) {
+                                    idx_ok = false;
+                                    break;
+                                }
+                            }
+                            bl_has_mov[slot] = true;
+                            bl_next[slot] = bi_inst.mov.src;
+                            bl_mov_i[slot] = ii;
+                        }
+                    }
+                    if (!base_inv or !idx_ok) break;
+                }
+                if (!base_inv or !idx_ok) continue;
+                var all_bl_mov = true;
+                for (0..back_count) |k| {
+                    if (!bl_has_mov[k]) all_bl_mov = false;
+                }
+                if (!all_bl_mov) continue;
+
+                // Verify `ld_bi` dominates every back-latch inside `L` so `c.dst` always holds the
+                // current iteration's loaded value on every path reaching any back-latch.
+                var ld_dom_all = true;
+                for (back_latches[0..back_count]) |bl| {
+                    if (!LcHelpers.dominatesInLoop(func, hdr_i, ld_bi, bl.index(), loop_blocks[0..loop_count], in_loop)) {
+                        ld_dom_all = false;
+                        break;
+                    }
+                }
+                if (!ld_dom_all) continue;
+
+                // Part A: Verify EVERY back-latch stores `c.dst` to `[c.base + bl_next*(1<<sc) + off]`
+                // with zero potentially-aliasing intervening stores before `bl_mov_i`.
+                var latches_ok = true;
+                for (0..back_count) |k| {
+                    const bl_i = back_latches[k].index();
+                    const binsts = func.blocks.items[bl_i].insts.items;
+                    const nxt = bl_next[k];
+                    const mov_i = bl_mov_i[k];
+
+                    // Check whether `nxt < c.idx` is proven (strictly shrinking parent dominating `bl_i`,
+                    // with `c.idx > 0` guarded on entry and every back-latch).
+                    const shrink_def = blk_sp: {
+                        const sd = LcHelpers.findShrinkingParentInLoop(func, loop_blocks[0..loop_count], c.idx, nxt) orelse break :blk_sp null;
+                        if (!LcHelpers.dominatesInLoop(func, hdr_i, sd.bi, bl_i, loop_blocks[0..loop_count], in_loop)) break :blk_sp null;
+                        // Check `c.idx > 0` on `pre_bid -> hdr_bid` (or single-pred parent of `pre_bid` if `pre_bid` is a guard block)
+                        // AND on every back-latch `bl -> hdr_bid`.
+                        var entry_nz = LcHelpers.guardsNonZero(&func.blocks.items[pre_bid.index()], hdr_bid, c.idx);
+                        if (!entry_nz and pred_count[pre_bid.index()] == 1 and pre_bid != .entry) {
+                            const pp = pred0[pre_bid.index()];
+                            if (pp < orig_n and !in_loop[pp]) {
+                                var p_clob = false;
+                                var alias = c.idx;
+                                var pk = func.blocks.items[pre_bid.index()].insts.items.len;
+                                while (pk > 0) {
+                                    pk -= 1;
+                                    const pi = func.blocks.items[pre_bid.index()].insts.items[pk];
+                                    if (pi == .mov and pi.mov.dst == alias) {
+                                        alias = pi.mov.src;
+                                    } else if (LcHelpers.defsVReg(pi, alias)) {
+                                        p_clob = true;
+                                        break;
+                                    }
+                                }
+                                if (!p_clob) {
+                                    entry_nz = LcHelpers.guardsNonZero(&func.blocks.items[pp], pre_bid, alias);
+                                }
+                            }
+                        }
+                        if (!entry_nz) break :blk_sp null;
+                        for (back_latches[0..back_count]) |bl2| {
+                            if (!LcHelpers.guardsNonZero(&func.blocks.items[bl2.index()], hdr_bid, c.idx)) break :blk_sp null;
+                        }
+                        break :blk_sp sd;
+                    };
+
+                    var found_st = false;
+                    var j: usize = mov_i;
+                    while (j > 0) {
+                        j -= 1;
+                        const bi_inst = binsts[j];
+                        if (LcHelpers.defsVReg(bi_inst, nxt)) {
+                            latches_ok = false;
+                            break;
+                        }
+                        if (bi_inst != .store_mem) continue;
+                        const st = bi_inst.store_mem;
+                        const st_am = LcHelpers.matchAddrCrossBlock(func, bl_i, j, st.base, pred_count, pred0, in_loop) orelse {
+                            latches_ok = false;
+                            break;
+                        };
+                        if (st_am.base == c.base and st_am.idx == nxt and st_am.sc == c.sc) {
+                            if (st.offset_bytes == c.off and st.kind == .u64 and LcHelpers.resolvesTo(binsts, j, st.value, c.dst)) {
+                                found_st = true;
+                                break;
+                            }
+                            if (LcHelpers.rangesOverlap(st.offset_bytes, st.kind.byteSize(), c.off, 8)) {
+                                latches_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (shrink_def) |sd| {
+                            if (st_am.base == c.base and st_am.idx == c.idx and st_am.sc == c.sc and
+                                c.sc >= 3 and c.off >= 0 and st.offset_bytes >= 0 and
+                                @as(i64, c.off) + 8 <= (@as(i64, 1) << c.sc) + @as(i64, st.offset_bytes) and
+                                (sd.bi != bl_i or sd.ii < j))
+                            {
+                                continue; // proven disjoint (`nxt < c.idx` with non-overlapping stride & offsets)
+                            }
+                        }
+                        latches_ok = false;
+                        break;
+                    }
+                    if (!found_st or !latches_ok) {
+                        latches_ok = false;
+                        break;
+                    }
+                }
+                if (!latches_ok) continue;
+
+                const EntryGuard = struct {
+                    lhs: MachIR.VReg,
+                    rhs: MachIR.VReg,
+                    strict_lt: bool, // true: `lhs <u rhs`; false: `lhs <=u rhs`
+                };
+                const GuardHelpers = struct {
+                    fn extract(term: MachIR.Terminator, tgt: MachIR.BlockId) ?EntryGuard {
+                        if (term != .branch_cmp) return null;
+                        const bc = term.branch_cmp;
+                        if (bc.if_true == bc.if_false or bc.lhs == bc.rhs) return null;
+                        if ((bc.cond == .lt_u and bc.if_true == tgt) or (bc.cond == .ge_u and bc.if_false == tgt)) {
+                            return .{ .lhs = bc.lhs, .rhs = bc.rhs, .strict_lt = true };
+                        }
+                        if ((bc.cond == .le_u and bc.if_true == tgt) or (bc.cond == .gt_u and bc.if_false == tgt)) {
+                            return .{ .lhs = bc.lhs, .rhs = bc.rhs, .strict_lt = false };
+                        }
+                        return null;
+                    }
+                    fn provenNonZeroAtEntry(
+                        f: *const MachIR.Func,
+                        bi: usize,
+                        vr_in: MachIR.VReg,
+                        depth: u8,
+                        p_cnt: []const u32,
+                        p0: []const u32,
+                        p1: []const u32,
+                    ) bool {
+                        if (bi == 0 or bi >= p_cnt.len) return false;
+                        const bid: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(bi)));
+                        const pc = p_cnt[bi];
+                        if (pc == 1) {
+                            const pi: usize = p0[bi];
+                            if (pi == bi or pi >= p_cnt.len) return false;
+                            if (LcHelpers.guardsNonZero(&f.blocks.items[pi], bid, vr_in)) return true;
+                            if (depth == 0) return false;
+                            // Translate `vr_in` backwards across `pi` through `mov`s only.
+                            var vr = vr_in;
+                            const pinsts = f.blocks.items[pi].insts.items;
+                            var k: usize = pinsts.len;
+                            while (k > 0) {
+                                k -= 1;
+                                const p_inst = pinsts[k];
+                                if (p_inst == .mov and p_inst.mov.dst == vr) {
+                                    if (vregRedefinedAfter(pinsts, k + 1, p_inst.mov.src)) return false;
+                                    vr = p_inst.mov.src;
+                                    continue;
+                                }
+                                if (LcHelpers.defsVReg(p_inst, vr)) return false;
+                            }
+                            return provenNonZeroAtEntry(f, pi, vr, depth - 1, p_cnt, p0, p1);
+                        }
+                        if (pc == 2 and depth > 0) {
+                            const pa: usize = p0[bi];
+                            const pb: usize = p1[bi];
+                            if (pa == pb or pa == bi or pb == bi or pa >= p_cnt.len or pb >= p_cnt.len) return false;
+                            // Both predecessors must establish `vr_in != 0` on their edge to `bi`.
+                            const checkEdge = struct {
+                                fn ok(
+                                    f2: *const MachIR.Func,
+                                    pi: usize,
+                                    tgt: MachIR.BlockId,
+                                    vr_start: MachIR.VReg,
+                                    d: u8,
+                                    pc2: []const u32,
+                                    p0_2: []const u32,
+                                    p1_2: []const u32,
+                                ) bool {
+                                    if (LcHelpers.guardsNonZero(&f2.blocks.items[pi], tgt, vr_start)) return true;
+                                    var vr = vr_start;
+                                    const pinsts = f2.blocks.items[pi].insts.items;
+                                    var k: usize = pinsts.len;
+                                    while (k > 0) {
+                                        k -= 1;
+                                        const e_inst = pinsts[k];
+                                        if (e_inst == .mov and e_inst.mov.dst == vr) {
+                                            if (vregRedefinedAfter(pinsts, k + 1, e_inst.mov.src)) return false;
+                                            vr = e_inst.mov.src;
+                                            continue;
+                                        }
+                                        if (LcHelpers.defsVReg(e_inst, vr)) return false;
+                                    }
+                                    return provenNonZeroAtEntry(f2, pi, vr, d - 1, pc2, p0_2, p1_2);
+                                }
+                            }.ok;
+                            return checkEdge(f, pa, bid, vr_in, depth, p_cnt, p0, p1) and
+                                checkEdge(f, pb, bid, vr_in, depth, p_cnt, p0, p1);
+                        }
+                        return false;
+                    }
+                    fn isInfeasiblePred(
+                        f: *const MachIR.Func,
+                        cand_bi: usize,
+                        target_bid: MachIR.BlockId,
+                        g_in: EntryGuard,
+                        p_cnt: []const u32,
+                        p0: []const u32,
+                        p1: []const u32,
+                        in_l: []const bool,
+                    ) bool {
+                        if (cand_bi == 0 or cand_bi >= in_l.len or in_l[cand_bi]) return false;
+                        if (cand_bi == target_bid.index()) return false;
+                        const cblk = &f.blocks.items[cand_bi];
+                        if (cblk.term != .jump or cblk.term.jump != target_bid) return false;
+                        if (p_cnt[cand_bi] != 1) return false;
+                        const pp: usize = p0[cand_bi];
+                        if (pp >= in_l.len or in_l[pp] or pp == cand_bi or pp == target_bid.index()) return false;
+
+                        // Translate `(g_in.lhs, g_in.rhs)` backwards across `cand_bi` through `mov`s only.
+                        var gl = g_in.lhs;
+                        var gr = g_in.rhs;
+                        const cinsts = cblk.insts.items;
+                        var k: usize = cinsts.len;
+                        while (k > 0) {
+                            k -= 1;
+                            const c_inst = cinsts[k];
+                            const defs_l = LcHelpers.defsVReg(c_inst, gl);
+                            const defs_r = LcHelpers.defsVReg(c_inst, gr);
+                            if (defs_l or defs_r) {
+                                if (c_inst != .mov) return false;
+                                const m = c_inst.mov;
+                                if (defs_l) gl = m.src;
+                                if (defs_r) gr = m.src;
+                            }
+                        }
+                        const cand_bid: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(cand_bi)));
+                        const pp_term = f.blocks.items[pp].term;
+                        // Contradiction A: `pp -> cand_bi` enforces the exact negation of `gl <u gr` (or `gl <=u gr`).
+                        if (pp_term == .branch_cmp) {
+                            const bc = pp_term.branch_cmp;
+                            if (bc.if_true != bc.if_false and bc.lhs == gl and bc.rhs == gr) {
+                                if (g_in.strict_lt) {
+                                    if ((bc.cond == .ge_u and bc.if_true == cand_bid) or
+                                        (bc.cond == .lt_u and bc.if_false == cand_bid)) return true;
+                                } else {
+                                    if ((bc.cond == .gt_u and bc.if_true == cand_bid) or
+                                        (bc.cond == .le_u and bc.if_false == cand_bid)) return true;
+                                }
+                            }
+                        }
+                        // Contradiction B: `pp -> cand_bi` enforces `gr == 0`, while entry guard requires `gr >=u 1`
+                        // (either `gl <u gr` directly, or `gl <=u gr` with `gl != 0` proven at entry of `pp`).
+                        const pp_forces_gr_zero = switch (pp_term) {
+                            .branch_nz => |bn| bn.cond == gr and bn.if_zero == cand_bid and bn.if_nonzero != cand_bid,
+                            .branch_cmp_imm => |bc| bc.imm == 0 and bc.lhs == gr and bc.if_true != bc.if_false and
+                                ((bc.cond == .eq and bc.if_true == cand_bid) or
+                                    (bc.cond == .ne and bc.if_false == cand_bid) or
+                                    (bc.cond == .le_u and bc.if_true == cand_bid) or
+                                    (bc.cond == .gt_u and bc.if_false == cand_bid)),
+                            .jump, .branch_cmp, .branch_bit, .branch_fcmp, .jump_table, .ret, .tail_call, .trap => false,
+                        };
+                        if (pp_forces_gr_zero) {
+                            if (g_in.strict_lt) return true;
+                            // Check `gl != 0` at end of `pp` (translate through `pp` then check `provenNonZeroAtEntry`).
+                            var gl_pp = gl;
+                            const pp_insts = f.blocks.items[pp].insts.items;
+                            var pk: usize = pp_insts.len;
+                            while (pk > 0) {
+                                pk -= 1;
+                                const pp_inst = pp_insts[pk];
+                                if (pp_inst == .mov and pp_inst.mov.dst == gl_pp) {
+                                    if (vregRedefinedAfter(pp_insts, pk + 1, pp_inst.mov.src)) return false;
+                                    gl_pp = pp_inst.mov.src;
+                                    continue;
+                                }
+                                if (LcHelpers.defsVReg(pp_inst, gl_pp)) return false;
+                            }
+                            if (provenNonZeroAtEntry(f, pp, gl_pp, 4, p_cnt, p0, p1)) return true;
+                        }
+                        return false;
+                    }
+                };
+
+                // Part B: Walk backwards from end of `pre_bid` (up to 4 hops across single-pred blocks,
+                // or at most one 2-pred merge whose sibling is mathematically proven infeasible by
+                // `pre_bid -> hdr_bid`'s entry guard) to find the matching preheader store.
+                var cur_bi: usize = pre_bid.index();
+                var cur_base = c.base;
+                var cur_idx = c.idx;
+                var idx_is_zero = false;
+                var entry_guard: ?EntryGuard = GuardHelpers.extract(func.blocks.items[cur_bi].term, hdr_bid);
+                var dead_infeasible_bi: ?usize = null;
+                var visited: [5]usize = undefined;
+                var visited_cnt: usize = 0;
+                var found_pre: ?struct { bi: usize, ii: usize, init_val: MachIR.VReg } = null;
+                var pre_bad = false;
+
+                for (0..5) |_| {
+                    if (cur_bi >= orig_n or in_loop[cur_bi]) {
+                        pre_bad = true;
+                        break;
+                    }
+                    var already_vis = false;
+                    for (visited[0..visited_cnt]) |vb| {
+                        if (vb == cur_bi) already_vis = true;
+                    }
+                    if (already_vis) {
+                        pre_bad = true;
+                        break;
+                    }
+                    visited[visited_cnt] = cur_bi;
+                    visited_cnt += 1;
+
+                    const pinsts = func.blocks.items[cur_bi].insts.items;
+                    var k: usize = pinsts.len;
+                    while (k > 0) {
+                        k -= 1;
+                        const pi = pinsts[k];
+                        if (pi.operands().is_call) {
+                            pre_bad = true;
+                            break;
+                        }
+                        if (pi.writesMemory()) {
+                            if (pi != .store_mem) {
+                                pre_bad = true;
+                                break;
+                            }
+                            const st = pi.store_mem;
+                            const same_slot_base = if (idx_is_zero)
+                                (st.base == cur_base or
+                                    LcHelpers.resolvesTo(pinsts, k, st.base, cur_base) or
+                                    LcHelpers.resolvesTo(pinsts, k, cur_base, st.base))
+                            else blk_am: {
+                                const am = LcHelpers.matchAddr(pinsts, k, st.base) orelse break :blk_am false;
+                                const base_eq = am.base == cur_base or LcHelpers.resolvesTo(pinsts, k, cur_base, am.base);
+                                const idx_eq = am.idx == cur_idx or LcHelpers.resolvesTo(pinsts, k, cur_idx, am.idx);
+                                break :blk_am (base_eq and idx_eq and am.sc == c.sc);
+                            };
+                            if (same_slot_base) {
+                                if (st.offset_bytes == c.off and st.kind == .u64 and func.vregClass(st.value) == .gpr) {
+                                    found_pre = .{ .bi = cur_bi, .ii = k, .init_val = st.value };
+                                    break;
+                                }
+                                if (LcHelpers.rangesOverlap(st.offset_bytes, st.kind.byteSize(), c.off, 8)) {
+                                    pre_bad = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            pre_bad = true;
+                            break;
+                        }
+                        if (pi == .mov and pi.mov.dst == pi.mov.src) continue;
+                        if (entry_guard) |*eg| {
+                            const dl = LcHelpers.defsVReg(pi, eg.lhs);
+                            const dr = LcHelpers.defsVReg(pi, eg.rhs);
+                            if (dl or dr) {
+                                if (pi == .mov) {
+                                    if (dl) eg.lhs = pi.mov.src;
+                                    if (dr) eg.rhs = pi.mov.src;
+                                } else {
+                                    entry_guard = null;
+                                }
+                            }
+                        }
+                        const defs_b = LcHelpers.defsVReg(pi, cur_base);
+                        const defs_i = !idx_is_zero and LcHelpers.defsVReg(pi, cur_idx);
+                        if (defs_b or defs_i) {
+                            if (pi == .mov) {
+                                if (defs_b) cur_base = pi.mov.src;
+                                if (defs_i) cur_idx = pi.mov.src;
+                                continue;
+                            }
+                            if (!defs_b and defs_i and pi == .const_i64 and pi.const_i64.dst == cur_idx and pi.const_i64.value == 0) {
+                                idx_is_zero = true;
+                                continue;
+                            }
+                            pre_bad = true;
+                            break;
+                        }
+                    }
+                    if (found_pre != null or pre_bad) break;
+                    if (cur_bi == 0) break;
+                    if (pred_count[cur_bi] == 1) {
+                        if (pred0[cur_bi] == cur_bi) break;
+                        const next_bi: usize = pred0[cur_bi];
+                        if (entry_guard == null) {
+                            const cur_bid_tmp: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(cur_bi)));
+                            entry_guard = GuardHelpers.extract(func.blocks.items[next_bi].term, cur_bid_tmp);
+                        }
+                        cur_bi = next_bi;
+                    } else if (pred_count[cur_bi] == 2 and dead_infeasible_bi == null and entry_guard != null) {
+                        const pa: usize = pred0[cur_bi];
+                        const pb: usize = pred1[cur_bi];
+                        if (pa == pb or pa == cur_bi or pb == cur_bi) break;
+                        const cur_bid_tmp: MachIR.BlockId = @fromBackingInt(@as(u32, @intCast(cur_bi)));
+                        const pa_dead = GuardHelpers.isInfeasiblePred(func, pa, cur_bid_tmp, entry_guard.?, pred_count, pred0, pred1, in_loop);
+                        const pb_dead = GuardHelpers.isInfeasiblePred(func, pb, cur_bid_tmp, entry_guard.?, pred_count, pred0, pred1, in_loop);
+                        if (pa_dead and !pb_dead) {
+                            dead_infeasible_bi = pa;
+                            cur_bi = pb;
+                        } else if (pb_dead and !pa_dead) {
+                            dead_infeasible_bi = pb;
+                            cur_bi = pa;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                const pre_match = found_pre orelse continue;
+                // Rewrite: save `init_val` into fresh loop-invariant VReg at the preheader store and replace `ld`!
+                const saved = func.newVReg();
+                try func.blocks.items[pre_match.bi].insts.insert(func.allocator, pre_match.ii, .{ .mov = .{
+                    .dst = saved,
+                    .src = pre_match.init_val,
+                } });
+                if (dead_infeasible_bi) |dead_bi| {
+                    // Static-def completeness for RegAlloc/RegAllocCertify along the dynamically
+                    // infeasible sibling edge (which always branches away from `hdr_bid` at `pre_bid`).
+                    try func.blocks.items[dead_bi].insts.append(func.allocator, .{ .const_i64 = .{
+                        .dst = saved,
+                        .value = 0,
+                    } });
+                }
+                func.blocks.items[ld_bi].insts.items[ld_ii] = .{ .mov = .{
+                    .dst = c.dst,
+                    .src = saved,
+                } };
             }
         }
     }
