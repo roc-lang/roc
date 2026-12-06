@@ -40,10 +40,15 @@ pub const BuiltinListOp = enum(u8) {
     map_try_bang,
     keep_if_try_bang,
 
+    /// Whether this combinator is a root list generator (takes no input list).
+    pub fn isRootProducer(self: BuiltinListOp) bool {
+        return self == .repeat;
+    }
+
     /// Whether this combinator is a fusible intermediate list producer.
     pub fn isProducer(self: BuiltinListOp) bool {
         return switch (self) {
-            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index => true,
+            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .join_map, .take_first, .drop_first => true,
             .none,
             .fold,
             .fold_with_index,
@@ -55,9 +60,6 @@ pub const BuiltinListOp = enum(u8) {
             .sum,
             .min,
             .max,
-            .join_map,
-            .take_first,
-            .drop_first,
             .repeat,
             .str_join_with,
             .map_try,
@@ -89,11 +91,11 @@ pub const BuiltinListOp = enum(u8) {
             .sum,
             .min,
             .max,
-            => true,
-            .none,
             .join_map,
             .take_first,
             .drop_first,
+            => true,
+            .none,
             .repeat,
             .str_join_with,
             .map_try,

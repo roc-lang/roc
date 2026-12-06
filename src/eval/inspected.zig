@@ -4648,6 +4648,58 @@ test "ListFusion preserves exact first-crash message across interpreter, dev, wa
             ,
             .expected_substr = "keep_before_find",
         },
+        // M2: join_map |> map |> fold — Drain loop A must finish current inner list before fold crashes!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    gs = [[$a, 2], [3, 4]]
+            \\    flat = List.join_map(gs, |g| g)
+            \\    mapped = List.map(flat, |x| if x == 2 { crash "jm_inner_drain_boom" } else { x })
+            \\    List.fold(mapped, 0.I64, |acc, x| if x == 1 { crash "jm_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "jm_inner_drain_boom",
+        },
+        // M2: join_map |> map_with_index |> fold — Drain loop A updates counter for Drain loop B across outer boundary!
+        // Flattened items: [10 (idx=0), 20 (idx=1)] then [30 (idx=2), 40 (idx=3)] -> crashes iff idx == 3!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 10.I64
+            \\    gs = [[$a, 20], [30, 40]]
+            \\    flat = List.join_map(gs, |g| g)
+            \\    indexed = List.map_with_index(flat, |x, i| if i == 3 { crash "jm_mwi_idx3_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 10 { crash "jm_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "jm_mwi_idx3_boom",
+        },
+        // M2: keep_if (may trap) |> take_first(1) |> fold — MUST NOT early-break and skip later keep_if crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2, 99]
+            \\    kept = List.keep_if(xs, |x| if x == 99 { crash "keep_before_take" } else { True })
+            \\    taken = List.take_first(kept, 1)
+            \\    List.fold(taken, 0.I64, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "keep_before_take",
+        },
+        // M2: List.repeat root |> map_with_index |> fold — cold_drain over repeat root preserves earlier stage crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $v = 7.I64
+            \\    rep = List.repeat($v, 4)
+            \\    indexed = List.map_with_index(rep, |x, i| if i == 2 { crash "repeat_mwi_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 7 { crash "repeat_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "repeat_mwi_boom",
+        },
     };
 
     const expectCrashMsg = struct {

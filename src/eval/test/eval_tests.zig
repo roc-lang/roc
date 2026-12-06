@@ -8905,6 +8905,55 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "(42, 0, Ok(6), Ok(18), Err(ListWasEmpty), Err(ListWasEmpty), 6, Ok(-5), Ok(8))" },
     },
+    .{
+        .name = "list fusion: join_map producer, growing list consumer, and short-circuiting",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 1.I64
+        \\    gs = [[1.I64, 2], [], [3, 4, 5]]
+        \\    s1 = List.fold(List.map(List.keep_if(List.join_map(gs, |g| g), |x| x % 2 == 1), |x| x * 10 + $k), 0.I64, |acc, v| acc + v)
+        \\    out_grow = List.map(List.join_map(gs, |g| g), |x| x + $k)
+        \\    cons_jm = List.join_map(List.keep_if([1.I64, 2, 3], |x| x != 2), |x| [x, x * 10])
+        \\    any_hit = List.any(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x == 3)
+        \\    ff_hit = List.find_first(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x > 2)
+        \\    ff_miss = List.find_first(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x > 9)
+        \\    (s1, out_grow, cons_jm, any_hit, ff_hit, ff_miss)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(93, [2, 3, 4, 5, 6], [1, 10, 3, 30], True, Ok(3), Err(NotFound))" },
+    },
+    .{
+        .name = "list fusion: drop_first and take_first root, mid-pipeline, and edge limits",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $bias = 1.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        \\    s1 = List.fold(List.map(List.take_first(List.drop_first(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), 1), 2), |x| U64.plus_wrap(x, $bias)), 0.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    s_zero = List.fold(List.take_first(List.keep_if(xs, |x| x > 0), 0), 99.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    s_root_drop = List.fold(List.map(List.drop_first(xs, 7), |x| x), 0.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    out_take = List.take_first(List.keep_if(xs, |x| x > 3), 3)
+        \\    out_drop = List.drop_first(List.keep_if(xs, |x| x > 6), 2)
+        \\    (s1, s_zero, s_root_drop, out_take, out_drop)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(12, 99, 27, [4, 5, 6], [9, 10])" },
+    },
+    .{
+        .name = "list fusion: List.repeat root producer pipelines",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $v = 5.I64
+        \\    s1 = List.fold(List.keep_if(List.map_with_index(List.repeat($v, 6), |x, i| x + U64.to_i64_wrap(i)), |x| x % 2 == 1), 0.I64, |acc, y| acc + y)
+        \\    s0 = List.fold(List.map(List.repeat($v, 0), |x| x + 1), 42.I64, |acc, y| acc + y)
+        \\    out1 = List.map(List.drop_first(List.repeat($v, 4), 2), |x| x * 2)
+        \\    (s1, s0, out1)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(21, 42, [10, 10])" },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;
