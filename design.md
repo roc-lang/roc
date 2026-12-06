@@ -24510,9 +24510,7 @@ body, Monotype instantiates it in the body's own context while the body
 lowers, where its scope binds those variables. The resulting cells seal with
 the body's graph and relocate into the coordinator's store when the body
 commits, the same way the body's own requests do. The body that consumes the
-evidence imports those sealed types. A substitution whose checked types are
-all closed mentions no variable of the recording body, so it travels as
-checked types and instantiates in a fresh context of its module.
+evidence imports those sealed types.
 
 An evidence-dependent dispatch whose checked plan authorizes nested-contract
 reuse consumes the already-materialized contract directly. Its targets and
