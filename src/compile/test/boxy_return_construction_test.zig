@@ -22,7 +22,7 @@ test "boxy returned constructors forward storage while a shared intermediate sta
         \\    echo!(Str.inspect(keep(args)))
         \\    Ok({})
         \\}
-    , .{ .specialization_strategy = .boxy, .proc_debug_names = true }, inspect);
+    , .{ .specialization_strategy = .boxy }, inspect);
 }
 
 fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
@@ -36,12 +36,12 @@ fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLi
                 (std.mem.endsWith(u8, name, expected) and name[name.len - expected.len - 1] == '.')) break i;
         } else continue;
         found[matched] = true;
-        const result = proc.dyn_result orelse return error.TestUnexpectedResult;
+        const result = proc.dyn_result.get() orelse return error.TestUnexpectedResult;
         var work: std.ArrayList(lir.LIR.CFStmtId) = .empty;
         defer work.deinit(std.testing.allocator);
         var visited = collections.DenseMap(lir.LIR.CFStmtId, void).init(std.testing.allocator);
         defer visited.deinit();
-        try work.append(std.testing.allocator, proc.body.?);
+        try work.append(std.testing.allocator, proc.body.get().?);
         var in_result: usize = 0;
         var in_frame: usize = 0;
         while (work.pop()) |id| {
@@ -64,7 +64,7 @@ fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLi
                         }
                     },
                     .copy => try std.testing.expect(stmt.dyn.target != result),
-                    .frame_alloc, .desc_list, .desc_box, .desc_record, .desc_declared_record, .desc_tuple, .desc_presence_slot, .desc_tag_union, .desc_args, .desc_nominal, .desc_recursive_box, .desc_recursive_open, .desc_recursive_close, .desc_note, .dict_patch, .dict_compose, .dict_record, .dict_method, .field_addr, .field_addr_named, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_discriminant_of, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                    .frame_alloc, .table_entry, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                 }
             }
             try lir.BodyClone.appendSuccessors(store, &work, id, std.testing.allocator);

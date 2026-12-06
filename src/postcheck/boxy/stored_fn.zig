@@ -4,19 +4,28 @@
 //! A function value under `.boxy` is an erased callable: a worker's code and
 //! what the worker captured, which is values, the descriptors of its scope's
 //! type variables, and dictionaries, themselves erased callables. A stored
-//! function records exactly that: a recipe naming the worker, the types the
-//! descriptors describe, and the captured values and dictionaries as nodes
-//! of the constant store. Restoring it rebuilds the worker from the recipe
-//! and packs the same captures, so nothing is inferred about the value.
+//! function records exactly that: a worker recipe, value captures as constant
+//! store nodes, and an immutable graph of descriptors with their override
+//! scopes, callable captures, and table inputs. Restoring it reserves the graph
+//! before connecting its edges. No runtime constructor is emitted.
 //!
 //! The recipe is bytes the constant store keeps opaque but for its first
-//! table: the modules it names, by checked key, each once, which the store
-//! reads to name a stored function in an identity by its modules' link names
-//! and to move it to the modules' current versions
-//! (`ConstStore.recipeModuleKeys`). Then come a table of the types the recipe
+//! two tables: the modules it names, by checked key, each once, which the
+//! store reads to name a stored function in an identity by its modules' link
+//! names and to move it to the modules' current versions
+//! (`ConstStore.recipeModuleKeys`), and the position of each template it
+//! names, which the store leaves out of what names the function
+//! (`ConstStore.recipeBody`). Then come a table of the types the recipe
 //! names, generic where the worker's own types are, then the worker, then
-//! the closed type each captured descriptor describes; a module in those is
-//! an index into the first table.
+//! the capture graph and its table-input and capture-descriptor roots. Every
+//! module reference is an index into the first table. A worker is named as
+//! its identity names it (`Program.workerIdentity`), but for its module: a
+//! template by its name within its module (`Program.templateNameWithin`) and
+//! an index into the positions table, a lambda by its owner and its place
+//! among the owner's nested procedure sites, a default by its place among its
+//! module's defaults. Nothing after the module table names a module itself,
+//! as the lowering that stores a recipe and the one that reads it can name
+//! modules differently.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -26,63 +35,87 @@ const lir_core = @import("lir_core");
 const boxy_runtime = @import("boxy_runtime");
 
 const types = @import("types.zig");
+const Tables = @import("tables.zig");
 const lower = @import("lower.zig");
 const const_schema = @import("const_schema.zig");
+const const_store = check.ConstStore;
 const Codec = @import("codec.zig");
 const body = @import("body.zig");
+const StaticDescs = @import("static_descs.zig").StaticDescs;
 
 const Allocator = std.mem.Allocator;
 const checked = check.CheckedModule;
 const LIR = lir_core.LIR;
+const checked_names = check.CheckedNames;
 const LirProgram = lir_core.Program;
 const TypeDesc = boxy_runtime.desc.TypeDesc;
-const InProcessState = boxy_runtime.compiled.InProcessState;
 const TypeId = types.TypeId;
 const Program = lower.Program;
 const WorkerId = lower.WorkerId;
 const invariant = types.invariant;
 
-/// What a worker's erased callable captures, in the order a body packs it:
-/// `values`, then `descs` descriptors, then `dicts` erased callables.
+/// What a worker's erased callable captures: `values`, then its type
+/// table, which has `inputs` inputs, unless it has none.
 pub const CaptureShape = struct {
     values: []const TypeId,
-    descs: u32,
-    dicts: u32,
+    inputs: u32,
+    /// Where the descriptors of the variables `values` mention are: the
+    /// callable's table first, then each creator's table its scope is read
+    /// through (`Tables.InputLayout`).
+    scope: []const ScopeLevel,
     /// The callable is an immortal dictionary (`Builder.composeDictionary`).
     composed: bool,
 };
 
+/// One table of a captured table's chain: whether its first input is its
+/// creator's table, how many variables its creator's scope has, and how
+/// many inputs describe the variables its own scope adds, which follow the
+/// creator's table.
+pub const ScopeLevel = struct { scope_table: bool, inherited_descs: u32, own_descs: u32 };
+
 /// The capture shape of `id`, which is a worker some body packs as a
 /// function value.
-pub fn captureShape(program: *Program, id: WorkerId) CaptureShape {
+pub fn captureShape(program: *Program, id: WorkerId) Allocator.Error!CaptureShape {
     const worker = program.worker(id).*;
-    return switch (worker.key) {
-        .lambda => .{
-            .values = worker.capture_types,
-            .descs = @intCast(worker.scheme_vars.len - worker.own_descs),
-            .dicts = worker.capturedDictionaryCount() + worker.capturedLiteralCount(),
-            .composed = false,
-        },
-        .adapter => .{ .values = worker.capture_types, .descs = @intCast(worker.scheme_vars.len), .dicts = 0, .composed = false },
-        .method_entry => |target| blk: {
-            const target_worker = program.worker(target).*;
-            break :blk .{
-                .values = &.{},
-                .descs = @intCast(target_worker.scheme_vars.len),
-                .dicts = @intCast(target_worker.dictionary_params.len + target_worker.literal_params),
-                .composed = true,
-            };
-        },
-        .structural, .structural_map => .{ .values = &.{}, .descs = worker.structural_descs, .dicts = 0, .composed = true },
-        .crash_dictionary, .literal_thunk, .root_slot => .{ .values = &.{}, .descs = 0, .dicts = 0, .composed = true },
-        .codec => |index| .{
-            .values = worker.capture_types,
-            .descs = @intCast(worker.scheme_vars.len),
-            .dicts = 0,
-            .composed = program.codec.pieces.items[index].kind == .constructor,
-        },
-        .template, .default, .root, .static_data, .convert => invariant("a worker that is no function value reached a stored function"),
+    const values: []const TypeId, const composed = switch (worker.key) {
+        .lambda, .adapter => .{ worker.capture_types, false },
+        .codec => |index| .{ worker.capture_types, program.codec.pieces.items[index].kind == .constructor },
+        .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .{ &.{}, true },
+        .template, .default, .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
     };
+    // A procedure whose calls pass its table captures none.
+    if (program.perCall(id)) return .{ .values = values, .inputs = 0, .scope = &.{}, .composed = composed };
+    var scope: std.ArrayList(ScopeLevel) = .empty;
+    var current = id;
+    while (true) {
+        const inputs = program.inputLayout(current);
+        try scope.append(program.arena.allocator(), .{ .scope_table = inputs.scope_table, .inherited_descs = inputs.inherited.descs, .own_descs = inputs.own.descs });
+        if (!inputs.scope_table) break;
+        current = program.worker(current).key.lambda.outer;
+    }
+    return .{ .values = values, .inputs = program.inputCount(id), .scope = scope.items, .composed = composed };
+}
+
+/// The types the descriptors of a captured table's scope describe, by
+/// variable: `roots` are the table's inputs in `graph`, and `scope` says
+/// where each variable's descriptor is in them or in its creators' tables.
+fn captureBinding(allocator: Allocator, graph: []const CaptureNode, roots: []const u32, scope: []const ScopeLevel) Allocator.Error![]TypeId {
+    if (scope.len == 0) return try allocator.alloc(TypeId, 0);
+    const bound = try allocator.alloc(TypeId, scope[0].inherited_descs + scope[0].own_descs);
+    var refs = roots;
+    for (scope) |level| {
+        const first: u32 = @intFromBool(level.scope_table);
+        for (0..level.own_descs) |index| bound[level.inherited_descs + index] = captureType(graph, refs[first + index]);
+        if (!level.scope_table) {
+            if (level.inherited_descs != 0) invariant("a captured table inherits a scope through no table");
+            break;
+        }
+        refs = switch (graph[refs[0]]) {
+            .table => |table| table.inputs,
+            .desc, .callable, .zero => invariant("a captured lambda table's first input is not its creator's table"),
+        };
+    }
+    return bound;
 }
 
 /// One captured value of a stored function: read it at `ptr`, by `plan`,
@@ -90,6 +123,10 @@ pub fn captureShape(program: *Program, id: WorkerId) CaptureShape {
 pub const Capture = struct {
     plan: LirProgram.ConstPlanId,
     layout_idx: layout.Idx,
+    /// The captured value's type, which the const store writer steps into
+    /// the types of its parts (`partType`) and stores a part holding no
+    /// function at (`storedType`).
+    ty: TypeId,
     ptr: [*]u8,
 };
 
@@ -97,8 +134,233 @@ pub const Capture = struct {
 pub const Described = struct {
     /// Owned by the `allocator` `describe` was given.
     recipe: []const u8,
-    /// Its values, then its dictionaries. Owned by the same allocator.
+    /// Its value captures. Immutable table captures are explicit recipe edges.
+    /// Owned by the same allocator.
     captures: []const Capture,
+};
+
+/// A completed table's capture graph. These are producer records, not requests
+/// to resolve methods from types. References may point forward or form cycles.
+const CaptureNode = union(enum(u8)) {
+    desc: struct { ty: TypeId, scoped: []const CaptureOverride },
+    callable: struct { worker: CaptureWorker, captures: []const u32 },
+    table: struct { worker: CaptureWorker, inputs: []const u32 },
+    zero,
+};
+const CaptureOverride = struct { nominal: TypeId, methods: [3]?u32 };
+const CaptureWorker = union(enum) {
+    local: WorkerId,
+    encoded: struct { bytes: []const u8, modules: []const [32]u8, types: []const TypeId, templates: []const u8, link_names: bool },
+
+    fn reader(encoded: @FieldType(CaptureWorker, "encoded"), program: *Program) Decoder {
+        return .{ .program = program, .bytes = encoded.bytes, .modules = encoded.modules, .table = @constCast(encoded.types), .templates = encoded.templates, .link_names = encoded.link_names };
+    }
+
+    fn resolve(self: *const CaptureWorker, program: *Program) Allocator.Error!WorkerId {
+        return switch (self.*) {
+            .local => |id| id,
+            .encoded => |encoded| blk: {
+                var input = reader(encoded, program);
+                break :blk try input.worker();
+            },
+        };
+    }
+};
+
+const CaptureGraphBuilder = struct {
+    retained: *Retained,
+    /// Serialization-local storage; none of these edges escape the encoder.
+    scratch: Allocator,
+    nodes: std.ArrayList(CaptureNode) = .empty,
+    words: std.HashMapUnmanaged(StaticDescs.CaptureWord, u32, StaticDescs.WordContext, std.hash_map.default_max_load_percentage) = .empty,
+
+    fn deinit(self: *CaptureGraphBuilder) void {
+        self.words.deinit(self.retained.allocator);
+        self.nodes.deinit(self.retained.allocator);
+    }
+
+    fn word(self: *CaptureGraphBuilder, value: StaticDescs.CaptureWord) Allocator.Error!u32 {
+        const allocator = self.retained.allocator;
+        const scratch = self.scratch;
+        const entry = try self.words.getOrPut(allocator, value);
+        if (entry.found_existing) return entry.value_ptr.*;
+        const index: u32 = @intCast(self.nodes.items.len);
+        entry.value_ptr.* = index;
+        try self.nodes.append(allocator, undefined);
+        const producer = &self.retained.program.static_descs;
+        const node: CaptureNode = switch (value) {
+            .desc => |ty| .{ .desc = .{ .ty = ty, .scoped = &.{} } },
+            .scoped_desc => |scoped| blk: {
+                const entries = producer.scopeEntries(scoped.scope);
+                const overrides = try scratch.alloc(CaptureOverride, entries.len);
+                for (entries, overrides) |source, *override| {
+                    override.* = .{ .nominal = source.nominal, .methods = undefined };
+                    for (source.methods, &override.methods) |method, *out| out.* = if (method) |capture| try self.word(capture) else null;
+                }
+                break :blk .{ .desc = .{ .ty = scoped.ty, .scoped = overrides } };
+            },
+            .callable => |id| blk: {
+                const callable = producer.captured_callables.get(id) orelse invariant("an immutable capture has no callable producer record");
+                const worker = self.retained.workers.get(callable.identity) orelse invariant("an immutable capture has no worker producer record");
+                break :blk .{ .callable = .{ .worker = .{ .local = worker }, .captures = try self.span(callable.words) } };
+            },
+            .table => |id| blk: {
+                const ordinal = producer.captured_tables.get(id) orelse invariant("an immutable capture has no table producer record");
+                const table = producer.unfilled_tables.items[ordinal];
+                break :blk .{ .table = .{ .worker = .{ .local = table.worker }, .inputs = try self.span(table.inputs) } };
+            },
+            .zero => .zero,
+            .node, .int => invariant("a function table input captures neither a descriptor nor a callable"),
+        };
+        self.nodes.items[index] = node;
+        return index;
+    }
+
+    fn span(self: *CaptureGraphBuilder, values: []const StaticDescs.CaptureWord) Allocator.Error![]const u32 {
+        const refs = try self.scratch.alloc(u32, values.len);
+        for (refs, values) |*ref, value| ref.* = try self.word(value);
+        return refs;
+    }
+};
+
+fn encodeCaptureRefs(encoder: *Encoder, refs: []const u32) Allocator.Error!void {
+    try encoder.word(@intCast(refs.len));
+    for (refs) |ref| try encoder.word(ref);
+}
+
+fn encodeCaptureWorker(encoder: *Encoder, worker: CaptureWorker) Allocator.Error!void {
+    const size_at = encoder.bytes.items.len;
+    try encoder.word(0);
+    const start = encoder.bytes.items.len;
+    switch (worker) {
+        .local => |id| try encoder.worker(id),
+        .encoded => |encoded| {
+            var input = CaptureWorker.reader(encoded, encoder.program);
+            try encoder.importWorker(&input);
+        },
+    }
+    std.mem.writeInt(u32, encoder.bytes.items[size_at..][0..4], @intCast(encoder.bytes.items.len - start), .little);
+}
+
+fn encodeCaptureGraph(encoder: *Encoder, graph: []const CaptureNode) Allocator.Error!void {
+    try encoder.word(@intCast(graph.len));
+    for (graph) |node| {
+        try encoder.bytes.append(encoder.allocator, @backingInt(std.meta.activeTag(node)));
+        switch (node) {
+            .desc => |desc| {
+                try encoder.typeOf(desc.ty);
+                try encoder.word(@intCast(desc.scoped.len));
+                for (desc.scoped) |override| {
+                    try encoder.typeOf(override.nominal);
+                    for (override.methods) |method| {
+                        try encoder.bytes.append(encoder.allocator, @intFromBool(method != null));
+                        if (method) |ref| try encoder.word(ref);
+                    }
+                }
+            },
+            .callable => |callable| {
+                try encodeCaptureWorker(encoder, callable.worker);
+                try encodeCaptureRefs(encoder, callable.captures);
+            },
+            .table => |table| {
+                try encodeCaptureWorker(encoder, table.worker);
+                try encodeCaptureRefs(encoder, table.inputs);
+            },
+            .zero => {},
+        }
+    }
+}
+
+fn decodeCaptureRefs(input: *Decoder) Allocator.Error![]const u32 {
+    const refs = try input.program.arena.allocator().alloc(u32, input.word());
+    for (refs) |*ref| ref.* = input.word();
+    return refs;
+}
+
+fn decodeCaptureWorker(input: *Decoder, type_table: []const TypeId) CaptureWorker {
+    const len = input.word();
+    return .{ .encoded = .{ .bytes = input.take(len), .modules = input.modules, .types = type_table, .templates = input.templates, .link_names = input.link_names } };
+}
+
+fn decodeCaptureGraph(input: *Decoder) Allocator.Error![]const CaptureNode {
+    const arena = input.program.arena.allocator();
+    const type_table = try arena.dupe(TypeId, input.table);
+    const nodes = try arena.alloc(CaptureNode, input.word());
+    for (nodes) |*node| {
+        const tag: std.meta.Tag(CaptureNode) = @fromBackingInt(input.byte());
+        node.* = switch (tag) {
+            .desc => blk: {
+                const ty = input.typeOf();
+                const scoped = try arena.alloc(CaptureOverride, input.word());
+                for (scoped) |*override| {
+                    override.* = .{ .nominal = input.typeOf(), .methods = undefined };
+                    for (&override.methods) |*method| method.* = if (input.byte() != 0) input.word() else null;
+                }
+                break :blk .{ .desc = .{ .ty = ty, .scoped = scoped } };
+            },
+            .callable => blk: {
+                const worker = decodeCaptureWorker(input, type_table);
+                break :blk .{ .callable = .{ .worker = worker, .captures = try decodeCaptureRefs(input) } };
+            },
+            .table => blk: {
+                const worker = decodeCaptureWorker(input, type_table);
+                break :blk .{ .table = .{ .worker = worker, .inputs = try decodeCaptureRefs(input) } };
+            },
+            .zero => .zero,
+        };
+    }
+    return nodes;
+}
+
+fn captureType(graph: []const CaptureNode, index: u32) TypeId {
+    return switch (graph[index]) {
+        .desc => |desc| desc.ty,
+        .callable, .table, .zero => invariant("a table descriptor input has no type"),
+    };
+}
+
+/// Keep only the completed value's reachable capture graph, in root order.
+/// Unrelated tables of a cached producer are not part of the stored value.
+const CaptureSelection = struct {
+    allocator: Allocator,
+    scratch: Allocator,
+    source: []const CaptureNode,
+    domain: [32]u8 = @splat(0),
+    nodes: std.ArrayList(CaptureNode) = .empty,
+    indices: std.AutoHashMapUnmanaged(struct { domain: [32]u8, index: u32 }, u32) = .empty,
+
+    fn deinit(self: *CaptureSelection) void {
+        self.nodes.deinit(self.allocator);
+        self.indices.deinit(self.allocator);
+    }
+
+    fn ref(self: *CaptureSelection, old: u32) Allocator.Error!u32 {
+        const entry = try self.indices.getOrPut(self.allocator, .{ .domain = self.domain, .index = old });
+        if (entry.found_existing) return entry.value_ptr.*;
+        const index: u32 = @intCast(self.nodes.items.len);
+        entry.value_ptr.* = index;
+        try self.nodes.append(self.allocator, undefined);
+        const node: CaptureNode = switch (self.source[old]) {
+            .desc => |desc| blk: {
+                const scoped = try self.scratch.dupe(CaptureOverride, desc.scoped);
+                for (scoped) |*override| for (&override.methods) |*method| {
+                    if (method.*) |id| method.* = try self.ref(id);
+                };
+                break :blk .{ .desc = .{ .ty = desc.ty, .scoped = scoped } };
+            },
+            .callable => |callable| .{ .callable = .{ .worker = callable.worker, .captures = try self.span(callable.captures) } },
+            .table => |table| .{ .table = .{ .worker = table.worker, .inputs = try self.span(table.inputs) } },
+            .zero => .zero,
+        };
+        self.nodes.items[index] = node;
+        return index;
+    }
+
+    fn span(self: *CaptureSelection, refs: []const u32) Allocator.Error![]const u32 {
+        const out = try self.scratch.alloc(u32, refs.len);
+        for (refs, out) |old, *new| new.* = try self.ref(old);
+        return out;
+    }
 };
 
 /// A lowered compile-time program's types and workers, kept for reading the
@@ -108,47 +370,139 @@ pub const Retained = struct {
     allocator: Allocator,
     program: *Program,
     workers: std.AutoHashMapUnmanaged(LIR.ProcIdentity, WorkerId) = .empty,
-    /// The closed type of each descriptor resolved so far.
-    desc_types: std.AutoHashMapUnmanaged(*const TypeDesc, TypeId) = .empty,
+    metadata: ?MetadataSource = null,
+    imported: std.AutoHashMapUnmanaged([32]u8, *ImportedMetadata) = .empty,
 
     /// Free the retained program and everything read from it.
     pub fn deinit(self: *Retained) void {
         self.workers.deinit(self.allocator);
-        self.desc_types.deinit(self.allocator);
+        self.imported.deinit(self.allocator);
         self.program.release();
         self.allocator.destroy(self.program);
         self.allocator.destroy(self);
     }
 
     /// Read the function value of the proc `proc` whose capture record is at
-    /// `capture`, as `composition` composed its descriptors.
+    /// `capture`.
+    /// Describe the function value at `capture`, stored in the constants of
+    /// the module with checked key `store_module`.
     pub fn describe(
         self: *Retained,
         allocator: Allocator,
         result: *LirProgram.Result,
+        store_module: checked.ModuleId,
         proc: LIR.LirProcSpecId,
         capture: [*]u8,
-        composition: *InProcessState,
     ) Allocator.Error!Described {
         const program = self.program;
         program.result = result.*;
         defer result.* = program.result;
-        const worker_id = self.workers.get(result.store.getProcSpec(proc).identity) orelse
+        const worker_id = self.workers.get(result.store.getProcSpecImmediate(proc).identity) orelse
             invariant("a stored function value's code is no worker of its program");
-        const shape = captureShape(program, worker_id);
+        return try self.describeCapture(allocator, program.moduleByKey(store_module).index, try captureShape(program, worker_id), .{ .local = worker_id }, capture);
+    }
+
+    pub fn describeImported(self: *Retained, allocator: Allocator, result: *LirProgram.Result, store_module: checked.ModuleId, owner: [32]u8, identity: LIR.ProcIdentity, capture: [*]u8) Allocator.Error!Described {
+        self.program.result = result.*;
+        defer result.* = self.program.result;
+        const imported = try self.importMetadata(owner);
+        const function = imported.functions.get(identity) orelse invariant("a cached function's metadata has no such worker");
+        return try self.describeCapture(allocator, self.program.moduleByKey(store_module).index, function.shape, .{ .imported = .{ .metadata = imported, .function = function } }, capture);
+    }
+
+    /// The type of a captured value (`Capture.ty`) and of its parts.
+    pub const PartTypeId = TypeId;
+
+    /// How a part of a stored value is reached from the value holding it,
+    /// as the value's const plan reaches the part's plan
+    /// (`const_schema.constPlanOf`).
+    pub const PartStep = union(enum) {
+        list_item,
+        box_payload,
+        /// A record's field, as its storage slot, or a tuple's item.
+        component: u32,
+        /// Payload `index` of the tag at position `variant` among its
+        /// type's tags, the variant's discriminant in the type's plan.
+        tag_payload: struct { variant: u32, index: u32 },
+        nominal_backing,
+    };
+
+    /// The type of the part `step` reaches of a value of type `ty`.
+    pub fn partType(self: *Retained, result: *LirProgram.Result, ty: TypeId, step: PartStep) Allocator.Error!TypeId {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        const store = &program.store;
+        return switch (step) {
+            .nominal_backing => try program.layouts.converter.backing(ty),
+            .list_item => switch (store.get(ty)) {
+                .list => |item| item,
+                .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a stored list's type is no list"),
+            },
+            .box_payload => switch (store.get(ty)) {
+                .box => |payload| payload,
+                .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a stored box's type is no box"),
+            },
+            .component => |index| switch (store.get(ty)) {
+                .tuple => |items| store.span(items)[index],
+                .record => |record| try program.layouts.fieldStorage(store.fieldSpan(record.fields)[index]),
+                .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored product's type is no product"),
+            },
+            .tag_payload => |payload| switch (store.get(ty)) {
+                .tag_union => |tag_union| store.span(store.tagSpan(tag_union.tags)[payload.variant].payloads)[payload.index],
+                .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a stored tag's type is no tag union"),
+            },
+        };
+    }
+
+    /// Whether `ty` holds no type variable.
+    pub fn typeIsClosed(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        return program.store.isClosed(ty);
+    }
+
+    /// The stored type of a part of type `ty` holding no function, in
+    /// `result`'s types.
+    pub fn storedType(self: *Retained, result: *LirProgram.Result, ty: TypeId) Allocator.Error!const_store.ConstTypeId {
+        const program = self.program;
+        program.result = result.*;
+        defer result.* = program.result;
+        return try const_schema.constTypeOf(program, ty);
+    }
+
+    fn importMetadata(self: *Retained, owner: [32]u8) Allocator.Error!*ImportedMetadata {
+        if (self.imported.get(owner)) |loaded| return loaded;
+        const source = self.metadata orelse invariant("a cached function has no metadata source");
+        const loaded = try ImportedMetadata.load(self.program, source.get(source.context, owner));
+        try self.imported.put(self.allocator, owner, loaded);
+        return loaded;
+    }
+
+    const Recipe = union(enum) {
+        local: WorkerId,
+        imported: struct { metadata: *ImportedMetadata, function: ImportedFunction },
+    };
+
+    fn describeCapture(self: *Retained, allocator: Allocator, store_module: types.ModuleIndex, shape: CaptureShape, source: Recipe, capture: [*]u8) Allocator.Error!Described {
+        const program = self.program;
         const open = !try allClosed(program, shape.values);
-        const word_count = shape.descs + shape.dicts;
+        const has_table = shape.inputs != 0;
+        const word_count: u32 = @intFromBool(has_table);
 
         // Where each capture is: a closed record's order is values, then
-        // words; a dynamic record's is its own descriptor, words, then values.
+        // the type table; a dynamic record's is its own descriptor and
+        // capacity, the type table, then values.
         const offsets = try allocator.alloc(u32, shape.values.len + word_count);
         defer allocator.free(offsets);
         if (open) {
+            const leading = body.Builder.capture_record_leading_words;
             const record_desc: *const TypeDesc = @ptrCast(@alignCast(readWord(capture)));
-            for (0..word_count) |index| offsets[shape.values.len + index] = record_desc.fieldOffset(@intCast(1 + index));
-            for (0..shape.values.len) |index| offsets[index] = record_desc.fieldOffset(@intCast(1 + word_count + index));
+            for (0..word_count) |index| offsets[shape.values.len + index] = record_desc.fieldOffset(@intCast(leading + index));
+            for (0..shape.values.len) |index| offsets[index] = record_desc.fieldOffset(@intCast(leading + word_count + index));
         } else if (offsets.len != 0) {
-            const record = try closedRecordLayout(program, shape);
+            const record = try closedRecordLayout(program, shape.values, word_count);
             if (record != .zst) {
                 const layouts = &program.result.layouts;
                 const struct_idx = layouts.getLayout(record).getStruct().idx;
@@ -158,64 +512,613 @@ pub const Retained = struct {
             }
         }
 
-        const bound = try allocator.alloc(TypeId, shape.descs);
+        // The table's producer supplies every immutable input and capture
+        // edge. Its scope is data, including override callables, not a type
+        // from which the receiving body reads the recorded overrides.
+        const table: ?[*]u8 = if (has_table) @ptrCast(@constCast(readWord(capture + offsets[shape.values.len]))) else null;
+        var bound: []TypeId = &.{};
         defer allocator.free(bound);
-        for (bound, offsets[shape.values.len..][0..shape.descs]) |*ty, offset| {
-            const desc: *const TypeDesc = @ptrCast(@alignCast(readWord(capture + offset)));
-            ty.* = try self.descType(desc, composition);
+        // Producer and selected edge arrays are consumed by recipe.finish;
+        // only the independently allocated recipe and value captures escape.
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        var local_graph = CaptureGraphBuilder{ .retained = self, .scratch = scratch.allocator() };
+        defer local_graph.deinit();
+        var graph: []const CaptureNode = &.{};
+        var roots: []const u32 = &.{};
+        var domain: [32]u8 = @splat(0);
+        if (table) |address| {
+            const table_words = switch (source) {
+                .local => |id| (program.worker(id).needs orelse invariant("a captured table has no declared needs")).wordCount(),
+                .imported => |foreign| foreign.function.table_words,
+            };
+            const offset = LIR.tableEntryOffset(table_words, program.static_descs.width.bytes());
+            const origin = address[offset..][0..32];
+            domain = origin.*;
+            const index = std.mem.readInt(u32, address[offset + 32 ..][0..4], @import("builtin").cpu.arch.endian());
+            if (std.mem.allEqual(u8, origin, 0)) {
+                const tables = program.static_descs.unfilled_tables.items;
+                if (index >= tables.len) invariant("a captured table has no producer record");
+                const inputs = tables[index].inputs;
+                if (inputs.len != shape.inputs) invariant("a captured table has the wrong input arity");
+                roots = try local_graph.span(inputs);
+                graph = local_graph.nodes.items;
+            } else {
+                const metadata = try self.importMetadata(origin.*);
+                if (index >= metadata.tables.len or metadata.tables[index].len != shape.inputs) invariant("a cached table has no matching producer inputs");
+                roots = metadata.tables[index];
+                graph = metadata.graph;
+            }
+            bound = try captureBinding(allocator, graph, roots, shape.scope);
         }
 
-        var recipe = Encoder{ .allocator = allocator, .program = program };
+        var recipe = Encoder{ .allocator = allocator, .program = program, .store_module = store_module };
         defer recipe.deinit();
-        try recipe.worker(worker_id);
-        try recipe.typeSpan(bound);
-        // The dictionaries of a method whose scheme requires itself capture
-        // one another. The types determine them, so they are composed again
-        // from the types rather than stored as a cycle.
-        const rebuilt = switch (program.worker(worker_id).key) {
-            .method_entry => |target| try program.dictionaryCapturesItself(target, bound),
-            .lambda, .adapter, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .codec, .template, .default, .root, .static_data, .convert => false,
-        };
-        try recipe.bytes.append(allocator, @intFromBool(rebuilt));
-        if (rebuilt) return .{ .recipe = try recipe.finish(), .captures = &.{} };
+        switch (source) {
+            .local => |worker_id| try recipe.worker(worker_id),
+            .imported => |foreign| {
+                var reader = foreign.metadata.reader(program, foreign.function.worker);
+                try recipe.importWorker(&reader);
+            },
+        }
+        var selected = CaptureSelection{ .allocator = allocator, .scratch = scratch.allocator(), .source = graph, .domain = domain };
+        defer selected.deinit();
+        const inputs = try selected.span(roots);
+        var capture_descs: []const u32 = &.{};
+        if (open) {
+            const address: [*]const u8 = @ptrCast(readWord(capture));
+            const offset = TypeDesc.layout(program.static_descs.width).size;
+            const origin = address[offset..][0..32];
+            const index = std.mem.readInt(u32, address[offset + 32 ..][0..4], @import("builtin").cpu.arch.endian());
+            selected.domain = origin.*;
+            const record: ImportedRecord = if (std.mem.allEqual(u8, origin, 0)) blk: {
+                const records = program.static_descs.captured_records.items;
+                if (index >= records.len) invariant("a capture record descriptor has no producer record");
+                const refs = try local_graph.span(records[index].elems);
+                selected.source = local_graph.nodes.items;
+                break :blk .{ .leading = records[index].leading, .elems = refs };
+            } else blk: {
+                const metadata = try self.importMetadata(origin.*);
+                if (index >= metadata.records.len) invariant("a cached capture record descriptor has no producer record");
+                selected.source = metadata.graph;
+                break :blk metadata.records[index];
+            };
+            if (record.leading != body.Builder.capture_record_leading_words + word_count or record.elems.len != shape.values.len) invariant("a captured record has the wrong producer shape");
+            capture_descs = try selected.span(record.elems);
+        }
+        try encodeCaptureGraph(&recipe, selected.nodes.items);
+        try encodeCaptureRefs(&recipe, inputs);
+        try encodeCaptureRefs(&recipe, capture_descs);
 
-        const captures = try allocator.alloc(Capture, shape.values.len + shape.dicts);
+        const captures = try allocator.alloc(Capture, shape.values.len);
         errdefer allocator.free(captures);
         for (shape.values, captures[0..shape.values.len], offsets[0..shape.values.len]) |generic, *slot, offset| {
             const concrete = try program.substitute(allocator, generic, bound);
             slot.* = .{
                 .plan = try const_schema.constPlanOf(program, concrete),
                 .layout_idx = try program.layouts.layoutOf(concrete),
-                .ptr = capture + offset,
-            };
-        }
-        const dictionary_ty = try program.anyFunction();
-        for (captures[shape.values.len..], offsets[shape.values.len + shape.descs ..]) |*slot, offset| {
-            slot.* = .{
-                .plan = try const_schema.constPlanOf(program, dictionary_ty),
-                .layout_idx = try program.result.layouts.insertErasedCallable(),
+                .ty = concrete,
                 .ptr = capture + offset,
             };
         }
         return .{ .recipe = try recipe.finish(), .captures = captures };
     }
+};
 
-    /// A closed type `desc` describes (`LIR.DynOp.desc_note`): the noted type
-    /// with its variables at the types their descriptors describe. Function
-    /// types share a descriptor, so a function in it stands for any function.
-    fn descType(self: *Retained, desc: *const TypeDesc, composition: *InProcessState) Allocator.Error!TypeId {
-        if (self.desc_types.get(desc)) |known| return known;
-        const origin = composition.origin(desc) orelse invariant("a stored function value captured a descriptor its program never noted");
-        const noted: TypeId = @fromBackingInt(origin.ty);
-        const program = self.program;
-        const bound = try self.allocator.alloc(TypeId, origin.vars.len);
-        defer self.allocator.free(bound);
-        for (bound, origin.vars) |*ty, variable| ty.* = try self.descType(variable, composition);
-        const resolved = try program.substituteRepresentation(self.allocator, noted, bound);
-        try self.desc_types.put(self.allocator, desc, resolved);
-        return resolved;
+/// A callable and its exact symbol index in the producer's native image.
+pub const CompiledFunction = struct { identity: LIR.ProcIdentity, symbol: u32 };
+
+/// Validated view of one compiler-only unit's portable producer records.
+/// Validation performs no allocation and follows only the encoded counts.
+pub const MetadataView = struct {
+    bytes: []const u8,
+    functions_at: usize,
+    function_count: u32,
+
+    pub fn init(bytes: []const u8) error{InvalidMetadata}!MetadataView {
+        var input = MetadataReader{ .bytes = bytes };
+        input.modules = try input.word();
+        _ = try input.takeProduct(input.modules, 32);
+        const count = try input.word();
+        if (count > input.remaining()) return error.InvalidMetadata;
+        for (0..count) |index| {
+            input.types = @intCast(index);
+            try input.typeEntry();
+        }
+        input.types = count;
+        const graph_count = try input.captureGraph();
+        const tables = try input.word();
+        if (tables > input.remaining() / 4) return error.InvalidMetadata;
+        for (0..tables) |_| try input.captureRefs(graph_count);
+        const records = try input.word();
+        if (records > input.remaining() / 8) return error.InvalidMetadata;
+        for (0..records) |_| {
+            _ = try input.word(); // leading opaque words
+            try input.captureRefs(graph_count);
+        }
+        const function_count = try input.word();
+        if (function_count > input.remaining() / 57) return error.InvalidMetadata;
+        const at = input.at;
+        for (0..function_count) |_| {
+            _ = try input.take(32);
+            _ = try input.word(); // native image symbol
+            try input.typeSpan();
+            _ = try input.word(); // table input count
+            const levels = try input.word();
+            if (levels > input.remaining() / 12) return error.InvalidMetadata;
+            for (0..levels) |_| {
+                _ = try input.word(); // whether the table reads its creator's
+                _ = try input.word(); // the creator's scope's variables
+                _ = try input.word(); // the variables the table's own inputs describe
+            }
+            _ = try input.word(); // table words before its producer identity
+            try input.boolean();
+            const len = try input.word();
+            var worker = MetadataReader{ .bytes = try input.take(len), .modules = input.modules, .types = input.types };
+            try worker.worker();
+            if (worker.remaining() != 0) return error.InvalidMetadata;
+        }
+        if (input.remaining() != 0) return error.InvalidMetadata;
+        return .{ .bytes = bytes, .functions_at = at, .function_count = function_count };
+    }
+
+    pub fn functions(self: MetadataView) FunctionIterator {
+        return .{ .input = .{ .bytes = self.bytes, .at = self.functions_at }, .left = self.function_count };
+    }
+
+    pub const FunctionIterator = struct {
+        input: MetadataReader,
+        left: u32,
+        pub fn next(self: *FunctionIterator) ?CompiledFunction {
+            if (self.left == 0) return null;
+            self.left -= 1;
+            const identity_bytes = self.input.take(32) catch unreachable; // MetadataView.init validated every function identity
+            const identity: LIR.ProcIdentity = .{ .bytes = identity_bytes[0..32].* };
+            const symbol = self.input.word() catch unreachable; // MetadataView.init validated every function symbol word
+            const values = self.input.word() catch unreachable; // MetadataView.init validated every capture-type count
+            _ = self.input.takeProduct(values, 4) catch unreachable; // MetadataView.init validated the complete capture-type span
+            _ = self.input.take(4) catch unreachable; // MetadataView.init validated every table input count
+            const levels = self.input.word() catch unreachable; // MetadataView.init validated every scope level count
+            _ = self.input.takeProduct(levels, 12) catch unreachable; // MetadataView.init validated the complete scope levels
+            _ = self.input.take(5) catch unreachable; // MetadataView.init validated the table word count and composed flag
+            const len = self.input.word() catch unreachable; // MetadataView.init validated every worker recipe length
+            _ = self.input.take(len) catch unreachable; // MetadataView.init validated the complete worker recipe
+            return .{ .identity = identity, .symbol = symbol };
+        }
+    };
+};
+
+const MetadataReader = struct {
+    bytes: []const u8,
+    at: usize = 0,
+    modules: u32 = 0,
+    types: u32 = 0,
+
+    fn remaining(self: MetadataReader) usize {
+        return self.bytes.len - self.at;
+    }
+    fn take(self: *MetadataReader, len: usize) error{InvalidMetadata}![]const u8 {
+        if (len > self.remaining()) return error.InvalidMetadata;
+        const bytes = self.bytes[self.at..][0..len];
+        self.at += len;
+        return bytes;
+    }
+    fn takeProduct(self: *MetadataReader, count: u32, size: usize) error{InvalidMetadata}![]const u8 {
+        if (count > self.remaining() / size) return error.InvalidMetadata;
+        return try self.take(@as(usize, count) * size);
+    }
+    fn word(self: *MetadataReader) error{InvalidMetadata}!u32 {
+        return std.mem.readInt(u32, (try self.take(4))[0..4], .little);
+    }
+    fn byte(self: *MetadataReader) error{InvalidMetadata}!u8 {
+        return (try self.take(1))[0];
+    }
+    fn boolean(self: *MetadataReader) error{InvalidMetadata}!void {
+        if (try self.byte() > 1) return error.InvalidMetadata;
+    }
+    fn tag(self: *MetadataReader, comptime T: type) error{InvalidMetadata}!T {
+        const value = try self.byte();
+        inline for (@typeInfo(T).@"enum".field_values) |field| if (value == field) return @fromBackingInt(field);
+        return error.InvalidMetadata;
+    }
+    fn name(self: *MetadataReader) error{InvalidMetadata}!void {
+        _ = try self.nameBytes();
+    }
+    fn nameBytes(self: *MetadataReader) error{InvalidMetadata}![]const u8 {
+        const len = try self.word();
+        return try self.take(len);
+    }
+    /// One field of a record's table entry, returning its label.
+    fn recordField(self: *MetadataReader) error{InvalidMetadata}![]const u8 {
+        const label = try self.nameBytes();
+        try self.typeRef();
+        _ = try self.tag(types.FieldKind);
+        _ = try self.word();
+        const has_default = try self.byte();
+        if (has_default > 1) return error.InvalidMetadata;
+        if (has_default == 1) {
+            try self.module();
+            _ = try self.word();
+        }
+        return label;
+    }
+    /// A padded record's declaration entries, which the type store derives
+    /// the record's slots from: every named entry is one of the record's
+    /// `field_count` fields, read from `fields_at`, every padding position
+    /// below `padding` appears, and no entry appears twice.
+    fn declaredEntries(self: *MetadataReader, fields_at: usize, field_count: u32, padding: u32) error{InvalidMetadata}!void {
+        const count = try self.word();
+        if (count > self.remaining() / 5) return error.InvalidMetadata;
+        const entries_at = self.at;
+        var paddings: u32 = 0;
+        for (0..count) |_| {
+            const entry_at = self.at;
+            switch (try self.tag(std.meta.Tag(types.DeclaredEntry))) {
+                .named => {
+                    const label = try self.nameBytes();
+                    var record_fields = self.*;
+                    record_fields.at = fields_at;
+                    const found = for (0..field_count) |_| {
+                        if (std.mem.eql(u8, try record_fields.recordField(), label)) break true;
+                    } else false;
+                    if (!found) return error.InvalidMetadata;
+                },
+                .padding => {
+                    if (try self.word() >= padding) return error.InvalidMetadata;
+                    paddings += 1;
+                },
+            }
+            const entry = self.bytes[entry_at..self.at];
+            var earlier = MetadataReader{ .bytes = self.bytes, .at = entries_at };
+            while (earlier.at < entry_at) {
+                const earlier_at = earlier.at;
+                switch (try earlier.tag(std.meta.Tag(types.DeclaredEntry))) {
+                    .named => _ = try earlier.nameBytes(),
+                    .padding => _ = try earlier.word(),
+                }
+                if (std.mem.eql(u8, self.bytes[earlier_at..earlier.at], entry)) return error.InvalidMetadata;
+            }
+        }
+        if (paddings != padding) return error.InvalidMetadata;
+    }
+    fn module(self: *MetadataReader) error{InvalidMetadata}!void {
+        if (try self.word() >= self.modules) return error.InvalidMetadata;
+    }
+    fn typeRef(self: *MetadataReader) error{InvalidMetadata}!void {
+        if (try self.word() >= self.types) return error.InvalidMetadata;
+    }
+    fn typeSpan(self: *MetadataReader) error{InvalidMetadata}!void {
+        const count = try self.word();
+        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        for (0..count) |_| try self.typeRef();
+    }
+    fn captureRef(self: *MetadataReader, count: u32) error{InvalidMetadata}!void {
+        if (try self.word() >= count) return error.InvalidMetadata;
+    }
+    fn captureRefs(self: *MetadataReader, nodes: u32) error{InvalidMetadata}!void {
+        const count = try self.word();
+        if (count > self.remaining() / 4) return error.InvalidMetadata;
+        for (0..count) |_| try self.captureRef(nodes);
+    }
+    fn captureGraph(self: *MetadataReader) error{InvalidMetadata}!u32 {
+        const count = try self.word();
+        if (count > self.remaining()) return error.InvalidMetadata;
+        for (0..count) |_| switch (try self.tag(std.meta.Tag(CaptureNode))) {
+            .desc => {
+                try self.typeRef();
+                const scoped = try self.word();
+                if (scoped > self.remaining() / 7) return error.InvalidMetadata;
+                for (0..scoped) |_| {
+                    try self.typeRef();
+                    for (0..3) |_| {
+                        const present = try self.byte();
+                        if (present > 1) return error.InvalidMetadata;
+                        if (present != 0) try self.captureRef(count);
+                    }
+                }
+            },
+            .callable, .table => {
+                const len = try self.word();
+                var worker_input = MetadataReader{ .bytes = try self.take(len), .modules = self.modules, .types = self.types };
+                try worker_input.worker();
+                if (worker_input.remaining() != 0) return error.InvalidMetadata;
+                try self.captureRefs(count);
+            },
+            .zero => {},
+        };
+        return count;
+    }
+    fn ext(self: *MetadataReader) error{InvalidMetadata}!void {
+        const id = @as(OptionalTypeIndex, @fromBackingInt(try self.word())).get() orelse return;
+        if (id >= self.types) return error.InvalidMetadata;
+    }
+    fn typeEntry(self: *MetadataReader) error{InvalidMetadata}!void {
+        switch (try self.tag(std.meta.Tag(types.Node))) {
+            .primitive => {
+                _ = try self.tag(types.Primitive);
+            },
+            .empty_record => {},
+            .record => {
+                const fields = try self.word();
+                if (fields > self.remaining() / 14) return error.InvalidMetadata;
+                const fields_at = self.at;
+                for (0..fields) |_| _ = try self.recordField();
+                try self.ext();
+                const declared = try self.byte();
+                if (declared > 1) return error.InvalidMetadata;
+                if (declared == 1) {
+                    const padding = try self.word();
+                    if (padding > self.remaining() / 4) return error.InvalidMetadata;
+                    for (0..padding) |_| try self.typeRef();
+                    try self.declaredEntries(fields_at, fields, padding);
+                }
+            },
+            .tuple => try self.typeSpan(),
+            .tag_union => {
+                const tags = try self.word();
+                if (tags > self.remaining() / 8) return error.InvalidMetadata;
+                for (0..tags) |_| {
+                    try self.name();
+                    try self.typeSpan();
+                }
+                try self.ext();
+            },
+            .list, .box => try self.typeRef(),
+            .nominal => {
+                try self.module();
+                _ = try self.word();
+                try self.typeSpan();
+                try self.name();
+                try self.boolean();
+                const builtin = try self.byte();
+                if (builtin != 0) {
+                    var valid = false;
+                    inline for (@typeInfo(checked.CheckedBuiltinNominal).@"enum".field_values) |field| if (builtin - 1 == field) {
+                        valid = true;
+                    };
+                    if (!valid) return error.InvalidMetadata;
+                }
+                try self.boolean();
+            },
+            .function => {
+                try self.typeSpan();
+                try self.typeRef();
+                try self.boolean();
+            },
+            .variable => {
+                _ = try self.word();
+            },
+        }
+    }
+    fn worker(self: *MetadataReader) error{InvalidMetadata}!void {
+        while (true) switch (try self.tag(Tag)) {
+            .template => {
+                try self.module();
+                _ = try self.take(32);
+                return;
+            },
+            .default => {
+                try self.module();
+                _ = try self.word();
+                return;
+            },
+            .template_list_int => {
+                try self.module();
+                _ = try self.take(32);
+                _ = try self.tag(lower.ListIntItem);
+                return;
+            },
+            .lambda => {
+                switch (try self.byte()) {
+                    0 => {
+                        try self.module();
+                        _ = try self.take(32);
+                    },
+                    1 => {
+                        try self.module();
+                        _ = try self.word();
+                    },
+                    else => return error.InvalidMetadata,
+                }
+                _ = try self.word();
+                if (try self.word() > 1) return error.InvalidMetadata;
+            },
+            .adapter => {
+                try self.typeRef();
+                try self.typeRef();
+            },
+            .method_entry => {},
+            .literal_thunk => {
+                try self.typeRef();
+                _ = try self.word();
+            },
+            .root_slot, .root_restore => {
+                try self.module();
+                _ = try self.word();
+                try self.typeRef();
+                return;
+            },
+            .callable_eval_entry => {
+                try self.module();
+                try self.module();
+                _ = try self.word();
+                return;
+            },
+            .structural => {
+                try self.module();
+                _ = try self.tag(@FieldType(lower.WorkerKey, "structural"));
+                return;
+            },
+            .crash_dictionary => {
+                try self.module();
+                _ = try self.tag(@FieldType(lower.WorkerKey, "crash_dictionary"));
+                return;
+            },
+            .structural_map => {
+                try self.module();
+                try self.name();
+                _ = try self.word();
+                _ = try self.word();
+                if (try self.word() > 1) return error.InvalidMetadata;
+                return;
+            },
+            .codec => {
+                try self.module();
+                const kind = try self.tag(Codec.PieceKind);
+                _ = try self.word();
+                switch (Codec.pieceOperands(kind)) {
+                    .none => {},
+                    .types => {
+                        try self.typeRef();
+                        try self.typeRef();
+                    },
+                    .type_and_name => {
+                        try self.typeRef();
+                        try self.name();
+                    },
+                    .type_and_word => {
+                        try self.typeRef();
+                        _ = try self.word();
+                    },
+                }
+                try self.typeSpan();
+                try self.typeRef();
+                try self.typeSpan();
+                return;
+            },
+        };
     }
 };
+
+/// The unit owning `owner` supplies validated, immutable metadata bytes.
+pub const MetadataSource = struct {
+    context: *anyopaque,
+    get: *const fn (*anyopaque, [32]u8) []const u8,
+};
+
+const ImportedFunction = struct {
+    shape: CaptureShape,
+    worker: []const u8,
+    table_words: u32,
+};
+
+const ImportedRecord = struct { leading: u32, elems: []const u32 };
+
+const ImportedMetadata = struct {
+    modules: []const [32]u8,
+    types: []const TypeId,
+    graph: []const CaptureNode = &.{},
+    tables: []const []const u32 = &.{},
+    records: []const ImportedRecord = &.{},
+    functions: std.AutoHashMapUnmanaged(LIR.ProcIdentity, ImportedFunction) = .empty,
+
+    fn reader(self: *const ImportedMetadata, program: *Program, bytes: []const u8) Decoder {
+        return .{ .program = program, .link_names = true, .bytes = bytes, .modules = self.modules, .table = @constCast(self.types) };
+    }
+
+    fn load(program: *Program, bytes: []const u8) Allocator.Error!*ImportedMetadata {
+        const arena = program.arena.allocator();
+        var input = Decoder{ .program = program, .link_names = true, .bytes = bytes };
+        input.readModules();
+        try input.readTable();
+        defer program.allocator.free(input.table);
+        const result = try arena.create(ImportedMetadata);
+        result.* = .{ .modules = input.modules, .types = try arena.dupe(TypeId, input.table) };
+        result.graph = try decodeCaptureGraph(&input);
+        const table_count = input.word();
+        const tables = try arena.alloc([]const u32, table_count);
+        for (tables) |*table| table.* = try decodeCaptureRefs(&input);
+        result.tables = tables;
+        const records = try arena.alloc(ImportedRecord, input.word());
+        for (records) |*record| {
+            const leading = input.word();
+            record.* = .{ .leading = leading, .elems = try decodeCaptureRefs(&input) };
+        }
+        result.records = records;
+        const count = input.word();
+        for (0..count) |_| {
+            const identity: LIR.ProcIdentity = .{ .bytes = input.take(32)[0..32].* };
+            _ = input.word(); // native symbol belongs to the loader
+            const values = try input.typeSpan();
+            const inputs = input.word();
+            const scope = try arena.alloc(ScopeLevel, input.word());
+            for (scope) |*level| level.* = .{ .scope_table = input.word() != 0, .inherited_descs = input.word(), .own_descs = input.word() };
+            const table_words = input.word();
+            const composed = input.byte() != 0;
+            const worker_len = input.word();
+            const worker = input.take(worker_len);
+            try result.functions.put(arena, identity, .{ .shape = .{ .values = values, .inputs = inputs, .scope = scope, .composed = composed }, .worker = worker, .table_words = table_words });
+        }
+        std.debug.assert(input.at == bytes.len);
+        return result;
+    }
+};
+
+/// Record only callable workers the backend emitted and immutable inputs of
+/// the tables explicitly filled by their producer. Ordinary objects never request this table. `compiled`
+/// is the backend producer's procedure list, not a guessed reachability scan.
+pub fn encodeMetadata(retained: *Retained, result: *LirProgram.Result, compiled: []const CompiledFunction) Allocator.Error![]const u8 {
+    const program = retained.program;
+    program.result = result.*;
+    defer result.* = program.result;
+    const allocator = program.allocator;
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true };
+    defer encoder.deinit();
+    // Encoding copies these graph roots and edges into its owned result.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var graph = CaptureGraphBuilder{ .retained = retained, .scratch = scratch.allocator() };
+    defer graph.deinit();
+    const tables = try scratch.allocator().alloc([]const u32, program.static_descs.unfilled_tables.items.len);
+    for (program.static_descs.unfilled_tables.items, tables) |table, *inputs| inputs.* = try graph.span(table.inputs);
+    const records = try scratch.allocator().alloc(ImportedRecord, program.static_descs.captured_records.items.len);
+    for (program.static_descs.captured_records.items, records) |record, *out| out.* = .{ .leading = record.leading, .elems = try graph.span(record.elems) };
+    try encodeCaptureGraph(&encoder, graph.nodes.items);
+    try encoder.word(@intCast(tables.len));
+    for (tables) |inputs| try encodeCaptureRefs(&encoder, inputs);
+    try encoder.word(@intCast(records.len));
+    for (records) |record| {
+        try encoder.word(record.leading);
+        try encodeCaptureRefs(&encoder, record.elems);
+    }
+    const count_at = encoder.bytes.items.len;
+    try encoder.word(0);
+    var count: u32 = 0;
+    // Lowering declares which workers can be function values. ARC may emit
+    // additional direct-call ownership variants; those have no capture recipe
+    // and do not belong in this table. Join the backend's emitted order with
+    // the stable identity relation retained before LIR procedure compaction;
+    // Worker.proc no longer indexes the same procedure in the finished store.
+    for (compiled) |function| {
+        const id = retained.workers.get(function.identity) orelse continue;
+        const record = program.worker(id);
+        switch (record.key) {
+            .template, .default, .root, .static_data, .inline_literal, .convert => continue,
+            .lambda, .adapter, .method_entry, .structural, .structural_map, .crash_dictionary, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry, .codec => {},
+        }
+        const shape = try captureShape(program, id);
+        try encoder.bytes.appendSlice(allocator, &function.identity.bytes);
+        try encoder.word(function.symbol);
+        try encoder.typeSpan(shape.values);
+        try encoder.word(shape.inputs);
+        try encoder.word(@intCast(shape.scope.len));
+        for (shape.scope) |level| {
+            try encoder.word(@intFromBool(level.scope_table));
+            try encoder.word(level.inherited_descs);
+            try encoder.word(level.own_descs);
+        }
+        try encoder.word(if (shape.inputs == 0) 0 else (record.needs orelse invariant("a captured function table has no declared needs")).wordCount());
+        try encoder.bytes.append(allocator, @intFromBool(shape.composed));
+        const size_at = encoder.bytes.items.len;
+        try encoder.word(0);
+        const start = encoder.bytes.items.len;
+        try encoder.worker(id);
+        std.mem.writeInt(u32, encoder.bytes.items[size_at..][0..4], @intCast(encoder.bytes.items.len - start), .little);
+        count += 1;
+    }
+    std.mem.writeInt(u32, encoder.bytes.items[count_at..][0..4], count, .little);
+    return try encoder.finish();
+}
 
 /// Keep `program` for reading the function values its program evaluates to.
 pub fn retain(allocator: Allocator, program: *Program) Allocator.Error!*Retained {
@@ -224,7 +1127,7 @@ pub fn retain(allocator: Allocator, program: *Program) Allocator.Error!*Retained
     retained.* = .{ .allocator = allocator, .program = program };
     errdefer retained.workers.deinit(allocator);
     for (program.workers.items, 0..) |worker, index| {
-        try retained.workers.put(allocator, program.result.store.getProcSpec(worker.proc).identity, @fromBackingInt(@intCast(index)));
+        try retained.workers.put(allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, @fromBackingInt(@intCast(index)));
     }
     return retained;
 }
@@ -241,20 +1144,16 @@ fn allClosed(program: *Program, tys: []const TypeId) Allocator.Error!bool {
     return true;
 }
 
-/// A closed capture record's layout (`Builder.captureLayout`).
-fn closedRecordLayout(program: *Program, shape: CaptureShape) Allocator.Error!layout.Idx {
+/// A closed capture record's layout (`Builder.captureLayout`): `values`,
+/// then `word_count` pointer-sized words.
+fn closedRecordLayout(program: *Program, values: []const TypeId, word_count: u32) Allocator.Error!layout.Idx {
     const allocator = program.allocator;
-    const fields = try allocator.alloc(layout.StructField, shape.values.len + shape.descs + shape.dicts);
+    const fields = try allocator.alloc(layout.StructField, values.len + word_count);
     defer allocator.free(fields);
     for (fields, 0..) |*field, index| {
         field.* = .{
             .index = @intCast(index),
-            .layout = if (index < shape.values.len)
-                try program.layouts.layoutOf(shape.values[index])
-            else if (index < shape.values.len + shape.descs)
-                .opaque_ptr
-            else
-                try program.result.layouts.insertErasedCallable(),
+            .layout = if (index < values.len) try program.layouts.layoutOf(values[index]) else .opaque_ptr,
         };
     }
     return try program.result.layouts.putStructFields(fields);
@@ -272,6 +1171,14 @@ const Tag = enum(u8) {
     structural_map,
     crash_dictionary,
     codec,
+    callable_eval_entry,
+    /// A template's integer list worker (`lower.TemplateBinding.list_int`):
+    /// the module and template, then one byte naming the item type
+    /// (`lower.ListIntItem`).
+    template_list_int,
+    /// A polymorphic constant instance's restore thunk
+    /// (`lower.WorkerKey.root_restore`): the module, the root, the type.
+    root_restore,
 };
 
 fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Allocator.Error!void {
@@ -280,11 +1187,23 @@ fn appendWord(allocator: Allocator, list: *std.ArrayList(u8), value: u32) Alloca
     try list.appendSlice(allocator, &buffer);
 }
 
-const no_type = std.math.maxInt(u32);
+/// A row extension's table word: an optional type table index.
+const OptionalTypeIndex = collections.OptionalU32;
+
+/// A nominal's builtin byte.
+const OptionalBuiltin = collections.OptionalEnum(checked.CheckedBuiltinNominal);
 
 const Encoder = struct {
     allocator: Allocator,
+    link_names: bool = false,
     program: *Program,
+    /// The module whose constants hold the recipe being written, or null for
+    /// a unit's function metadata. Every module a recipe names lies in this
+    /// module's reflexive import closure, which is all a lowering restoring
+    /// the recipe is sure to hold: a generated worker whose key names no
+    /// module is written under it, and a codec piece under the closure's
+    /// module holding its family's derivation (`Codec.closureDerivation`).
+    store_module: ?types.ModuleIndex = null,
     /// The table of modules, by checked key, each once.
     modules: std.ArrayList([32]u8) = .empty,
     module_index: std.AutoHashMapUnmanaged([32]u8, u32) = .empty,
@@ -293,6 +1212,14 @@ const Encoder = struct {
     table: std.ArrayList(u8) = .empty,
     table_len: u32 = 0,
     table_index: collections.DenseMapUnmanaged(TypeId, u32) = .empty,
+    /// For a recipe: the position of each template it names, which its
+    /// references index (`templateRef`).
+    template_positions: std.ArrayList(u32) = .empty,
+    template_slots: std.AutoHashMapUnmanaged(struct { module: types.ModuleIndex, template: checked_names.CheckedProcedureTemplateId }, u32) = .empty,
+    /// Whether the program's workers still name their own procedures, as
+    /// they do until its lowering finishes: a template's identity is then
+    /// read from its procedure rather than hashed again.
+    proc_identities: bool = false,
     bytes: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Encoder) void {
@@ -300,6 +1227,8 @@ const Encoder = struct {
         self.module_index.deinit(self.allocator);
         self.table.deinit(self.allocator);
         self.table_index.deinit(self.allocator);
+        self.template_positions.deinit(self.allocator);
+        self.template_slots.deinit(self.allocator);
         self.bytes.deinit(self.allocator);
     }
 
@@ -308,6 +1237,10 @@ const Encoder = struct {
         errdefer out.deinit(self.allocator);
         try appendWord(self.allocator, &out, @intCast(self.modules.items.len));
         for (self.modules.items) |key| try out.appendSlice(self.allocator, &key);
+        if (!self.link_names) {
+            try appendWord(self.allocator, &out, @intCast(self.template_positions.items.len));
+            for (self.template_positions.items) |position| try appendWord(self.allocator, &out, position);
+        }
         try appendWord(self.allocator, &out, self.table_len);
         try out.appendSlice(self.allocator, self.table.items);
         try out.appendSlice(self.allocator, self.bytes.items);
@@ -316,7 +1249,7 @@ const Encoder = struct {
 
     /// `index`'s entry of the module table.
     fn moduleEntry(self: *Encoder, index: types.ModuleIndex) Allocator.Error!u32 {
-        const key = self.program.module(index).key.bytes;
+        const key = if (self.link_names) self.program.modules.linkName(index) else self.program.module(index).key.bytes;
         const entry = try self.module_index.getOrPut(self.allocator, key);
         if (!entry.found_existing) {
             entry.value_ptr.* = @intCast(self.modules.items.len);
@@ -335,6 +1268,50 @@ const Encoder = struct {
 
     fn module(self: *Encoder, index: types.ModuleIndex) Allocator.Error!void {
         try self.word(try self.moduleEntry(index));
+    }
+
+    /// Module `module_index`'s template worker for `template` at `binding`,
+    /// by what an edit elsewhere in the module leaves alone. A link's
+    /// encoding (a needs list, function metadata) is read against modules
+    /// built apart from it, so it names the worker by its identity, which a
+    /// reader resolves through the worker's export record
+    /// (`ExportInterface.template`); `identity` is that identity when the
+    /// caller already has it. A stored constant's recipe is read by
+    /// lowerings that name modules differently, so it names the template
+    /// within its module (`Program.templateNameWithin`), and since it is
+    /// read against the modules it was stored with, it also lists the
+    /// template's position, once per template, in a table after its module
+    /// table that the recipe's digest leaves out (`ConstStore.recipeBody`).
+    fn templateRef(self: *Encoder, module_index: types.ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: lower.TemplateBinding, identity: ?[32]u8) Allocator.Error!void {
+        try self.module(module_index);
+        if (self.link_names) {
+            const bytes = identity orelse self.program.templateIdentity(module_index, template, binding).bytes;
+            try self.bytes.appendSlice(self.allocator, &bytes);
+            return;
+        }
+        try self.bytes.appendSlice(self.allocator, &self.program.templateNameWithin(module_index, template, binding));
+        const slot = try self.template_slots.getOrPut(self.allocator, .{ .module = module_index, .template = template });
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(self.template_positions.items.len);
+            try self.template_positions.append(self.allocator, @backingInt(template));
+        }
+        try self.word(slot.value_ptr.*);
+    }
+
+    /// What owns a lambda's site: a template, or a default by its place
+    /// among its module's defaults.
+    fn siteOwner(self: *Encoder, owner: Program.SiteOwner) Allocator.Error!void {
+        switch (owner) {
+            .template => |template| {
+                try self.bytes.append(self.allocator, 0);
+                try self.templateRef(template.module, template.template, .generic, null);
+            },
+            .default => |default| {
+                try self.bytes.append(self.allocator, 1);
+                try self.module(default.module);
+                try self.word(self.program.defaultOrdinal(default.module, default.expr));
+            },
+        }
     }
 
     fn typeOf(self: *Encoder, ty: TypeId) Allocator.Error!void {
@@ -372,7 +1349,7 @@ const Encoder = struct {
             switch (store.get(frame.ty)) {
                 .record => |record| {
                     for (store.fieldSpan(record.fields)) |field| try stack.append(self.allocator, .{ .ty = field.ty, .expanded = false });
-                    if (record.ext) |ext| try stack.append(self.allocator, .{ .ty = ext, .expanded = false });
+                    if (record.ext.get()) |ext| try stack.append(self.allocator, .{ .ty = ext, .expanded = false });
                     for (store.paddingTypes(record)) |padding| try stack.append(self.allocator, .{ .ty = padding, .expanded = false });
                 },
                 .tuple => |items| for (store.span(items)) |item| try stack.append(self.allocator, .{ .ty = item, .expanded = false }),
@@ -408,14 +1385,25 @@ const Encoder = struct {
                     try self.tableType(field.ty);
                     try self.table.append(self.allocator, @backingInt(field.kind));
                     try self.tableWord(field.slot_variable);
+                    try self.table.append(self.allocator, @intFromBool(field.default.get() != null));
+                    if (field.default.get()) |default| {
+                        try self.tableWord(try self.moduleEntry(default.module));
+                        try self.tableWord(default.ordinal);
+                    }
                 }
-                try self.tableExt(record.ext);
-                try self.table.append(self.allocator, @intFromBool(record.declared != null));
-                if (record.declared) |declared| {
+                try self.tableExt(record.ext.get());
+                try self.table.append(self.allocator, @intFromBool(record.declared.get() != null));
+                if (record.declared.get()) |declared| {
                     try self.tableTypes(store.span(declared.padding));
-                    const slots = store.declaredSlots(declared);
-                    try self.tableWord(@intCast(slots.len));
-                    for (slots) |slot| try self.tableWord(slot);
+                    const entries = store.declaredEntries(declared);
+                    try self.tableWord(@intCast(entries.len));
+                    for (entries) |entry| {
+                        try self.table.append(self.allocator, @backingInt(std.meta.activeTag(entry)));
+                        switch (entry) {
+                            .named => |label| try self.tableName(label),
+                            .padding => |ordinal| try self.tableWord(ordinal),
+                        }
+                    }
                 }
             },
             .tuple => |items| try self.tableTypes(store.span(items)),
@@ -435,7 +1423,7 @@ const Encoder = struct {
                 try self.tableTypes(store.nominalArgs(nominal));
                 try self.tableName(nominal.name);
                 try self.table.append(self.allocator, @intFromBool(nominal.is_opaque));
-                try self.table.append(self.allocator, if (nominal.builtin) |builtin| @backingInt(builtin) + 1 else 0);
+                try self.table.append(self.allocator, @backingInt(OptionalBuiltin.of(nominal.builtin)));
                 try self.table.append(self.allocator, @intFromBool(nominal.has_backing));
             },
             .function => |function| {
@@ -461,7 +1449,7 @@ const Encoder = struct {
     }
 
     fn tableExt(self: *Encoder, ext: ?TypeId) Allocator.Error!void {
-        try self.tableWord(if (ext) |ty| self.table_index.get(ty).? else no_type);
+        try self.tableWord(@backingInt(OptionalTypeIndex.of(if (ext) |ty| self.table_index.get(ty).? else null)));
     }
 
     fn tableName(self: *Encoder, id: types.NameId) Allocator.Error!void {
@@ -470,18 +1458,113 @@ const Encoder = struct {
         try self.table.appendSlice(self.allocator, text);
     }
 
+    /// Copy the explicit recipe, remapping its module/type-table references.
+    /// This never creates a worker or reads a source body.
+    fn importWorker(self: *Encoder, input: *Decoder) Allocator.Error!void {
+        const kind: Tag = @fromBackingInt(@intCast(input.byte()));
+        try self.tag(kind);
+        switch (kind) {
+            .template => {
+                const module_index = input.module();
+                try self.templateRef(module_index, input.template(module_index, .generic), .generic, null);
+            },
+            .default => {
+                try self.module(input.module());
+                try self.word(input.word());
+            },
+            .template_list_int => {
+                const module_index = input.module();
+                const ref = input.listIntTemplate(module_index);
+                try self.templateRef(module_index, ref.id, .{ .list_int = ref.item }, null);
+                try self.bytes.append(self.allocator, @backingInt(ref.item));
+            },
+            .lambda => {
+                try self.siteOwner(try input.siteOwner());
+                try self.word(input.word());
+                try self.word(input.word());
+                try self.importWorker(input);
+            },
+            .adapter => {
+                try self.typeOf(input.typeOf());
+                try self.typeOf(input.typeOf());
+                try self.importWorker(input);
+            },
+            .method_entry => try self.importWorker(input),
+            .literal_thunk => {
+                try self.typeOf(input.typeOf());
+                try self.word(input.word());
+                try self.importWorker(input);
+            },
+            .root_slot, .root_restore => {
+                try self.module(input.module());
+                try self.word(input.word());
+                try self.typeOf(input.typeOf());
+            },
+            .callable_eval_entry => {
+                try self.module(input.module());
+                try self.module(input.module());
+                try self.word(input.word());
+            },
+            .structural, .crash_dictionary => {
+                try self.module(input.module());
+                try self.bytes.append(self.allocator, input.byte());
+            },
+            .structural_map => {
+                try self.module(input.module());
+                try self.name(try input.name());
+                try self.word(input.word());
+                try self.word(input.word());
+                try self.word(input.word());
+            },
+            .codec => {
+                try self.module(input.module());
+                const piece: Codec.PieceKind = @fromBackingInt(@intCast(input.byte()));
+                try self.bytes.append(self.allocator, @backingInt(piece));
+                try self.word(input.word());
+                switch (Codec.pieceOperands(piece)) {
+                    .none => {},
+                    .types => {
+                        try self.typeOf(input.typeOf());
+                        try self.typeOf(input.typeOf());
+                    },
+                    .type_and_name => {
+                        try self.typeOf(input.typeOf());
+                        try self.name(try input.name());
+                    },
+                    .type_and_word => {
+                        try self.typeOf(input.typeOf());
+                        try self.word(input.word());
+                    },
+                }
+                try self.typeSpan(try input.typeSpan());
+                try self.typeOf(input.typeOf());
+                try self.typeSpan(try input.typeSpan());
+            },
+        }
+    }
+
     fn worker(self: *Encoder, id: WorkerId) Allocator.Error!void {
         const program = self.program;
         const record = program.worker(id).*;
         switch (record.key) {
             .template => |key| {
-                try self.tag(.template);
-                try self.module(key.module);
-                try self.word(@backingInt(key.template));
+                try self.tag(switch (key.binding) {
+                    .generic => .template,
+                    .list_int => .template_list_int,
+                });
+                // A finished program's procedures are compacted, so there
+                // the identity comes from the key, not the worker's procedure.
+                try self.templateRef(key.module, key.template, key.binding, if (self.proc_identities) record.identityBytes(program) else null);
+                switch (key.binding) {
+                    .generic => {},
+                    .list_int => |item| try self.bytes.append(self.allocator, @backingInt(item)),
+                }
             },
             .lambda => |key| {
                 try self.tag(.lambda);
-                try self.word(@backingInt(key.expr));
+                const site = try program.lambdaSite(key.module, key.expr);
+                try self.siteOwner(site.owner);
+                try self.word(site.ordinal);
                 try self.word(@intFromBool(key.captured_scheme));
                 try self.worker(key.outer);
             },
@@ -494,7 +1577,7 @@ const Encoder = struct {
             .default => |key| {
                 try self.tag(.default);
                 try self.module(key.module);
-                try self.word(@backingInt(key.expr));
+                try self.word(program.defaultOrdinal(key.module, key.expr));
             },
             .method_entry => |target| {
                 try self.tag(.method_entry);
@@ -512,14 +1595,20 @@ const Encoder = struct {
                 try self.word(@backingInt(key.root));
                 try self.typeOf(record.ret);
             },
+            .root_restore => |key| {
+                try self.tag(.root_restore);
+                try self.module(key.module);
+                try self.word(@backingInt(key.root));
+                try self.typeOf(record.ret);
+            },
             .structural => |method| {
                 try self.tag(.structural);
-                try self.module(record.module);
+                try self.module(self.store_module orelse record.module);
                 try self.bytes.append(self.allocator, @backingInt(method));
             },
             .structural_map => |map| {
                 try self.tag(.structural_map);
-                try self.module(record.module);
+                try self.module(self.store_module orelse record.module);
                 try self.name(map.name);
                 try self.word(map.payload_index);
                 try self.word(map.arity);
@@ -527,15 +1616,25 @@ const Encoder = struct {
             },
             .crash_dictionary => |kind| {
                 try self.tag(.crash_dictionary);
-                try self.module(record.module);
+                try self.module(self.store_module orelse record.module);
                 try self.bytes.append(self.allocator, @backingInt(kind));
+            },
+            .callable_eval_entry => |binding| {
+                try self.tag(.callable_eval_entry);
+                try self.module(self.store_module orelse record.module);
+                try self.module(binding.module);
+                try self.word(@backingInt(binding.template));
             },
             .codec => |index| {
                 try self.tag(.codec);
-                try self.module(record.module);
                 const piece = program.codec.pieces.items[index];
+                const module_index, const root = if (self.store_module) |store_module|
+                    try Codec.storedPieceHome(program, self.allocator, store_module, piece)
+                else
+                    .{ record.module, Codec.pieceFamilyRoot(program, piece) };
+                try self.module(module_index);
                 try self.bytes.append(self.allocator, @backingInt(piece.kind));
-                try self.word(Codec.pieceFamilyRoot(program, piece));
+                try self.word(@backingInt(root));
                 switch (Codec.pieceOperands(piece.kind)) {
                     .none => {},
                     .types => {
@@ -555,17 +1654,21 @@ const Encoder = struct {
                 try self.typeOf(record.ret);
                 try self.typeSpan(record.capture_types);
             },
-            .root, .static_data, .convert => invariant("a worker that is no function value reached a stored function"),
+            .root, .static_data, .inline_literal, .convert => invariant("a worker that is no function value reached a stored function"),
         }
     }
 };
 
 const Decoder = struct {
-    b: *body.Builder,
+    program: *Program,
+    link_names: bool = false,
     bytes: []const u8,
     at: usize = 0,
     modules: []const [32]u8 = &.{},
     table: []TypeId = &.{},
+    /// For a recipe: the position of each template it names, as
+    /// little-endian words (`Encoder.templateRef`).
+    templates: []const u8 = &.{},
 
     fn take(self: *Decoder, len: usize) []const u8 {
         defer self.at += len;
@@ -581,7 +1684,10 @@ const Decoder = struct {
     }
 
     fn module(self: *Decoder) types.ModuleIndex {
-        return self.b.program.moduleByKey(.{ .bytes = self.modules[self.word()] }).index;
+        const key = self.modules[self.word()];
+        if (!self.link_names) return self.program.moduleByKey(.{ .bytes = key }).index;
+        return self.program.modules.findLinkName(key) orelse
+            invariant("stored-function metadata names a module outside its checked imports");
     }
 
     /// The table of modules, which `module` indexes.
@@ -589,6 +1695,9 @@ const Decoder = struct {
         const count = self.word();
         const bytes = self.take(count * 32);
         self.modules = @as([*]const [32]u8, @ptrCast(bytes.ptr))[0..count];
+        if (self.link_names) return;
+        const template_count = self.word();
+        self.templates = self.take(template_count * 4);
     }
 
     fn typeOf(self: *Decoder) TypeId {
@@ -596,25 +1705,26 @@ const Decoder = struct {
     }
 
     fn typeSpan(self: *Decoder) Allocator.Error![]const TypeId {
-        const out = try self.b.program.arena.allocator().alloc(TypeId, self.word());
+        const out = try self.program.arena.allocator().alloc(TypeId, self.word());
         for (out) |*ty| ty.* = self.typeOf();
         return out;
     }
 
     fn ext(self: *Decoder) ?TypeId {
-        const index = self.word();
-        return if (index == no_type) null else self.table[index];
+        const index = @as(OptionalTypeIndex, @fromBackingInt(self.word())).get() orelse return null;
+        return self.table[index];
     }
 
     fn readTable(self: *Decoder) Allocator.Error!void {
-        self.table = try self.b.allocator.alloc(TypeId, self.word());
+        self.table = try self.program.allocator.alloc(TypeId, self.word());
+        errdefer self.program.allocator.free(self.table);
         for (self.table) |*ty| ty.* = try self.tableEntry();
     }
 
     /// One entry of the table, whose components are entries before it.
     fn tableEntry(self: *Decoder) Allocator.Error!TypeId {
-        const program = self.b.program;
-        const allocator = self.b.allocator;
+        const program = self.program;
+        const allocator = program.allocator;
         const store = &program.store;
         const node_tag: std.meta.Tag(types.Node) = @fromBackingInt(@intCast(self.byte()));
         return switch (node_tag) {
@@ -628,14 +1738,24 @@ const Decoder = struct {
                     const ty = self.typeOf();
                     const kind: types.FieldKind = @fromBackingInt(@intCast(self.byte()));
                     field.* = .{ .name = field_name, .ty = ty, .kind = kind, .slot_variable = self.word() };
+                    if (self.byte() != 0) {
+                        const module_index = self.module();
+                        field.default = .some(.{ .module = module_index, .ordinal = self.word() });
+                    }
                 }
                 const remainder = self.ext();
                 var declared: ?types.DeclaredOrderInput = null;
                 if (self.byte() != 0) {
                     const padding = try self.typeSpan();
-                    const slots = try program.arena.allocator().alloc(u32, self.word());
-                    for (slots) |*slot| slot.* = self.word();
-                    declared = .{ .padding = padding, .slots = slots };
+                    const entries = try program.arena.allocator().alloc(types.DeclaredEntry, self.word());
+                    for (entries) |*entry| {
+                        const kind: std.meta.Tag(types.DeclaredEntry) = @fromBackingInt(@intCast(self.byte()));
+                        entry.* = switch (kind) {
+                            .named => .{ .named = try self.name() },
+                            .padding => .{ .padding = self.word() },
+                        };
+                    }
+                    declared = .{ .padding = padding, .entries = entries };
                 }
                 break :blk try store.intern(.{ .record = .{ .fields = fields, .ext = remainder, .declared = declared } });
             },
@@ -656,7 +1776,7 @@ const Decoder = struct {
             .box => try store.intern(.{ .box = self.typeOf() }),
             .nominal => blk: {
                 const module_index = self.module();
-                const decl: checked.CheckedNominalDeclarationId = @fromBackingInt(self.word());
+                const decl: collections.OptionalId(checked.CheckedNominalDeclarationId) = @fromBackingInt(self.word());
                 const args = try self.typeSpan();
                 const nominal_name = try self.name();
                 const is_opaque = self.byte() != 0;
@@ -666,7 +1786,7 @@ const Decoder = struct {
                     .args = args,
                     .name = nominal_name,
                     .is_opaque = is_opaque,
-                    .builtin = if (builtin == 0) null else @fromBackingInt(@intCast(builtin - 1)),
+                    .builtin = @as(OptionalBuiltin, @fromBackingInt(builtin)).get(),
                     .has_backing = self.byte() != 0,
                 } });
             },
@@ -681,33 +1801,117 @@ const Decoder = struct {
 
     fn name(self: *Decoder) Allocator.Error!types.NameId {
         const len = self.word();
-        return try self.b.program.store.internName(self.take(len));
+        return try self.program.store.internName(self.take(len));
+    }
+
+    /// The template of module `module_index` an encoding names at `binding`
+    /// (`Encoder.templateRef`): in a link's encoding, by its worker's
+    /// identity, at the position its export record gives it in the module's
+    /// current checked module; in a recipe, by its name within the module,
+    /// at the position the recipe lists.
+    fn template(self: *Decoder, module_index: types.ModuleIndex, binding: lower.TemplateBinding) checked_names.CheckedProcedureTemplateId {
+        const named = self.take(32)[0..32].*;
+        if (self.link_names) {
+            const unit = self.program.moduleUnit() orelse invariant("a link's encoding of a worker was read outside a module unit");
+            const interface = unit.imports.get(.{ .bytes = named }) orelse
+                invariant("a link's encoding names a template worker its module's object exports no record of");
+            const template_raw = interface.template.get() orelse invariant("a link's encoding names a template worker whose record locates no template");
+            const template_id: checked_names.CheckedProcedureTemplateId = @fromBackingInt(template_raw);
+            if (std.debug.runtime_safety and !std.mem.eql(u8, &self.program.templateIdentity(module_index, template_id, binding).bytes, &named))
+                invariant("a link's encoding of a template resolved to a template of another identity");
+            return template_id;
+        }
+        const slot = self.word();
+        if (slot >= self.templates.len / 4) invariant("a recipe names a template its table does not list");
+        const template_id: checked_names.CheckedProcedureTemplateId = @fromBackingInt(std.mem.readInt(u32, self.templates[slot * 4 ..][0..4], .little));
+        if (std.debug.runtime_safety and !std.mem.eql(u8, &self.program.templateNameWithin(module_index, template_id, binding), &named))
+            invariant("a recipe's template resolved to a template of another name");
+        return template_id;
+    }
+
+    /// An integer list worker's template and item type.
+    fn listIntTemplate(self: *Decoder, module_index: types.ModuleIndex) struct { id: checked_names.CheckedProcedureTemplateId, item: lower.ListIntItem } {
+        // The item follows the template's reference, whose name is of the
+        // item's worker.
+        const at = self.at;
+        self.at += 32;
+        if (!self.link_names) self.at += 4;
+        const item: lower.ListIntItem = @fromBackingInt(self.byte());
+        self.at = at;
+        const id = self.template(module_index, .{ .list_int = item });
+        _ = self.byte();
+        return .{ .id = id, .item = item };
+    }
+
+    /// What owns a lambda's site (`Encoder.siteOwner`).
+    fn siteOwner(self: *Decoder) Allocator.Error!Program.SiteOwner {
+        return switch (self.byte()) {
+            0 => blk: {
+                const module_index = self.module();
+                break :blk .{ .template = .{ .module = module_index, .template = self.template(module_index, .generic) } };
+            },
+            1 => blk: {
+                const module_index = self.module();
+                break :blk .{ .default = .{ .module = module_index, .expr = try self.program.defaultAt(module_index, self.word()) } };
+            },
+            else => invariant("a lambda's site owner is neither a template nor a default"),
+        };
     }
 
     fn worker(self: *Decoder) Allocator.Error!WorkerId {
-        const b = self.b;
-        const program = b.program;
+        return try self.workerAs(.value);
+    }
+
+    /// How a decoded worker is used: as the value the encoding stands for,
+    /// or as the scope of another worker it names (an entry's or a thunk's
+    /// target, an adapter's outer worker), which nothing here calls
+    /// directly, so an imported one binds no interface, or as a stored
+    /// lambda's owner, whose scope alone the lambda reads: the owner's body
+    /// ran at compile time, and restoring the lambda lowers none of it (a
+    /// constant's entry wrapper owns the lambdas of its value).
+    const Role = enum { value, scope, lambda_owner };
+
+    fn workerAs(self: *Decoder, role: Role) Allocator.Error!WorkerId {
+        const program = self.program;
         const tag: Tag = @fromBackingInt(@intCast(self.byte()));
         switch (tag) {
             .template => {
                 const module_index = self.module();
-                return try program.templateWorker(module_index, @fromBackingInt(self.word()));
+                const template_id = self.template(module_index, .generic);
+                return switch (role) {
+                    .value => try program.templateWorker(module_index, template_id),
+                    .scope => try program.templateScopeWorker(module_index, template_id),
+                    .lambda_owner => try program.templateScope(module_index, template_id),
+                };
+            },
+            .template_list_int => {
+                const module_index = self.module();
+                const ref = self.listIntTemplate(module_index);
+                return switch (role) {
+                    .value => try program.listIntTemplateWorker(module_index, ref.id, ref.item),
+                    .scope => try program.listIntTemplateScopeWorker(module_index, ref.id, ref.item),
+                    .lambda_owner => try program.listIntTemplateScope(module_index, ref.id, ref.item),
+                };
             },
             .lambda => {
-                const expr: checked.CheckedExprId = @fromBackingInt(self.word());
+                const owner = try self.siteOwner();
+                const expr = try program.lambdaAt(owner, self.word());
                 const captured_scheme = self.word() != 0;
-                return try b.storedLambdaWorker(try self.worker(), expr, captured_scheme);
+                const outer = try self.workerAs(.lambda_owner);
+                var builder = try body.Builder.init(program, outer);
+                defer builder.deinit();
+                return try builder.storedLambdaWorker(outer, expr, captured_scheme);
             },
             .adapter => {
                 const from = self.typeOf();
                 const to = self.typeOf();
-                return try program.adapterWorker(try self.worker(), from, to);
+                return try program.adapterWorker(try self.workerAs(.scope), from, to);
             },
             .default => {
                 const module_index = self.module();
-                return try program.defaultWorker(module_index, @fromBackingInt(self.word()));
+                return try program.defaultWorker(module_index, try program.defaultAt(module_index, self.word()));
             },
-            .method_entry => return try program.methodEntryWorker(try self.worker()),
+            .method_entry => return try program.methodEntryWorker(try self.workerAs(.scope)),
             .literal_thunk => {
                 const bound_ty = self.typeOf();
                 const requirement = self.word();
@@ -715,17 +1919,26 @@ const Decoder = struct {
                     .tuple => |items| program.store.span(items),
                     .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored literal thunk's types are not a tuple"),
                 };
-                return try program.literalThunkWorker(try self.worker(), try program.arena.allocator().dupe(TypeId, bound), requirement);
+                return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
             // The compile-time program read the root's slot; its value is
-            // stored now, and the root's wrapper restores it.
+            // stored now: a polymorphic constant's instance is restored by
+            // the reader's own thunk, any other root's by its wrapper.
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
-                _ = self.typeOf();
+                const ty = self.typeOf();
+                const compile_time_root = program.module(module_index).view.compile_time_roots.root(root);
+                const argument = compile_time_root.literal_argument orelse invariant("a root slot thunk's root records no literal argument");
+                if (argument.site.kind == .constant_instance) return try program.rootRestoreWorker(module_index, root, ty);
                 const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
                     invariant("a literal argument root has no entry wrapper");
-                return try program.methodEntryWorker(try program.templateRefWorker(wrapper));
+                return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
+            },
+            .root_restore => {
+                const module_index = self.module();
+                const root: checked.ComptimeRootId = @fromBackingInt(self.word());
+                return try program.rootRestoreWorker(module_index, root, self.typeOf());
             },
             .structural => {
                 const module_index = self.module();
@@ -742,10 +1955,16 @@ const Decoder = struct {
                 const module_index = self.module();
                 return try program.crashDictionaryWorker(module_index, @fromBackingInt(@intCast(self.byte())));
             },
+            .callable_eval_entry => {
+                const module_index = self.module();
+                const binding_module = self.module();
+                const binding_template: checked.CallableEvalTemplateId = @fromBackingInt(self.word());
+                return try program.callableEvalEntryWorker(module_index, .{ .module = binding_module, .template = binding_template });
+            },
             .codec => {
                 const module_index = self.module();
                 const kind: Codec.PieceKind = @fromBackingInt(@intCast(self.byte()));
-                const root = self.word();
+                const root: collections.OptionalU32 = @fromBackingInt(self.word());
                 var a: u32 = 0;
                 var b_operand: u32 = 0;
                 switch (Codec.pieceOperands(kind)) {
@@ -776,17 +1995,603 @@ const Decoder = struct {
 pub const Decoded = struct {
     worker: WorkerId,
     bound: []const TypeId,
-    /// A dictionary composed again from `bound`, with no stored captures.
-    rebuilt: bool,
+    inputs: []const Tables.Operand,
+    capture_descs: []const Tables.Operand,
 };
+
+fn captureOperands(arena: Allocator, words: []const Tables.Operand, refs: []const u32) Allocator.Error![]const Tables.Operand {
+    const out = try arena.alloc(Tables.Operand, refs.len);
+    for (out, refs) |*operand, ref| operand.* = words[ref];
+    return out;
+}
 
 /// Read a stored function's recipe.
 pub fn decode(b: *body.Builder, recipe: []const u8) Allocator.Error!Decoded {
-    var decoder = Decoder{ .b = b, .bytes = recipe };
+    var decoder = Decoder{ .program = b.program, .bytes = recipe };
     decoder.readModules();
     try decoder.readTable();
     defer b.allocator.free(decoder.table);
     const worker = try decoder.worker();
-    const bound = try decoder.typeSpan();
-    return .{ .worker = worker, .bound = bound, .rebuilt = decoder.byte() != 0 };
+    const graph = try decodeCaptureGraph(&decoder);
+    const inputs = try decodeCaptureRefs(&decoder);
+    const capture_descs = try decodeCaptureRefs(&decoder);
+    const shape = try captureShape(b.program, worker);
+    if (inputs.len != shape.inputs) invariant("a stored function's immutable inputs differ from its worker's");
+    const arena = b.program.arena.allocator();
+    const bound = try captureBinding(arena, graph, inputs, shape.scope);
+    const words = try arena.alloc(Tables.Operand, graph.len);
+    // Reserve before connecting any edge. Scoped descriptors can capture
+    // overrides that capture those descriptors, and dictionaries can cycle.
+    for (graph, words) |node, *word| word.* = if (node == .zero) .{ .static = .zero } else .{ .recipe = try b.recipes.reserve() };
+    for (graph, words) |node, word| {
+        const recipe_node: Tables.Recipe = switch (node) {
+            .desc => |desc| blk: {
+                const scoped = try arena.alloc(Tables.ScopedOverride, desc.scoped.len);
+                for (desc.scoped, scoped) |original, *override| {
+                    override.* = .{ .nominal = original.nominal, .methods = undefined };
+                    for (original.methods, &override.methods) |method, *out| out.* = if (method) |ref| words[ref] else null;
+                }
+                break :blk .{ .desc = .{ .ty = desc.ty, .scoped = scoped, .substitute_inputs = false } };
+            },
+            .callable => |callable| .{ .callable = .{ .entry = try callable.worker.resolve(b.program), .captures = try captureOperands(arena, words, callable.captures) } },
+            .table => |table| .{ .table = .{ .worker = try table.worker.resolve(b.program), .inputs = try captureOperands(arena, words, table.inputs) } },
+            .zero => continue,
+        };
+        try b.recipes.set(word.recipe, recipe_node);
+    }
+    return .{ .worker = worker, .bound = bound, .inputs = try captureOperands(arena, words, inputs), .capture_descs = try captureOperands(arena, words, capture_descs) };
+}
+
+/// Set up every worker stored function `recipe` names, exactly as restoring
+/// it does (`decode`): its own worker and the workers of its capture
+/// graph's callables and tables, appended to `out`. A unit whose module
+/// stored the value lowers them for the readers that restore it.
+pub fn recipeWorkers(program: *Program, recipe: []const u8, out: *std.ArrayList(WorkerId)) Allocator.Error!void {
+    var decoder = Decoder{ .program = program, .bytes = recipe };
+    decoder.readModules();
+    try decoder.readTable();
+    defer program.allocator.free(decoder.table);
+    try out.append(program.allocator, try decoder.worker());
+    for (try decodeCaptureGraph(&decoder)) |node| switch (node) {
+        .callable => |callable| try out.append(program.allocator, try callable.worker.resolve(program)),
+        .table => |table| try out.append(program.allocator, try table.worker.resolve(program)),
+        .desc, .zero => {},
+    };
+}
+
+test "stored type metadata preserves field defaults across module reindexing" {
+    const allocator = std.testing.allocator;
+    var source_program: lower.TestProgram = undefined;
+    try source_program.init(allocator, .program);
+    defer source_program.deinit();
+    const source = source_program.program;
+    var destination_program: lower.TestProgram = undefined;
+    try destination_program.init(allocator, .program);
+    defer destination_program.deinit();
+    const destination = destination_program.program;
+    var source_modules: [2]types.ModuleIndex = undefined;
+    var destination_modules: [2]types.ModuleIndex = undefined;
+    for (0..2) |index| {
+        source_modules[index] = try source.modules.add(&source_program.view(@intCast(index + 1)));
+        destination_modules[index] = try destination.modules.add(&destination_program.view(@intCast(2 - index)));
+    }
+    const name = try source.store.internName("count");
+    const number = try source.store.primitive(.u8);
+    var fields = [_]types.Field{.{ .name = name, .ty = number, .kind = .inline_slot }};
+    const required = try source.store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
+    fields[0].default = .some(.{ .module = source_modules[0], .ordinal = 10 });
+    const defaulted = try source.store.intern(.{ .record = .{ .fields = &fields, .ext = null } });
+    const root = try source.store.intern(.{ .tuple = &.{ required, defaulted } });
+    var encoder: Encoder = .{ .allocator = allocator, .program = source };
+    defer encoder.deinit();
+    const root_index = try encoder.tableIndex(root);
+    const bytes = try encoder.finish();
+    defer allocator.free(bytes);
+
+    // Validate exactly the entries the encoder produced, including truncation.
+    var reader: MetadataReader = .{ .bytes = encoder.table.items, .modules = @intCast(encoder.modules.items.len) };
+    for (0..encoder.table_len) |_| {
+        try reader.typeEntry();
+        reader.types += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    for (0..encoder.table.items.len) |len| {
+        var truncated: MetadataReader = .{ .bytes = encoder.table.items[0..len], .modules = 1 };
+        const result: error{InvalidMetadata}!void = blk: {
+            for (0..encoder.table_len) |_| {
+                truncated.typeEntry() catch |err| break :blk err;
+                truncated.types += 1;
+            }
+        };
+        try std.testing.expectError(error.InvalidMetadata, result);
+    }
+
+    var decoder: Decoder = .{ .program = destination, .bytes = bytes };
+    decoder.readModules();
+    try decoder.readTable();
+    defer allocator.free(decoder.table);
+    const restored = destination.store.span(destination.store.get(decoder.table[root_index]).tuple);
+    try std.testing.expect(restored[0] != restored[1]);
+    try std.testing.expectEqual(@as(?types.FieldDefault, null), destination.store.fieldSpan(destination.store.get(restored[0]).record.fields)[0].default.get());
+    const restored_default = destination.store.fieldSpan(destination.store.get(restored[1]).record.fields)[0].default.get().?;
+    try std.testing.expectEqual(destination_modules[1], restored_default.module);
+    try std.testing.expectEqual(@as(u32, 10), restored_default.ordinal);
+}
+
+test "function unit metadata validates the integer list template tag, its single module reference, and its item type" {
+    try std.testing.expectEqual(@as(u8, 11), @backingInt(Tag.callable_eval_entry));
+    try std.testing.expectEqual(@as(u8, 12), @backingInt(Tag.template_list_int));
+    // An integer list template recipe has one module, the worker's
+    // identity, and an item type byte. Unlike the callable-entry recipe, it
+    // has no second module reference.
+    var bytes = [_]u8{ 12, 0, 0, 0, 0 } ++ @as([32]u8, @splat(23)) ++ [_]u8{@backingInt(lower.ListIntItem.u32)};
+    const item_at = bytes.len - 1;
+    for (std.enums.values(lower.ListIntItem)) |item| {
+        bytes[item_at] = @backingInt(item);
+        var reader = MetadataReader{ .bytes = &bytes, .modules = 1 };
+        try reader.worker();
+        try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    }
+    for (0..bytes.len) |len| {
+        var truncated = MetadataReader{ .bytes = bytes[0..len], .modules = 1 };
+        try std.testing.expectError(error.InvalidMetadata, truncated.worker());
+    }
+    bytes[item_at] = @intCast(@typeInfo(lower.ListIntItem).@"enum".field_values.len);
+    var invalid_item = MetadataReader{ .bytes = &bytes, .modules = 1 };
+    try std.testing.expectError(error.InvalidMetadata, invalid_item.worker());
+    bytes[item_at] = @backingInt(lower.ListIntItem.u32);
+    bytes[1] = 1;
+    var invalid = MetadataReader{ .bytes = &bytes, .modules = 1 };
+    try std.testing.expectError(error.InvalidMetadata, invalid.worker());
+}
+
+/// One declaration entry as `paddedRecordEntry` writes it: a named field by
+/// its label text, or an unnamed field by its position in the padding.
+const EncodedDeclaredEntry = union(enum) {
+    named: []const u8,
+    padding: u32,
+};
+
+/// The table entry of `Pad({ a : U64 })` for `Pad(r) := { z : U64, _ : U8, ..r }`,
+/// with its declaration entries written by `entries`.
+fn paddedRecordEntry(out: *std.ArrayList(u8), entries: []const EncodedDeclaredEntry) Allocator.Error!void {
+    const allocator = std.testing.allocator;
+    const Write = struct {
+        fn word(bytes: *std.ArrayList(u8), value: u32) Allocator.Error!void {
+            var encoded: [4]u8 = undefined;
+            std.mem.writeInt(u32, &encoded, value, .little);
+            try bytes.appendSlice(std.testing.allocator, &encoded);
+        }
+        fn name(bytes: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+            try word(bytes, @intCast(text.len));
+            try bytes.appendSlice(std.testing.allocator, text);
+        }
+    };
+    try out.append(allocator, @backingInt(std.meta.Tag(types.Node).record));
+    try Write.word(out, 2);
+    for ([_][]const u8{ "a", "z" }) |field| {
+        try Write.name(out, field);
+        try Write.word(out, 0);
+        try out.append(allocator, @backingInt(types.FieldKind.inline_slot));
+        try Write.word(out, 0);
+        try out.append(allocator, 0); // no default
+    }
+    try Write.word(out, @backingInt(OptionalTypeIndex.none));
+    try out.append(allocator, 1);
+    try Write.word(out, 1); // one unnamed field
+    try Write.word(out, 0);
+    try Write.word(out, @intCast(entries.len));
+    const EntryTag = std.meta.Tag(types.DeclaredEntry);
+    for (entries) |entry| switch (entry) {
+        .named => |label| {
+            try out.append(allocator, @backingInt(EntryTag.named));
+            try Write.name(out, label);
+        },
+        .padding => |ordinal| {
+            try out.append(allocator, @backingInt(EntryTag.padding));
+            try Write.word(out, ordinal);
+        },
+    };
+}
+
+test "function unit metadata validates a padded record's declaration entries" {
+    const allocator = std.testing.allocator;
+    const Case = struct { entries: []const EncodedDeclaredEntry, valid: bool };
+    const cases = [_]Case{
+        .{ .entries = &.{ .{ .named = "z" }, .{ .padding = 0 } }, .valid = true },
+        .{ .entries = &.{ .{ .named = "z" }, .{ .padding = 0 }, .{ .named = "a" } }, .valid = true },
+        // A label the record does not have.
+        .{ .entries = &.{ .{ .named = "y" }, .{ .padding = 0 } }, .valid = false },
+        // A padding position past the unnamed fields.
+        .{ .entries = &.{ .{ .named = "z" }, .{ .padding = 1 } }, .valid = false },
+        // A field named twice.
+        .{ .entries = &.{ .{ .named = "z" }, .{ .padding = 0 }, .{ .named = "z" } }, .valid = false },
+        // An unnamed field with no entry.
+        .{ .entries = &.{.{ .named = "z" }}, .valid = false },
+    };
+    for (cases) |case| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        try paddedRecordEntry(&bytes, case.entries);
+        var reader = MetadataReader{ .bytes = bytes.items, .types = 1 };
+        if (case.valid) {
+            try reader.typeEntry();
+            try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+        } else {
+            try std.testing.expectError(error.InvalidMetadata, reader.typeEntry());
+        }
+    }
+}
+
+test "function unit metadata validates both callable eval entry module references" {
+    var bytes = [_]u8{ @backingInt(Tag.callable_eval_entry), 0, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0 };
+    var reader = MetadataReader{ .bytes = &bytes, .modules = 2 };
+    try reader.worker();
+    try std.testing.expectEqual(@as(usize, 0), reader.remaining());
+    for (0..bytes.len) |len| {
+        var truncated = MetadataReader{ .bytes = bytes[0..len], .modules = 2 };
+        try std.testing.expectError(error.InvalidMetadata, truncated.worker());
+    }
+    for ([_]usize{ 1, 5 }) |offset| {
+        const original = bytes[offset];
+        bytes[offset] = 2;
+        var invalid = MetadataReader{ .bytes = &bytes, .modules = 2 };
+        try std.testing.expectError(error.InvalidMetadata, invalid.worker());
+        bytes[offset] = original;
+    }
+}
+
+test "function unit metadata rejects truncated records and invalid type and module references" {
+    const allocator = std.testing.allocator;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(allocator);
+    const Write = struct {
+        fn word(out: *std.ArrayList(u8), value: u32) Allocator.Error!void {
+            var encoded: [4]u8 = undefined;
+            std.mem.writeInt(u32, &encoded, value, .little);
+            try out.appendSlice(std.testing.allocator, &encoded);
+        }
+    };
+    try Write.word(&bytes, 1); // one module
+    try bytes.appendNTimes(allocator, 42, 32);
+    try Write.word(&bytes, 1); // one type
+    try bytes.append(allocator, @backingInt(std.meta.Tag(types.Node).empty_record));
+    try Write.word(&bytes, 3); // descriptor -> override -> table -> descriptor
+    try bytes.append(allocator, @backingInt(std.meta.Tag(CaptureNode).desc));
+    const descriptor_ref = bytes.items.len;
+    try Write.word(&bytes, 0); // its type
+    try Write.word(&bytes, 1); // one scoped override
+    try Write.word(&bytes, 0); // nominal type
+    try bytes.append(allocator, 1);
+    const scoped_ref = bytes.items.len;
+    try Write.word(&bytes, 1); // forward callable reference
+    try bytes.appendSlice(allocator, &.{ 0, 0 });
+    for ([_]std.meta.Tag(CaptureNode){ .callable, .table }, [_]u32{ 2, 0 }) |tag, ref| {
+        try bytes.append(allocator, @backingInt(tag));
+        try Write.word(&bytes, 6);
+        try bytes.append(allocator, @backingInt(Tag.structural));
+        try Write.word(&bytes, 0);
+        try bytes.append(allocator, @typeInfo(@FieldType(lower.WorkerKey, "structural")).@"enum".field_values[0]);
+        try Write.word(&bytes, 1);
+        try Write.word(&bytes, ref);
+    }
+    try Write.word(&bytes, 1); // one producer table
+    try Write.word(&bytes, 1); // one descriptor input
+    const origin_ref = bytes.items.len;
+    try Write.word(&bytes, 0);
+    try Write.word(&bytes, 1); // one capture-record descriptor
+    try Write.word(&bytes, 3); // leading opaque words
+    try Write.word(&bytes, 1); // one element descriptor
+    try Write.word(&bytes, 0);
+    try Write.word(&bytes, 1); // one callable
+    const identity: LIR.ProcIdentity = .{ .bytes = @splat(19) };
+    try bytes.appendSlice(allocator, &identity.bytes);
+    try Write.word(&bytes, 23); // native image symbol
+    try Write.word(&bytes, 1); // one capture
+    try Write.word(&bytes, 0);
+    try Write.word(&bytes, 0); // descriptors
+    try Write.word(&bytes, 0); // dictionaries
+    try Write.word(&bytes, 0); // table words
+    try bytes.append(allocator, 0); // composed
+    try Write.word(&bytes, 6); // structural worker: tag + module + operation
+    try bytes.append(allocator, @backingInt(Tag.structural));
+    const module_ref = bytes.items.len;
+    try Write.word(&bytes, 0);
+    try bytes.append(allocator, @typeInfo(@FieldType(lower.WorkerKey, "structural")).@"enum".field_values[0]);
+    const view = try MetadataView.init(bytes.items);
+    var functions = view.functions();
+    try std.testing.expectEqual(CompiledFunction{ .identity = identity, .symbol = 23 }, functions.next().?);
+    try std.testing.expectEqual(@as(?CompiledFunction, null), functions.next());
+    for (0..bytes.items.len) |len| try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items[0..len]));
+    bytes.items[origin_ref] = 3;
+    try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
+    bytes.items[origin_ref] = 0;
+    bytes.items[descriptor_ref] = 1;
+    try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
+    bytes.items[descriptor_ref] = 0;
+    bytes.items[scoped_ref] = 3;
+    try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
+    bytes.items[scoped_ref] = 1;
+    bytes.items[module_ref] = 1;
+    try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
+    bytes.items[module_ref] = 0;
+    try bytes.append(allocator, 0);
+    try std.testing.expectError(error.InvalidMetadata, MetadataView.init(bytes.items));
+}
+
+/// A worker's needs list (`tables.Needs`) as bytes another unit reads, in
+/// the encoding of a stored function's recipe: its types and workers named
+/// by module link identities, never by this lowering's ids or a checked
+/// snapshot that can change while the native object stays reusable. Caller frees.
+pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs) Allocator.Error![]const u8 {
+    var encoder = Encoder{ .allocator = allocator, .program = program, .link_names = true, .proc_identities = true };
+    defer encoder.deinit();
+    try encoder.word(needs.input_count);
+    try encoder.word(@intCast(needs.recipes.len));
+    for (needs.recipes) |recipe| {
+        try encoder.bytes.append(allocator, @backingInt(std.meta.activeTag(recipe)));
+        switch (recipe) {
+            .input, .inherited, .scope_table => |index| try encoder.word(index),
+            .desc => |desc| {
+                try encoder.typeOf(desc.ty);
+                try encoder.bytes.append(allocator, @intFromBool(desc.substitute_inputs));
+                try encoder.word(@intCast(desc.scoped.len));
+                for (desc.scoped) |override| {
+                    try encoder.typeOf(override.nominal);
+                    for (override.methods) |method| {
+                        try encoder.bytes.append(allocator, @intFromBool(method != null));
+                        if (method) |operand| try encodeOperand(&encoder, operand);
+                    }
+                }
+            },
+            .args_desc => |args| {
+                try encoder.word(args.leading);
+                try encoder.bytes.append(allocator, @intFromBool(args.capture_record));
+                try encodeOperands(&encoder, args.elems);
+            },
+            .callable => |callable| {
+                try encoder.worker(callable.entry);
+                try encodeOperands(&encoder, callable.captures);
+            },
+            .table => |table| {
+                try encoder.worker(table.worker);
+                try encodeOperands(&encoder, table.inputs);
+            },
+            .tag_index => |tag| {
+                try encodeOperand(&encoder, tag.desc);
+                try encoder.name(tag.name);
+            },
+            .field_index => |field| {
+                try encodeOperand(&encoder, field.desc);
+                try encoder.name(field.name);
+            },
+            .update_plan => |update| {
+                try encodeOperand(&encoder, update.base);
+                try encodeOperand(&encoder, update.result);
+                try encoder.word(@intCast(update.names.len));
+                for (update.names) |name| try encoder.name(name);
+            },
+            .adapt_plan => |plan| {
+                try encodeOperand(&encoder, plan.from);
+                try encodeOperand(&encoder, plan.to);
+            },
+            .names_block => |block| try encodeOperand(&encoder, block.desc),
+        }
+    }
+    try encoder.word(@intCast(needs.slots.len));
+    for (needs.slots) |slot| try encoder.word(@backingInt(slot));
+    try encoder.word(@intCast(needs.demand.len));
+    for (needs.demand) |entry| {
+        try encoder.word(entry.word);
+        try encoder.bytes.append(allocator, @intCast(entry.ops.bits.mask));
+    }
+    return try encoder.finish();
+}
+
+fn encodeOperands(encoder: *Encoder, operands: []const Tables.Operand) Allocator.Error!void {
+    try encoder.word(@intCast(operands.len));
+    for (operands) |operand| try encodeOperand(encoder, operand);
+}
+
+/// An operand: another recipe, or a static word, which a recipe holds
+/// only as a closed type's descriptor or the null word.
+fn encodeOperand(encoder: *Encoder, operand: Tables.Operand) Allocator.Error!void {
+    switch (operand) {
+        .recipe => |id| {
+            try encoder.bytes.append(encoder.allocator, 0);
+            try encoder.word(@backingInt(id));
+        },
+        .static => |word| switch (word) {
+            .desc => |ty| {
+                try encoder.bytes.append(encoder.allocator, 1);
+                try encoder.typeOf(ty);
+            },
+            .zero => try encoder.bytes.append(encoder.allocator, 2),
+            .scoped_desc, .callable, .table, .node, .int => invariant("a recipe holds a static word other than a closed type's descriptor or the null word"),
+        },
+    }
+}
+
+/// Read the needs list `encodeNeeds` wrote, its types and workers in this
+/// lowering, allocated in the program's arena. Its bytes are this
+/// compiler's: complete entries are admitted by `boxy_object_cache.decodeView`.
+/// Link identities bind the records to the current checked module graph.
+pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.Needs {
+    const arena = program.arena.allocator();
+    var decoder = Decoder{ .program = program, .link_names = true, .bytes = bytes };
+    decoder.readModules();
+    try decoder.readTable();
+    defer program.allocator.free(decoder.table);
+    const input_count = decoder.word();
+    const recipes = try arena.alloc(Tables.Recipe, decoder.word());
+    for (recipes) |*recipe| {
+        const tag: std.meta.Tag(Tables.Recipe) = @fromBackingInt(@intCast(decoder.byte()));
+        recipe.* = switch (tag) {
+            .input => .{ .input = decoder.word() },
+            .inherited => .{ .inherited = decoder.word() },
+            .scope_table => .{ .scope_table = decoder.word() },
+            .desc => blk: {
+                const ty = decoder.typeOf();
+                const substitute_inputs = decoder.byte() != 0;
+                const scoped = try arena.alloc(Tables.ScopedOverride, decoder.word());
+                for (scoped) |*override| {
+                    override.* = .{ .nominal = decoder.typeOf(), .methods = undefined };
+                    for (&override.methods) |*method| method.* = if (decoder.byte() != 0) try decodeOperand(&decoder) else null;
+                }
+                break :blk .{ .desc = .{ .ty = ty, .scoped = scoped, .substitute_inputs = substitute_inputs } };
+            },
+            .args_desc => blk: {
+                const leading = decoder.word();
+                const capture_record = decoder.byte() != 0;
+                break :blk .{ .args_desc = .{ .leading = leading, .elems = try decodeOperands(&decoder), .capture_record = capture_record } };
+            },
+            .callable => blk: {
+                const entry = try decoder.worker();
+                break :blk .{ .callable = .{ .entry = entry, .captures = try decodeOperands(&decoder) } };
+            },
+            .table => blk: {
+                const worker = try decoder.worker();
+                break :blk .{ .table = .{ .worker = worker, .inputs = try decodeOperands(&decoder) } };
+            },
+            .tag_index => blk: {
+                const desc = try decodeOperand(&decoder);
+                break :blk .{ .tag_index = .{ .desc = desc, .name = try decoder.name() } };
+            },
+            .field_index => blk: {
+                const desc = try decodeOperand(&decoder);
+                break :blk .{ .field_index = .{ .desc = desc, .name = try decoder.name() } };
+            },
+            .update_plan => blk: {
+                const update_base = try decodeOperand(&decoder);
+                const result = try decodeOperand(&decoder);
+                const names = try arena.alloc(types.NameId, decoder.word());
+                for (names) |*name| name.* = try decoder.name();
+                break :blk .{ .update_plan = .{ .base = update_base, .result = result, .names = names } };
+            },
+            .adapt_plan => blk: {
+                const from = try decodeOperand(&decoder);
+                break :blk .{ .adapt_plan = .{ .from = from, .to = try decodeOperand(&decoder) } };
+            },
+            .names_block => .{ .names_block = .{ .desc = try decodeOperand(&decoder) } },
+        };
+    }
+    const slots = try arena.alloc(Tables.RecipeId, decoder.word());
+    for (slots) |*slot| slot.* = @fromBackingInt(decoder.word());
+    const demand = try arena.alloc(Tables.Demand, decoder.word());
+    for (demand) |*entry| {
+        const word = decoder.word();
+        var ops: StaticDescs.OpSet = .empty;
+        ops.bits.mask = @intCast(decoder.byte());
+        entry.* = .{ .word = word, .ops = ops };
+    }
+    return .{ .input_count = input_count, .recipes = recipes, .slots = slots, .demand = demand };
+}
+
+fn decodeOperands(decoder: *Decoder) Allocator.Error![]const Tables.Operand {
+    const operands = try decoder.program.arena.allocator().alloc(Tables.Operand, decoder.word());
+    for (operands) |*operand| operand.* = try decodeOperand(decoder);
+    return operands;
+}
+
+fn decodeOperand(decoder: *Decoder) Allocator.Error!Tables.Operand {
+    return switch (decoder.byte()) {
+        0 => .{ .recipe = @fromBackingInt(decoder.word()) },
+        1 => .{ .static = .{ .desc = decoder.typeOf() } },
+        2 => .{ .static = .zero },
+        else => invariant("an encoded needs list holds an operand of no kind"),
+    };
+}
+
+/// Serialize the selected cyclic graph, then return only independent bytes.
+/// Both temporary graphs are gone before the caller reads the result.
+fn selectedCaptureMetadataForTest(allocator: Allocator, retained: *Retained) (Allocator.Error || error{TestExpectedEqual})![]const u8 {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var graph = CaptureGraphBuilder{ .retained = retained, .scratch = scratch.allocator() };
+    defer graph.deinit();
+    const roots = try graph.span(retained.program.static_descs.unfilled_tables.items[0].inputs);
+    var selected = CaptureSelection{ .allocator = allocator, .scratch = scratch.allocator(), .source = graph.nodes.items };
+    defer selected.deinit();
+    const inputs = try selected.span(roots);
+    // A descriptor's override captures a table which points back to both
+    // itself and the descriptor. Shared roots remain shared after selection.
+    try std.testing.expectEqual(@as(usize, 3), selected.nodes.items.len);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, inputs);
+    try std.testing.expectEqual(@as(?u32, 1), selected.nodes.items[0].desc.scoped[0].methods[0]);
+    try std.testing.expectEqualSlices(u32, &.{2}, selected.nodes.items[1].callable.captures);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, selected.nodes.items[2].table.inputs);
+    var encoder = Encoder{ .allocator = allocator, .program = retained.program, .link_names = true };
+    defer encoder.deinit();
+    try encodeCaptureGraph(&encoder, selected.nodes.items);
+    try encoder.word(1);
+    try encodeCaptureRefs(&encoder, inputs);
+    try encoder.word(0); // capture records
+    try encoder.word(0); // compiled functions
+    return try encoder.finish();
+}
+
+fn captureSerializationScratchCase(allocator: Allocator) (Allocator.Error || error{ InvalidMetadata, TestExpectedEqual })!void {
+    const setup = std.testing.allocator;
+    // The test installs explicit producer records; no runtime code is
+    // needed to encode this graph.
+    var test_program: lower.TestProgram = undefined;
+    try test_program.init(setup, .program);
+    defer test_program.deinit();
+    const program = test_program.program;
+    const module = try program.modules.add(&test_program.view(9));
+    const worker_id = try program.crashDictionaryWorker(module, .checked_error);
+    const identity = program.result.store.getProcSpecImmediate(program.worker(worker_id).proc).identity;
+    var retained = Retained{ .allocator = allocator, .program = program };
+    defer retained.workers.deinit(setup);
+    try retained.workers.put(setup, identity, worker_id);
+    const ty = try program.store.emptyRecord();
+    const producer = &program.static_descs;
+    try producer.scopes.ensureUnusedCapacity(setup, 2);
+    producer.scopes.appendAssumeCapacity(&.{});
+    producer.scopes.appendAssumeCapacity(try setup.dupe(StaticDescs.ScopedMethods, &.{.{
+        .nominal = ty,
+        .methods = .{ .{ .callable = 7 }, null, null },
+    }}));
+    const desc: StaticDescs.CaptureWord = .{ .scoped_desc = .{ .ty = ty, .scope = @fromBackingInt(1) } };
+    try producer.unfilled_tables.ensureUnusedCapacity(setup, 1);
+    producer.unfilled_tables.appendAssumeCapacity(.{
+        .worker = worker_id,
+        .inputs = try setup.dupe(StaticDescs.CaptureWord, &.{ desc, .{ .table = 5 } }),
+        .reserved = undefined,
+        .index = 0,
+    });
+    try producer.captured_tables.put(setup, 5, 0);
+    try producer.captured_callables.ensureUnusedCapacity(setup, 1);
+    producer.captured_callables.putAssumeCapacity(7, .{ .identity = identity, .words = try setup.dupe(StaticDescs.CaptureWord, &.{.{ .table = 5 }}) });
+    try producer.captured_records.ensureUnusedCapacity(setup, 1);
+    producer.captured_records.appendAssumeCapacity(.{ .leading = 2, .elems = try setup.dupe(StaticDescs.CaptureWord, &.{desc}) });
+
+    // Failure injection covers serialization, after producer setup completes.
+    program.allocator = allocator;
+    defer program.allocator = setup;
+    for (0..3) |_| {
+        const bytes = encodeMetadata(&retained, &program.result, &.{}) catch |err| {
+            try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
+            return err;
+        };
+        defer allocator.free(bytes);
+        // This is checked after the operation's local arena is destroyed.
+        _ = try MetadataView.init(bytes);
+        try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
+        const selected = selectedCaptureMetadataForTest(allocator, &retained) catch |err| {
+            try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
+            return err;
+        };
+        defer allocator.free(selected);
+        _ = try MetadataView.init(selected);
+        try std.testing.expectEqual(@as(usize, 0), program.arena.queryCapacity());
+    }
+}
+
+test "capture serialization scratch does not accumulate in a retained program" {
+    try captureSerializationScratchCase(std.testing.allocator);
+}
+
+test "capture serialization scratch releases cyclic graphs on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, captureSerializationScratchCase, .{});
 }

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const base = @import("base");
+const builtins = @import("builtins");
 const build_options = @import("build_options");
 const can = @import("can");
 const check = @import("check");
@@ -44,7 +45,6 @@ const HoistedConstantsTestError = std.mem.Allocator.Error ||
         Issue806MissingStackProbe,
         Issue806UnsafeLargeStackCallArgument,
         Issue806UnsafeLargeStackCallReturn,
-        Issue806UnsafeLargeStackClosureCapture,
         Issue806UnsafeLargeStackJoinParam,
         Issue806UnsafeLargeStackPatternPayload,
         Issue806UnsafeLargeStackReturn,
@@ -57,8 +57,7 @@ const HoistedConstantsTestError = std.mem.Allocator.Error ||
         OutOfMemory,
         PatternExtractionMissingCheckedRootPattern,
         PatternExtractionMissingSourcePattern,
-        PatternExtractionRootValueWasNotSyntheticLookup,
-        PatternExtractionRootWasNotSyntheticMatch,
+        PatternExtractionResultWasNotHoisted,
         PathOutsideWorkspace,
         RootDidNotStoreConstNode,
         StaticDataInitializerCountMismatch,
@@ -82,7 +81,7 @@ fn sharedBuiltinModules() eval.BuiltinModules.InitError!*eval.BuiltinModules {
     defer shared_test_builtins_mutex.unlock(std.testing.io);
 
     if (shared_test_builtins == null) {
-        shared_test_builtins = try eval.BuiltinModules.init(std.heap.page_allocator);
+        shared_test_builtins = try eval.BuiltinModules.init(std.heap.page_allocator, std.testing.io);
     }
 
     return &shared_test_builtins.?;
@@ -230,6 +229,7 @@ test "hoisted local constants are finalized and restored during runtime lowering
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -254,7 +254,7 @@ test "hoisted local constants are finalized and restored during runtime lowering
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
     const root_view = check.CheckedArtifact.importedView(root);
-    const app = if (root_view.hoisted_constants.entries.len >= 2)
+    const app = if (root_view.hoisted_constants.entries.items().len >= 2)
         root_view
     else
         findHoistedArtifact(imports, 2) orelse
@@ -268,7 +268,7 @@ test "hoisted local constants are finalized and restored during runtime lowering
 
     const top_a = findStoredCompileTimeRootI64(app_view, .constant, 40) orelse return error.TopLevelFortyNotFound;
     const top_b = findStoredCompileTimeRootI64(app_view, .constant, 41) orelse return error.TopLevelFortyOneNotFound;
-    const indirect_top = findStoredCompileTimeRootI64(app_view, .constant, 456) orelse return error.IndirectTopLevelConstNotFound;
+    _ = findStoredCompileTimeRootI64(app_view, .constant, 456) orelse return error.IndirectTopLevelConstNotFound;
     const tuple_left = findStoredI64(app_view, 40) orelse return error.HoistedTupleLeftExtractionNotFound;
     const tuple_right = findStoredI64(app_view, 6) orelse return error.HoistedTupleRightExtractionNotFound;
     const record_extraction = findStoredI64(app_view, 44) orelse return error.HoistedRecordExtractionNotFound;
@@ -278,7 +278,10 @@ test "hoisted local constants are finalized and restored during runtime lowering
     const match_alias = findStoredI64(app_view, 46) orelse return error.HoistedMatchAliasExtractionNotFound;
     const ordinary_call = findStoredI64(app_view, 77) orelse return error.HoistedOrdinaryCallNotFound;
     const block_value = findStoredI64(app_view, 53) orelse return error.HoistedBlockValueNotFound;
-    const indirect_local = findStoredI64(app_view, 123) orelse return error.IndirectHoistedLocalNotFound;
+    // `indirect_local` is a value-form binding only runtime code reads, so its
+    // body keeps it (design.md "Value-Form Expressions Stay In Their Bodies").
+    if (findStoredI64(app_view, 123) != null) return error.ValueFormLocalWasHoisted;
+    try std.testing.expect(app_artifact.compile_time_roots.inline_literals.items().len >= 1);
     _ = findStoredI64(app_view, 91) orelse return error.HoistedStaticDispatchCallNotFound;
     try std.testing.expect(countStoredHoistedI64(app_view, 42) >= 2);
     try std.testing.expect(countCompileTimeRootKind(app_artifact, .callable_binding) >= 1);
@@ -295,10 +298,9 @@ test "hoisted local constants are finalized and restored during runtime lowering
     try expectRootRequestBefore(app_artifact, top_b.id, match_alias.root);
     try expectRootRequestBefore(app_artifact, top_b.id, ordinary_call.root);
     try expectRootRequestBefore(app_artifact, top_b.id, block_value.root);
-    try expectRootRequestBefore(app_artifact, indirect_local.root, indirect_top.id);
-    try expectPatternExtractionSyntheticRegions(app_artifact);
+    try expectPatternExtractionRoots(app_artifact);
 
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -403,6 +405,7 @@ test "imported checked bodies restore their module's hoisted constants" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -431,7 +434,7 @@ test "imported checked bodies restore their module's hoisted constants" {
     );
     try std.testing.expect(@backingInt(forty_one.root) < @backingInt(forty_two.root));
 
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -495,6 +498,7 @@ test "hoisted list constants lower to internal static data in request order" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -510,7 +514,7 @@ test "hoisted list constants lower to internal static data in request order" {
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -529,14 +533,11 @@ test "hoisted list constants lower to internal static data in request order" {
     defer lowered.deinit();
 
     if (lowered.lir_result.static_data_values.items.len != 2) return error.StaticDataInitializerCountMismatch;
-    try expectStaticInitializersMaterializationOnly(&lowered.lir_result);
-    const first_initializer = lowered.lir_result.store.getProcSpec(lowered.lir_result.static_data_values.items[0].initializer.?);
-    const second_initializer = lowered.lir_result.store.getProcSpec(lowered.lir_result.static_data_values.items[1].initializer.?);
-    const first_body = first_initializer.body orelse return error.StaticDataLiteralNotFound;
-    const second_body = second_initializer.body orelse return error.StaticDataLiteralNotFound;
-    // Queued initializers lower in request order. ARC leaves initializers as
-    // lowered, so their bodies' statement ids still show that order.
-    if (@backingInt(first_body) >= @backingInt(second_body)) return error.StaticDataInitializerRequestOrderMismatch;
+    // Each list is a stored image, which static data freezes straight from
+    // the store: no initializer builds it.
+    for (lowered.lir_result.static_data_values.items) |value| {
+        try std.testing.expect(value.initializer.get() == null and value.stored != null);
+    }
     try expectStaticDataLiteralPresent(&lowered.lir_result);
 
     const exports = try static_data_exports.buildStaticData(
@@ -626,6 +627,7 @@ test "hoisted Dec and I128 list constants keep their elements 16-aligned in stat
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -641,7 +643,7 @@ test "hoisted Dec and I128 list constants keep their elements 16-aligned in stat
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -765,6 +767,7 @@ fn expectInlineListStaticDataLiteral(gpa: std.mem.Allocator, source: []const u8)
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -780,7 +783,7 @@ fn expectInlineListStaticDataLiteral(gpa: std.mem.Allocator, source: []const u8)
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -925,7 +928,7 @@ test "a restored list of boxed capturing closures that read their own constant i
     , expectRestoredSelfReadingClosuresStatic);
 }
 
-test "an empty compile-time list rebuilds with the capacity it was evaluated with" {
+test "an empty compile-time list with capacity reads immutable data without a capacity request" {
     _ = try lowerEchoApp(
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
@@ -937,18 +940,17 @@ test "an empty compile-time list rebuilds with the capacity it was evaluated wit
         \\}
     , struct {
         fn inspect(result: *lir.Program.Result) HoistedConstantsTestError!usize {
-            try std.testing.expectEqual(@as(usize, 0), result.static_data_values.items.len);
-            try expectLowLevelPresent(result, .list_with_capacity);
-            try expectIntLiteralPresent(result, 64);
+            try std.testing.expect(result.static_data_values.items.len > 0);
+            try expectLowLevelAbsent(result, .list_with_capacity);
             return 0;
         }
     }.inspect);
 }
 
-test "a compile-time record of an empty list and a scalar lowers as its constructor" {
+test "a compile-time record of an empty list and a scalar reads immutable data" {
     // The record is read whole: a field projection of a completed record
     // is its own compile-time root, evaluated from the frozen record,
-    // whose empty list carries no capacity.
+    // whose empty list's descriptor records its capacity.
     _ = try lowerEchoApp(
         \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
         \\import pf.Echo
@@ -962,18 +964,17 @@ test "a compile-time record of an empty list and a scalar lowers as its construc
         \\}
     , struct {
         fn inspect(result: *lir.Program.Result) HoistedConstantsTestError!usize {
-            try std.testing.expectEqual(@as(usize, 0), result.static_data_values.items.len);
-            try expectLowLevelPresent(result, .list_with_capacity);
-            try expectIntLiteralPresent(result, 8);
+            try std.testing.expect(result.static_data_values.items.len > 0);
+            try expectLowLevelAbsent(result, .list_with_capacity);
             return 0;
         }
     }.inspect);
 }
 
-test "an empty list with capacity in a record frozen into static data is the empty list" {
-    // The record's initializer restores the list as `list_with_capacity(4)`.
-    // Static data is never appended to in place, so it freezes as the empty
-    // list rather than as a pointer into the readonly image.
+test "an empty list with capacity in a record frozen into static data keeps its capacity" {
+    // The completed empty list's descriptor records the capacity it was
+    // evaluated with and points at an allocation holding no items, with no
+    // runtime capacity request, including when stored inside a record.
     const gpa = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -1017,6 +1018,7 @@ test "an empty list with capacity in a record frozen into static data is the emp
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1032,7 +1034,7 @@ test "an empty list with capacity in a record frozen into static data is the emp
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -1049,7 +1051,7 @@ test "an empty list with capacity in a record frozen into static data is the emp
         .{ .target_usize = base.target.TargetUsize.u64 },
     );
     defer lowered.deinit();
-    try expectLowLevelPresent(&lowered.lir_result, .list_with_capacity);
+    try expectLowLevelAbsent(&lowered.lir_result, .list_with_capacity);
 
     const exports = try static_data_exports.buildStaticData(
         gpa,
@@ -1063,12 +1065,12 @@ test "an empty list with capacity in a record frozen into static data is the emp
     );
     defer static_data_exports.deinitStaticData(gpa, exports);
 
-    // Every list field of a frozen record: null pointer, zero length and
-    // capacity, and no relocation.
+    // Every list field of a frozen record: a relocated pointer just past the
+    // header of an allocation with no items, zero length, and a capacity of
+    // four.
     const layouts = &lowered.lir_result.layouts;
     var frozen_lists: usize = 0;
     for (lowered.lir_result.static_data_values.items, 0..) |value, index| {
-        if (value.initializer == null) continue;
         const record = layouts.getLayout(value.layout_idx);
         if (record.tag != .struct_) continue;
         const struct_idx = record.getStruct().idx;
@@ -1082,8 +1084,22 @@ test "an empty list with capacity in a record frozen into static data is the emp
             if (layouts.getLayout(layouts.getStructFieldLayout(struct_idx, field_index)).tag != .list) continue;
             const offset = static_export.symbol_offset + layouts.getStructFieldOffset(struct_idx, field_index);
             const size = layouts.getStructFieldSize(struct_idx, field_index);
-            try std.testing.expect(std.mem.allEqual(u8, static_export.bytes[offset..][0..size], 0));
-            for (static_export.relocations) |relocation| try std.testing.expect(relocation.offset != offset);
+            try std.testing.expectEqual(@as(u32, 24), size);
+            const words = static_export.bytes[offset..][0..size];
+            try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, words[8..16], .little));
+            try std.testing.expectEqual(builtins.list.RocList.encodeCapacityForWidth(4), std.mem.readInt(u64, words[16..24], .little));
+            var pointers: usize = 0;
+            for (static_export.relocations) |relocation| {
+                if (relocation.offset != offset) continue;
+                const target = for (exports) |candidate| {
+                    if (std.mem.eql(u8, candidate.symbol_name, relocation.target_symbol_name)) break candidate;
+                } else return error.StaticDataSymbolNotFound;
+                // The pointer sits just past a static refcount word.
+                const items: usize = @intCast(@as(i64, target.symbol_offset) + relocation.addend);
+                try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, target.bytes[items - 8 ..][0..8], .little));
+                pointers += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), pointers);
             frozen_lists += 1;
         }
     }
@@ -1120,6 +1136,7 @@ fn lowerEchoApp(source: []const u8, comptime inspect: fn (*lir.Program.Result) H
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1135,7 +1152,7 @@ fn lowerEchoApp(source: []const u8, comptime inspect: fn (*lir.Program.Result) H
     const root = coord.executableRootCheckedArtifact();
     const imports = try coord.collectImportedArtifactViews(arena, root);
     const relations = try coord.collectRelationArtifactViews(arena, root);
-    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests);
+    const lir_roots = try lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root.root_requests.runtime_requests.items());
     defer gpa.free(lir_roots);
 
     var lowered = try lir.CheckedPipeline.lowerCheckedModulesToLir(
@@ -1162,19 +1179,12 @@ fn reachableStatementCount(result: *lir.Program.Result) HoistedConstantsTestErro
     // entrypoint still makes the compiler process it (the regression in #11376).
     var statement_count: usize = 0;
     for (result.store.getProcSpecs()) |proc| {
-        const body = proc.body orelse continue;
+        const body = proc.body.get() orelse continue;
         var statements = try lir.BodyClone.ReachableStmts.init(&result.store, body);
         defer statements.deinit();
         while (try statements.next()) |_| statement_count += 1;
     }
     return statement_count;
-}
-
-fn expectLowLevelPresent(result: *const lir.Program.Result, op: lir.LIR.LowLevel) HoistedConstantsTestError!void {
-    for (result.store.getCFStmts()) |stmt| {
-        if (stmt == .assign_low_level and stmt.assign_low_level.op == op) return;
-    }
-    return error.StaticDataLiteralNotFound;
 }
 
 fn expectLowLevelAbsent(result: *const lir.Program.Result, op: lir.LIR.LowLevel) HoistedConstantsTestError!void {
@@ -1183,16 +1193,63 @@ fn expectLowLevelAbsent(result: *const lir.Program.Result, op: lir.LIR.LowLevel)
     }
 }
 
-fn expectIntLiteralPresent(result: *const lir.Program.Result, value: i128) HoistedConstantsTestError!void {
-    for (result.store.getCFStmts()) |stmt| {
-        if (stmt != .assign_literal) continue;
-        switch (stmt.assign_literal.value) {
-            .i128_literal => |id| if (result.store.stmtRow(id).value == value) return,
-            .i64_literal => |literal| if (literal.value == value) return,
-            .f64_literal, .f32_literal, .dec_literal, .str_literal, .static_data, .bytes_literal, .proc_ref => {},
+test "Boxy recursive callable evaluation templates instantiate their open result row" {
+    try @import("lower_to_lir_harness.zig").expectLowersToLirWithOptions(
+        \\pick : U64 -> [A, B]
+        \\pick = {
+        \\    z = 0
+        \\    |n| if n == z { A } else if n == 1 { B } else { pick(n - 2) }
+        \\}
+        \\main! = |args| {
+        \\    echo!(Str.inspect(pick(args.len())))
+        \\    echo!(Str.inspect(pick(args.len() + 1)))
+        \\    Ok({})
+        \\}
+    , .{ .specialization_strategy = .boxy });
+}
+
+test "computed callable aliases retain evaluation requests while proven forwards omit them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Aliases.roc", .data =
+        \\module [computed, alias, forwarded]
+        \\make : () -> (U64 -> U64)
+        \\make = || |n| n + 1
+        \\direct : U64 -> U64
+        \\direct = |n| n
+        \\computed = make()
+        \\alias = computed
+        \\forwarded = direct
+    });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const path = try tmp.dir.realPathFileAlloc(io, "Aliases.roc", gpa);
+    defer gpa.free(path);
+    for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
+        var build = try @import("../compile_build.zig").BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, io, strategy);
+        defer build.deinit();
+        try build.build(path);
+        const artifact = build.findModuleByPath(path).?.semanticData().?.checked_artifact.?;
+        var evaluated: usize = 0;
+        var forwarded: usize = 0;
+        for (artifact.callable_eval_templates.templates.items()) |template| {
+            const requested = for (artifact.root_requests.compile_time_requests.items()) |request| {
+                if (request.compile_time_root.get() == template.root) break true;
+            } else false;
+            if (template.forwarded_lookup != .none) {
+                forwarded += 1;
+                try std.testing.expect(!requested);
+            } else {
+                evaluated += 1;
+                try std.testing.expect(requested);
+                try std.testing.expect(!artifact.compile_time_roots.root(template.root).needsEvaluation(strategy));
+            }
         }
+        try std.testing.expectEqual(@as(usize, 2), evaluated);
+        try std.testing.expectEqual(@as(usize, 1), forwarded);
     }
-    return error.StaticDataLiteralNotFound;
 }
 
 test "callable binding with alias annotation is const-evaluated" {
@@ -1286,6 +1343,7 @@ test "callable binding with alias annotation is const-evaluated" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1298,12 +1356,24 @@ test "callable binding with alias annotation is const-evaluated" {
     try coord.finishCheckedProgram(.executable_artifacts);
     try std.testing.expect(!coord.hasUserErrors());
 
+    // `validate`'s result row is implicitly open, so the binding is a
+    // polymorphic constant (design.md "Polymorphic Constants"): each of its
+    // instances, the canonical one and `main!`'s, is evaluated and stored.
     const app_artifact = coord.appRootCheckedArtifact();
     var saw_callable_binding = false;
-    for (app_artifact.compile_time_roots.roots) |root| {
+    for (app_artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != .callable_binding) continue;
         saw_callable_binding = true;
-        if (root.payload != .fn_value) return error.CallableBindingConstFnNotStored;
+        var instances: usize = 0;
+        for (app_artifact.compile_time_roots.roots.items()) |instance| {
+            const argument = instance.literal_argument orelse continue;
+            if (argument.site.kind != .constant_instance or argument.site.node != @backingInt(root.id)) continue;
+            instances += 1;
+            // An instance root stores its function value as a node of the
+            // constant store.
+            if (instance.payload != .const_node) return error.CallableBindingConstFnNotStored;
+        }
+        if (instances == 0) return error.CallableBindingConstFnNotStored;
     }
     try std.testing.expect(saw_callable_binding);
 }
@@ -1380,6 +1450,7 @@ test "hoisted constant crash reports original source region" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1482,6 +1553,7 @@ test "inlined hoisted constant crash reports hoisted source region" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1580,6 +1652,7 @@ test "hoisted pattern extraction and validation failures report original destruc
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1686,6 +1759,7 @@ test "hoisted pattern extraction base match failure reports match" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1788,6 +1862,7 @@ test "hoisted pattern extraction successful base match resolves pending diagnost
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1848,6 +1923,7 @@ test "hoisted roots admit non-concrete transient locals without losing validatio
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1861,7 +1937,7 @@ test "hoisted roots admit non-concrete transient locals without losing validatio
     const artifact = coord.appRootCheckedArtifact();
     var found = false;
     var found_validation = false;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind == .hoisted_validation) found_validation = true;
         if (root.kind != .hoisted_constant or root.source != .hoisted) continue;
         if (root.payload != .const_node) continue;
@@ -1922,6 +1998,7 @@ test "issue 10721: compile-time known destructure of a match-returned closure re
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -1941,7 +2018,7 @@ test "issue 10721: compile-time known destructure of a match-returned closure re
 
     const artifact = coord.appRootCheckedArtifact();
     var found_maximal_data_root = false;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.source != .hoisted) continue;
         if (root.kind == .hoisted_constant) found_maximal_data_root = true;
         try std.testing.expect(root.kind != .callable_binding);
@@ -1990,6 +2067,7 @@ test "issue 10721: compile-time known destructure inside an effectful body resol
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2009,7 +2087,7 @@ test "issue 10721: compile-time known destructure inside an effectful body resol
 
     const artifact = coord.appRootCheckedArtifact();
     var found_validation_root = false;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != .hoisted_validation) continue;
         try std.testing.expectEqual(check.CheckedArtifact.CompileTimeRootPayload.discarded, root.payload);
         const body = root.hoisted_body orelse return error.ExpectedHoistedValidationBody;
@@ -2059,6 +2137,7 @@ test "issue 10721: compile-time validation reports a known failing destructure" 
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2185,6 +2264,27 @@ test "a guarded root that crashes at compile time is left to runtime" {
     try std.testing.expectEqual(EchoAppCheck{ .has_errors = true, .non_exhaustive = true, .has_runtime_roots = true }, crashing_rhs);
 }
 
+test "a hoisted call of a function field read from a value checking rejected reports nothing more" {
+    // `f`'s right-hand side is a type mismatch, so its evaluation fails and
+    // no lambda reaches `g`. Evaluating `(f.g)(1)` reads `f` first, which
+    // fails with `f`'s own error: nothing beyond that mismatch is reported.
+    const result = try checkEchoApp(std.testing.allocator,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\
+        \\import pf.Echo
+        \\
+        \\f : { g : U8 -> Str }
+        \\f = { g: |n| n }
+        \\
+        \\main! = |_args| {
+        \\    Echo.line!((f.g)(1))
+        \\    Ok({})
+        \\}
+    );
+    try std.testing.expect(result.has_errors);
+    try std.testing.expect(!result.comptime_crash);
+}
+
 const EchoAppCheck = struct {
     has_errors: bool = false,
     non_exhaustive: bool = false,
@@ -2217,6 +2317,7 @@ fn checkEchoApp(gpa: std.mem.Allocator, source: []const u8) HoistedConstantsTest
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2235,7 +2336,7 @@ fn checkEchoApp(gpa: std.mem.Allocator, source: []const u8) HoistedConstantsTest
         }
         if (std.mem.eql(u8, entry.report.title, "Compile Time Crash")) result.comptime_crash = true;
     }
-    for (coord.appRootCheckedArtifact().compile_time_roots.roots) |root| {
+    for (coord.appRootCheckedArtifact().compile_time_roots.roots.items()) |root| {
         if (root.payload == .runtime) result.has_runtime_roots = true;
     }
     return result;
@@ -2291,6 +2392,7 @@ test "issue 10721: runtime-dependent callable use keeps one validating extractio
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2304,7 +2406,7 @@ test "issue 10721: runtime-dependent callable use keeps one validating extractio
 
     const artifact = coord.appRootCheckedArtifact();
     var validating_extraction_roots: usize = 0;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.source != .hoisted) continue;
         if (root.kind == .hoisted_validation) return error.DuplicateValidationRoot;
         if (root.kind != .callable_binding) continue;
@@ -2314,6 +2416,56 @@ test "issue 10721: runtime-dependent callable use keeps one validating extractio
         validating_extraction_roots += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), validating_extraction_roots);
+}
+
+test "a callable extraction root decides its destructure by evaluation" {
+    // The root evaluates the destructure, and runtime code reads the root's
+    // callable instead of running it, so the failure is found empirically.
+    const failing_extraction = try checkEchoApp(std.testing.allocator,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\
+        \\import pf.Echo
+        \\
+        \\to_u8_clamp = |limit| {
+        \\    match limit.to_u8_try() {
+        \\        Ok(limit_u8) => Ok(|v| if v < limit v.to_u8_wrap() else limit_u8)
+        \\        Err(_) => Err(LimitTooBig)
+        \\    }
+        \\}
+        \\
+        \\f = |runtime_value| {
+        \\    Ok(converter) = to_u8_clamp(0x1FF.U32)
+        \\    converter(runtime_value)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    Echo.line!(Str.inspect(f(List.len(args).to_u32_wrap())))
+        \\    Ok({})
+        \\}
+    );
+    try std.testing.expectEqual(EchoAppCheck{ .has_errors = true, .non_exhaustive = true, .empirical = true }, failing_extraction);
+
+    // A destructure inside a function the root's callable holds runs wherever
+    // runtime code calls it, so it is decided statically.
+    const destructure_in_extracted_function = try checkEchoApp(std.testing.allocator,
+        \\app [main!] { pf: platform "./.roc_echo_platform/main.roc" }
+        \\
+        \\import pf.Echo
+        \\
+        \\f = |runtime_value| {
+        \\    Ok(converter) = Ok(|v| {
+        \\        Ok(small) = if v > 10 Err(TooBig) else Ok(v)
+        \\        small
+        \\    })
+        \\    converter(runtime_value)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    Echo.line!(Str.inspect(f(List.len(args).to_u32_wrap())))
+        \\    Ok({})
+        \\}
+    );
+    try std.testing.expectEqual(EchoAppCheck{ .has_errors = true, .non_exhaustive = true }, destructure_in_extracted_function);
 }
 
 test "a match on a constant with a guard selects a hoisted root" {
@@ -2359,6 +2511,7 @@ test "a match on a constant with a guard selects a hoisted root" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2371,7 +2524,7 @@ test "a match on a constant with a guard selects a hoisted root" {
 
     const artifact = coord.appRootCheckedArtifact();
     var found_hoisted_root = false;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind == .hoisted_constant) found_hoisted_root = true;
     }
     try std.testing.expect(found_hoisted_root);
@@ -2429,6 +2582,7 @@ test "hoisted successful call does not clear runtime reachable helper exhaustive
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2501,6 +2655,7 @@ test "hoisted failing call into runtime reachable helper reports static diagnost
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -2527,7 +2682,7 @@ fn findHoistedArtifact(
     min_count: usize,
 ) ?check.CheckedArtifact.ImportedModuleView {
     for (views) |view| {
-        if (view.hoisted_constants.entries.len >= min_count) return view;
+        if (view.hoisted_constants.entries.items().len >= min_count) return view;
     }
     return null;
 }
@@ -2539,7 +2694,7 @@ fn expectCompileTimeRootKindsPresent(
     var saw_top_level_callable = false;
     var saw_hoisted_constant = false;
 
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         switch (root.kind) {
             .constant => {
                 saw_top_level_constant = true;
@@ -2554,6 +2709,7 @@ fn expectCompileTimeRootKindsPresent(
             .expect,
             .numeral_conversion,
             .quote_conversion,
+            .interpolation_conversion,
             .literal_argument,
             .repl_expr,
             => {},
@@ -2569,7 +2725,7 @@ fn expectPendingProcedureAliasRoot(
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
     source_name: []const u8,
 ) HoistedConstantsTestError!void {
-    for (artifact.top_level_values.entries) |entry| {
+    for (artifact.top_level_values.entries.items()) |entry| {
         if (!std.mem.eql(u8, artifact.canonical_names.exportNameText(entry.source_name), source_name)) continue;
         const root_id = artifact.compile_time_roots.lookupIdByPattern(entry.pattern) orelse {
             try std.testing.expect(false);
@@ -2587,7 +2743,7 @@ fn expectPendingProcedureAliasRoot(
 fn expectExportedRuntimeEntrypoint(
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
 ) HoistedConstantsTestError!void {
-    for (artifact.root_requests.runtime_requests) |root| {
+    for (artifact.root_requests.runtime_requests.items()) |root| {
         if (root.kind == .runtime_entrypoint and
             root.abi == .roc and
             root.exposure == .exported and
@@ -2614,7 +2770,7 @@ fn compileTimeRequestIndexForRoot(
     root_id: check.CheckedArtifact.ComptimeRootId,
 ) ?usize {
     const root = artifact.compile_time_roots.root(root_id);
-    for (artifact.root_requests.compile_time_requests, 0..) |request, i| {
+    for (artifact.root_requests.compile_time_requests.items(), 0..) |request, i| {
         if (rootRequestMatchesCompileTimeRoot(root, request)) return i;
     }
     return null;
@@ -2638,7 +2794,7 @@ fn compileTimeRootKindMatchesRequest(
         .callable_binding => request_kind == .compile_time_callable,
         .expect => request_kind == .test_expect,
         .repl_expr => request_kind == .repl_expr,
-        .numeral_conversion, .quote_conversion, .literal_argument => request_kind == .compile_time_constant,
+        .numeral_conversion, .quote_conversion, .interpolation_conversion, .literal_argument => request_kind == .compile_time_constant,
     };
 }
 
@@ -2653,17 +2809,17 @@ fn rootSourceMatches(
         .statement => |statement| statement == b.statement,
         .required_binding => |required_binding| required_binding == b.required_binding,
         .hoisted => |hoisted| hoisted.index == b.hoisted.index and hoisted.expr == b.hoisted.expr,
+        .literal => |literal| std.meta.eql(literal, b.literal),
+        .literal_argument => |owner| owner == b.literal_argument,
     };
 }
 
-fn expectPatternExtractionSyntheticRegions(
+fn expectPatternExtractionRoots(
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
 ) HoistedConstantsTestError!void {
-    const ModuleEnv = can.ModuleEnv;
-    const module_env = artifact.moduleEnvConst();
     var extraction_count: usize = 0;
 
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != .hoisted_constant) continue;
         const body = root.hoisted_body orelse continue;
         const extraction = switch (body) {
@@ -2673,151 +2829,25 @@ fn expectPatternExtractionSyntheticRegions(
         };
         extraction_count += 1;
 
-        try std.testing.expectEqual(extraction.result_pattern, root.source_pattern orelse return error.PatternExtractionMissingSourcePattern);
-        const checked_result_pattern = root.pattern orelse return error.PatternExtractionMissingCheckedRootPattern;
+        try std.testing.expectEqual(extraction.result_pattern, root.source_pattern.get() orelse return error.PatternExtractionMissingSourcePattern);
+        const checked_result_pattern = root.pattern.get() orelse return error.PatternExtractionMissingCheckedRootPattern;
+        try std.testing.expectEqual(extraction.result_pattern, checked_result_pattern);
 
-        const synthetic_match = artifact.checked_bodies.expr(root.expr);
-        try expectRegionEqual(
-            module_env.store.getNodeRegion(ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern)),
-            synthetic_match.source_region,
-        );
+        // The root evaluates the match of its base expression against the
+        // scrutinee pattern that lowering builds from this description.
+        try std.testing.expectEqual(extraction.base_expr, root.rootExpr());
+        try std.testing.expectEqual(@as(?can.CIR.Expr.Idx, null), root.evaluatedExpr());
+        const parts = root.bodyParts();
+        try std.testing.expectEqual(@as(?can.CIR.Expr.Idx, extraction.base_expr), parts.expr);
+        try std.testing.expectEqual(@as(?can.CIR.Pattern.Idx, extraction.scrutinee_pattern), parts.pattern);
 
-        const match_data = switch (synthetic_match.data) {
-            .match_ => |match_| match_,
-            .pending,
-            .numeral,
-            .str_from_quote,
-            .str_segment,
-            .str,
-            .bytes_literal,
-            .lookup_local,
-            .lookup_external,
-            .lookup_required,
-            .list,
-            .empty_list,
-            .tuple,
-            .if_,
-            .call,
-            .record,
-            .empty_record,
-            .block,
-            .tag,
-            .nominal,
-            .zero_argument_tag,
-            .closure,
-            .lambda,
-            .binop,
-            .unary_minus,
-            .unary_not,
-            .field_access,
-            .dispatch_call,
-            .interpolation,
-            .structural_eq,
-            .structural_hash,
-            .method_eq,
-            .type_dispatch_call,
-            .tuple_access,
-            .runtime_error,
-            .crash,
-            .dbg,
-            .expect_err,
-            .expect,
-            .ellipsis,
-            .anno_only,
-            .break_,
-            .return_,
-            .row_coerce,
-            .for_,
-            .hosted_lambda,
-            .run_low_level,
-            => return error.PatternExtractionRootWasNotSyntheticMatch,
-        };
-        const checked_base_expr = artifact.checked_bodies.expr(match_data.cond);
-        try expectRegionEqual(
-            module_env.store.getNodeRegion(ModuleEnv.nodeIdxFrom(extraction.base_expr)),
-            checked_base_expr.source_region,
-        );
-        try std.testing.expectEqual(@as(usize, 1), match_data.branches.len);
-        try std.testing.expect(!match_data.is_try_suffix);
-        try std.testing.expect(!match_data.skip_exhaustiveness);
-
-        const branch = match_data.branches[0];
-        const branch_patterns = branch.patternsSlice(&artifact.checked_bodies);
-        try std.testing.expectEqual(@as(usize, 1), branch_patterns.len);
-        const checked_scrutinee_pattern = artifact.checked_bodies.pattern(branch_patterns[0].pattern);
-        try expectRegionEqual(
-            module_env.store.getNodeRegion(ModuleEnv.nodeIdxFrom(extraction.scrutinee_pattern)),
-            checked_scrutinee_pattern.source_region,
-        );
-        try std.testing.expect(!branch_patterns[0].degenerate);
-        try std.testing.expectEqual(@as(usize, 0), branch_patterns[0].binderRemapsSlice(&artifact.checked_bodies).len);
-        try std.testing.expectEqual(@as(?check.CheckedArtifact.CheckedExprId, null), branch.guard);
-
-        const synthetic_lookup = artifact.checked_bodies.expr(branch.value);
-        try expectRegionEqual(
-            module_env.store.getNodeRegion(ModuleEnv.nodeIdxFrom(extraction.result_pattern)),
-            synthetic_lookup.source_region,
-        );
-        const lookup = switch (synthetic_lookup.data) {
-            .lookup_local => |lookup| lookup,
-            .pending,
-            .numeral,
-            .str_from_quote,
-            .str_segment,
-            .str,
-            .bytes_literal,
-            .lookup_external,
-            .lookup_required,
-            .list,
-            .empty_list,
-            .tuple,
-            .match_,
-            .if_,
-            .call,
-            .record,
-            .empty_record,
-            .block,
-            .tag,
-            .nominal,
-            .zero_argument_tag,
-            .closure,
-            .lambda,
-            .binop,
-            .unary_minus,
-            .unary_not,
-            .field_access,
-            .dispatch_call,
-            .interpolation,
-            .structural_eq,
-            .structural_hash,
-            .method_eq,
-            .type_dispatch_call,
-            .tuple_access,
-            .runtime_error,
-            .crash,
-            .dbg,
-            .expect_err,
-            .expect,
-            .ellipsis,
-            .anno_only,
-            .break_,
-            .return_,
-            .row_coerce,
-            .for_,
-            .hosted_lambda,
-            .run_low_level,
-            => return error.PatternExtractionRootValueWasNotSyntheticLookup,
-        };
-        try std.testing.expectEqual(checked_result_pattern, lookup.pattern);
-        try std.testing.expect(lookup.resolved != null);
+        // The extracted value is the hoisted constant of the result pattern.
+        const result_const = artifact.hoisted_constants.lookupByPattern(extraction.result_pattern) orelse
+            return error.PatternExtractionResultWasNotHoisted;
+        try std.testing.expectEqual(root.id, result_const.root);
     }
 
     try std.testing.expect(extraction_count >= 4);
-}
-
-fn expectRegionEqual(expected: base.Region, actual: base.Region) HoistedConstantsTestError!void {
-    try std.testing.expectEqual(expected.start.offset, actual.start.offset);
-    try std.testing.expectEqual(expected.end.offset, actual.end.offset);
 }
 
 fn writeEchoPlatform(dir: anytype) HoistedConstantsTestError!void {
@@ -2892,7 +2922,7 @@ fn findStoredCompileTimeRootI64(
     kind: check.CheckedArtifact.CompileTimeRootKind,
     expected: i64,
 ) ?check.CheckedArtifact.CompileTimeRoot {
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != kind) continue;
         if (rootStoredI64(artifact, root)) |actual| {
             if (actual == expected) return root;
@@ -2905,7 +2935,7 @@ fn findStoredI64(
     artifact: check.CheckedArtifact.ImportedModuleView,
     expected: i64,
 ) ?check.CheckedArtifact.HoistedConstEntry {
-    for (artifact.hoisted_constants.entries) |entry| {
+    for (artifact.hoisted_constants.entries.items()) |entry| {
         if (storedI64(artifact, entry)) |actual| {
             if (actual == expected) return entry;
         } else |_| {}
@@ -2918,7 +2948,7 @@ fn countStoredHoistedI64(
     expected: i64,
 ) usize {
     var count: usize = 0;
-    for (artifact.hoisted_constants.entries) |entry| {
+    for (artifact.hoisted_constants.entries.items()) |entry| {
         if (storedI64(artifact, entry)) |actual| {
             if (actual == expected) count += 1;
         } else |_| {}
@@ -2926,15 +2956,17 @@ fn countStoredHoistedI64(
     return count;
 }
 
+/// The hoisted constant roots that evaluate a match: a source `match`
+/// expression, or the match of a pattern extraction.
 fn countHoistedMatchRoots(
     artifact: *const check.CheckedArtifact.CheckedModuleArtifact,
 ) usize {
+    const store = &artifact.moduleEnvConst().store;
     var count: usize = 0;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind != .hoisted_constant) continue;
-        if (std.meta.activeTag(artifact.checked_bodies.expr(root.expr).data) == .match_) {
-            count += 1;
-        }
+        const evaluates_match = if (root.evaluatedExpr()) |evaluated| store.getExpr(evaluated) == .e_match else root.hoisted_body.? == .pattern_extraction;
+        if (evaluates_match) count += 1;
     }
     return count;
 }
@@ -2944,7 +2976,7 @@ fn countCompileTimeRootKind(
     kind: check.CheckedArtifact.CompileTimeRootKind,
 ) usize {
     var count: usize = 0;
-    for (artifact.compile_time_roots.roots) |root| {
+    for (artifact.compile_time_roots.roots.items()) |root| {
         if (root.kind == kind) count += 1;
     }
     return count;
@@ -3003,7 +3035,7 @@ fn expectStaticDataLiteralPresent(result: *const lir.Program.Result) HoistedCons
 
 fn expectStaticInitializersMaterializationOnly(result: *const lir.Program.Result) HoistedConstantsTestError!void {
     for (result.static_data_values.items) |value| {
-        try std.testing.expect(result.store.getProcSpecImmediate(value.initializer.?).is_static_initializer);
+        try std.testing.expect(result.store.getProcSpecImmediate(value.initializer.get().?).is_static_initializer);
     }
 }
 
@@ -3058,40 +3090,13 @@ fn scalarConstNodeI64(
     artifact: check.CheckedArtifact.ImportedModuleView,
     node: check.CheckedArtifact.ConstNodeId,
 ) HoistedConstantsTestError!i64 {
-    const value = artifact.const_store.get(node);
-    const actual = switch (value) {
-        .scalar => |scalar| switch (scalar) {
-            .i64 => |i| i,
-            .i8,
-            .i16,
-            .i32,
-            .i128,
-            .u8,
-            .u16,
-            .u32,
-            .u64,
-            .u128,
-            .f32_bits,
-            .f64_bits,
-            .dec_bits,
-            => return error.HoistedConstWasNotI64,
-        },
-        .pending,
-        .zst,
-        .str,
-        .list,
-        .box,
-        .tuple,
-        .record,
-        .crash,
-        .checked_error,
-        .tag,
-        .nominal,
-        .fn_value,
-        .boxy_fn,
-        => return error.HoistedConstWasNotScalar,
+    // A number is data alone, stored as its image.
+    const image = artifact.const_store.imageOf(node) orelse return error.HoistedConstWasNotScalar;
+    const literal = artifact.const_store.imageLiteral(image) orelse return error.HoistedConstWasNotI64;
+    return switch (literal) {
+        .scalar => |scalar| if (scalar == .i64) scalar.i64 else error.HoistedConstWasNotI64,
+        .tag, .str => error.HoistedConstWasNotI64,
     };
-    return actual;
 }
 
 test "issue 9733: nested expect statements remain inline" {
@@ -3137,6 +3142,7 @@ test "issue 9733: nested expect statements remain inline" {
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.default(gpa, arena, std.testing.io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;

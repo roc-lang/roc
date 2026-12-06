@@ -29,22 +29,10 @@ pub fn StoreSpanBorrow(comptime T: type, comptime field_name: []const u8) type {
 /// Identifier for a monomorphic type in this store.
 pub const TypeId = enum(u32) { _ };
 
-/// A type id or none in one id's width. `Store.add` never issues the `none`
-/// value as an id.
-pub const MaybeTypeId = enum(u32) {
-    none = std.math.maxInt(u32),
-    _,
-
-    pub fn of(ty: ?TypeId) MaybeTypeId {
-        const present = ty orelse return .none;
-        return @fromBackingInt(@backingInt(present));
-    }
-
-    pub fn get(self: MaybeTypeId) ?TypeId {
-        if (self == .none) return null;
-        return @fromBackingInt(@backingInt(self));
-    }
-};
+/// A type id or none in one id's width; zero is none, so rows holding one
+/// start from zeroed memory. `Store.add` never issues `maxInt(u32)`, which
+/// has no biased form.
+pub const MaybeTypeId = collections.OptionalId(TypeId);
 
 /// Slice descriptor for type, field, or tag arrays in this store.
 pub const Span = extern struct {
@@ -66,19 +54,6 @@ pub const OwnerHead = union(enum(u8)) {
     named_type: TypeDef,
 };
 
-/// Checker-authored identities for the public iterator representation.
-pub const IteratorTopology = struct {
-    len_field: names.RecordFieldNameId,
-    step_field: names.RecordFieldNameId,
-    known_tag: names.TagNameId,
-    unknown_tag: names.TagNameId,
-    done_tag: names.TagNameId,
-    one_tag: names.TagNameId,
-    skip_tag: names.TagNameId,
-    item_field: names.RecordFieldNameId,
-    rest_field: names.RecordFieldNameId,
-};
-
 /// Named type definition owner.
 pub const TypeDef = struct {
     /// Deep content identity of the declaring module (dense id in the owning
@@ -88,23 +63,7 @@ pub const TypeDef = struct {
     type_name: names.TypeNameId,
     /// Declaring statement in the (content-identified) module: the
     /// within-module discriminator for same-named block-local declarations.
-    source_decl: ?u32 = null,
-    /// Compiler-generated specialization identity for internal nominals minted
-    /// from a public source nominal. Null means this is the source nominal.
-    generated: ?names.TypeDigest = null,
-    /// Representation decision produced when an internal iterator nominal is
-    /// created. Later stages consume the recorded tier and mint depth directly.
-    iterator_representation: IteratorRepresentation = .none,
-    /// Exact producer or adapter that minted this iterator representation.
-    /// Consumers use this evidence instead of reconstructing an operation from
-    /// the generated function body's shape.
-    iterator_kind: IteratorKind = .none,
-    /// Producer-computed minted-chain depth. Meaningful only for `.minted`.
-    iterator_depth: u8 = 0,
-    /// Checker-authored identities for the iterator representation.
-    /// Generated iterator types retain these as the exact representation roles
-    /// consumed by post-check stages.
-    iterator_topology: ?IteratorTopology = null,
+    source_decl: collections.OptionalU32 = .none,
     /// Declared in the root app module. Identity digests name such a type by
     /// its declaration and the structure of its backing rather than by its
     /// module's content, as `Ast.FnTemplate.site_identity` does for
@@ -114,81 +73,10 @@ pub const TypeDef = struct {
     site: bool = false,
 };
 
-/// Explicit representation tier assigned when an iterator nominal is created.
-pub const IteratorRepresentation = check.ConstStore.IteratorRepresentation;
-
-/// Producer-owned identity shared across checked and Monotype storage.
-pub const IteratorKind = static_dispatch.IteratorKind;
-
-/// Exceptional relation between two named iterator types. Equal identities
-/// and unrelated named types use ordinary named-type unification.
-pub const IteratorRelation = enum(u8) {
-    ordinary,
-    public_minted,
-    forced_dynamic,
-    minted_join,
-};
-
-/// Classifies the representation-tier relation shared by Monotype
-/// instantiation and Lambda Solved unification.
-pub fn iteratorRelation(left: anytype, right: anytype) IteratorRelation {
-    if (left.kind != right.kind) return .ordinary;
-    if (left.def.module != right.def.module or
-        left.def.type_name != right.def.type_name or
-        left.def.source_decl != right.def.source_decl)
-    {
-        return .ordinary;
-    }
-    if (!iteratorOwnerPair(left.builtin_owner, right.builtin_owner)) return .ordinary;
-
-    const left_representation = left.def.iterator_representation;
-    const right_representation = right.def.iterator_representation;
-    if ((left_representation == .forced_dynamic) != (right_representation == .forced_dynamic)) {
-        return .forced_dynamic;
-    }
-    if ((left_representation == .minted and right_representation == .none) or
-        (left_representation == .none and right_representation == .minted))
-    {
-        return .public_minted;
-    }
-    if (left_representation == .minted and
-        right_representation == .minted and
-        (!optionalDigestEql(left.def.generated, right.def.generated) or
-            left.def.iterator_kind != right.def.iterator_kind or
-            left.def.iterator_depth != right.def.iterator_depth or
-            !std.meta.eql(left.def.iterator_topology, right.def.iterator_topology)))
-    {
-        return .minted_join;
-    }
-    return .ordinary;
-}
-
-fn iteratorOwnerPair(
-    left: ?static_dispatch.BuiltinOwner,
-    right: ?static_dispatch.BuiltinOwner,
-) bool {
-    const owner = left orelse right orelse return false;
-    if (!static_dispatch.isIteratorOwner(owner)) return false;
-    if (left) |left_owner| {
-        if (left_owner != owner) return false;
-    }
-    if (right) |right_owner| {
-        if (right_owner != owner) return false;
-    }
-    return true;
-}
-
 /// Named checked type instance.
 pub const NamedType = struct {
     /// The checked module that declares the type.
     module: names.CheckedModuleDigest,
-    /// The checked type occurrence the type was lowered from, an id in the
-    /// type store of `ty_module`.
-    ty: checked.CheckedTypeId,
-    /// The checked module whose type store `ty` indexes: the module whose
-    /// checked types the occurrence was lowered from, which need not be
-    /// `module`.
-    ty_module: names.CheckedModuleDigest,
 };
 
 /// How much of a named type's backing type later stages may inspect.
@@ -213,6 +101,9 @@ pub const NamedBacking = struct {
     authority: BackingAuthority = .checked_public,
 };
 
+/// An optional `NamedBacking` at its own size.
+pub const OptionalNamedBacking = collections.OptionalStruct(NamedBacking, "ty");
+
 /// Kind of named type visible after checking.
 pub const NamedKind = enum(u8) {
     nominal,
@@ -234,6 +125,9 @@ pub const FieldDefault = struct {
     module: names.ModuleIdentityId,
     expr_node: u32,
 };
+
+/// An optional `FieldDefault` at its own size.
+pub const OptionalFieldDefault = collections.OptionalStruct(FieldDefault, "expr_node");
 
 /// Whether a Monotype-shaped record field already has a committed runtime
 /// slot. Durable Monotypes are always `resolved`. Interface-replay memoization
@@ -259,7 +153,7 @@ pub const Field = struct {
     /// checked presence variable has not selected inline or optional encoding.
     kind_state: FieldKindState = .resolved,
     /// Present exactly for `??`-defaulted fields; see `FieldDefault`.
-    default: ?FieldDefault,
+    default: OptionalFieldDefault,
 };
 
 /// Tag-union variant type entry.
@@ -269,9 +163,8 @@ pub const Tag = struct {
     payloads: Span,
 };
 
-/// One entry of a nominal record's declared fields. The backing row is always
-/// lexicographic; layout selection consumes this separate source order only
-/// when padding opts into declared order.
+/// One entry of a nominal record's explicit layout order. The backing row is
+/// always lexicographic; only an unnamed field opts into a separate order.
 /// See design.md "Nominal Record Field Order".
 pub const DeclaredField = union(enum(u8)) {
     /// A named backing field, matched against the lexicographic backing row by
@@ -289,11 +182,11 @@ pub const Content = union(enum(u8)) {
         named_type: NamedType,
         def: TypeDef,
         kind: NamedKind,
-        builtin_owner: ?static_dispatch.BuiltinOwner = null,
+        builtin_owner: collections.OptionalEnum(static_dispatch.BuiltinOwner) = .none,
         args: Span,
-        backing: ?NamedBacking = null,
-        /// Declared fields for a nominal/opaque record backing; empty for other
-        /// named types.
+        backing: OptionalNamedBacking = .none,
+        /// Layout order for a nominal/opaque record with explicit padding;
+        /// empty for structural-order backings and other named types.
         declared_order: Span = Span.empty(),
     },
     record: Span,
@@ -317,6 +210,13 @@ pub const Content = union(enum(u8)) {
 /// Payload stored by `Content.named`.
 pub const NamedContent = std.meta.fieldInfo(Content, .named).type;
 
+comptime {
+    std.debug.assert(@sizeOf(TypeDef) == 16);
+    std.debug.assert(@sizeOf(NamedContent) == 76);
+    std.debug.assert(@sizeOf(TypeCache) == 1);
+    std.debug.assert(@sizeOf(Field) == 24);
+}
+
 /// A type node as the store keeps it. A named payload and an erased digest
 /// are far larger than every other variant, so they live in side lists and
 /// the node holds their index; every node is then a few words.
@@ -334,20 +234,36 @@ pub const StoredNode = union(enum(u8)) {
     hole,
 };
 
-/// Cached answers of a finished type's two containment walks: whether it
-/// contains an Iter or Stream interface, and whether it contains a named type
-/// whose backing is generated-private representation evidence, each at any
-/// structural depth.
-pub const Containment = packed struct(u8) {
-    iterator_interface: Answer = .unknown,
+/// Cached answers about one type: its containment walk (whether it contains a
+/// named type whose backing is generated-private representation evidence, at
+/// any structural depth), and which digest columns hold its digest.
+pub const TypeCache = packed struct(u8) {
     generated_private: Answer = .unknown,
-    _padding: u4 = 0,
+    digests: DigestPresence = .{},
+    _: u2 = 0,
 
     pub const Answer = enum(u2) { unknown, no, yes };
 
-    pub const unknown: Containment = .{};
+    pub const unknown: TypeCache = .{};
 
-    pub fn get(self: Containment, comptime query: Store.ContainmentQuery) ?bool {
+    /// Which of a type's digest-column rows hold a digest, by digest mode. A
+    /// row whose digest is absent holds zero bytes.
+    pub const DigestPresence = packed struct(u4) {
+        full: bool = false,
+        identity_only: bool = false,
+        equality: bool = false,
+        representation: bool = false,
+    };
+
+    /// The same digest presence with every containment answer unknown.
+    pub fn withoutContainment(self: TypeCache) TypeCache {
+        return .{ .digests = self.digests };
+    }
+
+    pub fn get(self: TypeCache, comptime query: Store.ContainmentQuery) ?bool {
+        // Closed-call summaries memoize this query by checked callable instead
+        // of growing every Monotype's one-byte cache for a lowering-only query.
+        if (comptime query == .producer_interface) return null;
         return switch (@field(self, @tagName(query))) {
             .unknown => null,
             .no => false,
@@ -355,12 +271,16 @@ pub const Containment = packed struct(u8) {
         };
     }
 
-    pub fn with(self: Containment, comptime query: Store.ContainmentQuery, answer: bool) Containment {
+    pub fn with(self: TypeCache, comptime query: Store.ContainmentQuery, answer: bool) TypeCache {
+        if (comptime query == .producer_interface) return self;
         var result = self;
         @field(result, @tagName(query)) = if (answer) .yes else .no;
         return result;
     }
 };
+
+/// The row of a digest column whose digest is absent (`TypeCache.digests`).
+const absent_digest: names.TypeDigest = std.mem.zeroes(names.TypeDigest);
 
 /// Store for monomorphic types and their shared spans.
 pub const Store = struct {
@@ -372,12 +292,14 @@ pub const Store = struct {
     named_nodes: StoreList(NamedContent, "named_nodes"),
     /// Digests of the erased nodes in `types`, by `StoredNode.erased` index.
     erased_digests: StoreList(names.TypeDigest, "erased_digests"),
-    type_digests: StoreList(?names.TypeDigest, "type_digests"),
+    /// Digest caches by mode, one row per type. `TypeCache.digests` records
+    /// which rows hold a digest; every other row is zero.
+    type_digests: StoreList(names.TypeDigest, "type_digests"),
     /// Empty until the first specialization digest is cached, which most
     /// stores never compute; from then on it has a row per type.
-    specialization_digests: StoreList(?names.TypeDigest, "specialization_digests"),
-    equality_digests: StoreList(?names.TypeDigest, "equality_digests"),
-    representation_digests: StoreList(?names.TypeDigest, "representation_digests"),
+    specialization_digests: StoreList(names.TypeDigest, "specialization_digests"),
+    equality_digests: StoreList(names.TypeDigest, "equality_digests"),
+    representation_digests: StoreList(names.TypeDigest, "representation_digests"),
     /// Newly reserved recursive slots may be referenced while their content is
     /// being built, but they are not observable types until filled. Filled
     /// nodes are immutable, which makes their cached digests permanently valid.
@@ -388,15 +310,14 @@ pub const Store = struct {
     /// without allowing a stale handle to abort a later owner.
     active_transaction: ?u64,
     transaction_epoch: u64,
-    /// Cached immutable containment answers per finished type.
-    containment_cache: StoreList(Containment, "containment_cache"),
+    /// Cached immutable containment answers and digest presence per type.
+    type_cache: StoreList(TypeCache, "type_cache"),
     /// Reusable exact walk state, shared by both containment caches. Type ids are dense, so epochs provide cycle
     /// detection without allocating a dense map sized to the largest type id
     /// on every closed direct call.
-    iterator_interface_pending: std.ArrayList(TypeId),
-    iterator_interface_visited: std.ArrayList(TypeId),
-    iterator_interface_visit_epochs: StoreList(u32, "iterator_interface_visit_epochs"),
-    iterator_interface_visit_epoch: u32,
+    containment_pending: std.ArrayList(TypeId),
+    containment_visited: std.ArrayList(TypeId),
+    containment_visit_epochs: collections.EpochSet(TypeId, .stamps, .internal),
     /// Every recursive group the digests have settled (`base.recursive_digest`),
     /// shared by every digest mode. It is content addressed, so it stays valid
     /// across `restore` truncations and needs no rollback.
@@ -420,6 +341,9 @@ pub const Store = struct {
     /// The digest engine's lists between runs, kept for their capacity. A
     /// borrowed store never computes a digest, so it never touches these.
     digest_storage: DigestEngine.Storage = .{},
+    /// Reusable scratch arena for `commitTransaction`. A borrowed store never
+    /// commits transactions, so it leaves this null.
+    commit_scratch: ?collections.SingleThreadArena = null,
     read_sharing_prepared: bool = false,
     /// The lowest type count a rollback has truncated to since
     /// `takeRollbackFloor` last ran. A rollback frees the ids at and above
@@ -441,10 +365,9 @@ pub const Store = struct {
         equality: bool = false,
         representation: bool = false,
         specialization: bool = false,
-        iterator: bool = false,
 
         pub const spec_constr: ReadSharingQueries = .{ .equality = true, .representation = true };
-        pub const all: ReadSharingQueries = .{ .full = true, .equality = true, .representation = true, .specialization = true, .iterator = true };
+        pub const all: ReadSharingQueries = .{ .full = true, .equality = true, .representation = true, .specialization = true };
     };
 
     pub fn init(allocator: std.mem.Allocator) Store {
@@ -461,11 +384,10 @@ pub const Store = struct {
             .unfinished_type_count = 0,
             .active_transaction = null,
             .transaction_epoch = 0,
-            .containment_cache = .empty,
-            .iterator_interface_pending = .empty,
-            .iterator_interface_visited = .empty,
-            .iterator_interface_visit_epochs = .empty,
-            .iterator_interface_visit_epoch = 0,
+            .type_cache = .empty,
+            .containment_pending = .empty,
+            .containment_visited = .empty,
+            .containment_visit_epochs = .{},
             .recursive_digests = recursive_digest.Settled.init(allocator, "roc.monotype.type.v2"),
             .full_digest_interned = std.AutoHashMap(DigestBucketKey, TypeId).init(allocator),
             .spans = .empty,
@@ -483,14 +405,17 @@ pub const Store = struct {
         if (!self.frozen) Common.invariant("Monotype type cloning requires a frozen graph");
         var result = Store.init(allocator);
         errdefer result.deinit();
-        inline for (.{ "types", "named_nodes", "erased_digests", "type_digests", "specialization_digests", "equality_digests", "representation_digests", "constructing", "containment_cache", "spans", "fields", "tags", "declared_fields" }) |field| {
+        inline for (.{ "types", "named_nodes", "erased_digests", "type_digests", "specialization_digests", "equality_digests", "representation_digests", "constructing", "type_cache", "spans", "fields", "tags", "declared_fields" }) |field| {
             try @field(result, field).appendSlice(allocator, @field(self, field).unsafeRawItemsForView());
         }
         // Traversal history is local, but every cloned type still needs a slot
         // for uncached queries, including when the source is a borrowed store.
-        const visit_epochs = try allocator.alloc(u32, result.types.len());
-        @memset(visit_epochs, 0);
-        result.iterator_interface_visit_epochs = @TypeOf(result.iterator_interface_visit_epochs).fromOwnedSlice(visit_epochs);
+        const Visits = @TypeOf(result.containment_visit_epochs);
+        result.containment_visit_epochs =
+            if (result.types.len() > collections.zeroed_pages.small_table_bytes / @sizeOf(u32))
+                try Visits.initSparse(result.types.len())
+            else
+                try Visits.init(allocator, result.types.len());
         result.recursive_digests.deinit();
         result.recursive_digests = try self.recursive_digests.clone(allocator);
         try result.full_digest_interned.ensureTotalCapacity(self.full_digest_interned.count());
@@ -516,26 +441,22 @@ pub const Store = struct {
         if (self.borrowed_read_only) Common.invariant("cannot prepare a borrowed Monotype type store");
         if (self.hasSpeculativeConstruction()) Common.invariant("Monotype read sharing requires completed construction");
         self.read_sharing_prepared = false;
-        inline for (.{ "full", "equality", "representation", "specialization", "iterator" }) |query| {
+        inline for (.{ "full", "equality", "representation", "specialization" }) |query| {
             if (@field(queries, query) and !@field(self.read_sharing_coverage, query)) {
                 for (0..self.types.len()) |index| {
                     const ty: TypeId = @fromBackingInt(@intCast(index));
-                    if (comptime std.mem.eql(u8, query, "iterator")) {
-                        _ = try self.containsIteratorInterface(ty);
-                    } else {
-                        const mode: NamedDigestMode = comptime if (std.mem.eql(u8, query, "full"))
-                            .full
-                        else if (std.mem.eql(u8, query, "equality"))
-                            .equality
-                        else if (std.mem.eql(u8, query, "representation"))
-                            .representation
-                        else
-                            .identity_only;
-                        const digest = try self.computeDigest(name_store, ty, mode, null);
-                        // Equality unwraps aliases before traversal, so also
-                        // cache the answer on the original query id.
-                        try self.setCachedDigest(ty, mode, digest);
-                    }
+                    const mode: NamedDigestMode = comptime if (std.mem.eql(u8, query, "full"))
+                        .full
+                    else if (std.mem.eql(u8, query, "equality"))
+                        .equality
+                    else if (std.mem.eql(u8, query, "representation"))
+                        .representation
+                    else
+                        .identity_only;
+                    const digest = try self.computeDigest(name_store, ty, mode, null);
+                    // Equality unwraps aliases before traversal, so also
+                    // cache the answer on the original query id.
+                    try self.setCachedDigest(ty, mode, digest);
                 }
                 @field(self.read_sharing_coverage, query) = true;
             }
@@ -553,9 +474,10 @@ pub const Store = struct {
         result.digest_stats = null;
         result.borrowed_read_only = true;
         result.digest_storage = .{};
-        result.iterator_interface_pending = .empty;
-        result.iterator_interface_visited = .empty;
-        result.iterator_interface_visit_epochs = .empty;
+        result.commit_scratch = null;
+        result.containment_pending = .empty;
+        result.containment_visited = .empty;
+        result.containment_visit_epochs = .{};
         return result;
     }
 
@@ -564,6 +486,7 @@ pub const Store = struct {
             self.* = undefined;
             return;
         }
+        if (self.commit_scratch) |*arena| arena.deinit();
         self.digest_storage.deinit(self.allocator);
         self.declared_fields.deinit(self.allocator);
         self.tags.deinit(self.allocator);
@@ -571,10 +494,10 @@ pub const Store = struct {
         self.spans.deinit(self.allocator);
         self.full_digest_interned.deinit();
         self.recursive_digests.deinit();
-        self.iterator_interface_visit_epochs.deinit(self.allocator);
-        self.iterator_interface_visited.deinit(self.allocator);
-        self.iterator_interface_pending.deinit(self.allocator);
-        self.containment_cache.deinit(self.allocator);
+        self.containment_visit_epochs.deinit(self.allocator);
+        self.containment_visited.deinit(self.allocator);
+        self.containment_pending.deinit(self.allocator);
+        self.type_cache.deinit(self.allocator);
         self.constructing.deinit(self.allocator);
         self.equality_digests.deinit(self.allocator);
         self.representation_digests.deinit(self.allocator);
@@ -700,8 +623,8 @@ pub const Store = struct {
     pub fn add(self: *Store, content: Content) std.mem.Allocator.Error!TypeId {
         self.assertMutable();
         const index = self.types.len();
-        // `MaybeTypeId.none` is never an id.
-        if (index >= std.math.maxInt(u32)) return error.OutOfMemory;
+        // `MaybeTypeId` stores an id plus one.
+        if (std.math.cast(u32, index + 1) == null) return error.OutOfMemory;
         try self.reservePrefixList(&self.types, 1);
         try self.ensureSideCapacity(content);
         const named_nodes_len = self.named_nodes.len();
@@ -712,21 +635,21 @@ pub const Store = struct {
             self.named_nodes.restoreLen(named_nodes_len);
             self.erased_digests.restoreLen(erased_digests_len);
         }
-        try self.type_digests.append(self.allocator, null);
+        try self.type_digests.append(self.allocator, absent_digest);
         errdefer _ = self.type_digests.pop();
         const specialization_digests_len = self.specialization_digests.len();
-        if (specialization_digests_len != 0) try self.specialization_digests.append(self.allocator, null);
+        if (specialization_digests_len != 0) try self.specialization_digests.append(self.allocator, absent_digest);
         errdefer self.specialization_digests.restoreLen(specialization_digests_len);
-        try self.equality_digests.append(self.allocator, null);
+        try self.equality_digests.append(self.allocator, absent_digest);
         errdefer _ = self.equality_digests.pop();
-        try self.representation_digests.append(self.allocator, null);
+        try self.representation_digests.append(self.allocator, absent_digest);
         errdefer _ = self.representation_digests.pop();
         try self.reservePrefixList(&self.constructing, 1);
         self.constructing.appendAssumeCapacity(false);
         errdefer _ = self.constructing.pop();
-        try self.containment_cache.append(self.allocator, .unknown);
-        errdefer _ = self.containment_cache.pop();
-        try self.iterator_interface_visit_epochs.append(self.allocator, 0);
+        try self.type_cache.append(self.allocator, .unknown);
+        errdefer _ = self.type_cache.pop();
+        try self.containment_visit_epochs.ensureLen(self.allocator, self.types.len());
         return @fromBackingInt(@intCast(@as(u32, @intCast(index))));
     }
 
@@ -836,7 +759,7 @@ pub const Store = struct {
             Common.compilerBug("filled a Monotype slot without an unfinished construction");
         }
         self.unfinished_type_count -= 1;
-        self.containment_cache.set(index, .unknown);
+        self.type_cache.set(index, self.type_cache.get(index).withoutContainment());
     }
 
     pub fn get(self: *const Store, ty: TypeId) Content {
@@ -854,40 +777,34 @@ pub const Store = struct {
         return self.types.len();
     }
 
-    /// Whether an immutable Monotype contains the public iterator interface at
-    /// any structural depth. Closed-call lowering uses this directly so an
-    /// ordinary return type never has to be imported into a live graph merely
-    /// to answer an ownership question.
-    ///
-    /// `InstGraph.containsIteratorInterface` answers the same question for the
-    /// live graph. The two walk different representations, so they cannot
-    /// share code, but they must agree for every pair of corresponding types:
-    /// this walk gates skipping graph construction entirely, so a structural
-    /// position it declines to descend into would drop a producer's minted
-    /// representation while the graph walk still claims to protect it. The
-    /// test "iterator-interface containment agrees between Monotype and graph"
-    /// in `solve.zig` pins the two together position by position.
-    pub fn containsIteratorInterface(self: *Store, root: TypeId) std.mem.Allocator.Error!bool {
-        return try self.containsAt(root, .iterator_interface);
-    }
-
     /// Whether an immutable Monotype contains a named type whose backing is
     /// generated-private representation evidence at any structural depth. A
     /// graph leaf answers `InstGraph.containsGeneratedPrivate` with this, and
-    /// the two must agree for every pair of corresponding types for the same
-    /// reason the iterator walks must.
+    /// the two must agree for every pair of corresponding types: this walk
+    /// gates skipping graph construction entirely.
     pub fn containsGeneratedPrivateBacking(self: *Store, root: TypeId) std.mem.Allocator.Error!bool {
         return try self.containsAt(root, .generated_private);
     }
 
-    pub const ContainmentQuery = enum { iterator_interface, generated_private };
+    /// Whether a closed type can carry producer-authored representation
+    /// evidence: a codec's field set, field handle or tag-union spec, or a
+    /// generated-private backing. The caller memoizes the argument/result
+    /// summary; this reuses the stack-safe structural walk without another
+    /// per-type column.
+    pub fn containsProducerInterface(self: *Store, root: TypeId) std.mem.Allocator.Error!bool {
+        return try self.containsAt(root, .producer_interface);
+    }
+
+    pub const ContainmentQuery = enum { generated_private, producer_interface };
 
     fn cachedContainment(self: *const Store, index: usize, comptime query: ContainmentQuery) ?bool {
-        return self.containment_cache.unsafeRawItemsForView()[index].get(query);
+        if (comptime query == .producer_interface) return null;
+        return self.type_cache.unsafeRawItemsForView()[index].get(query);
     }
 
     fn setCachedContainment(self: *Store, index: usize, comptime query: ContainmentQuery, answer: bool) void {
-        self.containment_cache.set(index, self.containment_cache.get(index).with(query, answer));
+        if (comptime query == .producer_interface) return;
+        self.type_cache.set(index, self.type_cache.get(index).with(query, answer));
     }
 
     fn containsAt(self: *Store, root: TypeId, comptime query: ContainmentQuery) std.mem.Allocator.Error!bool {
@@ -896,48 +813,43 @@ pub const Store = struct {
         if (self.cachedContainment(root_index, query)) |cached| return cached;
         if (self.borrowed_read_only) Common.invariant("borrowed Monotype containment cache miss");
 
-        self.iterator_interface_pending.clearRetainingCapacity();
-        self.iterator_interface_visited.clearRetainingCapacity();
-        defer self.iterator_interface_pending.clearRetainingCapacity();
-        defer self.iterator_interface_visited.clearRetainingCapacity();
-        if (self.iterator_interface_visit_epoch == std.math.maxInt(u32)) {
-            @memset(self.iterator_interface_visit_epochs.unsafeRawItemsMutForStore(), 0);
-            self.iterator_interface_visit_epoch = 1;
-        } else {
-            self.iterator_interface_visit_epoch += 1;
-        }
-        const visit_epoch = self.iterator_interface_visit_epoch;
-        try self.iterator_interface_pending.append(self.allocator, root);
-        while (self.iterator_interface_pending.pop()) |ty| {
+        self.containment_pending.clearRetainingCapacity();
+        self.containment_visited.clearRetainingCapacity();
+        defer self.containment_pending.clearRetainingCapacity();
+        defer self.containment_visited.clearRetainingCapacity();
+        self.containment_visit_epochs.reset();
+        try self.containment_pending.append(self.allocator, root);
+        while (self.containment_pending.pop()) |ty| {
             const ty_index = @backingInt(ty);
-            if (self.iterator_interface_visit_epochs.unsafeRawItemsForView()[ty_index] == visit_epoch) continue;
-            self.iterator_interface_visit_epochs.set(ty_index, visit_epoch);
-            try self.iterator_interface_visited.append(self.allocator, ty);
+            if (self.containment_visit_epochs.testAndInsert(ty)) continue;
             self.requireConstructed(ty);
-            if (ty != root) {
-                if (self.cachedContainment(ty_index, query)) |cached| {
-                    if (cached) {
-                        self.setCachedContainment(root_index, query, true);
-                        return true;
+            if (comptime query != .producer_interface) {
+                try self.containment_visited.append(self.allocator, ty);
+                if (ty != root) {
+                    if (self.cachedContainment(ty_index, query)) |cached| {
+                        if (cached) {
+                            self.setCachedContainment(root_index, query, true);
+                            return true;
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             switch (self.get(ty)) {
                 .primitive, .erased, .zst, .hole => {},
-                .list, .box => |child| try self.iterator_interface_pending.append(self.allocator, child),
+                .list, .box => |child| try self.containment_pending.append(self.allocator, child),
                 .tuple => |items| {
                     const item_types = self.span(items);
                     for (0..GuardedList.borrowLen(item_types)) |index| {
-                        try self.iterator_interface_pending.append(self.allocator, GuardedList.at(item_types, index));
+                        try self.containment_pending.append(self.allocator, GuardedList.at(item_types, index));
                     }
                 },
                 .func => |function| {
                     const arg_types = self.span(function.args);
                     for (0..GuardedList.borrowLen(arg_types)) |index| {
-                        try self.iterator_interface_pending.append(self.allocator, GuardedList.at(arg_types, index));
+                        try self.containment_pending.append(self.allocator, GuardedList.at(arg_types, index));
                     }
-                    try self.iterator_interface_pending.append(self.allocator, function.ret);
+                    try self.containment_pending.append(self.allocator, function.ret);
                 },
                 .tag_union => |tags| {
                     const variants = self.tagSpan(tags);
@@ -945,7 +857,7 @@ pub const Store = struct {
                         const tag = GuardedList.at(variants, variant_index);
                         const payloads = self.span(tag.payloads);
                         for (0..GuardedList.borrowLen(payloads)) |payload_index| {
-                            try self.iterator_interface_pending.append(self.allocator, GuardedList.at(payloads, payload_index));
+                            try self.containment_pending.append(self.allocator, GuardedList.at(payloads, payload_index));
                         }
                     }
                 },
@@ -953,16 +865,20 @@ pub const Store = struct {
                     const record_fields = self.fieldSpan(fields);
                     for (0..GuardedList.borrowLen(record_fields)) |index| {
                         const field = GuardedList.at(record_fields, index);
-                        try self.iterator_interface_pending.append(self.allocator, field.ty);
+                        try self.containment_pending.append(self.allocator, field.ty);
                         if (field.value_ty.get()) |value_ty| {
-                            try self.iterator_interface_pending.append(self.allocator, value_ty);
+                            try self.containment_pending.append(self.allocator, value_ty);
                         }
                     }
                 },
                 .named => |named| {
                     const found = switch (query) {
-                        .iterator_interface => if (named.builtin_owner) |owner| static_dispatch.isIteratorOwner(owner) else false,
-                        .generated_private => if (named.backing) |backing| backing.authority == .generated_private else false,
+                        .generated_private => if (named.backing.get()) |backing| backing.authority == .generated_private else false,
+                        .producer_interface => (if (named.backing.get()) |backing| backing.authority == .generated_private else false) or
+                            (if (named.builtin_owner.get()) |owner| switch (owner) {
+                                .fields, .field, .parse_tag_union_spec => true,
+                                .iter, .stream, .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
+                            } else false),
                     };
                     if (found) {
                         self.setCachedContainment(ty_index, query, true);
@@ -971,20 +887,20 @@ pub const Store = struct {
                     }
                     const args = self.span(named.args);
                     for (0..GuardedList.borrowLen(args)) |index| {
-                        try self.iterator_interface_pending.append(self.allocator, GuardedList.at(args, index));
+                        try self.containment_pending.append(self.allocator, GuardedList.at(args, index));
                     }
-                    if (named.backing) |backing| try self.iterator_interface_pending.append(self.allocator, backing.ty);
+                    if (named.backing.get()) |backing| try self.containment_pending.append(self.allocator, backing.ty);
                     const declared_fields = self.declaredFieldSpan(named.declared_order);
                     for (0..GuardedList.borrowLen(declared_fields)) |index| {
                         switch (GuardedList.at(declared_fields, index)) {
                             .named => {},
-                            .padding => |padding| try self.iterator_interface_pending.append(self.allocator, padding),
+                            .padding => |padding| try self.containment_pending.append(self.allocator, padding),
                         }
                     }
                 },
             }
         }
-        for (self.iterator_interface_visited.items) |visited| {
+        for (self.containment_visited.items) |visited| {
             self.setCachedContainment(@backingInt(visited), query, false);
         }
         return false;
@@ -1141,7 +1057,7 @@ pub const Store = struct {
                 .named => |named| {
                     requireEpochSpan(named.args, span_limit);
                     requireEpochSpan(named.declared_order, declared_limit);
-                    if (named.backing) |backing| requireEpochType(backing.ty, type_limit);
+                    if (named.backing.get()) |backing| requireEpochType(backing.ty, type_limit);
                 },
                 .record => |span_| requireEpochSpan(span_, field_limit),
                 .tuple => |span_| requireEpochSpan(span_, span_limit),
@@ -1190,8 +1106,8 @@ pub const Store = struct {
         representation_digests_len: usize,
         constructing_len: usize,
         unfinished_type_count: usize,
-        containment_cache_len: usize,
-        iterator_interface_visit_epochs_len: usize,
+        type_cache_len: usize,
+        containment_visit_epochs_len: usize,
         spans_len: usize,
         fields_len: usize,
         tags_len: usize,
@@ -1209,8 +1125,8 @@ pub const Store = struct {
             .representation_digests_len = self.representation_digests.len(),
             .constructing_len = self.constructing.len(),
             .unfinished_type_count = self.unfinished_type_count,
-            .containment_cache_len = self.containment_cache.len(),
-            .iterator_interface_visit_epochs_len = self.iterator_interface_visit_epochs.len(),
+            .type_cache_len = self.type_cache.len(),
+            .containment_visit_epochs_len = self.containment_visit_epochs.len(),
             .spans_len = self.spans.len(),
             .fields_len = self.fields.len(),
             .tags_len = self.tags.len(),
@@ -1238,7 +1154,7 @@ pub const Store = struct {
         self.representation_digests.restoreLen(mark_.representation_digests_len);
         self.constructing.restoreLen(mark_.constructing_len);
         self.unfinished_type_count = mark_.unfinished_type_count;
-        self.containment_cache.restoreLen(mark_.containment_cache_len);
+        self.type_cache.restoreLen(mark_.type_cache_len);
         // A reserved slot that survives this restore may have been filled
         // after the mark with children that are now truncated and whose ids
         // can be reused, so clear every retained containment answer to force
@@ -1254,9 +1170,9 @@ pub const Store = struct {
         // *surviving* slot's mid-transaction fill before the rollback decision
         // would defeat that, and no caller does.
         if (mark_.unfinished_type_count != 0) {
-            @memset(self.containment_cache.unsafeRawItemsMutForStore(), .unknown);
+            for (self.type_cache.unsafeRawItemsMutForStore()) |*cache| cache.* = cache.withoutContainment();
         }
-        self.iterator_interface_visit_epochs.restoreLen(mark_.iterator_interface_visit_epochs_len);
+        self.containment_visit_epochs.shrinkRetainingCapacity(mark_.containment_visit_epochs_len);
         self.spans.restoreLen(mark_.spans_len);
         self.fields.restoreLen(mark_.fields_len);
         self.tags.restoreLen(mark_.tags_len);
@@ -1280,18 +1196,18 @@ pub const Store = struct {
         mark_: Mark,
         epoch: u64,
 
-        fn requireOwner(self: Transaction, store: *const Store) void {
+        fn requireOwner(self: *const Transaction, store: *const Store) void {
             if (store.active_transaction != self.epoch) {
                 Common.compilerBug("Monotype transaction operation did not own the speculative suffix");
             }
         }
 
-        pub fn reserve(self: Transaction, store: *Store) std.mem.Allocator.Error!TypeId {
+        pub fn reserve(self: *const Transaction, store: *Store) std.mem.Allocator.Error!TypeId {
             self.requireOwner(store);
             return try store.reserveSlot();
         }
 
-        pub fn fill(self: Transaction, store: *Store, ty: TypeId, content: Content) void {
+        pub fn fill(self: *const Transaction, store: *Store, ty: TypeId, content: Content) void {
             self.requireOwner(store);
             const index = @backingInt(ty);
             if (index < self.mark_.types_len or index >= store.types.len()) {
@@ -1303,7 +1219,7 @@ pub const Store = struct {
         /// Discard the speculative suffix, leaving the store as
         /// `beginTransaction` found it. Idempotent, so it stays correct after
         /// a failed `commitTransaction` (which has already rolled back).
-        pub fn abort(self: Transaction, store: *Store) void {
+        pub fn abort(self: *const Transaction, store: *Store) void {
             const active_epoch = store.active_transaction orelse return;
             if (active_epoch != self.epoch) {
                 Common.compilerBug("stale Monotype transaction tried to abort a later owner");
@@ -1485,9 +1401,16 @@ pub const Store = struct {
             self.active_transaction = null;
         }
 
-        // The seal's own working state lives in one scratch arena.
-        var scratch = collections.SingleThreadArena.init(self.allocator);
-        defer scratch.deinit();
+        // The seal's own working state lives in one reusable scratch arena.
+        var scratch = self.commit_scratch orelse collections.SingleThreadArena.init(self.allocator);
+        self.commit_scratch = null;
+        defer {
+            if (scratch.queryCapacity() <= 256 * 1024 and scratch.reset(.retain_capacity)) {
+                self.commit_scratch = scratch;
+            } else {
+                scratch.deinit();
+            }
+        }
         const temp = scratch.allocator();
         const interned_original = try temp.alloc(TypeId, suffix_len);
         const digests = try temp.alloc(names.TypeDigest, suffix_len);
@@ -1509,9 +1432,9 @@ pub const Store = struct {
         defer self.allocator.free(order);
         // The class each classified offset joined: a durable id, or the
         // speculative id of the class's first classified member.
-        const classes = try temp.alloc(?TypeId, suffix_len);
-        @memset(classes, null);
-        const resolver = SuffixClasses{ .start = @intCast(mark_.types_len), .classes = classes };
+        var classes = try collections.OptionalIndexColumn(TypeId).initFilled(temp, suffix_len);
+        defer classes.deinit(temp);
+        const resolver = SuffixClasses{ .start = @intCast(mark_.types_len), .classes = classes.view() };
 
         for (order) |offset| {
             const candidate: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + offset))));
@@ -1535,10 +1458,10 @@ pub const Store = struct {
                         const earlier_ty: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + earlier))));
                         std.debug.assert(try typeViewEql(self.view(), self.allocator, name_store, earlier_ty, candidate, .exact, resolver));
                     }
-                    class = classes[earlier];
+                    class = classes.get(earlier);
                 }
             }
-            classes[offset] = class orelse candidate;
+            classes.set(offset, class orelse candidate);
         }
 
         // Each speculative class is represented by its lowest offset, and
@@ -1546,7 +1469,7 @@ pub const Store = struct {
         var class_representatives = collections.DenseMap(TypeId, TypeId).init(temp);
         for (0..suffix_len) |offset| {
             const candidate: TypeId = @fromBackingInt(@intCast(@as(u32, @intCast(mark_.types_len + offset))));
-            const class = classes[offset].?;
+            const class = classes.get(offset).?;
             if (@backingInt(class) < mark_.types_len) {
                 interned_original[offset] = class;
                 continue;
@@ -1959,7 +1882,7 @@ pub const Store = struct {
                         GuardedList.at(args, index),
                     );
                 }
-                if (named.backing) |backing| {
+                if (named.backing.get()) |backing| {
                     try enqueueImportType(
                         source,
                         relocation,
@@ -2053,8 +1976,10 @@ pub const Store = struct {
                     if (field.value_ty.get()) |value_ty| {
                         field.value_ty = .of(importType(source_offsets, relocation, reserved, value_ty));
                     }
-                    if (field.default) |*default| {
+                    if (field.default.get()) |present_default| {
+                        var default = present_default;
                         default.module = try relocation.name_relocation.relocateModuleIdentity(source_names, default.module);
+                        field.default = .some(default);
                     }
                 }
                 break :blk .{ .record = try self.addFields(scratch.fields.items) };
@@ -2075,20 +2000,11 @@ pub const Store = struct {
                 imported.named_type.module = source_named.named_type.module;
                 imported.def.module = try relocation.name_relocation.relocateModuleIdentity(source_names, source_named.def.module);
                 imported.def.type_name = try relocation.name_relocation.relocateTypeName(source_names, source_named.def.type_name);
-                if (imported.def.iterator_topology) |*topology| {
-                    topology.len_field = try relocation.name_relocation.relocateRecordFieldLabel(source_names, topology.len_field);
-                    topology.step_field = try relocation.name_relocation.relocateRecordFieldLabel(source_names, topology.step_field);
-                    topology.known_tag = try relocation.name_relocation.relocateTagLabel(source_names, topology.known_tag);
-                    topology.unknown_tag = try relocation.name_relocation.relocateTagLabel(source_names, topology.unknown_tag);
-                    topology.done_tag = try relocation.name_relocation.relocateTagLabel(source_names, topology.done_tag);
-                    topology.one_tag = try relocation.name_relocation.relocateTagLabel(source_names, topology.one_tag);
-                    topology.skip_tag = try relocation.name_relocation.relocateTagLabel(source_names, topology.skip_tag);
-                    topology.item_field = try relocation.name_relocation.relocateRecordFieldLabel(source_names, topology.item_field);
-                    topology.rest_field = try relocation.name_relocation.relocateRecordFieldLabel(source_names, topology.rest_field);
-                }
                 imported.args = try self.importTypeSpan(source, source_offsets, relocation, reserved, scratch, source_named.args);
-                if (imported.backing) |*backing| {
+                if (imported.backing.get()) |present_backing| {
+                    var backing = present_backing;
                     backing.ty = importType(source_offsets, relocation, reserved, backing.ty);
+                    imported.backing = .some(backing);
                 }
                 const source_declared = source.declaredFieldSpan(source_named.declared_order);
                 try scratch.declared_fields.resize(self.allocator, source_named.declared_order.len);
@@ -2184,7 +2100,7 @@ pub const Store = struct {
             },
             .named => |named| {
                 try self.appendSpanTypes(named.args, out);
-                if (named.backing) |backing| try out.append(self.allocator, backing.ty);
+                if (named.backing.get()) |backing| try out.append(self.allocator, backing.ty);
                 const declared = self.declaredFieldSpan(named.declared_order);
                 for (0..GuardedList.borrowLen(declared)) |index| {
                     switch (GuardedList.at(declared, index)) {
@@ -2209,7 +2125,7 @@ pub const Store = struct {
             .primitive => |primitive| .{ .builtin = checked.builtinOwnerForPrimitive(primitive) },
             .list => .{ .builtin = .list },
             .box => .{ .builtin = .box },
-            .named => |named| if (named.builtin_owner) |owner|
+            .named => |named| if (named.builtin_owner.get()) |owner|
                 .{ .builtin = owner }
             else if (named.kind == .alias) {
                 // Aliases are transparent for static dispatch: the owner is
@@ -2219,7 +2135,7 @@ pub const Store = struct {
                 // (the backing of an alias-over-nominal is itself a `named`
                 // node carrying the nominal's owner). Alias chains in checked
                 // output are finite, so following them terminates.
-                ty = (named.backing orelse return .none).ty;
+                ty = (named.backing.get() orelse return .none).ty;
                 continue;
             } else .{ .named_type = named.def },
             .record, .tuple, .tag_union, .func, .erased, .zst, .hole => .none,
@@ -2282,55 +2198,55 @@ pub const Store = struct {
         types: []const StoredNode,
         named_nodes: []const NamedContent,
         erased_digests: []const names.TypeDigest,
-        type_digests: []const ?names.TypeDigest,
+        type_digests: []const names.TypeDigest,
         spans: []const TypeId,
         fields: []const Field,
         tags: []const Tag,
         declared_fields: []const DeclaredField,
         frozen: bool,
 
-        pub fn get(self: View, ty: TypeId) Content {
+        pub fn get(self: *const View, ty: TypeId) Content {
             return decodeNode(self.types[@backingInt(ty)], self.named_nodes, self.erased_digests);
         }
 
-        pub fn span(self: View, span_: Span) []const TypeId {
+        pub fn span(self: *const View, span_: Span) []const TypeId {
             return self.spans[span_.start..][0..span_.len];
         }
 
-        pub fn fieldSpan(self: View, span_: Span) []const Field {
+        pub fn fieldSpan(self: *const View, span_: Span) []const Field {
             return self.fields[span_.start..][0..span_.len];
         }
 
-        pub fn tagSpan(self: View, span_: Span) []const Tag {
+        pub fn tagSpan(self: *const View, span_: Span) []const Tag {
             return self.tags[span_.start..][0..span_.len];
         }
 
-        pub fn declaredFieldSpan(self: View, span_: Span) []const DeclaredField {
+        pub fn declaredFieldSpan(self: *const View, span_: Span) []const DeclaredField {
             return self.declared_fields[span_.start..][0..span_.len];
         }
 
         pub fn typeEql(
-            self: View,
+            self: *const View,
             allocator: std.mem.Allocator,
             name_store: *const names.NameStore,
             lhs: TypeId,
             rhs: TypeId,
         ) std.mem.Allocator.Error!bool {
-            return try typeViewEql(self, allocator, name_store, lhs, rhs, .exact, null);
+            return try typeViewEql(self.*, allocator, name_store, lhs, rhs, .exact, null);
         }
 
         pub fn typeMatches(
-            self: View,
+            self: *const View,
             allocator: std.mem.Allocator,
             name_store: *const names.NameStore,
             lhs: TypeId,
             rhs: TypeId,
             mode: TypeMatchMode,
         ) std.mem.Allocator.Error!bool {
-            return try typeViewEql(self, allocator, name_store, lhs, rhs, mode, null);
+            return try typeViewEql(self.*, allocator, name_store, lhs, rhs, mode, null);
         }
 
-        pub fn verify(self: View, name_store: *const names.NameStore) ?VerifyError {
+        pub fn verify(self: *const View, name_store: *const names.NameStore) ?VerifyError {
             if (self.type_digests.len != self.types.len) return .type_digest_count_mismatch;
 
             for (self.spans) |ty| {
@@ -2371,7 +2287,7 @@ pub const Store = struct {
                     },
                     .named => |named| {
                         if (self.verifyTypeSpan(named.args)) |err| return err;
-                        if (named.backing) |backing| {
+                        if (named.backing.get()) |backing| {
                             if (!self.typeRefInBounds(backing.ty)) return .type_ref_out_of_bounds;
                         }
                         if (self.verifyDeclaredFieldSpan(named.declared_order)) |err| return err;
@@ -2382,7 +2298,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn typeRefInBounds(self: View, ty: TypeId) bool {
+        fn typeRefInBounds(self: *const View, ty: TypeId) bool {
             return @backingInt(ty) < self.types.len;
         }
 
@@ -2392,7 +2308,7 @@ pub const Store = struct {
             return start <= len and span_len <= len - start;
         }
 
-        fn verifyTypeSpan(self: View, span_: Span) ?VerifyError {
+        fn verifyTypeSpan(self: *const View, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.spans.len, span_)) return .type_span_out_of_bounds;
             for (self.span(span_)) |ty| {
                 if (!self.typeRefInBounds(ty)) return .type_ref_out_of_bounds;
@@ -2400,7 +2316,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyFieldSpan(self: View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
+        fn verifyFieldSpan(self: *const View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.fields.len, span_)) return .field_span_out_of_bounds;
             const fields_ = self.fieldSpan(span_);
             for (fields_) |field| {
@@ -2419,7 +2335,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyTagSpan(self: View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
+        fn verifyTagSpan(self: *const View, name_store: *const names.NameStore, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.tags.len, span_)) return .tag_span_out_of_bounds;
             const tags_ = self.tagSpan(span_);
             for (tags_) |tag| {
@@ -2435,7 +2351,7 @@ pub const Store = struct {
             return null;
         }
 
-        fn verifyDeclaredFieldSpan(self: View, span_: Span) ?VerifyError {
+        fn verifyDeclaredFieldSpan(self: *const View, span_: Span) ?VerifyError {
             if (!self.spanInBounds(self.declared_fields.len, span_)) return .declared_field_span_out_of_bounds;
             for (self.declaredFieldSpan(span_)) |field| {
                 switch (field) {
@@ -2500,10 +2416,8 @@ pub const Store = struct {
         return self.computeDigest(name_store, ty, .equality, stats) catch digestOutOfMemory();
     }
 
-    /// Digest of a type's stored content without its checked provenance
-    /// (`named_type.ty`, the checked-store re-entry reference of a named
-    /// type). Two ids with the same representation digest have the same
-    /// runtime representation, whichever checked occurrence produced them.
+    /// Digest of a type's stored content. Two ids with the same
+    /// representation digest have the same runtime representation.
     pub fn representationDigestCached(
         self: *Store,
         name_store: *const names.NameStore,
@@ -2525,9 +2439,8 @@ pub const Store = struct {
     /// label text and ordered children. Equal full digests imply equality
     /// here—the direction interning relies on. The converse can fail one way:
     /// aliases digest as opaque nodes (deliberately), and the digest observes
-    /// identity fields this comparison does not (`named_type.ty`,
-    /// `tag.checked_name`, `type_name` under a `source_decl`, checked-public
-    /// backing content). Equality digests omit those provenance distinctions.
+    /// identity fields this comparison does not (`tag.checked_name`,
+    /// `type_name` under a `source_decl`, checked-public backing content). Equality digests omit those provenance distinctions.
     /// This is the authoritative check before one specialization can
     /// reuse another.
     pub fn typeEql(
@@ -2689,9 +2602,9 @@ pub const Store = struct {
             .named_type = named.named_type,
             .def = named.def,
             .kind = named.kind,
-            .builtin_owner = named.builtin_owner,
+            .builtin_owner = .of(named.builtin_owner),
             .args = args,
-            .backing = named.backing,
+            .backing = .of(named.backing),
             .declared_order = declared_order,
         };
         const ty = try self.add(.{ .named = content });
@@ -2863,8 +2776,10 @@ pub const Store = struct {
             .named => |named| blk: {
                 var rebuilt = named;
                 rebuilt.args = try self.rebuildTransactionTypeSpan(mark_, named.args, snapshot_spans, remap);
-                if (rebuilt.backing) |*backing| {
+                if (rebuilt.backing.get()) |present_backing| {
+                    var backing = present_backing;
                     backing.ty = transactionType(mark_, remap, backing.ty);
+                    rebuilt.backing = .some(backing);
                 }
                 if (named.declared_order.len != 0) {
                     const declared = try self.allocator.dupe(
@@ -2945,9 +2860,9 @@ pub const Store = struct {
     /// identity.
     fn digestDomain(mode: NamedDigestMode) []const u8 {
         return switch (mode) {
-            .full => "roc.monotype.type.identity.v3",
-            .identity_only => "roc.monotype.type.interface.v3",
-            .equality => "roc.monotype.type.equality.v3",
+            .full => "roc.monotype.type.identity.v4",
+            .identity_only => "roc.monotype.type.interface.v4",
+            .equality => "roc.monotype.type.equality.v4",
             .representation => "roc.monotype.type.representation.v1",
         };
     }
@@ -2970,15 +2885,37 @@ pub const Store = struct {
     /// cached digest is permanently valid.
     fn cachedDigest(self: *const Store, ty: TypeId, mode: NamedDigestMode) ?names.TypeDigest {
         const index = @backingInt(ty);
+        const slots = self.digestSlots(mode);
         // A captured input snapshot carries type rows without digest slots.
-        const slots = switch (mode) {
+        // A presence bit is meaningful only while its column has the row: a
+        // rollback can empty the specialization column without clearing them.
+        if (index >= slots.len) return null;
+        if (!self.digestPresent(index, mode)) return null;
+        return slots[index];
+    }
+
+    fn digestSlots(self: *const Store, mode: NamedDigestMode) []const names.TypeDigest {
+        return switch (mode) {
             .full => self.type_digests.unsafeRawItemsForView(),
             .identity_only => self.specialization_digests.unsafeRawItemsForView(),
             .equality => self.equality_digests.unsafeRawItemsForView(),
             .representation => self.representation_digests.unsafeRawItemsForView(),
         };
-        if (index >= slots.len) return null;
-        return slots[index];
+    }
+
+    fn digestPresent(self: *const Store, index: usize, mode: NamedDigestMode) bool {
+        const presence = self.type_cache.unsafeRawItemsForView()[index].digests;
+        return switch (mode) {
+            inline .full, .identity_only, .equality, .representation => |comptime_mode| @field(presence, @tagName(comptime_mode)),
+        };
+    }
+
+    fn markDigestPresent(self: *Store, index: usize, mode: NamedDigestMode, present: bool) void {
+        var cache = self.type_cache.get(index);
+        switch (mode) {
+            inline .full, .identity_only, .equality, .representation => |comptime_mode| @field(cache.digests, @tagName(comptime_mode)) = present,
+        }
+        self.type_cache.set(index, cache);
     }
 
     /// Sole writer of the digest caches. Digests are content-addressed, so a
@@ -2994,13 +2931,17 @@ pub const Store = struct {
             .identity_only => {
                 if (self.specialization_digests.len() == 0) {
                     try self.specialization_digests.ensureUnusedCapacity(self.allocator, self.types.len());
-                    for (0..self.types.len()) |_| self.specialization_digests.appendAssumeCapacity(null);
+                    for (0..self.types.len()) |row| {
+                        self.specialization_digests.appendAssumeCapacity(absent_digest);
+                        self.markDigestPresent(row, .identity_only, false);
+                    }
                 }
                 self.specialization_digests.set(index, digest);
             },
             .equality => self.equality_digests.set(index, digest),
             .representation => self.representation_digests.set(index, digest),
         }
+        self.markDigestPresent(index, mode, true);
     }
 
     fn digestType(self: *const Store, raw_ty: TypeId, mode: NamedDigestMode) TypeId {
@@ -3009,7 +2950,7 @@ pub const Store = struct {
         while (true) {
             const content = self.get(ty);
             if (content != .named or content.named.kind != .alias) return ty;
-            const backing = content.named.backing orelse return ty;
+            const backing = content.named.backing.get() orelse return ty;
             ty = backing.ty;
         }
     }
@@ -3049,6 +2990,11 @@ pub const Store = struct {
                 return digest;
             }
         }
+        if (self.tryComputeAcyclicSingleDigest(name_store, digest_ty, mode, stats)) |digest| {
+            try self.setCachedDigest(digest_ty, mode, digest);
+            if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
+            return digest;
+        }
         var engine = DigestEngine.init(self, name_store, stats);
         defer engine.deinit();
         const digest = try engine.run(digest_ty, mode);
@@ -3056,6 +3002,81 @@ pub const Store = struct {
         // too, so repeated specialization requests need no alias traversal.
         if (digest_ty != ty) try self.setCachedDigest(ty, mode, digest);
         return digest;
+    }
+
+    /// Zero-allocation fast path for a single uncached node whose children are
+    /// all already cached in the required mode (the common case during
+    /// post-order transaction commit and interning). Returns null if any child
+    /// is uncached or exceeds the stack buffer, letting `DigestEngine` handle
+    /// the general multi-node / cyclic case.
+    fn tryComputeAcyclicSingleDigest(
+        self: *const Store,
+        name_store: *const names.NameStore,
+        ty: TypeId,
+        mode: NamedDigestMode,
+        stats: ?*DigestStats,
+    ) ?names.TypeDigest {
+        const SingleSink = struct {
+            store: *const Store,
+            hasher: TypeDigestHasher = TypeDigestHasher.init(),
+            buf: [512]u8 = undefined,
+            buf_len: usize = 0,
+            child_digests: [16]recursive_digest.Identity = undefined,
+            child_count: usize = 0,
+            bail: bool = false,
+
+            fn appendRaw(sink: *@This(), bytes: []const u8) void {
+                if (sink.bail) return;
+                if (sink.buf_len + bytes.len > sink.buf.len) {
+                    sink.bail = true;
+                    return;
+                }
+                @memcpy(sink.buf[sink.buf_len..][0..bytes.len], bytes);
+                sink.buf_len += bytes.len;
+            }
+
+            fn writeU32(sink: *@This(), value: u32) std.mem.Allocator.Error!void {
+                const little = std.mem.nativeToLittle(u32, value);
+                sink.appendRaw(std.mem.asBytes(&little));
+            }
+
+            fn writeBytes(sink: *@This(), bytes: []const u8) std.mem.Allocator.Error!void {
+                try sink.writeU32(@intCast(bytes.len));
+                sink.appendRaw(bytes);
+            }
+
+            fn child(sink: *@This(), raw_ty: TypeId, child_mode: NamedDigestMode) std.mem.Allocator.Error!void {
+                if (sink.bail) return;
+                const child_ty = sink.store.digestType(raw_ty, child_mode);
+                sink.store.requireConstructed(child_ty);
+                const cached = sink.store.cachedDigest(child_ty, child_mode) orelse {
+                    sink.bail = true;
+                    return;
+                };
+                if (sink.child_count == sink.child_digests.len) {
+                    sink.bail = true;
+                    return;
+                }
+                hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+                sink.buf_len = 0;
+                hashBytes(&sink.hasher, "child");
+                sink.child_digests[sink.child_count] = cached.bytes;
+                sink.child_count += 1;
+            }
+        };
+
+        var sink: SingleSink = .{ .store = self };
+        self.encodeTypeNode(name_store, &sink, ty, mode) catch unreachable; // SingleSink never allocates and never returns OutOfMemory
+        if (sink.bail) return null;
+        hashBytes(&sink.hasher, sink.buf[0..sink.buf_len]);
+        const content = sink.hasher.finalResult();
+        const resolved = self.recursive_digests.resolveAcyclicSingle(content, sink.child_digests[0..sink.child_count]);
+        if (stats) |s| {
+            s.cache_misses += 1;
+            s.nodes_visited += 1;
+            s.cache_hits += sink.child_count;
+        }
+        return .{ .bytes = resolved };
     }
 
     /// The digest byte encoding of one type node in one digest mode.
@@ -3068,13 +3089,15 @@ pub const Store = struct {
     /// `sink.child`.
     ///
     /// Aliases are opaque named nodes rather than digesting as their backing.
-    /// `def.type_name` text is always hashed (also when `source_decl` is
-    /// present), `named_type.ty` is hashed in full and interface modes because
-    /// it survives into `ConstStore`, and `tag.checked_name` is hashed in
-    /// addition to `tag.name`. The interface mode omits exactly declared field
-    /// order and checked-public backing details; backing children digest in
-    /// full mode because a backing is a stored type identity, not an
-    /// interface. Representation mode is full mode without `named_type.ty`.
+    /// A named type is identified by its declaration (the declaring module's
+    /// content identity and declaration statement) and its arguments, so every
+    /// mode digests one named type alike in every module. `def.type_name` text
+    /// is always hashed (also when `source_decl` is present), and
+    /// `tag.checked_name` is hashed in addition to `tag.name`. The interface
+    /// mode omits exactly declared field order and checked-public backing
+    /// details; backing children digest in full mode because a backing is a
+    /// stored type identity, not an interface. Representation mode is full
+    /// mode.
     fn encodeTypeNode(
         self: *const Store,
         name_store: *const names.NameStore,
@@ -3094,23 +3117,14 @@ pub const Store = struct {
                     try sink.writeBytes("site");
                 } else {
                     try sink.writeBytes(&named.named_type.module.bytes);
-                    if (mode == .full or mode == .identity_only) {
-                        try sink.writeU32(@backingInt(named.named_type.ty));
-                        try sink.writeBytes(&named.named_type.ty_module.bytes);
-                    }
                     try sink.writeBytes(name_store.moduleIdentityBytes(named.def.module));
                 }
-                try sinkOptionalU32(sink, named.def.source_decl);
-                if (mode != .equality or named.def.source_decl == null or named.def.site) {
+                try sinkOptionalU32(sink, named.def.source_decl.get());
+                if (mode != .equality or named.def.source_decl.get() == null or named.def.site) {
                     try sink.writeBytes(name_store.typeNameText(named.def.type_name));
                 }
-                try sinkOptionalDigest(sink, named.def.generated);
-                try sink.writeBytes(@tagName(named.def.iterator_representation));
-                try sink.writeBytes(@tagName(named.def.iterator_kind));
-                try sink.writeU32(named.def.iterator_depth);
-                try sinkIteratorTopology(sink, name_store, named.def.iterator_topology);
                 try sink.writeBytes(@tagName(named.kind));
-                if (named.builtin_owner) |owner| {
+                if (named.builtin_owner.get()) |owner| {
                     try sink.writeBytes("builtin");
                     try sink.writeBytes(@tagName(owner));
                 } else {
@@ -3119,26 +3133,26 @@ pub const Store = struct {
                 try self.encodeTypeSpan(sink, named.args, mode);
                 switch (mode) {
                     .full, .representation => {
-                        try encodeNamedBacking(sink, named.backing, mode);
+                        try encodeNamedBacking(sink, named.backing.get(), mode);
                         try self.encodeDeclaredOrder(name_store, sink, named.declared_order, mode);
                     },
-                    .identity_only => if (specializationUsesBacking(named.backing)) {
+                    .identity_only => if (specializationUsesBacking(named.backing.get())) {
                         try sink.writeBytes("specialization-generated-backing");
-                        try encodeNamedBacking(sink, named.backing, .full);
+                        try encodeNamedBacking(sink, named.backing.get(), .full);
                     } else if (named.def.site) {
-                        try encodeNamedBacking(sink, named.backing, .identity_only);
+                        try encodeNamedBacking(sink, named.backing.get(), .identity_only);
                     } else {
                         try sink.writeBytes("specialization-named-identity");
                     },
-                    .equality => if (specializationUsesBacking(named.backing)) {
+                    .equality => if (specializationUsesBacking(named.backing.get())) {
                         try sink.writeBytes("equality-generated-backing");
-                        const backing = named.backing orelse unreachable; // specializationUsesBacking returned true only for a present backing
+                        const backing = named.backing.get() orelse unreachable; // specializationUsesBacking returned true only for a present backing
                         try sink.writeBytes(@tagName(backing.use));
                         try sink.writeBytes(@tagName(backing.authority));
                         try sink.child(backing.ty, .equality);
                     } else if (named.def.site) {
                         // Named by declaration, so its structure names it too.
-                        try encodeNamedBacking(sink, named.backing, .equality);
+                        try encodeNamedBacking(sink, named.backing.get(), .equality);
                     } else {
                         try sink.writeBytes("equality-named-identity");
                     },
@@ -3151,7 +3165,7 @@ pub const Store = struct {
                 for (0..field_slice.len) |index| {
                     const field = GuardedList.at(field_slice, index);
                     try sink.writeBytes(name_store.recordFieldLabelText(field.name));
-                    try sinkFieldDefault(sink, name_store, field.default);
+                    try sinkFieldDefault(sink, name_store, field.default.get());
                     try sink.writeBytes(@tagName(field.kind_state));
                     if (field.value_ty.get()) |value_ty| {
                         try sink.writeBytes("field-optional-value");
@@ -3495,14 +3509,14 @@ pub const TypeMatchMode = enum {
 /// whose equality is already decided.
 const SuffixClasses = struct {
     start: u32,
-    classes: []const ?TypeId,
+    classes: collections.OptionalIndexColumn(TypeId).View,
 
     fn resolve(self: SuffixClasses, ty: TypeId) TypeId {
         const index = @backingInt(ty);
         if (index < self.start) return ty;
         const offset = index - self.start;
-        if (offset >= self.classes.len) return ty;
-        return self.classes[offset] orelse ty;
+        if (offset >= self.classes.len()) return ty;
+        return self.classes.get(offset) orelse ty;
     }
 };
 
@@ -3563,7 +3577,7 @@ const TypeViewEqlScan = struct {
         var rhs_content = type_view.get(raw_rhs);
         while (true) {
             if (lhs_content == .named and lhs_content.named.kind == .alias) {
-                if (lhs_content.named.backing) |backing| {
+                if (lhs_content.named.backing.get()) |backing| {
                     raw_lhs = backing.ty;
                     if (raw_lhs == raw_rhs) return .{ .value = true };
                     lhs_content = type_view.get(raw_lhs);
@@ -3571,7 +3585,7 @@ const TypeViewEqlScan = struct {
                 }
             }
             if (rhs_content == .named and rhs_content.named.kind == .alias) {
-                if (rhs_content.named.backing) |backing| {
+                if (rhs_content.named.backing.get()) |backing| {
                     raw_rhs = backing.ty;
                     if (raw_lhs == raw_rhs) return .{ .value = true };
                     rhs_content = type_view.get(raw_rhs);
@@ -3610,7 +3624,7 @@ const TypeViewEqlScan = struct {
                 if (lhs_fields.len != rhs_fields.len) return .{ .value = false };
                 for (lhs_fields, rhs_fields) |lhs_field, rhs_field| {
                     if (!std.mem.eql(u8, name_store.recordFieldLabelText(lhs_field.name), name_store.recordFieldLabelText(rhs_field.name)) or
-                        !fieldDefaultEql(name_store, lhs_field.default, rhs_field.default) or
+                        !fieldDefaultEql(name_store, lhs_field.default.get(), rhs_field.default.get()) or
                         lhs_field.kind_state != rhs_field.kind_state or
                         (lhs_field.value_ty == .none) != (rhs_field.value_ty == .none))
                     {
@@ -3668,25 +3682,20 @@ const TypeViewEqlScan = struct {
         if (!std.mem.eql(u8, lhs.named_type.module.bytes[0..], rhs.named_type.module.bytes[0..])) return false;
         if (!std.mem.eql(u8, name_store.moduleIdentityBytes(lhs.def.module), name_store.moduleIdentityBytes(rhs.def.module))) return false;
         if (lhs.def.source_decl != rhs.def.source_decl) return false;
-        if (lhs.def.source_decl == null and
+        if (lhs.def.source_decl.get() == null and
             !std.mem.eql(u8, name_store.typeNameText(lhs.def.type_name), name_store.typeNameText(rhs.def.type_name)))
         {
             return false;
         }
-        if (!optionalDigestEql(lhs.def.generated, rhs.def.generated)) return false;
-        if (lhs.def.iterator_representation != rhs.def.iterator_representation) return false;
-        if (lhs.def.iterator_kind != rhs.def.iterator_kind) return false;
-        if (lhs.def.iterator_depth != rhs.def.iterator_depth) return false;
-        if (!std.meta.eql(lhs.def.iterator_topology, rhs.def.iterator_topology)) return false;
         if (lhs.builtin_owner != rhs.builtin_owner) return false;
         if (!try scan.addSpanPairs(items, lhs.args, rhs.args)) return false;
 
         if (lhs.kind == .alias) {
-            const lhs_backing = lhs.backing orelse {
-                try items.add(.{ .decided = rhs.backing == null });
+            const lhs_backing = lhs.backing.get() orelse {
+                try items.add(.{ .decided = rhs.backing.get() == null });
                 return true;
             };
-            const rhs_backing = rhs.backing orelse {
+            const rhs_backing = rhs.backing.get() orelse {
                 try items.add(.{ .decided = false });
                 return true;
             };
@@ -3694,12 +3703,12 @@ const TypeViewEqlScan = struct {
             return true;
         }
 
-        if (specializationUsesBacking(lhs.backing) or specializationUsesBacking(rhs.backing)) {
-            const lhs_backing = lhs.backing orelse {
+        if (specializationUsesBacking(lhs.backing.get()) or specializationUsesBacking(rhs.backing.get())) {
+            const lhs_backing = lhs.backing.get() orelse {
                 try items.add(.{ .decided = false });
                 return true;
             };
-            const rhs_backing = rhs.backing orelse {
+            const rhs_backing = rhs.backing.get() orelse {
                 try items.add(.{ .decided = false });
                 return true;
             };
@@ -3841,36 +3850,6 @@ fn sinkOptionalU32(sink: anytype, value: ?u32) std.mem.Allocator.Error!void {
     }
 }
 
-fn sinkOptionalDigest(sink: anytype, value: ?names.TypeDigest) std.mem.Allocator.Error!void {
-    if (value) |digest| {
-        try sink.writeBytes("digest");
-        try sink.writeBytes(&digest.bytes);
-    } else {
-        try sink.writeBytes("no-digest");
-    }
-}
-
-fn sinkIteratorTopology(
-    sink: anytype,
-    name_store: *const names.NameStore,
-    topology: ?IteratorTopology,
-) std.mem.Allocator.Error!void {
-    const value = topology orelse {
-        try sink.writeBytes("no-iterator-topology");
-        return;
-    };
-    try sink.writeBytes("iterator-topology");
-    try sink.writeBytes(name_store.recordFieldLabelText(value.len_field));
-    try sink.writeBytes(name_store.recordFieldLabelText(value.step_field));
-    try sink.writeBytes(name_store.tagLabelText(value.known_tag));
-    try sink.writeBytes(name_store.tagLabelText(value.unknown_tag));
-    try sink.writeBytes(name_store.tagLabelText(value.done_tag));
-    try sink.writeBytes(name_store.tagLabelText(value.one_tag));
-    try sink.writeBytes(name_store.tagLabelText(value.skip_tag));
-    try sink.writeBytes(name_store.recordFieldLabelText(value.item_field));
-    try sink.writeBytes(name_store.recordFieldLabelText(value.rest_field));
-}
-
 /// A named backing is a stored type identity, never an interface, so its
 /// child digests in full mode, or in representation mode when that is the
 /// enclosing mode.
@@ -3895,56 +3874,8 @@ fn sinkFieldDefault(sink: anytype, name_store: *const names.NameStore, default: 
     }
 }
 
-fn optionalDigestEql(lhs: ?names.TypeDigest, rhs: ?names.TypeDigest) bool {
-    if (lhs) |lhs_digest| {
-        const rhs_digest = rhs orelse return false;
-        return std.mem.eql(u8, lhs_digest.bytes[0..], rhs_digest.bytes[0..]);
-    }
-    return rhs == null;
-}
-
 test "monotype type declarations are referenced" {
     std.testing.refAllDecls(@This());
-}
-
-test "monotype iterator relation uses complete minted producer identity" {
-    var name_store = names.NameStore.init(std.testing.allocator);
-    defer name_store.deinit();
-    const Iterator = struct {
-        def: TypeDef,
-        kind: NamedKind = .@"opaque",
-        builtin_owner: ?static_dispatch.BuiltinOwner = .iter,
-    };
-    const list = Iterator{ .def = .{
-        .module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(21)))),
-        .type_name = try name_store.internTypeName("Iter"),
-        .source_decl = 62,
-        .generated = .{ .bytes = @as([32]u8, @splat(7)) },
-        .iterator_representation = .minted,
-        .iterator_kind = .list,
-        .iterator_depth = 1,
-    } };
-    try std.testing.expectEqual(IteratorRelation.ordinary, iteratorRelation(list, list));
-
-    var other = list;
-    other.def.iterator_kind = .numeric_to;
-    try std.testing.expectEqual(IteratorRelation.minted_join, iteratorRelation(list, other));
-    try std.testing.expectEqual(IteratorRelation.minted_join, iteratorRelation(other, list));
-    other = list;
-    other.def.iterator_depth += 1;
-    try std.testing.expectEqual(IteratorRelation.minted_join, iteratorRelation(list, other));
-    other = list;
-    other.def.generated = .{ .bytes = @as([32]u8, @splat(8)) };
-    try std.testing.expectEqual(IteratorRelation.minted_join, iteratorRelation(list, other));
-
-    other.def.source_decl = 63;
-    try std.testing.expectEqual(IteratorRelation.ordinary, iteratorRelation(list, other));
-    other = list;
-    other.kind = .alias;
-    try std.testing.expectEqual(IteratorRelation.ordinary, iteratorRelation(list, other));
-    other = list;
-    other.builtin_owner = .stream;
-    try std.testing.expectEqual(IteratorRelation.ordinary, iteratorRelation(list, other));
 }
 
 test "monotype type prefix views stay readable while their store grows" {
@@ -3975,7 +3906,7 @@ test "monotype type prefix views stay readable while their store grows" {
             .name = field_name,
             .ty = primitive,
             .value_ty = .of(unit),
-            .default = null,
+            .default = .none,
         },
     });
     const tag_union = try source.internTagUnion(&name_store, &.{
@@ -3986,7 +3917,7 @@ test "monotype type prefix views stay readable while their store grows" {
         },
     });
     const named = try source.internNamed(&name_store, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(7)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = type_name },
         .kind = .nominal,
         .args = &.{tag_union},
@@ -4014,7 +3945,7 @@ test "monotype type prefix views stay readable while their store grows" {
         _ = try source.internErased(&name_store, .{ .bytes = digest_bytes });
         _ = try source.addSpan(&.{primitive});
         _ = try source.addRecordFields(&name_store, &.{
-            .{ .name = field_name, .ty = primitive, .default = null },
+            .{ .name = field_name, .ty = primitive, .default = .none },
         });
         const payloads = try source.addSpan(&.{unit});
         _ = try source.addTagVariants(&name_store, &.{
@@ -4044,7 +3975,7 @@ test "monotype type prefix views stay readable while their store grows" {
     const view_named = view.get(named).named;
     try std.testing.expectEqual(module, view_named.def.module);
     try std.testing.expectEqual(type_name, view_named.def.type_name);
-    try std.testing.expectEqual(record, view_named.backing.?.ty);
+    try std.testing.expectEqual(record, view_named.backing.get().?.ty);
     const declared = view.declaredFieldSpan(view_named.declared_order);
     try std.testing.expectEqual(field_name, GuardedList.at(declared, 0).named);
     try std.testing.expectEqual(unit, GuardedList.at(declared, 1).padding);
@@ -4069,7 +4000,7 @@ test "monotype type prefix views stay readable while their store grows" {
     // The first view is a prefix of the second.
     var first_view = Store.borrowPrefix(gpa, first);
     defer first_view.deinit();
-    try std.testing.expectEqual(record, first_view.get(named).named.backing.?.ty);
+    try std.testing.expectEqual(record, first_view.get(named).named.backing.get().?.ty);
 
     // Backings are released by the generation that superseded them.
     superseded.releaseThrough(gpa, 1);
@@ -4104,7 +4035,7 @@ test "monotype cross-store import relocates names, side pools, sharing, and recu
         .name = field_name,
         .ty = recursive,
         .value_ty = .of(leaf),
-        .default = .{ .module = source_module, .expr_node = 19 },
+        .default = .some(.{ .module = source_module, .expr_node = 19 }),
     }});
     const record = try transaction.reserve(&source);
     transaction.fill(&source, record, .{ .record = fields });
@@ -4151,11 +4082,11 @@ test "monotype cross-store import relocates names, side pools, sharing, and recu
     const imported_field = GuardedList.at(imported_fields, 0);
     try std.testing.expectEqual(imported_root, imported_field.ty);
     try std.testing.expectEqual(preexisting_leaf, imported_field.value_ty.get().?);
-    try std.testing.expectEqual(@as(u32, 19), imported_field.default.?.expr_node);
+    try std.testing.expectEqual(@as(u32, 19), imported_field.default.get().?.expr_node);
     try std.testing.expectEqualSlices(
         u8,
         &module_bytes,
-        destination_names.moduleIdentityBytes(imported_field.default.?.module),
+        destination_names.moduleIdentityBytes(imported_field.default.get().?.module),
     );
     try std.testing.expectEqualStrings("value", destination_names.recordFieldLabelText(imported_field.name));
     try std.testing.expectEqual(@as(usize, 4), relocation.namesRelocation().mappedCount());
@@ -4179,16 +4110,7 @@ test "monotype cross-store import preserves named metadata and deduplicates repe
     const module_bytes = @as([32]u8, @splat(11));
     const module = try source_names.internModuleIdentity(&module_bytes);
     const type_name = try source_names.internTypeName("Iterator");
-    const len_field = try source_names.internRecordFieldLabel("len");
-    const step_field = try source_names.internRecordFieldLabel("step");
-    const item_field = try source_names.internRecordFieldLabel("item");
-    const rest_field = try source_names.internRecordFieldLabel("rest");
     const declared_field = try source_names.internRecordFieldLabel("declared");
-    const known_tag = try source_names.internTagLabel("Known");
-    const unknown_tag = try source_names.internTagLabel("Unknown");
-    const done_tag = try source_names.internTagLabel("Done");
-    const one_tag = try source_names.internTagLabel("One");
-    const skip_tag = try source_names.internTagLabel("Skip");
     _ = try destination_names.internRecordFieldLabel("unrelated");
     _ = try destination_names.internTagLabel("Unrelated");
     _ = try destination_names.internTypeName("Unrelated");
@@ -4198,22 +4120,10 @@ test "monotype cross-store import preserves named metadata and deduplicates repe
     defer source.deinit();
     const unit = try source.internZst(&source_names);
     const named = try source.internNamed(&source_names, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{
             .module = module,
             .type_name = type_name,
-            .iterator_representation = .minted,
-            .iterator_topology = .{
-                .len_field = len_field,
-                .step_field = step_field,
-                .known_tag = known_tag,
-                .unknown_tag = unknown_tag,
-                .done_tag = done_tag,
-                .one_tag = one_tag,
-                .skip_tag = skip_tag,
-                .item_field = item_field,
-                .rest_field = rest_field,
-            },
         },
         .kind = .nominal,
         .args = &.{unit},
@@ -4247,18 +4157,8 @@ test "monotype cross-store import preserves named metadata and deduplicates repe
         &module_bytes,
         destination_names.moduleIdentityBytes(imported.def.module),
     );
-    try std.testing.expectEqual(.generated_private, imported.backing.?.authority);
-    try std.testing.expectEqual(.runtime_layout_only, imported.backing.?.use);
-    const topology = imported.def.iterator_topology.?;
-    try std.testing.expectEqualStrings("len", destination_names.recordFieldLabelText(topology.len_field));
-    try std.testing.expectEqualStrings("step", destination_names.recordFieldLabelText(topology.step_field));
-    try std.testing.expectEqualStrings("Known", destination_names.tagLabelText(topology.known_tag));
-    try std.testing.expectEqualStrings("Unknown", destination_names.tagLabelText(topology.unknown_tag));
-    try std.testing.expectEqualStrings("Done", destination_names.tagLabelText(topology.done_tag));
-    try std.testing.expectEqualStrings("One", destination_names.tagLabelText(topology.one_tag));
-    try std.testing.expectEqualStrings("Skip", destination_names.tagLabelText(topology.skip_tag));
-    try std.testing.expectEqualStrings("item", destination_names.recordFieldLabelText(topology.item_field));
-    try std.testing.expectEqualStrings("rest", destination_names.recordFieldLabelText(topology.rest_field));
+    try std.testing.expectEqual(.generated_private, imported.backing.get().?.authority);
+    try std.testing.expectEqual(.runtime_layout_only, imported.backing.get().?.use);
     const imported_declared = destination.declaredFieldSpan(imported.declared_order);
     try std.testing.expectEqualStrings(
         "declared",
@@ -4446,7 +4346,7 @@ test "monotype cross-store import is atomic under allocation failure" {
         .name = field_name,
         .ty = recursive,
         .value_ty = .of(unit),
-        .default = .{ .module = module, .expr_node = 3 },
+        .default = .some(.{ .module = module, .expr_node = 3 }),
     }}) });
     recursive_transaction.fill(&source, recursive, .{ .tag_union = try source.addTags(&.{.{
         .name = tag_name,
@@ -4454,7 +4354,7 @@ test "monotype cross-store import is atomic under allocation failure" {
         .payloads = try source.addSpan(&.{ record, unit }),
     }}) });
     const named = try source.internNamed(&source_names, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = type_name },
         .kind = .nominal,
         .args = &.{recursive},
@@ -4477,8 +4377,8 @@ test "monotype cross-store import is atomic under allocation failure" {
             equality_digests: usize,
             representation_digests: usize,
             constructing: usize,
-            containment_cache: usize,
-            iterator_interface_visit_epochs: usize,
+            type_cache: usize,
+            containment_visit_epochs: usize,
             spans: usize,
             fields: usize,
             tags: usize,
@@ -4492,8 +4392,8 @@ test "monotype cross-store import is atomic under allocation failure" {
                     .equality_digests = store.equality_digests.len(),
                     .representation_digests = store.representation_digests.len(),
                     .constructing = store.constructing.len(),
-                    .containment_cache = store.containment_cache.len(),
-                    .iterator_interface_visit_epochs = store.iterator_interface_visit_epochs.len(),
+                    .type_cache = store.type_cache.len(),
+                    .containment_visit_epochs = store.containment_visit_epochs.len(),
                     .spans = store.spans.len(),
                     .fields = store.fields.len(),
                     .tags = store.tags.len(),
@@ -4576,7 +4476,7 @@ test "monotype type store acyclic interning reuses child-first function nodes" {
 
     try std.testing.expectEqual(first, second);
     try std.testing.expectEqual(@as(usize, 2), store.view().types.len);
-    try std.testing.expect(store.view().type_digests[@backingInt(first)] != null);
+    try std.testing.expect(store.cachedDigest(first, .full) != null);
     try std.testing.expect(store.cachedDigest(first, .identity_only) == null);
     var stats: Store.DigestStats = .{};
     const digest = store.specializationDigestCached(&name_store, first, &stats);
@@ -4622,7 +4522,7 @@ test "monotype type store recursive transaction interns equal SCC positions" {
     try std.testing.expectEqual(result.remap[0], result.remap[1]);
     try std.testing.expectEqual(result.root, result.remap[0]);
     try std.testing.expectEqual(@as(usize, 1), store.view().types.len);
-    try std.testing.expect(store.view().type_digests[@backingInt(result.root)] != null);
+    try std.testing.expect(store.cachedDigest(result.root, .full) != null);
     try std.testing.expect(store.cachedDigest(result.root, .identity_only) == null);
     var stats: Store.DigestStats = .{};
     const digest = store.specializationDigestCached(&name_store, result.root, &stats);
@@ -4859,17 +4759,17 @@ test "monotype type store recursive transaction preserves captured side-pool row
     const variants = try transaction.reserve(&store);
     const named = try transaction.reserve(&store);
     transaction.fill(&store, record, .{ .record = try store.addRecordFields(&name_store, &.{
-        .{ .name = next_field, .ty = variants, .default = null },
+        .{ .name = next_field, .ty = variants, .default = .none },
     }) });
     transaction.fill(&store, variants, .{ .tag_union = try store.addTagVariants(&name_store, &.{
         .{ .name = more_tag, .checked_name = more_tag, .payloads = try store.addSpan(&.{ named, unit }) },
     }) });
     transaction.fill(&store, named, .{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = try store.addSpan(&.{unit}),
-        .backing = .{ .ty = record, .use = .inspectable },
+        .backing = .some(.{ .ty = record, .use = .inspectable }),
         .declared_order = Span.empty(),
     } });
 
@@ -4892,7 +4792,7 @@ test "monotype type store recursive transaction preserves captured side-pool row
     try std.testing.expectEqual(unit, GuardedList.at(payloads, 1));
 
     const stored_named = store.get(named_ty).named;
-    try std.testing.expectEqual(result.root, stored_named.backing.?.ty);
+    try std.testing.expectEqual(result.root, stored_named.backing.get().?.ty);
     const args = store.span(stored_named.args);
     try std.testing.expectEqual(unit, GuardedList.at(args, 0));
 
@@ -4907,17 +4807,17 @@ test "monotype type store recursive transaction preserves captured side-pool row
     const second_variants = try second.reserve(&store);
     const second_named = try second.reserve(&store);
     second.fill(&store, second_record, .{ .record = try store.addRecordFields(&name_store, &.{
-        .{ .name = next_field, .ty = second_variants, .default = null },
+        .{ .name = next_field, .ty = second_variants, .default = .none },
     }) });
     second.fill(&store, second_variants, .{ .tag_union = try store.addTagVariants(&name_store, &.{
         .{ .name = more_tag, .checked_name = more_tag, .payloads = try store.addSpan(&.{ second_named, unit }) },
     }) });
     second.fill(&store, second_named, .{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = try store.addSpan(&.{unit}),
-        .backing = .{ .ty = second_record, .use = .inspectable },
+        .backing = .some(.{ .ty = second_record, .use = .inspectable }),
         .declared_order = Span.empty(),
     } });
 
@@ -4955,7 +4855,73 @@ test "monotype type store aborted transaction leaves no speculative state" {
     try std.testing.expect(store.verify(&name_store) == null);
 }
 
-test "monotype type store restores keep durable iterator containment answers" {
+test "producer interface containment includes nested codecs and private backings" {
+    const allocator = std.testing.allocator;
+    var name_store = names.NameStore.init(allocator);
+    defer name_store.deinit();
+    var store = Store.init(allocator);
+    defer store.deinit();
+    const unit = try store.internZst(&name_store);
+    const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0x31))));
+    const label = try name_store.internRecordFieldLabel("value");
+    const tag = try name_store.internTagLabel("Value");
+    const owners = [_]?static_dispatch.BuiltinOwner{ .iter, .stream, .fields, .field, .parse_tag_union_spec, null };
+    for (owners) |owner| {
+        // Iter and Stream are ordinary nominal records; only codec evidence
+        // is a producer interface.
+        const expected = if (owner) |o| switch (o) {
+            .fields, .field, .parse_tag_union_spec => true,
+            .iter, .stream, .list, .box, .dict, .set, .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .crypto_sha256_digest, .crypto_sha256_hasher, .crypto_blake3_digest, .crypto_blake3_hasher => false,
+        } else false;
+        const leaf = try store.internNamed(&name_store, .{
+            .named_type = .{ .module = .{} },
+            .def = .{ .module = module, .type_name = try name_store.internTypeName(if (owner) |o| @tagName(o) else "Plain") },
+            .kind = .@"opaque",
+            .builtin_owner = owner,
+            .backing = .{ .ty = unit, .use = .runtime_layout_only },
+        });
+        const shapes = [_]TypeId{
+            leaf,
+            try store.internList(&name_store, leaf),
+            try store.internBox(&name_store, leaf),
+            try store.internTuple(&name_store, &.{ unit, leaf }),
+            try store.internRecord(&name_store, &.{.{ .name = label, .ty = leaf, .default = .none }}),
+            try store.internTagUnion(&name_store, &.{.{ .name = tag, .checked_name = tag, .payloads = &.{leaf} }}),
+            try store.internFunc(&name_store, &.{leaf}, unit),
+            try store.internFunc(&name_store, &.{unit}, leaf),
+            try store.internNamed(&name_store, .{
+                .named_type = .{ .module = .{} },
+                .def = .{ .module = module, .type_name = try name_store.internTypeName("Wrapper") },
+                .kind = .nominal,
+                .args = &.{leaf},
+                .backing = .{ .ty = leaf, .use = .inspectable },
+            }),
+        };
+        for (shapes) |shape| {
+            const visited_capacity = store.containment_visited.capacity;
+            try std.testing.expectEqual(expected, try store.containsProducerInterface(shape));
+            // Only cached queries need a second list of nodes to stamp.
+            try std.testing.expectEqual(visited_capacity, store.containment_visited.capacity);
+        }
+
+        const transaction = store.beginTransaction();
+        const recursive = try transaction.reserve(&store);
+        transaction.fill(&store, recursive, .{ .tuple = try store.addSpan(&.{ recursive, leaf }) });
+        var committed = try store.commitTransaction(&name_store, transaction, recursive);
+        defer committed.deinit();
+        try std.testing.expectEqual(expected, try store.containsProducerInterface(committed.root));
+    }
+    const private = try store.internNamed(&name_store, .{
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = try name_store.internTypeName("Private") },
+        .kind = .@"opaque",
+        .backing = .{ .ty = unit, .use = .runtime_layout_only, .authority = .generated_private },
+    });
+    try std.testing.expect(try store.containsProducerInterface(private));
+    try std.testing.expectEqual(@as(usize, 1), @sizeOf(TypeCache));
+}
+
+test "monotype type store restores keep durable containment answers" {
     // `restore` only wipes retained containment answers when the mark saw an
     // unfinished slot; interning hits and transaction seals restore to marks
     // with none, so answers cached for durable types must survive both.
@@ -4966,24 +4932,24 @@ test "monotype type store restores keep durable iterator containment answers" {
 
     const unit = try store.internZst(&name_store);
     const unit_index = @backingInt(unit);
-    try std.testing.expect(!(try store.containsIteratorInterface(unit)));
-    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .iterator_interface));
+    try std.testing.expect(!(try store.containsGeneratedPrivateBacking(unit)));
+    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .generated_private));
 
     // An interning hit restores the store to its pre-candidate mark.
     _ = try store.internZst(&name_store);
-    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .iterator_interface));
+    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .generated_private));
 
     const transaction = store.beginTransaction();
     const recursive = try transaction.reserve(&store);
     transaction.fill(&store, recursive, .{ .list = recursive });
     var result = try store.commitTransaction(&name_store, transaction, recursive);
     defer result.deinit();
-    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .iterator_interface));
+    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .generated_private));
 
     const aborted = store.beginTransaction();
     _ = try aborted.reserve(&store);
     aborted.abort(&store);
-    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .iterator_interface));
+    try std.testing.expectEqual(@as(?bool, false), store.cachedContainment(unit_index, .generated_private));
 }
 
 test "monotype type store acyclic interning normalizes record and tag rows" {
@@ -5000,12 +4966,12 @@ test "monotype type store acyclic interning normalizes record and tag rows" {
 
     const unit = try store.internZst(&name_store);
     const first_record = try store.internRecord(&name_store, &.{
-        .{ .name = b_field, .ty = unit, .default = null },
-        .{ .name = a_field, .ty = unit, .default = null },
+        .{ .name = b_field, .ty = unit, .default = .none },
+        .{ .name = a_field, .ty = unit, .default = .none },
     });
     const second_record = try store.internRecord(&name_store, &.{
-        .{ .name = a_field, .ty = unit, .default = null },
-        .{ .name = b_field, .ty = unit, .default = null },
+        .{ .name = a_field, .ty = unit, .default = .none },
+        .{ .name = b_field, .ty = unit, .default = .none },
     });
     try std.testing.expectEqual(first_record, second_record);
 
@@ -5063,19 +5029,19 @@ test "monotype type store acyclic interning keeps distinct backing-less aliases"
     defer store.deinit();
 
     const first = try store.internNamed(&name_store, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = first_name },
         .kind = .alias,
         .backing = null,
     });
     const second = try store.internNamed(&name_store, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = second_name },
         .kind = .alias,
         .backing = null,
     });
     const repeat_first = try store.internNamed(&name_store, .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = first_name },
         .kind = .alias,
         .backing = null,
@@ -5103,16 +5069,15 @@ test "monotype named type digest includes generic arguments" {
     const str = try store.add(.{ .primitive = .str });
     const i64_args = try store.addSpan(&.{i64_ty});
     const str_args = try store.addSpan(&.{str});
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
 
     const named_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = i64_args,
     } });
     const named_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = str_args,
@@ -5136,13 +5101,12 @@ test "monotype cached digest visits nested parameterized nominals once" {
     defer store.deinit();
 
     const depth = 64;
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
     var nested = try store.add(.{ .primitive = .u64 });
     var ladder: [depth]TypeId = undefined;
     for (&ladder) |*ty| {
         const args = try store.addSpan(&.{nested});
         nested = try store.add(.{ .named = .{
-            .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+            .named_type = .{ .module = .{} },
             .def = .{ .module = module_identity, .type_name = type_name },
             .kind = .nominal,
             .args = args,
@@ -5182,7 +5146,6 @@ test "monotype recursive nominal digest ignores how deep the knot is tied" {
     defer store.deinit();
 
     const u64_ty = try store.add(.{ .primitive = .u64 });
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
 
     const Context = struct {
         store: *Store,
@@ -5190,7 +5153,6 @@ test "monotype recursive nominal digest ignores how deep the knot is tied" {
         module_identity: names.ModuleIdentityId,
         type_name: names.TypeNameId,
         tag_name: names.TagLabelId,
-        checked_ty: checked.CheckedTypeId,
         arg: TypeId,
 
         /// `V(U64) := [Node(List(V(U64)))]`, with `recursive_occurrence` standing
@@ -5203,11 +5165,11 @@ test "monotype recursive nominal digest ignores how deep the knot is tied" {
                 .payloads = try ctx.store.addSpan(&.{list_ty}),
             }}) });
             return .{ .named = .{
-                .named_type = .{ .module = .{}, .ty = ctx.checked_ty, .ty_module = .{} },
+                .named_type = .{ .module = .{} },
                 .def = .{ .module = ctx.module_identity, .type_name = ctx.type_name },
                 .kind = .nominal,
                 .args = try ctx.store.addSpan(&.{ctx.arg}),
-                .backing = .{ .ty = backing, .use = .inspectable },
+                .backing = .some(.{ .ty = backing, .use = .inspectable }),
             } };
         }
 
@@ -5222,7 +5184,6 @@ test "monotype recursive nominal digest ignores how deep the knot is tied" {
         .module_identity = module_identity,
         .type_name = type_name,
         .tag_name = tag_name,
-        .checked_ty = checked_ty,
         .arg = u64_ty,
     };
 
@@ -5251,7 +5212,6 @@ test "monotype recursive nominal digest still separates different arguments" {
 
     const u64_ty = try store.add(.{ .primitive = .u64 });
     const str_ty = try store.add(.{ .primitive = .str });
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
 
     const inner_args = try store.addSpan(&.{str_ty});
     const inner_backing = try store.add(.{ .tag_union = try store.addTagVariants(&name_store, &.{.{
@@ -5260,11 +5220,11 @@ test "monotype recursive nominal digest still separates different arguments" {
         .payloads = try store.addSpan(&.{u64_ty}),
     }}) });
     const inner = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = inner_args,
-        .backing = .{ .ty = inner_backing, .use = .inspectable },
+        .backing = .some(.{ .ty = inner_backing, .use = .inspectable }),
     } });
 
     const outer_args = try store.addSpan(&.{u64_ty});
@@ -5274,11 +5234,11 @@ test "monotype recursive nominal digest still separates different arguments" {
         .payloads = try store.addSpan(&.{inner}),
     }}) });
     const outer = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = outer_args,
-        .backing = .{ .ty = outer_backing, .use = .inspectable },
+        .backing = .some(.{ .ty = outer_backing, .use = .inspectable }),
     } });
 
     const inner_digest = store.typeDigest(&name_store, inner);
@@ -5313,7 +5273,7 @@ test "monotype row entries retain checked label ids" {
     defer store.deinit();
 
     const i64_ty = try store.add(.{ .primitive = .i64 });
-    const fields = try store.addFields(&.{.{ .name = field_name, .ty = i64_ty, .default = null }});
+    const fields = try store.addFields(&.{.{ .name = field_name, .ty = i64_ty, .default = .none }});
     const payloads = try store.addSpan(&.{i64_ty});
     const tags = try store.addTags(&.{.{ .name = tag_name, .checked_name = tag_name, .payloads = payloads }});
 
@@ -5327,7 +5287,7 @@ test "monotype empty spans use shared empty descriptor" {
 
     const unit = try store.add(.zst);
     const nonempty_span = try store.addSpan(&.{unit});
-    const nonempty_fields = try store.addFields(&.{.{ .name = @fromBackingInt(@intCast(1)), .ty = unit, .default = null }});
+    const nonempty_fields = try store.addFields(&.{.{ .name = @fromBackingInt(@intCast(1)), .ty = unit, .default = .none }});
     const nonempty_tags = try store.addTags(&.{.{ .name = @fromBackingInt(@intCast(2)), .checked_name = @fromBackingInt(@intCast(2)), .payloads = nonempty_span }});
     try std.testing.expect(nonempty_span.len == 1);
     try std.testing.expect(nonempty_fields.len == 1);
@@ -5352,8 +5312,8 @@ test "monotype type verifier accepts normalized rows" {
 
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const fields = try store.addFields(&.{
-        .{ .name = a_field, .ty = i64_ty, .default = null },
-        .{ .name = b_field, .ty = i64_ty, .default = null },
+        .{ .name = a_field, .ty = i64_ty, .default = .none },
+        .{ .name = b_field, .ty = i64_ty, .default = .none },
     });
     const payloads = try store.addSpan(&.{i64_ty});
     const tags = try store.addTags(&.{
@@ -5379,8 +5339,8 @@ test "monotype type verifier rejects malformed rows and references" {
 
         const i64_ty = try store.add(.{ .primitive = .i64 });
         const unsorted = try store.addFields(&.{
-            .{ .name = b_field, .ty = i64_ty, .default = null },
-            .{ .name = a_field, .ty = i64_ty, .default = null },
+            .{ .name = b_field, .ty = i64_ty, .default = .none },
+            .{ .name = a_field, .ty = i64_ty, .default = .none },
         });
         _ = try store.add(.{ .record = unsorted });
         try std.testing.expectEqual(Store.VerifyError.record_fields_not_sorted, store.verify(&name_store).?);
@@ -5390,7 +5350,7 @@ test "monotype type verifier rejects malformed rows and references" {
         var store = Store.init(std.testing.allocator);
         defer store.deinit();
 
-        const bad_fields = try store.addFields(&.{.{ .name = a_field, .ty = @fromBackingInt(@intCast(99)), .default = null }});
+        const bad_fields = try store.addFields(&.{.{ .name = a_field, .ty = @fromBackingInt(@intCast(99)), .default = .none }});
         _ = try store.add(.{ .record = bad_fields });
         try std.testing.expectEqual(Store.VerifyError.type_ref_out_of_bounds, store.verify(&name_store).?);
     }
@@ -5408,7 +5368,7 @@ test "monotype digest terminates on recursive structural types" {
     // A record whose field is a function returning the record itself.
     const rec_a = try store.reserveSlot();
     const fn_a = try store.add(.{ .func = .{ .args = Span.empty(), .ret = rec_a } });
-    const fields_a = try store.addFields(&.{.{ .name = field_name, .ty = fn_a, .default = null }});
+    const fields_a = try store.addFields(&.{.{ .name = field_name, .ty = fn_a, .default = .none }});
     store.fillReservedSlot(rec_a, .{ .record = fields_a });
 
     const first = store.typeDigest(&name_store, rec_a);
@@ -5419,7 +5379,7 @@ test "monotype digest terminates on recursive structural types" {
     // encoded as back references by position, not by id.
     const rec_b = try store.reserveSlot();
     const fn_b = try store.add(.{ .func = .{ .args = Span.empty(), .ret = rec_b } });
-    const fields_b = try store.addFields(&.{.{ .name = field_name, .ty = fn_b, .default = null }});
+    const fields_b = try store.addFields(&.{.{ .name = field_name, .ty = fn_b, .default = .none }});
     store.fillReservedSlot(rec_b, .{ .record = fields_b });
 
     const other = store.typeDigest(&name_store, rec_b);
@@ -5437,7 +5397,7 @@ test "monotype cached digest survives completion of an unrelated reserved slot" 
     const outer_field = try name_store.internRecordFieldLabel("outer");
 
     const i64_ty = try store.add(.{ .primitive = .i64 });
-    const inner_fields = try store.addFields(&.{.{ .name = inner_field, .ty = i64_ty, .default = null }});
+    const inner_fields = try store.addFields(&.{.{ .name = inner_field, .ty = i64_ty, .default = .none }});
     const inner = try store.add(.{ .record = inner_fields });
 
     var inner_stats: Store.DigestStats = .{};
@@ -5446,7 +5406,7 @@ test "monotype cached digest survives completion of an unrelated reserved slot" 
     try std.testing.expectEqual(@as(u64, 2), inner_stats.cache_misses);
     try std.testing.expectEqual(@as(u64, 2), inner_stats.nodes_visited);
 
-    const outer_fields = try store.addFields(&.{.{ .name = outer_field, .ty = inner, .default = null }});
+    const outer_fields = try store.addFields(&.{.{ .name = outer_field, .ty = inner, .default = .none }});
     const outer = try store.add(.{ .record = outer_fields });
 
     var outer_stats: Store.DigestStats = .{};
@@ -5466,7 +5426,7 @@ test "monotype cached digest survives completion of an unrelated reserved slot" 
     try std.testing.expectEqual(@as(u64, 0), after_fill_stats.nodes_visited);
 }
 
-test "monotype iterator containment cache is invalidated by rollback" {
+test "monotype containment cache is invalidated by rollback" {
     var name_store = names.NameStore.init(std.testing.allocator);
     defer name_store.deinit();
 
@@ -5477,20 +5437,20 @@ test "monotype iterator containment cache is invalidated by rollback" {
     const mark_ = store.mark();
     const transient = try store.add(.{ .primitive = .u64 });
     store.fillReservedSlot(survivor, .{ .box = transient });
-    try std.testing.expect(!try store.containsIteratorInterface(survivor));
+    try std.testing.expect(!try store.containsGeneratedPrivateBacking(survivor));
 
     store.restore(mark_);
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
-    const type_name = try name_store.internTypeName("Iter");
+    const type_name = try name_store.internTypeName("Generated");
     const replacement = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
-        .builtin_owner = .iter,
         .args = Span.empty(),
+        .backing = .some(.{ .ty = survivor, .use = .runtime_layout_only, .authority = .generated_private }),
     } });
     try std.testing.expectEqual(transient, replacement);
-    try std.testing.expect(try store.containsIteratorInterface(survivor));
+    try std.testing.expect(try store.containsGeneratedPrivateBacking(survivor));
 }
 
 test "monotype cached digest stays stable across multiple edges into one recursive group" {
@@ -5506,8 +5466,8 @@ test "monotype cached digest stays stable across multiple edges into one recursi
     const first_fn = try store.add(.{ .func = .{ .args = Span.empty(), .ret = recursive } });
     const second_fn = try store.add(.{ .func = .{ .args = Span.empty(), .ret = recursive } });
     const fields = try store.addFields(&.{
-        .{ .name = first_field, .ty = first_fn, .default = null },
-        .{ .name = second_field, .ty = second_fn, .default = null },
+        .{ .name = first_field, .ty = first_fn, .default = .none },
+        .{ .name = second_field, .ty = second_fn, .default = .none },
     });
     store.fillReservedSlot(recursive, .{ .record = fields });
 
@@ -5531,19 +5491,19 @@ test "monotype type equality accepts isomorphic recursive structural types" {
 
     const rec_a = try store.reserveSlot();
     const fn_a = try store.add(.{ .func = .{ .args = Span.empty(), .ret = rec_a } });
-    const fields_a = try store.addFields(&.{.{ .name = field_name, .ty = fn_a, .default = null }});
+    const fields_a = try store.addFields(&.{.{ .name = field_name, .ty = fn_a, .default = .none }});
     store.fillReservedSlot(rec_a, .{ .record = fields_a });
 
     const rec_b = try store.reserveSlot();
     const fn_b = try store.add(.{ .func = .{ .args = Span.empty(), .ret = rec_b } });
-    const fields_b = try store.addFields(&.{.{ .name = field_name, .ty = fn_b, .default = null }});
+    const fields_b = try store.addFields(&.{.{ .name = field_name, .ty = fn_b, .default = .none }});
     store.fillReservedSlot(rec_b, .{ .record = fields_b });
 
     try std.testing.expect(try store.typeEql(&name_store, rec_a, rec_b));
 
     const str = try store.add(.{ .primitive = .str });
     const rec_c = try store.reserveSlot();
-    const fields_c = try store.addFields(&.{.{ .name = field_name, .ty = str, .default = null }});
+    const fields_c = try store.addFields(&.{.{ .name = field_name, .ty = str, .default = .none }});
     store.fillReservedSlot(rec_c, .{ .record = fields_c });
     try std.testing.expect(!try store.typeEql(&name_store, rec_a, rec_c));
 }
@@ -5561,22 +5521,21 @@ test "monotype digest keeps aliases opaque" {
 
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const type_name = try name_store.internTypeName("Pretty");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
 
     const str = try store.add(.{ .primitive = .str });
     const aliased = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = str, .use = .inspectable },
+        .backing = .some(.{ .ty = str, .use = .inspectable }),
     } });
     const nominal = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = str, .use = .inspectable },
+        .backing = .some(.{ .ty = str, .use = .inspectable }),
     } });
 
     const str_digest = store.typeDigest(&name_store, str);
@@ -5588,11 +5547,11 @@ test "monotype digest keeps aliases opaque" {
 
     // Alias-over-nominal is likewise distinct from the nominal it wraps.
     const alias_over_nominal = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = nominal, .use = .inspectable },
+        .backing = .some(.{ .ty = nominal, .use = .inspectable }),
     } });
     const alias_over_nominal_digest = store.typeDigest(&name_store, alias_over_nominal);
     try std.testing.expect(!std.mem.eql(u8, alias_over_nominal_digest.bytes[0..], nominal_digest.bytes[0..]));
@@ -5614,22 +5573,21 @@ test "monotype type equality treats aliases as their backing" {
 
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const type_name = try name_store.internTypeName("Pretty");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
 
     const str = try store.add(.{ .primitive = .str });
     const aliased = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = str, .use = .inspectable },
+        .backing = .some(.{ .ty = str, .use = .inspectable }),
     } });
     const nominal = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = str, .use = .inspectable },
+        .backing = .some(.{ .ty = str, .use = .inspectable }),
     } });
 
     try std.testing.expect(try store.typeEql(&name_store, str, aliased));
@@ -5650,18 +5608,18 @@ test "monotype type equality and digests separate aliases without backing" {
     const second_name = try name_store.internTypeName("Second");
 
     const first = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = first_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = null,
+        .backing = .none,
     } });
     const second = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = second_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = null,
+        .backing = .none,
     } });
 
     const first_digest = store.typeDigest(&name_store, first);
@@ -5679,23 +5637,22 @@ test "monotype named type digest includes backing" {
 
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const type_name = try name_store.internTypeName("Wrap");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const str_ty = try store.add(.{ .primitive = .str });
 
     const named_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = i64_ty, .use = .inspectable },
+        .backing = .some(.{ .ty = i64_ty, .use = .inspectable }),
     } });
     const named_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = str_ty, .use = .inspectable },
+        .backing = .some(.{ .ty = str_ty, .use = .inspectable }),
     } });
 
     const i64_digest = store.typeDigest(&name_store, named_i64);
@@ -5716,23 +5673,22 @@ test "monotype specialization identity includes generated backing without builti
 
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const type_name = try name_store.internTypeName("GeneratedEvidence");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const str_ty = try store.add(.{ .primitive = .str });
 
     const evidence_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .@"opaque",
         .args = Span.empty(),
-        .backing = .{ .ty = i64_ty, .use = .runtime_layout_only, .authority = .generated_private },
+        .backing = .some(.{ .ty = i64_ty, .use = .runtime_layout_only, .authority = .generated_private }),
     } });
     const evidence_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .@"opaque",
         .args = Span.empty(),
-        .backing = .{ .ty = str_ty, .use = .runtime_layout_only, .authority = .generated_private },
+        .backing = .some(.{ .ty = str_ty, .use = .runtime_layout_only, .authority = .generated_private }),
     } });
 
     const i64_spec_digest = store.specializationDigest(&name_store, evidence_i64);
@@ -5752,15 +5708,15 @@ test "monotype named backing authority participates in durable identity" {
     const type_name = try name_store.internTypeName("UnownedEvidence");
     const backing = try store.add(.{ .record = Span.empty() });
     const base = NamedContent{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .@"opaque",
         .args = Span.empty(),
-        .backing = .{ .ty = backing, .use = .runtime_layout_only },
+        .backing = .some(.{ .ty = backing, .use = .runtime_layout_only }),
     };
     const public = try store.add(.{ .named = base });
     var private_content = base;
-    private_content.backing.?.authority = .generated_private;
+    private_content.backing = .some(.{ .ty = backing, .use = .runtime_layout_only, .authority = .generated_private });
     const private = try store.add(.{ .named = private_content });
 
     const public_digest = store.specializationDigest(&name_store, public);
@@ -5779,38 +5735,36 @@ test "monotype named type digest includes nested named backing" {
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const outer_type_name = try name_store.internTypeName("Outer");
     const inner_type_name = try name_store.internTypeName("Inner");
-    const outer_checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
-    const inner_checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(2));
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const str_ty = try store.add(.{ .primitive = .str });
 
     const inner_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = inner_checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = inner_type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = i64_ty, .use = .inspectable },
+        .backing = .some(.{ .ty = i64_ty, .use = .inspectable }),
     } });
     const inner_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = inner_checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = inner_type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = str_ty, .use = .inspectable },
+        .backing = .some(.{ .ty = str_ty, .use = .inspectable }),
     } });
     const outer_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = outer_checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = outer_type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = inner_i64, .use = .inspectable },
+        .backing = .some(.{ .ty = inner_i64, .use = .inspectable }),
     } });
     const outer_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = outer_checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = outer_type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = inner_str, .use = .inspectable },
+        .backing = .some(.{ .ty = inner_str, .use = .inspectable }),
     } });
 
     const i64_digest = store.typeDigest(&name_store, outer_i64);
@@ -5829,11 +5783,10 @@ test "monotype named type digest includes declared field order" {
     const type_name = try name_store.internTypeName("Pair");
     const field_a = try name_store.internRecordFieldLabel("a");
     const field_b = try name_store.internRecordFieldLabel("b");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const fields = try store.addFields(&.{
-        .{ .name = field_a, .ty = i64_ty, .default = null },
-        .{ .name = field_b, .ty = i64_ty, .default = null },
+        .{ .name = field_a, .ty = i64_ty, .default = .none },
+        .{ .name = field_b, .ty = i64_ty, .default = .none },
     });
     const backing = try store.add(.{ .record = fields });
     const order_ab = try store.addDeclaredFields(&.{
@@ -5846,19 +5799,19 @@ test "monotype named type digest includes declared field order" {
     });
 
     const named_ab = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = backing, .use = .inspectable },
+        .backing = .some(.{ .ty = backing, .use = .inspectable }),
         .declared_order = order_ab,
     } });
     const named_ba = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
-        .backing = .{ .ty = backing, .use = .inspectable },
+        .backing = .some(.{ .ty = backing, .use = .inspectable }),
         .declared_order = order_ba,
     } });
 
@@ -5919,7 +5872,7 @@ test "monotype digest and equality agree on 300-level nesting built twice" {
         for (0..depth) |level| {
             current = if (level % 2 == 0)
                 try store.add(.{ .record = try store.addRecordFields(&name_store, &.{
-                    .{ .name = field_name, .ty = current, .default = null },
+                    .{ .name = field_name, .ty = current, .default = .none },
                 }) })
             else
                 try store.add(.{ .tag_union = try store.addTagVariants(&name_store, &.{
@@ -5942,7 +5895,7 @@ test "monotype digest and equality agree on 300-level nesting built twice" {
     for (0..depth) |level| {
         other = if (level % 2 == 0)
             try store.add(.{ .record = try store.addRecordFields(&name_store, &.{
-                .{ .name = field_name, .ty = other, .default = null },
+                .{ .name = field_name, .ty = other, .default = .none },
             }) })
         else
             try store.add(.{ .tag_union = try store.addTagVariants(&name_store, &.{
@@ -6067,7 +6020,7 @@ test "monotype recursive group digest work is linear in the group's distinct mem
         const field_name = try name_store.internRecordFieldLabel(field_label);
         const record_ty = try store.reserveSlot();
         store.fillReservedSlot(record_ty, .{ .record = try store.addRecordFields(&name_store, &.{
-            .{ .name = field_name, .ty = list_ty, .default = null },
+            .{ .name = field_name, .ty = list_ty, .default = .none },
         }) });
         const tag_label = try std.fmt.bufPrint(&label_buf, "C{d}", .{index});
         const tag_name = try name_store.internTagLabel(tag_label);
@@ -6158,18 +6111,18 @@ test "monotype equality digest caches alias queries without rehashing their back
     const name = try name_store.internTypeName("Text");
     const str = try store.add(.{ .primitive = .str });
     const first = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = str, .use = .inspectable },
+        .backing = .some(.{ .ty = str, .use = .inspectable }),
     } });
     const second = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = first, .use = .inspectable },
+        .backing = .some(.{ .ty = first, .use = .inspectable }),
     } });
 
     var cold: Store.DigestStats = .{};
@@ -6183,39 +6136,6 @@ test "monotype equality digest caches alias queries without rehashing their back
     try std.testing.expectEqual(before, allocations.alloc_index);
     try std.testing.expectEqual(@as(u64, 4), warm.cache_hits);
     try std.testing.expectEqual(@as(u64, 0), warm.cache_misses);
-}
-
-test "monotype digest separates named types by checked type id" {
-    // `named_type.ty` survives into `ConstStore` and is later used to
-    // re-enter the checked store, so it is part of the identity.
-    var name_store = names.NameStore.init(std.testing.allocator);
-    defer name_store.deinit();
-
-    var store = Store.init(std.testing.allocator);
-    defer store.deinit();
-
-    const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
-    const type_name = try name_store.internTypeName("Reentrant");
-
-    const first = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
-        .def = .{ .module = module_identity, .type_name = type_name },
-        .kind = .nominal,
-        .args = Span.empty(),
-    } });
-    const second = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
-        .def = .{ .module = module_identity, .type_name = type_name },
-        .kind = .nominal,
-        .args = Span.empty(),
-    } });
-
-    const first_digest = store.typeDigest(&name_store, first);
-    const second_digest = store.typeDigest(&name_store, second);
-    try std.testing.expect(!std.mem.eql(u8, first_digest.bytes[0..], second_digest.bytes[0..]));
-    const first_spec = store.specializationDigest(&name_store, first);
-    const second_spec = store.specializationDigest(&name_store, second);
-    try std.testing.expect(!std.mem.eql(u8, first_spec.bytes[0..], second_spec.bytes[0..]));
 }
 
 test "monotype full and interface digests use separate domains" {
@@ -6277,21 +6197,20 @@ test "monotype named type digest includes padding backing" {
 
     const module_identity = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const type_name = try name_store.internTypeName("Padded");
-    const checked_ty: checked.CheckedTypeId = @fromBackingInt(@intCast(1));
     const i64_ty = try store.add(.{ .primitive = .i64 });
     const str_ty = try store.add(.{ .primitive = .str });
     const order_i64 = try store.addDeclaredFields(&.{.{ .padding = i64_ty }});
     const order_str = try store.addDeclaredFields(&.{.{ .padding = str_ty }});
 
     const named_i64 = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
         .declared_order = order_i64,
     } });
     const named_str = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = checked_ty, .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = type_name },
         .kind = .nominal,
         .args = Span.empty(),
@@ -6303,30 +6222,30 @@ test "monotype named type digest includes padding backing" {
     try std.testing.expect(!std.mem.eql(u8, i64_digest.bytes[0..], str_digest.bytes[0..]));
 }
 
-test "frozen monotype clone owns fresh iterator traversal slots for uncached queries" {
+test "frozen monotype clone owns fresh containment traversal slots for uncached queries" {
     const allocator = std.testing.allocator;
     var source = Store.init(allocator);
     defer source.deinit();
     const recursive = try source.reserveSlot();
     source.fillReservedSlot(recursive, .{ .list = recursive });
     const cached = try source.add(.zst);
-    try std.testing.expect(!try source.containsIteratorInterface(cached));
+    try std.testing.expect(!try source.containsGeneratedPrivateBacking(cached));
     source.freeze();
 
     const Attempt = struct {
         fn run(gpa: std.mem.Allocator, original: *const Store, root: TypeId) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
             var copy = try original.cloneFrozen(gpa);
             defer copy.deinit();
-            try std.testing.expectEqual(original.types.len(), copy.iterator_interface_visit_epochs.len());
-            for (copy.iterator_interface_visit_epochs.unsafeRawItemsForView()) |epoch| {
+            try std.testing.expectEqual(original.types.len(), copy.containment_visit_epochs.len());
+            for (copy.containment_visit_epochs.storage[0..copy.containment_visit_epochs.len()]) |epoch| {
                 try std.testing.expectEqual(@as(u32, 0), epoch);
             }
-            try std.testing.expect(!try copy.containsIteratorInterface(root));
+            try std.testing.expect(!try copy.containsGeneratedPrivateBacking(root));
         }
     };
     try Attempt.run(allocator, &source, recursive);
     try std.testing.checkAllAllocationFailures(allocator, Attempt.run, .{ &source, recursive });
-    try std.testing.expectEqual(@as(?bool, null), source.cachedContainment(@backingInt(recursive), .iterator_interface));
+    try std.testing.expectEqual(@as(?bool, null), source.cachedContainment(@backingInt(recursive), .generated_private));
 }
 
 test "monotype read sharing borrows prepared recursive and alias queries without allocation" {
@@ -6339,11 +6258,11 @@ test "monotype read sharing borrows prepared recursive and alias queries without
     const recursive = try store.reserveSlot();
     store.fillReservedSlot(recursive, .{ .list = recursive });
     const alias = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(17)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = type_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = recursive, .use = .inspectable },
+        .backing = .some(.{ .ty = recursive, .use = .inspectable }),
     } });
     // A worker querying two nodes must not copy unrelated program types.
     for (0..4096) |_| _ = try store.add(.zst);
@@ -6352,13 +6271,13 @@ test "monotype read sharing borrows prepared recursive and alias queries without
     var stats: Store.DigestStats = .{};
     store.digest_stats = &stats;
     const boundary = store.epochBoundary();
-    const full_before = try std.testing.allocator.dupe(?names.TypeDigest, store.type_digests.unsafeRawItemsForView());
+    const full_before = try std.testing.allocator.dupe(names.TypeDigest, store.type_digests.unsafeRawItemsForView());
     defer std.testing.allocator.free(full_before);
-    const equality_before = try std.testing.allocator.dupe(?names.TypeDigest, store.equality_digests.unsafeRawItemsForView());
+    const equality_before = try std.testing.allocator.dupe(names.TypeDigest, store.equality_digests.unsafeRawItemsForView());
     defer std.testing.allocator.free(equality_before);
-    const identity_before = try std.testing.allocator.dupe(?names.TypeDigest, store.specialization_digests.unsafeRawItemsForView());
+    const identity_before = try std.testing.allocator.dupe(names.TypeDigest, store.specialization_digests.unsafeRawItemsForView());
     defer std.testing.allocator.free(identity_before);
-    const containment_before = try std.testing.allocator.dupe(Containment, store.containment_cache.unsafeRawItemsForView());
+    const containment_before = try std.testing.allocator.dupe(TypeCache, store.type_cache.unsafeRawItemsForView());
     defer std.testing.allocator.free(containment_before);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     {
@@ -6367,10 +6286,10 @@ test "monotype read sharing borrows prepared recursive and alias queries without
         try std.testing.expect(borrowed.digest_stats == null);
         try std.testing.expectEqual(store.types.unsafeRawItemsForView().ptr, borrowed.types.unsafeRawItemsForView().ptr);
         for ([_]TypeId{ recursive, alias }) |ty| {
-            try std.testing.expectEqual(full_before[@backingInt(ty)].?, borrowed.typeDigest(&name_store, ty));
-            try std.testing.expectEqual(equality_before[@backingInt(ty)].?, borrowed.equalityDigest(&name_store, ty));
-            try std.testing.expectEqual(identity_before[@backingInt(ty)].?, borrowed.specializationDigest(&name_store, ty));
-            try std.testing.expect(!try borrowed.containsIteratorInterface(ty));
+            for ([_]Store.NamedDigestMode{ .full, .equality, .identity_only }) |mode| try std.testing.expect(store.cachedDigest(ty, mode) != null);
+            try std.testing.expectEqual(full_before[@backingInt(ty)], borrowed.typeDigest(&name_store, ty));
+            try std.testing.expectEqual(equality_before[@backingInt(ty)], borrowed.equalityDigest(&name_store, ty));
+            try std.testing.expectEqual(identity_before[@backingInt(ty)], borrowed.specializationDigest(&name_store, ty));
         }
         try std.testing.expect(try borrowed.view().typeEql(std.testing.allocator, &name_store, recursive, alias));
     }
@@ -6381,7 +6300,7 @@ test "monotype read sharing borrows prepared recursive and alias queries without
     try std.testing.expectEqualDeep(full_before, store.type_digests.unsafeRawItemsForView());
     try std.testing.expectEqualDeep(equality_before, store.equality_digests.unsafeRawItemsForView());
     try std.testing.expectEqualDeep(identity_before, store.specialization_digests.unsafeRawItemsForView());
-    try std.testing.expectEqualDeep(containment_before, store.containment_cache.unsafeRawItemsForView());
+    try std.testing.expectEqualDeep(containment_before, store.type_cache.unsafeRawItemsForView());
     // Mutation after the borrow's lifetime invalidates preparation, and a
     // separately owned frozen clone must never inherit borrowed ownership.
     _ = try store.add(.{ .primitive = .str });
@@ -6406,17 +6325,17 @@ test "monotype read sharing explicit queries leave omitted caches cold and inval
     const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(42))));
     const type_name = try name_store.internTypeName("Alias");
     const alias = try store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(17)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = type_name },
         .kind = .alias,
         .args = Span.empty(),
-        .backing = .{ .ty = recursive, .use = .inspectable },
+        .backing = .some(.{ .ty = recursive, .use = .inspectable }),
     } });
     try store.prepareForReadSharingQueries(&name_store, .spec_constr);
     try std.testing.expectEqualDeep(Store.ReadSharingQueries.spec_constr, store.read_sharing_coverage);
-    for (store.specialization_digests.unsafeRawItemsForView()) |digest| try std.testing.expect(digest == null);
-    for (store.containment_cache.unsafeRawItemsForView()) |answer| try std.testing.expect(answer.get(.iterator_interface) == null);
-    try std.testing.expectEqual(@as(u32, 0), store.iterator_interface_visit_epoch);
+    for (0..store.specialization_digests.len()) |index| try std.testing.expect(store.cachedDigest(@fromBackingInt(@intCast(index)), .identity_only) == null);
+    for (store.type_cache.unsafeRawItemsForView()) |answer| try std.testing.expect(answer.get(.generated_private) == null);
+    try std.testing.expectEqual(@as(u32, 1), store.containment_visit_epochs.epoch.current);
     var stats: Store.DigestStats = .{};
     store.digest_stats = &stats;
     try store.prepareForReadSharingQueries(&name_store, .spec_constr);
@@ -6433,9 +6352,6 @@ test "monotype read sharing explicit queries leave omitted caches cold and inval
         try std.testing.expect(try borrowed.view().typeEql(std.testing.allocator, &name_store, recursive, alias));
     }
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
-    // Extending coverage must not rescan the completed digest modes.
-    try store.prepareForReadSharingQueries(&name_store, .{ .iterator = true });
-    try std.testing.expectEqualDeep(Store.DigestStats{}, stats);
     try store.prepareForReadSharing(&name_store);
     try std.testing.expectEqualDeep(Store.ReadSharingQueries.all, store.read_sharing_coverage);
     _ = try store.add(.zst);
@@ -6473,8 +6389,8 @@ test "monotype read sharing selected queries retry after every allocation failur
             break :blk false;
         };
         try std.testing.expectEqualDeep(Store.ReadSharingQueries.spec_constr, store.read_sharing_coverage);
-        for (store.specialization_digests.unsafeRawItemsForView()) |digest| try std.testing.expect(digest == null);
-        for (store.containment_cache.unsafeRawItemsForView()) |answer| try std.testing.expect(answer.get(.iterator_interface) == null);
+        for (0..store.specialization_digests.len()) |index| try std.testing.expect(store.cachedDigest(@fromBackingInt(@intCast(index)), .identity_only) == null);
+        for (store.type_cache.unsafeRawItemsForView()) |answer| try std.testing.expect(answer.get(.generated_private) == null);
         failing.fail_index = failing.alloc_index;
         var borrowed = store.borrowReadOnly(failing.allocator());
         defer borrowed.deinit();
@@ -6563,7 +6479,7 @@ test "monotype read sharing preparation retries recursive digest publication aft
         try std.testing.expectEqualDeep(expected.type_digests.unsafeRawItemsForView(), store.type_digests.unsafeRawItemsForView());
         try std.testing.expectEqualDeep(expected.equality_digests.unsafeRawItemsForView(), store.equality_digests.unsafeRawItemsForView());
         try std.testing.expectEqualDeep(expected.specialization_digests.unsafeRawItemsForView(), store.specialization_digests.unsafeRawItemsForView());
-        try std.testing.expectEqualDeep(expected.containment_cache.unsafeRawItemsForView(), store.containment_cache.unsafeRawItemsForView());
+        try std.testing.expectEqualDeep(expected.type_cache.unsafeRawItemsForView(), store.type_cache.unsafeRawItemsForView());
         try std.testing.expectEqual(expected.recursive_digests.unfoldings.count(), store.recursive_digests.unfoldings.count());
         var unfoldings = expected.recursive_digests.unfoldings.iterator();
         while (unfoldings.next()) |entry| {
@@ -6581,7 +6497,6 @@ test "monotype read sharing preparation retries recursive digest publication aft
             try std.testing.expectEqual(borrowed.typeDigest(&name_store, root), borrowed.typeDigest(&name_store, unfolded));
             try std.testing.expectEqual(borrowed.equalityDigest(&name_store, root), borrowed.equalityDigest(&name_store, unfolded));
             try std.testing.expectEqual(borrowed.specializationDigest(&name_store, root), borrowed.specializationDigest(&name_store, unfolded));
-            try std.testing.expect(!try borrowed.containsIteratorInterface(unfolded));
         }
         if (completed) break;
     }
@@ -6598,21 +6513,21 @@ test "monotype digest byte fixtures preserve scalar and recursive encodings" {
     const scalar = try store.add(.{ .primitive = .i64 });
     const tree = try store.reserveSlot();
     const list = try store.add(.{ .list = tree });
-    const record = try store.add(.{ .record = try store.addFields(&.{.{ .name = field, .ty = list, .default = null }}) });
+    const record = try store.add(.{ .record = try store.addFields(&.{.{ .name = field, .ty = list, .default = .none }}) });
     store.fillReservedSlot(tree, .{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(17)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module, .type_name = type_name },
         .kind = .nominal,
         .args = try store.addSpan(&.{scalar}),
-        .backing = .{ .ty = record, .use = .inspectable },
+        .backing = .some(.{ .ty = record, .use = .inspectable }),
     } });
     const function = try store.add(.{ .func = .{ .args = try store.addSpan(&.{ tree, scalar, list }), .ret = record } });
-    // Digests of the current encoding, which names a named type's checked
-    // occurrence by its id and the module whose type store the id indexes.
+    // Digests of the current encoding, which identifies a named type by its
+    // declaration and arguments.
     const expected = [_][]const u8{
-        "51f21375a3e6bfea7625324f0b95e42a3b47bf54b331bb7da4e3e7a3619a3cfa",
-        "3aa55077e7dcae806b1a7a706f7cb039b6220adab61952fa683bd2c8d10768b1",
-        "25d4e8a313f03981552dd326d3df189e1608c38707294112b80ea02234781776",
+        "dee7e2a2b5644b8dba9ec2db0cb6a9190d3cdb243b201ac23dddfe2c02acf895",
+        "19e6a24c9ba0cbd05f6eba9b20ee02e19f82cfb7101ef0da249803907ebed77e",
+        "9ac845635e5db9d21a3b4a1838db5eb37fb780afa4eeeb97fe4da5cc9cf821f9",
     };
     for ([_]Store.NamedDigestMode{ .full, .identity_only, .equality }, expected) |mode, hex| {
         const digest = try store.computeDigest(&name_store, function, mode, null);

@@ -57,6 +57,7 @@ pub const ReportedError =
     std.process.SpawnError ||
     error{
         ArchiveWriteFailed,
+        ImportLibraryWriteFailed,
         BrokenDocLinks,
         BuiltinsExtractionFailed,
         CheckFailed,
@@ -239,9 +240,9 @@ pub const CliProblem = union(enum) {
     /// memory instead of trapping.
     wasm_maximum_memory_too_large: struct {
         target: []const u8,
-        maximum_memory: usize,
-        limit: usize,
-        stack_size: usize,
+        maximum_memory: u64,
+        limit: u64,
+        stack_size: u64,
     },
 
     /// The requested optimization level is not implemented for this command
@@ -828,6 +829,7 @@ fn createFileWriteFailedReport(allocator: Allocator, info: anytype) Allocator.Er
         error.AntivirusInterference,
         error.ApiLevelQueryFailed,
         error.ArchiveWriteFailed,
+        error.ImportLibraryWriteFailed,
         error.BadPathName,
         error.BrokenDocLinks,
         error.BrokenPipe,
@@ -1401,6 +1403,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
         error.AntivirusInterference,
         error.ApiLevelQueryFailed,
         error.ArchiveWriteFailed,
+        error.ImportLibraryWriteFailed,
         error.BadPathName,
         error.BrokenDocLinks,
         error.BrokenPipe,
@@ -1919,8 +1922,8 @@ test "invalid_flag_value suggests the closest valid value" {
 
 test "invalid_flag_value names the one other value of a two-value flag" {
     const choices = [_]cli_args.Choice{
-        .{ .name = "yes", .description = "lambda-set specialization (default)" },
-        .{ .name = "no", .description = "experimental boxy lowering" },
+        .{ .name = "yes", .description = "lambda-set specialization (the --opt=speed default)" },
+        .{ .name = "no", .description = "boxy lowering (the default otherwise)" },
     };
     const rendered = try renderPlainForTest(.{
         .invalid_arguments = .{

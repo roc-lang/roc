@@ -28,7 +28,7 @@ fn expectCallBuiltRecordListSetHasNoRetain(
     defer stack.deinit(allocator);
     for (0..store.procSpecCount()) |proc_index| {
         const proc_id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(proc_index))));
-        if (store.getProcSpecImmediate(proc_id).body != null) try stack.append(allocator, .{ .proc = proc_id });
+        if (store.getProcSpecImmediate(proc_id).body != .none) try stack.append(allocator, .{ .proc = proc_id });
     }
 
     var saw_root = false;
@@ -40,7 +40,7 @@ fn expectCallBuiltRecordListSetHasNoRetain(
             if (seen_procs[index]) continue;
             seen_procs[index] = true;
             saw_root = true;
-            if (store.getProcSpecImmediate(proc_id).body) |body| {
+            if (store.getProcSpecImmediate(proc_id).body.get()) |body| {
                 try stack.append(allocator, .{ .stmt = body });
             }
         },
@@ -153,5 +153,5 @@ test "issue 10848: a helper-built record does not retain List.set's list" {
         \\    echo!(read($s).to_str())
         \\    Ok({})
         \\}
-    , .{ .inline_mode = .wrappers, .proc_debug_names = true }, expectCallBuiltRecordListSetHasNoRetain);
+    , .{ .inline_mode = .wrappers }, expectCallBuiltRecordListSetHasNoRetain);
 }

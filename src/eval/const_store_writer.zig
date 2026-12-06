@@ -1,4 +1,10 @@
-//! Store LIR interpreter results as checked constants.
+//! Store compile-time values as checked constants: an evaluator's results,
+//! read from the memory its program left them in, and value-form roots,
+//! built in memory from their checked expressions and from the stored values
+//! of the constants those read (design.md "Value-Form Roots"). A value that
+//! is data alone is stored as its image (design.md "Stored Images"); a value
+//! holding a function is stored as nodes by one plan-directed walk, each of
+//! its parts that holds no function as an image of its own.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +18,8 @@ const lir = @import("lir");
 
 const Interpreter = @import("interpreter.zig").Interpreter;
 const Value = @import("value.zig").Value;
+const NativeRootExport = @import("native_root_export.zig");
+const frozen_graph = @import("frozen_graph.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -22,10 +30,38 @@ const const_store = check.ConstStore;
 const LirProgram = lir.Program;
 const RocList = builtins.list.RocList;
 const RocStr = builtins.str.RocStr;
+const CIR = can.CIR;
+const exact_numeral = checked.exact_numeral;
+
+/// A part of a value-form root: a checked expression in value form, or the
+/// stored value of a constant such an expression reads.
+pub const Part = union(enum) {
+    checked: CIR.Expr.Idx,
+    stored: StoredPart,
+};
+
+/// The stored value of a constant, in the store of the constant's module,
+/// which may be the store being written.
+pub const StoredPart = struct {
+    store: *const const_store.ConstStore,
+    node: checked.ConstNodeId,
+};
+
+/// What storing parts from checked expressions reads: the module's checked
+/// bodies the expressions belong to, and the schema whose plans and layouts
+/// the writer stores them by.
+pub const CheckedValues = struct {
+    bodies: checked.CheckedBodies,
+    schema: *const lir.CheckedPipeline.BoxyValueSchema,
+};
 
 const RuntimeValueAddress = struct {
     ptr: usize,
     len: usize,
+    /// A list's or string's evaluated capacity, which its stored node records. Two views
+    /// of one allocation with the same length can differ in it: a seamless
+    /// slice has none beyond its window.
+    capacity: u64,
     plan: u32,
     layout: u32,
     storage: LirProgram.CaptureSlotStorage,
@@ -33,7 +69,8 @@ const RuntimeValueAddress = struct {
 
 /// Runtime erased-callable identity decoded into the LIR proc and capture data.
 pub const ErasedCallableResolution = struct {
-    proc: lir.LIR.LirProcSpecId,
+    proc: lir.LIR.LirProcSpecId = undefined,
+    external: ?struct { owner: [32]u8, identity: lir.LIR.ProcIdentity } = null,
     capture_ptr: [*]u8,
 };
 
@@ -43,7 +80,8 @@ pub const BoxyFunctions = struct {
     retained: *lir.CheckedPipeline.BoxyStoredFunctions,
     /// The program's result, which reading a value extends.
     result: *LirProgram.Result,
-    composition: *@import("boxy_runtime").compiled.InProcessState,
+    /// The module whose constants the writer stores into.
+    store_module: checked.ModuleId,
 };
 
 /// Resolves erased-callable runtime data for the active evaluator.
@@ -57,11 +95,6 @@ const TagBase = struct {
     layout_idx: layout.Idx,
 };
 
-const StrBacking = struct {
-    data: const_store.ConstBlobDataId,
-    len: usize,
-};
-
 /// Stores interpreted compile-time roots into a checked ConstStore.
 pub const Writer = struct {
     allocator: Allocator,
@@ -70,21 +103,39 @@ pub const Writer = struct {
     /// stores values only (`storeLiteral`).
     names: ?*check.CanonicalNames.CanonicalNameStore,
     program: *const LirProgram.Result,
+    /// The program's stored types and their names this writer has copied
+    /// into the store, each once (`storeType`).
+    type_translation: const_store.ConstTypeStore.Translation,
     stored_values: std.AutoHashMap(RuntimeValueAddress, checked.ConstNodeId),
-    visited_str_values: std.AutoHashMap(RuntimeValueAddress, void),
-    str_backings: std.AutoHashMap(usize, StrBacking),
+    /// Set for a writer that stores value-form roots from their checked
+    /// expressions.
+    checked: ?CheckedValues = null,
+    /// The module a writer of value-form roots stores into, whose roots a
+    /// value-form root may read from the store being written.
+    checked_module: ?*const checked.CheckedModuleArtifact = null,
+    /// Whether the value-form root being stored reads other constants
+    /// (`CompileTimeRoot.reads_constants`); a root that reads none has no
+    /// part that is a lookup.
+    checked_reads_constants: bool = false,
+    /// Scratch for a checked string's bytes.
+    checked_text: std.ArrayList(u8) = .empty,
+    /// Scratch for a checked record's field values in plan order.
+    checked_components: std.ArrayList(CIR.Expr.Idx) = .empty,
     erased_callable_resolver: ErasedCallableResolver,
     boxy_functions: ?BoxyFunctions = null,
-    product_plans: std.AutoHashMap(ProductPlanKey, ?lir.PackedData.Plan),
-    product_eligibility: collections.DenseMap(LirProgram.ConstPlanId, bool),
     /// Composites being stored, innermost last, and the shared stacks their
     /// component requests, nodes and capture types occupy runs of.
     store_frames: std.ArrayList(StoreFrame) = .empty,
     store_requests: std.ArrayList(ValueRequest) = .empty,
     store_nodes: std.ArrayList(checked.ConstNodeId) = .empty,
     store_capture_types: std.ArrayList(const_store.ConstTypeId) = .empty,
-
-    const ProductPlanKey = struct { plan: LirProgram.ConstPlanId, layout_idx: layout.Idx };
+    /// Content digests of the program's layouts, for the images it stores.
+    layout_digests: ?layout.Digests = null,
+    /// The function representation each plan can hold, if any
+    /// (`planFunctions`).
+    plan_functions: collections.DenseMap(LirProgram.ConstPlanId, ?base.SpecializationStrategy),
+    /// Scratch for the parts `valueHoldsFunction` has still to look at.
+    function_scan: std.ArrayList(ValueRequest) = .empty,
 
     pub fn init(
         allocator: Allocator,
@@ -106,13 +157,20 @@ pub const Writer = struct {
             .store = store,
             .names = names,
             .program = program,
+            .type_translation = .init(allocator),
             .stored_values = std.AutoHashMap(RuntimeValueAddress, checked.ConstNodeId).init(allocator),
-            .visited_str_values = std.AutoHashMap(RuntimeValueAddress, void).init(allocator),
-            .str_backings = std.AutoHashMap(usize, StrBacking).init(allocator),
             .erased_callable_resolver = .{},
-            .product_plans = std.AutoHashMap(ProductPlanKey, ?lir.PackedData.Plan).init(allocator),
-            .product_eligibility = collections.DenseMap(LirProgram.ConstPlanId, bool).init(allocator),
+            .plan_functions = collections.DenseMap(LirProgram.ConstPlanId, ?base.SpecializationStrategy).init(allocator),
         };
+    }
+
+    /// A writer storing value-form roots of `module` from their checked
+    /// expressions, by `values.schema`'s plans, layouts and stored types.
+    pub fn initChecked(allocator: Allocator, module: *checked.CheckedModuleArtifact, values: CheckedValues) Writer {
+        var writer = init(allocator, module, values.schema.result());
+        writer.checked = values;
+        writer.checked_module = module;
+        return writer;
     }
 
     pub fn setErasedCallableResolver(self: *Writer, resolver: ErasedCallableResolver) void {
@@ -125,9 +183,9 @@ pub const Writer = struct {
         self.boxy_functions = functions;
     }
 
-    /// Whether a value of plan `id` holds a function value a `.boxy`
-    /// compile-time program stores anywhere.
-    pub fn planHoldsBoxyFunction(self: *Writer, id: LirProgram.ConstPlanId) Allocator.Error!bool {
+    /// The producer representation of functions in this plan, including
+    /// nested aggregates. One program's plans use one callable representation.
+    pub fn planFunctionStrategy(self: *Writer, id: LirProgram.ConstPlanId) Allocator.Error!?base.SpecializationStrategy {
         var seen = collections.DenseMap(LirProgram.ConstPlanId, void).init(self.allocator);
         defer seen.deinit();
         var pending = std.ArrayList(LirProgram.ConstPlanId).empty;
@@ -136,43 +194,50 @@ pub const Writer = struct {
         while (pending.pop()) |plan_id| {
             if (seen.contains(plan_id)) continue;
             try seen.put(plan_id, {});
-            switch (self.constPlan(plan_id)) {
-                .boxy_fn => return true,
-                .pending, .layout_only, .zst, .scalar, .str, .fn_value, .erased_fn => {},
+            switch (self.constPlan(plan_id).*) {
+                .boxy_fn => return .boxy,
+                .fn_value, .erased_fn => return .lss,
+                .pending, .layout_only, .zst, .scalar, .str => {},
                 .list, .box => |child| try pending.append(self.allocator, child),
                 .tuple, .record => |children| try pending.appendSlice(self.allocator, children),
                 .tag_union => |variants| for (variants) |variant| try pending.appendSlice(self.allocator, variant.payloads),
                 .named => |named| try pending.append(self.allocator, named.backing),
             }
         }
-        return false;
+        return null;
     }
 
     fn pushBoxyFn(self: *Writer, node: checked.ConstNodeId, value: Value) Error!void {
         const functions = self.boxy_functions orelse writerInvariant("a function value reached a program that stores none");
         const data_ptr = self.readErasedCallablePointer(value);
         const resolved = try self.erased_callable_resolver.resolve(self.erased_callable_resolver.context, data_ptr);
-        const described = try functions.retained.describe(self.allocator, functions.result, resolved.proc, resolved.capture_ptr, functions.composition);
+        const described = if (resolved.external) |external|
+            try functions.retained.describeImported(self.allocator, functions.result, functions.store_module, external.owner, external.identity, resolved.capture_ptr)
+        else
+            try functions.retained.describe(self.allocator, functions.result, functions.store_module, resolved.proc, resolved.capture_ptr);
+        // The frame owns the recipe only after pushStoreFrame succeeds.
+        errdefer self.allocator.free(described.recipe);
         defer self.allocator.free(described.captures);
         const requests_start = self.store_requests.items.len;
         for (described.captures) |capture| {
-            try self.store_requests.append(self.allocator, .{ .plan = capture.plan, .layout_idx = capture.layout_idx, .value = .{ .ptr = capture.ptr } });
+            try self.store_requests.append(self.allocator, .{ .plan = capture.plan, .layout_idx = capture.layout_idx, .ty = .{ .boxy = capture.ty }, .value = .{ .ptr = capture.ptr } });
         }
         try self.pushStoreFrame(.{ .boxy_fn = .{ .node = node, .recipe = described.recipe } }, requests_start, &.{});
     }
 
     pub fn deinit(self: *Writer) void {
+        self.clearStoreStacks();
         self.store_capture_types.deinit(self.allocator);
         self.store_nodes.deinit(self.allocator);
         self.store_requests.deinit(self.allocator);
         self.store_frames.deinit(self.allocator);
-        var plans = self.product_plans.valueIterator();
-        while (plans.next()) |plan| if (plan.*) |*present| present.deinit();
-        self.product_plans.deinit();
-        self.product_eligibility.deinit();
-        self.str_backings.deinit();
-        self.visited_str_values.deinit();
+        self.plan_functions.deinit();
+        self.function_scan.deinit(self.allocator);
+        self.checked_text.deinit(self.allocator);
+        self.checked_components.deinit(self.allocator);
         self.stored_values.deinit();
+        self.type_translation.deinit();
+        if (self.layout_digests) |*digests| digests.deinit();
     }
 
     pub fn storeRoot(
@@ -184,17 +249,19 @@ pub const Writer = struct {
         // evaluated root. The interpreter drops each root after storage, so
         // later roots may reuse those addresses for unrelated values.
         self.stored_values.clearRetainingCapacity();
-        self.visited_str_values.clearRetainingCapacity();
-        self.str_backings.clearRetainingCapacity();
 
-        const plan = self.constPlan(root.plan);
-        try self.collectStrBackings(root.plan, root.ret_layout, value);
+        const plan = self.constPlan(root.plan).*;
         return switch (root.request.kind) {
-            .compile_time_constant, .repl_expr => .{ .const_node = try self.storeValue(root.plan, root.ret_layout, value) },
+            // A value whose plan can hold no function is data alone, which
+            // the store holds as its image (design.md "Stored Images").
+            .compile_time_constant, .repl_expr => if (try self.planFunctionStrategy(root.plan) == null)
+                .{ .const_node = try self.storeImage(root, try self.storeRootType(root), value) }
+            else
+                .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = root.ret_type }, value) },
             .compile_time_callable => switch (plan) {
                 .fn_value => |set| .{ .fn_value = try self.storeFnValue(set, root.ret_layout, value) },
                 .erased_fn => |set| .{ .fn_value = try self.storeErasedFn(set, value) },
-                .boxy_fn => .{ .const_node = try self.storeValue(root.plan, root.ret_layout, value) },
+                .boxy_fn => .{ .const_node = try self.storeValue(root.plan, root.ret_layout, .{ .stored = root.ret_type }, value) },
                 .pending,
                 .layout_only,
                 .zst,
@@ -218,18 +285,66 @@ pub const Writer = struct {
         };
     }
 
-    /// Store a literal root's value: one value graph, no stored type.
-    pub fn storeLiteral(
+    /// Store root `root`'s value `value`, whose type is `root_type` in the
+    /// store, as an image, the value of a new node. The image is at the
+    /// layout of `root_type`: the root's stored shape where its type is
+    /// stored at narrower rows than it was evaluated at.
+    fn storeImage(self: *Writer, root: LirProgram.ConstRootPlan, root_type: const_store.ConstTypeId, value: Value) Error!checked.ConstNodeId {
+        var graph = NativeRootExport.ImageGraph{ .allocator = self.allocator, .program = self.program };
+        defer graph.deinit();
+        const image = if (root.stored) |stored|
+            try NativeRootExport.imageRootAt(&graph, root.shape(), stored, value)
+        else
+            try NativeRootExport.imageRoot(&graph, root.shape(), value);
+        const image_layout = if (root.stored) |stored| stored.ret_layout else root.ret_layout;
+        return try self.store.appendImage(.{
+            .bytes = image.bytes,
+            .pointers = image.pointers,
+            .alignment = image.alignment,
+            .root_size = @intCast(graph.size(image_layout)),
+            .root_type = root_type,
+            .layout_digest = try self.layoutDigest(image_layout),
+            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
+        });
+    }
+
+    /// The content digest of the program's layout `idx`.
+    fn layoutDigest(self: *Writer, idx: layout.Idx) Allocator.Error![32]u8 {
+        if (self.layout_digests == null) self.layout_digests = layout.Digests.init(self.allocator, &self.program.layouts);
+        return self.layout_digests.?.get(idx);
+    }
+
+    /// Store a value-form root from its checked expression `expr`, by the
+    /// plan and layout of its result (`BoxyValueSchema.root`), and from the
+    /// stored values of the constants it reads when `reads_constants`, as
+    /// the image of type `root_type` an evaluation of the expression would
+    /// store (`ValueFormImage`). A value-form root is data alone.
+    pub fn storeCheckedRoot(
         self: *Writer,
         plan: LirProgram.ConstPlanId,
         ret_layout: layout.Idx,
-        value: Value,
+        root_type: const_store.ConstTypeId,
+        expr: CIR.Expr.Idx,
+        reads_constants: bool,
     ) Error!checked.ConstNodeId {
-        self.stored_values.clearRetainingCapacity();
-        self.visited_str_values.clearRetainingCapacity();
-        self.str_backings.clearRetainingCapacity();
-        try self.collectStrBackings(plan, ret_layout, value);
-        return self.storeValue(plan, ret_layout, value);
+        // A value-form value builds no function, whatever its type can
+        // hold (an empty list of functions, a tag of a union with a function
+        // payload), so it is data alone.
+        if (self.checked == null) writerInvariant("a writer of evaluated values stored a checked expression");
+        self.checked_reads_constants = reads_constants;
+        var image: ValueFormImage = .{ .writer = self, .graph = .{ .allocator = self.allocator, .program = self.program } };
+        defer image.deinit();
+        const result = try image.build(plan, ret_layout, expr);
+        return try self.store.appendImage(.{
+            .bytes = result.bytes,
+            .pointers = result.pointers,
+            .files = result.files,
+            .alignment = result.alignment,
+            .root_size = @intCast(image.graph.size(ret_layout)),
+            .root_type = root_type,
+            .layout_digest = try self.layoutDigest(ret_layout),
+            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
+        });
     }
 
     fn typeNames(self: *const Writer) *check.CanonicalNames.CanonicalNameStore {
@@ -242,45 +357,57 @@ pub const Writer = struct {
         self: *Writer,
         root: LirProgram.ConstRootPlan,
     ) Error!const_store.ConstTypeId {
+        return self.storeType(root.ret_type);
+    }
+
+    /// Preserve stored type `ty` of the writer's program in the module's
+    /// durable ConstStore type table. The table holds one copy of each of
+    /// the program's types this writer stores, however many roots, captures
+    /// and other stored types refer to it.
+    pub fn storeType(self: *Writer, ty: const_store.ConstTypeId) Error!const_store.ConstTypeId {
         return self.store.type_store.cloneTypeFromTranslated(
             &self.program.const_types,
             &self.program.const_type_names,
             self.typeNames(),
-            root.ret_type,
+            &self.type_translation,
+            ty,
         );
     }
 
-    /// Preserve the concrete type a literal root converted its literal at.
-    pub fn storeLiteralType(
-        self: *Writer,
-        root: LirProgram.LiteralRootPlan,
-    ) Error!const_store.ConstTypeId {
-        return self.store.type_store.cloneTypeFromTranslated(
-            &self.program.const_types,
-            &self.program.const_type_names,
-            self.typeNames(),
-            root.ret_type,
-        );
-    }
-
-    /// One value to store or scan.
+    /// One value to store or scan, of type `ty`.
     const ValueRequest = struct {
         plan: LirProgram.ConstPlanId,
         layout_idx: layout.Idx,
+        ty: PartType,
         value: Value,
         storage: LirProgram.CaptureSlotStorage = .value,
     };
 
+    /// The type of a value being stored: one of the program's stored types,
+    /// or, for a capture of a `.boxy` function value, the capture's type in
+    /// the `.boxy` program (`postcheck.Boxy.StoredFn.Capture.ty`), which a
+    /// polymorphic function's capture may hold variables of in the types of
+    /// the functions it holds.
+    const PartType = union(enum) {
+        stored: const_store.ConstTypeId,
+        boxy: BoxyTypeId,
+    };
+
+    const BoxyTypeId = lir.CheckedPipeline.BoxyStoredFunctions.PartTypeId;
+    const PartStep = lir.CheckedPipeline.BoxyStoredFunctions.PartStep;
+
     const StoreFinish = union(enum) {
-        list: checked.ConstNodeId,
+        list: struct { node: checked.ConstNodeId, capacity: u64 },
         box: checked.ConstNodeId,
         tuple: checked.ConstNodeId,
         record: checked.ConstNodeId,
-        nominal: struct { node: checked.ConstNodeId, named: @FieldType(LirProgram.ConstPlan, "named") },
+        /// The nominal's plan, by id: the plan table may grow while the
+        /// frame's components are stored.
+        nominal: struct { node: checked.ConstNodeId, plan: LirProgram.ConstPlanId },
         tag: struct { node: checked.ConstNodeId, name: []const u8 },
         /// A function value; `node` is null for a callable root, whose
         /// function id is the store's result.
-        fn_value: struct { node: ?checked.ConstNodeId, template: LirProgram.FnTemplate },
+        fn_value: struct { node: ?checked.ConstNodeId, template: *const LirProgram.FnTemplate },
         /// A `.boxy` function value; `recipe` is the writer's to free.
         boxy_fn: struct { node: checked.ConstNodeId, recipe: []const u8 },
     };
@@ -304,14 +431,22 @@ pub const Writer = struct {
         index: usize = 0,
     };
 
+    // A frame is pushed and finished for every stored composite node, so it
+    // names a function's template and a nominal's plan rather than copying
+    // them.
+    comptime {
+        if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoreFrame) == 88);
+    }
+
     fn storeValue(
         self: *Writer,
         plan_id: LirProgram.ConstPlanId,
         layout_idx: layout.Idx,
+        ty: PartType,
         value: Value,
     ) Error!checked.ConstNodeId {
         self.clearStoreStacks();
-        const node = try self.startStore(.{ .plan = plan_id, .layout_idx = layout_idx, .value = value });
+        const node = try self.startStore(.{ .plan = plan_id, .layout_idx = layout_idx, .ty = ty, .value = value });
         _ = try self.drainStore();
         return node;
     }
@@ -338,6 +473,12 @@ pub const Writer = struct {
     }
 
     fn clearStoreStacks(self: *Writer) void {
+        // A popped frame transfers its recipe to finishStore, which frees it
+        // even on failure. Only frames still pending belong to this stack.
+        for (self.store_frames.items) |frame| switch (frame.finish) {
+            .boxy_fn => |function| self.allocator.free(function.recipe),
+            .list, .box, .tuple, .record, .nominal, .tag, .fn_value => {},
+        };
         self.store_frames.clearRetainingCapacity();
         self.store_requests.clearRetainingCapacity();
         self.store_nodes.clearRetainingCapacity();
@@ -357,7 +498,7 @@ pub const Writer = struct {
                 frame.index += 1;
                 const request = self.store_requests.items[frame.requests_start + index];
                 if (frame.slots.len > 0) {
-                    const ty = try self.cloneCaptureType(frame.slots[index].ty);
+                    const ty = try self.storeType(frame.slots[index].ty);
                     self.store_capture_types.items[frame.capture_types_start + index] = ty;
                 }
                 const node = try self.startStore(request);
@@ -375,6 +516,8 @@ pub const Writer = struct {
 
     /// Reserves the request's node, fills it when the value has no
     /// components, and pushes the frame that stores its components otherwise.
+    /// A part already stored for the root (the same runtime allocation) is
+    /// that node.
     fn startStore(self: *Writer, request: ValueRequest) Error!checked.ConstNodeId {
         if (self.memoAddress(request.plan, request.layout_idx, request.value, request.storage)) |address| {
             if (self.stored_values.get(address)) |existing| return existing;
@@ -393,60 +536,205 @@ pub const Writer = struct {
         node: checked.ConstNodeId,
         request: ValueRequest,
     ) Error!void {
-        var layout_idx = request.layout_idx;
-        var value = request.value;
-        switch (request.storage) {
-            .value => {},
-            .recursive_box => {
-                const boxed = self.program.layouts.getLayout(layout_idx);
-                if (boxed.tag != .box) writerInvariant("recursive capture slot did not use box storage");
-                const payload = self.readBoxDataPointer(value) orelse
-                    writerInvariant("recursive capture slot had null payload pointer");
-                layout_idx = boxed.getIdx();
-                value = .{ .ptr = payload };
-            },
-        }
+        const located = self.locate(request);
+        const layout_idx = located.layout_idx;
+        const part = located.value;
+        // A part holding no function is data alone, which the store holds as
+        // its image (design.md "Stored Images"), when its layout is a
+        // function of its type alone: its plan holds no function, or holds
+        // `.boxy` functions, which every layout holds as erased callables
+        // (an `.lss` function's layout is its lambda set's, which its type
+        // does not decide), and its type is closed (a part of a `.boxy`
+        // capture of a polymorphic function may hold a variable in its
+        // functions' types).
+        const functions = try self.planFunctions(request.plan);
+        const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsClosed(request.ty);
+        if (imaged) return self.fillPartImage(node, request.plan, layout_idx, request.ty, part);
         const requests_start = self.store_requests.items.len;
         const children = &self.store_requests;
-        const finish: StoreFinish = switch (self.constPlan(request.plan)) {
+        const finish: StoreFinish = switch (self.constPlan(request.plan).*) {
             .pending => writerInvariant("pending const plan reached ConstStore writer"),
             .layout_only => writerInvariant("layout-only const plan reached ConstStore writer"),
-            .zst => return self.store.fill(node, .zst),
-            .scalar => return self.store.fill(node, .{ .scalar = self.storeScalar(layout_idx, value) }),
-            .str => return self.store.fill(node, try self.storeStr(value)),
+            .zst, .scalar, .str => writerInvariant("a value holding no function reached the node writer"),
             .list => |elem_plan| blk: {
-                if (try self.storeListLeaf(node, elem_plan, layout_idx, value)) return;
-                try self.appendListRequests(children, elem_plan, layout_idx, value);
-                break :blk .{ .list = node };
+                try self.appendListRequests(children, elem_plan, layout_idx, part, request.ty);
+                break :blk .{ .list = .{ .node = node, .capacity = listCapacity(part) } };
             },
             .box => |elem_plan| blk: {
-                try self.appendBoxRequest(children, elem_plan, layout_idx, value);
+                try self.appendBoxRequest(children, elem_plan, layout_idx, part, request.ty);
                 break :blk .{ .box = node };
             },
             .tuple => |items| blk: {
-                try self.appendStructRequests(children, items, layout_idx, value);
+                try self.appendStructRequests(children, items, layout_idx, part, request.ty);
                 break :blk .{ .tuple = node };
             },
             .record => |fields| blk: {
-                try self.appendStructRequests(children, fields, layout_idx, value);
+                try self.appendStructRequests(children, fields, layout_idx, part, request.ty);
                 break :blk .{ .record = node };
             },
             .tag_union => |variants| blk: {
-                const tag_base = self.resolveTagBase(layout_idx, value);
+                const tag_base = self.resolveTagBase(layout_idx, part);
                 const selected = self.selectTagVariant(variants, tag_base.layout_idx, tag_base.value);
                 const payload_layout = self.tagPayloadLayout(tag_base.layout_idx, selected.discriminant);
-                try self.appendTagPayloadRequests(children, selected.payloads, payload_layout, tag_base.value);
+                try self.appendTagPayloadRequests(children, selected.payloads, payload_layout, tag_base.value, request.ty, selected.discriminant);
                 break :blk .{ .tag = .{ .node = node, .name = selected.name } };
             },
             .named => |named| blk: {
-                try children.append(self.allocator, .{ .plan = named.backing, .layout_idx = layout_idx, .value = value });
-                break :blk .{ .nominal = .{ .node = node, .named = named } };
+                try children.append(self.allocator, .{ .plan = named.backing, .layout_idx = layout_idx, .ty = try self.partTypeOf(request.ty, .nominal_backing), .value = part });
+                break :blk .{ .nominal = .{ .node = node, .plan = request.plan } };
             },
-            .fn_value => |set| return self.pushFnValue(node, set, layout_idx, value),
-            .erased_fn => |set| return self.pushErasedFn(node, set, value),
-            .boxy_fn => return self.pushBoxyFn(node, value),
+            .fn_value => |set| return self.pushFnValue(node, set, layout_idx, part),
+            .erased_fn => |set| return self.pushErasedFn(node, set, part),
+            .boxy_fn => return self.pushBoxyFn(node, part),
         };
         try self.pushStoreFrame(finish, requests_start, &.{});
+    }
+
+    /// Where `request`'s value is: a recursive capture slot holds a box of
+    /// it.
+    fn locate(self: *Writer, request: ValueRequest) struct { layout_idx: layout.Idx, value: Value } {
+        switch (request.storage) {
+            .value => return .{ .layout_idx = request.layout_idx, .value = request.value },
+            .recursive_box => {
+                const boxed = self.program.layouts.getLayout(request.layout_idx);
+                if (boxed.tag != .box) writerInvariant("recursive capture slot did not use box storage");
+                const payload = self.readBoxDataPointer(request.value) orelse
+                    writerInvariant("recursive capture slot had null payload pointer");
+                return .{ .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } };
+            },
+        }
+    }
+
+    /// Store `value` of `plan` at `layout_idx`, of the program's stored type
+    /// `ty`, as the image node `node` holds.
+    fn fillPartImage(self: *Writer, node: checked.ConstNodeId, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, ty: PartType, value: Value) Error!void {
+        var graph = NativeRootExport.ImageGraph{ .allocator = self.allocator, .program = self.program };
+        defer graph.deinit();
+        const image = try NativeRootExport.imageRoot(&graph, .{ .ret_layout = layout_idx, .plan = plan }, value);
+        const root_type = try self.storeType(switch (ty) {
+            .stored => |stored| stored,
+            .boxy => |boxy| try self.boxyFunctions().retained.storedType(self.boxyFunctions().result, boxy),
+        });
+        try self.store.fillImage(node, .{
+            .bytes = image.bytes,
+            .pointers = image.pointers,
+            .alignment = image.alignment,
+            .root_size = @intCast(graph.size(layout_idx)),
+            .root_type = root_type,
+            .layout_digest = try self.layoutDigest(layout_idx),
+            .type_digest = try self.store.type_store.identityDigest(self.allocator, self.typeNames(), root_type),
+        });
+    }
+
+    /// The function representation plan `id` can hold, if any
+    /// (`planFunctionStrategy`), memoized per plan.
+    fn planFunctions(self: *Writer, id: LirProgram.ConstPlanId) Allocator.Error!?base.SpecializationStrategy {
+        if (self.plan_functions.get(id)) |known| return known;
+        const functions = try self.planFunctionStrategy(id);
+        try self.plan_functions.put(id, functions);
+        return functions;
+    }
+
+    /// Whether plan `id` can hold a function.
+    fn planHoldsFunction(self: *Writer, id: LirProgram.ConstPlanId) Allocator.Error!bool {
+        return try self.planFunctions(id) != null;
+    }
+
+    /// Whether the value `start` names holds a function value: the parts
+    /// its plan can hold one in are looked at, each once, until one does.
+    fn valueHoldsFunction(self: *Writer, start: ValueRequest) Error!bool {
+        if (!try self.planHoldsFunction(start.plan)) return false;
+        const pending = &self.function_scan;
+        pending.clearRetainingCapacity();
+        try pending.append(self.allocator, start);
+        while (pending.pop()) |request| {
+            if (!try self.planHoldsFunction(request.plan)) continue;
+            const located = self.locate(request);
+            switch (self.constPlan(request.plan).*) {
+                .pending => writerInvariant("pending const plan reached ConstStore writer"),
+                .layout_only => writerInvariant("layout-only const plan reached ConstStore writer"),
+                .zst, .scalar, .str => {},
+                .fn_value, .erased_fn, .boxy_fn => return true,
+                .list => |elem_plan| try self.appendListRequests(pending, elem_plan, located.layout_idx, located.value, request.ty),
+                .box => |elem_plan| try self.appendBoxRequest(pending, elem_plan, located.layout_idx, located.value, request.ty),
+                .tuple, .record => |items| try self.appendStructRequests(pending, items, located.layout_idx, located.value, request.ty),
+                .tag_union => |variants| {
+                    const tag_base = self.resolveTagBase(located.layout_idx, located.value);
+                    const selected = self.selectTagVariant(variants, tag_base.layout_idx, tag_base.value);
+                    const payload_layout = self.tagPayloadLayout(tag_base.layout_idx, selected.discriminant);
+                    try self.appendTagPayloadRequests(pending, selected.payloads, payload_layout, tag_base.value, request.ty, selected.discriminant);
+                },
+                .named => |named| try pending.append(self.allocator, .{ .plan = named.backing, .layout_idx = located.layout_idx, .ty = try self.partTypeOf(request.ty, .nominal_backing), .value = located.value }),
+            }
+        }
+        return false;
+    }
+
+    fn boxyFunctions(self: *const Writer) BoxyFunctions {
+        return self.boxy_functions orelse writerInvariant("a `.boxy` capture reached a program that stores no function value");
+    }
+
+    /// Whether a part of type `ty` can be stored at its type: every stored
+    /// type is closed, and a `.boxy` capture's part is when its type holds
+    /// no variable.
+    fn partTypeIsClosed(self: *const Writer, ty: PartType) bool {
+        return switch (ty) {
+            .stored => true,
+            .boxy => |boxy| self.boxyFunctions().retained.typeIsClosed(self.boxyFunctions().result, boxy),
+        };
+    }
+
+    /// The type of the part `step` reaches of a value of type `ty`, as the
+    /// value's plan reaches the part's plan.
+    fn partTypeOf(self: *const Writer, ty: PartType, step: PartStep) Allocator.Error!PartType {
+        return switch (ty) {
+            .stored => |stored| .{ .stored = self.storedPartType(stored, step) },
+            .boxy => |boxy| .{ .boxy = try self.boxyFunctions().retained.partType(self.boxyFunctions().result, boxy, step) },
+        };
+    }
+
+    /// `partTypeOf` for one of the program's stored types.
+    fn storedPartType(self: *const Writer, ty: const_store.ConstTypeId, step: PartStep) const_store.ConstTypeId {
+        const types = &self.program.const_types;
+        if (step == .nominal_backing) {
+            var current = ty;
+            while (true) switch (types.get(current)) {
+                .named => |named| {
+                    const backing = (named.backing.get() orelse writerInvariant("a stored named type has no backing")).ty;
+                    if (named.kind != .alias) return backing;
+                    current = backing;
+                },
+                .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst => writerInvariant("a nominal plan's value has a type that is not named"),
+            };
+        }
+        // A plan other than a nominal's has its type's structure.
+        var structural = ty;
+        while (true) switch (types.get(structural)) {
+            .named => |named| structural = (named.backing.get() orelse writerInvariant("a stored named type has no backing")).ty,
+            .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst => break,
+        };
+        const content = types.get(structural);
+        return switch (step) {
+            .nominal_backing => unreachable, // handled above
+            .list_item => switch (content) {
+                .list => |item| item,
+                .primitive, .named, .record, .tuple, .tag_union, .box, .func, .erased, .zst => writerInvariant("a list plan's value has a type that is not a list"),
+            },
+            .box_payload => switch (content) {
+                .box => |payload| payload,
+                .primitive, .named, .record, .tuple, .tag_union, .list, .func, .erased, .zst => writerInvariant("a box plan's value has a type that is not a box"),
+            },
+            .component => |index| switch (content) {
+                .tuple => |range| types.typeSpan(range)[index],
+                .record => |range| types.fieldSpan(range)[index].ty,
+                .primitive, .named, .tag_union, .list, .box, .func, .erased, .zst => writerInvariant("a product plan's value has a type that is not a product"),
+            },
+            // A plan's variants are its type's tags, in order.
+            .tag_payload => |payload| switch (content) {
+                .tag_union => |range| types.typeSpan(types.tagSpan(range)[payload.variant].payloads)[payload.index],
+                .primitive, .named, .record, .tuple, .list, .box, .func, .erased, .zst => writerInvariant("a tag union plan's value has a type that is not a tag union"),
+            },
+        };
     }
 
     /// Push the frame storing the requests appended to `store_requests`
@@ -463,14 +751,14 @@ pub const Writer = struct {
         try self.store_nodes.resize(self.allocator, nodes_start + requests_len);
         const capture_types_start = self.store_capture_types.items.len;
         try self.store_capture_types.resize(self.allocator, capture_types_start + slots.len);
-        self.store_frames.appendAssumeCapacity(.{
-            .finish = finish,
-            .requests_start = requests_start,
-            .requests_len = requests_len,
-            .nodes_start = nodes_start,
-            .slots = slots,
-            .capture_types_start = capture_types_start,
-        });
+        const frame = self.store_frames.addOneAssumeCapacity();
+        frame.finish = finish;
+        frame.requests_start = requests_start;
+        frame.requests_len = requests_len;
+        frame.nodes_start = nodes_start;
+        frame.slots = slots;
+        frame.capture_types_start = capture_types_start;
+        frame.index = 0;
     }
 
     fn pushFnValue(
@@ -480,12 +768,12 @@ pub const Writer = struct {
         layout_idx: layout.Idx,
         value: Value,
     ) Error!void {
-        const set = self.program.fn_sets.items[@backingInt(set_id)];
+        const set = &self.program.fn_sets.items[@backingInt(set_id)];
         const tag_base = self.resolveTagBase(layout_idx, value);
         const variant = self.selectFnVariant(set, tag_base.layout_idx, tag_base.value);
         const requests_start = self.store_requests.items.len;
         try self.appendCaptureRequests(&self.store_requests, variant.captures, variant.payload_layout, tag_base.value);
-        try self.pushStoreFrame(.{ .fn_value = .{ .node = node, .template = variant.template } }, requests_start, variant.captures);
+        try self.pushStoreFrame(.{ .fn_value = .{ .node = node, .template = &variant.template } }, requests_start, variant.captures);
     }
 
     fn pushErasedFn(
@@ -497,12 +785,12 @@ pub const Writer = struct {
         const entry = try self.resolveErasedEntry(set_id, value);
         const requests_start = self.store_requests.items.len;
         try self.appendCaptureRequests(&self.store_requests, entry.entry.captures, entry.entry.capture_layout, .{ .ptr = entry.capture_ptr });
-        const template = entry.entry.template orelse writerInvariant("erased callable entry has no ConstStore template");
+        const template = if (entry.entry.template) |*template| template else writerInvariant("erased callable entry has no ConstStore template");
         try self.pushStoreFrame(.{ .fn_value = .{ .node = node, .template = template } }, requests_start, entry.entry.captures);
     }
 
     const ResolvedErasedEntry = struct {
-        entry: LirProgram.ErasedFn,
+        entry: *const LirProgram.ErasedFn,
         capture_ptr: [*]u8,
     };
 
@@ -510,7 +798,7 @@ pub const Writer = struct {
         const set = self.program.erased_fns.items[@backingInt(set_id)];
         const data_ptr = self.readErasedCallablePointer(value);
         const resolved = try self.erased_callable_resolver.resolve(self.erased_callable_resolver.context, data_ptr);
-        for (set.entries) |entry| {
+        for (set.entries) |*entry| {
             if (entry.entry != resolved.proc) continue;
             return .{ .entry = entry, .capture_ptr = resolved.capture_ptr };
         }
@@ -523,12 +811,12 @@ pub const Writer = struct {
         const nodes = self.store_nodes.items[frame.nodes_start..][0..frame.requests_len];
         const capture_types = self.store_capture_types.items[frame.capture_types_start..][0..frame.slots.len];
         switch (frame.finish) {
-            .list => |node| self.store.fill(node, .{ .list = .{ .nodes = nodes } }),
+            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = .{ .nodes = nodes }, .capacity = list.capacity } }),
             .box => |node| self.store.fill(node, .{ .box = nodes[0] }),
             .tuple => |node| self.store.fill(node, .{ .tuple = nodes }),
             .record => |node| self.store.fill(node, .{ .record = nodes }),
             .nominal => |nominal| self.store.fill(nominal.node, .{ .nominal = .{
-                .named_type = nominal.named.named_type,
+                .named_type = self.constPlan(nominal.plan).named.named_type,
                 .backing = nodes[0],
             } }),
             .tag => |tag| {
@@ -554,11 +842,11 @@ pub const Writer = struct {
                     .fn_def = template.fn_def,
                     .source_fn_ty = template.source_fn_ty,
                     .source_fn_key = template.source_fn_key,
-                    .owner_fn_ty = if (template.owner_fn_ty) |owner_fn_ty| try self.cloneCaptureType(owner_fn_ty) else null,
+                    .owner_fn_ty = if (template.owner_fn_ty.get()) |owner_fn_ty| try self.storeType(owner_fn_ty) else null,
                     .captures = captures,
                     .evidence = template.evidence,
                     .evidence_frames = template.evidence_frames,
-                    .evidence_frame_head = template.evidence_frame_head,
+                    .evidence_frame_head = template.evidence_frame_head.get(),
                 });
                 if (fn_value.node) |node| {
                     self.store.fill(node, .{ .fn_value = fn_id });
@@ -570,35 +858,12 @@ pub const Writer = struct {
         return null;
     }
 
-    /// Stores a list whose elements need no nodes of their own (an empty,
-    /// packed-scalar, or packed-product list); false when its elements are
-    /// stored as nodes.
-    fn storeListLeaf(
-        self: *Writer,
-        target_node: checked.ConstNodeId,
-        elem_plan: LirProgram.ConstPlanId,
-        layout_idx: layout.Idx,
-        value: Value,
-    ) Error!bool {
-        const layout_value = self.program.layouts.getLayout(layout_idx);
-        if (layout_value.tag != .list and layout_value.tag != .list_of_zst) {
-            writerInvariant("list const plan had non-list layout");
-        }
+    /// The capacity the list at `value` was evaluated with, in items. A list
+    /// of zero-sized items holds no allocation and records its capacity as a
+    /// count alone.
+    fn listCapacity(value: Value) u64 {
         const roc_list: *const RocList = @ptrCast(@alignCast(value.ptr));
-        if (roc_list.len() == 0) {
-            self.store.fill(target_node, .{ .list = .{ .empty = roc_list.getCapacity() } });
-            return true;
-        }
-        if (self.planIsScalar(elem_plan)) {
-            try self.storePackedList(target_node, layout_value, roc_list);
-            return true;
-        }
-        const elem_layout = if (layout_value.tag == .list_of_zst) layout.Idx.zst else layout_value.getIdx();
-        if (try self.productPlan(elem_plan, elem_layout)) |plan| {
-            try self.storeProductList(target_node, plan, roc_list);
-            return true;
-        }
-        return false;
+        return roc_list.getCapacity();
     }
 
     fn appendListRequests(
@@ -607,19 +872,21 @@ pub const Writer = struct {
         elem_plan: LirProgram.ConstPlanId,
         layout_idx: layout.Idx,
         value: Value,
+        list_ty: PartType,
     ) Allocator.Error!void {
         const layout_value = self.program.layouts.getLayout(layout_idx);
         const roc_list: *const RocList = @ptrCast(@alignCast(value.ptr));
+        const item_ty = try self.partTypeOf(list_ty, .list_item);
         try out.ensureUnusedCapacity(self.allocator, roc_list.len());
         if (layout_value.tag == .list_of_zst) {
-            for (0..roc_list.len()) |_| out.appendAssumeCapacity(.{ .plan = elem_plan, .layout_idx = .zst, .value = Value.zst });
+            for (0..roc_list.len()) |_| out.appendAssumeCapacity(.{ .plan = elem_plan, .layout_idx = .zst, .ty = item_ty, .value = Value.zst });
             return;
         }
         const elem_layout = layout_value.getIdx();
         const elem_size: usize = self.program.layouts.layoutSize(self.program.layouts.getLayout(elem_layout));
         if (roc_list.bytes) |bytes| {
             for (0..roc_list.len()) |index| {
-                out.appendAssumeCapacity(.{ .plan = elem_plan, .layout_idx = elem_layout, .value = .{ .ptr = bytes + index * elem_size } });
+                out.appendAssumeCapacity(.{ .plan = elem_plan, .layout_idx = elem_layout, .ty = item_ty, .value = .{ .ptr = bytes + index * elem_size } });
             }
         } else if (roc_list.len() != 0) {
             writerInvariant("non-empty list had null element pointer");
@@ -632,18 +899,21 @@ pub const Writer = struct {
         elem_plan: LirProgram.ConstPlanId,
         layout_idx: layout.Idx,
         value: Value,
+        box_ty: PartType,
     ) Allocator.Error!void {
         const layout_value = self.program.layouts.getLayout(layout_idx);
+        const payload_ty = try self.partTypeOf(box_ty, .box_payload);
         try out.append(self.allocator, switch (layout_value.tag) {
             .hole => writerInvariant("a demand hole reached a compile-time value"),
             .dynamic => writerInvariant("a dynamic value reached a compile-time value"),
-            .box_of_zst => .{ .plan = elem_plan, .layout_idx = .zst, .value = Value.zst },
+            .box_of_zst => .{ .plan = elem_plan, .layout_idx = .zst, .ty = payload_ty, .value = Value.zst },
             .box => .{
                 .plan = elem_plan,
                 .layout_idx = layout_value.getIdx(),
+                .ty = payload_ty,
                 .value = .{ .ptr = self.readBoxDataPointer(value) orelse writerInvariant("boxed value had null payload pointer") },
             },
-            .erased_callable => .{ .plan = elem_plan, .layout_idx = layout_idx, .value = value },
+            .erased_callable => .{ .plan = elem_plan, .layout_idx = layout_idx, .ty = payload_ty, .value = value },
             .scalar,
             .list,
             .list_of_zst,
@@ -656,12 +926,15 @@ pub const Writer = struct {
         });
     }
 
+    /// The component requests of a tuple or record whose components' plans
+    /// are `plans`.
     fn appendStructRequests(
         self: *Writer,
         out: *std.ArrayList(ValueRequest),
         plans: []const LirProgram.ConstPlanId,
         struct_layout: layout.Idx,
         struct_value: Value,
+        struct_ty: PartType,
     ) Allocator.Error!void {
         if (plans.len == 0) return;
         var layout_idx = struct_layout;
@@ -675,14 +948,14 @@ pub const Writer = struct {
         }
         try out.ensureUnusedCapacity(self.allocator, plans.len);
         if (layout_value.tag == .zst or layout_value.tag == .box_of_zst) {
-            for (plans) |plan| out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = .zst, .value = Value.zst });
+            for (plans, 0..) |component, index| out.appendAssumeCapacity(.{ .plan = component, .layout_idx = .zst, .ty = try self.partTypeOf(struct_ty, .{ .component = @intCast(index) }), .value = Value.zst });
             return;
         }
         if (layout_value.tag != .struct_) writerInvariant("struct const plan had non-struct layout");
-        for (plans, 0..) |plan, index| {
+        for (plans, 0..) |component, index| {
             const field_layout = self.program.layouts.getStructFieldLayoutByOriginalIndex(layout_value.getStruct().idx, @intCast(index));
             const offset = self.program.layouts.getStructFieldOffsetByOriginalIndex(layout_value.getStruct().idx, @intCast(index));
-            out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = field_layout, .value = value.offset(offset) });
+            out.appendAssumeCapacity(.{ .plan = component, .layout_idx = field_layout, .ty = try self.partTypeOf(struct_ty, .{ .component = @intCast(index) }), .value = value.offset(offset) });
         }
     }
 
@@ -692,21 +965,24 @@ pub const Writer = struct {
         plans: []const LirProgram.ConstPlanId,
         payload_layout: layout.Idx,
         value: Value,
+        union_ty: PartType,
+        variant: u32,
     ) Allocator.Error!void {
         if (plans.len == 0) return;
         try out.ensureUnusedCapacity(self.allocator, plans.len);
         if (plans.len == 1) {
-            out.appendAssumeCapacity(.{ .plan = plans[0], .layout_idx = payload_layout, .value = value });
+            out.appendAssumeCapacity(.{ .plan = plans[0], .layout_idx = payload_layout, .ty = try self.partTypeOf(union_ty, .{ .tag_payload = .{ .variant = variant, .index = 0 } }), .value = value });
             return;
         }
         const layout_value = self.program.layouts.getLayout(payload_layout);
         if (layout_value.tag == .zst) {
-            for (plans) |plan| out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = .zst, .value = Value.zst });
+            for (plans, 0..) |plan, index| out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = .zst, .ty = try self.partTypeOf(union_ty, .{ .tag_payload = .{ .variant = variant, .index = @intCast(index) } }), .value = Value.zst });
         } else if (layout_value.tag == .struct_) {
             for (plans, 0..) |plan, index| {
+                const ty = try self.partTypeOf(union_ty, .{ .tag_payload = .{ .variant = variant, .index = @intCast(index) } });
                 const field_layout = self.program.layouts.getStructFieldLayoutByOriginalIndex(layout_value.getStruct().idx, @intCast(index));
                 const offset = self.program.layouts.getStructFieldOffsetByOriginalIndex(layout_value.getStruct().idx, @intCast(index));
-                out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = field_layout, .value = value.offset(offset) });
+                out.appendAssumeCapacity(.{ .plan = plan, .layout_idx = field_layout, .ty = ty, .value = value.offset(offset) });
             }
         } else {
             writerInvariant("multi-payload tag did not use a struct payload layout");
@@ -724,391 +1000,188 @@ pub const Writer = struct {
         try out.ensureUnusedCapacity(self.allocator, slots.len);
         const layout_value = self.program.layouts.getLayout(payload_layout);
         if (layout_value.tag == .zst) {
-            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .value = Value.zst, .storage = slot.storage });
+            for (slots) |slot| out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = .zst, .ty = .{ .stored = slot.ty }, .value = Value.zst, .storage = slot.storage });
         } else if (layout_value.tag == .struct_) {
             for (slots) |slot| {
                 const field_layout = self.program.layouts.getStructFieldLayoutByOriginalIndex(layout_value.getStruct().idx, slot.slot);
                 const offset = self.program.layouts.getStructFieldOffsetByOriginalIndex(layout_value.getStruct().idx, slot.slot);
-                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .value = payload_value.offset(offset), .storage = slot.storage });
+                out.appendAssumeCapacity(.{ .plan = slot.plan, .layout_idx = field_layout, .ty = .{ .stored = slot.ty }, .value = payload_value.offset(offset), .storage = slot.storage });
             }
         } else if (slots.len == 1) {
-            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .value = payload_value, .storage = slots[0].storage });
+            out.appendAssumeCapacity(.{ .plan = slots[0].plan, .layout_idx = payload_layout, .ty = .{ .stored = slots[0].ty }, .value = payload_value, .storage = slots[0].storage });
         } else {
             writerInvariant("multi-capture function did not use a struct capture layout");
         }
     }
 
-    fn storeScalar(self: *Writer, layout_idx: layout.Idx, value: Value) checked.ConstScalar {
+    fn strCapacity(roc_str: *const RocStr) u64 {
+        if (roc_str.isSmallStr()) return roc_str.len();
+        return roc_str.getCapacity();
+    }
+
+    fn checkedValues(self: *const Writer) *const CheckedValues {
+        if (self.checked) |*values| return values;
+        writerInvariant("a writer of evaluated values read a checked expression");
+    }
+
+    /// A value-form numeral's value at the number type of `layout_idx`, as
+    /// the evaluator's memory holds it (`exact_numeral.encodeBits`, which the
+    /// lowering's numerals are built from).
+    fn checkedScalarBytes(self: *Writer, layout_idx: layout.Idx, expr: CIR.Expr.Idx) Allocator.Error![16]u8 {
+        return self.checkedNumeralBytes(self.numeralTarget(layout_idx), expr);
+    }
+
+    /// The number type a value-form numeral at `layout_idx` is encoded at.
+    fn numeralTarget(self: *const Writer, layout_idx: layout.Idx) exact_numeral.Target {
         const layout_value = self.program.layouts.getLayout(layout_idx);
-        if (layout_value.tag != .scalar) writerInvariant("scalar const plan had non-scalar layout");
+        if (layout_value.tag != .scalar) writerInvariant("a value-form numeral's layout is not a scalar");
         const scalar = layout_value.getScalar();
         return switch (scalar.tag) {
-            .str => writerInvariant("string scalar layout reached scalar const plan"),
             .int => switch (scalar.getInt()) {
-                .u8 => .{ .u8 = value.read(u8) },
-                .i8 => .{ .i8 = value.read(i8) },
-                .u16 => .{ .u16 = value.read(u16) },
-                .i16 => .{ .i16 = value.read(i16) },
-                .u32 => .{ .u32 = value.read(u32) },
-                .i32 => .{ .i32 = value.read(i32) },
-                .u64 => .{ .u64 = value.read(u64) },
-                .i64 => .{ .i64 = value.read(i64) },
-                .u128 => .{ .u128 = value.read(u128) },
-                .i128 => .{ .i128 = value.read(i128) },
-            },
-            // A stored NaN is Roc's one NaN, whatever bits the evaluation
-            // produced.
-            .frac => switch (scalar.getFrac()) {
-                .f32 => .{ .f32_bits = builtins.float_bits.normalizeF32NanBits(@bitCast(value.read(f32))) },
-                .f64 => .{ .f64_bits = builtins.float_bits.normalizeF64NanBits(@bitCast(value.read(f64))) },
-                .dec => .{ .dec_bits = value.read(builtins.dec.RocDec).num },
-            },
-            .opaque_ptr => writerInvariant("opaque pointer scalar layout reached scalar const plan"),
-            .vector => .{ .u128 = value.read(u128) },
-        };
-    }
-
-    fn storeStr(self: *Writer, value: Value) Error!checked.ConstValue {
-        const roc_str: *const RocStr = @ptrCast(@alignCast(value.ptr));
-        const slice = roc_str.asSlice();
-        const len = try checkedU32(slice.len);
-
-        if (!roc_str.isSmallStr()) {
-            if (roc_str.isSeamlessSlice()) {
-                if (roc_str.getAllocationPtr()) |alloc_ptr| {
-                    const alloc_address = @intFromPtr(alloc_ptr);
-                    const slice_address = @intFromPtr(slice.ptr);
-                    if (slice_address < alloc_address) {
-                        writerInvariant("string slice view started before its recorded backing bytes");
-                    }
-                    const slice_start = slice_address - alloc_address;
-                    if (self.str_backings.get(alloc_address)) |backing| {
-                        if (slice_start > backing.len or slice.len > backing.len - slice_start) {
-                            writerInvariant("string slice view was outside its recorded backing bytes");
-                        }
-                        return .{ .str = .{
-                            .data = backing.data,
-                            .offset = try checkedU32(slice_start),
-                            .len = len,
-                        } };
-                    }
-                }
-            } else if (roc_str.bytes) |bytes| {
-                const address = @intFromPtr(bytes);
-                const backing = self.str_backings.get(address) orelse try self.addStrBacking(address, slice);
-                return .{ .str = .{
-                    .data = backing.data,
-                    .offset = 0,
-                    .len = len,
-                } };
-            }
-        }
-
-        const data = try self.store.addBlobData(slice);
-        return .{ .str = .{
-            .data = data,
-            .offset = 0,
-            .len = len,
-        } };
-    }
-
-    fn storeBytes(self: *Writer, bytes: []const u8) Allocator.Error!const_store.ConstStr {
-        return .{ .data = try self.store.addBlobData(bytes), .offset = 0, .len = @intCast(bytes.len) };
-    }
-
-    fn planIsProduct(self: *Writer, root: LirProgram.ConstPlanId) Allocator.Error!bool {
-        const Frame = struct {
-            id: LirProgram.ConstPlanId,
-            children: []const LirProgram.ConstPlanId,
-            index: usize = 0,
-        };
-        var frames = std.ArrayList(Frame).empty;
-        defer frames.deinit(self.allocator);
-        // The answer of the plan just entered or finished; null when entering
-        // it pushed a frame.
-        var answer = try self.enterProductPlan(&frames, root);
-        while (frames.items.len > 0) {
-            const top = &frames.items[frames.items.len - 1];
-            const failed = if (answer) |child_answer| !child_answer else false;
-            if (!failed and top.index < top.children.len) {
-                const child = top.children[top.index];
-                top.index += 1;
-                answer = try self.enterProductPlan(&frames, child);
-                continue;
-            }
-            const done = frames.pop().?;
-            try self.product_eligibility.put(done.id, !failed);
-            answer = !failed;
-        }
-        return answer.?;
-    }
-
-    /// Answers a plan whose eligibility is known or needs no components, and
-    /// pushes a frame for a plan whose components decide it.
-    fn enterProductPlan(self: *Writer, frames: anytype, id: LirProgram.ConstPlanId) Allocator.Error!?bool {
-        if (self.product_eligibility.get(id)) |result| return result;
-        // A cycle cannot be a fixed product. Recursive edges remain graph data.
-        try self.product_eligibility.put(id, false);
-        const raw = @backingInt(id);
-        if (raw >= self.program.const_plans.items.len) writerInvariant("const plan id is out of range");
-        const children: []const LirProgram.ConstPlanId = switch (self.program.const_plans.items[raw]) {
-            .scalar, .zst => {
-                try self.product_eligibility.put(id, true);
-                return true;
-            },
-            .named => |*named| (&named.backing)[0..1],
-            .record, .tuple => |children| children,
-            .pending, .layout_only => writerInvariant("product eligibility reached an unfinished const plan"),
-            .str, .list, .box, .tag_union, .fn_value, .erased_fn, .boxy_fn => return false,
-        };
-        try frames.append(self.allocator, .{ .id = id, .children = children });
-        return null;
-    }
-
-    fn productPlan(self: *Writer, id: LirProgram.ConstPlanId, idx: layout.Idx) Allocator.Error!?*const lir.PackedData.Plan {
-        const key = ProductPlanKey{ .plan = id, .layout_idx = idx };
-        if (self.product_plans.getPtr(key)) |entry| return if (entry.*) |*plan| plan else null;
-        const plan: ?lir.PackedData.Plan = if (try self.planIsProduct(id))
-            try lir.PackedData.Plan.init(self.allocator, &self.program.layouts, idx)
-        else
-            null;
-        errdefer if (plan) |value| {
-            var owned = value;
-            owned.deinit();
-        };
-        try self.product_plans.put(key, plan);
-        return if (self.product_plans.getPtr(key).?.*) |*value| value else null;
-    }
-
-    fn storeProductList(self: *Writer, node: checked.ConstNodeId, plan: *const lir.PackedData.Plan, list: *const RocList) Allocator.Error!void {
-        const byte_len = std.math.mul(usize, list.len(), plan.packed_width) catch unreachable; // packed leaves are disjoint parts of an element, so this is at most memory_len
-        const memory_len = std.math.mul(usize, list.len(), plan.memory_width) catch unreachable; // the list's elements occupy this many bytes of live memory
-        const memory = if (memory_len == 0) &.{} else list.bytes.?[0..memory_len];
-        const data = if (plan.isIdentity() and builtin.cpu.arch.endian() == .little)
-            try self.store.addBlobData(memory)
-        else blk: {
-            plan.encode(try self.store.reserveBlobData(byte_len), memory, list.len(), builtin.cpu.arch.endian());
-            break :blk try self.store.commitBlobData(byte_len);
-        };
-        self.store.fill(node, .{ .list = .{ .packed_bytes = .{
-            .bytes = .{ .data = data, .offset = 0, .len = try checkedU32(byte_len) },
-            .len = try checkedU32(list.len()),
-            .element = null,
-            .product_width = plan.packed_width,
-        } } });
-    }
-
-    fn planIsScalar(self: *const Writer, root: LirProgram.ConstPlanId) bool {
-        var plan_id = root;
-        while (true) return switch (self.constPlan(plan_id)) {
-            .scalar => true,
-            .named => |named| {
-                plan_id = named.backing;
-                continue;
-            },
-            .pending,
-            .layout_only,
-            .zst,
-            .str,
-            .list,
-            .box,
-            .tuple,
-            .record,
-            .tag_union,
-            .fn_value,
-            .erased_fn,
-            .boxy_fn,
-            => false,
-        };
-    }
-
-    fn packedScalarForLayout(self: *const Writer, layout_idx: layout.Idx) ?const_store.ConstPackedScalar {
-        const layout_value = self.program.layouts.getLayout(layout_idx);
-        if (layout_value.tag != .scalar) return null;
-        const scalar = layout_value.getScalar();
-        return switch (scalar.tag) {
-            .str, .opaque_ptr => null,
-            .int => switch (scalar.getInt()) {
-                .u8 => .u8,
-                .i8 => .i8,
-                .u16 => .u16,
-                .i16 => .i16,
-                .u32 => .u32,
-                .i32 => .i32,
-                .u64 => .u64,
-                .i64 => .i64,
-                .u128 => .u128,
-                .i128 => .i128,
+                inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 => |int| @field(exact_numeral.Target, @tagName(int)),
             },
             .frac => switch (scalar.getFrac()) {
                 .f32 => .f32,
                 .f64 => .f64,
                 .dec => .dec,
             },
-            .vector => switch (scalar.getVector()) {
-                .u8x16 => .u8x16,
-                .i8x16 => .i8x16,
-                .u16x8 => .u16x8,
-                .i16x8 => .i16x8,
-                .u32x4 => .u32x4,
-                .i32x4 => .i32x4,
-                .u64x2 => .u64x2,
-                .i64x2 => .i64x2,
-            },
+            .str, .opaque_ptr, .vector => writerInvariant("a value-form numeral's layout is not a number"),
         };
     }
 
-    fn storePackedList(
-        self: *Writer,
-        target_node: checked.ConstNodeId,
-        list_layout: layout.Layout,
-        roc_list: *const RocList,
-    ) Error!void {
-        if (list_layout.tag != .list) writerInvariant("packed scalar list had non-list layout");
-        const elem_layout = list_layout.getIdx();
-        const element = self.packedScalarForLayout(elem_layout) orelse
-            writerInvariant("scalar const plan had a non-packable list element layout");
-
-        const byte_len = std.math.mul(usize, roc_list.len(), element.byteWidth()) catch
-            writerInvariant("packed list byte length overflowed");
-        if (roc_list.bytes == null and roc_list.len() != 0) {
-            writerInvariant("non-empty packed list had null element pointer");
-        }
-        const bytes = try self.store.reserveBlobData(byte_len);
-        if (roc_list.bytes) |source| {
-            const width: usize = element.byteWidth();
-            for (0..roc_list.len()) |index| {
-                const scalar = self.storeScalar(elem_layout, .{ .ptr = source + index * width });
-                writePackedScalar(bytes[index * width ..][0..width], element, scalar);
-            }
-        }
-        const data = try self.store.commitBlobData(byte_len);
-        self.store.fill(target_node, .{ .list = .{ .packed_bytes = .{
-            .bytes = .{ .data = data, .offset = 0, .len = try checkedU32(byte_len) },
-            .len = try checkedU32(roc_list.len()),
-            .element = element,
-        } } });
+    /// Value-form numeral `expr` at `target`, as the evaluator's memory
+    /// holds it.
+    fn checkedNumeralBytes(self: *Writer, target: exact_numeral.Target, expr: CIR.Expr.Idx) Allocator.Error![16]u8 {
+        const bodies = &self.checkedValues().bodies;
+        const value_expr = checked.valueFormValueExpr(bodies, expr);
+        if (bodies.exprDataKind(value_expr) != .numeral) writerInvariant("a value-form scalar is not a numeral");
+        const exact = bodies.env.exactNumeral(bodies.numeralLiteral(@backingInt(value_expr)));
+        return (try exact_numeral.encodeBits(self.allocator, exact, target, builtin.cpu.arch.endian())) orelse
+            writerInvariant("a value-form numeral does not fit its type");
     }
 
-    fn cloneCaptureType(self: *Writer, ty: const_store.ConstTypeId) Error!const_store.ConstTypeId {
-        return self.store.type_store.cloneTypeFromTranslated(
-            &self.program.const_types,
-            &self.program.const_type_names,
-            self.typeNames(),
-            ty,
-        );
+    /// A value-form string's bytes: `segments` in order.
+    fn checkedStrText(self: *Writer, segments: []const CIR.Expr.Idx) Allocator.Error![]const u8 {
+        const bodies = &self.checkedValues().bodies;
+        self.checked_text.clearRetainingCapacity();
+        for (segments) |segment| try self.checked_text.appendSlice(self.allocator, checkedSegmentText(bodies, segment));
+        return self.checked_text.items;
     }
 
-    /// Records the backing bytes of every heap string reachable from the
-    /// value, visiting components in order.
-    fn collectStrBackings(
-        self: *Writer,
-        plan_id: LirProgram.ConstPlanId,
-        layout_idx: layout.Idx,
-        value: Value,
-    ) Error!void {
-        var pending = std.ArrayList(ValueRequest).empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .plan = plan_id, .layout_idx = layout_idx, .value = value });
-        while (pending.pop()) |request| {
-            // Components are appended in order and reversed so the first
-            // component is visited next.
-            const mark = pending.items.len;
-            try self.appendStrBackingComponents(&pending, request);
-            std.mem.reverse(ValueRequest, pending.items[mark..]);
-        }
+    fn checkedSegmentText(bodies: *const checked.CheckedBodies, segment: CIR.Expr.Idx) []const u8 {
+        if (bodies.exprDataKind(segment) != .str_segment) writerInvariant("a value-form string's part is not a literal segment");
+        return bodies.text(bodies.exprDataOf(segment, .str_segment));
     }
 
-    fn appendStrBackingComponents(
-        self: *Writer,
-        out: *std.ArrayList(ValueRequest),
-        request: ValueRequest,
-    ) Error!void {
-        const layout_idx = request.layout_idx;
-        const value = request.value;
-        if (self.memoAddress(request.plan, layout_idx, value, request.storage)) |address| {
-            const entry = try self.visited_str_values.getOrPut(address);
-            if (entry.found_existing) return;
-            entry.value_ptr.* = {};
-        }
-        if (request.storage == .recursive_box) {
-            const boxed = self.program.layouts.getLayout(layout_idx);
-            if (boxed.tag != .box) writerInvariant("recursive capture slot did not use box storage");
-            const payload = self.readBoxDataPointer(value) orelse
-                writerInvariant("recursive capture slot had null payload pointer");
-            return try out.append(self.allocator, .{ .plan = request.plan, .layout_idx = boxed.getIdx(), .value = .{ .ptr = payload } });
-        }
-
-        switch (self.constPlan(request.plan)) {
-            .pending => writerInvariant("pending const plan reached string backing collection"),
-            .layout_only => writerInvariant("layout-only const plan reached string backing collection"),
-            .zst,
-            .scalar,
-            .boxy_fn,
-            => {},
-            .str => try self.collectStrValue(value),
-            .list => |elem_plan| {
-                const layout_value = self.program.layouts.getLayout(layout_idx);
-                if (layout_value.tag != .list and layout_value.tag != .list_of_zst) {
-                    writerInvariant("list const plan had non-list layout");
-                }
-                if (try self.planIsProduct(elem_plan)) return;
-                try self.appendListRequests(out, elem_plan, layout_idx, value);
-            },
-            .box => |elem_plan| try self.appendBoxRequest(out, elem_plan, layout_idx, value),
-            .tuple => |items| try self.appendStructRequests(out, items, layout_idx, value),
-            .record => |fields| try self.appendStructRequests(out, fields, layout_idx, value),
-            .tag_union => |variants| {
-                const tag_base = self.resolveTagBase(layout_idx, value);
-                const selected = self.selectTagVariant(variants, tag_base.layout_idx, tag_base.value);
-                const payload_layout = self.tagPayloadLayout(tag_base.layout_idx, selected.discriminant);
-                try self.appendTagPayloadRequests(out, selected.payloads, payload_layout, tag_base.value);
-            },
-            .named => |named| try out.append(self.allocator, .{ .plan = named.backing, .layout_idx = layout_idx, .value = value }),
-            .fn_value => |set_id| {
-                const set = self.program.fn_sets.items[@backingInt(set_id)];
-                const tag_base = self.resolveTagBase(layout_idx, value);
-                const variant = self.selectFnVariant(set, tag_base.layout_idx, tag_base.value);
-                try self.appendCaptureRequests(out, variant.captures, variant.payload_layout, tag_base.value);
-            },
-            .erased_fn => |set_id| {
-                const entry = try self.resolveErasedEntry(set_id, value);
-                try self.appendCaptureRequests(out, entry.entry.captures, entry.entry.capture_layout, .{ .ptr = entry.capture_ptr });
-            },
-        }
+    /// The items of a value-form list.
+    fn checkedListItems(self: *const Writer, expr: CIR.Expr.Idx) []const CIR.Expr.Idx {
+        const bodies = &self.checkedValues().bodies;
+        const data = bodies.exprData(checked.valueFormValueExpr(bodies, expr));
+        if (data == .empty_list) return &.{};
+        if (data != .list) writerInvariant("a value-form list is not a list literal");
+        return data.list;
     }
 
-    fn collectStrValue(self: *Writer, value: Value) Error!void {
-        const roc_str: *const RocStr = @ptrCast(@alignCast(value.ptr));
-        if (roc_str.isSmallStr() or roc_str.isSeamlessSlice()) return;
-        const bytes = roc_str.bytes orelse {
-            if (roc_str.len() == 0) return;
-            writerInvariant("non-empty string had null bytes pointer");
+    /// The bytes of value-form list `expr` when it is a bytes literal: the
+    /// module's string literal store's bytes, which are the items of a list
+    /// of `U8`.
+    fn checkedListBytes(self: *const Writer, expr: CIR.Expr.Idx) ?[]const u8 {
+        const bodies = &self.checkedValues().bodies;
+        const value_expr = checked.valueFormValueExpr(bodies, expr);
+        if (bodies.exprDataKind(value_expr) != .bytes_literal) return null;
+        return bodies.text(bodies.exprDataOf(value_expr, .bytes_literal));
+    }
+
+    /// The part of a value-form value a named plan's backing stores: a
+    /// nominal construction's backing expression, or the expression itself
+    /// where the checked type names the nominal and the expression builds
+    /// its backing (a `Bool` or `Try` tag).
+    fn checkedBacking(self: *const Writer, expr: CIR.Expr.Idx) CIR.Expr.Idx {
+        const bodies = &self.checkedValues().bodies;
+        const value_expr = checked.valueFormValueExpr(bodies, expr);
+        const data = bodies.exprData(value_expr);
+        return if (data == .nominal) data.nominal.backing_expr else value_expr;
+    }
+
+    /// The parts of value-form tuple or record `expr` in the order plan
+    /// `plan` stores its components: a tuple's items, or a record's field
+    /// values, each placed at the component the schema gives its label. The
+    /// slice is valid until the next call.
+    fn checkedComponents(self: *Writer, plan: LirProgram.ConstPlanId, expr: CIR.Expr.Idx, count: usize) Allocator.Error![]const CIR.Expr.Idx {
+        const values = self.checkedValues();
+        const bodies = &values.bodies;
+        const data = bodies.exprData(checked.valueFormValueExpr(bodies, expr));
+        if (data == .tuple) {
+            if (data.tuple.len != count) writerInvariant("a value-form tuple does not have its plan's components");
+            return data.tuple;
+        }
+        if (data != .record) writerInvariant("a value-form product is not a tuple or record");
+        if (data.record.fields.len != count) writerInvariant("a value-form record does not have its plan's components");
+        try self.checked_components.resize(self.allocator, count);
+        for (data.record.fields) |field_idx| {
+            const field = bodies.recordField(field_idx);
+            const component = try values.schema.recordComponent(plan, bodies.names.recordFieldLabelText(field.label));
+            self.checked_components.items[component] = field.value;
+        }
+        return self.checked_components.items;
+    }
+
+    /// `part`, or, when it is a value-form expression reading a constant,
+    /// the constant's stored value (design.md "Value-Form Roots").
+    fn resolvePart(self: *const Writer, part: Part) Part {
+        const expr = switch (part) {
+            .checked => |expr| expr,
+            .stored => return part,
         };
-        const address = @intFromPtr(bytes);
-        if (self.str_backings.contains(address)) return;
-        _ = try self.addStrBacking(address, roc_str.asSlice());
+        if (!self.checked_reads_constants) return part;
+        const values = self.checkedValues();
+        const value_expr = checked.valueFormValueExpr(&values.bodies, expr);
+        switch (values.bodies.exprDataKind(value_expr)) {
+            .lookup_local, .lookup_external => {},
+            .numeral, .str, .str_segment, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return part,
+        }
+        const const_ref = values.bodies.constLookupRef(value_expr) orelse writerInvariant("a value-form root reads a lookup that names no constant");
+        return .{ .stored = self.storedConst(const_ref) };
     }
 
-    fn addStrBacking(self: *Writer, address: usize, bytes: []const u8) Error!StrBacking {
-        const data = try self.store.addBlobData(bytes);
-        const backing: StrBacking = .{
-            .data = data,
-            .len = bytes.len,
+    /// The stored value of the constant `const_ref` names, which the
+    /// checked-value writer completed before the root reading it: a root of
+    /// the module being written, from the store being written, since every
+    /// artifact of one checked identity owns its own store, or a root of a
+    /// module the schema holds.
+    fn storedConst(self: *const Writer, const_ref: checked.ConstRef) StoredPart {
+        const module = self.checked_module orelse writerInvariant("a writer of evaluated values read a constant");
+        const store: *const const_store.ConstStore, const roots: *const checked.CompileTimeRootTable = if (const_ref.artifact.eql(module.key.digest()))
+            .{ self.store, &module.compile_time_roots }
+        else blk: {
+            const view = self.checkedValues().schema.moduleView(const_ref.artifact);
+            break :blk .{ view.const_store, view.compile_time_roots };
         };
-        try self.str_backings.put(address, backing);
-        return backing;
+        const root_id = switch (const_ref.owner) {
+            .top_level_binding => |top_level| roots.lookupIdByPattern(top_level.pattern) orelse writerInvariant("a constant a value-form root reads has no compile-time root"),
+            .hoisted_root => |hoisted| hoisted.root,
+        };
+        const root = roots.root(root_id);
+        if (builtin.mode == .debug) std.debug.assert(root.completion == .write_value);
+        return switch (root.payload) {
+            .const_node => |node| .{ .store = store, .node = node },
+            .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => writerInvariant("a constant a value-form root reads is not complete"),
+        };
+    }
+
+    fn storeBytes(self: *Writer, bytes: []const u8) Allocator.Error!const_store.ConstStr {
+        return try self.store.addBlobData(bytes);
     }
 
     fn selectFnVariant(
         self: *Writer,
-        set: LirProgram.FnSet,
+        set: *const LirProgram.FnSet,
         layout_idx: layout.Idx,
         value: Value,
-    ) LirProgram.FnVariant {
-        if (set.variants.len == 1) return set.variants[0];
+    ) *const LirProgram.FnVariant {
+        if (set.variants.len == 1) return &set.variants[0];
         const discriminant = self.readTagDiscriminant(layout_idx, value);
-        for (set.variants) |variant| {
+        for (set.variants) |*variant| {
             if (variant.discriminant == discriminant) return variant;
         }
         writerInvariant("finite callable result discriminant did not match an explicit variant");
@@ -1236,6 +1309,11 @@ pub const Writer = struct {
         };
         return if (ptr) |raw| .{
             .ptr = raw,
+            .capacity = switch (layout_value.tag) {
+                .list => listCapacity(value),
+                .scalar => if (layout_value.getScalar().tag == .str) strCapacity(@ptrCast(@alignCast(value.ptr))) else 0,
+                .hole, .dynamic, .box, .box_of_zst, .list_of_zst, .struct_, .closure, .erased_callable, .zst, .tag_union, .ptr => 0,
+            },
             .len = switch (layout_value.tag) {
                 .list => blk: {
                     const roc_list: *const RocList = @ptrCast(@alignCast(value.ptr));
@@ -1264,10 +1342,10 @@ pub const Writer = struct {
         } else null;
     }
 
-    fn constPlan(self: *const Writer, id: LirProgram.ConstPlanId) LirProgram.ConstPlan {
+    fn constPlan(self: *const Writer, id: LirProgram.ConstPlanId) *const LirProgram.ConstPlan {
         const raw = @backingInt(id);
         if (raw >= self.program.const_plans.items.len) writerInvariant("const plan id is out of range");
-        return self.program.const_plans.items[raw];
+        return &self.program.const_plans.items[raw];
     }
 };
 
@@ -1278,51 +1356,264 @@ fn interpreterErasedCallable(_: ?*anyopaque, data_ptr: [*]u8) error{RuntimeError
     };
 }
 
-fn writePackedScalar(out: []u8, element: const_store.ConstPackedScalar, scalar: checked.ConstScalar) void {
-    if (out.len != element.byteWidth()) writerInvariant("packed scalar output width disagreed with its encoding");
-    switch (element) {
-        .u8 => out[0] = packedScalarValue(.u8, scalar, "packed U8 list element had different scalar data"),
-        .i8 => out[0] = @bitCast(packedScalarValue(.i8, scalar, "packed I8 list element had different scalar data")),
-        .u16 => base.byte_encoding.writeIntLittle(u16, out, packedScalarValue(.u16, scalar, "packed U16 list element had different scalar data")),
-        .i16 => base.byte_encoding.writeIntLittle(i16, out, packedScalarValue(.i16, scalar, "packed I16 list element had different scalar data")),
-        .u32 => base.byte_encoding.writeIntLittle(u32, out, packedScalarValue(.u32, scalar, "packed U32 list element had different scalar data")),
-        .i32 => base.byte_encoding.writeIntLittle(i32, out, packedScalarValue(.i32, scalar, "packed I32 list element had different scalar data")),
-        .u64 => base.byte_encoding.writeIntLittle(u64, out, packedScalarValue(.u64, scalar, "packed U64 list element had different scalar data")),
-        .i64 => base.byte_encoding.writeIntLittle(i64, out, packedScalarValue(.i64, scalar, "packed I64 list element had different scalar data")),
-        .u128 => writePackedU128(out, packedScalarValue(.u128, scalar, "packed U128 list element had different scalar data")),
-        .i128 => base.byte_encoding.writeIntLittle(i128, out, packedScalarValue(.i128, scalar, "packed I128 list element had different scalar data")),
-        .f32 => base.byte_encoding.writeIntLittle(u32, out, packedScalarValue(.f32_bits, scalar, "packed F32 list element had different scalar data")),
-        .f64 => base.byte_encoding.writeIntLittle(u64, out, packedScalarValue(.f64_bits, scalar, "packed F64 list element had different scalar data")),
-        .dec => base.byte_encoding.writeIntLittle(i128, out, packedScalarValue(.dec_bits, scalar, "packed Dec list element had different scalar data")),
-        .u8x16,
-        .i8x16,
-        .u16x8,
-        .i16x8,
-        .u32x4,
-        .i32x4,
-        .u64x2,
-        .i64x2,
-        => writePackedU128(out, packedScalarValue(.u128, scalar, "packed vector list element had different scalar data")),
+/// A value-form root written as its image (`Writer.storeCheckedRoot`): each
+/// part at the 64-bit layout of its type, as `NativeRootExport.imageRoot`
+/// writes an evaluation of the same expression, each list's items in an
+/// allocation of their own, and a part reading a constant the constant's
+/// stored image, copied through the part's plan as an evaluation's memory
+/// is.
+const ValueFormImage = struct {
+    writer: *Writer,
+    graph: NativeRootExport.ImageGraph,
+    jobs: std.ArrayList(Job) = .empty,
+    /// Distinct allocation keys: every allocation of a value-form root is
+    /// its own, until the finished image merges those of equal content.
+    allocations: usize = 0,
+
+    const Job = struct {
+        plan: LirProgram.ConstPlanId,
+        layout_idx: layout.Idx,
+        part: Part,
+        dest: frozen_graph.Destination,
+    };
+
+    fn deinit(self: *ValueFormImage) void {
+        self.jobs.deinit(self.writer.allocator);
+        self.graph.deinit();
     }
+
+    fn layouts(self: *const ValueFormImage) *const layout.Store {
+        return &self.writer.program.layouts;
+    }
+
+    /// Write value-form expression `expr` of plan `plan` at `layout_idx`.
+    fn build(self: *ValueFormImage, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, expr: CIR.Expr.Idx) Error!NativeRootExport.ImageGraph.Result {
+        const root = try self.graph.root(self.graph.size(layout_idx), self.graph.alignment(layout_idx));
+        try self.jobs.append(self.writer.allocator, .{ .plan = plan, .layout_idx = layout_idx, .part = checkedPart(expr), .dest = root });
+        while (self.jobs.pop()) |job| try self.write(job);
+        return try self.graph.finish();
+    }
+
+    /// A new allocation of `size` bytes at `alignment` the word at `dest`
+    /// points at.
+    fn allocation(self: *ValueFormImage, dest: frozen_graph.Destination, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, size: usize, alignment: u32, contains_refcounted: bool, element_count: ?usize) Allocator.Error!frozen_graph.Destination {
+        self.allocations += 1;
+        const reserved = try self.graph.reserveAllocation(.{ .address = self.allocations, .plan = plan, .layout_idx = layout_idx, .count = element_count orelse 1, .kind = .value }, size, alignment, contains_refcounted, element_count);
+        try self.graph.relocate(dest, reserved.dest);
+        return reserved.dest;
+    }
+
+    fn write(self: *ValueFormImage, start: Job) Error!void {
+        const writer = self.writer;
+        const layouts_ = self.layouts();
+        var job = start;
+        job.part = writer.resolvePart(job.part);
+        const plan = writer.constPlan(job.plan);
+        // A recursive type's back edge is a box the committed layout
+        // inserted, which holds the part's own bytes.
+        const physical = layouts_.getLayout(job.layout_idx);
+        if (physical.tag == .box and plan.* != .box) {
+            const payload_layout = physical.getIdx();
+            job.dest = try self.allocation(job.dest, job.plan, payload_layout, self.graph.size(payload_layout), self.graph.alignment(payload_layout), layouts_.layoutContainsRefcounted(layouts_.getLayout(payload_layout)), null);
+            job.layout_idx = payload_layout;
+        }
+        const size = self.graph.size(job.layout_idx);
+        if (size == 0) return;
+        const expr = switch (job.part) {
+            .checked => |expr| expr,
+            .stored => |stored| return try self.copyStored(stored, job.plan, job.layout_idx, job.dest, size),
+        };
+        const word = self.graph.word();
+        switch (plan.*) {
+            .pending, .layout_only => writerInvariant("an incomplete const plan reached a value-form root"),
+            .fn_value, .erased_fn, .boxy_fn => writerInvariant("a value-form root holds a function"),
+            // Value form builds no box.
+            .box => writerInvariant("a value-form root holds a box"),
+            .zst => {},
+            .scalar => {
+                const bytes = try writer.checkedScalarBytes(job.layout_idx, expr);
+                @memcpy(self.graph.bytes(job.dest, size), bytes[0..size]);
+            },
+            .str => {
+                // A literal has no capacity beyond its bytes (design.md
+                // "Static Lists And Strings Keep Their Capacity").
+                const bodies = &writer.checkedValues().bodies;
+                const value_expr = checked.valueFormValueExpr(bodies, expr);
+                // A file imported as `Str` is one segment on its own.
+                const segments: []const CIR.Expr.Idx = if (bodies.exprDataKind(value_expr) == .str_segment)
+                    @as(*const [1]CIR.Expr.Idx, &value_expr)
+                else
+                    checkedStrSegments(bodies, expr);
+                const text = if (segments.len == 1) Writer.checkedSegmentText(bodies, segments[0]) else try writer.checkedStrText(segments);
+                const digest = if (segments.len == 1) bodies.importedLiteralDigest(segments[0]) else null;
+                if (text.len < size) {
+                    const descriptor = self.graph.bytes(job.dest, size);
+                    @memcpy(descriptor[0..text.len], text);
+                    descriptor[size - 1] = RocStr.smallStrFlagByte(text.len);
+                    if (digest) |file| try self.graph.recordFile(job.dest, text.len, file);
+                    return;
+                }
+                const bytes = try self.allocation(job.dest, job.plan, job.layout_idx, text.len, 1, false, null);
+                @memcpy(self.graph.bytes(bytes, text.len), text);
+                if (digest) |file| try self.graph.recordFile(bytes, text.len, file);
+                // `RocStr`'s words: bytes, capacity, length.
+                try self.graph.writeWord(job.dest.offsetBy(word), RocStr.encodeCapacityForWidth(text.len));
+                try self.graph.writeWord(job.dest.offsetBy(2 * word), text.len);
+            },
+            .list => |elem_plan| {
+                // A bytes literal's bytes are the items of its `List(U8)`.
+                if (writer.checkedListBytes(expr)) |literal| {
+                    try self.graph.writeWord(job.dest.offsetBy(word), literal.len);
+                    try self.graph.writeWord(job.dest.offsetBy(2 * word), RocList.encodeCapacityForWidth(literal.len));
+                    if (literal.len == 0) return;
+                    const elem_layout = physical.getIdx();
+                    if (builtin.mode == .debug) std.debug.assert(self.graph.size(elem_layout) == 1);
+                    const elements = try self.allocation(job.dest, elem_plan, elem_layout, literal.len, 1, false, literal.len);
+                    @memcpy(self.graph.bytes(elements, literal.len), literal);
+                    const bodies = &writer.checkedValues().bodies;
+                    if (bodies.importedLiteralDigest(checked.valueFormValueExpr(bodies, expr))) |file| try self.graph.recordFile(elements, literal.len, file);
+                    return;
+                }
+                const items = writer.checkedListItems(expr);
+                // `RocList`'s words: bytes, length, capacity.
+                try self.graph.writeWord(job.dest.offsetBy(word), items.len);
+                try self.graph.writeWord(job.dest.offsetBy(2 * word), RocList.encodeCapacityForWidth(items.len));
+                if (items.len == 0 or physical.tag == .list_of_zst) return;
+                const elem_layout = physical.getIdx();
+                const elem_size = self.graph.size(elem_layout);
+                const elements = try self.allocation(
+                    job.dest,
+                    elem_plan,
+                    elem_layout,
+                    std.math.mul(usize, elem_size, items.len) catch return error.OutOfMemory,
+                    self.graph.alignment(elem_layout),
+                    layouts_.layoutContainsRefcounted(layouts_.getLayout(elem_layout)),
+                    items.len,
+                );
+                try self.jobs.ensureUnusedCapacity(writer.allocator, items.len);
+                var index = items.len;
+                while (index > 0) {
+                    index -= 1;
+                    self.jobs.appendAssumeCapacity(.{ .plan = elem_plan, .layout_idx = elem_layout, .part = checkedPart(items[index]), .dest = elements.offsetBy(index * elem_size) });
+                }
+            },
+            .tuple, .record => |components| {
+                const struct_layout = layouts_.getLayout(job.layout_idx);
+                if (struct_layout.tag != .struct_) writerInvariant("a product's layout is not a struct");
+                const parts = try writer.checkedComponents(job.plan, expr, components.len);
+                try self.pushFields(components, parts, struct_layout, job.dest);
+            },
+            .tag_union => |variants| {
+                const bodies = &writer.checkedValues().bodies;
+                const data = bodies.exprData(checked.valueFormValueExpr(bodies, expr));
+                const name: []const u8, const args: []const CIR.Expr.Idx = if (data == .tag)
+                    .{ bodies.names.tagLabelText(bodies.tagLabel(data.tag.name)), data.tag.args }
+                else if (data == .zero_argument_tag)
+                    .{ bodies.names.tagLabelText(bodies.tagLabel(data.zero_argument_tag.name)), &.{} }
+                else
+                    writerInvariant("a value-form tag union value is not a tag");
+                const variant = variants[try writer.checkedValues().schema.tagVariant(job.plan, name)];
+                if (variant.payloads.len != args.len) writerInvariant("a value-form tag does not have its variant's payloads");
+                switch (physical.tag) {
+                    // A union of one tag holds no discriminant.
+                    .zst => if (builtin.mode == .debug) std.debug.assert(variant.discriminant == 0),
+                    .tag_union => layouts_.getTagUnionData(physical.getTagUnion().idx).writeDiscriminant(self.graph.bytes(job.dest, size).ptr, variant.discriminant, .u64),
+                    .hole, .dynamic, .scalar, .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr => writerInvariant("a value-form tag's layout is not a tag union"),
+                }
+                if (args.len == 0) return;
+                const payload_layout = writer.tagPayloadLayout(job.layout_idx, variant.discriminant);
+                if (self.graph.size(payload_layout) == 0) return;
+                if (args.len == 1) {
+                    return try self.jobs.append(writer.allocator, .{ .plan = variant.payloads[0], .layout_idx = payload_layout, .part = checkedPart(args[0]), .dest = job.dest });
+                }
+                const payload_struct = layouts_.getLayout(payload_layout);
+                if (payload_struct.tag != .struct_) writerInvariant("multi-payload tag did not use a struct payload layout");
+                try self.pushFields(variant.payloads, args, payload_struct, job.dest);
+            },
+            .named => |named| try self.jobs.append(writer.allocator, .{ .plan = named.backing, .layout_idx = job.layout_idx, .part = checkedPart(writer.checkedBacking(expr)), .dest = job.dest }),
+        }
+    }
+
+    /// Push the components `parts` of plans `plans` of the struct
+    /// `struct_layout` at `dest`, first on top.
+    fn pushFields(self: *ValueFormImage, plans: []const LirProgram.ConstPlanId, parts: []const CIR.Expr.Idx, struct_layout: layout.Layout, dest: frozen_graph.Destination) Allocator.Error!void {
+        const layouts_ = self.layouts();
+        const struct_idx = struct_layout.getStruct().idx;
+        try self.jobs.ensureUnusedCapacity(self.writer.allocator, plans.len);
+        var index = plans.len;
+        while (index > 0) {
+            index -= 1;
+            self.jobs.appendAssumeCapacity(.{
+                .plan = plans[index],
+                .layout_idx = layouts_.getStructFieldLayoutByOriginalIndex(struct_idx, @intCast(index)),
+                .part = checkedPart(parts[index]),
+                .dest = dest.offsetBy(layouts_.getStructFieldOffsetByOriginalIndexAt(struct_idx, @intCast(index), .u64)),
+            });
+        }
+    }
+
+    /// Write the value of the constant `stored` holds, an image, at `dest`
+    /// at `layout_idx`: its root's bytes, pointing into the image's block,
+    /// which is embedded once.
+    fn copyStored(self: *ValueFormImage, stored: StoredPart, plan: LirProgram.ConstPlanId, layout_idx: layout.Idx, dest: frozen_graph.Destination, size: usize) Error!void {
+        const image_id = stored.store.imageOf(stored.node) orelse writerInvariant("a constant a value-form root reads is not stored as an image");
+        const image = stored.store.image(image_id);
+        if (builtin.mode == .debug) {
+            const own = try self.writer.layoutDigest(layout_idx);
+            if (!std.meta.eql(own, image.layout_digest)) writerInvariant("a value-form root reads a constant at another layout than its image's");
+        }
+        if (image.root_size != size) writerInvariant("a constant's image differs in size from the part reading it");
+        // An image that points nowhere is its root's bytes alone.
+        if (image.pointers.len == 0) {
+            @memcpy(self.graph.bytes(dest, size), image.bytes[0..size]);
+            for (image.files) |file| try self.graph.recordFile(dest.offsetBy(file.offset), file.len, .{ .bytes = file.digest });
+            return;
+        }
+        // Otherwise the image, relocated into memory, is copied part by part
+        // through the reading part's plan, as an evaluation reading the
+        // constant leaves it to be copied: each allocation at its own place.
+        const memory = try self.writer.allocator.alignedAlloc(u8, .fromByteUnits(max_image_alignment), image.bytes.len);
+        defer self.writer.allocator.free(memory);
+        if (image.alignment > max_image_alignment) writerInvariant("a stored image is aligned beyond any layout's alignment");
+        @memcpy(memory, image.bytes);
+        for (image.pointers) |offset| {
+            const word = memory[offset..][0..8];
+            std.mem.writeInt(u64, word, @intFromPtr(memory.ptr) + std.mem.readInt(u64, word, .little), .little);
+        }
+        // Source addresses identify allocations only within this temporary
+        // copy. A later stored part can reuse the same address.
+        self.graph.allocations.clearRetainingCapacity();
+        self.graph.source_image = .{ .base = @intFromPtr(memory.ptr), .image = image };
+        defer self.graph.source_image = null;
+        try NativeRootExport.imagePart(&self.graph, plan, layout_idx, .{ .ptr = memory.ptr }, dest);
+    }
+
+    /// The largest alignment of any layout, and so of any image.
+    const max_image_alignment = 16;
+};
+
+/// The segments of value-form string `expr`.
+fn checkedStrSegments(bodies: *const checked.CheckedBodies, expr: CIR.Expr.Idx) []const CIR.Expr.Idx {
+    const data = bodies.exprData(checked.valueFormValueExpr(bodies, expr));
+    if (data != .str) writerInvariant("a value-form string is not a string literal");
+    return data.str;
 }
 
-fn packedScalarValue(
-    comptime tag: std.meta.Tag(checked.ConstScalar),
-    scalar: checked.ConstScalar,
-    comptime mismatch_message: []const u8,
-) @FieldType(checked.ConstScalar, @tagName(tag)) {
-    if (std.meta.activeTag(scalar) != tag) writerInvariant(mismatch_message);
-    return @field(scalar, @tagName(tag));
+/// A part of value-form expression `expr`.
+fn checkedPart(expr: CIR.Expr.Idx) Part {
+    return .{ .checked = expr };
 }
 
-fn writePackedU128(out: []u8, value: u128) void {
-    base.byte_encoding.writeIntLittle(u128, out, value);
-}
-
-/// `value` as a ConstStore width. A value past it is a constant larger than
-/// the store holds, which the evaluated program could reach.
-fn checkedU32(value: usize) Allocator.Error!u32 {
-    return std.math.cast(u32, value) orelse error.OutOfMemory;
+/// Write discriminant `discriminant` of the tag union at `layout_idx` into
+/// the memory at `ptr` a value of it occupies.
+fn writeDiscriminant(layouts: *const layout.Store, ptr: [*]u8, layout_idx: layout.Idx, discriminant: u32) void {
+    const layout_value = layouts.getLayout(layout_idx);
+    switch (layout_value.tag) {
+        // A union of one tag holds no discriminant.
+        .zst => if (builtin.mode == .debug) std.debug.assert(discriminant == 0),
+        .tag_union => layouts.getTagUnionData(layout_value.getTagUnion().idx).writeDiscriminant(ptr, discriminant, layouts.targetUsize()),
+        .hole, .dynamic, .scalar, .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr => writerInvariant("a discriminant-only tag's layout is not a tag union"),
+    }
 }
 
 fn writerInvariant(comptime message: []const u8) noreturn {
@@ -1331,6 +1622,42 @@ fn writerInvariant(comptime message: []const u8) noreturn {
 
 test "const store writer declarations are referenced" {
     std.testing.refAllDecls(@This());
+}
+
+test "strategy root readiness classifies nested producer plans with allocation failure" {
+    const allocator = std.testing.allocator;
+    var program = try LirProgram.Result.init(allocator, .native);
+    defer program.deinit();
+    const leaf: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(allocator, .scalar);
+    const recursive: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(allocator, .pending);
+    const aggregate: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    const children = try allocator.dupe(LirProgram.ConstPlanId, &.{ leaf, recursive, leaf });
+    program.const_plans.append(allocator, .{ .record = children }) catch |err| {
+        allocator.free(children);
+        return err;
+    };
+    program.const_plans.items[@backingInt(recursive)] = .{ .list = aggregate };
+    // The classification consumes plan tags/edges, never callable-set ids.
+    // The integration test exercises actual callable sets produced by LSS.
+    for ([_]struct { plan: LirProgram.ConstPlan, strategy: ?base.SpecializationStrategy }{
+        .{ .plan = .{ .fn_value = undefined }, .strategy = .lss },
+        .{ .plan = .{ .erased_fn = undefined }, .strategy = .lss },
+        .{ .plan = .boxy_fn, .strategy = .boxy },
+        .{ .plan = .scalar, .strategy = null },
+    }) |case| {
+        program.const_plans.items[@backingInt(leaf)] = case.plan;
+        try std.testing.checkAllAllocationFailures(allocator, expectPlanFunctionStrategy, .{ &program, aggregate, case.strategy });
+    }
+}
+
+fn expectPlanFunctionStrategy(allocator: Allocator, program: *const LirProgram.Result, root: LirProgram.ConstPlanId, expected: ?base.SpecializationStrategy) (Allocator.Error || error{TestExpectedEqual})!void {
+    var store = const_store.ConstStore.init(std.testing.allocator);
+    defer store.deinit();
+    var writer = Writer.initStore(allocator, &store, null, program);
+    defer writer.deinit();
+    try std.testing.expectEqual(expected, try writer.planFunctionStrategy(root));
 }
 
 fn initTestArtifact(allocator: Allocator, module_env: *can.ModuleEnv) Allocator.Error!checked.CheckedModuleArtifact {
@@ -1375,7 +1702,7 @@ fn deinitTestArtifact(artifact: *checked.CheckedModuleArtifact, allocator: Alloc
     artifact.canonical_names.deinit();
 }
 
-fn testConstRoot(plan: LirProgram.ConstPlanId, ret_layout: layout.Idx) LirProgram.ConstRootPlan {
+fn testConstRoot(plan: LirProgram.ConstPlanId, ret_layout: layout.Idx, ret_type: const_store.ConstTypeId) LirProgram.ConstRootPlan {
     return .{
         .root_order = 0,
         .owner = .first,
@@ -1390,9 +1717,21 @@ fn testConstRoot(plan: LirProgram.ConstPlanId, ret_layout: layout.Idx) LirProgra
         },
         .proc = undefined,
         .ret_layout = ret_layout,
-        .ret_type = undefined,
+        .ret_type = ret_type,
         .plan = plan,
     };
+}
+
+/// A stored type `ty` of `program`, for a test root.
+fn testRootType(program: *LirProgram.Result, ty: const_store.ConstType) Allocator.Error!const_store.ConstTypeId {
+    const id = try program.const_types.reserve();
+    try program.const_types.fill(id, ty);
+    return id;
+}
+
+/// The image the payload `stored` of a data root holds.
+fn testImage(artifact: *const checked.CheckedModuleArtifact, stored: checked.CompileTimeRootPayload) const_store.ConstImageView {
+    return artifact.const_store.image(artifact.const_store.imageOf(stored.const_node).?);
 }
 
 test "const store writer pointer memoization is scoped to one root" {
@@ -1412,7 +1751,7 @@ test "const store writer pointer memoization is scoped to one root" {
     var writer = Writer.init(testing.allocator, &artifact, &program);
     defer writer.deinit();
 
-    const root = testConstRoot(str_plan, .str);
+    const root = testConstRoot(str_plan, .str, try testRootType(&program, .{ .primitive = .str }));
 
     const first_bytes = "alpha root payload 000";
     const second_bytes = "omega root payload 111";
@@ -1432,13 +1771,60 @@ test "const store writer pointer memoization is scoped to one root" {
     const second = try writer.storeRoot(root, .{ .ptr = @ptrCast(&roc_str) });
 
     try testing.expect(first.const_node != second.const_node);
+    try testing.expectEqualStrings(first_bytes, testImage(&artifact, first).strAt(0));
+    try testing.expectEqualStrings(second_bytes, testImage(&artifact, second).strAt(0));
+}
 
-    const first_value = artifact.const_store.get(first.const_node);
-    const second_value = artifact.const_store.get(second.const_node);
-    try testing.expect(first_value == .str);
-    try testing.expect(second_value == .str);
-    try testing.expectEqualStrings(first_bytes, artifact.const_store.strBytes(first_value.str));
-    try testing.expectEqualStrings(second_bytes, artifact.const_store.strBytes(second_value.str));
+test "const store writer stores each string's own bytes when strings share an allocation" {
+    const testing = std.testing;
+
+    var module_env = try can.ModuleEnv.init(testing.allocator, "");
+    defer module_env.deinit();
+
+    var artifact = try initTestArtifact(testing.allocator, &module_env);
+    defer deinitTestArtifact(&artifact, testing.allocator);
+
+    var program = try LirProgram.Result.init(testing.allocator, .u64);
+    defer program.deinit();
+
+    const str_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(testing.allocator, .str);
+    const list_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
+    try program.const_plans.append(testing.allocator, .{ .list = str_plan });
+    const str_list_layout = try program.layouts.insertLayout(layout.Layout.list(.str));
+    const str_type = try testRootType(&program, .{ .primitive = .str });
+    const list_type = try testRootType(&program, .{ .list = str_type });
+
+    var writer = Writer.init(testing.allocator, &artifact, &program);
+    defer writer.deinit();
+
+    const text = "a,bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const bytes = try testing.allocator.alignedAlloc(u8, .of(usize), text.len);
+    defer testing.allocator.free(bytes);
+    @memcpy(bytes, text);
+
+    // The pieces as `Str.split_on` leaves them: the first keeps the whole
+    // allocation as its capacity with a shortened length, and the second is
+    // a seamless slice of bytes past that length.
+    var pieces = [_]RocStr{
+        .{ .bytes = bytes.ptr, .capacity_or_alloc_ptr = RocStr.encodeCapacity(bytes.len), .length = 1 },
+        .{ .bytes = bytes.ptr + 2, .capacity_or_alloc_ptr = RocStr.encodeSliceAllocationPtr(bytes.ptr), .length = bytes.len - 2 },
+    };
+    var roc_list = RocList{
+        .bytes = @ptrCast(&pieces),
+        .length = pieces.len,
+        .capacity_or_alloc_ptr = RocList.encodeCapacity(pieces.len),
+    };
+    const stored = try writer.storeRoot(testConstRoot(list_plan, str_list_layout, list_type), .{ .ptr = @ptrCast(&roc_list) });
+
+    const image = testImage(&artifact, stored);
+    const word = const_store.image_word_size;
+    try testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, image.bytes[word..][0..word], .little));
+    const items: u32 = @intCast(std.mem.readInt(u64, image.bytes[0..word], .little));
+    const expected = [_][]const u8{ "a", text[2..] };
+    for (expected, 0..) |expected_piece, index| {
+        try testing.expectEqualStrings(expected_piece, image.strAt(items + @as(u32, @intCast(index * 3 * word))));
+    }
 }
 
 test "const store writer stores every NaN as Roc's one NaN" {
@@ -1454,29 +1840,27 @@ test "const store writer stores every NaN as Roc's one NaN" {
     defer program.deinit();
     const scalar_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
     try program.const_plans.append(testing.allocator, .scalar);
+    const f64_type = try testRootType(&program, .{ .primitive = .f64 });
+    const f32_type = try testRootType(&program, .{ .primitive = .f32 });
 
     var writer = Writer.init(testing.allocator, &artifact, &program);
     defer writer.deinit();
 
     var f64_payload: u64 = 0xfff9_2345_6789_abcd;
-    const stored_f64 = try writer.storeRoot(testConstRoot(scalar_plan, .f64), .{ .ptr = @ptrCast(&f64_payload) });
-    const f64_value = artifact.const_store.get(stored_f64.const_node);
-    try testing.expect(f64_value == .scalar and f64_value.scalar == .f64_bits);
-    try testing.expectEqual(builtins.float_bits.normalized_f64_nan_bits, f64_value.scalar.f64_bits);
+    const stored_f64 = try writer.storeRoot(testConstRoot(scalar_plan, .f64, f64_type), .{ .ptr = @ptrCast(&f64_payload) });
+    try testing.expectEqual(builtins.float_bits.normalized_f64_nan_bits, std.mem.readInt(u64, testImage(&artifact, stored_f64).rootBytes()[0..8], .little));
 
     var f32_payload: u32 = 0xffc1_2345;
-    const stored_f32 = try writer.storeRoot(testConstRoot(scalar_plan, .f32), .{ .ptr = @ptrCast(&f32_payload) });
-    const f32_value = artifact.const_store.get(stored_f32.const_node);
-    try testing.expect(f32_value == .scalar and f32_value.scalar == .f32_bits);
-    try testing.expectEqual(builtins.float_bits.normalized_f32_nan_bits, f32_value.scalar.f32_bits);
+    const stored_f32 = try writer.storeRoot(testConstRoot(scalar_plan, .f32, f32_type), .{ .ptr = @ptrCast(&f32_payload) });
+    try testing.expectEqual(builtins.float_bits.normalized_f32_nan_bits, std.mem.readInt(u32, testImage(&artifact, stored_f32).rootBytes()[0..4], .little));
 
     var finite: u64 = @bitCast(@as(f64, -2.5));
-    const stored_finite = try writer.storeRoot(testConstRoot(scalar_plan, .f64), .{ .ptr = @ptrCast(&finite) });
-    try testing.expectEqual(finite, artifact.const_store.get(stored_finite.const_node).scalar.f64_bits);
+    const stored_finite = try writer.storeRoot(testConstRoot(scalar_plan, .f64, f64_type), .{ .ptr = @ptrCast(&finite) });
+    try testing.expectEqual(finite, std.mem.readInt(u64, testImage(&artifact, stored_finite).rootBytes()[0..8], .little));
 }
 
 // Repro for https://github.com/roc-lang/roc/issues/10177
-test "const store writer stores 20KB scalar lists as shared blob" {
+test "const store writer stores a 20KB scalar list's items once in its image" {
     const testing = std.testing;
 
     var module_env = try can.ModuleEnv.init(testing.allocator, "");
@@ -1488,14 +1872,12 @@ test "const store writer stores 20KB scalar lists as shared blob" {
     var program = try LirProgram.Result.init(testing.allocator, .u64);
     defer program.deinit();
 
-    const str_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
-    try program.const_plans.append(testing.allocator, .str);
     const scalar_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
     try program.const_plans.append(testing.allocator, .scalar);
     const list_plan: LirProgram.ConstPlanId = @fromBackingInt(@intCast(program.const_plans.items.len));
     try program.const_plans.append(testing.allocator, .{ .list = scalar_plan });
     const u8_list_layout = try program.layouts.insertLayout(layout.Layout.list(.u8));
-    const u16_list_layout = try program.layouts.insertLayout(layout.Layout.list(.u16));
+    const u8_list_type = try testRootType(&program, .{ .list = try testRootType(&program, .{ .primitive = .u8 }) });
 
     var writer = Writer.init(testing.allocator, &artifact, &program);
     defer writer.deinit();
@@ -1504,41 +1886,17 @@ test "const store writer stores 20KB scalar lists as shared blob" {
     defer testing.allocator.free(bytes);
     @memset(bytes, 'A');
 
-    var roc_str = RocStr{
-        .bytes = bytes.ptr,
-        .capacity_or_alloc_ptr = RocStr.encodeCapacity(bytes.len),
-        .length = bytes.len,
-    };
-    const stored_str = try writer.storeRoot(testConstRoot(str_plan, .str), .{ .ptr = @ptrCast(&roc_str) });
-
     var roc_list = RocList{
         .bytes = bytes.ptr,
         .length = bytes.len,
         .capacity_or_alloc_ptr = RocList.encodeCapacity(bytes.len),
     };
-    const stored_list = try writer.storeRoot(testConstRoot(list_plan, u8_list_layout), .{ .ptr = @ptrCast(&roc_list) });
-
-    var roc_u16_list = RocList{
-        .bytes = bytes.ptr,
-        .length = bytes.len / @sizeOf(u16),
-        .capacity_or_alloc_ptr = RocList.encodeCapacity(bytes.len / @sizeOf(u16)),
-    };
-    const stored_u16_list = try writer.storeRoot(testConstRoot(list_plan, u16_list_layout), .{ .ptr = @ptrCast(&roc_u16_list) });
-
-    const str_value = artifact.const_store.get(stored_str.const_node);
-    try testing.expect(str_value == .str);
-    const list_value = artifact.const_store.get(stored_list.const_node);
-    try testing.expect(list_value == .list);
-    try testing.expect(list_value.list == .packed_bytes);
-    const scalar_bytes = list_value.list.packed_bytes;
-    try testing.expectEqual(@as(u32, 20 * 1024), scalar_bytes.len);
-    try testing.expectEqual(const_store.ConstPackedScalar.u8, scalar_bytes.element);
-    try testing.expectEqual(str_value.str.data, scalar_bytes.bytes.data);
-    try testing.expectEqualSlices(u8, bytes, artifact.const_store.blobBytes(scalar_bytes.bytes));
-
-    const u16_scalar_bytes = artifact.const_store.get(stored_u16_list.const_node).list.packed_bytes;
-    try testing.expectEqual(@as(u32, 10 * 1024), u16_scalar_bytes.len);
-    try testing.expectEqual(const_store.ConstPackedScalar.u16, u16_scalar_bytes.element);
+    const image = testImage(&artifact, try writer.storeRoot(testConstRoot(list_plan, u8_list_layout, u8_list_type), .{ .ptr = @ptrCast(&roc_list) }));
+    const word = const_store.image_word_size;
+    // The descriptor, then the items behind one static header word.
+    try testing.expectEqual(@as(usize, 4 * word + bytes.len), image.bytes.len);
+    const items: usize = @intCast(std.mem.readInt(u64, image.bytes[0..word], .little));
+    try testing.expectEqualSlices(u8, bytes, image.bytes[items..][0..bytes.len]);
 
     // An empty list keeps the capacity it was evaluated with.
     var roc_empty_list = RocList{
@@ -1546,7 +1904,96 @@ test "const store writer stores 20KB scalar lists as shared blob" {
         .length = 0,
         .capacity_or_alloc_ptr = RocList.encodeCapacity(bytes.len),
     };
-    const stored_empty_list = try writer.storeRoot(testConstRoot(list_plan, u8_list_layout), .{ .ptr = @ptrCast(&roc_empty_list) });
-    try testing.expectEqual(@as(u64, bytes.len), artifact.const_store.get(stored_empty_list.const_node).list.empty);
-    try testing.expectEqual(str_value.str.data, u16_scalar_bytes.bytes.data);
+    const empty = testImage(&artifact, try writer.storeRoot(testConstRoot(list_plan, u8_list_layout, u8_list_type), .{ .ptr = @ptrCast(&roc_empty_list) }));
+    try testing.expectEqual(@as(u64, bytes.len), builtins.list.RocList.decodeCapacityForWidth(std.mem.readInt(u64, empty.bytes[2 * word ..][0..word], .little)));
+}
+
+/// Publish a real pending frame with an independently owned recipe, without
+/// needing a lowered callable to exercise the writer's ownership lifecycle.
+fn pushTestBoxyRecipe(writer: *Writer, node: checked.ConstNodeId, bytes: []const u8) Allocator.Error!void {
+    const recipe = try writer.allocator.dupe(u8, bytes);
+    errdefer writer.allocator.free(recipe);
+    try writer.pushStoreFrame(.{ .boxy_fn = .{ .node = node, .recipe = recipe } }, writer.store_requests.items.len, &.{});
+}
+
+test "const store writer boxy recipe ownership clears pending frames and deinitializes" {
+    const a = std.testing.allocator;
+    var program = try LirProgram.Result.init(a, .u64);
+    defer program.deinit();
+    var store = const_store.ConstStore.init(a);
+    defer store.deinit();
+    const node = try store.reserve();
+    for ([_]bool{ false, true }) |explicit_clear| {
+        var tracking = std.testing.FailingAllocator.init(a, .{});
+        {
+            var writer = Writer.initStore(tracking.allocator(), &store, null, &program);
+            defer writer.deinit();
+            try pushTestBoxyRecipe(&writer, node, "parent");
+            try writer.pushStoreFrame(.{ .record = node }, 0, &.{});
+            try pushTestBoxyRecipe(&writer, node, "child");
+            if (explicit_clear) {
+                const freed = tracking.freed_bytes;
+                writer.clearStoreStacks();
+                try std.testing.expectEqual(@as(usize, 0), writer.store_frames.items.len);
+                try std.testing.expectEqual(freed + "parent".len + "child".len, tracking.freed_bytes);
+                writer.clearStoreStacks();
+                try std.testing.expectEqual(freed + "parent".len + "child".len, tracking.freed_bytes);
+            }
+        }
+        try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    }
+}
+
+test "const store writer boxy recipe ownership survives successful frame completion" {
+    const a = std.testing.allocator;
+    var program = try LirProgram.Result.init(a, .u64);
+    defer program.deinit();
+    var store = const_store.ConstStore.init(a);
+    defer store.deinit();
+    const node = try store.reserve();
+    var tracking = std.testing.FailingAllocator.init(a, .{});
+    {
+        var writer = Writer.initStore(tracking.allocator(), &store, null, &program);
+        defer writer.deinit();
+        try pushTestBoxyRecipe(&writer, node, "owned recipe");
+        const freed = tracking.freed_bytes;
+        _ = try writer.drainStore();
+        try std.testing.expectEqual(@as(usize, 0), writer.store_frames.items.len);
+        try std.testing.expectEqualStrings("owned recipe", store.blobData(store.get(node).boxy_fn.recipe));
+        try std.testing.expectEqual(freed + "owned recipe".len, tracking.freed_bytes);
+        writer.clearStoreStacks();
+        try std.testing.expectEqual(freed + "owned recipe".len, tracking.freed_bytes);
+    }
+    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+}
+
+test "const store writer boxy recipe ownership frees a failed popped frame only once" {
+    const a = std.testing.allocator;
+    var program = try LirProgram.Result.init(a, .u64);
+    defer program.deinit();
+    var failing_store = std.testing.FailingAllocator.init(a, .{});
+    var store = const_store.ConstStore.init(failing_store.allocator());
+    defer store.deinit();
+    const parent = try store.reserve();
+    const child = try store.reserve();
+    var tracking = std.testing.FailingAllocator.init(a, .{});
+    {
+        var writer = Writer.initStore(tracking.allocator(), &store, null, &program);
+        defer writer.deinit();
+        try pushTestBoxyRecipe(&writer, parent, "parent");
+        try pushTestBoxyRecipe(&writer, child, "child");
+        const freed = tracking.freed_bytes;
+        // The child has no remaining requests: drainStore pops it before
+        // finishStore tries to intern its recipe into the empty blob index.
+        failing_store.fail_index = failing_store.alloc_index;
+        failing_store.resize_fail_index = failing_store.resize_index;
+        try std.testing.expectError(error.OutOfMemory, writer.drainStore());
+        try std.testing.expectEqual(@as(usize, 1), writer.store_frames.items.len);
+        try std.testing.expectEqual(freed + "child".len, tracking.freed_bytes);
+        writer.clearStoreStacks();
+        try std.testing.expectEqual(freed + "child".len + "parent".len, tracking.freed_bytes);
+        writer.clearStoreStacks();
+        try std.testing.expectEqual(freed + "child".len + "parent".len, tracking.freed_bytes);
+    }
+    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
 }

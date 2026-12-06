@@ -3,7 +3,215 @@
 const TestCase = @import("parallel_runner.zig").TestCase;
 
 /// Eval regression cases.
-pub const tests = [_]TestCase{
+pub const tests = regression_cases ++
+    underEachStrategy(var_reassigned_in_if_condition) ++
+    underEachStrategy(var_reassigned_in_else_if_conditions) ++
+    underEachStrategy(var_reassigned_in_tail_if_condition) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
+    underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
+    underEachStrategy(var_reassigned_in_match_guard) ++
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives);
+
+/// `case` lowered with specialization, then without (`--specialize=no`).
+/// The wasm evaluator runs a module without the Boxy runtime object that a
+/// `roc build` links in, so the unspecialized variant runs on the native
+/// backends.
+fn underEachStrategy(comptime case: TestCase) [2]TestCase {
+    var boxy = case;
+    boxy.name = case.name ++ " (specialize=no)";
+    boxy.specialization_strategy = .boxy;
+    boxy.skip.wasm = true;
+    return .{ case, boxy };
+}
+
+// An `if` condition runs before both of its sides, so the branches and the
+// code after the `if` read a variable the condition reassigns at the version
+// it leaves.
+const var_reassigned_in_if_condition: TestCase = .{
+    .name = "a var reassigned in an if condition keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } { $x } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Each later level of an `if` chain starts from the versions every earlier
+// condition left.
+const var_reassigned_in_else_if_conditions: TestCase = .{
+    .name = "a var reassigned in each condition of an else-if chain keeps each value",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = if {
+    \\        $x = $x + 1
+    \\        $x == 5
+    \\    } { $x } else if {
+    \\        $x = $x * 10
+    \\        $x == 20
+    \\    } { $x + 1 } else { $x + 100 }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(4), f(1), f(2))
+    ,
+    .expected = .{ .inspect_str = "(5005, 21020, 130030)" },
+};
+
+// In tail position every branch returns, and still starts from the version
+// the condition leaves.
+const var_reassigned_in_tail_if_condition: TestCase = .{
+    .name = "a var reassigned in a tail if condition keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    if {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } { $x } else { $x + 100 }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A match scrutinee runs before every guard and branch, so they and the code
+// after the match read a variable the scrutinee reassigns at the version it
+// leaves.
+const var_reassigned_in_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in the branches and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x + 1
+    \\        $x == 2
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 106006)" },
+};
+
+// Alternatives sharing one body, and a guard, read the scrutinee's version
+// too.
+const var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm: TestCase = .{
+    .name = "a var reassigned in a match scrutinee keeps that value in guards and shared arms",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match {
+    \\        $x = $x * 2
+    \\        if $x > 4 Red else if $x > 2 Green else Blue
+    \\    } {
+    \\        Red | Green => $x
+    \\        Blue if $x > 0 => $x + 100
+    \\        Blue => 7
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(3), f(0))
+    ,
+    .expected = .{ .inspect_str = "(102002, 6006, 7000)" },
+};
+
+const var_reassigned_in_tail_match_scrutinee: TestCase = .{
+    .name = "a var reassigned in a tail match scrutinee keeps that value in the branches",
+    .source_kind = .module,
+    .source =
+    \\g : I64 -> I64
+    \\g = |n| {
+    \\    var $x = n
+    \\    match {
+    \\        $x = $x * 3
+    \\        $x > 5
+    \\    } {
+    \\        True => $x
+    \\        False => $x + 100
+    \\    }
+    \\}
+    \\
+    \\main = (g(1), g(2))
+    ,
+    .expected = .{ .inspect_str = "(103, 6)" },
+};
+
+// A guard runs before its branch body, which reads a variable the guard
+// reassigns at the version it leaves.
+const var_reassigned_in_match_guard: TestCase = .{
+    .name = "a var reassigned in a match guard keeps that value in its branch and after",
+    .source_kind = .module,
+    .source =
+    \\f : I64 -> I64
+    \\f = |n| {
+    \\    var $x = n
+    \\    y = match n {
+    \\        k if {
+    \\            $x = $x + 1
+    \\            k > 0
+    \\        } => $x
+    \\        _ => 100
+    \\    }
+    \\    y * 1000 + $x
+    \\}
+    \\
+    \\main = (f(1), f(5))
+    ,
+    .expected = .{ .inspect_str = "(2002, 6006)" },
+};
+
+// A guard of several alternatives sharing one body, reassigning a
+// reference-counted var.
+const refcounted_var_reassigned_in_guard_of_alternatives: TestCase = .{
+    .name = "a refcounted var reassigned in a guard of alternatives keeps that value in their body and after",
+    .source_kind = .module,
+    .source =
+    \\f : List(Str), Str -> Str
+    \\f = |items, sep| {
+    \\    var $acc = Str.concat("start", sep)
+    \\    tag = match items {
+    \\        [first, ..] | [_, first] if {
+    \\            $acc = Str.concat($acc, first)
+    \\            Str.count_utf8_bytes(first) > 2
+    \\        } => Str.concat($acc, "!")
+    \\        [] => "none"
+    \\        _ => "other"
+    \\    }
+    \\    "${tag}|${$acc}"
+    \\}
+    \\
+    \\main = (f(["hello", "x"], ":"), f([], ":"))
+    ,
+    .expected = .{ .inspect_str = "(\"start:hello!|start:hello\", \"none|start:\")" },
+};
+
+const regression_cases = [_]TestCase{
     .{
         // `Str.from_utf8_lossy` returns independently owned storage. The Wasm
         // lowering must not reinterpret the consumed List allocation as the
@@ -291,7 +499,7 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "Blah" },
     },
     .{
-        .name = "regression B046: heterogeneous custom times dispatch lowers RHS as I64",
+        .name = "regression B046: heterogeneous custom times dispatch lowers its argument as I64",
         .source_kind = .module,
         .source =
         \\Duration := { seconds: I64 }.{
@@ -303,7 +511,7 @@ pub const tests = [_]TestCase{
         \\my_duration = { seconds: 60 }
         \\
         \\result : Duration
-        \\result = my_duration * 5
+        \\result = my_duration.times(5)
         \\
         \\main = result.seconds
         ,
@@ -547,14 +755,14 @@ pub const tests = [_]TestCase{
         .expected = .{ .problem = {} },
     },
     .{
-        .name = "regression B091: polymorphic top-level constant is rejected before runtime planning",
+        .name = "regression B091: top-level constant with an unpinned item type inspects as its value",
         .source_kind = .module,
         .source =
         \\x = []
         \\
         \\main = Str.inspect(x)
         ,
-        .expected = .{ .problem = {} },
+        .expected = .{ .inspect_str = "\"[]\"" },
     },
     .{
         .name = "regression B092: ambiguous List.sum on empty list is rejected",
@@ -866,7 +1074,7 @@ pub const tests = [_]TestCase{
             .name = "Make",
             .source =
             \\Make := [].{
-            \\    make : Str -> a where [a.from_interpolation : List(Str) -> Try((List(Str) -> a), [InvalidInterpolation(Str)])]
+            \\    make : Str -> a where [a.from_interpolation : List(Str) -> Try((Iter(Str) -> a), [InvalidInterpolation(Str)])]
             \\    make = |name| "hello ${name}!"
             \\}
             ,
@@ -874,7 +1082,7 @@ pub const tests = [_]TestCase{
         .source =
         \\import Make
         \\Greeting := [Greeting(Str)].{
-        \\    from_interpolation : List(Str) -> Try((List(Str) -> Greeting), [InvalidInterpolation(Str)])
+        \\    from_interpolation : List(Str) -> Try((Iter(Str) -> Greeting), [InvalidInterpolation(Str)])
         \\    from_interpolation = |segments| Str.from_interpolation(segments).map_ok(|assemble| |values| Greeting(assemble(values)))
         \\}
         \\main : Greeting
@@ -936,5 +1144,973 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "(11, 20)" },
+    },
+    .{
+        .name = "copied method requirements (lss): closure over two receivers whose nested call's requirement is replaced",
+        .source_kind = .module,
+        .source =
+        \\func = |a, b| {
+        \\    add_ab = |x| a + b + x
+        \\    add_ab(10)
+        \\}
+        \\
+        \\main = func(1.U64, 2)
+        ,
+        .expected = .{ .inspect_str = "13" },
+    },
+    .{
+        .name = "copied method requirements (boxy): closure over two receivers whose nested call's requirement is replaced",
+        .source_kind = .module,
+        .source =
+        \\func = |a, b| {
+        \\    add_ab = |x| a + b + x
+        \\    add_ab(10)
+        \\}
+        \\
+        \\main = func(1.U64, 2)
+        ,
+        .expected = .{ .inspect_str = "13" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): nested definition called twice through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> U64
+        \\    read = |s| s.n
+        \\}
+        \\
+        \\poly = |s, t| {
+        \\    helper = |x| s.read() + x
+        \\    (helper(t), helper(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = poly(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(7, 8)" },
+    },
+    .{
+        .name = "copied method requirements (boxy): nested definition called twice through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> U64
+        \\    read = |s| s.n
+        \\}
+        \\
+        \\poly = |s, t| {
+        \\    helper = |x| s.read() + x
+        \\    (helper(t), helper(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = poly(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(7, 8)" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): nested definition with ? called twice through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> Try(U64, [Other])
+        \\    read = |s| if s.n > 5 Err(Other) else Ok(s.n)
+        \\}
+        \\
+        \\poly = |s, t| {
+        \\    helper = |x| {
+        \\        m = s.read()?
+        \\        Ok(m + x)
+        \\    }
+        \\    (helper(t), helper(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = poly(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(Ok(7), Ok(8))" },
+    },
+    .{
+        .name = "copied method requirements (boxy): nested definition with ? called twice through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> Try(U64, [Other])
+        \\    read = |s| if s.n > 5 Err(Other) else Ok(s.n)
+        \\}
+        \\
+        \\poly = |s, t| {
+        \\    helper = |x| {
+        \\        m = s.read()?
+        \\        Ok(m + x)
+        \\    }
+        \\    (helper(t), helper(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = poly(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(Ok(7), Ok(8))" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): escaping nested definition keeps its method requirement",
+        .source_kind = .module,
+        .source =
+        \\W := [W].{
+        \\    wrap : W, x -> List(x)
+        \\    wrap = |_, x| [x, x]
+        \\}
+        \\
+        \\a = |outer| {
+        \\    helper = |v| outer.wrap(v)
+        \\    _x = List.len(helper(1.U8))
+        \\    helper
+        \\}
+        \\
+        \\main = List.len(a(W.W)(3.U8))
+        ,
+        .expected = .{ .inspect_str = "2" },
+    },
+    .{
+        .name = "copied method requirements (boxy): escaping nested definition keeps its method requirement",
+        .source_kind = .module,
+        .source =
+        \\W := [W].{
+        \\    wrap : W, x -> List(x)
+        \\    wrap = |_, x| [x, x]
+        \\}
+        \\
+        \\a = |outer| {
+        \\    helper = |v| outer.wrap(v)
+        \\    _x = List.len(helper(1.U8))
+        \\    helper
+        \\}
+        \\
+        \\main = List.len(a(W.W)(3.U8))
+        ,
+        .expected = .{ .inspect_str = "2" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): nested definitions sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    helper = |v| outer.id(v)
+        \\    other = |w| helper(w)
+        \\    other(helper(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+    },
+    .{
+        .name = "copied method requirements (boxy): nested definitions sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    helper = |v| outer.id(v)
+        \\    other = |w| helper(w)
+        \\    other(helper(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): helpers nested two deep sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |v| {
+        \\        h2 = |w| outer.id(w)
+        \\        h2(v)
+        \\    }
+        \\    h1(h1(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+    },
+    .{
+        .name = "copied method requirements (boxy): helpers nested two deep sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |v| {
+        \\        h2 = |w| outer.id(w)
+        \\        h2(v)
+        \\    }
+        \\    h1(h1(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): helpers nested three deep, each used twice, sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |v| {
+        \\        h2 = |w| {
+        \\            h3 = |z| outer.id(z)
+        \\            h3(h3(w))
+        \\        }
+        \\        h2(h2(v))
+        \\    }
+        \\    h1(h1(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+    },
+    .{
+        .name = "copied method requirements (boxy): helpers nested three deep, each used twice, sharing an enclosing receiver's method",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |v| {
+        \\        h2 = |w| {
+        \\            h3 = |z| outer.id(z)
+        \\            h3(h3(w))
+        \\        }
+        \\        h2(h2(v))
+        \\    }
+        \\    h1(h1(x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "5" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): helpers nested two deep with ? through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> Try(U64, [Other])
+        \\    read = |s| if s.n > 5 Err(Other) else Ok(s.n)
+        \\}
+        \\
+        \\a = |s, t| {
+        \\    h1 = |v| {
+        \\        h2 = |x| {
+        \\            m = s.read()?
+        \\            Ok(m + x)
+        \\        }
+        \\        first = h2(v)?
+        \\        h2(first)
+        \\    }
+        \\    (h1(t), h1(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = a(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(Ok(12), Ok(13))" },
+    },
+    .{
+        .name = "copied method requirements (boxy): helpers nested two deep with ? through a method on the enclosing argument",
+        .source_kind = .module,
+        .source =
+        \\Src := { n : U64 }.{
+        \\    read : Src -> Try(U64, [Other])
+        \\    read = |s| if s.n > 5 Err(Other) else Ok(s.n)
+        \\}
+        \\
+        \\a = |s, t| {
+        \\    h1 = |v| {
+        \\        h2 = |x| {
+        \\            m = s.read()?
+        \\            Ok(m + x)
+        \\        }
+        \\        first = h2(v)?
+        \\        h2(first)
+        \\    }
+        \\    (h1(t), h1(t + 1))
+        \\}
+        \\
+        \\src : Src
+        \\src = { n: 5 }
+        \\
+        \\main = a(src, 2)
+        ,
+        .expected = .{ .inspect_str = "(Ok(12), Ok(13))" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): nested helper with its own generic parameter beside the captured receiver",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\P := [P].{
+        \\    pick : P, x -> U64
+        \\    pick = |_, _| 1
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |p, v| {
+        \\        h2 = |q, w| outer.id(w) + q.pick(w)
+        \\        h2(P.P, h2(p, v))
+        \\    }
+        \\    h1(P.P, h1(P.P, x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "9" },
+    },
+    .{
+        .name = "copied method requirements (boxy): nested helper with its own generic parameter beside the captured receiver",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\P := [P].{
+        \\    pick : P, x -> U64
+        \\    pick = |_, _| 1
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h1 = |p, v| {
+        \\        h2 = |q, w| outer.id(w) + q.pick(w)
+        \\        h2(P.P, h2(p, v))
+        \\    }
+        \\    h1(P.P, h1(P.P, x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "9" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        .name = "copied method requirements (lss): nested helper adding to its captured receiver's method result, used twice",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\P := [P].{
+        \\    pick : P, x -> U64
+        \\    pick = |_, _| 1
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h2 = |q, w| outer.id(w) + q.pick(w)
+        \\    h2(P.P, h2(P.P, x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "7" },
+    },
+    .{
+        .name = "copied method requirements (boxy): nested helper adding to its captured receiver's method result, used twice",
+        .source_kind = .module,
+        .source =
+        \\I := [I].{
+        \\    id : I, x -> x
+        \\    id = |_, x| x
+        \\}
+        \\
+        \\P := [P].{
+        \\    pick : P, x -> U64
+        \\    pick = |_, _| 1
+        \\}
+        \\
+        \\a = |outer, x| {
+        \\    h2 = |q, w| outer.id(w) + q.pick(w)
+        \\    h2(P.P, h2(P.P, x))
+        \\}
+        \\
+        \\main = a(I.I, 5.U64)
+        ,
+        .expected = .{ .inspect_str = "7" },
+        .specialization_strategy = .boxy,
+        .skip = .{ .wasm = true },
+    },
+    .{
+        // Nothing pins the record's field kind: no annotation names the
+        // record and no field is read. The field's value is a method call on
+        // a list literal, whose generated iterator representation is selected
+        // for the field's value cell before the record commits the field to
+        // `required`.
+        .name = "record literal with an unpinned field kind holds an iterator a method call on a list literal produces",
+        .source_kind = .module,
+        .source =
+        \\count = |n| {
+        \\    held = ({ items: [1.U8, 2].iter() }, n)
+        \\    held.1
+        \\}
+        \\
+        \\main : U64
+        \\main = count(2)
+        ,
+        .expected = .{ .inspect_str = "2" },
+    },
+    .{
+        // The same record passed through a generic function, whose request
+        // keys on the record's type before the record is constructed.
+        .name = "record literal with an unpinned field kind and an iterator field passes through a generic function",
+        .source_kind = .module,
+        .source =
+        \\keep : a -> a
+        \\keep = |value| value
+        \\
+        \\count = |n| {
+        \\    held = (keep({ items: [1.U8, 2].iter().map(|item| item + 1) }), n)
+        \\    held.1
+        \\}
+        \\
+        \\main : U64
+        \\main = count(3)
+        ,
+        .expected = .{ .inspect_str = "3" },
+    },
+    .{
+        // Two calls of one generic function with records of one shape: the
+        // second request's field kind is still undetermined when it joins the
+        // first request, whose record is already constructed.
+        .name = "two record literals with unpinned field kinds and iterator fields share one generic function request",
+        .source_kind = .module,
+        .source =
+        \\keep : a -> a
+        \\keep = |value| value
+        \\
+        \\count = |n| {
+        \\    first = (keep({ items: [1.U8, 2].iter() }), n)
+        \\    second = (keep({ items: [3.U8].iter() }), first.1 + 1)
+        \\    second.1
+        \\}
+        \\
+        \\main : U64
+        \\main = count(4)
+        ,
+        .expected = .{ .inspect_str = "5" },
+    },
+    .{
+        // Records of one shape built from different iterator producers share
+        // one list element type.
+        .name = "list of record literals with unpinned field kinds holds iterators from different producers",
+        .source_kind = .module,
+        .source =
+        \\count = |n| {
+        \\    held = ([{ items: [1.U8, 2].iter() }, { items: [3.U8].iter().map(|item| item + 1) }], n)
+        \\    held.0.len() + held.1
+        \\}
+        \\
+        \\main : U64
+        \\main = count(5)
+        ,
+        .expected = .{ .inspect_str = "7" },
+    },
+    .{
+        // Nothing produces the empty list's iterators, so the pattern binder
+        // is the ordinary public `Iter`, and the loop's iterable request keeps
+        // it from merging into the generated-private representation the other
+        // branch produces. The match joins a public view with a private
+        // selection.
+        .name = "match joins a public iterator pattern binder with a produced iterator",
+        .source_kind = .module,
+        .source =
+        \\digits = |seed| {
+        \\    its : List(Iter(U8))
+        \\    its = []
+        \\    var $digits = seed
+        \\    for item in (match its { [first, ..] => first, _ => [9.U8].iter() }) {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\main : U64
+        \\main = digits(1)
+        ,
+        .expected = .{ .inspect_str = "19" },
+    },
+    .{
+        // The same join with the produced iterator's branch first.
+        .name = "match joins a produced iterator with a public iterator pattern binder",
+        .source_kind = .module,
+        .source =
+        \\digits = |seed| {
+        \\    its : List(Iter(U8))
+        \\    its = []
+        \\    var $digits = seed
+        \\    for item in (match its { [] => [9.U8].iter().map(|item| item - 1), [first, ..] => first }) {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\main : U64
+        \\main = digits(2)
+        ,
+        .expected = .{ .inspect_str = "28" },
+    },
+    .{
+        .name = "Try default joins a public iterator payload with a produced iterator",
+        .source_kind = .module,
+        .source =
+        \\digits = |seed| {
+        \\    held : Try(Iter(U8), Str)
+        \\    held = Err("none")
+        \\    var $digits = seed
+        \\    for item in (held ?? [7.U8, 8].iter()) {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\main : U64
+        \\main = digits(3)
+        ,
+        .expected = .{ .inspect_str = "378" },
+    },
+    .{
+        // The inner match selects a private representation over its public
+        // branch, and the outer `if` joins that selection with another
+        // producer's.
+        .name = "nested join carries a public iterator branch into the outer selection",
+        .source_kind = .module,
+        .source =
+        \\digits = |seed| {
+        \\    its : List(Iter(U8))
+        \\    its = []
+        \\    var $digits = seed
+        \\    for item in (if seed > 100 { [1.U8].iter() } else { match its { [first, ..] => first, _ => [9.U8].iter().map(|item| item - 3) } }) {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\main : U64
+        \\main = digits(5)
+        ,
+        .expected = .{ .inspect_str = "56" },
+    },
+    .{
+        // The early return yields a public iterator and the body's final
+        // expression a generated-private one, which becomes the lambda's
+        // output witness; the return names that same result.
+        .name = "early return of a public iterator from a lambda whose body produces one",
+        .source_kind = .module,
+        .source =
+        \\digits = |seed| {
+        \\    its : List(Iter(U8))
+        \\    its = []
+        \\    pick = |held| {
+        \\        for it in held {
+        \\            return it
+        \\        }
+        \\        [9.U8].iter()
+        \\    }
+        \\    var $digits = seed
+        \\    for item in pick(its) {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\main : U64
+        \\main = digits(4)
+        ,
+        .expected = .{ .inspect_str = "49" },
+    },
+    .{
+        // `Box.box` is specialized at a function whose result is a produced
+        // iterator, so its parameter, a bare type variable, takes that
+        // function's public interface.
+        .name = "a boxed function returning a produced iterator is unboxed and called",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |n| {
+        \\    make = Box.unbox(Box.box(|| [1.U8, 2].iter().map(|item| item + 1)))
+        \\    digits(make()) + n
+        \\}
+        \\
+        \\main : U64
+        \\main = run(0)
+        ,
+        .expected = .{ .inspect_str = "23" },
+    },
+    .{
+        // The loop's iterator is specialized at a list whose element is a
+        // function with a produced iterator for a result.
+        .name = "a list of functions returning produced iterators is walked and called",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |n| {
+        \\    makers = [|| [1.U8, 2].iter(), || [3.U8].iter().map(|item| item + 1)]
+        \\    var $total = 0.U64
+        \\    for make in makers {
+        \\        $total = $total * 100 + digits(make())
+        \\    }
+        \\    $total + n
+        \\}
+        \\
+        \\main : U64
+        \\main = run(0)
+        ,
+        .expected = .{ .inspect_str = "1204" },
+    },
+    .{
+        // The identity's parameter is a bare type variable at each call, and
+        // the function sits one container below it.
+        .name = "functions returning iterators cross a generic procedure inside a record and a tag",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\id : a -> a
+        \\id = |x| x
+        \\
+        \\run = |n| {
+        \\    record = id({ make: || [1.U8, 2].iter(), count: 3.U64 })
+        \\    tagged = id(if n > 0 { Ok(|| [5.U8, 6].iter()) } else { Err(6.U64) })
+        \\    from_tag = match tagged {
+        \\        Ok(make) => digits(make())
+        \\        Err(code) => code
+        \\    }
+        \\    digits((record.make)()) * 1000 + record.count * 100 + from_tag
+        \\}
+        \\
+        \\main : U64
+        \\main = run(2)
+        ,
+        .expected = .{ .inspect_str = "12356" },
+    },
+    .{
+        // The produced iterator is below a record field and below a second
+        // function's result in the boxed function's type.
+        .name = "a boxed function returns a record and a function that hold produced iterators",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |n| {
+        \\    record = Box.unbox(Box.box(|| { it: [1.U8, 2].iter(), count: 3.U64 }))()
+        \\    nested = Box.unbox(Box.box(|| || [4.U8, 5].iter()))
+        \\    digits(record.it) * 1000 + record.count * 100 + digits(nested()()) + n
+        \\}
+        \\
+        \\main : U64
+        \\main = run(0)
+        ,
+        .expected = .{ .inspect_str = "12345" },
+    },
+    .{
+        // Both branches are functions whose results are distinct produced
+        // iterators; one of them crossed a box.
+        .name = "an unboxed function returning a produced iterator joins a local one",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |n| {
+        \\    held = Box.unbox(Box.box(|| [1.U8, 2].iter()))
+        \\    make = if n > 1 { held } else { || [9.U8].iter().map(|item| item - 1) }
+        \\    digits(make())
+        \\}
+        \\
+        \\main : U64
+        \\main = run(2) * 10 + run(1)
+        ,
+        .expected = .{ .inspect_str = "128" },
+    },
+    .{
+        // The adapter's step matches the inner step result against a pattern
+        // whose public `Iter(item)` holds private evidence through `item`, so
+        // both sides of the relation hold some.
+        .name = "an adapter over an iterator of produced iterators",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |seed| {
+        \\    sums = [[1.U8, 2].iter(), [3.U8].iter()].iter().map(|it| digits(it))
+        \\    var $total = seed
+        \\    for sum in sums {
+        \\        $total = $total * 100 + sum
+        \\    }
+        \\    $total
+        \\}
+        \\
+        \\main : U64
+        \\main = run(0)
+        ,
+        .expected = .{ .inspect_str = "1203" },
+    },
+    .{
+        // The items are functions whose results are produced iterators.
+        .name = "adapters over an iterator of functions returning produced iterators",
+        .source_kind = .module,
+        .source =
+        \\digits : Iter(U8) -> U64
+        \\digits = |items| {
+        \\    var $digits = 0
+        \\    for item in items {
+        \\        $digits = $digits * 10 + item.to_u64()
+        \\    }
+        \\    $digits
+        \\}
+        \\
+        \\run = |seed| {
+        \\    made = [|| [1.U8, 2].iter(), || [3.U8].iter()].iter().map(|make| make())
+        \\    kept = [|| [4.U8, 5].iter(), || [6.U8].iter()].iter().keep_if(|make| digits(make()) > 10)
+        \\    var $total = seed
+        \\    for it in made {
+        \\        $total = $total * 100 + digits(it)
+        \\    }
+        \\    for make in kept {
+        \\        $total = $total * 100 + digits(make())
+        \\    }
+        \\    $total
+        \\}
+        \\
+        \\main : U64
+        \\main = run(0)
+        ,
+        .expected = .{ .inspect_str = "120345" },
+    },
+    .{
+        // Found by `fuzz-canonicalize`. The request's result is uninhabited
+        // (`Try([], [B([])])`), and the body's own row is narrower than the
+        // composed `?` result, so the body must not be equated with it.
+        .name = "composed try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? B
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "composed mapped try result requested at an uninhabited row lowers its diverging body",
+        .source_kind = .module,
+        .source =
+        \\t = |r| {
+        \\    _ = r ? |e| B(e)
+        \\    crash "x"
+        \\}
+        \\
+        \\main = t(Ok({}))
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        // Found by `fuzz-canonicalize`. `items` reads `elem` at
+        // `[Elemm, Element(p, a)]`: `a` is `items`'s own variable, which each
+        // instance fixes, and `p`, the `_` payload, is decided. Each instance
+        // of `items` reads `elem`'s instance at `p`'s one instantiation.
+        .name = "polymorphic constant read at a decided payload variable restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem : [Elemm, Element(_b, _a)]
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(_, x) => [x]
+        \\    Elemm => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // The scrutinee's row is open past the patterns' tags, and that
+        // tail is decided.
+        .name = "polymorphic constant read at a decided row tail restores its instance",
+        .source_kind = .module,
+        .source =
+        \\elem = Elemm
+        \\
+        \\items = match elem {
+        \\    Element(x) => [x]
+        \\    _ => []
+        \\}
+        \\
+        \\count : List(U64)
+        \\count = items
+        \\
+        \\main = count.len()
+        ,
+        .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // `x` reads `f` without calling it and `f` reads `x`, so they are
+        // one binding group. `x` is a value, so it stays weak in the group's
+        // shared generalization: one number type, defaulted to `Dec`, and no
+        // polymorphic constant whose instance root seals that type to `[]`.
+        .name = "a value in a recursive group with a function is weak",
+        .source_kind = .module,
+        .source =
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    3
+        \\}
+        \\
+        \\main = f({}) + x
+        ,
+        .expected = .{ .inspect_str = "6.0" },
+    },
+    .{
+        // Found by the check-syntax fuzzer. `dbg` inspects its operand's
+        // value, so an operand rejected by a type mismatch retires the `dbg`
+        // (design.md "Erroneous Call Operand Retirement"). Lowering the
+        // compile-time root `shown` must not inspect a value of the
+        // erroneous type.
+        .name = "dbg expression over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = dbg Str.concat(1.U8, "x")
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
+    .{
+        // The statement form: a `dbg` statement over a rejected operand is
+        // rejected like an expression statement over one, and evaluates the
+        // operand's runtime error.
+        .name = "dbg statement over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = {
+        \\    dbg Str.concat(1.U8, "x")
+        \\    {}
+        \\}
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
     },
 };

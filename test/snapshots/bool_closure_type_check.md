@@ -33,12 +33,12 @@ NO CHANGE
 ~~~
 # CANONICALIZE
 ~~~clojure
-(e-call (constraint-fn-var 224)
+(e-call (constraint-fn-var 225)
 	(e-lambda
 		(args
 			(p-assign (ident "x")))
-		(e-call (constraint-fn-var 219)
-			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "18406") (target-def "18406"))
+		(e-call (constraint-fn-var 220)
+			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19428") (target-def "19428"))
 			(e-lookup-local
 				(p-assign (ident "x")))))
 	(e-tag (name "True")))

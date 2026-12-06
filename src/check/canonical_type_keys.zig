@@ -94,14 +94,21 @@ pub fn identityVarsFromVar(
 }
 
 /// Whether the canonical-key walk enumerates a variable with this descriptor
-/// as an identity variable: a flex, a rigid (`#polarity` markers included), or
-/// an identity the checker explicitly closed to `[]`. Every producer of a
-/// scheme instantiation's substitution pairs exactly these variables.
+/// as an identity variable: a flex or a rigid (`#polarity` markers included).
+/// Every producer of a scheme instantiation's substitution pairs exactly these
+/// variables.
 pub fn isIdentityVariable(desc: types.Descriptor) bool {
-    if (desc.flags.empty_tag_union_is_default) return true;
     return switch (desc.content) {
         .flex, .rigid => true,
         .alias, .field_presence, .structure, .err => false,
+    };
+}
+
+/// `isIdentityVariable`, judged from the descriptor's stored word.
+pub fn isIdentityVariableWord(word: types.Descriptor.Word) bool {
+    return switch (word.kind) {
+        .flex, .rigid => true,
+        .alias, .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => false,
     };
 }
 
@@ -199,7 +206,8 @@ pub fn schemeFromVar(
 }
 
 /// A source scheme's key: its root type's key in the scheme namespace.
-fn schemeKeyForType(key: canonical.CanonicalTypeKey) canonical.CanonicalTypeSchemeKey {
+/// The scheme key of a type whose key is `key`.
+pub fn schemeKeyForType(key: canonical.CanonicalTypeKey) canonical.CanonicalTypeSchemeKey {
     var hasher = TypeDigestHasher.init();
     hasher.update(&.{@backingInt(KeyTag.canonical_type_scheme)});
     hasher.update(&key.bytes);
@@ -290,6 +298,36 @@ pub const TypeWriter = struct {
         self.digester.retain = true;
     }
 
+    pub const KeyMemory = struct {
+        engine: type_key_engine.RetainedBytes = .{},
+        adapter_scratch: usize = 0,
+        owned_ranks: usize = 0,
+        nodes: usize = 0,
+        classes: usize = 0,
+        summaries: usize = 0,
+        map_nodes: usize = 0,
+    };
+
+    /// The plain retained key writer used by SealedTypeKeys. Mode-specific
+    /// digesters and inspection are not used by that owner.
+    pub fn retainedKeyMemory(self: *const TypeWriter) KeyMemory {
+        const adapter = &self.digester.adapter;
+        const engine = &self.digester.engine;
+        var result = KeyMemory{
+            .engine = engine.retainedBytes(),
+            .owned_ranks = type_key_engine.listRetainedBytes(adapter.rank_scratch.ranks),
+            .nodes = engine.node_info.count(),
+            .classes = engine.classes.items.len,
+            .summaries = engine.summaries.items.len,
+            .map_nodes = engine.maps.nodes.items.len,
+        };
+        inline for (.{ "fields", "tags", "field_sort_scratch", "tag_sort_scratch" }) |field| {
+            result.adapter_scratch += type_key_engine.listRetainedBytes(@field(adapter, field));
+        }
+        result.adapter_scratch += type_key_engine.stackRetainedBytes(adapter.ext_seen);
+        return result;
+    }
+
     pub fn fromVar(self: *TypeWriter, var_: Var) Allocator.Error!TypeKeyInfo {
         return try self.digester.info(var_);
     }
@@ -352,12 +390,21 @@ pub const TypeWriter = struct {
     }
 
     /// Enumerate a callable and its explicit relations under one fresh
-    /// numbering, retaining only scratch capacity between schemes.
+    /// numbering, retaining only scratch capacity between schemes. The walk
+    /// also notes whether it reached an uncommitted tag tail
+    /// (`lastSchemeHeldUncommittedTagTail`).
     pub fn identityVarsFromScheme(self: *TypeWriter, root: Var, relation_roots: []const Var) Allocator.Error![]Var {
         self.inspector.resetDigest();
+        self.inspector.adapter.saw_uncommitted_tag_tail = false;
         try self.inspector.writeVar(root);
         for (relation_roots) |relation_root| try self.inspector.writeVar(relation_root);
         return self.inspector.allocator.dupe(Var, self.inspector.identity_variables.items);
+    }
+
+    /// Whether the last `identityVarsFromScheme` walk reached an uncommitted
+    /// tag tail a scheme quantifies (design.md "Uncommitted Tag Tails").
+    pub fn lastSchemeHeldUncommittedTagTail(self: *const TypeWriter) bool {
+        return self.inspector.adapter.saw_uncommitted_tag_tail;
     }
 
     /// Enumerate ordinary structure without following identity constraints.
@@ -395,6 +442,14 @@ pub const TypeWriter = struct {
         self.inspector.resetDigest();
         try self.inspector.writeVar(var_);
         try out.appendSlice(self.inspector.allocator, self.inspector.identity_variables.items);
+    }
+
+    /// Like `appendIdentityVarsFromVar`, enumerating ordinary structure only:
+    /// the method requirements attached to an identity are not followed.
+    pub fn appendIdentityVarsFromVarIgnoringConstraints(self: *TypeWriter, var_: Var, out: *std.ArrayListUnmanaged(Var)) Allocator.Error!void {
+        self.inspector.walk_identity_constraints = false;
+        defer self.inspector.walk_identity_constraints = true;
+        try self.appendIdentityVarsFromVar(var_, out);
     }
 
     /// Like `appendIdentityVarsFromVar`, treating every var whose resolved
@@ -501,6 +556,10 @@ const SourceAdapter = struct {
     /// Whether a nominal whose declaration is invalid marks its description
     /// erroneous; only a traversal that detects errors reads the mark.
     detect_invalid_nominals: bool = false,
+    /// Whether a description since the last reset was of an uncommitted tag
+    /// tail a scheme quantifies (`SealedTypeView.uncommittedTagTail`), which
+    /// a scheme walk reports (`TypeWriter.identityVarsFromScheme`).
+    saw_uncommitted_tag_tail: bool = false,
     rank_scratch: base.TextRankCache,
     text_ranks: []const u32 = &.{},
     fields: std.ArrayList(RecordFieldForKey) = .empty,
@@ -562,11 +621,12 @@ const SourceAdapter = struct {
             return .leaf;
         }
 
-        // The checker explicitly records when it closes an otherwise
-        // unresolved identity to `[]`; the surviving root is that identity.
-        if (resolved.desc.flags.empty_tag_union_is_default) {
-            return try self.describeIdentity(sink, var_, .defaulted_empty_tag_union, null, types.StaticDispatchConstraint.SafeList.Range.empty());
-        }
+        if (resolved.desc.flags.uncommitted_tag_tail) switch (resolved.desc.content) {
+            .structure => |flat| if (flat == .empty_tag_union) {
+                self.saw_uncommitted_tag_tail = true;
+            },
+            .flex, .rigid, .alias, .field_presence, .err => {},
+        };
 
         switch (resolved.desc.content) {
             .flex => |flex| {
@@ -669,6 +729,10 @@ const SourceAdapter = struct {
                 try tag(sink, .nominal);
                 try self.namedSourceIdentity(sink, nominal.origin_module, nominal.ident.ident_idx, nominal.sourceDeclOptional());
                 try sink.boolean(nominal.isOpaque());
+                // A declaration in a function body's application lists its
+                // context arguments after its declared ones (design.md
+                // "Body-Local Type Context"), so two instantiations of a body
+                // never share one key.
                 const args = self.store.sliceNominalArgs(nominal);
                 try sink.varint(@intCast(args.len));
                 for (args) |arg| try self.child(sink, arg);
@@ -714,7 +778,12 @@ const SourceAdapter = struct {
                     .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .tag_union => break,
                 },
                 .tag_union => switch (flat) {
-                    .empty_tag_union => return null,
+                    .empty_tag_union => {
+                        // The row ends here, so no walk visits its tail as a
+                        // node of its own.
+                        if (resolved.desc.flags.uncommitted_tag_tail) self.saw_uncommitted_tag_tail = true;
+                        return null;
+                    },
                     .tag_union => |tag_union| {
                         try self.appendTags(tag_union.tags);
                         tail = tag_union.ext;
@@ -943,7 +1012,6 @@ pub const KeyTag = enum(u8) {
     err_var,
     flex,
     rigid,
-    defaulted_empty_tag_union,
     identity_var_anchor,
     identity_var_ref,
     cycle,
@@ -1087,7 +1155,7 @@ const Inspector = struct {
             }
             const item = items[frame.item];
             frame.item += 1;
-            if (item.isChild()) try self.visit(item.child);
+            if (item.child.get()) |child| try self.visit(child);
         }
         if (self.adapter.duplicate_row) |row| {
             if (self.duplicate_row == null) self.duplicate_row = row;
@@ -2071,7 +2139,7 @@ const KeyEncodingReader = struct {
             },
             .cycle, .identity_var_ref => if (try self.varint() == 0) return error.TestUnexpectedResult,
             .identity_var_anchor, .err_var, .opaque_root => _ = try self.varint(),
-            .flex, .rigid, .defaulted_empty_tag_union => {
+            .flex, .rigid => {
                 if (try self.boolean()) try self.lengthPrefixed();
                 if (try self.varint() != 0) return error.TestUnexpectedResult;
             },
@@ -2111,7 +2179,6 @@ const KeyEncodingReader = struct {
                             .err_var,
                             .flex,
                             .rigid,
-                            .defaulted_empty_tag_union,
                             .identity_var_anchor,
                             .identity_var_ref,
                             .cycle,
@@ -2584,4 +2651,29 @@ test "keying every link of a constrained-variable chain takes work linear in its
     // Doubling the chain at most roughly doubles the work; the quadratic
     // walk of every link's whole remaining chain quadrupled it.
     try std.testing.expect(work[1] * 10 <= work[0] * 25);
+}
+
+test "type key retained byte accounting matches a live composed writer" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.initCapacity(gpa, 16, 8);
+    defer store.deinit();
+    const variable = try store.fresh();
+    const cyclic = try store.fresh();
+    try store.setVarContent(cyclic, .{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ cyclic, variable }) } } });
+    const outer = try store.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try store.appendVars(&.{ cyclic, variable, cyclic }) } } });
+    const fresh = try fromVarInfo(gpa, &store, &env, outer);
+    var counted = std.testing.FailingAllocator.init(gpa, .{});
+    var writer = TypeWriter.init(counted.allocator(), &store, &env);
+    defer writer.deinit();
+    writer.retainComposedKeys();
+    for ([_]Var{ cyclic, outer, variable, outer }) |root| {
+        _ = try writer.fromVar(root);
+        const work = writer.digester.engine.work;
+        const memory = writer.retainedKeyMemory();
+        try std.testing.expectEqual(counted.allocated_bytes - counted.freed_bytes, memory.engine.persistent() + memory.engine.scratch + memory.adapter_scratch + memory.owned_ranks);
+        try std.testing.expectEqual(work, writer.digester.engine.work);
+    }
+    try std.testing.expectEqualDeep(fresh, try writer.fromVar(outer));
 }

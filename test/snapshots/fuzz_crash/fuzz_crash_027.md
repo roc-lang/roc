@@ -166,7 +166,7 @@ expect {
 }
 ~~~
 # EXPECTED
-LEADING ZERO - :0:0:0:0
+LEADING ZERO - fuzz_crash_027.md:69:1:69:3
 UNCLOSED STRING - fuzz_crash_027.md:118:8:118:22
 TYPE APPLICATION NEEDS PARENTHESES - fuzz_crash_027.md:40:5:40:6
 UNEXPECTED STATEMENT - fuzz_crash_027.md:40:7:40:8
@@ -267,9 +267,11 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 	(report
 		(severity runtime_error)
 		(title "Leading Zero")
+		(region (start 69 1) (end 69 3))
 		(headline
 			(reflow "Numbers cannot have leading zeros."))
-		(document))
+		(document
+			(source-region (file "fuzz_crash_027.md") (start 69 1) (end 69 3) (annotation error) (line-text "00"))))
 	(report
 		(severity runtime_error)
 		(title "Unclosed String")
@@ -2142,7 +2144,7 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "[Blue, Red]")
+			(text "[Blue, Red, ..d] where [d.is_eq : d, d -> Bool]")
 			(annotation-end)))
 	(report
 		(severity runtime_error)
@@ -2193,7 +2195,7 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
-			(text "[Blue, Red]")
+			(text "[Blue, Red, ..d] where [d.is_eq : d, d -> Bool]")
 			(annotation-end)
 			(line-break)
 			(line-break)
@@ -2780,8 +2782,7 @@ EndOfFile,
 						(if-branch
 							(e-runtime-error (tag "erroneous_value_expr"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "empty_tuple")))
+								(s-runtime-error (tag "empty_tuple"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block

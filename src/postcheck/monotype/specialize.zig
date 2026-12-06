@@ -63,26 +63,12 @@ pub const Counters = struct {
     interface_replay_digest_root_requests: u64 = 0,
     interface_replay_digest_node_misses: u64 = 0,
     interface_summary_hits: u64 = 0,
-    interface_persistent_hits: u64 = 0,
-    interface_persistent_misses: u64 = 0,
-    interface_persistent_invalid: u64 = 0,
-    interface_persistent_records: u64 = 0,
-    interface_persistent_bytes: u64 = 0,
-    interface_persistent_types: u64 = 0,
-    interface_persistent_references: u64 = 0,
-    interface_persistent_composite_records: u64 = 0,
-    interface_persistent_default_records: u64 = 0,
-    interface_persistent_composite_hits: u64 = 0,
-    interface_persistent_default_hits: u64 = 0,
-
-    interface_persistent_unrepresentable: u64 = 0,
 
     /// Summary hits whose expansion contributed no constraint beyond its input.
     interface_summary_unchanged_hits: u64 = 0,
     /// Relation requests whose settled parametric instantiations were captured as holes.
     interface_parametric_requests: u64 = 0,
     interface_summary_expansions: u64 = 0,
-    interface_summary_verifications: u64 = 0,
     interface_relation_requests: u64 = 0,
     interface_replay_hits: u64 = 0,
     interface_closed_expansions: u64 = 0,
@@ -152,8 +138,12 @@ pub const ProgramEvidenceSpan = struct {
     nodes_len: u32,
     frames_start: u32,
     frames_len: u32,
-    head: ?u32,
+    head: collections.OptionalU32,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(ProgramEvidenceSpan) == 20);
+}
 
 const OwnedEvidence = struct {
     entries: check.ConstStore.ConstFnEvidenceVector,
@@ -797,7 +787,7 @@ test "monotype spec builder reuses exact specialization identities" {
     builder.validateLookupIntegrity();
 }
 
-test "monotype spec builder shares equal nominal requests while preserving checked provenance" {
+test "monotype spec builder shares equal nominal requests" {
     var name_store = names.NameStore.init(std.testing.allocator);
     defer name_store.deinit();
     var types = Type.Store.init(std.testing.allocator);
@@ -805,26 +795,26 @@ test "monotype spec builder shares equal nominal requests while preserving check
     const module = try name_store.internModuleIdentity(&(@as([32]u8, @splat(0xAB))));
     const name = try name_store.internTypeName("Value");
     const first = try types.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
-        .def = .{ .module = module, .type_name = name, .source_decl = 7 },
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = name, .source_decl = .some(7) },
         .kind = .nominal,
         .args = Type.Span.empty(),
     } });
     const second = try types.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
-        .def = .{ .module = module, .type_name = name, .source_decl = 7 },
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = name, .source_decl = .some(7) },
         .kind = .nominal,
         .args = Type.Span.empty(),
     } });
     const distinct = try types.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(3)), .ty_module = .{} },
-        .def = .{ .module = module, .type_name = name, .source_decl = 8 },
+        .named_type = .{ .module = .{} },
+        .def = .{ .module = module, .type_name = name, .source_decl = .some(8) },
         .kind = .nominal,
         .args = Type.Span.empty(),
     } });
     const first_stored = types.typeDigest(&name_store, first);
     const second_stored = types.typeDigest(&name_store, second);
-    try std.testing.expect(!digestEql(first_stored, second_stored));
+    try std.testing.expect(digestEql(first_stored, second_stored));
 
     var records = Ast.ProgramList(Ast.SpecRecord, "specs").empty;
     defer records.deinit(std.testing.allocator);
@@ -840,9 +830,6 @@ test "monotype spec builder shares equal nominal requests while preserving check
     try std.testing.expectEqual(reserved.spec, reused.spec);
     try std.testing.expect(separate.created);
     try std.testing.expectEqual(@as(usize, 2), records.len());
-    // Sharing code never overwrites either checked-store re-entry reference.
-    try std.testing.expectEqual(@as(u32, 1), @backingInt(types.get(first).named.named_type.ty));
-    try std.testing.expectEqual(@as(u32, 2), @backingInt(types.get(second).named.named_type.ty));
     try std.testing.expectEqual(first_stored, types.typeDigest(&name_store, first));
     try std.testing.expectEqual(second_stored, types.typeDigest(&name_store, second));
     builder.validateLookupIntegrity();
@@ -1029,18 +1016,18 @@ test "monotype spec builder uses exact type equality after digest match" {
     const second_name = try name_store.internTypeName("Second");
 
     const first_ty = try type_store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(1)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = first_name },
         .kind = .alias,
         .args = Type.Span.empty(),
-        .backing = null,
+        .backing = .none,
     } });
     const second_ty = try type_store.add(.{ .named = .{
-        .named_type = .{ .module = .{}, .ty = @fromBackingInt(@intCast(2)), .ty_module = .{} },
+        .named_type = .{ .module = .{} },
         .def = .{ .module = module_identity, .type_name = second_name },
         .kind = .alias,
         .args = Type.Span.empty(),
-        .backing = null,
+        .backing = .none,
     } });
 
     const forced_digest = digestWithFirstByte(9);

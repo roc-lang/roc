@@ -75,9 +75,45 @@ pub const LinkedBuiltins = struct {
     /// name). The 64-bit builtin payload links the compression function built
     /// for them.
     sha256_rounds: builtins.sha256.Rounds,
+    /// The UTF-8 validation kernel the target's CPU features select
+    /// (`builtins.utf8.Kernel.forCpu` of the CPU that `cpu` and `features`
+    /// name). The 64-bit builtin payload links the validation function built
+    /// for it.
+    utf8_kernel: builtins.utf8.Kernel,
     /// Link the stack-checked builtins, for a wasm platform that reserves low
     /// memory (`builtins.stack_guard`).
     stack_checked: bool = false,
+};
+
+/// How many stores LLVM's code generator may expand an `llvm.memcpy`,
+/// `llvm.memmove` or `llvm.memset` with a constant length into before it
+/// emits the target's bulk instruction or a library call instead.
+pub const MemoryIntrinsicStores = enum {
+    /// The target's own limits.
+    target_default,
+    /// One store. A size-optimized wasm module with bulk memory uses this:
+    /// `memory.copy` or `memory.fill` with a constant length encodes in about
+    /// as many bytes as one load/store pair and in fewer than any longer
+    /// sequence, while LLVM's WebAssembly limits for size expand up to four.
+    single,
+
+    /// The limit for a compile at `optimization` for `std_target`, the target
+    /// whose CPU and features the compile names.
+    pub fn forCompile(optimization: OptimizationLevel, std_target: std.Target) MemoryIntrinsicStores {
+        return switch (optimization) {
+            .speed => .target_default,
+            .size => if (std_target.cpu.arch.isWasm() and std_target.cpu.has(.wasm, .bulk_memory_opt)) .single else .target_default,
+        };
+    }
+
+    /// The value LLVM's `max-store-memcpy`, `max-store-memmove` and
+    /// `max-store-memset` options take, where 0 means the target's limits.
+    fn llvmOptionValue(self: MemoryIntrinsicStores) c_uint {
+        return switch (self) {
+            .target_default => 0,
+            .single => 1,
+        };
+    }
 };
 
 /// Configuration for compiling LLVM bitcode to object files
@@ -87,6 +123,7 @@ pub const CompileConfig = struct {
     optimization: OptimizationLevel,
     target: target.RocTarget,
     report_config: reporting.ReportingConfig,
+    memory_intrinsic_stores: MemoryIntrinsicStores,
     cpu: []const u8 = "",
     features: []const u8 = "",
     debug: bool = false, // Enable debug info generation in output
@@ -100,6 +137,22 @@ pub const CompileConfig = struct {
     /// internal to the object. A target `llvmPrivateRuntimeTarget` names no
     /// runtime for composes its support elsewhere.
     private_runtime: bool = false,
+    /// When non-null, LLVM times each pass and code generation stage, and its
+    /// report is written here.
+    time_report: ?*TimeReport = null,
+    /// Above 1, code generation of a large module splits across this many
+    /// threads, writing `output_path` and then `extra_output_paths` in order.
+    /// `objects_written` receives how many of those paths hold objects.
+    codegen_threads: u32 = 1,
+    extra_output_paths: []const [:0]const u8 = &.{},
+    objects_written: ?*usize = null,
+};
+
+/// Receives LLVM's per-pass timing report from `compileBitcodeToObject`.
+pub const TimeReport = struct {
+    /// Allocates `text`, which the caller owns.
+    allocator: Allocator,
+    text: []u8 = "",
 };
 
 fn sanitizerCoverageOptions(enabled: bool) ZigLLVMCoverageOptions {
@@ -183,6 +236,12 @@ const ZigLLVMEmitOptions = extern struct {
     coverage: ZigLLVMCoverageOptions,
     no_target_libcalls: bool,
     lower_memory_intrinsics_to_loops: bool,
+    /// See `ZigLLVMEmitOptions` in zig_llvm.h: with `codegen_threads` above 1,
+    /// code generation of a large module may write extra objects.
+    extra_bin_filenames: ?[*]const [*:0]const u8 = null,
+    extra_bin_filename_count: c_uint = 0,
+    codegen_threads: c_uint = 1,
+    bin_files_written: ?*c_uint = null,
 };
 
 // LLVM Code Generation Optimization Levels
@@ -198,6 +257,12 @@ const LLVMCodeModelDefault: c_int = 0;
 
 // External C functions from zig_llvm.cpp and LLVM C API - only available when LLVM is enabled
 const llvm_externs = if (llvm_available) struct {
+    extern fn ZigLLVMWriteImportLibrary(
+        def_path: [*:0]const u8,
+        coff_machine: c_uint,
+        output_lib_path: [*:0]const u8,
+        kill_at: bool,
+    ) bool;
     extern fn ZigLLVMWriteArchiveFlattened(
         archive_name: [*:0]const u8,
         file_names: [*]const [*:0]const u8,
@@ -224,6 +289,7 @@ const llvm_externs = if (llvm_available) struct {
         abi_name: ?[*:0]const u8,
         emulated_tls: bool,
     ) ?*anyopaque;
+    extern fn ZigLLVMSetMemoryIntrinsicStoreLimit(limit: c_uint) void;
 
     // LLVM wrapper functions
     extern fn ZigLLVMInitializeAllTargets() void;
@@ -299,6 +365,11 @@ const llvm_embedded = if (llvm_available) @import("llvm_embedded") else struct {
     pub const sha256_portable_bc: []const u8 = "";
     pub const sha256_x86_sha_bc: []const u8 = "";
     pub const sha256_aarch64_sha2_bc: []const u8 = "";
+    pub const utf8_dfa_bc: []const u8 = "";
+    pub const utf8_x86_ssse3_bc: []const u8 = "";
+    pub const utf8_aarch64_neon_bc: []const u8 = "";
+    pub const utf8_dfa32_bc: []const u8 = "";
+    pub const utf8_wasm_simd128_bc: []const u8 = "";
     pub const PrivateRuntime = struct { target: target.RocTarget, bitcode: []const u8 };
     pub const private_runtimes = [_]PrivateRuntime{};
 };
@@ -353,6 +424,25 @@ fn selectSha256RoundsBitcode(ptr_width: u16, rounds: builtins.sha256.Rounds) ?[]
     };
 }
 
+/// The payload defining the builtin bitcode's UTF-8 validation for `kernel`
+/// at `ptr_width`.
+fn selectUtf8KernelBitcode(ptr_width: u16, kernel: builtins.utf8.Kernel) ?[]const u8 {
+    return switch (ptr_width) {
+        64 => switch (kernel) {
+            .dfa => llvm_embedded.utf8_dfa_bc,
+            .x86_ssse3 => llvm_embedded.utf8_x86_ssse3_bc,
+            .aarch64_neon => llvm_embedded.utf8_aarch64_neon_bc,
+            .wasm_simd128 => unreachable, // no 64-bit target has the wasm instruction set
+        },
+        32 => switch (kernel) {
+            .dfa => llvm_embedded.utf8_dfa32_bc,
+            .wasm_simd128 => llvm_embedded.utf8_wasm_simd128_bc,
+            .x86_ssse3, .aarch64_neon => unreachable, // no 32-bit target has these instruction sets
+        },
+        else => null,
+    };
+}
+
 test "core builtin roots include common LLVM declarations" {
     const common_roots = [_][:0]const u8{
         BuiltinFn.int_to_str.symbolName(),
@@ -394,6 +484,26 @@ const LLVMAttributeReturnIndex: c_uint = 0;
 // LLVM archive kinds (object::Archive::Kind)
 const LLVMArchiveKindGNU: c_int = 0;
 const LLVMArchiveKindDarwin: c_int = 3;
+
+/// Write the COFF import library `output_path` from the module definition
+/// at `def_path`, for a DLL of the `machine` COFF machine type.
+pub fn writeImportLibrary(
+    gpa: Allocator,
+    def_path: []const u8,
+    machine: u16,
+    output_path: []const u8,
+) error{ OutOfMemory, ImportLibraryWriteFailed, LLVMNotAvailable }!void {
+    if (comptime !llvm_available) {
+        return error.LLVMNotAvailable;
+    }
+    const def_z = try gpa.dupeSentinel(u8, def_path, 0);
+    defer gpa.free(def_z);
+    const output_z = try gpa.dupeSentinel(u8, output_path, 0);
+    defer gpa.free(output_z);
+    if (llvm_externs.ZigLLVMWriteImportLibrary(def_z.ptr, machine, output_z.ptr, false)) {
+        return error.ImportLibraryWriteFailed;
+    }
+}
 
 /// Write a static archive containing the given input files. Inputs that are
 /// themselves archives are flattened into the output, so the result never
@@ -669,6 +779,22 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                     return false;
                 }
             }
+            if (selectUtf8KernelBitcode(config.target.ptrBitWidth(), linked_builtins.utf8_kernel)) |kernel_bc| {
+                const kernel_buf = externs.LLVMCreateMemoryBufferWithMemoryRangeCopy(kernel_bc.ptr, kernel_bc.len, "roc-utf8-kernel-bc");
+                var kernel_module: ?*anyopaque = null;
+                if (externs.LLVMParseBitcode2(kernel_buf, &kernel_module) != 0) {
+                    std.log.err("Failed to parse UTF-8 kernel bitcode", .{});
+                    return false;
+                }
+                externs.LLVMSetTarget(kernel_module, target_triple_z.ptr);
+                externs.LLVMSetDataLayout(kernel_module, externs.LLVMGetDataLayoutStr(module));
+                // Linking destroys kernel_module; its definition then prunes
+                // and merges with the rest of the builtins.
+                if (externs.LLVMLinkModules2(builtins_module, kernel_module) != 0) {
+                    std.log.err("Failed to link UTF-8 kernel bitcode into builtin bitcode", .{});
+                    return false;
+                }
+            }
             if (externs.LLVMGetNamedGlobal(builtins_module, "llvm.used")) |used| {
                 externs.LLVMDeleteGlobal(used);
             }
@@ -685,18 +811,28 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 }
             }
 
-            // Hot list and string builtins sit right at the inliner's default
-            // threshold once a caller grows: nudge every linked builtin with
-            // inlinehint so a large decode loop keeps its append and copy
-            // helpers inline, matching how the emitted procs are declared.
+            // In a speed build, hot list and string builtins sit right at the
+            // inliner's default threshold once a caller grows: nudge every
+            // linked builtin with inlinehint so a large decode loop keeps its
+            // append and copy helpers inline, matching how the emitted procs
+            // are declared. A size build gives no hint: every function in the
+            // module is marked `minsize` below, and LLVM's size cost model
+            // decides each call on the callee's size alone.
             //
             // The hint is only a cost-model bonus, and the inliner still
             // declines these helpers once a caller crosses its size budget --
             // at which point a hot loop's straight-line appends degrade into
             // out-of-line calls exactly where staying inline matters most.
             // The unchecked leaf helpers behind that failure are pinned with
-            // alwaysinline instead: they are tiny and non-recursive, so
+            // alwaysinline in every mode: they are tiny and non-recursive, so
             // inlining them is right at any caller size.
+            // The str concat wrapper is pinned for the same reason: its small-into-
+            // small path is a few word operations that only pay off in registers
+            // at the call site, and every other case is already a call to its
+            // noinline out-of-line half. The str append wrapper, which generated
+            // renderings join their pieces with, is not pinned: it is only the
+            // call to that out-of-line half, so it gets the hint like any other
+            // linked builtin, and a copy of it at a site is a call for a call.
             const inlinehint_kind = externs.LLVMGetEnumAttributeKindForName("inlinehint", "inlinehint".len);
             const inlinehint_attr = externs.LLVMCreateEnumAttribute(externs.LLVMGetModuleContext(builtins_module), inlinehint_kind, 0);
             const alwaysinline_kind = externs.LLVMGetEnumAttributeKindForName("alwaysinline", "alwaysinline".len);
@@ -707,6 +843,7 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                 "roc_builtins_list_slack_unique",
                 "roc_builtins_list_replace",
                 "roc_builtins_list_owned_unique",
+                "roc_builtins_str_concat",
             };
             var builtin_func = externs.LLVMGetFirstFunction(builtins_module);
             while (builtin_func) |fv| : (builtin_func = externs.LLVMGetNextFunction(fv)) {
@@ -724,7 +861,11 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
                         break;
                     }
                 }
-                externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, if (pinned) alwaysinline_attr else inlinehint_attr);
+                if (pinned) {
+                    externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, alwaysinline_attr);
+                } else if (config.optimization != .size) {
+                    externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, inlinehint_attr);
+                }
 
                 if (!app_decls.contains(name)) {
                     externs.LLVMSetLinkage(fv, LLVMInternalLinkage);
@@ -811,6 +952,23 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         }
     }
 
+    // A size build optimizes every function the module defines for size:
+    // the emitted procedures, their wrappers and helpers, the linked
+    // builtins and the private runtime. `optsize` and `minsize` are per
+    // function, not per pipeline: without them the `Oz` pipeline's inliner
+    // and loop passes keep their speed thresholds inside every function.
+    if (config.optimization == .size) {
+        const context = externs.LLVMGetModuleContext(module);
+        const optsize_attr = externs.LLVMCreateEnumAttribute(context, externs.LLVMGetEnumAttributeKindForName("optsize", "optsize".len), 0);
+        const minsize_attr = externs.LLVMCreateEnumAttribute(context, externs.LLVMGetEnumAttributeKindForName("minsize", "minsize".len), 0);
+        var defined = externs.LLVMGetFirstFunction(module);
+        while (defined) |fv| : (defined = externs.LLVMGetNextFunction(fv)) {
+            if (externs.LLVMIsDeclaration(fv) != 0) continue;
+            externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, optsize_attr);
+            externs.LLVMAddAttributeAtIndex(fv, LLVMAttributeFunctionIndex, minsize_attr);
+        }
+    }
+
     // 5. Create target
     std.log.debug("Getting LLVM target for triple: {s}", .{target_triple});
     var llvm_target: ?*anyopaque = null;
@@ -883,11 +1041,19 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         null;
     defer if (ir_path_z) |p| gpa.free(p);
 
+    // The glue `malloc`s the report and hands ownership to us on success.
+    var llvm_time_report: ?[*:0]u8 = null;
+
+    const extra_bin_filenames = try gpa.alloc([*:0]const u8, config.extra_output_paths.len);
+    defer gpa.free(extra_bin_filenames);
+    for (extra_bin_filenames, config.extra_output_paths) |*c_path, path| c_path.* = path.ptr;
+    var bin_files_written: c_uint = 0;
+
     const emit_options = ZigLLVMEmitOptions{
         // App object debug output is controlled by the user's --debug flag.
         .is_debug = config.debug,
         .ir_opt_level = config.optimization.toLLVMIRLevel(),
-        .time_report_out = null,
+        .time_report_out = if (config.time_report != null) &llvm_time_report else null,
         .tsan = false,
         .sancov = config.fuzz,
         .lto = .ZigLLVMThinOrFullLTOPhase_None,
@@ -900,8 +1066,15 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         .coverage = coverage_options,
         .no_target_libcalls = config.no_target_libcalls,
         .lower_memory_intrinsics_to_loops = config.lower_memory_intrinsics_to_loops,
+        .extra_bin_filenames = extra_bin_filenames.ptr,
+        .extra_bin_filename_count = @intCast(extra_bin_filenames.len),
+        .codegen_threads = config.codegen_threads,
+        .bin_files_written = &bin_files_written,
     };
 
+    // LLVM keeps this limit in process-wide options that code generation
+    // reads, so every compile sets it, to its own value, before it emits.
+    externs.ZigLLVMSetMemoryIntrinsicStoreLimit(config.memory_intrinsic_stores.llvmOptionValue());
     const emit_result = externs.ZigLLVMTargetMachineEmitToFile(
         target_machine,
         module,
@@ -915,6 +1088,14 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         return false;
     }
 
+    if (config.time_report) |report| {
+        // The glue leaves the report null on success only when its `malloc` failed.
+        const llvm_text = llvm_time_report orelse return error.OutOfMemory;
+        defer externs.LLVMDisposeMessage(llvm_text);
+        report.text = try report.allocator.dupe(u8, std.mem.span(llvm_text));
+    }
+
+    if (config.objects_written) |written| written.* = bin_files_written;
     std.log.debug("Successfully compiled bitcode to object file: {s}", .{config.output_path});
     return true;
 }

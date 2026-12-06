@@ -109,11 +109,10 @@ pub const WasmOptimizeMode = enum {
 };
 
 /// Default WASM stack size: 8MB
-pub const DEFAULT_WASM_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub const DEFAULT_WASM_STACK_SIZE: u64 = 8 * 1024 * 1024;
 
-/// WebAssembly linear memory is at most 4 GiB.
-const wasm_memory_limit: u64 = 1 << 32;
-const wasm_page_size: u64 = 64 * 1024;
+const wasm_memory_limit = roc_target.wasm_memory.limit;
+const wasm_page_size = roc_target.wasm_memory.page_size;
 
 /// Where a linked wasm module's stack sits relative to its static data.
 pub const WasmStackLayout = union(enum) {
@@ -137,9 +136,9 @@ pub fn wasmStackLayout(global_base: ?u32) WasmStackLayout {
 /// The largest maximum memory a stack-first module may declare. A stack
 /// pointer that wraps below 0 lands at most `stack_size` bytes below 4 GiB, so
 /// memory must never reach those addresses for the first write to trap.
-pub fn stackFirstMaximumMemory(stack_size: usize) usize {
-    const usable = wasm_memory_limit - @min(@as(u64, stack_size), wasm_memory_limit);
-    return @intCast(usable - usable % wasm_page_size);
+pub fn stackFirstMaximumMemory(stack_size: u64) u64 {
+    const usable = wasm_memory_limit - @min(stack_size, wasm_memory_limit);
+    return usable - usable % wasm_page_size;
 }
 
 /// The names a linked wasm module exports so its host can tell a stack
@@ -187,6 +186,11 @@ pub const LinkConfig = struct {
     /// Kind of artifact to produce (executable or shared library)
     output_kind: OutputKind = .exe,
 
+    /// Defaults to PIE for ELF executables. An explicit value is for
+    /// internal artifact construction/tests; platforms cannot disable PIE.
+    /// Static links require platform-owned self-relocating startup.
+    elf_pie: ?bool = null,
+
     /// Link platform archives lazily (no whole-archive wrapping). Symbol-ABI
     /// links resolve host code by symbol reference, so only reachable archive
     /// members are included and section GC can strip unused host code. Links
@@ -226,14 +230,19 @@ pub const LinkConfig = struct {
     /// Initial memory size for WASM targets (bytes). This is the amount of linear memory
     /// available to the WASM module at runtime. Must be a multiple of 64KB (WASM page size).
     /// Null lets wasm-ld size memory itself from the data segments plus the stack.
-    wasm_initial_memory: ?usize = null,
+    wasm_initial_memory: ?u64 = null,
 
     /// Maximum memory size for WASM targets (bytes), when the runtime contract needs one.
-    wasm_maximum_memory: ?usize = null,
+    wasm_maximum_memory: ?u64 = null,
+
+    /// Where a link that fails because wasm-ld found a configured memory
+    /// size too small for the program says which size and what it needs.
+    /// Such a link fails with `LinkFailed`.
+    wasm_memory_problem: ?*?WasmMemoryProblem = null,
 
     /// Stack size for WASM targets (bytes). This is the amount of memory reserved for the
     /// call stack within the WASM linear memory. Must be a multiple of 16 (stack alignment).
-    wasm_stack_size: usize = DEFAULT_WASM_STACK_SIZE,
+    wasm_stack_size: u64 = DEFAULT_WASM_STACK_SIZE,
 
     /// Whether the final WASM module imports `env.memory` instead of defining memory.
     wasm_import_memory: bool = false,
@@ -425,6 +434,48 @@ test "undefined compiler symbols are read from every LLD frontend's wording and 
     try std.testing.expectEqual(@as(usize, 0), (try undefinedCompilerSymbols(arena.allocator(), "ld.lld: error: cannot open crt1.o\n")).len);
 }
 
+/// A configured memory size wasm-ld found too small for the program.
+pub const WasmMemoryProblem = struct {
+    what: enum { initial_memory_too_small, maximum_memory_too_small },
+    /// The size the program needs, in bytes.
+    needed: u64,
+};
+
+/// The memory size wasm-ld's diagnostics say the program does not fit, if any.
+///
+/// Only the linker lays the program out, so only it knows the size the
+/// program needs. Reading that size from its diagnostic lets a wasm-ld link
+/// report a memory configuration exactly as a composed link does.
+fn wasmMemoryProblem(diagnostics: []const u8) ?WasmMemoryProblem {
+    var lines = std.mem.splitScalar(u8, diagnostics, '\n');
+    while (lines.next()) |line| {
+        inline for (.{
+            .{ ": error: initial memory too small, ", .initial_memory_too_small },
+            .{ ": error: maximum memory too small, ", .maximum_memory_too_small },
+        }) |wording| {
+            if (std.mem.find(u8, line, wording[0])) |marker_at| {
+                const rest = line[marker_at + wording[0].len ..];
+                const end = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
+                if (std.fmt.parseInt(u64, rest[0..end], 10)) |needed| {
+                    return .{ .what = wording[1], .needed = needed };
+                } else |_| {}
+            }
+        }
+    }
+    return null;
+}
+
+test "wasm-ld's memory diagnostics are read into the size the program needs" {
+    const initial = wasmMemoryProblem("wasm-ld: warning: something else\nwasm-ld: error: initial memory too small, 8388608 bytes needed\n").?;
+    try std.testing.expectEqual(.initial_memory_too_small, initial.what);
+    try std.testing.expectEqual(@as(u64, 8388608), initial.needed);
+    const maximum = wasmMemoryProblem("wasm-ld: error: maximum memory too small, 131072 bytes needed\n").?;
+    try std.testing.expectEqual(.maximum_memory_too_small, maximum.what);
+    try std.testing.expectEqual(@as(u64, 131072), maximum.needed);
+    try std.testing.expectEqual(@as(?WasmMemoryProblem, null), wasmMemoryProblem("wasm-ld: error: roc_app.o: undefined symbol: roc_alloc\n"));
+    try std.testing.expectEqual(@as(?WasmMemoryProblem, null), wasmMemoryProblem(""));
+}
+
 /// Prints the linker's diagnostics and classifies a failed link.
 ///
 /// A compiler bug is normally caught by a debug-only assertion: release builds
@@ -434,9 +485,13 @@ test "undefined compiler symbols are read from every LLD frontend's wording and 
 /// the work of finding and describing it, so one scan of its diagnostics per
 /// link is the entire cost of telling the user whose bug this is and where to
 /// report it. That is worth paying in release builds.
-fn finishLldLink(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome) LinkError!void {
+fn finishLldLink(ctx: *CliCtx, target_format: TargetFormat, outcome: embedded_lld.Outcome, wasm_memory_problem: ?*?WasmMemoryProblem) LinkError!void {
     ctx.io.stderr().writeAll(outcome.diagnostics) catch {};
     if (outcome.succeeded) return;
+    if (wasm_memory_problem) |problem| {
+        problem.* = wasmMemoryProblem(outcome.diagnostics);
+        if (problem.* != null) return LinkError.LinkFailed;
+    }
     const symbols = try undefinedCompilerSymbols(ctx.arena, outcome.diagnostics);
     if (symbols.len == 0) return LinkError.LinkFailed;
     ctx.addProblemIgnoreError(.{ .undefined_compiler_symbols = .{
@@ -552,7 +607,7 @@ fn windowsLinkAbi(config: LinkConfig) LinkError!TargetAbi {
 
 /// Build the linker command arguments for the given configuration.
 /// Returns the args array that would be passed to LLD.
-fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Managed([]const u8) {
+pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Managed([]const u8) {
     // Use arena allocator for all temporary allocations
     // Pre-allocate capacity to avoid reallocations (typical command has 20-40 args)
     var args = std.array_list.Managed([]const u8).initCapacity(ctx.arena, 64) catch return LinkError.OutOfMemory;
@@ -562,6 +617,12 @@ fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Mana
     const target_os = config.target_os orelse builtin.target.os.tag;
     const target_arch = config.target_arch orelse builtin.target.cpu.arch;
     const is_shared_lib = config.output_kind == .shared_lib;
+    const target_is_elf = switch (roc_target.classifyOs(target_os)) {
+        .linux, .freebsd, .openbsd, .netbsd => true,
+        .macos, .windows, .other => false,
+    };
+    const elf_pie = config.elf_pie orelse (target_is_elf and !is_shared_lib);
+    std.debug.assert(!elf_pie or (!is_shared_lib and target_is_elf));
 
     switch (target_os) {
         .macos => {
@@ -570,6 +631,8 @@ fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Mana
 
             if (is_shared_lib) {
                 try args.append("-dylib");
+            } else {
+                try args.append("-pie");
             }
 
             // Add output argument
@@ -663,6 +726,12 @@ fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Mana
             // Stamp a build id so stripped copies of the binary can be
             // matched back to their debug info.
             try args.append("--build-id");
+            if (elf_pie) {
+                std.debug.assert(!is_shared_lib);
+                try args.append("-pie");
+                try args.append("-z");
+                try args.append("text");
+            }
             // Start every loadable segment of an x86-64 executable on its own
             // page, in the file and in memory. Without this, lld places a
             // zero-fill segment (e.g. `.bss` in a program with no `.data`)
@@ -722,6 +791,13 @@ fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Mana
         .windows => {
             // Add linker name for Windows COFF
             try args.append("lld-link");
+
+            // Keep both ASLR and the loader's base-relocation table explicit.
+            try args.append("/dynamicbase");
+            try args.append("/fixed:no");
+            if (target_arch == .x86_64 or target_arch == .aarch64) {
+                try args.append("/highentropyva");
+            }
 
             const target_abi = try windowsLinkAbi(config);
 
@@ -814,6 +890,12 @@ fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.Mana
             try args.append("relro");
             try args.append("-z");
             try args.append("now");
+            if (elf_pie) {
+                std.debug.assert(!is_shared_lib);
+                try args.append("-pie");
+                try args.append("-z");
+                try args.append("text");
+            }
             // Suppress linker warnings
             if (suppress_linker_warnings) {
                 try args.append("-w");
@@ -1089,7 +1171,7 @@ pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
         timing.finalization_ns += @intCast(now(ctx.io.std_io) - finalization_start);
     };
     defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, config.target_format, outcome);
+    try finishLldLink(ctx, config.target_format, outcome, config.wasm_memory_problem);
 
     if (config.target_format == .wasm and config.wasm_optimize != .none and !config.disable_output) {
         optimizeWasmOutput(ctx, config) catch |err| {
@@ -1161,7 +1243,7 @@ pub fn linkWasmObjectsRelocatable(
         .disable_output = false,
     });
     defer ctx.gpa.free(outcome.diagnostics);
-    try finishLldLink(ctx, .wasm, outcome);
+    try finishLldLink(ctx, .wasm, outcome, null);
 }
 
 fn binaryenStatusName(status: c_int) []const u8 {
@@ -1414,6 +1496,72 @@ test "force undefined symbols use target linker spelling" {
     };
     const linux_args = try buildLinkArgs(&ctx, linux_config);
     _ = findArg(linux_args.items, "--undefined=roc__answer") orelse return error.MissingForceUndefined;
+}
+
+test "Linux executable links default to PIE without changing shared libraries" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64, .arm }) |arch| {
+        for ([_]TargetAbi{ .musl, .gnu }) |abi| {
+            var config = LinkConfig{
+                .target_format = .elf,
+                .target_os = .linux,
+                .target_arch = arch,
+                .target_abi = abi,
+                .output_path = "program",
+                .object_files = &.{"app.o"},
+            };
+            const executable = try buildLinkArgs(&ctx, config);
+            try std.testing.expect(findArg(executable.items, "-pie") != null);
+            try std.testing.expect(findArg(executable.items, "text") != null);
+            try std.testing.expectEqual(abi == .musl, findArg(executable.items, "-static") != null);
+            try std.testing.expectEqual(abi == .gnu, findArg(executable.items, "-dynamic-linker") != null);
+            config.output_kind = .shared_lib;
+            const shared = try buildLinkArgs(&ctx, config);
+            try std.testing.expect(findArg(shared.items, "-shared") != null);
+            try std.testing.expect(findArg(shared.items, "-pie") == null);
+        }
+    }
+}
+
+test "macOS and Windows links explicitly enable address randomization" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+        for ([_]OutputKind{ .exe, .shared_lib }) |kind| {
+            const mac = try buildLinkArgs(&ctx, .{
+                .target_format = .macho,
+                .target_os = .macos,
+                .target_arch = arch,
+                .output_kind = kind,
+                .output_path = "program",
+                .object_files = &.{"app.o"},
+            });
+            try std.testing.expectEqual(kind == .exe, findArg(mac.items, "-pie") != null);
+            for ([_]TargetAbi{ .msvc, .mingw }) |abi| {
+                const windows = try buildLinkArgs(&ctx, .{
+                    .target_format = .coff,
+                    .target_os = .windows,
+                    .target_arch = arch,
+                    .target_abi = abi,
+                    .output_kind = kind,
+                    .output_path = "program.exe",
+                    .object_files = &.{"app.obj"},
+                });
+                try std.testing.expect(findArg(windows.items, "/dynamicbase") != null);
+                try std.testing.expect(findArg(windows.items, "/highentropyva") != null);
+                try std.testing.expect(findArg(windows.items, "/fixed:no") != null);
+            }
+        }
+    }
 }
 
 test "Windows runtime ABI is carried from RocTarget into the linker" {

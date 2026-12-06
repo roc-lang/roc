@@ -16,10 +16,10 @@ platform ""
         inputs_dir: "targets/",
         x64mac: { inputs: ["libhost.a", app] },
         arm64mac: { inputs: ["libhost.a", app] },
-        x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        x64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        arm64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-        arm64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+        x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+        arm64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
         x64glibc: { inputs: ["Scrt1.o", "crti.o", "libhost.a", app, "crtn.o", "libc.so"] },
         arm64glibc: { inputs: ["Scrt1.o", "crti.o", "libhost.a", app, "crtn.o", "libc.so"] },
         x64win: { inputs: ["host.lib", app, "msvc_runtime.lib", "api-ms-win-crt-conio-l1-1-0.lib", "api-ms-win-crt-convert-l1-1-0.lib", "api-ms-win-crt-environment-l1-1-0.lib", "api-ms-win-crt-filesystem-l1-1-0.lib", "api-ms-win-crt-heap-l1-1-0.lib", "api-ms-win-crt-locale-l1-1-0.lib", "api-ms-win-crt-math-l1-1-0.lib", "api-ms-win-crt-multibyte-l1-1-0.lib", "api-ms-win-crt-private-l1-1-0.lib", "api-ms-win-crt-process-l1-1-0.lib", "api-ms-win-crt-runtime-l1-1-0.lib", "api-ms-win-crt-stdio-l1-1-0.lib", "api-ms-win-crt-string-l1-1-0.lib", "api-ms-win-crt-time-l1-1-0.lib", "api-ms-win-crt-utility-l1-1-0.lib", "advapi32.lib", "kernel32.lib", "ntdll.lib", "shell32.lib", "user32.lib", "ws2_32.lib"] },
@@ -34,14 +34,17 @@ import Utils
 
 # No host calls these roots. They are here to be lowered: a provided root that
 # is an alias of a generic procedure takes that procedure's dictionaries from
-# the root's own evidence, and without an annotation the alias's scope keeps the
-# requirement, which the root's evidence then fills.
+# the root's own evidence, and an unannotated alias between them keeps the
+# requirement in its scope, which the root's evidence then fills.
 trim_any = |value| value.trim()
+
+trim_again = trim_any
 
 trimmed_string_for_host : Str -> Str
 trimmed_string_for_host = trim_any
 
-any_string_for_host = trim_any
+any_string_for_host : Str -> Str
+any_string_for_host = trim_again
 
 direct_string_for_host : Str -> Str
 direct_string_for_host = |input| process_string(input)

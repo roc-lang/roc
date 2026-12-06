@@ -13,6 +13,7 @@ const DataRelocationKind = @import("../Relocation.zig").DataRelocationKind;
 const roc_target = @import("roc_target");
 const object = @import("mod.zig");
 const DebugReloc = object.DebugReloc;
+const UnitImage = @import("../UnitImage.zig");
 
 /// Mach-O constants
 const MachO = struct {
@@ -237,7 +238,7 @@ pub const MachOWriter = struct {
     text: []const u8,
 
     // Read-only data section
-    rodata: []const u8,
+    rodata: UnitImage.PiecedBytes,
     /// Size of `__bss`, which the file declares without storing bytes.
     zero_fill_size: u64,
 
@@ -279,7 +280,7 @@ pub const MachOWriter = struct {
             .allocator = allocator,
             .arch = arch,
             .text = &.{},
-            .rodata = &.{},
+            .rodata = .{},
             .zero_fill_size = 0,
             .symbols = .empty,
             .text_relocs = .empty,
@@ -311,7 +312,7 @@ pub const MachOWriter = struct {
         self.zero_fill_size = size;
     }
 
-    pub fn setRodata(self: *Self, rodata: []const u8) void {
+    pub fn setRodata(self: *Self, rodata: UnitImage.PiecedBytes) void {
         self.rodata = rodata;
     }
 
@@ -383,7 +384,21 @@ pub const MachOWriter = struct {
                     .aarch64 => MachO.ARM64_RELOC_PAGEOFF12,
                 },
             },
-            .abs32s => invariant("Mach-O invariant violated: an abs32s data relocation, which only a Linux x86_64 test unit emits", .{}),
+            // The field's own bytes hold the addend, as for every Mach-O
+            // absolute field.
+            .abs32_field => .{
+                .pcrel = false,
+                .length = @as(u2, 2),
+                .reloc_type = switch (self.arch) {
+                    .x86_64 => MachO.X86_64_RELOC_UNSIGNED,
+                    .aarch64 => invariant("Mach-O invariant violated: abs32_field data relocation in aarch64 code, which only an x86_64 test unit emits", .{}),
+                },
+            },
+            .abs64_field => .{
+                .pcrel = false,
+                .length = @as(u2, 3),
+                .reloc_type = self.arch.unsignedRelocType(),
+            },
         };
         try self.text_relocs.append(self.allocator, .{
             .offset = offset,
@@ -414,6 +429,18 @@ pub const MachOWriter = struct {
         return offset;
     }
 
+    const section_align_log2: u32 = 4;
+    const section_alignment: u32 = 1 << section_align_log2;
+
+    fn rodataAddr(text_len: usize) u64 {
+        return std.mem.alignForward(u64, text_len, section_alignment);
+    }
+
+    fn zeroFillAddr(text_len: usize, rodata_len: usize, debug_line_len: usize, debug_abbrev_len: usize, debug_info_len: usize) u64 {
+        const debug_end = rodataAddr(text_len) + rodata_len + debug_line_len + debug_abbrev_len + debug_info_len;
+        return std.mem.alignForward(u64, debug_end, section_alignment);
+    }
+
     /// Write the Mach-O object file
     pub fn write(self: *Self, output: *std.ArrayList(u8)) Allocator.Error!void {
         // Calculate sizes
@@ -425,11 +452,18 @@ pub const MachOWriter = struct {
         const build_version_cmd_size: u32 = @sizeOf(BuildVersionCommand);
         const total_cmd_size: u32 = segment_cmd_size + symtab_cmd_size + dysymtab_cmd_size + build_version_cmd_size;
 
-        // Calculate offsets
-        const text_offset: u32 = header_size + total_cmd_size;
+        // Calculate offsets, honoring every section's declared alignment so
+        // both virtual addresses and file offsets stay aligned (Apple ld
+        // rejects 64-bit pointer relocations in `__DATA,__const` when
+        // `section.addr` is not aligned).
+        const headers_end: u32 = header_size + total_cmd_size;
+        const text_offset: u32 = std.mem.alignForward(u32, headers_end, section_alignment);
+        const text_pad: u32 = text_offset - headers_end;
         const text_size: u32 = @intCast(self.text.len);
 
-        const rodata_offset: u32 = text_offset + text_size;
+        const rodata_addr: u32 = @intCast(rodataAddr(self.text.len));
+        const rodata_pad: u32 = rodata_addr - text_size;
+        const rodata_offset: u32 = text_offset + rodata_addr;
         const rodata_size: u32 = @intCast(self.rodata.len);
 
         const debug_line_offset: u32 = rodata_offset + rodata_size;
@@ -438,9 +472,12 @@ pub const MachOWriter = struct {
         const debug_abbrev_size: u32 = @intCast(self.debug.abbrev.len);
         const debug_info_offset: u32 = debug_abbrev_offset + debug_abbrev_size;
         const debug_info_size: u32 = @intCast(self.debug.info.len);
+        const segment_file_end: u32 = debug_info_offset + debug_info_size;
         // Segment-backed sections are contiguous. Relocation tables follow
-        // the segment and do not inflate its file extent beyond virtual size.
-        const text_reloc_offset: u32 = debug_info_offset + debug_info_size;
+        // the segment (8-byte aligned for `RelocationInfo` and `Nlist64`) and
+        // do not inflate its file extent beyond virtual size.
+        const text_reloc_offset: u32 = std.mem.alignForward(u32, segment_file_end, 8);
+        const reloc_pad: u32 = text_reloc_offset - segment_file_end;
         const text_reloc_size: u32 = @intCast(self.text_relocs.items.len * @sizeOf(RelocationInfo));
         const rodata_reloc_offset: u32 = text_reloc_offset + text_reloc_size;
         const rodata_reloc_size: u32 = @intCast(self.rodata_relocs.items.len * @sizeOf(RelocationInfo));
@@ -509,15 +546,18 @@ pub const MachOWriter = struct {
         };
         output.appendSliceAssumeCapacity(std.mem.asBytes(&header));
 
+        const debug_addr_base: u64 = @as(u64, rodata_addr) + rodata_size;
+        const zero_fill_addr: u64 = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
+
         // Write segment command
         const segment_cmd = SegmentCommand64{
             .cmd = MachO.LC_SEGMENT_64,
             .cmdsize = segment_cmd_size,
-            .vmsize = @as(u64, text_size) + rodata_size + debug_line_size + debug_abbrev_size + debug_info_size + self.zero_fill_size,
+            .vmsize = zero_fill_addr + self.zero_fill_size,
             .fileoff = text_offset,
             // The segment's file extent covers the five byte-backed sections,
             // including DWARF; `__bss` adds only to its virtual size.
-            .filesize = text_reloc_offset - text_offset,
+            .filesize = segment_file_end - text_offset,
             .maxprot = 7, // rwx
             .initprot = 7,
             .nsects = section_count,
@@ -531,7 +571,7 @@ pub const MachOWriter = struct {
             .addr = 0,
             .size = text_size,
             .offset = text_offset,
-            .@"align" = 4, // 2^4 = 16 byte alignment
+            .@"align" = section_align_log2, // 2^4 = 16 byte alignment
             .reloff = if (self.text_relocs.items.len > 0) text_reloc_offset else 0,
             .nreloc = @intCast(self.text_relocs.items.len),
             .flags = MachO.S_ATTR_PURE_INSTRUCTIONS | MachO.S_ATTR_SOME_INSTRUCTIONS,
@@ -541,18 +581,16 @@ pub const MachOWriter = struct {
         const rodata_section = Section64{
             .sectname = comptime name16("__const"),
             .segname = comptime name16("__DATA"),
-            .addr = text_size,
+            .addr = rodata_addr,
             .size = rodata_size,
             .offset = rodata_offset,
-            .@"align" = 4,
+            .@"align" = section_align_log2,
             .reloff = if (self.rodata_relocs.items.len > 0) rodata_reloc_offset else 0,
             .nreloc = @intCast(self.rodata_relocs.items.len),
         };
         output.appendSliceAssumeCapacity(std.mem.asBytes(&rodata_section));
 
         const dwarf_segname = comptime name16("__DWARF");
-        const debug_addr_base: u64 = @as(u64, text_size) + rodata_size;
-        const zero_fill_addr: u64 = debug_addr_base + debug_line_size + debug_abbrev_size + debug_info_size;
 
         const debug_line_section = Section64{
             .sectname = comptime name16("__debug_line"),
@@ -596,10 +634,27 @@ pub const MachOWriter = struct {
             .addr = zero_fill_addr,
             .size = self.zero_fill_size,
             .offset = 0,
-            .@"align" = 4,
+            .@"align" = section_align_log2,
             .flags = MachO.S_ZEROFILL,
         };
         output.appendSliceAssumeCapacity(std.mem.asBytes(&bss_section));
+
+        // Compiler invariant: every section's virtual address and file offset
+        // must obey its declared alignment, file-backed sections must stay
+        // contiguous with `segment_cmd`, and relocation/symbol tables must be
+        // naturally aligned.
+        for ([_]Section64{ text_section, rodata_section, debug_line_section, debug_abbrev_section, debug_info_section, bss_section }) |sec| {
+            const sec_align: u64 = @as(u64, 1) << @intCast(sec.@"align");
+            std.debug.assert(sec.addr % sec_align == 0);
+            if (sec.flags & MachO.S_ZEROFILL == 0) {
+                std.debug.assert(sec.offset % @as(u32, @intCast(sec_align)) == 0);
+                std.debug.assert(@as(u64, sec.offset - segment_cmd.fileoff) == sec.addr);
+            }
+            if (sec.nreloc != 0) {
+                std.debug.assert(sec.reloff % 4 == 0);
+            }
+        }
+        std.debug.assert(symtab_offset % 8 == 0);
 
         // Write symtab command
         const symtab_cmd = SymtabCommand{
@@ -636,11 +691,14 @@ pub const MachOWriter = struct {
         };
         output.appendSliceAssumeCapacity(std.mem.asBytes(&build_version_cmd));
 
-        // Write text section content
+        // Write text section content (padded to 16-byte section alignment)
+        const zero_pad: [section_alignment]u8 = @splat(0);
+        output.appendSliceAssumeCapacity(zero_pad[0..text_pad]);
         output.appendSliceAssumeCapacity(self.text);
 
-        // Write read-only data section content
-        output.appendSliceAssumeCapacity(self.rodata);
+        // Write read-only data section content (padded to 16-byte section alignment)
+        output.appendSliceAssumeCapacity(zero_pad[0..rodata_pad]);
+        self.rodata.appendAssumeCapacity(output);
         for (self.rodata_relocs.items) |rel| {
             const value = if (rel.is_extern) rel.addend else self.localRelocationValue(rel.symbol_idx, rel.addend);
             std.mem.writeInt(i64, output.items[@as(usize, rodata_offset) + rel.offset ..][0..8], value, .little);
@@ -652,6 +710,9 @@ pub const MachOWriter = struct {
         output.appendSliceAssumeCapacity(self.debug.info);
         applyDebugRelocations(output.items[debug_line_offset..][0..debug_line_size], self.debug.line_relocs);
         applyDebugRelocations(output.items[debug_info_offset..][0..debug_info_size], self.debug.info_relocs);
+
+        // Pad relocation tables to 8-byte alignment
+        output.appendSliceAssumeCapacity(zero_pad[0..reloc_pad]);
 
         // Write relocations
         for (self.text_relocs.items) |rel| {
@@ -706,7 +767,7 @@ pub const MachOWriter = struct {
             const section_addr: u64 = switch (sym.section) {
                 0 => 0,
                 1 => 0,
-                2 => text_size,
+                2 => rodata_addr,
                 zero_fill_section_number => zero_fill_addr,
                 else => invariant("Mach-O invariant violated: symbol names unknown section {d}", .{sym.section}),
             };
@@ -725,6 +786,159 @@ pub const MachOWriter = struct {
         // Write string table
         output.appendSliceAssumeCapacity(self.strtab.items);
         std.debug.assert(output.items.len == object_size);
+    }
+
+    /// The object `write` encodes, in the form a unit image is built from:
+    /// exactly what `UnitImage` reads back from the encoded bytes
+    /// (`UnitImage.Object`), with `keep_debug` deciding whether the debug
+    /// sections are kept as `UnitImage.BuildOptions` does. The text stays
+    /// borrowed from the writer; the read-only data and debug sections are
+    /// copied into `arena` with the addends `write` stores in their fields.
+    pub fn imageObject(self: *const Self, arena: Allocator, keep_debug: bool) (Allocator.Error || UnitImage.BuildError)!UnitImage.Object {
+        const rodata = try arena.alloc(u8, @intCast(self.rodata.len));
+        self.rodata.writeTo(rodata);
+        for (self.rodata_relocs.items) |rel| {
+            const value = if (rel.is_extern) rel.addend else self.localRelocationValue(rel.symbol_idx, rel.addend);
+            std.mem.writeInt(i64, rodata[rel.offset..][0..8], value, .little);
+        }
+        const debug_line = try arena.dupe(u8, self.debug.line);
+        applyDebugRelocations(debug_line, self.debug.line_relocs);
+        const debug_info = try arena.dupe(u8, self.debug.info);
+        applyDebugRelocations(debug_info, self.debug.info_relocs);
+        const debug_class = struct {
+            fn of(keep: bool, class: UnitImage.SectionClass) UnitImage.SectionClass {
+                return if (keep) class else .skip;
+            }
+        }.of;
+        const sections = try arena.alloc(UnitImage.Section, 6);
+        sections[0] = .{ .class = .text, .bytes = self.text, .size = self.text.len, .addralign = 16 };
+        sections[1] = .{ .class = .data, .bytes = rodata, .size = rodata.len, .addralign = 16 };
+        sections[2] = .{ .class = debug_class(keep_debug, .debug_line), .bytes = debug_line, .size = debug_line.len, .addralign = 1 };
+        sections[3] = .{ .class = debug_class(keep_debug, .debug_abbrev), .bytes = self.debug.abbrev, .size = self.debug.abbrev.len, .addralign = 1 };
+        sections[4] = .{ .class = debug_class(keep_debug, .debug_info), .bytes = debug_info, .size = debug_info.len, .addralign = 1 };
+        sections[5] = .{ .class = .bss, .bytes = &.{}, .size = self.zero_fill_size, .addralign = 16 };
+        // Section start addresses in the object's one address space, which
+        // a local relocation's field holds an address in.
+        const rodata_addr = rodataAddr(self.text.len);
+        const debug_addr_base: u64 = rodata_addr + self.rodata.len;
+        const zero_fill_addr = zeroFillAddr(self.text.len, self.rodata.len, self.debug.line.len, self.debug.abbrev.len, self.debug.info.len);
+        const section_addrs = [_]u64{
+            0,
+            rodata_addr,
+            debug_addr_base,
+            debug_addr_base + self.debug.line.len,
+            debug_addr_base + self.debug.line.len + self.debug.abbrev.len,
+            zero_fill_addr,
+        };
+
+        // The symbols in symbol-table order (locals, external definitions,
+        // undefined), then one section symbol per section.
+        const num_syms = self.symbols.items.len;
+        const symbol_order = try arena.alloc(u32, num_syms);
+        const symbol_index_remap = try arena.alloc(u32, num_syms);
+        {
+            var order: std.ArrayList(u32) = .initBuffer(symbol_order);
+            for ([_]SymbolTableClass{ .local, .external_definition, .undefined }) |class| {
+                for (self.symbols.items, 0..) |symbol, original_idx| {
+                    if (symbolTableClass(symbol) != class) continue;
+                    symbol_index_remap[original_idx] = @intCast(order.items.len);
+                    order.appendAssumeCapacity(@intCast(original_idx));
+                }
+            }
+        }
+        const symbols = try arena.alloc(UnitImage.ObjectSymbol, num_syms + sections.len);
+        for (symbol_order, symbols[0..num_syms]) |original_idx, *symbol| {
+            const sym = self.symbols.items[original_idx];
+            if (sym.section == 0) {
+                symbol.* = .{ .name = sym.name, .value = 0, .size = 0, .section = null, .bind = .global, .kind = .notype, .hidden = false, .skip = false };
+                continue;
+            }
+            const section_index: u32 = sym.section - 1;
+            symbol.* = .{
+                .name = sym.name,
+                .value = sym.offset,
+                .size = 0,
+                .section = section_index,
+                .bind = if (sym.is_external) .global else .local,
+                .kind = if (sections[section_index].class == .text) .func else .object,
+                .hidden = false,
+                .skip = false,
+            };
+        }
+        for (symbols[num_syms..], 0..) |*symbol, index| {
+            symbol.* = .{ .name = "", .value = 0, .size = 0, .section = @as(u32, @intCast(index)), .bind = .local, .kind = .section, .hidden = false, .skip = false };
+        }
+        try UnitImage.sizeByPosition(arena, symbols[0..num_syms], sections);
+
+        var relocs: std.ArrayList(UnitImage.Reloc) = .empty;
+        const x86_64 = self.arch == .x86_64;
+        for (self.text_relocs.items) |rel| {
+            const x86_pcrel = x86_64 and (rel.reloc_type == MachO.X86_64_RELOC_SIGNED or rel.reloc_type == MachO.X86_64_RELOC_BRANCH);
+            const kind: UnitImage.RelocKind = if (rel.reloc_type == MachO.ARM64_RELOC_UNSIGNED)
+                (if (rel.pcrel) return error.UnsupportedRelocation else switch (rel.length) {
+                    3 => .abs64,
+                    2 => .abs32,
+                    else => return error.UnsupportedRelocation,
+                })
+            else if (x86_pcrel)
+                (if (rel.pcrel) .pc32 else return error.UnsupportedRelocation)
+            else if (x86_64)
+                return error.UnsupportedRelocation
+            else if (rel.reloc_type == MachO.ARM64_RELOC_BRANCH26)
+                .branch26
+            else if (rel.reloc_type == MachO.ARM64_RELOC_PAGE21)
+                .page21
+            else if (rel.reloc_type == MachO.ARM64_RELOC_PAGEOFF12)
+                .pageoff12
+            else
+                return error.UnsupportedRelocation;
+            const field = self.text[rel.offset..];
+            if (rel.is_extern) {
+                try relocs.append(arena, .{
+                    .section = 0,
+                    .offset = rel.offset,
+                    .kind = kind,
+                    .symbol = symbol_index_remap[rel.symbol_idx],
+                    .addend = switch (kind) {
+                        .abs64 => @bitCast(std.mem.readInt(u64, field[0..8], .little)),
+                        .abs32 => std.mem.readInt(u32, field[0..4], .little),
+                        .pc32 => @as(i64, std.mem.readInt(i32, field[0..4], .little)) - 4,
+                        // Without an addend entry these fields carry no addend.
+                        .abs32s, .branch26, .page21, .pageoff12, .rva32, .got_load_page21, .got_load_pageoff12 => 0,
+                    },
+                });
+            } else {
+                if (kind != .abs64 and kind != .abs32 and !x86_pcrel) return error.UnsupportedRelocation;
+                const section = self.relocationSymbolNumber(rel.symbol_idx, false, symbol_index_remap);
+                const address: i64 = if (kind == .abs64) @bitCast(std.mem.readInt(u64, field[0..8], .little)) else if (kind == .abs32) std.mem.readInt(u32, field[0..4], .little) else @as(i64, std.mem.readInt(i32, field[0..4], .little)) + @as(i64, rel.offset) + 4;
+                try relocs.append(arena, .{ .section = 0, .offset = rel.offset, .kind = kind, .symbol = @intCast(num_syms + section - 1), .addend = address - @as(i64, @intCast(section_addrs[section - 1])) - (if (x86_pcrel) @as(i64, 4) else 0) });
+            }
+        }
+        for (self.rodata_relocs.items) |rel| {
+            if (rel.is_extern) {
+                try relocs.append(arena, .{ .section = 1, .offset = rel.offset, .kind = .abs64, .symbol = symbol_index_remap[rel.symbol_idx], .addend = rel.addend });
+            } else {
+                const section = self.relocationSymbolNumber(rel.symbol_idx, false, symbol_index_remap);
+                const address = self.localRelocationValue(rel.symbol_idx, rel.addend);
+                try relocs.append(arena, .{ .section = 1, .offset = rel.offset, .kind = .abs64, .symbol = @intCast(num_syms + section - 1), .addend = address - @as(i64, @intCast(section_addrs[section - 1])) });
+            }
+        }
+        if (keep_debug) for ([_]struct { []const DebugReloc, u32 }{ .{ self.debug.line_relocs, 2 }, .{ self.debug.info_relocs, 4 } }) |group| {
+            for (group[0]) |rel| {
+                if (rel.target != .text) continue;
+                const kind: UnitImage.RelocKind = switch (rel.width) {
+                    .four => .abs32,
+                    .eight => .abs64,
+                };
+                const section_bytes = sections[group[1]].bytes[rel.section_offset..];
+                const address: i64 = if (kind == .abs64) @bitCast(std.mem.readInt(u64, section_bytes[0..8], .little)) else std.mem.readInt(u32, section_bytes[0..4], .little);
+                try relocs.append(arena, .{ .section = group[1], .offset = rel.section_offset, .kind = kind, .symbol = @intCast(num_syms + text_section_ordinal - 1), .addend = address });
+            }
+        };
+        // The references between debug sections, which the encoded object
+        // leaves unrelocated, as `UnitImage` derives them from its bytes.
+        try UnitImage.addMachODebugOffsetRelocs(arena, sections, @intCast(num_syms), &relocs);
+        return .{ .sections = sections, .symbols = symbols, .relocs = relocs.items, .text_section = 0, .static_data_section = 1, .x86_64 = x86_64 };
     }
 
     const SymbolTableClass = enum {
@@ -772,7 +986,7 @@ pub const MachOWriter = struct {
 
         const section_addr: u64 = switch (symbol.section) {
             1 => 0,
-            2 => @as(u64, @intCast(self.text.len)),
+            2 => rodataAddr(self.text.len),
             else => invariant("Mach-O invariant violated: local relocation targets symbol {d} in section {d}, expected __text or __const", .{ symbol_idx, symbol.section }),
         };
         const base = section_addr + symbol.offset;
@@ -889,6 +1103,38 @@ test "DWARF references between debug sections are section-relative" {
     try std.testing.expectEqual(@as(u2, 2), MachOWriter.debugRelocLength(.four));
 }
 
+test "issue 13145: an image relocates the same debug offsets from the writer as from the written object" {
+    const allocator = std.testing.allocator;
+    const Dwarf = @import("../Dwarf.zig");
+    var dwarf = try Dwarf.build(allocator, "roc test", &.{"main"}, &.{}, &.{}, 4);
+    defer dwarf.deinit(allocator);
+    var writer = try MachOWriter.init(allocator, .aarch64);
+    defer writer.deinit();
+    writer.setCode(&.{ 0xc0, 0x03, 0x5f, 0xd6 });
+    _ = try writer.addSymbol(.{ .name = "f", .section = 1, .offset = 0, .is_external = true });
+    writer.debug = .{ .line = dwarf.debug_line, .abbrev = dwarf.debug_abbrev, .info = dwarf.debug_info, .line_relocs = dwarf.line_relocs, .info_relocs = dwarf.info_relocs };
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    try writer.write(&output);
+
+    const options: UnitImage.BuildOptions = .{ .keep_debug = true, .atoms = .whole };
+    const from_bytes = try UnitImage.build(allocator, &.{output.items}, options);
+    defer allocator.free(from_bytes);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const from_writer = try UnitImage.buildObjects(allocator, &.{try writer.imageObject(arena.allocator(), true)}, options);
+    defer allocator.free(from_writer);
+    try std.testing.expectEqualSlices(u8, from_bytes, from_writer);
+
+    // The unit's abbreviation offset and line program are relocated.
+    var targets: [2]u32 = .{ 0, 0 };
+    for ((try UnitImage.View.init(from_bytes)).localSites()) |site| {
+        if (site.target_region == @backingInt(UnitImage.Region.debug_abbrev)) targets[0] += 1;
+        if (site.target_region == @backingInt(UnitImage.Region.debug_line)) targets[1] += 1;
+    }
+    try std.testing.expectEqual([2]u32{ 1, 1 }, targets);
+}
+
 test "DWARF sections relocate only text addresses in the written object" {
     const allocator = std.testing.allocator;
     var writer = try MachOWriter.init(allocator, .aarch64);
@@ -960,4 +1206,95 @@ test "macho segment file extent contains every declared section" {
         try std.testing.expect(section.offset + section.size <= segment.fileoff + segment.filesize);
         if (section.nreloc != 0) try std.testing.expect(section.reloff >= segment.fileoff + segment.filesize);
     }
+}
+
+test "macho sections and relocation tables honor declared alignment when text size is not 16-byte aligned" {
+    const allocator = std.testing.allocator;
+    var writer = try MachOWriter.init(allocator, .aarch64);
+    defer writer.deinit();
+
+    // 4-byte AArch64 `ret`: `text_size % 16 == 4`, which previously left
+    // `__DATA,__const` at `addr = 4` and broke Apple ld with
+    // `ld: pointer not aligned` on 64-bit pointer relocations.
+    writer.setCode(&.{ 0xc0, 0x03, 0x5f, 0xd6 });
+    const fn_sym = try writer.addSymbol(.{ .name = "fn_entry", .section = 1, .offset = 0, .is_external = true });
+    const rodata_buf: [32]u8 = @splat(0);
+    const rodata_piece = [1]UnitImage.SectionPiece{.{ .offset = 0, .bytes = &rodata_buf }};
+    writer.setRodata(UnitImage.PiecedBytes.whole(&rodata_piece));
+    const local_data_sym = try writer.addSymbol(.{ .name = "local_data", .section = 2, .offset = 16, .is_external = false });
+    const ext_sym = try writer.addExternalSymbol("ext_target");
+    try writer.addRodataRelocation(0, ext_sym, true, 0);
+    try writer.addRodataRelocation(8, local_data_sym, false, 0);
+    try writer.addTextRelocation(0, fn_sym, true, .aarch64_call26);
+    writer.debug.line = &(@as([5]u8, @splat(0)));
+    writer.debug.abbrev = &(@as([3]u8, @splat(0)));
+    writer.debug.info = &(@as([7]u8, @splat(0)));
+    writer.zero_fill_size = 16;
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    try writer.write(&output);
+
+    const segment = std.mem.bytesToValue(SegmentCommand64, output.items[@sizeOf(MachHeader64)..][0..@sizeOf(SegmentCommand64)]);
+    const symtab = std.mem.bytesToValue(
+        SymtabCommand,
+        output.items[@sizeOf(MachHeader64) + segment.cmdsize ..][0..@sizeOf(SymtabCommand)],
+    );
+    try std.testing.expectEqual(@as(u32, 0), symtab.symoff % 8);
+
+    const sections_offset = @sizeOf(MachHeader64) + @sizeOf(SegmentCommand64);
+    var rodata_addr: u64 = 0;
+    var rodata_offset: u32 = 0;
+    var saw_const = false;
+    var saw_bss = false;
+    for (0..segment.nsects) |index| {
+        const off = sections_offset + index * @sizeOf(Section64);
+        const section = std.mem.bytesToValue(Section64, output.items[off..][0..@sizeOf(Section64)]);
+        const sec_align: u64 = @as(u64, 1) << @intCast(section.@"align");
+        try std.testing.expectEqual(@as(u64, 0), section.addr % sec_align);
+        if (section.flags & MachO.S_ZEROFILL == 0) {
+            try std.testing.expectEqual(@as(u32, 0), section.offset % @as(u32, @intCast(sec_align)));
+            try std.testing.expectEqual(section.addr, @as(u64, section.offset - segment.fileoff));
+        }
+        if (section.nreloc != 0) {
+            try std.testing.expectEqual(@as(u32, 0), section.reloff % 4);
+        }
+        const name = std.mem.sliceTo(&section.sectname, 0);
+        if (std.mem.eql(u8, name, "__const")) {
+            saw_const = true;
+            rodata_addr = section.addr;
+            rodata_offset = section.offset;
+            try std.testing.expectEqual(@as(u64, 16), section.addr);
+        } else if (std.mem.eql(u8, name, "__bss")) {
+            saw_bss = true;
+            try std.testing.expectEqual(@as(u64, 0), section.addr % 16);
+        }
+    }
+    try std.testing.expect(saw_const);
+    try std.testing.expect(saw_bss);
+
+    // Local pointer relocation in `__DATA,__const` at +8 must target `rodata_addr + 16`.
+    const local_ptr_val = std.mem.readInt(i64, output.items[rodata_offset + 8 ..][0..8], .little);
+    try std.testing.expectEqual(@as(i64, @intCast(rodata_addr + 16)), local_ptr_val);
+
+    // Symbol table `n_value` for `local_data` must match `rodata_addr + 16`.
+    var found_local_sym = false;
+    for (0..symtab.nsyms) |i| {
+        const nlist = std.mem.bytesToValue(Nlist64, output.items[symtab.symoff + i * @sizeOf(Nlist64) ..][0..@sizeOf(Nlist64)]);
+        if (nlist.n_sect == 2) {
+            found_local_sym = true;
+            try std.testing.expectEqual(rodata_addr + 16, nlist.n_value);
+        }
+    }
+    try std.testing.expect(found_local_sym);
+
+    // `UnitImage.build` from emitted Mach-O bytes must stay byte-identical to `writer.imageObject`.
+    const options: UnitImage.BuildOptions = .{ .keep_debug = false, .atoms = .whole };
+    const from_bytes = try UnitImage.build(allocator, &.{output.items}, options);
+    defer allocator.free(from_bytes);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const from_writer = try UnitImage.buildObjects(allocator, &.{try writer.imageObject(arena.allocator(), false)}, options);
+    defer allocator.free(from_writer);
+    try std.testing.expectEqualSlices(u8, from_bytes, from_writer);
 }

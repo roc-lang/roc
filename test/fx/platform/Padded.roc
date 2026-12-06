@@ -9,8 +9,8 @@ Padded := {
     _ : U32,
     a : U32,
 }.{
-    new : U32, U32 -> Padded
-    new = |z, a| { z, a }
+    make : U32, U32 -> Padded
+    make = |z, a| { z, a }
 
     ## Hosted: the host reads `z` and `a` from the passed-in record at their
     ## expected byte offsets and returns "<z*100 + a>" as a string, so any layout
@@ -18,7 +18,7 @@ Padded := {
     check! : Padded => Str
 
     ## A generic padded nominal: `new` is one body at every `v`, so it builds the
-    ## record from a descriptor it composes at runtime. z@0, four padding bytes,
+    ## record from a descriptor in its type table. z@0, four padding bytes,
     ## value@8, where the structural order would put `value` first.
     Slot(v) := {
         z : U32,

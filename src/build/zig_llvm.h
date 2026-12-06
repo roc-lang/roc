@@ -88,6 +88,17 @@ struct ZigLLVMEmitOptions {
     ZigLLVMCoverageOptions coverage;
     bool no_target_libcalls;
     bool lower_memory_intrinsics_to_loops;
+    // When `codegen_threads` is above 1, `ZigLLVMTargetMachineEmitToFile` may
+    // split code generation of a large module into as many as
+    // `extra_bin_filename_count + 1` objects, compiled on up to
+    // `codegen_threads` threads. The first object goes to `bin_filename` and
+    // the rest to `extra_bin_filenames` in order; `*bin_files_written`, when
+    // not null, receives how many objects were written. Splitting never
+    // happens with LTO, debug info, a time report or any other output.
+    const char *const *extra_bin_filenames;
+    unsigned extra_bin_filename_count;
+    unsigned codegen_threads;
+    unsigned *bin_files_written;
 };
 
 // synchronize with llvm/include/Object/Archive.h::Object::Archive::Kind
@@ -136,6 +147,12 @@ ZIG_EXTERN_C bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref);
 ZIG_EXTERN_C void ZigLLVMInitializeAllTargets();
 
 ZIG_EXTERN_C void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv);
+
+/// Set the most stores LLVM's code generator expands an llvm.memcpy,
+/// llvm.memmove or llvm.memset into, for both size and speed; 0 restores the
+/// target's own limits. The setting is process-wide and read during code
+/// generation, so a compile sets it before it emits.
+ZIG_EXTERN_C void ZigLLVMSetMemoryIntrinsicStoreLimit(unsigned limit);
 
 ZIG_EXTERN_C bool ZigLLDLinkCOFF(int argc, const char **argv, bool can_exit_early, bool disable_output, const char **diagnostics, size_t *diagnostics_len);
 ZIG_EXTERN_C bool ZigLLDLinkELF(int argc, const char **argv, bool can_exit_early, bool disable_output, const char **diagnostics, size_t *diagnostics_len);

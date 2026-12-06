@@ -119,6 +119,59 @@ test "an instantiated method constraint fails at its instantiating use, not insi
     try std.testing.expect(found_expect);
 }
 
+const extend_error_row =
+    \\f = |x| {
+    \\    _v = x?
+    \\    Err(B)
+    \\}
+;
+
+test "issue 13296: a non-row error argument is rejected at the call" {
+    var env = try TestEnv.init("Test", extend_error_row ++ "\n" ++
+        \\u = |_| f(Err(1.U64))
+    );
+    defer env.deinit();
+    try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 5, .start_column = 11, .end_column = 21 });
+}
+
+test "issue 13296: the matched call with a non-row error argument is retired before lowering" {
+    var env = try TestEnv.init("Test", extend_error_row ++ "\n" ++
+        \\u = |_| match f(Err(1.U64)) { _ => 2.U64 }
+    );
+    defer env.deinit();
+    // The invalid scrutinee retires its enclosing match as well. Locate the
+    // original call through the source view, then inspect its checked node.
+    const store = &env.module_env.store;
+    const def = store.getSourceExpr(try env.defExpr("u"));
+    const lambda = if (def == .e_closure) store.getSourceExpr(def.e_closure.lambda_idx) else def;
+    const match = store.getSourceExpr(lambda.e_lambda.body).e_match;
+    const scrutinee = store.getExpr(match.cond);
+    try std.testing.expectEqual(std.meta.Tag(CIR.Expr).e_runtime_error, std.meta.activeTag(scrutinee));
+}
+
+test "issue 13296: checking a row argument leaves valid uses of the same scheme intact" {
+    var env = try TestEnv.init("Test",
+        \\f : [D, ..b], b -> [D, ..b]
+        \\f = |x, _other| x
+        \\good = |_| f(D, E)
+        \\bad = |_| match f(D, 1.U64) { _ => 0.U64 }
+    );
+    defer env.deinit();
+    try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 4, .start_column = 22, .end_column = 27 });
+    try std.testing.expect(try lambdaBody(&env, "good") == .e_call);
+}
+
+test "issue 13296: an alias preserves the kind of its row parameter at a call" {
+    var env = try TestEnv.init("Test",
+        \\Row(t) : [D, ..t]
+        \\f : Row(b), b -> Row(b)
+        \\f = |x, _other| x
+        \\bad = |_| f(D, 1.U64)
+    );
+    defer env.deinit();
+    try env.assertOneTypeErrorHighlightsWithin("Type Mismatch", .{ .line = 4, .start_column = 16, .end_column = 21 });
+}
+
 test "a non-Bool right operand of and retires the operator and leaves its callee's type intact" {
     const source =
         \\describe : U64 -> [Verbose(U64)]
@@ -248,4 +301,83 @@ test "a top-level literal pattern whose conversion fails retires the definition"
         retired_defs += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), retired_defs);
+}
+
+/// The single element of the list a `var` statement initializes.
+fn varListElement(test_env: *TestEnv, def_name: []const u8, stmt_index: usize) TestEnv.TestEnvError!CIR.Expr {
+    const store = &test_env.module_env.store;
+    const stmt = try test_env.lambdaBodyStatement(def_name, stmt_index);
+    try std.testing.expect(stmt == .s_var);
+    const list = store.getExpr(stmt.s_var.expr);
+    try std.testing.expect(list == .e_list);
+    const elems = store.sliceExpr(list.e_list.elems);
+    try std.testing.expectEqual(@as(usize, 1), elems.len);
+    return store.getExpr(elems[0]);
+}
+
+test "a literal whose type a copied requirement's resolution grounds is the runtime error itself (issue 12727)" {
+    // Resolving the call's copy of `append` makes the list's item `Bool`. The
+    // literal's conversion belongs to the literal, not to the call whose
+    // requirement grounded it: the `1` is retired and the call stays a call.
+    const source =
+        \\bad = |xs| xs.append(Bool.True)
+        \\
+        \\run = |_| {
+        \\    var $xs = [1]
+        \\    $xs = bad($xs)
+        \\    $xs
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Type Mismatch");
+    try std.testing.expect(try varListElement(&test_env, "run", 0) == .e_runtime_error);
+    const reassign = try test_env.lambdaBodyStatement("run", 1);
+    try std.testing.expect(reassign == .s_reassign);
+    try std.testing.expect(test_env.module_env.store.getExpr(reassign.s_reassign.expr) == .e_call);
+}
+
+test "a literal a copied requirement grounds to a builtin non-number type is the runtime error itself (issue 12727)" {
+    // The appended value is a `Str` itself, not a quote literal: a quote's
+    // own conversion would be generalized with `bad`, leaving the item a
+    // variable that converts from both literals rather than a `Str`.
+    const source =
+        \\bad = |xs| xs.append(Str.concat("a", "b"))
+        \\
+        \\run = |_| {
+        \\    var $xs = [1]
+        \\    $xs = bad($xs)
+        \\    $xs
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try test_env.assertOneTypeError("Type Mismatch");
+    try std.testing.expect(try varListElement(&test_env, "run", 0) == .e_runtime_error);
+    const reassign = try test_env.lambdaBodyStatement("run", 1);
+    try std.testing.expect(reassign == .s_reassign);
+    try std.testing.expect(test_env.module_env.store.getExpr(reassign.s_reassign.expr) == .e_call);
+}
+
+test "a copied literal conversion still fails at the use that copied it (issue 12727)" {
+    // `wrap`'s `1` is generalized with `wrap`; the call's copy of its
+    // conversion fails at the call, and `wrap`'s own body stays valid.
+    const source =
+        \\wrap = |xs| xs.append(1)
+        \\
+        \\run = |_| wrap([Bool.True])
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+
+    try std.testing.expect(try test_env.typeProblemCount() != 0);
+    const store = &test_env.module_env.store;
+    const run = store.getExpr(try test_env.defExpr("run"));
+    try std.testing.expect(run == .e_lambda);
+    try std.testing.expect(store.getExpr(run.e_lambda.body) == .e_runtime_error);
+    const wrap = store.getExpr(try test_env.defExpr("wrap"));
+    try std.testing.expect(wrap == .e_lambda);
+    try std.testing.expect(store.getExpr(wrap.e_lambda.body) != .e_runtime_error);
 }

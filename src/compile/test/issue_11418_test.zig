@@ -79,7 +79,7 @@ test "issue 11418: shared LIR generation leaves runtime-only procedures to the r
     const app_path = try tmp_dir.dir.realPathFileAlloc(io, "main.roc", allocator);
     defer allocator.free(app_path);
 
-    var builtin_modules = try eval.BuiltinModules.init(allocator);
+    var builtin_modules = try eval.BuiltinModules.init(allocator, std.testing.io);
     defer builtin_modules.deinit();
     var coord = try Coordinator.init(
         allocator,
@@ -90,6 +90,7 @@ test "issue 11418: shared LIR generation leaves runtime-only procedures to the r
         build_options.compiler_compatibility_id,
         null,
         CoreCtx.os(allocator, allocator, io),
+        .lss,
     );
     defer coord.deinit();
     coord.enable_hosted_transform = true;
@@ -106,18 +107,16 @@ test "issue 11418: shared LIR generation leaves runtime-only procedures to the r
         .inline_expects = .omit,
         // Keep the named procedures observable instead of inlining their bodies.
         .inline_mode = .none,
-        .proc_debug_names = true,
         .work_metrics = &metrics,
     };
     coord.runtime_lowering = .{ .target = target };
     try coord.finishCheckedProgram(.executable_artifacts);
     try std.testing.expect(!coord.hasUserErrors());
     const session = &coord.program_session.?;
-    try std.testing.expect(session.completed != null);
     try std.testing.expect(session.runtime_prepared != null);
-    // Evaluation completed `Helper.answer`, so the runtime program is
-    // specialized again from its stored value (design.md "Runtime Programs
-    // Read Stored Values").
+    // The Solved program evaluates `Helper.answer`, and the runtime program
+    // is specialized again from its stored value (design.md "Compile-Time
+    // Evaluation Under `.lss`").
     try std.testing.expect(session.runtime_stages == .respecialized);
     try std.testing.expectEqual(@as(u32, 2), metrics.monotype_runs);
     try std.testing.expectEqual(@as(u32, 2), metrics.solved_runs);
@@ -129,11 +128,14 @@ test "issue 11418: shared LIR generation leaves runtime-only procedures to the r
     for ([_][]const u8{ "runtime_only_a", "runtime_only_b" }) |name| {
         try std.testing.expectEqual(@as(usize, 1), countNamedProcs(&runtime.lir_result.store, name));
     }
-    // The runtime consumer continues the second specialization and runs no
-    // stage of its own.
+    // The runtime consumer continues that second specialization.
     try std.testing.expectEqual(@as(u32, 2), metrics.monotype_runs);
     try std.testing.expectEqual(@as(u32, 2), metrics.solved_runs);
-    for (session.completed.?.programs()) |program| {
+    // The evaluation's programs ran `Helper.answer` without lowering the
+    // runtime-only procedures.
+    const completed = if (session.completed) |*completed| completed else return error.TestUnexpectedResult;
+    try std.testing.expect(completed.programs().len != 0);
+    for (completed.programs()) |program| {
         const host_store = &program.lir_result.store;
         const runtime_only_count = countNamedProcs(host_store, "runtime_only_a") + countNamedProcs(host_store, "runtime_only_b");
         try std.testing.expectEqual(@as(usize, 0), runtime_only_count);

@@ -116,8 +116,6 @@ const InterpreterRocEnv = struct {
     allocator: Allocator,
     crashed: bool = false,
     crash_message: ?[]const u8 = null,
-    /// The crash is this interpreter's call depth running out.
-    stack_overflowed: bool = false,
     runtime_error_message: ?[]const u8 = null,
     expect_message: ?[]const u8 = null,
     expect_failures: std.ArrayList(ExpectFailure) = .empty,
@@ -145,7 +143,6 @@ const InterpreterRocEnv = struct {
     /// Reset the static buffer—call once at the start of a full evaluation.
     fn resetForEval(self: *InterpreterRocEnv) void {
         self.crashed = false;
-        self.stack_overflowed = false;
         if (self.crash_message) |msg| self.allocator.free(msg);
         self.crash_message = null;
         self.runtime_error_message = null;
@@ -366,9 +363,11 @@ pub const Interpreter = struct {
     /// Frame storage: each procedure activation's locals and `ptr_alloca`
     /// cells, released when the activation ends.
     frame_stack: ValueStack,
-    /// Owned copy of the values `pending_erased` reads, which outlive the
-    /// statement and frame that deferred the call.
-    pending_erased_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
+    /// Owned copy of what the pending call (`pending_erased` or
+    /// `pending_dyn`) reads, which outlives the statement and frame that
+    /// deferred the call. Driving the call copies it out first, so the call
+    /// it leaves pending can replace it.
+    pending_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
     /// The arguments of a frame-replacing call, between the frame that makes
     /// it ending and the callee's frame beginning.
     tail_call_storage: std.ArrayListAlignedUnmanaged(u8, .@"16") = .empty,
@@ -390,7 +389,7 @@ pub const Interpreter = struct {
     /// Resolved immutable values indexed directly by compact `StaticDataId`.
     static_data: []const usize,
     /// Direct slot lookup per entered procedure: a frame local's slot is
-    /// `slot_of[id - base]`, and ids outside the frame hold `FrameSlotIndex.none`.
+    /// `slot_of.get(id - base)`, absent for ids outside the frame.
     /// An index is built the first time a procedure is entered and is checked
     /// against the frame-local span it was built from, so a procedure whose
     /// frame locals are rewritten gets a fresh index.
@@ -406,7 +405,7 @@ pub const Interpreter = struct {
     pending_erased: ?PendingErasedCall = null,
     /// A dynamic erased call a deferred tail call left pending, as the
     /// native runtime records one: its closure, one reference to which it
-    /// owns, and an owned copy of its argument record.
+    /// owns, and a copy of its argument record in `pending_storage`.
     pending_dyn: ?PendingDynCall = null,
     /// Set while an erased call is entering its callee, so that callee can
     /// tell this caller, which makes pending calls, from any other.
@@ -430,13 +429,6 @@ pub const Interpreter = struct {
     /// Heap-pinned owner used by host-facing integrations whose erased
     /// callables can outlive the evaluation that created them.
     retained_owner: ?*Retained = null,
-    /// The descriptors and dictionaries `.boxy` dynamic operations compose,
-    /// created on first use.
-    boxy_immortals: ?*BoxyImmortals = null,
-    /// Interpreter-owned instances of the program's static composition slots.
-    /// Their snapshots must not outlive this interpreter's immortal arena.
-    composition_sites: collections.DenseMapUnmanaged(LIR.StaticDataId, boxy.compose.CompositionSite) = .empty,
-    composition_operands: std.ArrayList(usize) = .empty,
     /// The result storage a call passes to a callee whose result is dynamic,
     /// between the call and the callee's activation binding it.
     pending_dyn_result: ?[*]u8 = null,
@@ -468,7 +460,7 @@ pub const Interpreter = struct {
     /// Runs the static erased callables of one interpreter static-data image.
     /// A caller of the erased-callable ABI supplies only its own RocOps and the
     /// capture pointer, so each callable reaches its owner through the
-    /// `StaticCallableHeader` stored before its allocation, never through the
+    /// `StaticCallableHeader` stored in its capture, never through the
     /// caller's RocOps.
     pub const StaticCallableOwner = struct {
         context: ?*anyopaque,
@@ -535,8 +527,7 @@ pub const Interpreter = struct {
         }
     };
 
-    /// Interpreter-private header stored immediately before the allocation of
-    /// each static erased callable in an interpreter static-data image.
+    /// Interpreter-private ownership trailer inside a static callable's capture.
     pub const StaticCallableHeader = extern struct {
         owner: *const StaticCallableOwner,
         proc_id: u32,
@@ -549,8 +540,8 @@ pub const Interpreter = struct {
         std.mem.alignForward(usize, @sizeOf(usize), builtins.erased_callable.payload_alignment);
 
     pub fn staticCallableHeader(capture_ptr: [*]u8) *const StaticCallableHeader {
-        const payload = @intFromPtr(capture_ptr) - builtins.erased_callable.capture_offset;
-        return @ptrFromInt(payload - static_callable_payload_offset - @sizeOf(StaticCallableHeader));
+        const payload = builtins.erased_callable.payloadPtr(capture_ptr - builtins.erased_callable.capture_offset);
+        return @ptrCast(@alignCast(capture_ptr + payload.capture_size - @sizeOf(StaticCallableHeader)));
     }
 
     /// Native stack overflow is not caught here: see `max_call_depth`.
@@ -562,7 +553,7 @@ pub const Interpreter = struct {
     }
 
     const LocalSlot = struct {
-        /// `unassigned_value` until the local is assigned.
+        /// Runtime-safety builds use `unassigned_value` until the local is assigned.
         val: Value = unassigned_value,
 
         /// No allocation and no zero-sized sentinel offset is ever at this
@@ -575,10 +566,15 @@ pub const Interpreter = struct {
     };
 
     /// See `frame_slot_indexes`.
+    const FrameSlotId = enum(u32) { _ };
+    const FrameSlotColumn = collections.OptionalIndexColumn(FrameSlotId);
+
     const FrameSlotIndex = struct {
-        span: LIR.LocalSpan,
+        /// The frame-local span this index was built from; absent while it
+        /// is not built.
+        span: collections.OptionalStruct(LIR.LocalSpan, "start"),
         base: u32,
-        slot_of: []u32,
+        slot_of: FrameSlotColumn,
         /// The slots of the frame's zero-sized locals.
         zst_slots: []u32 = &.{},
         /// Per slot: where the local's bytes live in the frame's storage, and
@@ -587,20 +583,34 @@ pub const Interpreter = struct {
         storage_sizes: []u32 = &.{},
         storage_size: usize = 0,
         storage_alignment: layout_mod.RocAlignment = .@"1",
-        /// The slots of the frame's `frame`-storage dynamic locals, whose
-        /// bytes the procedure's `frame_alloc` places.
+        /// The slots of the frame's `frame`- and `frame_callable`-storage
+        /// dynamic locals, whose bytes the procedure's `frame_alloc` places.
         dyn_frame_slots: []u32 = &.{},
+        /// The storage of each frame packing (`PackedErasedFnData.frame`),
+        /// sorted by statement.
+        frame_callables: []FrameCallableSlot = &.{},
 
-        const none = std.math.maxInt(u32);
-
-        fn deinit(self: FrameSlotIndex, allocator: Allocator) void {
-            allocator.free(self.slot_of);
+        fn deinit(self: *FrameSlotIndex, allocator: Allocator) void {
+            allocator.free(self.frame_callables);
+            self.slot_of.deinit(allocator);
             allocator.free(self.zst_slots);
             allocator.free(self.dyn_frame_slots);
             allocator.free(self.storage_offsets);
             allocator.free(self.storage_sizes);
         }
     };
+
+    /// Where in its frame's storage one frame packing builds its callable:
+    /// the callable's refcount word sits just before `offset +
+    /// frame_callable_prefix`, its data pointer.
+    const FrameCallableSlot = struct {
+        stmt: CFStmtId,
+        offset: u32,
+    };
+
+    /// Bytes of frame-callable storage before the callable's data pointer,
+    /// whose last word is the refcount word.
+    const frame_callable_prefix: u32 = builtins.erased_callable.payload_alignment;
 
     const Frame = struct {
         proc_id: LirProcSpecId,
@@ -612,7 +622,7 @@ pub const Interpreter = struct {
         locals: LirStore.StoreSpanBorrow(LocalId, "local_ids"),
         /// The proc's slot index (see `frame_slot_indexes`).
         slot_base: u32,
-        slot_of: []const u32,
+        slot_of: FrameSlotColumn.View,
         /// The proc's join points, sorted by id.
         join_points: LirStore.StoreSpanBorrow(LIR.JoinPoint, "join_points"),
         slots: []LocalSlot,
@@ -624,6 +634,8 @@ pub const Interpreter = struct {
         storage_sizes: []const u32,
         /// See `FrameSlotIndex.dyn_frame_slots`.
         dyn_frame_slots: []const u32,
+        /// See `FrameSlotIndex.frame_callables`.
+        frame_callables: []const FrameCallableSlot,
         /// The result storage the caller passed, for a procedure whose result
         /// is dynamic (`LirProcSpec.dyn_result`).
         dyn_result: ?[*]u8 = null,
@@ -634,9 +646,8 @@ pub const Interpreter = struct {
             const id = @backingInt(local_id);
             if (id < self.slot_base) return null;
             const offset = id - self.slot_base;
-            if (offset >= self.slot_of.len) return null;
-            const slot = self.slot_of[offset];
-            return if (slot == FrameSlotIndex.none) null else slot;
+            if (offset >= self.slot_of.len()) return null;
+            return if (self.slot_of.get(offset)) |slot| @backingInt(slot) else null;
         }
 
         fn joinPoint(self: *const Frame, join_point_id: LIR.JoinPointId) ?LIR.JoinPoint {
@@ -705,6 +716,7 @@ pub const Interpreter = struct {
         /// Arguments passed to dynamic parameters as addresses of bytes the
         /// ending frame owns. The bytes move with the call.
         relocations: []const TailCallRelocation = &.{},
+        transfers_carry: bool = false,
     };
 
     const TailCallRelocation = struct {
@@ -923,15 +935,9 @@ pub const Interpreter = struct {
     }
 
     pub fn deinit(self: *LirInterpreter) void {
-        self.composition_sites.deinit(self.allocator);
-        self.composition_operands.deinit(self.allocator);
-        if (self.boxy_immortals) |immortals| immortals.destroy(self.allocator);
         self.failed_call_stack.deinit(self.allocator);
         self.call_stack.deinit(self.allocator);
-        self.pending_erased_storage.deinit(self.allocator);
-        if (self.pending_dyn) |pending| {
-            if (pending.args) |args| self.allocator.free(args);
-        }
+        self.pending_storage.deinit(self.allocator);
         self.tail_call_storage.deinit(self.allocator);
         self.roc_env.deinit();
         self.allocator.destroy(self.roc_env);
@@ -974,6 +980,13 @@ pub const Interpreter = struct {
 
     fn staticErasedCallableOnDrop(_: ?[*]u8, _: *RocOps) callconv(.c) void {}
 
+    /// Frozen captures name immortal allocations, so retaining them is a no-op.
+    pub fn staticErasedCallableOnCopyAddress() usize {
+        return @intFromPtr(&staticErasedCallableOnCopy);
+    }
+
+    fn staticErasedCallableOnCopy(_: ?[*]u8, _: isize) callconv(.c) void {}
+
     fn evalAllocator(self: *LirInterpreter) Allocator {
         return self.scratch.allocator();
     }
@@ -987,11 +1000,6 @@ pub const Interpreter = struct {
     /// The message of the Roc crash that ended the last evaluation with
     /// `error.Crash`. The message is owned by the interpreter and valid until
     /// the next eval or deinit.
-    /// Whether the last evaluation's crash is its stack running out.
-    pub fn stackOverflowed(self: *const LirInterpreter) bool {
-        return self.roc_env.stack_overflowed;
-    }
-
     pub fn getCrashMessage(self: *const LirInterpreter) []const u8 {
         return self.roc_env.crash_message orelse self.invariantFailed(
             "LIR/interpreter invariant violated: crash message requested without a recorded crash",
@@ -1043,9 +1051,9 @@ pub const Interpreter = struct {
     pub fn getFailedSourceFile(self: *const LirInterpreter) ?base.SourceFileEntry {
         if (!self.failed_stmt_loc.hasLocation()) return null;
         return .{
-            .name = self.store.sourceFileName(self.failed_stmt_loc.file),
-            .qualified_name = self.store.sourceFileQualifiedName(self.failed_stmt_loc.file),
-            .module_identity = self.store.sourceFileModuleIdentity(self.failed_stmt_loc.file),
+            .name = self.store.sourceFileName(self.failed_stmt_loc.fileIndex()),
+            .qualified_name = self.store.sourceFileQualifiedName(self.failed_stmt_loc.fileIndex()),
+            .module_identity = self.store.sourceFileModuleIdentity(self.failed_stmt_loc.fileIndex()),
         };
     }
 
@@ -1523,7 +1531,7 @@ pub const Interpreter = struct {
 
     fn getLocalChecked(self: *LirInterpreter, frame: *const Frame, local_id: LocalId) Error!Value {
         const slot = frame.slots[frame.slotIndex(local_id)];
-        if (!slot.assigned()) {
+        if (std.debug.runtime_safety and !slot.assigned()) {
             if (comptime builtin.target.os.tag != .freestanding) {
                 const proc = self.store.getProcSpec(frame.proc_id);
                 debugPrint(
@@ -1541,12 +1549,12 @@ pub const Interpreter = struct {
                 if (self.active_stmt_id) |stmt_id| {
                     const loc = self.store.stmtLoc(stmt_id);
                     if (loc.hasLocation()) {
-                        debugPrint("  source={s}:{d}:{d}\n", .{ self.store.sourceFileName(loc.file), loc.line, loc.column });
+                        debugPrint("  source={s}:{d}:{d}\n", .{ self.store.sourceFileName(loc.fileIndex()), loc.line, loc.column });
                     }
                 }
                 const proc_loc = self.store.procLoc(frame.proc_id);
                 if (proc_loc.hasLocation()) {
-                    debugPrint("  proc_source={s}:{d}:{d}\n", .{ self.store.sourceFileName(proc_loc.file), proc_loc.line, proc_loc.column });
+                    debugPrint("  proc_source={s}:{d}:{d}\n", .{ self.store.sourceFileName(proc_loc.fileIndex()), proc_loc.line, proc_loc.column });
                 }
                 const params = self.store.getLocalSpan(proc.args);
                 debugPrint("  proc params:", .{});
@@ -1864,6 +1872,11 @@ pub const Interpreter = struct {
                     );
                 }
 
+                // A tag union local whose residual shell names its one slot
+                // copies a payload whose stored unit has left; only its tag
+                // is readable.
+                if (path_len == 0 and residual_shell_absent_fields.len != 0) return;
+
                 const payload_layout = tag_union_info.variants.get(disc).payload_layout;
                 if (self.helper.sizeOf(payload_layout) == 0) return;
 
@@ -1953,14 +1966,15 @@ pub const Interpreter = struct {
         arg_layouts: []const layout_mod.Idx,
     ) Error!EvalProcResult {
         const entry_mark = self.scratch.mark();
+        var carry_end = entry_mark;
         var step = try self.evalProcActivation(proc_id, proc_spec, args, arg_layouts);
         while (true) switch (step) {
             .result => |result| return result,
             .tail_call => |saved| {
-                // Nothing the ended activation left in scratch is live, so a
-                // chain of frame-replacing calls runs in bounded scratch.
-                self.scratch.restore(entry_mark);
-                const call = try self.copyTailCallToScratch(saved);
+                // Only the incoming carry can survive a transfer. Staging
+                // the next call above it never accumulates activation data.
+                self.scratch.restore(if (saved.transfers_carry) carry_end else entry_mark);
+                const call = try self.copyTailCallToScratch(saved, &carry_end);
                 self.pending_dyn_result = call.dyn_result;
                 step = try self.evalProcActivation(call.proc, self.store.getProcSpec(call.proc), call.args, call.arg_layouts);
             },
@@ -2015,21 +2029,24 @@ pub const Interpreter = struct {
             .arg_layouts = layouts[0..call.arg_layouts.len],
             .dyn_result = call.dyn_result,
             .relocations = relocations[0..call.relocations.len],
+            .transfers_carry = call.transfers_carry,
         };
     }
 
     /// Move a saved frame-replacing call into scratch, where it stays until
     /// the activation it starts ends.
-    fn copyTailCallToScratch(self: *LirInterpreter, saved: TailCall) Error!TailCall {
+    fn copyTailCallToScratch(self: *LirInterpreter, saved: TailCall, carry_end: *ValueStack.Mark) Error!TailCall {
+        for (saved.relocations) |relocation| {
+            const moved = try self.allocAlignedByteSliceUninit(relocation.size, .fromByteUnits(@intCast(relocation.alignment)));
+            const cell = saved.args[relocation.arg];
+            @memcpy(moved, readAddress(cell)[0..relocation.size]);
+            cell.write(usize, @intFromPtr(moved.ptr));
+        }
+        carry_end.* = self.scratch.mark();
         const args = try self.evalAllocator().alloc(Value, saved.args.len);
         const arg_layouts = try self.evalAllocator().dupe(layout_mod.Idx, saved.arg_layouts);
         for (saved.args, saved.arg_layouts, args) |arg, arg_layout, *copy| {
             copy.* = if (arg.isZst()) arg else try self.materializeLocalValue(arg, arg_layout);
-        }
-        for (saved.relocations) |relocation| {
-            const moved = try self.allocAlignedByteSliceUninit(relocation.size, .fromByteUnits(@intCast(relocation.alignment)));
-            @memcpy(moved, readAddress(args[relocation.arg])[0..relocation.size]);
-            args[relocation.arg].write(usize, @intFromPtr(moved.ptr));
         }
         return .{ .proc = saved.proc, .args = args, .arg_layouts = arg_layouts, .dyn_result = saved.dyn_result };
     }
@@ -2043,7 +2060,7 @@ pub const Interpreter = struct {
     ) Error!ProcStep {
         const dyn_result = self.pending_dyn_result;
         self.pending_dyn_result = null;
-        if ((proc_spec.dyn_result != null) != (dyn_result != null)) {
+        if ((proc_spec.dyn_result != .none) != (dyn_result != null)) {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: proc {d} dynamic result storage presence differed from its caller's",
                 .{@backingInt(proc_id)},
@@ -2055,7 +2072,6 @@ pub const Interpreter = struct {
 
         if (comptime builtin.mode == .debug) {
             if (self.call_depth >= max_call_depth) {
-                self.roc_env.stack_overflowed = true;
                 return self.triggerCrash(stack_overflow_message);
             }
         }
@@ -2066,7 +2082,7 @@ pub const Interpreter = struct {
             );
         }
 
-        if (proc_spec.hosted) |hosted| {
+        if (proc_spec.hosted.get()) |hosted| {
             const param_layouts = try self.localLayouts(self.store.getLocalSpan(proc_spec.args));
             if (args.len != param_layouts.len) {
                 return self.invariantFailedError(
@@ -2098,10 +2114,10 @@ pub const Interpreter = struct {
         defer self.call_depth -= 1;
 
         var frame = try self.initFrame(proc_id, proc_spec);
-        defer self.frame_stack.restore(frame.stack_mark);
+        defer self.leaveFrame(&frame);
         frame.caller_drives = self.erased_caller_drives;
         self.erased_caller_drives = false;
-        if (proc_spec.dyn_result) |result_local| {
+        if (proc_spec.dyn_result.get()) |result_local| {
             frame.dyn_result = dyn_result;
             bindDynAddress(&frame, result_local, dyn_result.?);
         }
@@ -2118,7 +2134,7 @@ pub const Interpreter = struct {
                 for (arg_layouts, 0..) |arg_layout, i| {
                     debugPrint("{d}:{d} ", .{ i, @backingInt(arg_layout) });
                 }
-                debugPrint(" abi={s} hosted={}\n", .{ @tagName(proc_spec.abi), proc_spec.hosted != null });
+                debugPrint(" abi={s} hosted={}\n", .{ @tagName(proc_spec.abi), proc_spec.hosted.get() != null });
                 self.debugDumpProc(proc_id);
             }
             return self.invariantFailedError(
@@ -2137,7 +2153,7 @@ pub const Interpreter = struct {
             const arg = args[i];
             const arg_layout = arg_layouts[i];
             const param_layout = self.store.getLocal(param).layout_idx;
-            const is_erased_reuse_arg = proc_spec.erased_reuse_arg == param;
+            const is_erased_reuse_arg = proc_spec.erased_reuse_arg.get() == param;
             if (proc_spec.abi == .erased_callable and i + 2 == params.len) {
                 if (param_layout != .opaque_ptr or arg_layout != .opaque_ptr) {
                     return self.invariantFailedError(
@@ -2213,7 +2229,7 @@ pub const Interpreter = struct {
                     // A procedure that left a call pending returns no value.
                     const returned = try self.localBytes(&frame, ret_local);
                     if (returned != result_storage and !self.hasPendingCall()) {
-                        boxy.walk.copy(try self.localDesc(&frame, proc_spec.dyn_result.?), result_storage, returned);
+                        boxy.walk.copy(try self.localDesc(&frame, proc_spec.dyn_result.get().?), result_storage, returned);
                     }
                     break :blk .{ .result = .{ .value = Value.zst, .layout = proc_spec.ret_layout } };
                 }
@@ -2267,7 +2283,7 @@ pub const Interpreter = struct {
             .of(LocalSlot),
         )));
         const slots = slots_ptr[0..locals.len];
-        @memset(slots, .{});
+        if (std.debug.runtime_safety) @memset(slots, .{});
         // A zero-sized local holds its only value from the start.
         for (slot_index.zst_slots) |slot| slots[slot].val = Value.zst;
         const storage = try self.frame_stack.alloc(
@@ -2280,15 +2296,77 @@ pub const Interpreter = struct {
             .ret_layout = proc_spec.ret_layout,
             .locals = locals,
             .slot_base = slot_index.base,
-            .slot_of = slot_index.slot_of,
+            .slot_of = slot_index.slot_of.view(),
             .join_points = self.store.getJoinPointSpan(proc_spec.join_points),
             .slots = slots,
             .storage = storage,
             .storage_offsets = slot_index.storage_offsets,
             .storage_sizes = slot_index.storage_sizes,
             .dyn_frame_slots = slot_index.dyn_frame_slots,
+            .frame_callables = slot_index.frame_callables,
             .stack_mark = stack_mark,
         };
+    }
+
+    /// The data pointer of the callable frame packing `stmt` builds in
+    /// `frame`'s storage.
+    fn frameCallableData(frame: *const Frame, stmt: CFStmtId) [*]u8 {
+        var low: usize = 0;
+        var high: usize = frame.frame_callables.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const slot = frame.frame_callables[mid];
+            if (slot.stmt == stmt) return frame.storage + slot.offset + frame_callable_prefix;
+            if (@backingInt(slot.stmt) < @backingInt(stmt)) low = mid + 1 else high = mid;
+        }
+        base.invariant("LIR/interpreter invariant violated: frame packing {d} has no frame storage", .{@backingInt(stmt)});
+    }
+
+    /// End `frame`: in a debug build, retire its frame callables first, so a
+    /// callable that outlived its frame fails when anything retains,
+    /// releases or calls it.
+    fn leaveFrame(self: *LirInterpreter, frame: *const Frame) void {
+        if (std.debug.runtime_safety) {
+            for (frame.frame_callables) |slot| builtins.erased_callable.retireFrame(frame.storage + slot.offset + frame_callable_prefix);
+        }
+        self.frame_stack.restore(frame.stack_mark);
+    }
+
+    /// The bytes one frame packing's storage takes: the refcount prefix, the
+    /// erased-callable header and the capture, as `evalPackedErasedFn`
+    /// lays them out.
+    fn frameCallableBytes(self: *LirInterpreter, data: LIR.PackedErasedFnData) usize {
+        const capture_value_size: usize = if (data.capture_layout.get()) |capture_layout| self.helper.sizeOf(capture_layout) else 0;
+        return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + capture_value_size);
+    }
+
+    /// The bytes a frame closure whose capture record `desc` describes takes
+    /// in the dynamic frame region, laid out as `allocInterpreterClosure`
+    /// lays out a heap one, after the refcount prefix.
+    fn frameClosureBytes(desc: *const boxy.TypeDesc) usize {
+        return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + desc.size);
+    }
+
+    /// The frame packings of `proc_id`'s body, sorted by statement.
+    fn collectFramePackings(self: *LirInterpreter, proc_id: LirProcSpecId) Allocator.Error![]const CFStmtId {
+        const spec = self.store.getProcSpecImmediate(proc_id);
+        if (!spec.shapes.erased_pack) return &.{};
+        const body = spec.body.get() orelse return &.{};
+        var packs = std.ArrayList(CFStmtId).empty;
+        errdefer packs.deinit(self.allocator);
+        var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = self.store.getCFStmt(stmt_id);
+            if (stmt != .assign_packed_erased_fn) continue;
+            if (self.store.stmtRow(stmt.assign_packed_erased_fn.data).frame) try packs.append(self.allocator, stmt_id);
+        }
+        std.mem.sort(CFStmtId, packs.items, {}, struct {
+            fn lessThan(_: void, a: CFStmtId, b: CFStmtId) bool {
+                return @backingInt(a) < @backingInt(b);
+            }
+        }.lessThan);
+        return packs.toOwnedSlice(self.allocator);
     }
 
     /// The slot index of `proc_id`, built from its sorted frame locals on
@@ -2301,30 +2379,31 @@ pub const Interpreter = struct {
     ) Allocator.Error!FrameSlotIndex {
         const entry = try self.frame_slot_indexes.getOrPut(proc_id);
         if (entry.found_existing) {
-            if (entry.value_ptr.span.start == span.start and entry.value_ptr.span.len == span.len) return entry.value_ptr.*;
+            if (entry.value_ptr.span.get()) |built| {
+                if (built.start == span.start and built.len == span.len) return entry.value_ptr.*;
+            }
             entry.value_ptr.deinit(self.allocator);
         }
-        // Until the index is built, the entry names a span no procedure has,
-        // so a failed build is rebuilt on the next entry.
-        entry.value_ptr.* = .{ .span = .{ .start = std.math.maxInt(u32), .len = std.math.maxInt(u32) }, .base = 0, .slot_of = &.{} };
+        // Until the index is built, the entry names no span, so a failed
+        // build is rebuilt on the next entry.
+        entry.value_ptr.* = .{ .span = .none, .base = 0, .slot_of = .{} };
         if (locals.len == 0) {
-            entry.value_ptr.span = span;
+            entry.value_ptr.span = .some(span);
             return entry.value_ptr.*;
         }
         const base_id = @backingInt(GuardedList.at(locals, 0));
         const last_id = @backingInt(GuardedList.at(locals, locals.len - 1));
-        const slot_of = try self.allocator.alloc(u32, @as(usize, last_id - base_id) + 1);
-        errdefer self.allocator.free(slot_of);
-        @memset(slot_of, FrameSlotIndex.none);
+        var slot_of = try FrameSlotColumn.initFilled(self.allocator, @as(usize, last_id - base_id) + 1);
+        errdefer slot_of.deinit(self.allocator);
         var zst_count: usize = 0;
         var dyn_frame_count: usize = 0;
         for (0..locals.len) |slot| {
             const local_id = GuardedList.at(locals, slot);
-            slot_of[@backingInt(local_id) - base_id] = @intCast(slot);
+            slot_of.set(@backingInt(local_id) - base_id, @fromBackingInt(@intCast(slot)));
             const local = self.store.getLocal(local_id);
             if (self.layout_store.getLayout(local.layout_idx).tag == .zst) zst_count += 1;
             if (local.dyn) |dyn| {
-                if (dyn.storage == .frame) dyn_frame_count += 1;
+                if (dyn.storage == .frame or dyn.storage == .frame_callable) dyn_frame_count += 1;
             }
         }
         const zst_slots = try self.allocator.alloc(u32, zst_count);
@@ -2347,7 +2426,7 @@ pub const Interpreter = struct {
                 next_zst += 1;
             }
             if (self.store.getLocal(local_id).dyn) |dyn| {
-                if (dyn.storage == .frame) {
+                if (dyn.storage == .frame or dyn.storage == .frame_callable) {
                     dyn_frame_slots[next_dyn_frame] = @intCast(slot);
                     next_dyn_frame += 1;
                 }
@@ -2359,8 +2438,21 @@ pub const Interpreter = struct {
             storage_size += sa.size;
             storage_alignment = maxRocAlignment(storage_alignment, sa.alignment);
         }
+        const packs = try self.collectFramePackings(proc_id);
+        defer self.allocator.free(packs);
+        const frame_callables = try self.allocator.alloc(FrameCallableSlot, packs.len);
+        errdefer self.allocator.free(frame_callables);
+        if (packs.len != 0) {
+            const callable_alignment: layout_mod.RocAlignment = .fromByteUnits(builtins.erased_callable.payload_alignment);
+            storage_alignment = maxRocAlignment(storage_alignment, callable_alignment);
+            for (packs, frame_callables) |pack, *slot| {
+                storage_size = std.mem.alignForward(usize, storage_size, builtins.erased_callable.payload_alignment);
+                slot.* = .{ .stmt = pack, .offset = std.math.cast(u32, storage_size) orelse return error.OutOfMemory };
+                storage_size += self.frameCallableBytes(self.store.stmtRow(self.store.getCFStmtImmediate(pack).assign_packed_erased_fn.data));
+            }
+        }
         entry.value_ptr.* = .{
-            .span = span,
+            .span = .some(span),
             .base = base_id,
             .slot_of = slot_of,
             .zst_slots = zst_slots,
@@ -2369,12 +2461,13 @@ pub const Interpreter = struct {
             .storage_size = storage_size,
             .storage_alignment = storage_alignment,
             .dyn_frame_slots = dyn_frame_slots,
+            .frame_callables = frame_callables,
         };
         return entry.value_ptr.*;
     }
 
     fn requireProcBody(self: *LirInterpreter, proc_id: LirProcSpecId, proc_spec: LirProcSpec) CFStmtId {
-        return proc_spec.body orelse self.invariantFailed(
+        return proc_spec.body.get() orelse self.invariantFailed(
             "LIR/interpreter invariant violated: non-hosted proc {d} missing statement body",
             .{@backingInt(proc_id)},
         );
@@ -2395,6 +2488,30 @@ pub const Interpreter = struct {
             self.active_stmt_id = current;
             switch (self.store.getCFStmtImmediate(current).*) {
                 .assign_ref => |assign| {
+                    if (assign.op.kind == .field and self.store.getLocal(assign.op.source).dyn != null) {
+                        const record_desc = self.store.getLocal(assign.op.source).dyn.?.desc;
+                        try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = .{ .immediate = assign.op.index } } });
+                        // Release the slot a stamped field take left
+                        // (`LIR.RefExtra.releases_recursion_box`).
+                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                            boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), assign.op.index, &self.roc_ops);
+                        }
+                        current = assign.next;
+                        continue;
+                    }
+                    if (assign.op.kind == .tag_payload_struct and self.store.getLocal(assign.op.source).dyn != null) {
+                        try self.execDyn(frame, current, assign.target, .{ .tag_payload_addr = .{ .base = assign.op.source, .desc = self.store.getLocal(assign.op.source).dyn.?.desc, .payload_index = 0 } });
+                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                            boxy.compiled.tagPayloadReleaseBox(try self.descAt(frame, self.store.getLocal(assign.op.source).dyn.?.desc), try self.localBytes(frame, assign.op.source), &self.roc_ops);
+                        }
+                        current = assign.next;
+                        continue;
+                    }
+                    if (assign.op.kind == .local and self.store.getLocal(assign.target).dyn != null) {
+                        try self.execDyn(frame, current, assign.target, .{ .copy = .{ .src = assign.op.source, .desc = self.store.getLocal(assign.target).dyn.?.desc } });
+                        current = assign.next;
+                        continue;
+                    }
                     const target_layout = self.store.getLocal(assign.target).layout_idx;
                     const value = try self.evalAssignRef(frame, assign.op, target_layout);
                     try self.setLocalCheckedWithResidualShell(
@@ -2431,22 +2548,23 @@ pub const Interpreter = struct {
                 .assign_call => |assign| {
                     const extra = self.store.stmtRowOrDefault(assign.extra);
                     const callee = self.store.getProcSpecImmediate(assign.proc);
-                    const call_args = try self.prepareCallArgs(frame, callee, self.store.getLocalSpan(assign.args), extra.replaces_frame);
+                    const call_args = try self.prepareCallArgs(frame, callee, self.store.getLocalSpan(assign.args), extra.frame_call);
                     const arg_values = call_args.values;
                     const arg_layouts = call_args.layouts;
-                    if (extra.replaces_frame) {
+                    if (extra.frame_call != .ordinary) {
                         return .{ .tail_call = .{
                             .proc = assign.proc,
                             .args = arg_values,
                             .arg_layouts = arg_layouts,
-                            .dyn_result = if (callee.dyn_result == null) null else frame.dyn_result orelse return self.invariantFailedError(
+                            .dyn_result = if (callee.dyn_result == .none) null else frame.dyn_result orelse return self.invariantFailedError(
                                 "LIR/interpreter invariant violated: proc {d} replaces its frame with a dynamic-result call but has no result storage",
                                 .{@backingInt(frame.proc_id)},
                             ),
                             .relocations = call_args.relocations,
+                            .transfers_carry = extra.frame_call == .transfer,
                         } };
                     }
-                    const result_storage: ?[*]u8 = if (callee.dyn_result == null) null else try self.callResultStorage(frame, assign.target);
+                    const result_storage: ?[*]u8 = if (callee.dyn_result == .none) null else try self.callResultStorage(frame, assign.target);
                     const call_loc = self.activeStmtLoc();
                     const call_region = self.activeStmtRegion();
                     const call_inline_scope = self.activeStmtInlineScope();
@@ -2515,6 +2633,7 @@ pub const Interpreter = struct {
                             .arg_layouts = arg_layouts,
                             .arg_plan = assign.arg_plan,
                             .site_layout = target_layout,
+                            .transfer = assign.reuse_closure,
                         });
                         if (!drivesHere(frame, assign.drive)) {
                             frame.setLocal(assign_stmt.target, try self.poisonUninitializedValue(target_layout));
@@ -2553,7 +2672,7 @@ pub const Interpreter = struct {
                         frame,
                         current,
                         assign_stmt.target,
-                        try self.evalPackedErasedFn(frame, assign, self.store.getLocal(assign_stmt.target).layout_idx),
+                        try self.evalPackedErasedFn(frame, current, assign, self.store.getLocal(assign_stmt.target).layout_idx),
                         false,
                     );
                     current = assign_stmt.next;
@@ -2977,6 +3096,7 @@ pub const Interpreter = struct {
         arg_plan: LIR.ErasedCallArgsPlanId,
         /// The layout the deferring statement calls with.
         site_layout: layout_mod.Idx,
+        transfer: bool,
     };
 
     /// Whether calls pending after a statement are made in this frame.
@@ -2991,7 +3111,10 @@ pub const Interpreter = struct {
     /// A dynamic erased call left pending (`pending_dyn`).
     const PendingDynCall = struct {
         closure: [*]u8,
-        args: ?[]align(16) u8,
+        args: ?[]const u8,
+        /// The driven call passes the reference this record owns on to the
+        /// callee as its reuse input (an owned deferred call).
+        transfer: bool,
     };
 
     /// Whether an erased call is pending.
@@ -3031,50 +3154,101 @@ pub const Interpreter = struct {
             self.scratch.restore(chain_mark);
             if (self.pending_dyn) |pending| {
                 self.pending_dyn = null;
-                defer if (pending.args) |args| self.allocator.free(args);
-                try self.invokeErasedInto(pending.closure, if (ret_size == 0) null else ret, if (pending.args) |args| args.ptr else null);
-                // ARC explicitly transferred this reference to the pending call.
-                builtins.erased_callable.decref(pending.closure, &self.roc_ops);
+                // The call may leave another pending, which replaces the
+                // owned copy, so it reads its arguments from scratch.
+                const args: ?[*]const u8 = if (pending.args) |owned| copy: {
+                    const copy = try self.evalAllocator().alignedAlloc(u8, .@"16", owned.len);
+                    @memcpy(copy, owned);
+                    break :copy copy.ptr;
+                } else null;
+                try self.invokeErasedInto(pending.closure, if (ret_size == 0) null else ret, args, if (pending.transfer) pending.closure else null);
+                // ARC explicitly transferred this reference to the pending
+                // call: an owned call's callee consumed it, and every other
+                // is released here.
+                if (!pending.transfer) builtins.erased_callable.decref(pending.closure, &self.roc_ops);
                 continue;
             }
             // The call may leave another pending, which replaces the owned
             // copy, so this one is read from scratch.
             const call = try self.copyPendingErasedCall(self.pending_erased.?, self.evalAllocator());
             self.pending_erased = null;
-            const raw = try self.evalErasedCallOnce(call.closure, null, call.args, call.arg_layouts, call.arg_plan, call.site_layout, false);
+            const raw = try self.evalErasedCallOnce(call.closure, null, call.args, call.arg_layouts, call.arg_plan, call.site_layout, call.transfer);
             if (!self.hasPendingCall()) {
                 try self.checkCallResultLayout(raw.layout, call.site_layout);
                 if (ret_size != 0) @memcpy(ret.?[0..ret_size], raw.value.ptr[0..ret_size]);
             }
-            const closure_ptr = self.readBoxedDataPointer(call.closure) orelse
-                return self.invariantFailedError("LIR/interpreter invariant violated: pending erased call had a null closure", .{});
-            // ARC explicitly transferred this reference to the pending call.
-            builtins.erased_callable.decref(closure_ptr, &self.roc_ops);
+            if (!call.transfer) builtins.erased_callable.decref(self.readBoxedDataPointer(call.closure), &self.roc_ops);
         }
     }
 
     /// Call the erased callable `closure` in the uniform erased-callable
     /// ABI, as the native erased-call runtime does: an interpreted callee
     /// learns that its caller makes the calls it leaves pending.
-    fn invokeErasedInto(self: *LirInterpreter, closure: [*]u8, ret: ?[*]u8, args: ?[*]const u8) Error!void {
+    /// A fresh closure of `proc` whose descriptor-described capture record
+    /// is a copy of `record`, with the record's size as its capture
+    /// capacity; the callable takes over the record's references.
+    fn allocInterpreterClosure(self: *LirInterpreter, proc: LirProcSpecId, record: [*]const u8, record_desc: *const boxy.TypeDesc) Error![*]u8 {
+        const capture_size = erased_callable_context_capture_offset + record_desc.size;
+        const data_ptr = try self.allocRocDataWithRc(
+            builtins.erased_callable.payloadSize(capture_size),
+            builtins.erased_callable.payload_alignment,
+            builtins.erased_callable.allocation_has_refcounted_children,
+        );
+        if (self.retained_owner) |owner| owner.retain();
+        self.writeInterpreterClosure(data_ptr, proc, record, record_desc, self.retained_owner);
+        return data_ptr;
+    }
+
+    /// Write the header, context and capture of an interpreter closure whose
+    /// capture is the dynamic record `record` into `data_ptr`. A frame
+    /// closure holds no owner.
+    fn writeInterpreterClosure(self: *LirInterpreter, data_ptr: [*]u8, proc: LirProcSpecId, record: [*]const u8, record_desc: *const boxy.TypeDesc, owner: ?*Retained) void {
+        const capture_size = erased_callable_context_capture_offset + record_desc.size;
+        builtins.erased_callable.payloadPtr(data_ptr).* = .{
+            .callable_fn_ptr = &interpreterErasedCallableTrampoline,
+            .on_drop = &interpreterErasedCallableOnDrop,
+            .on_copy = &interpreterErasedCallableOnCopy,
+            .capture_size = capture_size,
+        };
+        erasedCallableInterpreterContextFromPayload(data_ptr).* = .{
+            .owner = owner,
+            .interpreter = self,
+            .proc_id = @backingInt(proc),
+            .drop_layout_plus_one = 0,
+            .capture_value_offset = @intCast(erased_callable_context_capture_offset),
+            .drop_kind = @backingInt(ErasedCallableCaptureDrop.desc),
+            .padding = .{ 0, 0, 0 },
+        };
+        const capture = erasedCallableInterpreterCaptureValuePtr(data_ptr);
+        @memcpy(capture[0..record_desc.size], record[0..record_desc.size]);
+        @as(*align(1) usize, @ptrCast(capture + @sizeOf(usize))).* = record_desc.size;
+    }
+
+    /// Invoke `closure` with its own capture; `reuse` is the allocation an
+    /// owned call transfers to it, which is `closure` or null.
+    fn invokeErasedInto(self: *LirInterpreter, closure: [*]u8, ret: ?[*]u8, args: ?[*]const u8, reuse: ?[*]u8) Error!void {
+        if (std.debug.runtime_safety) {
+            const count = @as(*const isize, @ptrCast(@alignCast(closure - @sizeOf(usize)))).*;
+            if (count == builtins.utils.POISON_VALUE) self.invariantFailed("LIR/interpreter invariant violated: a frame callable was called after its frame returned", .{});
+        }
         var out_desc: ?*const anyopaque = null;
         if (interpretedCallable(closure)) |callable| {
             self.erased_caller_drives = true;
-            try self.callInterpreterErasedCallable(callable, &self.roc_ops, ret, args, null, &out_desc);
+            try self.callInterpreterErasedCallable(callable, &self.roc_ops, ret, args, reuse, &out_desc);
         } else {
-            builtins.erased_callable.payloadPtr(closure).callable_fn_ptr(&self.roc_ops, ret, args, builtins.erased_callable.capturePtr(closure), null, &out_desc);
+            builtins.erased_callable.payloadPtr(closure).callable_fn_ptr(&self.roc_ops, ret, args, builtins.erased_callable.capturePtr(closure), reuse, &out_desc);
         }
     }
 
     /// Copy the values a deferred erased call reads into storage that
     /// outlives the statement and frame deferring it.
     fn ownPendingErasedCall(self: *LirInterpreter, call: PendingErasedCall) Error!PendingErasedCall {
-        self.pending_erased_storage.clearRetainingCapacity();
+        self.pending_storage.clearRetainingCapacity();
         return try self.copyPendingErasedCall(call, null);
     }
 
     /// Copy a pending erased call's values into `allocator`, or into
-    /// `pending_erased_storage` when `allocator` is null.
+    /// `pending_storage` when `allocator` is null.
     fn copyPendingErasedCall(self: *LirInterpreter, call: PendingErasedCall, allocator: ?Allocator) Error!PendingErasedCall {
         const layouts_offset = call.args.len * @sizeOf(Value);
         const closure_sa = self.helper.sizeAlignOf(call.closure_layout);
@@ -3095,8 +3269,8 @@ pub const Interpreter = struct {
         const bytes: [*]align(16) u8 = if (allocator) |a|
             (try a.alignedAlloc(u8, .@"16", @max(end, 1))).ptr
         else blk: {
-            try self.pending_erased_storage.resize(self.allocator, end);
-            break :blk self.pending_erased_storage.items.ptr;
+            try self.pending_storage.resize(self.allocator, end);
+            break :blk self.pending_storage.items.ptr;
         };
         const args: [*]Value = @ptrCast(bytes);
         const layouts: [*]layout_mod.Idx = @ptrCast(@alignCast(bytes + layouts_offset));
@@ -3430,6 +3604,26 @@ pub const Interpreter = struct {
         leaveAndReleaseErasedCallableOwner(owner);
     }
 
+    fn interpreterErasedCallableOnCopy(capture: ?[*]u8, amount: isize) callconv(.c) void {
+        const context = erasedCallableInterpreterContextFromCapture(capture);
+        if (context.owner) |owner| {
+            owner.enter();
+            for (0..@intCast(amount)) |_| owner.retain();
+        }
+        defer if (context.owner) |owner| owner.leave();
+        const ptr = capture.? + context.capture_value_offset;
+        switch (@as(ErasedCallableCaptureDrop, @fromBackingInt(@intCast(context.drop_kind)))) {
+            .none => {},
+            .desc => boxy.walk.captureIncref(ptr, amount, &context.interpreter.roc_ops),
+            .rc_helper => context.interpreter.performRcHelperRequired(
+                .{ .op = .incref, .layout_idx = @fromBackingInt(@intCast(context.drop_layout_plus_one - 1)) },
+                .{ .ptr = ptr },
+                @intCast(amount),
+                .atomic,
+            ),
+        }
+    }
+
     fn dropInterpreterErasedCallableCapture(
         self: *LirInterpreter,
         context: *ErasedCallableInterpreterContext,
@@ -3497,7 +3691,7 @@ pub const Interpreter = struct {
         const proc_spec = self.store.getProcSpec(proc_id);
         if (proc_spec.abi == .erased_record) {
             out_desc.* = null;
-            return self.callErasedRecordProc(proc_id, proc_spec, callable.capture_ptr, ret, args);
+            return self.callErasedRecordProc(proc_id, proc_spec, callable.capture_ptr, ret, args, reuse_ptr);
         }
         const proc_arg_locals = self.store.getLocalSpan(proc_spec.args);
         if (proc_arg_locals.len < 2) {
@@ -3510,7 +3704,7 @@ pub const Interpreter = struct {
         const explicit_arg_count = proc_arg_locals.len - 2;
         var proc_args = try self.evalAllocator().alloc(Value, proc_arg_locals.len);
         var proc_arg_layouts = try self.evalAllocator().alloc(layout_mod.Idx, proc_arg_locals.len);
-        const arg_plan = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args orelse {
+        const arg_plan = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args.get() orelse {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: erased callable proc {d} has no argument plan",
                 .{@backingInt(proc_id)},
@@ -3623,13 +3817,13 @@ pub const Interpreter = struct {
                     .{@backingInt(proc_id)},
                 );
             }
-            const capture_param = proc_spec.erased_capture_arg orelse {
+            const capture_param = proc_spec.erased_capture_arg.get() orelse {
                 return self.invariantFailedError(
                     "LIR/interpreter invariant violated: erased callable proc {d} had no capture parameter metadata",
                     .{@backingInt(proc_id)},
                 );
             };
-            const explicit_arg_count = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args.?).offsets.len;
+            const explicit_arg_count = self.store.getErasedCallArgsPlan(proc_spec.erased_call_args.get().?).offsets.len;
             if (proc_params.len != explicit_arg_count + 2) {
                 return self.invariantFailedError(
                     "LIR/interpreter invariant violated: erased callable proc {d} had {d} parameters for {d} explicit arguments plus capture/reuse",
@@ -3668,7 +3862,7 @@ pub const Interpreter = struct {
             proc_arg_layouts[explicit_arg_count] = .opaque_ptr;
 
             const reuse_index = explicit_arg_count + 1;
-            const reuse_param = proc_spec.erased_reuse_arg orelse return self.invariantFailedError(
+            const reuse_param = proc_spec.erased_reuse_arg.get() orelse return self.invariantFailedError(
                 "LIR/interpreter invariant violated: erased callable proc had no reuse parameter metadata",
                 .{},
             );
@@ -3735,22 +3929,23 @@ pub const Interpreter = struct {
     fn evalPackedErasedFn(
         self: *LirInterpreter,
         frame: *Frame,
+        stmt_id: CFStmtId,
         assign: anytype,
         target_layout: layout_mod.Idx,
     ) Error!Value {
-        const has_capture = assign.capture != null;
-        if (has_capture != (assign.capture_layout != null)) {
+        const has_capture = assign.capture != .none;
+        if (has_capture != (assign.capture_layout != .none)) {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: packed erased fn capture/layout presence differed",
                 .{},
             );
         }
 
-        const capture_value_size: usize = if (assign.capture_layout) |capture_layout|
+        const capture_value_size: usize = if (assign.capture_layout.get()) |capture_layout|
             self.helper.sizeOf(capture_layout)
         else
             0;
-        if (assign.capture_layout) |capture_layout| {
+        if (assign.capture_layout.get()) |capture_layout| {
             const capture_align = self.helper.sizeAlignOf(capture_layout).alignment.toByteUnits();
             if (capture_align > builtins.erased_callable.capture_alignment) {
                 return self.invariantFailedError(
@@ -3761,10 +3956,18 @@ pub const Interpreter = struct {
         }
         const result = try self.alloc(target_layout);
         const capture_size = erased_callable_context_capture_offset + capture_value_size;
-        const data_ptr = if (assign.reuse) |reuse_local| blk: {
+        const data_ptr = if (assign.frame) blk: {
+            // The callable lives in this frame; its refcount word is the
+            // frame marker, so retains and releases of it do nothing.
+            const data = frameCallableData(frame, stmt_id);
+            @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+            break :blk data;
+        } else if (assign.reuse.get()) |reuse_local| blk: {
             const reuse_value = try self.getLocalChecked(frame, reuse_local);
             if (self.readBoxedDataPointer(reuse_value)) |reuse_ptr| {
-                if (assign.reuse_unique or builtins.utils.isUnique(reuse_ptr, &self.roc_ops)) {
+                if (builtins.erased_callable.payloadPtr(reuse_ptr).capture_size >= capture_size and
+                    (assign.reuse_unique or builtins.utils.isUnique(reuse_ptr, &self.roc_ops)))
+                {
                     self.layoutRuntime().performErasedCallableFinalDrop(reuse_ptr, .decref, 1);
                     break :blk reuse_ptr;
                 }
@@ -3797,7 +4000,10 @@ pub const Interpreter = struct {
             .none => null,
             .rc_helper => |helper| helper.layout_idx,
         };
-        const on_drop: ?builtins.erased_callable.OnDropFn = if (self.retained_owner != null or capture_drop_kind != .none)
+        // A frame callable is never dropped: the procedure releases its
+        // capture record, and it holds no owner.
+        const owner = if (assign.frame) null else self.retained_owner;
+        const on_drop: ?builtins.erased_callable.OnDropFn = if (owner != null or capture_drop_kind != .none)
             &interpreterErasedCallableOnDrop
         else
             null;
@@ -3805,16 +4011,18 @@ pub const Interpreter = struct {
         payload.* = .{
             .callable_fn_ptr = &interpreterErasedCallableTrampoline,
             .on_drop = on_drop,
+            .on_copy = &interpreterErasedCallableOnCopy,
+            .capture_size = capture_size,
         };
 
         const context = erasedCallableInterpreterContextFromPayload(data_ptr);
-        const capture_value = if (assign.capture) |capture_local|
+        const capture_value = if (assign.capture.get()) |capture_local|
             try self.getLocalChecked(frame, capture_local)
         else
             null;
-        if (self.retained_owner) |owner| owner.retain();
+        if (owner) |retained| retained.retain();
         context.* = .{
-            .owner = self.retained_owner,
+            .owner = owner,
             .interpreter = self,
             .proc_id = @backingInt(assign.proc),
             .drop_layout_plus_one = if (drop_layout) |layout_idx| @backingInt(layout_idx) + 1 else 0,
@@ -3824,7 +4032,7 @@ pub const Interpreter = struct {
         };
 
         if (capture_value) |value| {
-            const capture_layout = assign.capture_layout orelse self.invariantFailed(
+            const capture_layout = assign.capture_layout.get() orelse self.invariantFailed(
                 "LIR/interpreter invariant violated: erased callable proc {d} has a capture but no capture layout",
                 .{@backingInt(assign.proc)},
             );
@@ -4131,10 +4339,10 @@ pub const Interpreter = struct {
                 args_buf.ptr,
                 arg_offsets,
                 ret_buf.ptr,
-            ) catch |err| return self.invariantFailedError(
-                "hosted call C-ABI lowering failed for proc {d}: {s}",
-                .{ @backingInt(proc_id), @errorName(err) },
-            );
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnsupportedArch => unreachable, // this branch is compiled only where the trampoline is available
+            };
         } else {
             const hosted_fn = self.roc_ops.hosted_fns.fns[hosted.dispatch_index];
             // Architectures without a register-image trampoline (e.g. wasm32, where
@@ -4482,7 +4690,7 @@ pub const Interpreter = struct {
                 .{@backingInt(helper.layout_idx)},
             );
         }
-        self.layoutRuntime().performRcPlan(self.valueHooks(), plan, val, count, atomicity);
+        self.layoutRuntime().performRcPlan(self.valueHooks(), plan, val, count, atomicity, null);
     }
 
     // ── RcEffect conformance observation (debug builds only) ──
@@ -4510,15 +4718,17 @@ pub const Interpreter = struct {
                 if (rs.isSmallStr()) break :blk null;
                 break :blk rc_conformance.allocationAt(rs.getAllocationPtr());
             },
-            .list_decref => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
-            .box_decref, .erased_callable_decref => rc_conformance.allocationAt(val.read(?[*]u8)),
+            .list_decref, .list_decref_queued => rc_conformance.allocationAt(valueToRocList(val).getAllocationDataPtr(&self.roc_ops)),
+            .box_decref, .box_decref_queued, .erased_callable_decref => rc_conformance.allocationAt(val.read(?[*]u8)),
             .noop,
             .str_incref,
             .str_free,
             .list_incref,
             .list_free,
+            .list_free_queued,
             .box_incref,
             .box_free,
+            .box_free_queued,
             .erased_callable_incref,
             .erased_callable_free,
             .struct_,
@@ -4576,16 +4786,16 @@ pub const Interpreter = struct {
         switch (plan) {
             // The walk always asks for decref plans, so the incref and free
             // shapes of each plan never reach here.
-            .noop, .str_incref, .list_incref, .box_incref, .erased_callable_incref, .str_free, .list_free, .box_free, .erased_callable_free => {},
+            .noop, .str_incref, .list_incref, .box_incref, .erased_callable_incref, .str_free, .list_free, .list_free_queued, .box_free, .box_free_queued, .erased_callable_free => {},
             .str_decref => {
                 const rs = valueToRocStr(val);
                 if (rs.isSmallStr()) return;
                 if (rc_conformance.allocationAt(rs.getAllocationPtr())) |found| sink.add(found.rc_addr);
             },
-            .list_decref => |list_plan| {
+            inline .list_decref, .list_decref_queued => |list_plan| {
                 const rl = valueToRocList(val);
                 if (rc_conformance.allocationAt(rl.getAllocationDataPtr(&self.roc_ops))) |found| sink.add(found.rc_addr);
-                const child_key = list_plan.child orelse return;
+                const child_key = @as(?layout_mod.RcHelperKey, list_plan.child) orelse return;
                 const bytes = rl.bytes orelse return;
                 const child_plan = self.layout_store.rcHelperPlan(child_key);
                 for (0..rl.len()) |index| {
@@ -4593,10 +4803,10 @@ pub const Interpreter = struct {
                     self.conformanceCollectPlan(child_plan, elem, sink, depth + 1);
                 }
             },
-            .box_decref => |box_plan| {
+            inline .box_decref, .box_decref_queued => |box_plan| {
                 const alloc_ptr = val.read(?[*]u8);
                 if (rc_conformance.allocationAt(alloc_ptr)) |found| sink.add(found.rc_addr);
-                const child_key = box_plan.child orelse return;
+                const child_key = @as(?layout_mod.RcHelperKey, box_plan.child) orelse return;
                 const data_ptr = self.readBoxedDataPointer(val) orelse return;
                 self.conformanceCollectPlan(self.layout_store.rcHelperPlan(child_key), .{ .ptr = data_ptr }, sink, depth + 1);
             },
@@ -4840,9 +5050,11 @@ pub const Interpreter = struct {
         };
     }
 
-    /// The canonical allocation-free representation of a ZST list.
+    /// A list of `len` zero-sized items and no spare capacity. A list of
+    /// zero-sized items holds no allocation, so its capacity is a count alone
+    /// (design.md "Static Lists And Strings Keep Their Capacity").
     fn canonicalZstList(len: usize) RocList {
-        return .{ .bytes = null, .length = len, .capacity_or_alloc_ptr = 0 };
+        return RocList.zeroSized(len, len);
     }
 
     fn zstSublistLen(size: usize, start_u64: u64, len_u64: u64) usize {
@@ -4980,7 +5192,7 @@ pub const Interpreter = struct {
         const elems_rc = self.builtinListElemRc(list_elems);
         const list_val = self.listValue(list_elems, ll.args[0]);
         if (info.width == 0) {
-            return self.listResult(ll, canonicalZstList(list_val.len()));
+            return self.listResult(ll, list_val.zeroSizedReserving(ll.args[1].read(u64)));
         }
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
@@ -5056,7 +5268,7 @@ pub const Interpreter = struct {
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
             },
-            .str_concat => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+            .str_concat, .str_append => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
             .str_contains => blk: {
                 const result = builtins.str.strContains(valueToRocStr(args[0]), valueToRocStr(args[1]));
                 const val = try self.alloc(ll.ret_layout);
@@ -5276,6 +5488,16 @@ pub const Interpreter = struct {
                 const result = builtins.str.strJoinWithC(self.valueToRocListForLayout(args[0], arg_layout), valueToRocStr(args[1]), &self.roc_ops);
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
+            .str_from_parts => blk: {
+                var crash_boundary = self.enterCrashBoundary();
+                defer crash_boundary.deinit();
+                if (crash_boundary.set() != 0) return self.crashError();
+                const parts = try self.allocator.alloc(RocStr, args.len);
+                defer self.allocator.free(parts);
+                for (args, parts) |arg, *part| part.* = valueToRocStr(arg);
+                const result = builtins.str.strFromParts(parts, &self.roc_ops);
+                break :blk self.rocStrToValue(result, ll.ret_layout);
+            },
             .str_with_capacity => blk: {
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5355,9 +5577,6 @@ pub const Interpreter = struct {
             .list_capacity => blk: {
                 const rl = self.listValue(list_elems, args[0]);
                 const val = try self.alloc(ll.ret_layout);
-                // A list of zero-width elements never allocates, so its stored
-                // capacity is zero however many elements it holds. Report the
-                // stored capacity as it is.
                 val.write(u64, @intCast(rl.getCapacity()));
                 break :blk val;
             },
@@ -5387,7 +5606,7 @@ pub const Interpreter = struct {
                 const info = self.listElemInfo(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
                 }
                 const result = builtins.list.listAppendUnsafe(
                     list_val,
@@ -5404,7 +5623,7 @@ pub const Interpreter = struct {
                 const list_b = self.listValue(list_elems, args[1]);
                 if (info.width == 0) {
                     const total_len = list_a.len() + list_b.len();
-                    break :blk self.listResult(ll, canonicalZstList(total_len));
+                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5435,7 +5654,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5494,7 +5713,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5536,7 +5755,7 @@ pub const Interpreter = struct {
                 const src_val = self.listValue(list_elems, args[1]);
                 const count = args[3].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5564,7 +5783,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5592,7 +5811,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     // ZST elements: swap is a no-op on observable contents; length unchanged.
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len()));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5714,7 +5933,7 @@ pub const Interpreter = struct {
                     const len = source_list.len();
                     const drop_index = args[1].read(u64);
                     const result_len = if (drop_index >= @as(u64, @intCast(len))) len else len -| 1;
-                    break :blk self.listResult(ll, canonicalZstList(result_len));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(result_len));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5748,7 +5967,7 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     // ZST element: list is unchanged, value field is zero-sized so we don't write to it.
                     const source_list = self.listValue(list_elems, args[0]);
-                    const unchanged = canonicalZstList(source_list.len());
+                    const unchanged = source_list.zeroSizedKeeping(source_list.len());
                     @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], std.mem.asBytes(&unchanged));
                     break :blk val;
                 }
@@ -5798,7 +6017,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 if (info.width == 0) {
                     const source_list = self.listValue(list_elems, args[0]);
-                    break :blk self.listResult(ll, canonicalZstList(source_list.len()));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(source_list.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5841,7 +6060,7 @@ pub const Interpreter = struct {
                 const result_elems = listElemSource(ll, ll.ret_layout);
                 const info = self.listElemInfo(result_elems);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(0));
+                    break :blk self.listResult(ll, RocList.zeroSized(0, args[0].read(u64)));
                 }
                 const elems_rc = self.builtinListElemRc(result_elems);
                 var crash_boundary = self.enterCrashBoundary();
@@ -5865,19 +6084,17 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(0));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(0));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
                 var elem_rc_ctx = self.listElementRcContext(list_elems);
-                const result = builtins.list.listSublist(
+                const result = builtins.list.listClear(
                     source_list,
                     info.alignment,
                     info.width,
                     elems_rc,
-                    0,
-                    0,
                     if (elems_rc) @ptrCast(&elem_rc_ctx) else null,
                     if (elems_rc) &listElementDecref else &builtins.utils.rcNone,
                     updateModeForArg0(ll.unique_args),
@@ -5910,8 +6127,6 @@ pub const Interpreter = struct {
                 );
                 break :blk self.listResult(ll, result);
             },
-            .list_take_first => self.evalListSublist(ll, list_elems, args[0], updateModeForArg0(ll.unique_args), 0, args[1].read(u64)),
-            .list_take_last => self.evalListTakeLast(ll, list_elems, args[0], args[1], updateModeForArg0(ll.unique_args)),
             .list_reverse => self.evalListReverse(ll, list_elems, args[0], updateModeForArg0(ll.unique_args)),
 
             // ── Arithmetic ──
@@ -5931,6 +6146,13 @@ pub const Interpreter = struct {
             .num_float_add => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .add, null),
             .num_float_sub => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .sub, null),
             .num_float_mul, .dec_mul => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .mul, null),
+            .dec_mul_saturated => blk: {
+                const val = try self.alloc(ll.ret_layout);
+                const a = RocDec{ .num = args[0].read(i128) };
+                const b = RocDec{ .num = args[1].read(i128) };
+                val.write(i128, a.mulSaturated(b).num);
+                break :blk val;
+            },
             .num_div_by => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div, null),
             .num_div_by_checked => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div, .num_div_by_checked),
             .num_div_trunc_by => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .div_trunc, null),
@@ -6314,7 +6536,30 @@ pub const Interpreter = struct {
             .box_box => try self.layoutRuntime().boxBox(self.valueHooks(), args[0], ll.ret_layout),
             .box_unbox, .box_unbox_borrowed => try self.evalBoxUnbox(args[0], ll.ret_layout),
             .box_prepare_update => try self.evalBoxPrepareUpdate(args[0], ll.ret_layout, ll.unique_args),
-            .erased_capture_load => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
+            .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
+            .erased_capture_take => blk: {
+                const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
+                if (self.readBoxedDataPointer(args[1])) |owner| {
+                    if (builtins.utils.isUnique(owner, &self.roc_ops)) {
+                        // Only the child units moved. The final drop of the
+                        // context still releases its retained interpreter.
+                        const payload = builtins.erased_callable.payloadPtr(owner);
+                        if (@intFromPtr(payload.callable_fn_ptr) == staticErasedCallableTrampolineAddress()) {
+                            // A host can copy a frozen step into a heap
+                            // allocation. Its owner trailer is not a context.
+                            payload.on_drop = null;
+                            payload.on_copy = null;
+                        } else {
+                            std.debug.assert(payload.callable_fn_ptr == &interpreterErasedCallableTrampoline);
+                            const context = erasedCallableInterpreterContextFromPayload(owner);
+                            context.drop_kind = @backingInt(ErasedCallableCaptureDrop.none);
+                        }
+                        break :blk value;
+                    }
+                }
+                self.performRcHelperRequired(.{ .op = .incref, .layout_idx = ll.ret_layout }, value, 1, .atomic);
+                break :blk value;
+            },
             .ptr_alloca => try self.evalPtrAlloca(ll.ret_layout),
             .box_alloc_zeroed => try self.evalBoxAllocZeroed(ll.ret_layout),
             .ptr_store => try self.evalPtrStore(args[0], args[1], ll.arg_layouts[1]),
@@ -7452,45 +7697,11 @@ pub const Interpreter = struct {
 
     // ── List operation helpers ──
 
-    /// Keep `len` elements of the list starting at `start`, releasing the rest.
-    fn evalListSublist(self: *LirInterpreter, ll: LowLevelEvalInput, list_elems: ListElemSource, list_arg: Value, update_mode: UpdateMode, start: u64, len: u64) Error!Value {
-        const rl = self.listValue(list_elems, list_arg);
-        const info = self.listElemInfo(list_elems);
-        if (info.width == 0) {
-            return self.listResult(ll, canonicalZstList(zstSublistLen(rl.len(), start, len)));
-        }
-        const elems_rc = self.builtinListElemRc(list_elems);
-        var crash_boundary = self.enterCrashBoundary();
-        defer crash_boundary.deinit();
-        if (crash_boundary.set() != 0) return self.crashError();
-        var elem_rc_ctx = self.listElementRcContext(list_elems);
-        const result = builtins.list.listSublist(
-            rl,
-            info.alignment,
-            info.width,
-            elems_rc,
-            start,
-            len,
-            if (elems_rc) @ptrCast(&elem_rc_ctx) else null,
-            if (elems_rc) &listElementDecref else &builtins.utils.rcNone,
-            update_mode,
-            &self.roc_ops,
-        );
-        return self.listResult(ll, result);
-    }
-
-    fn evalListTakeLast(self: *LirInterpreter, ll: LowLevelEvalInput, list_elems: ListElemSource, list_arg: Value, count_arg: Value, update_mode: UpdateMode) Error!Value {
-        const len = self.listValue(list_elems, list_arg).len();
-        const take = count_arg.read(u64);
-        const start = if (take >= len) 0 else len - @as(usize, @intCast(take));
-        return self.evalListSublist(ll, list_elems, list_arg, update_mode, @intCast(start), take);
-    }
-
     fn evalListReverse(self: *LirInterpreter, ll: LowLevelEvalInput, list_elems: ListElemSource, list_arg: Value, update_mode: UpdateMode) Error!Value {
         const rl = self.listValue(list_elems, list_arg);
         const info = self.listElemInfo(list_elems);
         const elems_rc = self.builtinListElemRc(list_elems);
-        if (info.width == 0) return self.listResult(ll, canonicalZstList(rl.len()));
+        if (info.width == 0) return self.listResult(ll, rl.zeroSizedKeeping(rl.len()));
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
         if (crash_boundary.set() != 0) return self.crashError();
@@ -7991,150 +8202,6 @@ pub const Interpreter = struct {
     // descriptor describes. Everything except the operations below treats it
     // as that one pointer-sized word.
 
-    /// Descriptors, dictionary callables, and dictionary records that `.boxy`
-    /// operations compose while this interpreter runs, with their interning
-    /// tables. All of it is immortal until the interpreter is destroyed.
-    /// The program's composition state (`boxy.compiled.InProcessState`) is
-    /// current on the interpreter's thread for as long as it exists, so the
-    /// runtime's own walkers and adapters, which the interpreter calls,
-    /// compose into the same tables.
-    const BoxyImmortals = struct {
-        arena: std.heap.ArenaAllocator,
-        /// Descriptor composition allocates through these ops: arena memory,
-        /// with a crash delivered to the running evaluation.
-        ops: RocOps,
-        roc_env: *InterpreterRocEnv,
-        composition: Composition,
-        /// Dictionary callables and records, keyed by constructor tag and
-        /// operand words.
-        dictionaries: std.HashMapUnmanaged([]const u64, [*]u8, WordsContext, std.hash_map.default_max_load_percentage) = .empty,
-
-        const dict_compose_tag: u64 = 1;
-        const dict_record_tag: u64 = 2;
-
-        /// Where composition interns. A platform's runtime allocates
-        /// through its host symbols whatever ops it is given, so there
-        /// composition interns in the process-global cache and its
-        /// descriptors live as long as the process; in the compiler's
-        /// process the interpreter's program owns its state and keeps it
-        /// current on its thread.
-        const Composition = if (builtins.host_abi.host_role == .platform) struct {
-            fn create(_: Allocator) Allocator.Error!@This() {
-                return .{};
-            }
-
-            fn destroy(_: *@This()) void {}
-
-            fn cache(_: *@This()) *boxy.Cache {
-                return &boxy.compose.process_cache;
-            }
-        } else struct {
-            state: *boxy.compiled.InProcessState,
-            entered: boxy.compiled.InProcessState.Entered,
-
-            fn create(allocator: Allocator) Allocator.Error!@This() {
-                const state = try boxy.compiled.InProcessState.create(allocator);
-                return .{ .state = state, .entered = state.enter() };
-            }
-
-            fn destroy(self: *@This()) void {
-                boxy.compiled.InProcessState.leave(self.entered);
-                self.state.destroy();
-            }
-
-            fn cache(self: *@This()) *boxy.Cache {
-                return &self.state.descriptors;
-            }
-        };
-
-        fn create(allocator: Allocator, roc_env: *InterpreterRocEnv, hosted_fns: builtins.host_abi.HostedFunctions) Allocator.Error!*BoxyImmortals {
-            const self = try allocator.create(BoxyImmortals);
-            errdefer allocator.destroy(self);
-            self.* = .{
-                .arena = .init(allocator),
-                .ops = .{
-                    .env = @ptrCast(self),
-                    .roc_alloc = &immortalAlloc,
-                    .roc_dealloc = &immortalDealloc,
-                    .roc_realloc = &immortalRealloc,
-                    .roc_dbg = &forwardDbg,
-                    .roc_expect_failed = &forwardExpectFailed,
-                    .roc_crashed = &forwardCrashed,
-                    .hosted_fns = hosted_fns,
-                },
-                .roc_env = roc_env,
-                .composition = try Composition.create(allocator),
-            };
-            return self;
-        }
-
-        fn destroy(self: *BoxyImmortals, allocator: Allocator) void {
-            self.composition.destroy();
-            self.dictionaries.deinit(allocator);
-            self.arena.deinit();
-            allocator.destroy(self);
-        }
-
-        /// The cache descriptor composition interns in.
-        fn composeCache(self: *BoxyImmortals) *boxy.Cache {
-            return self.composition.cache();
-        }
-
-        fn fromOps(ops: *RocOps) *BoxyImmortals {
-            return @ptrCast(@alignCast(ops.env));
-        }
-
-        fn immortalAlloc(ops: *RocOps, length: usize, alignment: usize) callconv(.c) *anyopaque {
-            const self = fromOps(ops);
-            return self.arena.allocator().rawAlloc(length, .fromByteUnits(alignment), @returnAddress()) orelse
-                self.roc_env.crashAllocationFailed();
-        }
-
-        /// Arena memory is released with the interpreter.
-        fn immortalDealloc(_: *RocOps, _: *anyopaque, _: usize) callconv(.c) void {}
-
-        fn immortalRealloc(_: *RocOps, _: *anyopaque, _: usize, _: usize) callconv(.c) *anyopaque {
-            base.invariant("{s}", .{"LIR/interpreter invariant violated: descriptor composition reallocated immortal memory"});
-        }
-
-        fn forwardDbg(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
-            const caller = fromOps(ops).roc_env.currentRocOps();
-            caller.roc_dbg(caller, bytes, len);
-        }
-
-        fn forwardExpectFailed(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
-            const caller = fromOps(ops).roc_env.currentRocOps();
-            caller.roc_expect_failed(caller, bytes, len);
-        }
-
-        fn forwardCrashed(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
-            fromOps(ops).roc_env.deliverCrash(bytes[0..len]);
-        }
-    };
-
-    const WordsContext = struct {
-        pub fn hash(_: WordsContext, key: []const u64) u64 {
-            var hasher = std.hash.Wyhash.init(0);
-            for (key) |word| hasher.update(std.mem.asBytes(&word));
-            return hasher.final();
-        }
-
-        pub fn eql(_: WordsContext, a: []const u64, b: []const u64) bool {
-            if (a.len != b.len) return false;
-            for (a, b) |x, y| {
-                if (x != y) return false;
-            }
-            return true;
-        }
-    };
-
-    fn boxyImmortals(self: *LirInterpreter) Error!*BoxyImmortals {
-        if (self.boxy_immortals) |immortals| return immortals;
-        const immortals = try BoxyImmortals.create(self.allocator, self.roc_env, self.roc_ops.hosted_fns);
-        self.boxy_immortals = immortals;
-        return immortals;
-    }
-
     fn readAddress(value: Value) [*]u8 {
         return @ptrFromInt(value.read(usize));
     }
@@ -8168,11 +8235,20 @@ pub const Interpreter = struct {
         return @ptrFromInt(word);
     }
 
-    /// The name an `opaque_ptr` name local holds.
-    fn nameAt(self: *LirInterpreter, frame: *const Frame, name_local: LocalId) Error!*const boxy.Name {
-        const word = try self.localWord(frame, name_local);
-        if (word == 0) return self.invariantFailedError("LIR/interpreter invariant violated: name local {d} is null", .{@backingInt(name_local)});
+    /// The static data an `opaque_ptr` plan local addresses.
+    fn planAt(self: *LirInterpreter, frame: *const Frame, comptime T: type, plan_local: LocalId) Error!*const T {
+        const word = try self.localWord(frame, plan_local);
+        if (word == 0) return self.invariantFailedError("LIR/interpreter invariant violated: plan local {d} is null", .{@backingInt(plan_local)});
         return @ptrFromInt(word);
+    }
+
+    /// The value of an index operand: the immediate, or the `u32` local
+    /// holding it.
+    fn indexAt(self: *LirInterpreter, frame: *const Frame, index: LIR.DynIndex) Error!u32 {
+        return switch (index) {
+            .immediate => |value| value,
+            .local => |local| (try self.getLocalChecked(frame, local)).read(u32),
+        };
     }
 
     /// The descriptor of dynamic local `local`.
@@ -8266,7 +8342,7 @@ pub const Interpreter = struct {
         frame: *const Frame,
         callee: *const LirProcSpec,
         arg_locals: LirStore.StoreSpanBorrow(LocalId, "local_ids"),
-        replaces_frame: bool,
+        plan: LIR.FrameCall,
     ) Error!CallArgs {
         const values = try self.collectLocalValues(frame, arg_locals);
         const layouts = try self.localLayouts(arg_locals);
@@ -8290,6 +8366,7 @@ pub const Interpreter = struct {
             var size: u32 = undefined;
             var alignment: u32 = undefined;
             if (arg.dyn != null) {
+                if (plan != .relocate) continue;
                 const desc = try self.localDesc(frame, arg_local);
                 size = desc.size;
                 alignment = desc.alignment;
@@ -8302,8 +8379,14 @@ pub const Interpreter = struct {
                 values[i] = cell;
                 layouts[i] = param.layout_idx;
             }
-            if (replaces_frame and size != 0) {
-                try relocations.append(self.evalAllocator(), .{ .arg = @intCast(i), .size = size, .alignment = alignment });
+            if (plan == .relocate) {
+                if (size != 0) {
+                    try relocations.append(self.evalAllocator(), .{ .arg = @intCast(i), .size = size, .alignment = alignment });
+                } else {
+                    const cell = try self.alloc(.opaque_ptr);
+                    cell.write(usize, @intFromPtr(boxy.walk.zeroSizedPtr()));
+                    values[i] = cell;
+                }
             }
         }
         return .{ .values = values, .layouts = layouts, .relocations = relocations.items };
@@ -8317,9 +8400,10 @@ pub const Interpreter = struct {
         capture: [*]u8,
         ret: ?[*]u8,
         args: ?[*]const u8,
+        reuse: ?[*]u8,
     ) Error!void {
         const params = self.store.getLocalSpan(proc_spec.args);
-        const capture_param = proc_spec.erased_capture_arg orelse return self.invariantFailedError(
+        const capture_param = proc_spec.erased_capture_arg.get() orelse return self.invariantFailedError(
             "LIR/interpreter invariant violated: erased_record proc {d} has no capture parameter",
             .{@backingInt(proc_id)},
         );
@@ -8333,6 +8417,12 @@ pub const Interpreter = struct {
             if (param_id == capture_param) {
                 const cell = try self.alloc(.opaque_ptr);
                 cell.write(usize, @intFromPtr(capture));
+                proc_args[i] = cell;
+                continue;
+            }
+            if (proc_spec.erased_reuse_arg != .none and param_id == proc_spec.erased_reuse_arg.get().?) {
+                const cell = try self.alloc(param.layout_idx);
+                cell.write(usize, @intFromPtr(reuse));
                 proc_args[i] = cell;
                 continue;
             }
@@ -8357,7 +8447,7 @@ pub const Interpreter = struct {
                 .{ @backingInt(proc_id), explicit_count },
             );
         }
-        if (proc_spec.dyn_result != null) {
+        if (proc_spec.dyn_result != .none) {
             self.pending_dyn_result = ret orelse boxy.walk.zeroSizedPtr();
             _ = try self.evalProcById(proc_id, proc_args, proc_arg_layouts);
             return;
@@ -8414,7 +8504,13 @@ pub const Interpreter = struct {
         var size: usize = 0;
         var alignment: u32 = 1;
         for (frame.dyn_frame_slots) |slot| {
-            const desc = try self.localDesc(frame, GuardedList.at(frame.locals, slot));
+            const local = GuardedList.at(frame.locals, slot);
+            const desc = try self.localDesc(frame, local);
+            if (self.store.localDyn(local).?.storage == .frame_callable) {
+                size = std.mem.alignForward(usize, size, frame_callable_prefix) + frameClosureBytes(desc);
+                alignment = @max(alignment, frame_callable_prefix);
+                continue;
+            }
             if (desc.size == 0) continue;
             size = std.mem.alignForward(usize, size, desc.alignment) + desc.size;
             alignment = @max(alignment, desc.alignment);
@@ -8424,6 +8520,13 @@ pub const Interpreter = struct {
         for (frame.dyn_frame_slots) |slot| {
             const local = GuardedList.at(frame.locals, slot);
             const desc = try self.localDesc(frame, local);
+            if (self.store.localDyn(local).?.storage == .frame_callable) {
+                // A frame closure's storage; the local is its data pointer.
+                offset = std.mem.alignForward(usize, offset, frame_callable_prefix);
+                bindDynAddress(frame, local, region + offset + frame_callable_prefix);
+                offset += frameClosureBytes(desc);
+                continue;
+            }
             if (desc.size == 0) {
                 bindDynAddress(frame, local, boxy.walk.zeroSizedPtr());
                 continue;
@@ -8456,20 +8559,14 @@ pub const Interpreter = struct {
     /// the component's bytes.
     fn setComponentTarget(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target: LocalId, address: [*]u8) Error!void {
         if (self.store.getLocal(target).dyn) |dyn| {
-            if (dyn.storage != .view) {
-                return self.invariantFailedError("LIR/interpreter invariant violated: component address target {d} is not a view", .{@backingInt(target)});
+            if (dyn.storage == .view) {
+                bindDynAddress(frame, target, address);
+            } else {
+                try self.writeDynLocal(frame, target, address);
             }
-            bindDynAddress(frame, target, address);
             return;
         }
         try self.setLocalChecked(frame, stmt_id, target, closedValueAt(frame, target, address), false);
-    }
-
-    fn descsAt(self: *LirInterpreter, frame: *const Frame, span: LocalSpan) Error![]*const TypeDesc {
-        const locals = self.store.getLocalSpan(span);
-        const descs = try self.evalAllocator().alloc(*const TypeDesc, locals.len);
-        for (descs, 0..) |*desc, i| desc.* = try self.descAt(frame, GuardedList.at(locals, i));
-        return descs;
     }
 
     fn recordFields(self: *LirInterpreter, desc: *const TypeDesc) Error!*const TypeDesc {
@@ -8488,15 +8585,15 @@ pub const Interpreter = struct {
         return record.fieldBySemanticIndex(semantic_index);
     }
 
-    fn variantNamed(self: *LirInterpreter, desc: *const TypeDesc, name: *const boxy.Name) Error!struct { union_desc: *const TypeDesc, variant: *const boxy.Variant } {
+    fn variantAt(self: *LirInterpreter, desc: *const TypeDesc, discriminant: u32) Error!struct { union_desc: *const TypeDesc, variant: *const boxy.Variant } {
         const union_desc = backingDesc(desc);
         if (union_desc.kind != .tag_union) {
             return self.invariantFailedError("LIR/interpreter invariant violated: tag of a {s} descriptor", .{@tagName(union_desc.kind)});
         }
-        for (union_desc.variants()) |*variant| {
-            if (variant.name.eql(name)) return .{ .union_desc = union_desc, .variant = variant };
+        if (discriminant >= union_desc.count) {
+            return self.invariantFailedError("LIR/interpreter invariant violated: discriminant {d} of a {d}-variant union", .{ discriminant, union_desc.count });
         }
-        return self.invariantFailedError("LIR/interpreter invariant violated: tag {s} is not in its union's descriptor", .{name.text()});
+        return .{ .union_desc = union_desc, .variant = &union_desc.variants()[discriminant] };
     }
 
     /// The offset of argument `index` of `variant` within the union's bytes.
@@ -8537,264 +8634,24 @@ pub const Interpreter = struct {
             2 => std.mem.writeInt(u16, at[0..2], @intCast(discriminant), .little),
             4 => std.mem.writeInt(u32, at[0..4], discriminant, .little),
             8 => std.mem.writeInt(u64, at[0..8], discriminant, .little),
-            else => unreachable, // composition and the compiler only produce 0, 1, 2, 4, or 8
+            else => unreachable, // the compiler only produces 0, 1, 2, 4, or 8
         }
-    }
-
-    /// The interned immortal dictionary object for `key`, built by `build`
-    /// on first use.
-    fn internDictionary(
-        self: *LirInterpreter,
-        key: []const u64,
-        build_context: anytype,
-        comptime build: fn (@TypeOf(build_context), *LirInterpreter, Allocator) Allocator.Error![*]u8,
-    ) Error![*]u8 {
-        const immortals = try self.boxyImmortals();
-        if (immortals.dictionaries.get(key)) |existing| return existing;
-        const arena = immortals.arena.allocator();
-        const stored_key = try arena.dupe(u64, key);
-        const object = try build(build_context, self, arena);
-        try immortals.dictionaries.put(self.allocator, stored_key, object);
-        return object;
-    }
-
-    const DictCallableBuild = struct {
-        worker: LirProcSpecId,
-        captures: []const u64,
-
-        /// An immortal erased callable of `worker` whose capture bytes are
-        /// the capture words in order.
-        fn build(self: DictCallableBuild, interp: *LirInterpreter, arena: Allocator) Allocator.Error![*]u8 {
-            const capture_size = erased_callable_context_capture_offset + self.captures.len * @sizeOf(usize);
-            const payload_size = builtins.erased_callable.payloadSize(capture_size);
-            const bytes = try arena.alignedAlloc(u8, .@"16", static_callable_payload_offset + payload_size);
-            const data_ptr = bytes.ptr + static_callable_payload_offset;
-            const refcount: *isize = @ptrCast(@alignCast(data_ptr - @sizeOf(isize)));
-            refcount.* = builtins.utils.REFCOUNT_STATIC_DATA;
-            builtins.erased_callable.payloadPtr(data_ptr).* = .{
-                .callable_fn_ptr = &interpreterErasedCallableTrampoline,
-                .on_drop = null,
-            };
-            erasedCallableInterpreterContextFromPayload(data_ptr).* = .{
-                .owner = null,
-                .interpreter = interp,
-                .proc_id = @backingInt(self.worker),
-                .drop_layout_plus_one = 0,
-                .capture_value_offset = @intCast(erased_callable_context_capture_offset),
-                .drop_kind = @backingInt(ErasedCallableCaptureDrop.none),
-                .padding = .{ 0, 0, 0 },
-            };
-            const values: [*]usize = @ptrCast(@alignCast(erasedCallableInterpreterCaptureValuePtr(data_ptr)));
-            for (self.captures, 0..) |capture, i| values[i] = @intCast(capture);
-            return data_ptr;
-        }
-    };
-
-    const DictRecordBuild = struct {
-        methods: []const u64,
-
-        /// An immortal record of method callable pointers.
-        fn build(self: DictRecordBuild, _: *LirInterpreter, arena: Allocator) Allocator.Error![*]u8 {
-            const record = try arena.alloc(usize, @max(self.methods.len, 1));
-            for (self.methods, 0..) |method, i| record[i] = @intCast(method);
-            return @ptrCast(record.ptr);
-        }
-    };
-
-    fn localWords(self: *LirInterpreter, frame: *const Frame, key: []u64, span: LocalSpan) Error!void {
-        const locals = self.store.getLocalSpan(span);
-        for (key, 0..) |*word, i| word.* = try self.localWord(frame, GuardedList.at(locals, i));
     }
 
     fn execDyn(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target_or_null: ?LocalId, op: LIR.DynOp) Error!void {
-        const slot = self.store.getCFStmt(stmt_id).dyn.composition_cache orelse
-            return self.execDynUncached(frame, stmt_id, target_or_null, op);
-        const target = try self.requireDynTarget(target_or_null, op);
-        const site = try self.composition_sites.getOrPutValue(self.allocator, slot, .{});
-        const operands = @import("lir").DynOps.Operands.of(op);
-        self.composition_operands.clearRetainingCapacity();
-        for (operands.singles[0..operands.single_count]) |local| {
-            try self.composition_operands.append(self.allocator, @intCast(try self.localWord(frame, local)));
-        }
-        for (operands.spans[0..operands.span_count]) |span| {
-            const locals = self.store.getLocalSpan(span);
-            for (0..locals.len) |i| {
-                try self.composition_operands.append(self.allocator, @intCast(try self.localWord(frame, GuardedList.at(locals, i))));
-            }
-        }
-        const words = self.composition_operands.items;
-        if (site.value_ptr.load()) |entry| {
-            if (entry.holds(words)) return self.setWordTarget(frame, stmt_id, target, entry.result);
-        }
-        try self.execDynUncached(frame, stmt_id, target, op);
-        const result: usize = @intCast(try self.localWord(frame, target));
-        if (op == .desc_recursive_open and boxy.compose.recursiveIsOpen(@ptrFromInt(result))) return;
-        const immortals = try self.boxyImmortals();
-        site.value_ptr.publish(immortals.composeCache(), &immortals.ops, words, result);
-    }
-
-    fn execDynUncached(self: *LirInterpreter, frame: *Frame, stmt_id: CFStmtId, target_or_null: ?LocalId, op: LIR.DynOp) Error!void {
         if (op == .frame_alloc) return self.dynFrameAlloc(frame);
         const target = try self.requireDynTarget(target_or_null, op);
         switch (op) {
             .frame_alloc => unreachable, // handled above
-            .desc_list => |d| {
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.list(immortals.composeCache(), &immortals.ops, try self.descAt(frame, d.elem));
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_presence_slot => |d| {
-                const immortals = try self.boxyImmortals();
-                const missing: *const boxy.Name = @ptrFromInt(try self.localWord(frame, d.missing));
-                const present: *const boxy.Name = @ptrFromInt(try self.localWord(frame, d.present));
-                const desc = boxy.compose.presenceSlot(immortals.composeCache(), &immortals.ops, missing, present, try self.descAt(frame, d.payload));
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_box => |d| {
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.box(immortals.composeCache(), &immortals.ops, try self.descAt(frame, d.payload));
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_record => |d| {
-                const names = self.store.getLocalSpan(d.names);
-                const descs = self.store.getLocalSpan(d.descs);
-                if (names.len != descs.len) {
-                    return self.invariantFailedError("LIR/interpreter invariant violated: desc_record has {d} names for {d} descriptors", .{ names.len, descs.len });
+            .table_entry => |entry| {
+                const table: [*]const u8 = @ptrFromInt(try self.localWord(frame, entry.table));
+                const word = std.mem.readInt(usize, table[LIR.tableEntryOffset(entry.index, @sizeOf(usize))..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
+                if (self.store.getLocal(target).layout_idx == .u32) {
+                    // A field's or variant's position: the word's low 32 bits.
+                    try self.setScalarTarget(frame, stmt_id, target, u32, @truncate(word));
+                } else {
+                    try self.setWordTarget(frame, stmt_id, target, word);
                 }
-                const fields = try self.evalAllocator().alloc(boxy.compose.FieldInput, names.len);
-                for (fields, 0..) |*field, i| field.* = .{
-                    .name = try self.nameAt(frame, GuardedList.at(names, i)),
-                    .desc = try self.descAt(frame, GuardedList.at(descs, i)),
-                };
-                const immortals = try self.boxyImmortals();
-                const composed = if (d.ext) |ext|
-                    boxy.compose.recordExtended(immortals.composeCache(), &immortals.ops, fields, try self.descAt(frame, ext))
-                else
-                    boxy.compose.record(immortals.composeCache(), &immortals.ops, fields);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(composed));
-            },
-            .desc_declared_record => |d| {
-                const names = self.store.getLocalSpan(d.names);
-                const descs = self.store.getLocalSpan(d.descs);
-                const padding = self.store.getU32Span(d.padding);
-                if (names.len + padding.len != descs.len) {
-                    return self.invariantFailedError("LIR/interpreter invariant violated: desc_declared_record has {d} names and {d} padding fields for {d} descriptors", .{ names.len, padding.len, descs.len });
-                }
-                const fields = try self.evalAllocator().alloc(boxy.compose.DeclaredFieldInput, descs.len);
-                var next_name: usize = 0;
-                var next_padding: usize = 0;
-                for (fields, 0..) |*field, i| {
-                    const is_padding = next_padding < padding.len and GuardedList.at(padding, next_padding) == i;
-                    field.* = .{
-                        .name = if (is_padding) null else try self.nameAt(frame, GuardedList.at(names, next_name)),
-                        .desc = try self.descAt(frame, GuardedList.at(descs, i)),
-                        .is_padding = @intFromBool(is_padding),
-                    };
-                    if (is_padding) next_padding += 1 else next_name += 1;
-                }
-                const immortals = try self.boxyImmortals();
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(boxy.compose.declaredRecord(immortals.composeCache(), &immortals.ops, fields)));
-            },
-            .desc_tuple => |d| {
-                const elems = try self.descsAt(frame, d.elems);
-                const immortals = try self.boxyImmortals();
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(boxy.compose.tuple(immortals.composeCache(), &immortals.ops, elems)));
-            },
-            .desc_args => |d| {
-                const elems = try self.descsAt(frame, d.elems);
-                const immortals = try self.boxyImmortals();
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(boxy.compose.args(immortals.composeCache(), &immortals.ops, elems)));
-            },
-            .desc_tag_union => |d| {
-                const names = self.store.getLocalSpan(d.names);
-                const counts = self.store.getU32Span(d.payload_counts);
-                if (names.len != counts.len) {
-                    return self.invariantFailedError("LIR/interpreter invariant violated: desc_tag_union has {d} names for {d} payload counts", .{ names.len, counts.len });
-                }
-                const payloads = try self.descsAt(frame, d.payloads);
-                const variants = try self.evalAllocator().alloc(boxy.compose.VariantInput, names.len);
-                var next: usize = 0;
-                for (variants, 0..) |*variant, i| {
-                    const count = GuardedList.at(counts, i);
-                    if (next + count > payloads.len) {
-                        return self.invariantFailedError("LIR/interpreter invariant violated: desc_tag_union payload counts exceed its {d} payloads", .{payloads.len});
-                    }
-                    variant.* = .{
-                        .name = try self.nameAt(frame, GuardedList.at(names, i)),
-                        .payload_count = count,
-                        .payloads = payloads.ptr + next,
-                    };
-                    next += count;
-                }
-                if (next != payloads.len) {
-                    return self.invariantFailedError("LIR/interpreter invariant violated: desc_tag_union payload counts cover {d} of its {d} payloads", .{ next, payloads.len });
-                }
-                const immortals = try self.boxyImmortals();
-                const composed = if (d.ext) |ext|
-                    boxy.compose.tagUnionExtended(immortals.composeCache(), &immortals.ops, variants, try self.descAt(frame, ext))
-                else
-                    boxy.compose.tagUnion(immortals.composeCache(), &immortals.ops, variants);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(composed));
-            },
-            .desc_nominal => |d| {
-                const backing = try self.descAt(frame, d.backing);
-                const name_word = try self.localWord(frame, d.name);
-                const name: ?*const boxy.Name = if (name_word == 0) null else @ptrFromInt(name_word);
-                const methods: ?*const boxy.Methods = if (d.methods) |methods_local| blk: {
-                    const word = try self.localWord(frame, methods_local);
-                    break :blk if (word == 0) null else @ptrFromInt(word);
-                } else null;
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.nominal(immortals.composeCache(), &immortals.ops, backing, name, methods, d.inspect_opaque);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_recursive_box => |d| {
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.recursiveBox(immortals.composeCache(), &immortals.ops, try self.descAt(frame, d.payload));
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_recursive_open => |d| {
-                const key: *const u8 = @ptrFromInt(try self.localWord(frame, d.key));
-                const vars = try self.descsAt(frame, d.vars);
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.recursiveOpen(immortals.composeCache(), &immortals.ops, key, vars);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_recursive_close => |d| {
-                const key: *const u8 = @ptrFromInt(try self.localWord(frame, d.key));
-                const vars = try self.descsAt(frame, d.vars);
-                const immortals = try self.boxyImmortals();
-                const desc = boxy.compose.recursiveClose(immortals.composeCache(), &immortals.ops, try self.descAt(frame, d.shell), try self.descAt(frame, d.desc), key, vars);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(desc));
-            },
-            .desc_note => |d| try self.setWordTarget(frame, stmt_id, target, try self.localWord(frame, d.desc)),
-            .dict_compose => |d| {
-                const captures = self.store.getLocalSpan(d.captures);
-                const key = try self.evalAllocator().alloc(u64, 2 + captures.len);
-                key[0] = BoxyImmortals.dict_compose_tag;
-                key[1] = @backingInt(d.worker);
-                try self.localWords(frame, key[2..], d.captures);
-                const callable = try self.internDictionary(key, DictCallableBuild{ .worker = d.worker, .captures = key[2..] }, DictCallableBuild.build);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(callable));
-            },
-            .dict_patch => |d| {
-                const dict = try self.localWord(frame, d.dict);
-                const data: [*]u8 = @ptrFromInt(dict);
-                const values: [*]usize = @ptrCast(@alignCast(erasedCallableInterpreterCaptureValuePtr(data)));
-                values[d.index] = @intCast(try self.localWord(frame, d.value));
-                try self.setWordTarget(frame, stmt_id, target, dict);
-            },
-            .dict_record => |d| {
-                const methods = self.store.getLocalSpan(d.methods);
-                const key = try self.evalAllocator().alloc(u64, 1 + methods.len);
-                key[0] = BoxyImmortals.dict_record_tag;
-                try self.localWords(frame, key[1..], d.methods);
-                const record = try self.internDictionary(key, DictRecordBuild{ .methods = key[1..] }, DictRecordBuild.build);
-                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(record));
-            },
-            .dict_method => |d| {
-                const record: [*]const usize = @ptrFromInt(try self.localWord(frame, d.dict));
-                try self.setWordTarget(frame, stmt_id, target, record[d.index]);
             },
             .copy => |c| {
                 const desc = try self.descAt(frame, c.desc);
@@ -8806,17 +8663,7 @@ pub const Interpreter = struct {
                 }
             },
             .field_addr => |f| {
-                const field = try self.fieldBySemanticIndex(try self.descAt(frame, f.desc), f.field_index);
-                try self.setComponentTarget(frame, stmt_id, target, boxy.compiled.componentAddr(field.desc, (try self.localBytes(frame, f.base)) + field.offset));
-            },
-            .field_addr_named => |f| {
-                const record = try self.recordFields(try self.descAt(frame, f.desc));
-                const name = try self.nameAt(frame, f.name);
-                const field = for (record.fields()) |*field| {
-                    if (field.name) |field_name| {
-                        if (field_name.eql(name)) break field;
-                    }
-                } else return self.invariantFailedError("LIR/interpreter invariant violated: field {s} is not in its record's descriptor", .{name.text()});
+                const field = try self.fieldBySemanticIndex(try self.descAt(frame, f.desc), try self.indexAt(frame, f.field_index));
                 try self.setComponentTarget(frame, stmt_id, target, boxy.compiled.componentAddr(field.desc, (try self.localBytes(frame, f.base)) + field.offset));
             },
             .list_item_addr => |e| {
@@ -8828,16 +8675,7 @@ pub const Interpreter = struct {
             },
             .box_payload_addr => |b| {
                 const payload = try self.descAt(frame, b.desc);
-                // A box of a function is the callable itself.
-                if (payload.kind == .erased_callable) {
-                    try self.setComponentTarget(frame, stmt_id, target, try self.localBytes(frame, b.box));
-                    return;
-                }
-                // The box word lives in the box local's bytes, which a dynamic local
-                // holds by address.
-                const word = @as(*const usize, @ptrCast(@alignCast(try self.localBytes(frame, b.box)))).* & ~builtins.utils.DATA_PTR_TAG_MASK;
-                // A box of a zero-sized payload holds no allocation.
-                const address: [*]u8 = if (payload.size == 0 or word == 0) boxy.walk.zeroSizedPtr() else @ptrFromInt(word);
+                const address = boxy.compiled.boxPayloadAddr(payload, @ptrCast(@alignCast(try self.localBytes(frame, b.box))));
                 try self.setComponentTarget(frame, stmt_id, target, address);
             },
             .tag_discriminant => |t| {
@@ -8846,10 +8684,6 @@ pub const Interpreter = struct {
                     return self.invariantFailedError("LIR/interpreter invariant violated: discriminant of a {s} descriptor", .{@tagName(desc.kind)});
                 }
                 try self.setScalarTarget(frame, stmt_id, target, u32, desc.readDiscriminant(try self.localBytes(frame, t.base)));
-            },
-            .tag_discriminant_of => |t| {
-                const found = try self.variantNamed(try self.descAt(frame, t.desc), try self.nameAt(frame, t.name));
-                try self.setScalarTarget(frame, stmt_id, target, u32, found.variant.discriminant);
             },
             .tag_payload_addr => |t| {
                 const address = boxy.compiled.tagPayloadAddr(try self.descAt(frame, t.desc), try self.localBytes(frame, t.base), t.payload_index, &self.roc_ops);
@@ -8867,23 +8701,18 @@ pub const Interpreter = struct {
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .record_update => |u| {
-                const names_span = self.store.getLocalSpan(u.names);
                 const values_span = self.store.getLocalSpan(u.values);
-                const names = try self.allocator.alloc(*const boxy.desc.Name, names_span.len);
-                defer self.allocator.free(names);
                 const values = try self.allocator.alloc([*]const u8, values_span.len);
                 defer self.allocator.free(values);
-                for (names, values, 0..) |*name, *value, i| {
-                    name.* = try self.nameAt(frame, GuardedList.at(names_span, i));
-                    value.* = try self.localBytes(frame, GuardedList.at(values_span, i));
-                }
+                for (values, 0..) |*value, i| value.* = try self.localBytes(frame, GuardedList.at(values_span, i));
                 const desc = try self.descAt(frame, u.desc);
+                const plan: [*]const u32 = @ptrCast(try self.planAt(frame, u32, u.plan));
                 const dst = try self.targetStorage(frame, target);
-                boxy.compiled.updateRecord(try self.descAt(frame, u.base_desc), try self.localBytes(frame, u.base), desc, dst, names, values, &self.roc_ops);
+                boxy.compiled.updateRecord(try self.descAt(frame, u.base_desc), try self.localBytes(frame, u.base), desc, dst, plan, values, &self.roc_ops);
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .tag => |t| {
-                const found = try self.variantNamed(try self.descAt(frame, t.desc), try self.nameAt(frame, t.name));
+                const found = try self.variantAt(try self.descAt(frame, t.desc), try self.indexAt(frame, t.discriminant));
                 const payloads = self.store.getLocalSpan(t.payloads);
                 if (payloads.len != found.variant.payload_count) {
                     return self.invariantFailedError("LIR/interpreter invariant violated: tag with {d} payloads for {d} arguments", .{ payloads.len, found.variant.payload_count });
@@ -8942,17 +8771,8 @@ pub const Interpreter = struct {
             },
             .box => |b| {
                 const payload = try self.descAt(frame, b.desc);
-                // A box of a function is the callable itself, which the box
-                // takes over.
-                const word: usize = if (payload.kind == .erased_callable)
-                    @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, b.payload))).*
-                else if (payload.size == 0) 0 else blk: {
-                    const data = try self.allocRocDataWithRc(payload.size, payload.alignment, payload.containsRefcounted());
-                    @memcpy(data[0..payload.size], (try self.localBytes(frame, b.payload))[0..payload.size]);
-                    break :blk @intFromPtr(data);
-                };
                 const dst = try self.targetStorage(frame, target);
-                @as(*align(1) usize, @ptrCast(dst)).* = word;
+                boxy.compiled.buildBox(payload, @ptrCast(@alignCast(dst)), try self.localBytes(frame, b.payload), &self.roc_ops);
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
             .eq => |e| {
@@ -8977,50 +8797,63 @@ pub const Interpreter = struct {
             },
             .inspect => |i| {
                 const desc = try self.descAt(frame, i.desc);
+                const names: ?*const boxy.desc.Names = @ptrFromInt(try self.localWord(frame, i.names));
                 const value = try self.localBytes(frame, i.value);
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                const rendered = boxy.walk.inspect(desc, value, &self.roc_ops);
+                const rendered = boxy.walk.inspect(desc, names, value, &self.roc_ops);
                 try self.setLocalChecked(frame, stmt_id, target, try self.rocStrToValue(rendered, self.store.getLocal(target).layout_idx), false);
             },
             .view => |v| try self.setComponentTarget(frame, stmt_id, target, @ptrFromInt(try self.localWord(frame, v.address))),
             .adapt => |a| {
-                const from = try self.descAt(frame, a.from);
-                const to = try self.descAt(frame, a.to);
+                const plan = try self.planAt(frame, boxy.desc.AdaptPlan, a.plan);
                 const src = try self.localBytes(frame, a.src);
                 const dst = try self.targetStorage(frame, target);
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
                 if (crash_boundary.set() != 0) return self.crashError();
-                boxy.compiled.adapt(from, to, dst, src, &self.roc_ops);
+                boxy.compiled.adapt(plan, dst, src, &self.roc_ops);
                 try self.finishResultStorage(frame, stmt_id, target, dst);
             },
-            .closure => |c| {
+            .closure => |c| if (c.frame) |storage| {
                 const record = try self.localBytes(frame, c.capture);
                 const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
-                const capture_size = erased_callable_context_capture_offset + record_desc.size;
-                const data_ptr = try self.allocRocDataWithRc(
-                    builtins.erased_callable.payloadSize(capture_size),
-                    builtins.erased_callable.payload_alignment,
-                    builtins.erased_callable.allocation_has_refcounted_children,
-                );
-                builtins.erased_callable.payloadPtr(data_ptr).* = .{
-                    .callable_fn_ptr = &interpreterErasedCallableTrampoline,
-                    .on_drop = &interpreterErasedCallableOnDrop,
-                };
-                if (self.retained_owner) |owner| owner.retain();
-                erasedCallableInterpreterContextFromPayload(data_ptr).* = .{
-                    .owner = self.retained_owner,
-                    .interpreter = self,
-                    .proc_id = @backingInt(c.proc),
-                    .drop_layout_plus_one = 0,
-                    .capture_value_offset = @intCast(erased_callable_context_capture_offset),
-                    .drop_kind = @backingInt(ErasedCallableCaptureDrop.desc),
-                    .padding = .{ 0, 0, 0 },
-                };
-                // The callable takes over the record's references.
-                @memcpy(erasedCallableInterpreterCaptureValuePtr(data_ptr)[0..record_desc.size], record[0..record_desc.size]);
+                const data = try self.localBytes(frame, storage);
+                @as(*isize, @ptrCast(@alignCast(data - @sizeOf(usize)))).* = builtins.utils.REFCOUNT_FRAME;
+                self.writeInterpreterClosure(data, c.proc, record, record_desc, null);
+                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
+            } else {
+                const record = try self.localBytes(frame, c.capture);
+                const record_desc: *const boxy.TypeDesc = @ptrFromInt(@as(*const usize, @ptrCast(@alignCast(record))).*);
+                const reuse: ?[*]u8 = if (c.reuse) |reuse_local| blk: {
+                    const word = @as(*align(1) const usize, @ptrCast(try self.localBytes(frame, reuse_local))).*;
+                    break :blk if (word == 0) null else @ptrFromInt(word);
+                } else null;
+                // A transferred allocation is repacked in place when it is
+                // one of this interpreter's closures with a descriptor-
+                // described capture, unique, and large enough; its old
+                // capture is released first. Any other transfer is released.
+                const data_ptr: [*]u8 = if (reuse) |old| repack: {
+                    const payload = builtins.erased_callable.payloadPtr(old);
+                    if (@intFromPtr(payload.callable_fn_ptr) == @intFromPtr(&interpreterErasedCallableTrampoline)) {
+                        const context = erasedCallableInterpreterContextFromPayload(old);
+                        const old_record = erasedCallableInterpreterCaptureValuePtr(old);
+                        const capacity = @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
+                        if (context.interpreter == self and context.drop_kind == @backingInt(ErasedCallableCaptureDrop.desc) and
+                            record_desc.size <= capacity and (c.reuse_unique or builtins.utils.isUnique(old, &self.roc_ops)))
+                        {
+                            boxy.walk.captureDrop(old_record, &self.roc_ops);
+                            context.proc_id = @backingInt(c.proc);
+                            @memcpy(old_record[0..record_desc.size], record[0..record_desc.size]);
+                            @as(*align(1) usize, @ptrCast(old_record + @sizeOf(usize))).* = capacity;
+                            break :repack old;
+                        }
+                    }
+                    const fresh = try self.allocInterpreterClosure(c.proc, record, record_desc);
+                    builtins.erased_callable.decref(old, &self.roc_ops);
+                    break :repack fresh;
+                } else try self.allocInterpreterClosure(c.proc, record, record_desc);
                 try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data_ptr));
             },
             .call_erased => |c| {
@@ -9036,13 +8869,13 @@ pub const Interpreter = struct {
                     if (self.hasPendingCall()) {
                         return self.invariantFailedError("LIR/interpreter invariant violated: deferred an erased call while another was pending", .{});
                     }
-                    const owned_args: ?[]align(16) u8 = if (c.args) |args_local| owned: {
+                    const owned_args: ?[]const u8 = if (c.args) |args_local| owned: {
                         const size = try self.targetSize(frame, args_local);
-                        const copy = try self.allocator.alignedAlloc(u8, .@"16", @max(size, 1));
-                        @memcpy(copy[0..size], args.?[0..size]);
-                        break :owned copy;
+                        try self.pending_storage.resize(self.allocator, size);
+                        @memcpy(self.pending_storage.items, args.?[0..size]);
+                        break :owned self.pending_storage.items;
                     } else null;
-                    self.pending_dyn = .{ .closure = closure, .args = owned_args };
+                    self.pending_dyn = .{ .closure = closure, .args = owned_args, .transfer = c.reuse_closure };
                     // The target holds no value until whoever makes the
                     // pending call writes it.
                     if (!drivesHere(frame, c.drive)) {
@@ -9050,7 +8883,9 @@ pub const Interpreter = struct {
                         return;
                     }
                 } else {
-                    try self.invokeErasedInto(closure, if (ret_size == 0) null else ret, args);
+                    // An owned call transfers the closure allocation as the
+                    // callee's reuse input.
+                    try self.invokeErasedInto(closure, if (ret_size == 0) null else ret, args, if (c.reuse_closure) closure else null);
                 }
                 if (self.hasPendingCall()) try self.drivePendingInto(ret, ret_size);
                 try self.finishResultStorage(frame, stmt_id, target, ret);
@@ -9083,7 +8918,7 @@ test "interpreter float NaN mode preserves runtime payloads and normalizes compi
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(2),
         .args = LIR.LocalSpan.empty(),
-        .body = f32_body,
+        .body = .some(f32_body),
         .ret_layout = .f32,
         .frame_locals = try store.addLocalSpan(&.{f32_local}),
     }, .none);
@@ -9099,7 +8934,7 @@ test "interpreter float NaN mode preserves runtime payloads and normalizes compi
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = f64_body,
+        .body = .some(f64_body),
         .ret_layout = .f64,
         .frame_locals = try store.addLocalSpan(&.{f64_local}),
     }, .none);
@@ -9144,7 +8979,7 @@ test "interpreter evaluates explicit static data by compact id" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = .u64,
         .frame_locals = frame_locals,
     }, .none);
@@ -9188,7 +9023,7 @@ test "interpreter turns a compiler host allocation failure into a Roc crash" {
         .name = store.freshSyntheticSymbol(),
         .identity = LIR.ProcIdentity.forTest(1),
         .args = LIR.LocalSpan.empty(),
-        .body = body,
+        .body = .some(body),
         .ret_layout = list_layout,
         .frame_locals = try store.addLocalSpan(&.{ capacity, list }),
     }, .none);

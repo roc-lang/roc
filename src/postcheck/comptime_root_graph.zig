@@ -15,6 +15,10 @@
 //! specialization may drop code the lifted program still has.
 
 const std = @import("std");
+const collections = @import("collections");
+/// A position in the closure's effect groups.
+const EffectGroup = enum(u32) { _ };
+const EffectGroupColumn = collections.OptionalIndexColumn(EffectGroup);
 const base = @import("base");
 const check = @import("check");
 const Lifted = @import("monotype_lifted/ast.zig");
@@ -63,6 +67,58 @@ const Effects = struct {
             grew = true;
         }
         return grew;
+    }
+};
+
+/// A producer's effects while the fixpoint grows them: each list grows by
+/// appending, and its set answers membership.
+const Total = struct {
+    reads: std.ArrayList(u32) = .empty,
+    read_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Per read, how many of that producer's values this has taken.
+    taken: std.ArrayList(usize) = .empty,
+    values: std.ArrayList(u32) = .empty,
+    value_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The prefix of `values` whose effects this has added.
+    expanded: usize = 0,
+    value_call: bool = false,
+
+    fn deinit(self: *Total, allocator: Allocator) void {
+        self.reads.deinit(allocator);
+        self.read_set.deinit(allocator);
+        self.taken.deinit(allocator);
+        self.values.deinit(allocator);
+        self.value_set.deinit(allocator);
+    }
+
+    /// Add `effects`; true when this grew.
+    fn add(self: *Total, allocator: Allocator, effects: *const Effects) Allocator.Error!bool {
+        var grew = false;
+        for (effects.reads.items) |producer| {
+            if (self.read_set.contains(producer)) continue;
+            try self.reads.ensureUnusedCapacity(allocator, 1);
+            try self.taken.ensureUnusedCapacity(allocator, 1);
+            try self.read_set.put(allocator, producer, {});
+            self.reads.appendAssumeCapacity(producer);
+            self.taken.appendAssumeCapacity(0);
+            grew = true;
+        }
+        for (effects.values.items) |value| {
+            if (try self.addValue(allocator, value)) grew = true;
+        }
+        if (effects.value_call and !self.value_call) {
+            self.value_call = true;
+            grew = true;
+        }
+        return grew;
+    }
+
+    fn addValue(self: *Total, allocator: Allocator, value: u32) Allocator.Error!bool {
+        try self.values.ensureUnusedCapacity(allocator, 1);
+        const entry = try self.value_set.getOrPut(allocator, value);
+        if (entry.found_existing) return false;
+        self.values.appendAssumeCapacity(value);
+        return true;
     }
 };
 
@@ -200,40 +256,50 @@ pub fn build(allocator: Allocator, program: *const Lifted.Program, producers: []
     // Close each function's effects over its calls: a strongly connected
     // group of functions has what its members have and what everything it
     // calls has. Tarjan's algorithm finishes a group after everything it calls.
-    const closed = try allocator.alloc(?u32, fn_count);
-    defer allocator.free(closed);
-    @memset(closed, null);
+    var closed = try EffectGroupColumn.initFilled(allocator, fn_count);
+    defer closed.deinit(allocator);
     var groups = std.ArrayList(Effects).empty;
     defer {
         for (groups.items) |*effects| effects.deinit(allocator);
         groups.deinit(allocator);
     }
-    try closeOverCalls(allocator, callees, own, scanned, closed, &groups);
+    try closeOverCalls(allocator, callees, own, scanned, &closed, &groups);
 
     // A producer's evaluation has its function's effects. When it calls a
     // function value, every function value it creates or a value it reads
-    // holds may run too, which can add more; iterate to the fixpoint.
-    const totals = try allocator.alloc(Effects, producers.len);
+    // holds may run too, which can add more; iterate to the fixpoint. A
+    // total adds each value's effects, and takes each value of a producer it
+    // reads, once.
+    const totals = try allocator.alloc(Total, producers.len);
+    var initialized: usize = 0;
     defer {
-        for (totals) |*effects| effects.deinit(allocator);
+        for (totals[0..initialized]) |*total| total.deinit(allocator);
         allocator.free(totals);
     }
     for (totals, producers) |*total, producer| {
         total.* = .{};
-        _ = try total.add(allocator, &groups.items[closed[@backingInt(producer.fn_id)].?]);
+        initialized += 1;
+        _ = try total.add(allocator, &groups.items[@backingInt(closed.get(@backingInt(producer.fn_id)).?)]);
     }
     var changed = true;
     while (changed) {
         changed = false;
         for (totals) |*total| {
             if (!total.value_call) continue;
-            for (total.reads.items) |producer| {
-                if (try unionInto(allocator, &total.values, totals[producer].values.items)) changed = true;
+            for (0..total.reads.items.len) |read_index| {
+                const producer = total.reads.items[read_index];
+                // A total can read its own producer, whose values grow as
+                // this takes them, so each value is read by position.
+                while (total.taken.items[read_index] < totals[producer].values.items.len) {
+                    const value = totals[producer].values.items[total.taken.items[read_index]];
+                    total.taken.items[read_index] += 1;
+                    if (try total.addValue(allocator, value)) changed = true;
+                }
             }
-            var index: usize = 0;
-            while (index < total.values.items.len) : (index += 1) {
-                const value = total.values.items[index];
-                if (try total.add(allocator, &groups.items[closed[value].?])) changed = true;
+            while (total.expanded < total.values.items.len) {
+                const value = total.values.items[total.expanded];
+                total.expanded += 1;
+                if (try total.add(allocator, &groups.items[@backingInt(closed.get(value).?)])) changed = true;
             }
         }
     }
@@ -245,7 +311,9 @@ pub fn build(allocator: Allocator, program: *const Lifted.Program, producers: []
         allocator.free(deps);
     }
     for (totals, deps) |*total, *out| {
-        out.* = try allocator.dupe(u32, total.reads.items);
+        const reads = try allocator.dupe(u32, total.reads.items);
+        std.sort.pdq(u32, reads, {}, std.sort.asc(u32));
+        out.* = reads;
         built += 1;
     }
     return .{ .deps = deps };
@@ -256,10 +324,11 @@ fn closeOverCalls(
     callees: []const std.ArrayList(u32),
     own: []const Effects,
     scanned: []const bool,
-    closed: []?u32,
+    closed: *EffectGroupColumn,
     groups: *std.ArrayList(Effects),
 ) Allocator.Error!void {
-    const unvisited = std.math.maxInt(u32);
+    // Visit indices are issued from one, so zero marks an unvisited node.
+    const unvisited: u32 = 0;
     const fn_count = callees.len;
     const index = try allocator.alloc(u32, fn_count);
     defer allocator.free(index);
@@ -274,7 +343,7 @@ fn closeOverCalls(
     const Frame = struct { node: u32, next: usize };
     var frames = std.ArrayList(Frame).empty;
     defer frames.deinit(allocator);
-    var next_index: u32 = 0;
+    var next_index: u32 = 1;
     for (0..fn_count) |start_index| {
         if (!scanned[start_index] or index[start_index] != unvisited) continue;
         const start: u32 = @intCast(start_index);
@@ -316,13 +385,13 @@ fn closeOverCalls(
                 member_start -= 1;
                 const member = stack.items[member_start];
                 on_stack[member] = false;
-                closed[member] = group;
+                closed.set(member, @fromBackingInt(group));
                 if (member == node) break;
             }
             for (stack.items[member_start..]) |member| {
                 _ = try effects.add(allocator, &own[member]);
                 for (callees[member].items) |callee| {
-                    const callee_group = closed[callee].?;
+                    const callee_group: u32 = @backingInt(closed.get(callee).?);
                     if (callee_group != group) _ = try effects.add(allocator, &groups.items[callee_group]);
                 }
             }

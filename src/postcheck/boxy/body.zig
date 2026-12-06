@@ -16,7 +16,9 @@
 
 const std = @import("std");
 const collections = @import("collections");
+const OptionalLocal = collections.OptionalId(LocalId);
 const base = @import("base");
+const can = @import("can");
 const check = @import("check");
 const layout = @import("layout");
 const lir_core = @import("lir_core");
@@ -28,9 +30,11 @@ const StoredFn = @import("stored_fn.zig");
 const Match = @import("match.zig");
 
 const Allocator = std.mem.Allocator;
+const CIR = can.CIR;
 const checked = check.CheckedModule;
+const checked_names = check.CheckedNames;
 const static_dispatch = check.StaticDispatchRegistry;
-const NumeralLiteral = @FieldType(checked.CheckedNumeralData, "literal");
+const NumeralLiteral = can.ModuleEnv.NumeralLiteral;
 const LIR = lir_core.LIR;
 const LirStore = lir_core.LirStore;
 const CheckedArithmetic = lir_core.CheckedArithmetic;
@@ -39,15 +43,22 @@ const CFStmtId = LIR.CFStmtId;
 const TypeId = types.TypeId;
 const ModuleIndex = types.ModuleIndex;
 const Program = lower.Program;
-const Layouts = @import("layouts.zig").Layouts;
 const StaticDescs = @import("static_descs.zig").StaticDescs;
+const Tables = @import("tables.zig");
 const WorkerId = lower.WorkerId;
+const TemplateKey = lower.TemplateKey;
+
+/// A hidden word: a descriptor, dictionary, or literal thunk the body reads,
+/// as a static word or as a recipe over the worker's inputs (`tables.zig`).
+pub const Word = Tables.Operand;
 const invariant = types.invariant;
 const invariantFmt = types.invariantFmt;
 
-const CheckedExprId = checked.CheckedExprId;
-const CheckedPatternId = checked.CheckedPatternId;
-const CheckedStatementId = checked.CheckedStatementId;
+const bodies_mod = check.CheckedBodies;
+const ExprId = bodies_mod.ExprId;
+const PatternId = bodies_mod.PatternId;
+const StatementId = bodies_mod.StatementId;
+const BinderId = bodies_mod.BinderId;
 
 /// Lower worker `id`'s body into its procedure.
 pub fn lowerWorker(program: *Program, id: WorkerId) Allocator.Error!void {
@@ -59,14 +70,37 @@ pub fn lowerWorker(program: *Program, id: WorkerId) Allocator.Error!void {
     program.result.store.tail_call_builder = &builder.tail_calls;
     defer program.result.store.tail_call_builder = null;
     try builder.lowerBody();
+    program.worker(id).needs = try builder.finishNeeds();
 }
 
 /// One unit of pending lowering work on the builder's task stack.
 pub const Task = union(enum) {
-    expr: CheckedExprId,
-    stmt: CheckedStatementId,
+    /// Lower an expression as its parent reads it: a row-coerced result
+    /// through its coercion (`lowerRowCoercion`).
+    expr: ExprId,
+    /// Lower an expression's own value: the value a row coercion converts,
+    /// or an expression a checked table names rather than a parent.
+    own_expr: ExprId,
+    stmt: StatementId,
+    /// Lower the body of compile-time root `root` of this body's module
+    /// (`lowerRootBody`).
+    root_body: checked.ComptimeRootId,
+    /// Pop the value of a hoisted pattern root's base expression, match it
+    /// against the root's pattern, and push the root's value
+    /// (`rootPatternMatch`).
+    root_pattern_match: checked.ComptimeRootId,
+    /// Push whether the value a custom literal pattern matches equals the
+    /// pattern's literal converted at its type
+    /// (`checked_bodies.LiteralPatternGuard`).
+    literal_pattern_guard: PatternId,
+    /// Push the value a custom literal pattern matches, which the pattern
+    /// binds.
+    literal_pattern_value: PatternId,
+    /// Push a custom literal pattern's literal converted at the pattern's
+    /// type.
+    literal_pattern_conversion: PatternId,
     /// Pop the value of a `decl` statement's expression and bind its pattern.
-    bind: struct { pattern: CheckedPatternId, ty: TypeId },
+    bind: struct { pattern: PatternId, ty: TypeId },
     /// Pop and drop one value.
     discard,
     /// Re-tag the popped ground value of type `from` into the open-row type
@@ -79,31 +113,31 @@ pub const Task = union(enum) {
     diverged: ?TypeId,
     /// Crash as a dispatch that cannot run does; its value is of type
     /// `result`.
-    dispatch_crash: struct { kind: lower.CrashDictionary, result: TypeId },
+    dispatch_crash: struct { kind: lower.CrashDictionary, result: ?TypeId },
     /// Crash with a checked runtime error, whose value is of this type, or
     /// of no type when the checker gave it the erroneous type.
     runtime_error: ?TypeId,
     /// Pop the arguments of a call to `callee` and call it.
     /// `adapt` is set for a callee storing record fields of its signature
     /// in presence slots: the types its scheme takes and the arguments'.
-    finish_call: struct { callee: WorkerId, hidden: []LocalId, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId },
+    finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId },
     finish_erased_call: struct { fn_ty: TypeId, arg_count: u32, result: TypeId },
     finish_low_level: struct { op: LIR.LowLevel, arg_count: u32, result: TypeId, arg_types: []const TypeId = &.{} },
     /// Return to the enclosing expression's source region.
     restore_region: base.Region,
-    finish_record: CheckedExprId,
-    finish_tuple: CheckedExprId,
-    finish_tag: CheckedExprId,
+    finish_record: ExprId,
+    finish_tuple: ExprId,
+    finish_tag: ExprId,
     /// `finish_tag` at the type of the nominal the tag constructs.
-    finish_tag_at: struct { expr: CheckedExprId, ty: TypeId },
-    finish_list: CheckedExprId,
+    finish_tag_at: struct { expr: ExprId, ty: TypeId },
+    finish_list: ExprId,
     finish_str: struct { count: u32 },
     finish_eq: struct { negated: bool, operand: TypeId },
     /// Pop a Bool and check it as an `expect`.
-    finish_expect: CheckedExprId,
+    finish_expect: ExprId,
     /// Pop the condition of if-branch `index` of `expr`.
     /// A null `join` is a construct in tail position: each branch returns.
-    if_test: struct { expr: CheckedExprId, index: u32, join: ?LIR.JoinPointId, merge: ?MergeId },
+    if_test: struct { expr: ExprId, index: u32, join: ?LIR.JoinPointId, merge: ?MergeId },
     /// Pop a value and jump to `join` with it.
     jump: LIR.JoinPointId,
     /// Jump to a join that carries no value (a loop's head or exit).
@@ -111,16 +145,31 @@ pub const Task = union(enum) {
     /// Push the `Numeral` argument of a `from_numeral` call.
     numeral_arg: struct { literal: NumeralLiteral, ty: TypeId },
     /// Pop a `for` loop's iterable and run the loop.
-    for_start: struct { pattern: CheckedPatternId, body: CheckedExprId, plan: static_dispatch.IteratorForPlanId, mutations: ?checked.LoopMutationPlanId },
-    /// Rebind a merge's binders to their values before its construct.
+    for_start: struct { loop: u32, pattern: PatternId, body: ExprId, plan: static_dispatch.IteratorForPlanId },
+    /// Rebind a merge's binders to their values where its branches start.
     restore_merge: MergeId,
+    /// Rebind the binders a match guard reassigns to their versions after
+    /// it, where its branch body starts.
+    bind_guard_versions: []const GuardVersion,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
     /// Pop a loop condition: enter the body or leave the loop.
-    loop_test: struct { body: CheckedExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId },
+    loop_test: struct { body: ExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId },
     end_loop,
     /// Leave the innermost scheme alias scope (`Builder.alias_scopes`).
     leave_alias_scope,
+    /// Push the value the declaration a destructured alias use just lowered
+    /// bound to `binder` (`lowerDestructuredAliasUse`).
+    read_binder: BinderId,
+    /// Leave the instantiation a destructured alias use lowered its
+    /// declaration at.
+    restore_env: types.Env,
+    /// Leave a destructured alias use (`Builder.destructured_use`).
+    restore_destructured_use: ?DestructuredUse,
+    /// Lower the forwarded lookup `expr` of a generalized scheme alias, in
+    /// the alias's scope, at the function type `ty` of the alias's use
+    /// (`Builder.lowerAliasUse`).
+    forwarded_lookup: struct { expr: ExprId, ty: TypeId },
     /// Leave the frames a literal chain entered (`SavedScope`).
     restore_scope: SavedScope,
     /// A loop whose pattern checking rejected, its iterable evaluated:
@@ -128,13 +177,13 @@ pub const Task = union(enum) {
     rejected_for: static_dispatch.IteratorForPlanId,
     /// Fill the slots of a recursive value declaration's binders, once the
     /// declaration's pattern bound them.
-    fill_recursive_slots: CheckedPatternId,
+    fill_recursive_slots: PatternId,
     /// Continue emitting at `hole`.
     resume_at: CFStmtId,
-    finish_field_access: CheckedExprId,
+    finish_field_access: ExprId,
     /// Pop a tag union value and compare its discriminant with `tag`'s.
     finish_discriminant_eq: struct { value_ty: TypeId, tag: check.CheckedNames.TagLabelId, negated: bool },
-    finish_tuple_access: CheckedExprId,
+    finish_tuple_access: ExprId,
     /// Pop a value of this type, report it through `dbg`, and push it back.
     finish_dbg: TypeId,
     /// Restore stored constant `node` at `ty`. `root` is the compile-time
@@ -142,17 +191,40 @@ pub const Task = union(enum) {
     /// of a failed root's value then fails as that root did, reported once
     /// by the root (`CrashExtra.failed_value`).
     restore: struct { source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId, root: ?checked.ComptimeRootId = null },
-    /// Push the function value a callable-eval binding stored.
-    restore_callable_eval: struct { module: ModuleIndex, template: checked.CallableEvalTemplateId, ty: TypeId },
+    /// Push the function value a callable-eval binding stored. `use` is the
+    /// lookup that reads the binding, whose evidence supplies the
+    /// requirements its entry wrapper takes.
+    restore_callable_eval: struct { module: ModuleIndex, template: checked.CallableEvalTemplateId, ty: TypeId, use: ?ExprId = null },
     /// Pop a restored closure's capture values and build it.
     /// `worker_ty` is the closure's type as its worker stores it, and `ty`
     /// the restored value's.
-    /// Pop a stored function's captures and pack them (`stored_fn.zig`).
-    finish_stored_fn: struct { worker: WorkerId, shape: StoredFn.CaptureShape, descs: []const LocalId, capture_types: []const TypeId },
-    finish_restore_closure: struct { worker: WorkerId, count: u32, descs: []const LocalId, dicts: []const LocalId, capture_types: []const TypeId, worker_ty: TypeId, ty: TypeId },
+    /// Pop a stored function's captured values and pack them with its type
+    /// table at `inputs` (`stored_fn.zig`).
+    finish_stored_fn: struct { worker: WorkerId, shape: StoredFn.CaptureShape, inputs: []const Word, capture_types: []const TypeId, capture_descs: []const Word },
+    /// Restore stored constant `node` at `ty` as static data alone: push
+    /// its slot on `Builder.static_parts` and read nothing. A stored value
+    /// built from parts is restored this way, so the body holds one read of
+    /// the whole value however many parts it has.
+    restore_part: struct { source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId },
+    /// Pop a restored value and push the static data slot it reads.
+    value_part,
+    /// Pop a static data slot and push a read of it.
+    read_static_part,
+    /// Pop the static data slot of a stored discriminant-only tag `name` of
+    /// `ty` and push the tag's construction (`Builder.enumConstant`).
+    read_static_enum: struct { ty: TypeId, name: types.NameId },
+    /// Pop the slots of a stored product's parts and push the product's.
     finish_restore_struct: struct { ty: TypeId, count: u32 },
+    /// Pop the slots of a stored tag's payloads and push the tag's.
     finish_restore_tag: struct { ty: TypeId, name: types.NameId, count: u32 },
-    finish_restore_list: struct { ty: TypeId, count: u32 },
+    /// Pop the slots of a stored list's items and push the list's.
+    finish_static_list: struct { ty: TypeId, count: u32, capacity: u64 },
+    /// Pop the slot of a stored box's payload and push the box's.
+    finish_static_box: struct { ty: TypeId },
+    remember_static_value: lower.Program.StoredValueKey,
+    /// Record the slot on top of `Builder.static_parts` as the stored
+    /// value's, leaving it there.
+    remember_static_part: lower.Program.StoredValueKey,
     /// Push a value of `ty` for an expression whose evaluation diverged.
     unreachable_value: TypeId,
     /// Push the `{}` value of a construct whose value nothing reads.
@@ -161,47 +233,84 @@ pub const Task = union(enum) {
     /// its function value with them after its own scheme's words.
     /// `params` and `ret` are the procedure's signature, `arg_types` the
     /// call's arguments' types and `result` its result's.
-    finish_local_call: struct { closure: LocalId, words: []const LocalId, params: []const TypeId, ret: TypeId, arg_types: []const TypeId, result: TypeId },
+    finish_local_call: struct { closure: LocalId, words: []const Word, params: []const TypeId, ret: TypeId, arg_types: []const TypeId, result: TypeId },
+    /// Pop the arguments of a call of a local procedure only direct calls
+    /// reach and call its worker `callee` with `captures`, the arguments
+    /// (adapted from `arg_types` to `params` when `arg_types` is not empty),
+    /// and its table at `inputs` (`finishDirectLocalCall`).
+    finish_direct_local_call: struct { callee: WorkerId, captures: []const LocalId, inputs: []const Word, params: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false },
     /// Push an interpolation's literal segments as the `List(Str)` of `ty`.
-    segments_arg: struct { expr: CheckedExprId, ty: TypeId },
+    segments_arg: struct { expr: ExprId, ty: TypeId },
     /// Pop an interpolation's assembler and call it with the interpolated
     /// values.
-    finish_interpolation: CheckedExprId,
+    finish_interpolation: ExprId,
     /// Pop a literal conversion's `Try` result and push the literal's value.
     finish_literal_conversion: FinishLiteralConversion,
-    finish_interpolation_call: struct { assembler: LocalId, assembler_ty: TypeId, values_ty: TypeId, count: u32, result: TypeId },
+    finish_interpolation_call: struct { assembler: LocalId, assembler_ty: TypeId, plan: static_dispatch.IteratorForPlanId, count: u32, result: TypeId },
+    /// Pop a `Str` interpolation's values and write them once with its
+    /// non-empty segments (`str_from_parts`); its assembler is not called.
+    finish_str_from_parts: struct { expr: ExprId, count: u32, result: TypeId },
     /// Pop a value and a hasher and hash the value structurally.
     finish_hash: struct { value: TypeId, result: TypeId },
     /// Pop an `expect`'s failing `?` value and fail the expect with it.
-    finish_expect_err: struct { expr: CheckedExprId, value: TypeId },
-    /// Push a string literal of the checked bodies as a `Str` value.
-    push_value_str: checked.CheckedStringLiteralId,
+    finish_expect_err: struct { expr: ExprId, value: TypeId },
+    /// Push the text of the string literal at this CIR node (an
+    /// expression or a string literal pattern) as a `Str` value.
+    push_value_quote: u32,
     /// Push `local` as a value.
     push_value: LocalId,
     /// Pop a value; the enclosing procedure returns it.
     ret,
     /// Pop the left operand of a short-circuit operator.
-    short_circuit: struct { is_and: bool, rhs: CheckedExprId, join: LIR.JoinPointId },
-    /// Pop the scrutinee of a match and compile its branches.
-    match_start: CheckedExprId,
+    short_circuit: struct { is_and: bool, rhs: ExprId, join: LIR.JoinPointId },
+    /// Pop the scrutinee of a match and compile its branches. `binders` are
+    /// what the match merges: those it reassigns that were bound before its
+    /// scrutinee, which may declare more.
+    match_start: struct { expr: ExprId, binders: []const BinderId },
     /// Continue a match's decision-tree emission with the statement that
     /// answers its outstanding request (null on its first step).
     match_advance: struct { state: *Match.State, input: ?CFStmtId },
     /// Pop a match guard's value into `cond`, continuing at `next`.
-    match_guard_done: struct { cond: LocalId, next: CFStmtId },
+    match_guard_done: struct { cond: LocalId, next: CFStmtId, versions: []const GuardVersion },
 };
 
 /// A literal conversion the compile-time evaluator runs where the literal
 /// is: the literal, its conversion's `Try` type, and the literal's type.
-pub const FinishLiteralConversion = struct { expr: CheckedExprId, kind: LIR.LiteralRejectionKind, try_ty: TypeId, result: TypeId };
+pub const FinishLiteralConversion = struct { node: u32, kind: LIR.LiteralRejectionKind, try_ty: TypeId, result: TypeId };
+
+/// A literal a body converts: a literal expression, converted at its own
+/// type, or a custom literal pattern's literal, converted at the pattern's.
+pub const LiteralAt = union(enum) {
+    expr: ExprId,
+    pattern: PatternId,
+
+    /// The literal's CIR node.
+    pub fn node(self: LiteralAt) u32 {
+        return switch (self) {
+            .expr => |expr| @backingInt(expr),
+            .pattern => |pattern| @backingInt(pattern),
+        };
+    }
+};
 
 /// A control-flow construct's merge of the binders it reassigns (a checked
-/// state merge plan): their values before it, and the join parameters that
-/// carry their values after it.
+/// state merge plan): their values where its branches start, and the join
+/// parameters that carry their values after it.
 pub const Merge = struct {
-    binders: []const checked.PatternBinderId,
+    binders: []const BinderId,
+    /// The binders' values where the branches lowered next start: those the
+    /// construct starts with, until an `if` level's condition, which runs
+    /// before both of its sides, records the values it leaves.
     pre: []LocalId,
     params: []LocalId,
+};
+
+/// A local holding the version a match guard leaves of a binder its match
+/// merges. The guarded body lowers before its guard, so it reads this local,
+/// which the guard's path assigns once the guard is lowered.
+pub const GuardVersion = struct {
+    binder: BinderId,
+    local: LocalId,
 };
 
 /// Names a `Merge` by its index among the builder's merges.
@@ -210,30 +319,35 @@ pub const MergeId = u32;
 /// What a join's parameters are: an optional value, then the binders of its
 /// merge.
 pub const JoinInfo = struct {
-    value: ?LocalId,
-    merge: ?MergeId,
+    value: collections.OptionalId(LocalId),
+    merge: collections.OptionalU32,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(JoinInfo) == 8);
+}
 
 /// A loop being lowered: its exit join, and whether anything leaves through
 /// it (a failed condition, or a break).
 pub const LoopExit = struct { join: LIR.JoinPointId, reached: bool };
 
 /// A value a pattern tests, with the value's type.
-pub const PatternItem = struct { pattern: CheckedPatternId, value: LocalId, ty: TypeId };
-
-/// The key and variable descriptors a recursive member's placeholder was
-/// opened with, which its close repeats.
-const OpenMember = struct { key: LocalId, vars: LIR.LocalSpan };
+pub const PatternItem = struct { pattern: PatternId, value: LocalId, ty: TypeId };
 
 /// A scheme alias's scope as one use instantiates it: the checked evidence
 /// parameters its dictionaries stand for, those dictionaries, and the
 /// environment it extends.
 const AliasScope = struct {
     params: []const u32,
-    dicts: []const LocalId,
+    /// The scope's requirements, by evidence parameter, with the module and
+    /// types they are read at. Each dictionary of the scope stores its
+    /// method as its requirement's callable type there
+    /// (`Builder.scopeInterface`).
+    requirements: Builder.ParamContext,
+    dicts: []const Word,
     /// The scope's literal arguments, one per literal requirement (design.md
     /// "Literal Arguments"), unless `deferred` says where they come from.
-    literals: []const LocalId = &.{},
+    literals: []const Word = &.{},
     literal_requirements: []const checked.LiteralRequirement = &.{},
     /// A literal chain's frame reads few of a scheme's literal arguments, so
     /// composing them all would make the chains of a scheme with n literals
@@ -243,6 +357,11 @@ const AliasScope = struct {
     /// other requirements can name types only the scopes the chain never
     /// entered bind: each read composes the one it names.
     deferred_dicts: ?DeferredDictionaries = null,
+    /// The declaration context whose callee's scope this is, for the scope a
+    /// local procedure's own scheme is resolved in when it is built from one
+    /// and for the scope an edge handing a captured requirement on is read
+    /// in: its dictionaries are the context's (`frameDictionary`).
+    declaration: ?*Declaration = null,
     saved_env: types.Env,
 };
 
@@ -250,9 +369,12 @@ const AliasScope = struct {
 /// edge that entered it, read in the scope holding the edge.
 const DeferredDictionaries = struct {
     evidence: []const static_dispatch.CheckedEvidence,
-    /// The requirements `evidence` stands for, or null for an exact procedure
-    /// alias's scope, whose evidence fills every parameter.
-    context: ?Builder.ParamContext,
+    /// The requirements `evidence` stands for.
+    context: Builder.ParamContext,
+    /// Whether `evidence` fills every parameter, as an exact procedure
+    /// alias's scope's and the procedure its chain reaches do. A parameter
+    /// other evidence leaves out is resolved from the types `context` binds.
+    covered: bool = false,
     module: ModuleIndex,
     view: *const types.ModuleView,
     env: types.Env,
@@ -260,7 +382,21 @@ const DeferredDictionaries = struct {
     /// The frames below the edge: `alias_scopes.items.len` where it is read.
     frames: usize,
     /// Each parameter's dictionary, once read.
-    composed: []?LocalId,
+    composed: []?Word,
+    /// The template worker whose call instance the frame is, whose body can
+    /// declare local procedures its dictionaries call (`Declaration`).
+    declaring: ?WorkerId = null,
+    /// Only a declaration-context read needs the complete runtime instance.
+    /// Ordinary literal conversion reads the substituted requirement interface.
+    callable: Callable = .none,
+    substitution: []const checked.CheckedTypeId = &.{},
+
+    const Callable = union(enum) {
+        none,
+        function: checked.CheckedTypeId,
+        /// A constant's entry wrapper takes no arguments and returns this type.
+        value: checked.CheckedTypeId,
+    };
 };
 
 /// Where a literal chain frame's literal arguments come from.
@@ -277,8 +413,107 @@ const DeferredLiterals = union(enum) {
     thunks: struct { owner: WorkerId, bound: []const TypeId },
 };
 
+/// The declaration context of a call instance of template worker `worker`
+/// while its dictionaries are built (design.md "Dictionaries"): the hidden
+/// descriptors, dictionaries, and literal arguments the instance passes, as
+/// this body holds them. A dictionary such as a generated codec can call
+/// local procedures of the callee's body, which is not this body's; their
+/// function values are built from this context. A dictionary slot is built
+/// when the instance or a procedure first reads it; a procedure reading a
+/// slot still being built (the dictionary that captures the procedure)
+/// captures its reserved recipe there, which is filled once the slot is built.
+const Declaration = struct {
+    worker: WorkerId,
+    /// The callee's scheme types, in this body's variables.
+    bound: []const TypeId,
+    bound_ready: bool = true,
+    /// The descriptors and literal arguments; a literal chain frame's are
+    /// composed when a procedure first reads them (`declarationWords`).
+    words: ?Words,
+    /// By hidden dictionary position; null until built.
+    dicts: []?Word,
+    /// Which dictionary slots are being built.
+    building: []bool,
+    source: Source,
+    outer: ?*Declaration,
+    /// The evidence parameter of the slot being built, whose dictionary a
+    /// local procedure reached while building it is part of.
+    reading: ?u32 = null,
+    /// The declaration contexts entered through the edges that hand the
+    /// callee's captured requirements on, by parameter (`forwardedDeclaration`).
+    forwards: std.ArrayListUnmanaged(Forward) = .empty,
+    /// Whose scope the dictionaries are: `worker`'s own, or the scope of
+    /// the first alias of the alias chain a use enters, which reaches
+    /// `worker` and has a slot for each of the alias's requirements.
+    scope: Scope = .procedure,
+
+    const Forward = struct { param: u32, declaration: *Declaration };
+
+    const Scope = union(enum) {
+        procedure,
+        alias: AliasUse,
+    };
+
+    /// A use's entry into an alias chain, as `aliasChainInstance` takes it.
+    const AliasUse = struct {
+        first: AliasStep,
+        evidence: []const static_dispatch.CheckedEvidence,
+        literals: []const Word,
+        literal_source: AliasLiterals,
+        call_fn: TypeId,
+    };
+
+    const Source = union(enum) {
+        /// The evidence of a call, read in `module`'s view `view`.
+        call: struct {
+            evidence: []const static_dispatch.CheckedEvidence,
+            context: Builder.ParamContext,
+            owner: ?*const types.ModuleView,
+        },
+        /// A literal chain frame's dictionaries, at its position in
+        /// `alias_scopes`; `composed` is its `DeferredDictionaries.composed`,
+        /// which identifies it.
+        frame: struct { position: usize, composed: [*]?Word, scope: AliasScope },
+        /// All inputs of an already stored checked function are explicit.
+        restored,
+        /// The instance an edge of the outer context's callee's body
+        /// instantiates, composed in full when the edge was entered.
+        forwarded,
+    };
+
+    const Words = struct { descs: []const Word, literals: []const Word };
+};
+
+/// A generated codec constructor being composed: its family at the types
+/// `bound` of the family's variables.
+pub const CodecComposition = struct { family: u32, bound: []const TypeId, recipe: Tables.RecipeId, declaration: ?*Declaration };
+
+/// The scope a local procedure's function value is built in: the worker
+/// declaring it, the procedure's worker there, and the declaring worker's
+/// scheme types and type table as this body holds them.
+const LocalProcScope = struct {
+    declaring: WorkerId,
+    worker: WorkerId,
+    bound: []const TypeId,
+    /// The declaring worker's table, through which the procedure reads its
+    /// scope; null for a declaring worker without inputs.
+    table: ?Word,
+    /// From a declaration context, its dictionaries and literal arguments,
+    /// which the procedure's types are read with; a reserved recipe stands
+    /// for each slot still being built. Empty otherwise.
+    dicts: []const Word,
+    literals: []const Word,
+    /// The declaration context the words come from, when the declaring
+    /// body is not one this body is lowered in.
+    declaration: ?*Declaration,
+};
+
 /// A `literal_argument` root of a module, whose thunk a body composes once.
 const RootThunkKey = struct { module: ModuleIndex, root: checked.ComptimeRootId };
+
+/// A destructuring scheme alias's lookup being lowered at a use of a name it
+/// binds (`Builder.destructured_use`).
+const DestructuredUse = struct { module: ModuleIndex, lookup: ExprId, use: ExprId };
 
 /// The lowering state a literal chain restores once its tasks have run.
 const SavedScope = struct {
@@ -295,7 +530,7 @@ const SavedScope = struct {
 /// requirements of the scope the alias owns.
 const AliasStep = struct {
     module: ModuleIndex,
-    lookup: CheckedExprId,
+    lookup: ExprId,
     vars: []const checked.CheckedTypeId,
     params: []const static_dispatch.EvidenceParamRecord,
     literal_requirements: []const checked.LiteralRequirement = &.{},
@@ -309,7 +544,7 @@ const AliasStep = struct {
 const AliasLiterals = union(enum) {
     /// The arguments of the edge naming the target's instantiation composed
     /// through the chain, resolved in the scope holding the edge.
-    edge: []const LocalId,
+    edge: []const Word,
     /// Each alias's forwarded lookup is the edge of the scheme it names, read
     /// in that alias's scope, whose own literal arguments the edge before it
     /// supplies.
@@ -324,32 +559,31 @@ const AliasChain = struct {
     callee: WorkerId,
     first: AliasStep,
     bound: []const TypeId,
-    dicts: []const LocalId,
-    literals: []const LocalId,
-    /// The evidence filling `first`'s scope.
-    evidence: []const static_dispatch.CheckedEvidence,
+    dicts: []const Word,
+    literals: []const Word,
     literal_source: AliasLiterals,
-    /// A literal chain's frames, which stay entered under the target's.
-    chain_frame: bool,
-    /// The function type of the use the chain serves. A dispatch edge's
-    /// recorded substitutions fix every variable, so it names none.
-    call_fn: ?TypeId,
+    /// The function type of the use the chain serves: the use's own type,
+    /// or the callable a dispatch edge instantiated the alias's scheme at
+    /// (`EvidenceTargetInstantiation.alias`). Every alias of the chain has
+    /// the type of its forwarded lookup, so this is the type the procedure
+    /// the chain reaches is used at, which fills its row nodes
+    /// (`Program.fillRowNodes`).
+    call_fn: TypeId,
 };
 
-const ArgsDescKey = struct { descs: []const LocalId };
-
-const ArgsDescContext = struct {
-    pub fn hash(_: @This(), key: ArgsDescKey) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(key.descs));
+const StaticWordContext = struct {
+    pub fn hash(_: @This(), word: StaticDescs.CaptureWord) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        StaticDescs.hashCaptureWord(&hasher, word);
+        return hasher.final();
     }
-    pub fn eql(_: @This(), a: ArgsDescKey, b: ArgsDescKey) bool {
-        return std.mem.eql(LocalId, a.descs, b.descs);
+    pub fn eql(_: @This(), a: StaticDescs.CaptureWord, b: StaticDescs.CaptureWord) bool {
+        return StaticDescs.captureWordsEqual(a, b);
     }
 };
 
 /// Lowers one worker's checked body to LIR.
 pub const Builder = struct {
-    composition_site_count: u32 = 0,
     program: *Program,
     allocator: Allocator,
     worker_id: WorkerId,
@@ -357,22 +591,24 @@ pub const Builder = struct {
     view: *const types.ModuleView,
     env: types.Env,
     store: *LirStore,
+    /// Where the worker's body starts in the store: everything the builder
+    /// appends from here on is the body's one chunk (`finishProc`).
+    body_mark: LirStore.BodyMark,
     frame_locals: std.ArrayList(LocalId) = .empty,
-    binders: collections.DenseMapUnmanaged(checked.PatternBinderId, LocalId) = .empty,
-    /// The descriptor local of each scope variable (its hidden parameter).
-    var_descs: []LocalId = &.{},
-    /// The dictionaries in scope (`Worker.scope_dictionary_indices` order).
-    dict_locals: []LocalId = &.{},
-    /// The literal arguments in scope (`Worker.literal_scopes` order): an
-    /// immortal callable per literal requirement producing the literal's converted
-    /// value (design.md "Literal Arguments").
-    literal_locals: []LocalId = &.{},
+    binders: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
+    /// Where this worker's scope inputs are (`Tables.InputLayout`), once its
+    /// table is taken (`beginTable`): the descriptors of its scope's
+    /// variables, its dictionaries (`Worker.dict_scopes` order), then its
+    /// literal arguments (`Worker.literal_scopes` order), each an immortal
+    /// callable producing a literal's converted value (design.md "Literal
+    /// Arguments"). Each is read on first use (`materialize`).
+    layout: Tables.InputLayout = .{},
     /// The thunk composed for each `literal_argument` root this body reads.
-    /// Set while `enterEdge` builds a frame's call instance, whose
-    /// dictionaries the frame composes as it reads them, and whose
-    /// descriptors no frame reads: its scheme's types are its `env`.
-    chain_frame: bool = false,
-    root_thunks: std.AutoHashMapUnmanaged(RootThunkKey, LocalId) = .empty,
+    root_thunks: std.AutoHashMapUnmanaged(RootThunkKey, Word) = .empty,
+    /// While lowering a destructuring scheme alias's declaration at a use
+    /// of a name it binds: its lookup is instantiated at that use, whose
+    /// edge checking recorded (design.md "Polymorphic Constants").
+    destructured_use: ?DestructuredUse = null,
     /// While lowering a literal thunk's or literal argument root's chain:
     /// where its frames start in `alias_scopes`. An edge argument or
     /// dictionary naming a scope outside them is one the chain never reads.
@@ -384,52 +620,100 @@ pub const Builder = struct {
     /// The slot of each recursive value binder in scope (design.md
     /// "Recursive values"): a `Box` of a one-item tuple holding the value,
     /// which callables capture in place of the value.
-    recursive_slots: collections.DenseMapUnmanaged(checked.PatternBinderId, LocalId) = .empty,
+    recursive_slots: collections.DenseMapUnmanaged(BinderId, LocalId) = .empty,
     /// What each lambda this body declares captured where it was declared:
     /// a `var`'s value then, whatever the `var` holds where the procedure is
     /// later used.
-    declared_captures: collections.DenseMapUnmanaged(CheckedExprId, []const LocalId) = .empty,
+    declared_captures: collections.DenseMapUnmanaged(ExprId, []const LocalId) = .empty,
     /// While lowering an exact procedure alias's forwarded lookup in the
-    /// alias's own module (`aliasTargetHidden`): where that alias's scopes
+    /// alias's own module (`aliasChainInstance`): where that alias's scopes
     /// start in `alias_scopes`. Its lookup reaches no scope outside them.
     foreign_scopes: ?usize = null,
+    /// The innermost declaration context of the call instances whose
+    /// dictionaries are being built (`Declaration`).
+    declaration: ?*Declaration = null,
+    /// The emission states the immortal restores being lowered replaced,
+    /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
-    /// Complete argument layouts already emitted in this entry chain. Keys
-    /// name the exact ordered descriptor locals, not an approximation of types.
-    args_descs: std.HashMapUnmanaged(ArgsDescKey, LocalId, ArgsDescContext, std.hash_map.default_max_load_percentage) = .empty,
+    product_shapes: collections.DenseMapUnmanaged(TypeId, LIR.StmtRowId(LIR.ProductShape)) = .empty,
+    /// Some shape in `product_shapes` marks a field boxable.
+    has_boxable_shape: bool = false,
 
-    /// What each local holding static data holds, for a dictionary that
-    /// captures it.
-    static_words: collections.DenseMapUnmanaged(LocalId, StaticDescs.CaptureWord) = .empty,
-    /// Each type's descriptor once noted (`Input.stored_functions`).
-    noted_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
+    constant_slots: collections.DenseMapUnmanaged(LocalId, LIR.StaticDataId) = .empty,
+    /// The recipes of the hidden words this body reads (`tables.zig`).
+    recipes: Tables.Recipes,
+    /// The local each recipe was materialized into (`materialize`).
+    recipe_locals: collections.DenseMapUnmanaged(Tables.RecipeId, LocalId) = .empty,
+    /// The local holding each static word other than a descriptor of a
+    /// closed type (`type_descs`) or the null word (`zero_local`).
+    static_word_locals: std.HashMapUnmanaged(StaticDescs.CaptureWord, LocalId, StaticWordContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// The local holding the null word, once materialized.
+    zero_local: ?LocalId = null,
+    /// The descriptor recipe of each type composed in this body.
+    desc_recipes: collections.DenseMapUnmanaged(TypeId, Tables.RecipeId) = .empty,
+    /// The override words of each nominal type this body composes a
+    /// descriptor of (`overrideWords`).
+    override_words: collections.DenseMapUnmanaged(TypeId, [3]?Word) = .empty,
+    /// This worker's type table, its one hidden argument, for a worker with
+    /// inputs (`beginTable`).
+    table_local: ?LocalId = null,
+    /// The recipe of each slot of this worker's tables after its inputs.
+    slots: std.ArrayList(Tables.RecipeId) = .empty,
+    /// Whether each recipe asked about reads an input (`readsInputs`).
+    reads_inputs: collections.DenseMapUnmanaged(Tables.RecipeId, bool) = .empty,
+    /// The evaluation of the recipes that read no input (`foldWord`).
+    fold: ?Tables.Evaluation = null,
+    /// The descriptor-guided operations this body performs on the
+    /// descriptor each table word holds (`demandDescriptor`), by word.
+    table_demand: std.AutoArrayHashMapUnmanaged(u32, StaticDescs.OpSet) = .empty,
     /// The locals the entry chain defines, which every statement of the
     /// body can read.
     entry_locals: collections.DenseMapUnmanaged(LocalId, void) = .empty,
     /// Whether straight-line statements currently go to the entry chain
     /// (`emitIntoEntry`), whose end is then the current hole.
     emitting_entry: bool = false,
-    /// Whether function values are built as immortal compositions (a
-    /// descriptor's local-procedure override, which the descriptor holds
-    /// for the program's lifetime) instead of owned callables.
-    immortal_closures: bool = false,
     /// The compile-time root whose entry wrapper this body is: its own
     /// hoisted expression computes its value here rather than reading it.
     own_root: ?checked.ComptimeRootId = null,
-    /// The recursive components whose members' descriptors this body has
-    /// begun composing.
-    opened_components: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    /// The recursive members whose placeholder descriptor this body has
-    /// opened and not yet closed.
-    open_members: collections.DenseMapUnmanaged(TypeId, OpenMember) = .empty,
-    /// The recursion box over each descriptor local that has one.
-    recursive_boxes: collections.DenseMapUnmanaged(LocalId, LocalId) = .empty,
-    opaque_word_desc: ?LocalId = null,
+    /// Whether this body is a compile-time root's own expression (an entry
+    /// wrapper's body that is not a literal's conversion). A failed pattern
+    /// test here at a checked exhaustiveness site ends in
+    /// `comptime_exhaustiveness_failed`, so compile-time evaluation reports
+    /// the site's empirical failure exactly as it does for `.lss` lowering
+    /// (`comptimeFailure`).
+    comptime_root_body: bool = false,
+    /// The generated codec constructors being composed, innermost last
+    /// (`codec.composeConstructor`).
+    codec_compositions: std.ArrayList(CodecComposition) = .empty,
+    /// Active immutable callable constructions, reserved before capture edges.
+    static_callables: std.ArrayList(StaticCallable) = .empty,
     /// Expressions whose value is built at a row coercion's destination
-    /// type rather than their own (design.md "Row Coercion Primitive").
-    destination_types: collections.DenseMapUnmanaged(CheckedExprId, TypeId) = .empty,
-    /// The expressions whose value is the procedure's result.
-    tail_exprs: collections.DenseMapUnmanaged(CheckedExprId, void) = .empty,
+    /// type rather than their own (design.md "Row Coercion Primitive"), as
+    /// their parents read them: for a row-coerced result, the destination of
+    /// its coercion.
+    destination_types: collections.DenseMapUnmanaged(ExprId, TypeId) = .empty,
+    /// The destination each row-coerced result's own value is built at: the
+    /// type its coercion produces (`lowerRowCoercion`).
+    coerced_destinations: collections.DenseMapUnmanaged(ExprId, TypeId) = .empty,
+    /// The join value parameter each branch value of a joined construct
+    /// flows to. A tag expression in that position is constructed in the
+    /// parameter itself, so the parameter's definition on that path is the
+    /// tag construction (design.md "Outcome-Conditioned Argument
+    /// Restitution" reads a result discriminant from exactly that shape).
+    /// An expression whose value is converted on its way to the join has no
+    /// entry.
+    value_destinations: collections.DenseMapUnmanaged(ExprId, LocalId) = .empty,
+    /// The expressions whose value is the procedure's result, as their
+    /// parents read them.
+    tail_exprs: collections.DenseMapUnmanaged(ExprId, void) = .empty,
+    /// The expressions whose value is the procedure's result or a part of
+    /// the record, tuple, tag or nominal value the procedure returns: a
+    /// call among them may receive the procedure's reuse allocation
+    /// (`handOnReuse`).
+    result_exprs: collections.DenseMapUnmanaged(ExprId, void) = .empty,
+    /// Set by a call task whose expression is in `result_exprs`, for the
+    /// call it finishes next.
+    hand_on_armed: bool = false,
     /// The procedure's calls and joins as emitted, for its tail calls.
     tail_calls: lir_core.TailCallBuilder,
     /// The statement emitted last, while nothing follows it.
@@ -437,7 +721,6 @@ pub const Builder = struct {
     /// How many branching statements (terminals and joins) this body has
     /// emitted.
     branch_count: u32 = 0,
-    name_locals: collections.DenseMapUnmanaged(types.NameId, LocalId) = .empty,
     entry_hole: CFStmtId = undefined,
     hole: ?CFStmtId = null,
     join_points: std.ArrayList(LIR.JoinPoint) = .empty,
@@ -448,23 +731,129 @@ pub const Builder = struct {
     loops: std.ArrayList(LoopExit) = .empty,
     next_join: u32 = 0,
     values: std.ArrayList(LocalId) = .empty,
+    /// The static data slots of the stored values being restored as parts
+    /// (`Task.restore_part`), which no statement of the body reads.
+    static_parts: std.ArrayList(LIR.StaticDataId) = .empty,
     tasks: std.ArrayList(Task) = .empty,
     region: base.Region = base.Region.zero(),
+    /// The source location `regionLoc` last resolved, with the module and
+    /// region it is the location of.
+    region_loc: ?struct { module: ModuleIndex, region: base.Region, loc: base.SourceLoc } = null,
     result_local: ?LocalId = null,
+    /// An erased worker's reuse argument: the erased-callable allocation a
+    /// caller transferred to it (design.md "Destination-Passing Results
+    /// and Allocation Reuse"), owned by this body until a packing consumes
+    /// it; `reuse_available` says none has yet.
+    reuse_arg: ?LocalId = null,
+    reuse_available: bool = false,
+    /// What the transferred allocation holds, which is what this worker's
+    /// own function value holds: a dynamic capture record with its
+    /// capacity, which a dynamic packing repacks, or the closed capture
+    /// layout `static`, which a packing of that same layout repacks.
+    reuse_kind: ReuseKind = .none,
+
+    pub const ReuseKind = lower.ReuseKind;
+
+    /// The reuse argument for a packing emitted in the body, consumed:
+    /// later packings start fresh.
+    pub fn takeReuse(self: *Builder, kind: enum { dynamic, static }) ?LocalId {
+        if (!self.reuse_available or self.emitting_entry) return null;
+        switch (self.reuse_kind) {
+            .none => return null,
+            .dynamic => if (kind != .dynamic) return null,
+            .static => if (kind != .static) return null,
+        }
+        self.reuse_available = false;
+        return self.reuse_arg;
+    }
+
+    /// Hand this body's unconsumed reuse allocation to a direct call of
+    /// `callee.*` whose result `ret` holds exactly one erased-callable
+    /// slot: `callee.*` becomes the callee's variant that receives an
+    /// allocation of this body's reuse kind as its last argument, which is
+    /// returned. Only a local procedure only direct calls reach has such
+    /// variants.
+    pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId) Allocator.Error!?LocalId {
+        if (!hand_on or !self.reuse_available or self.emitting_entry or self.reuse_kind == .none) return null;
+        const worker = self.program.worker(callee.*).*;
+        if (worker.key != .lambda or !worker.direct) return null;
+        if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
+        callee.* = try self.program.directReuseVariant(callee.*, self.reuse_kind);
+        self.reuse_available = false;
+        return self.reuse_arg;
+    }
+
+    /// Record `root` and every expression whose value is a part of its
+    /// value as a result: a block's final expression, every branch of an
+    /// `if` or `match`, and the parts of a record, tuple, tag or nominal
+    /// value (`result_exprs`).
+    fn markResultExprs(self: *Builder, root: ExprId) Allocator.Error!void {
+        var pending: std.ArrayList(ExprId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |expr| {
+            try self.result_exprs.put(self.allocator, expr, {});
+            switch (self.bodies().exprDataKind(expr)) {
+                .block => try pending.append(self.allocator, self.bodies().exprDataOf(expr, .block).final_expr),
+                .if_ => {
+                    const if_ = self.bodies().exprDataOf(expr, .if_);
+                    for (if_.branches) |branch| try pending.append(self.allocator, self.bodies().ifBranch(branch).body);
+                    try pending.append(self.allocator, if_.final_else);
+                },
+                .match_ => for (self.bodies().exprDataOf(expr, .match_).branches) |branch| try pending.append(self.allocator, self.bodies().matchBranch(branch).value),
+                .tag => try pending.appendSlice(self.allocator, self.bodies().exprDataOf(expr, .tag).args),
+                .tuple => try pending.appendSlice(self.allocator, self.bodies().exprDataOf(expr, .tuple)),
+                .record => for (self.bodies().exprDataOf(expr, .record).fields) |field| try pending.append(self.allocator, self.bodies().recordField(field).value),
+                .nominal => try pending.append(self.allocator, self.bodies().exprDataOf(expr, .nominal).backing_expr),
+                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .call, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
+            }
+        }
+    }
+
+    /// The reuse parameter of an erased worker: the trailing argument the
+    /// uniform erased-callable ABI passes, after the capture pointer.
+    pub fn beginReuseArg(self: *Builder, kind: ReuseKind) Allocator.Error!LocalId {
+        const reuse = try self.closedLocal(try self.erasedLayout());
+        self.reuse_arg = reuse;
+        self.reuse_kind = kind;
+        self.reuse_available = kind != .none;
+        return reuse;
+    }
+
+    /// Finish an erased worker's procedure: its arguments are `args`, then
+    /// the capture pointer and the reuse argument, which the procedure's
+    /// markers name.
+    pub fn finishErasedProc(self: *Builder, entry: CFStmtId, body_start: CFStmtId, args: []const LocalId, ret_layout: layout.Idx, capture_ptr: LocalId) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const reuse = self.reuse_arg orelse invariant("an erased worker finished without its reuse argument");
+        const all = try std.mem.concat(self.allocator, LocalId, &.{ args, &.{ capture_ptr, reuse } });
+        defer self.allocator.free(all);
+        try self.finishProc(entry, body_start, all, ret_layout);
+        const proc = self.store.getProcSpecPtr(worker.proc);
+        proc.erased_capture_arg = .of(capture_ptr);
+        proc.erased_reuse_arg = .of(reuse);
+        proc.abi = .erased_record;
+    }
 
     pub fn init(program: *Program, id: WorkerId) Allocator.Error!Builder {
         const worker = program.worker(id);
-        const bound = try program.arena.allocator().alloc(TypeId, worker.scheme_vars.len);
-        for (bound, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
+        try program.module(worker.module).bodies().demandIndex();
+        // An integer list worker's body, and its lambdas', is lowered with
+        // the list item variable bound to its integer type (design.md
+        // "Pre-Specialized Integer List Workers"): every value of the item
+        // type is static.
+        const env = (try program.scopeEnv(id)).*;
         return .{
             .program = program,
             .allocator = program.allocator,
             .worker_id = id,
             .module = worker.module,
             .view = program.module(worker.module),
-            .env = .{ .module = worker.module, .vars = worker.scheme_vars, .bound = bound },
+            .env = env,
             .store = &program.result.store,
+            .body_mark = program.result.store.bodyMark(),
             .tail_calls = lir_core.TailCallBuilder.init(program.allocator, worker.proc),
+            .recipes = Tables.Recipes.init(program.allocator),
         };
     }
 
@@ -476,20 +865,28 @@ pub const Builder = struct {
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
-        var args_keys = self.args_descs.keyIterator();
-        while (args_keys.next()) |key| self.allocator.free(key.descs);
-        self.args_descs.deinit(self.allocator);
-        self.noted_descs.deinit(self.allocator);
-        self.static_words.deinit(self.allocator);
+        self.product_shapes.deinit(self.allocator);
+        self.constant_slots.deinit(self.allocator);
+        self.static_parts.deinit(self.allocator);
+        self.recipes.deinit();
+        self.recipe_locals.deinit(self.allocator);
+        self.static_word_locals.deinit(self.allocator);
+        self.desc_recipes.deinit(self.allocator);
+        self.override_words.deinit(self.allocator);
+        self.slots.deinit(self.allocator);
+        self.reads_inputs.deinit(self.allocator);
+        if (self.fold) |*fold| fold.deinit();
+        self.table_demand.deinit(self.allocator);
         self.entry_locals.deinit(self.allocator);
-        self.opened_components.deinit(self.allocator);
-        self.open_members.deinit(self.allocator);
-        self.recursive_boxes.deinit(self.allocator);
-        self.name_locals.deinit(self.allocator);
+        self.codec_compositions.deinit(self.allocator);
+        self.static_callables.deinit(self.allocator);
         self.join_points.deinit(self.allocator);
         self.join_infos.deinit(self.allocator);
         self.destination_types.deinit(self.allocator);
+        self.coerced_destinations.deinit(self.allocator);
+        self.value_destinations.deinit(self.allocator);
         self.tail_exprs.deinit(self.allocator);
+        self.result_exprs.deinit(self.allocator);
         self.tail_calls.deinit();
         self.merges.deinit(self.allocator);
         self.loops.deinit(self.allocator);
@@ -501,7 +898,7 @@ pub const Builder = struct {
         return self.program.worker(self.worker_id);
     }
 
-    pub fn bodies(self: *const Builder) checked.CheckedBodyStoreView {
+    pub fn bodies(self: *const Builder) *const checked.CheckedBodies {
         return self.view.bodies();
     }
 
@@ -525,12 +922,133 @@ pub const Builder = struct {
         return self.addLocal(.{ .layout_idx = layout_idx });
     }
 
+    /// Whether `local`'s layout can hold refcounted data: a dynamic local
+    /// always can, since its descriptor decides at runtime.
+    fn holdsRefcounted(self: *Builder, local: LocalId) bool {
+        const layouts = &self.program.result.layouts;
+        return layouts.layoutContainsRefcounted(layouts.getLayout(self.store.getLocal(local).layout_idx));
+    }
+
+    /// Payload `payload_index` of the active tag of the dynamic tag union
+    /// `union_value`, the tag at position `variant` among its union's tags, into
+    /// `target`; `only` is set when that payload is its tag's only one. A
+    /// tag's only payload that can hold refcounted data is the whole active
+    /// variant, so it is read as an ownership-complete tag payload read of
+    /// the union (`tag_payload_struct`) into independent frame storage: ARC can
+    /// move the union's unit into it and take its fields. Any other payload
+    /// is a component address borrowed from the union.
+    pub fn readDynamicTagPayloadInto(self: *Builder, target: LocalId, union_value: LocalId, desc: LocalId, variant: usize, payload_index: u32, only: bool, payload_ty: TypeId) Allocator.Error!void {
+        // A structural product payload stays inline even on a size cycle:
+        // the committed layout puts recursion boxes in its fields instead.
+        const product = switch (self.program.store.get(payload_ty)) {
+            .record, .tuple => true,
+            .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => false,
+        };
+        // A payload whose slot some instantiation stores in a recursion box
+        // moves out whole, and the read that moves it releases the box. A
+        // product would give up its fields one at a time through a view of
+        // that box instead, so such a payload stays a borrowed component.
+        const stored_inline = product or try self.program.layouts.alwaysInlineComponent(payload_ty);
+        const target_local = self.store.getLocal(target);
+        const moves_whole = target_local.product == .none and self.program.result.layouts.getLayout(target_local.layout_idx).tag != .struct_;
+        if (only and self.holdsRefcounted(target) and (stored_inline or moves_whole)) {
+            if (self.store.localDyn(target)) |dyn| {
+                if (dyn.storage == .view) self.store.getLocalPtr(target).dyn_storage = .frame;
+            }
+            const index: layout.VariantIndex = @intCast(variant);
+            return self.emitLinear(.{ .assign_ref = .{
+                .target = target,
+                .op = LIR.RefOp.tagPayloadStruct(union_value, index, index),
+                .extra = try self.store.addOptionalStmtRow(LIR.RefExtra, .{ .payload_boxable = !stored_inline }),
+                .next = undefined,
+            } });
+        }
+        try self.emitDyn(target, .{ .tag_payload_addr = .{ .base = union_value, .desc = desc, .payload_index = payload_index } });
+    }
+
     /// A local holding a value of `ty`: an ordinary local of its committed
     /// layout when `ty` is closed, otherwise a dynamic local of `storage`.
     pub fn localOf(self: *Builder, ty: TypeId, storage: LIR.DynStorage) Allocator.Error!LocalId {
         if (try self.closed(ty)) return self.closedLocal(try self.program.layouts.layoutOf(ty));
         const desc = try self.descOf(ty);
-        return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage } });
+        return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage }, .product = try self.productShape(ty) });
+    }
+
+    /// Preserve checked product ownership without inventing a byte layout.
+    /// The row is shared by locals of this type in this worker. Descriptors
+    /// are already prepared at entry; ARC never discovers types or offsets.
+    fn productShape(self: *Builder, ty: TypeId) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
+        if (self.product_shapes.get(ty)) |shape| return shape;
+        const structural = try self.structuralType(ty);
+        switch (self.program.store.get(structural)) {
+            .record => |record| if (record.ext != .none) return .none,
+            .tuple => {},
+            .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => return .none,
+        }
+        const components = try self.structComponentTypes(structural);
+        defer self.allocator.free(components);
+        // A field whose slot some instantiation stores in a recursion box
+        // is marked boxable: a field read opens the box, so a take of the
+        // field also releases the box it leaves behind. Such a field is one
+        // ownership slot. A committed struct would spread over several,
+        // each takeable out of the one box, so a product holding one keeps
+        // its whole-value ownership.
+        const boxable = try self.allocator.alloc(u32, components.len);
+        defer self.allocator.free(boxable);
+        var any_boxable = false;
+        for (components, boxable) |component, *mark| {
+            const is_boxable = !try self.program.layouts.alwaysInlineComponent(component);
+            mark.* = @intFromBool(is_boxable);
+            if (!is_boxable) continue;
+            any_boxable = true;
+            if (!try self.closed(component)) continue;
+            const committed = try self.program.layouts.layoutOf(component);
+            if (self.program.result.layouts.getLayout(committed).tag == .struct_) {
+                try self.product_shapes.put(self.allocator, ty, .none);
+                return .none;
+            }
+        }
+        const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{});
+        if (any_boxable) self.has_boxable_shape = true;
+        try self.product_shapes.put(self.allocator, ty, shape);
+        return shape;
+    }
+
+    /// Ownership fields of a complete product, in field-index order. Leading
+    /// ABI words are opaque, non-owning fields; offsets still come from the
+    /// producer's record descriptor, never from this ownership row.
+    fn productShapeFields(self: *Builder, leading: usize, components: []const TypeId, boxable: []const u32) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
+        const count = leading + components.len;
+        const field_layouts = try self.allocator.alloc(u32, count);
+        defer self.allocator.free(field_layouts);
+        const descriptors = try self.allocator.alloc(LocalId, count);
+        defer self.allocator.free(descriptors);
+        const slots = try self.allocator.alloc(u32, count + 1);
+        defer self.allocator.free(slots);
+        slots[0] = 0;
+        if (leading != 0) {
+            const descriptor = try self.closedLocal(.opaque_ptr);
+            const slot = try self.program.static_descs.opaqueWordSlot();
+            try self.emitEntry(.{ .assign_literal = .{ .target = descriptor, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
+            try self.constant_slots.put(self.allocator, descriptor, slot);
+            for (0..leading) |index| {
+                field_layouts[index] = @backingInt(layout.Idx.opaque_ptr);
+                descriptors[index] = descriptor;
+                slots[index + 1] = slots[index];
+            }
+        }
+        for (components, field_layouts[leading..], descriptors[leading..], leading..) |component, *field_layout, *descriptor, index| {
+            const field = if (try self.closed(component)) try self.program.layouts.layoutOf(component) else try self.program.result.layouts.dynamicLayout();
+            field_layout.* = @backingInt(field);
+            slots[index + 1] = slots[index] + self.program.result.layouts.ownershipSlotCount(field);
+            descriptor.* = try self.descOf(component);
+        }
+        return try self.store.addStmtRow(LIR.ProductShape, .{
+            .layouts = try self.store.addU32Span(field_layouts),
+            .slots = try self.store.addU32Span(slots),
+            .descriptors = try self.store.addLocalSpan(descriptors),
+            .boxable = try self.store.addU32Span(boxable),
+        });
     }
 
     /// Whether values of `ty` have one committed layout (see
@@ -540,21 +1058,101 @@ pub const Builder = struct {
     }
 
     pub fn convert(self: *Builder, ty: checked.CheckedTypeId) Allocator.Error!TypeId {
-        return self.program.converter().convert(self.module, ty, self.env);
+        const positions = self.env.positions orelse return self.program.converter().convert(self.module, ty, self.env);
+        const memo = &self.program.scope_conversions;
+        if (memo.env != positions or memo.module != self.module) {
+            memo.types.clearRetainingCapacity();
+            memo.env = positions;
+            memo.module = self.module;
+        }
+        if (memo.types.get(ty)) |known| return known;
+        const converted = try self.program.converter().convert(self.module, ty, self.env);
+        (try memo.types.getOrPut(self.program.allocator, ty)).value_ptr.* = converted;
+        return converted;
     }
 
-    pub fn exprType(self: *Builder, expr: CheckedExprId) Allocator.Error!TypeId {
-        const own = try self.convert(self.bodies().expr(expr).ty);
+    /// The type of `expr`'s own value.
+    pub fn exprType(self: *Builder, expr: ExprId) Allocator.Error!TypeId {
+        const own = try self.convert(self.bodies().exprType(expr));
         // A value flowing to a destination of the same shape is built at the
         // destination's type; a diverging value's own type can differ in
         // shape, and it builds nothing. A value no construction builds
         // keeps its own type and is re-tagged into its destination
         // (`retagTarget`).
-        if (self.destination_types.get(expr)) |destination| {
+        if (self.ownDestination(expr)) |destination| {
             if (try self.retagTarget(expr, own) != null) return own;
             if (try types.compatible(self.allocator, &self.program.store, own, destination)) return destination;
         }
         return own;
+    }
+
+    /// The type `expr`'s parent reads its value at: the type its row
+    /// coercion produces when checking recorded one, which converts the
+    /// value as a read does (`retagInto`), and its own value's type
+    /// otherwise.
+    pub fn valueType(self: *Builder, expr: ExprId) Allocator.Error!TypeId {
+        const wide = self.bodies().rowCoercion(expr) orelse return try self.exprType(expr);
+        const own = try self.convert(wide);
+        if (self.destination_types.get(expr)) |destination| {
+            if (try self.retagInto(own, destination) != null) return own;
+            if (try types.compatible(self.allocator, &self.program.store, own, destination)) return destination;
+        }
+        return own;
+    }
+
+    /// The destination `expr`'s own value is built at, if any: its
+    /// coercion's type for a row-coerced result, and the destination its
+    /// parent gives it otherwise.
+    fn ownDestination(self: *Builder, expr: ExprId) ?TypeId {
+        if (self.bodies().rowCoercion(expr) != null) return self.coerced_destinations.get(expr);
+        return self.destination_types.get(expr);
+    }
+
+    /// Whether `expr`'s own value is the procedure's result. A row-coerced
+    /// result's value is its coercion's, never the procedure's directly.
+    pub fn isTail(self: *Builder, expr: ExprId) bool {
+        if (self.bodies().rowCoercion(expr) != null) return false;
+        return self.tail_exprs.contains(expr);
+    }
+
+    /// Whether tail `if` or `match` expression `construct` returns a closed
+    /// tag that every one of its branches constructs. Such a construct joins
+    /// its branches and returns the join's value parameter, as `.lss` lowers
+    /// it, so the procedure returns one local whose definition on each path
+    /// is that path's tag construction (design.md "Outcome-Conditioned
+    /// Argument Restitution"). No branch ends in a call, so no tail call is
+    /// given up.
+    fn returnsConstructedTag(self: *Builder, construct: ExprId) Allocator.Error!bool {
+        if (self.result_local != null) return false;
+        switch (self.bodies().exprDataKind(construct)) {
+            .if_ => {
+                const if_ = self.bodies().exprDataOf(construct, .if_);
+                for (if_.branches) |branch| if (!self.constructsTag(self.bodies().ifBranch(branch).body)) return false;
+                if (!self.constructsTag(if_.final_else)) return false;
+            },
+            .match_ => for (self.bodies().exprDataOf(construct, .match_).branches) |branch| {
+                if (!self.constructsTag(self.bodies().matchBranch(branch).value)) return false;
+            },
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only an `if` or a `match` asks how its branches return
+        }
+        const ty = try self.exprType(construct);
+        if (!try self.closed(ty)) return false;
+        return self.program.result.layouts.getLayout(try self.program.layouts.layoutOf(ty)).tag == .tag_union;
+    }
+
+    /// Whether the value of `expr` is a tag expression's own construction:
+    /// a tag, a nominal constructed from one, or a block ending in either.
+    fn constructsTag(self: *Builder, expr: ExprId) bool {
+        var current = expr;
+        while (true) switch (self.bodies().exprDataKind(current)) {
+            .tag, .zero_argument_tag => return true,
+            .block => current = self.bodies().exprDataOf(current, .block).final_expr,
+            .nominal => return switch (self.bodies().exprDataKind(self.bodies().exprDataOf(current, .nominal).backing_expr)) {
+                .tag, .zero_argument_tag => true,
+                .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => false,
+            },
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
+        };
     }
 
     /// The destination a value of expression `expr` (of its own type `own`)
@@ -563,13 +1161,20 @@ pub const Builder = struct {
     /// type, which differs from its destination's where the destination
     /// widens a row of it (design.md "Row Coercion Primitive", "Sealed
     /// Result Rows").
-    pub fn retagTarget(self: *Builder, expr: CheckedExprId, own: TypeId) Allocator.Error!?TypeId {
-        const destination = self.destination_types.get(expr) orelse return null;
+    pub fn retagTarget(self: *Builder, expr: ExprId, own: TypeId) Allocator.Error!?TypeId {
+        const destination = self.ownDestination(expr) orelse return null;
         if (destination == own) return null;
-        switch (self.bodies().expr(expr).data) {
-            .block, .if_, .match_, .nominal, .dbg, .tag, .zero_argument_tag, .record, .empty_record, .tuple, .list, .empty_list, .numeral, .str_from_quote, .str_segment, .str, .interpolation, .lambda, .closure, .runtime_error, .crash, .return_ => return null,
-            .pending, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .call, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .expect_err, .expect, .ellipsis, .anno_only, .break_, .row_coerce, .for_, .hosted_lambda, .run_low_level => {},
+        switch (self.bodies().exprDataKind(expr)) {
+            .block, .if_, .match_, .nominal, .dbg, .tag, .zero_argument_tag, .record, .empty_record, .tuple, .list, .empty_list, .numeral, .str_segment, .str, .interpolation, .lambda, .closure, .runtime_error, .crash, .return_ => return null,
+            .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .call, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .expect_err, .expect, .ellipsis, .anno_only, .break_, .for_, .hosted_lambda, .run_low_level => {},
         }
+        return try self.retagInto(own, destination);
+    }
+
+    /// The destination a value of type `own` produced rather than built is
+    /// converted into, or null when the two need no conversion.
+    fn retagInto(self: *Builder, own: TypeId, destination: TypeId) Allocator.Error!?TypeId {
+        if (destination == own) return null;
         // Two closed types committing one layout need no conversion.
         if (try self.closed(own) and try self.closed(destination) and try self.program.layouts.layoutOf(own) == try self.program.layouts.layoutOf(destination)) return null;
         return destination;
@@ -578,25 +1183,70 @@ pub const Builder = struct {
     /// The type a read of a stored constant restores its value at: the
     /// read's own, closed type, converted into its destination where that
     /// widens it, or else the type `exprType` gives it.
-    pub fn constReadType(self: *Builder, expr: CheckedExprId) Allocator.Error!TypeId {
-        const own = try self.convert(self.bodies().expr(expr).ty);
+    pub fn constReadType(self: *Builder, expr: ExprId) Allocator.Error!TypeId {
+        const own = try self.convert(self.bodies().exprType(expr));
         if (self.program.store.isClosed(own)) return own;
         return try self.exprType(expr);
     }
 
-    pub fn patternType(self: *Builder, pattern: CheckedPatternId) Allocator.Error!TypeId {
-        return self.convert(self.bodies().pattern(pattern).ty);
+    /// The source region of the CIR node `raw_node` of this body's module.
+    fn nodeRegion(self: *Builder, raw_node: u32) base.Region {
+        return self.bodies().env.store.getNodeRegion(@fromBackingInt(raw_node));
+    }
+
+    pub fn patternType(self: *Builder, pattern: PatternId) Allocator.Error!TypeId {
+        return self.convert(self.bodies().patternType(pattern));
     }
 
     // -- Statements --
 
-    pub fn origin(self: *const Builder, kind: LIR.OriginKind) LIR.StmtOrigin {
+    pub fn origin(self: *Builder, kind: LIR.OriginKind) LIR.StmtOrigin {
         return .{
-            .loc = self.program.sourceLoc(self.module, self.region),
+            .loc = self.regionLoc(),
             .region = self.region,
             .inline_scope = LIR.InlineScopeId.none,
             .kind = kind,
         };
+    }
+
+    /// Locate the worker's procedure at the expression its body lowers, as
+    /// the specialized lowering locates a procedure at its body. Debug info
+    /// scopes the body's statements to this location's file; glue workers,
+    /// with no source body, stay unlocated.
+    fn locateProc(self: *Builder, body: ExprId) void {
+        const loc = self.program.sourceLoc(self.module, self.bodies().exprRegion(body));
+        self.store.setProcLoc(self.currentWorker().proc, loc);
+    }
+
+    /// The source location of the current region, resolved once for a run
+    /// of statements lowered from one region rather than once per statement.
+    fn regionLoc(self: *Builder) base.SourceLoc {
+        if (self.region_loc) |known| {
+            if (known.module == self.module and known.region.eq(self.region)) return known.loc;
+        }
+        const loc = self.program.sourceLoc(self.module, self.region);
+        self.region_loc = .{ .module = self.module, .region = self.region, .loc = loc };
+        return loc;
+    }
+
+    /// What a failed pattern test at checked exhaustiveness site
+    /// `checked_site` reports. In a compile-time root's own body, outside
+    /// every function it builds, it fails as the empirical failure of the
+    /// site, as Monotype's lowering of the body does, and the program records
+    /// the site beside the procedure (design.md "Compile-Time Failure
+    /// Sites"); elsewhere it is a runtime error.
+    pub fn comptimeFailure(self: *Builder, checked_site: ?checked.CheckedExhaustivenessSiteId) Allocator.Error!?Match.ComptimeFailure {
+        if (!self.comptime_root_body) return null;
+        const owner = self.program.lowering_module_ids[@backingInt(self.module)];
+        if (checked_site) |site| {
+            const record = self.view.view.exhaustiveness_sites.get(site);
+            const kind: LIR.ComptimeSiteKind = switch (record.kind) {
+                .match => .match,
+                .destructure => .destructure,
+            };
+            _ = try self.program.result.addComptimeSite(kind, owner, record.region, site, self.currentWorker().proc);
+        }
+        return .{ .owner = owner, .checked_site = checked_site };
     }
 
     pub fn newHole(self: *Builder) Allocator.Error!CFStmtId {
@@ -605,15 +1255,8 @@ pub const Builder = struct {
 
     /// Replace `hole` with `stmt`.
     pub fn fill(self: *Builder, hole: CFStmtId, stmt: LIR.CFStmt, kind: LIR.OriginKind) Allocator.Error!void {
-        var emitted = stmt;
-        if (self.program.input.composition_sites and emitted == .dyn and lir_core.DynOps.isComposition(self.store.stmtRow(emitted.dyn.data))) {
-            std.debug.assert(emitted.dyn.composition_cache == null);
-            const site = self.composition_site_count;
-            self.composition_site_count = std.math.add(u32, site, 1) catch return error.OutOfMemory;
-            emitted.dyn.composition_cache = try self.program.static_descs.compositionSlot(self.store.getProcSpec(self.currentWorker().proc).identity, site);
-        }
-        try self.store.replaceCFStmt(hole, emitted, self.origin(kind));
-        self.store.noteStmtShapes(emitted);
+        try self.store.replaceCFStmt(hole, stmt, self.origin(kind));
+        self.store.noteStmtShapes(stmt);
     }
 
     /// The hole the next statement goes into. Code after a diverging
@@ -741,16 +1384,21 @@ pub const Builder = struct {
     /// only restores the binders' starting values for each branch.
     pub const MergeEnd = enum { joined, tail };
 
-    /// Start a merge of `binders`, recording their current values.
-    pub fn beginMerge(self: *Builder, plan_binders: []const checked.PatternBinderId, end: MergeEnd) Allocator.Error!?MergeId {
-        // A binder the construct reassigns but that is not bound before it
-        // is declared inside it, and goes out of scope with it.
-        const arena = self.program.arena.allocator();
-        var in_scope: std.ArrayList(checked.PatternBinderId) = .empty;
+    /// Those of a construct's reassigned binders that are bound here, where
+    /// the construct starts. One that isn't is declared inside it, and goes
+    /// out of scope with it.
+    fn boundBinders(self: *Builder, plan_binders: []const BinderId) Allocator.Error![]const BinderId {
+        var bound: std.ArrayList(BinderId) = .empty;
         for (plan_binders) |binder| {
-            if (self.binders.contains(binder)) try in_scope.append(arena, binder);
+            if (self.binders.contains(binder)) try bound.append(self.program.arena.allocator(), binder);
         }
-        const binders = in_scope.items;
+        return bound.items;
+    }
+
+    /// Start a merge of `binders`, recording their current values.
+    pub fn beginMerge(self: *Builder, plan_binders: []const BinderId, end: MergeEnd) Allocator.Error!?MergeId {
+        const arena = self.program.arena.allocator();
+        const binders = try self.boundBinders(plan_binders);
         if (binders.len == 0) return null;
         const pre = try arena.alloc(LocalId, binders.len);
         for (binders, pre) |binder, *before| before.* = self.binders.get(binder).?;
@@ -758,13 +1406,7 @@ pub const Builder = struct {
             .tail => &.{},
             .joined => blk: {
                 const params = try arena.alloc(LocalId, binders.len);
-                for (pre, params) |before, *param| {
-                    var local = self.store.getLocal(before);
-                    if (local.dyn) |*dyn| {
-                        dyn.storage = .frame;
-                    }
-                    param.* = try self.addLocal(local);
-                }
+                for (pre, params) |before, *param| param.* = try self.mergedVersionLocal(before);
                 break :blk params;
             },
         };
@@ -781,9 +1423,48 @@ pub const Builder = struct {
         if (value) |local| try params.append(self.allocator, local);
         if (merge) |m| try params.appendSlice(self.allocator, self.merges.items[m].params);
         const index = @backingInt(id);
-        while (self.join_infos.items.len <= index) try self.join_infos.append(self.allocator, .{ .value = null, .merge = null });
-        self.join_infos.items[index] = .{ .value = value, .merge = merge };
+        while (self.join_infos.items.len <= index) try self.join_infos.append(self.allocator, .{ .value = .none, .merge = .none });
+        self.join_infos.items[index] = .{ .value = .of(value), .merge = .of(merge) };
         return try self.declareJoin(id, params.items);
+    }
+
+    /// A fresh frame local for another version of a merged binder whose
+    /// version `before` is.
+    fn mergedVersionLocal(self: *Builder, before: LocalId) Allocator.Error!LocalId {
+        var local = self.store.getLocal(before);
+        if (local.dyn) |*dyn| {
+            dyn.storage = .frame;
+        }
+        return try self.addLocal(local);
+    }
+
+    /// For each guarded branch of a match merging `merge`, a local per merged
+    /// binder its guard reassigns (the guard's checked state merge plan).
+    fn reserveGuardVersions(self: *Builder, state: *Match.State, match: @FieldType(bodies_mod.ExprData, "match_"), merge: MergeId) Allocator.Error!void {
+        const m = self.merges.items[merge];
+        const arena = state.arena.allocator();
+        for (match.branches) |branch_idx| {
+            const branch = self.bodies().matchBranch(branch_idx);
+            const guard = branch.guard orelse continue;
+            const reassigned = try self.bodies().stateMergeBinders(guard);
+            var versions: std.ArrayList(GuardVersion) = .empty;
+            for (m.binders, m.pre) |binder, before| {
+                if (std.mem.findScalar(BinderId, reassigned, binder) == null) continue;
+                try versions.append(arena, .{ .binder = binder, .local = try self.mergedVersionLocal(before) });
+            }
+            if (versions.items.len == 0) continue;
+            try state.guard_versions.put(arena, guard, versions.items);
+            try state.guard_versions.put(arena, branch.value, versions.items);
+        }
+    }
+
+    /// Record the merge's binders' current values as where its next
+    /// branches start.
+    pub fn markMergeStart(self: *Builder, merge: MergeId) void {
+        const m = self.merges.items[merge];
+        for (m.binders, m.pre) |binder, *start| {
+            start.* = self.binders.get(binder) orelse invariant("a merged binder went out of scope inside its construct");
+        }
     }
 
     pub fn restoreMerge(self: *Builder, merge: MergeId) Allocator.Error!void {
@@ -815,12 +1496,14 @@ pub const Builder = struct {
     /// parameter, and its merge's binders' current values to theirs.
     pub fn emitJump(self: *Builder, id: LIR.JoinPointId, value: ?LocalId) Allocator.Error!void {
         const index = @backingInt(id);
-        const info: JoinInfo = if (index < self.join_infos.items.len) self.join_infos.items[index] else .{ .value = null, .merge = null };
-        if (info.value) |param| {
+        const info: JoinInfo = if (index < self.join_infos.items.len) self.join_infos.items[index] else .{ .value = .none, .merge = .none };
+        if (info.value.get()) |param| {
             const source = value orelse invariant("a jump to a value join carried no value");
-            try self.emitLinear(.{ .set_local = .{ .target = param, .value = source, .mode = .initialize_join_param, .next = undefined } });
+            // A value constructed in the parameter itself is already there
+            // (`value_destinations`).
+            if (source != param) try self.emitLinear(.{ .set_local = .{ .target = param, .value = source, .mode = .initialize_join_param, .next = undefined } });
         }
-        if (info.merge) |merge| {
+        if (info.merge.get()) |merge| {
             const m = self.merges.items[merge];
             // The parameters take their values at once: a value that is one
             // of the parameters (a loop's carried value moving to another
@@ -838,7 +1521,7 @@ pub const Builder = struct {
                 const dyn = self.store.localDyn(current);
                 if (!params.contains(current) and (dyn == null or dyn.?.storage != .view)) continue;
                 if (dyn) |dyn_info| {
-                    const staged = try self.addLocal(.{ .layout_idx = self.store.getLocal(current).layout_idx, .dyn = .{ .desc = dyn_info.desc, .storage = .frame } });
+                    const staged = try self.addLocal(.{ .layout_idx = self.store.getLocal(current).layout_idx, .dyn = .{ .desc = dyn_info.desc, .storage = .frame }, .product = self.store.getLocal(current).product });
                     try self.emitDyn(staged, .{ .copy = .{ .src = current, .desc = dyn_info.desc } });
                     source.* = staged;
                 } else {
@@ -866,205 +1549,15 @@ pub const Builder = struct {
 
     // -- Descriptors --
 
-    /// The descriptor local of `ty`, emitted into the entry chain on first
-    /// use: a static descriptor read for a closed type, a hidden parameter
-    /// for a scope variable, and a composition of its components'
-    /// descriptors otherwise (design.md "Type Descriptors"). Components are
-    /// composed before the types that contain them, with an explicit stack.
-    /// The members of a recursive type that its pointer slots (the slots its
-    /// layout boxes, and its list elements and box payloads) point at are
-    /// opened as placeholders first, and each is closed once its own
-    /// components are composed.
+    /// The descriptor local of `root`, read in the entry chain on first
+    /// use: a word (`descWord`), which is a static descriptor of a closed
+    /// type, a scope variable's input, or a recipe of this worker's table
+    /// (design.md "Type Tables").
     pub fn descOf(self: *Builder, root: TypeId) Allocator.Error!LocalId {
-        const local = try self.composedDescOf(root);
-        if (!self.program.input.stored_functions) return local;
-        if (self.program.store.get(root) == .variable) return local;
-        if (self.noted_descs.get(root)) |noted| return noted;
-        const noted = try self.closedLocal(.opaque_ptr);
-        const vars = try self.notedVariables(root);
-        defer self.allocator.free(vars);
-        try self.emitEntry(.{ .dyn = .{ .target = noted, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_note = .{
-            .desc = local,
-            .ty = @backingInt(root),
-            .vars = try self.store.addLocalSpan(vars),
-        } }), .next = undefined } });
-        try self.noted_descs.put(self.allocator, root, noted);
-        return noted;
-    }
-
-    /// The descriptors of `ty`'s variables, by variable index. Composing
-    /// `ty` read each variable it mentions; this body may not have the
-    /// others yet, and an index nothing mentions repeats one it has.
-    fn notedVariables(self: *Builder, ty: TypeId) Allocator.Error![]const LocalId {
-        const mentioned = try self.program.representationVariables(self.allocator, ty);
-        defer self.allocator.free(mentioned);
-        if (mentioned.len == 0) return try self.allocator.alloc(LocalId, 0);
-        const count = std.mem.max(u32, mentioned) + 1;
-        const vars = try self.allocator.alloc(LocalId, count);
-        @memset(vars, self.var_descs[mentioned[0]]);
-        for (mentioned) |index| vars[index] = self.var_descs[index];
-        return vars;
-    }
-
-    fn composedDescOf(self: *Builder, root: TypeId) Allocator.Error!LocalId {
         if (self.type_descs.get(root)) |existing| return existing;
-        const Step = enum { fresh, expanded, close_fresh, close_expanded };
-        var pending: std.ArrayList(struct { ty: TypeId, step: Step }) = .empty;
-        defer pending.deinit(self.allocator);
-        var expanding: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer expanding.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .ty = root, .step = .fresh });
-        while (pending.items.len > 0) {
-            const top = &pending.items[pending.items.len - 1];
-            const ty = top.ty;
-            switch (top.step) {
-                .fresh, .close_fresh => {
-                    if (top.step == .fresh) {
-                        if (self.type_descs.contains(ty)) {
-                            _ = pending.pop();
-                            continue;
-                        }
-                        if (try self.leafDesc(ty)) |local| {
-                            try self.type_descs.put(self.allocator, ty, local);
-                            _ = pending.pop();
-                            continue;
-                        }
-                        if (try self.program.layouts.recursiveComponent(ty)) |component| {
-                            if (!self.opened_components.contains(component)) {
-                                try self.opened_components.put(self.allocator, component, {});
-                                const targets = self.program.layouts.componentTargets(component);
-                                for (targets) |target| try self.openRecursiveMember(target);
-                                for (targets) |target| try pending.append(self.allocator, .{ .ty = target, .step = .close_fresh });
-                                continue;
-                            }
-                        }
-                        // A nominal whose override instances mention the
-                        // nominal (a method generic in its receiver) captures
-                        // its own descriptor: it is composed as a recursive
-                        // member, its placeholder standing for it meanwhile.
-                        if (try self.methodsMention(ty)) {
-                            try self.openRecursiveMember(ty);
-                            top.step = .close_fresh;
-                            continue;
-                        }
-                    }
-                    top.step = if (top.step == .fresh) .expanded else .close_expanded;
-                    try expanding.put(self.allocator, ty, {});
-                    const children = try self.descComponents(ty);
-                    defer self.allocator.free(children);
-                    for (children) |child| {
-                        if (self.type_descs.contains(child)) continue;
-                        if (expanding.contains(child)) invariant("a descriptor composition reached a type it is composing outside its layout's boxed slots");
-                        try pending.append(self.allocator, .{ .ty = child, .step = .fresh });
-                    }
-                },
-                .expanded => {
-                    _ = expanding.remove(ty);
-                    const local = try self.composeDesc(ty);
-                    try self.type_descs.put(self.allocator, ty, local);
-                    _ = pending.pop();
-                },
-                .close_expanded => {
-                    _ = expanding.remove(ty);
-                    const desc = try self.composeDesc(ty);
-                    const open = self.open_members.fetchRemove(ty).?.value;
-                    const closed_local = try self.closedLocal(.opaque_ptr);
-                    try self.emitEntry(.{ .dyn = .{ .target = closed_local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_recursive_close = .{
-                        .shell = self.type_descs.get(ty).?,
-                        .desc = desc,
-                        .key = open.key,
-                        .vars = open.vars,
-                    } }), .next = undefined } });
-                    _ = pending.pop();
-                },
-            }
-        }
-        return self.type_descs.get(root).?;
-    }
-
-    /// Whether the nominal `ty`'s overrides are instantiated at types that
-    /// mention `ty`.
-    fn methodsMention(self: *Builder, ty: TypeId) Allocator.Error!bool {
-        const store = &self.program.store;
-        if (store.get(ty) != .nominal) return false;
-        const overrides = try self.program.nominalOverrides(ty);
-        var pending: std.ArrayList(TypeId) = .empty;
-        defer pending.deinit(self.allocator);
-        var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
-        defer seen.deinit(self.allocator);
-        for (overrides) |maybe| switch (maybe orelse continue) {
-            .procedure => |override| {
-                try pending.appendSlice(self.allocator, override.bound);
-                for (override.dicts) |requirement| try pending.appendSlice(self.allocator, &.{ requirement.dispatcher, requirement.callable });
-            },
-            .local => |override| try pending.append(self.allocator, override.interface),
-        };
-        while (pending.pop()) |current| {
-            if (current == ty) return true;
-            if ((try seen.getOrPut(self.allocator, current)).found_existing) continue;
-            switch (store.get(current)) {
-                .primitive, .empty_record, .variable => {},
-                .record => |record| {
-                    for (store.fieldSpan(record.fields)) |field| try pending.append(self.allocator, field.ty);
-                    if (record.ext) |ext| try pending.append(self.allocator, ext);
-                },
-                .tuple => |items| try pending.appendSlice(self.allocator, store.span(items)),
-                .tag_union => |tag_union| {
-                    for (store.tagSpan(tag_union.tags)) |tag| try pending.appendSlice(self.allocator, store.span(tag.payloads));
-                    if (tag_union.ext) |ext| try pending.append(self.allocator, ext);
-                },
-                .list, .box => |child| try pending.append(self.allocator, child),
-                .nominal => |nominal| try pending.appendSlice(self.allocator, store.nominalArgs(nominal)),
-                .function => |function| {
-                    try pending.appendSlice(self.allocator, store.span(function.args));
-                    try pending.append(self.allocator, function.ret);
-                },
-            }
-        }
-        return false;
-    }
-
-    /// Open the placeholder descriptor of the recursive member `ty`, which
-    /// stands for `ty`'s descriptor until `descOf` closes it.
-    fn openRecursiveMember(self: *Builder, ty: TypeId) Allocator.Error!void {
-        const key = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .assign_literal = .{ .target = key, .value = .{ .static_data = .{ .id = try self.program.static_descs.recursionKeySlot(ty) } }, .next = undefined } });
-        const vars = try self.program.layouts.memberVars(ty);
-        const var_descs = try self.allocator.alloc(LocalId, vars.len);
-        defer self.allocator.free(var_descs);
-        for (vars, var_descs) |var_ty, *desc| desc.* = try self.leafDesc(var_ty) orelse invariant("a recursive member's variable has no descriptor in scope");
-        const vars_span = try self.store.addLocalSpan(var_descs);
-        const shell = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .dyn = .{ .target = shell, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_recursive_open = .{ .key = key, .vars = vars_span } }), .next = undefined } });
-        try self.type_descs.put(self.allocator, ty, shell);
-        try self.open_members.put(self.allocator, ty, .{ .key = key, .vars = vars_span });
-    }
-
-    /// The descriptor a composition of `parent` stores for its inline
-    /// component `edge`: the component's own, or the recursion box around it
-    /// in a slot `parent`'s committed layout boxes.
-    fn slotDesc(self: *Builder, parent: TypeId, edge: Layouts.InlineEdge) Allocator.Error!LocalId {
-        const child = self.type_descs.get(edge.child).?;
-        if (try self.program.layouts.boxedEdge(parent, edge)) {
-            if (self.recursive_boxes.get(child)) |existing| return existing;
-            const boxed = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .dyn = .{ .target = boxed, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_recursive_box = .{ .payload = child } }), .next = undefined } });
-            try self.recursive_boxes.put(self.allocator, child, boxed);
-            return boxed;
-        }
-        if (self.open_members.contains(edge.child)) invariant("a descriptor composition stores an open recursive member outside a boxed slot");
-        return child;
-    }
-
-    /// A descriptor needing no component descriptors: a static descriptor,
-    /// or a scope variable's hidden parameter.
-    pub fn leafDesc(self: *Builder, ty: TypeId) Allocator.Error!?LocalId {
-        const store = &self.program.store;
-        if (try self.closed(ty) and !try self.program.composedInBody(ty)) return try self.staticDesc(ty);
-        return switch (store.get(ty)) {
-            .variable => |index| self.var_descs[index],
-            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function => null,
-        };
+        const local = try self.materialize(try self.descWord(root));
+        try self.type_descs.put(self.allocator, root, local);
+        return local;
     }
 
     pub fn staticDesc(self: *Builder, ty: TypeId) Allocator.Error!LocalId {
@@ -1073,199 +1566,587 @@ pub const Builder = struct {
         const local = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
         try self.type_descs.put(self.allocator, ty, local);
-        try self.static_words.put(self.allocator, local, .{ .desc = ty });
+        try self.constant_slots.put(self.allocator, local, slot);
         return local;
     }
 
-    pub fn nameDesc(self: *Builder, name: types.NameId) Allocator.Error!LocalId {
-        if (self.name_locals.get(name)) |existing| return existing;
-        const slot = try self.program.static_descs.nameSlot(name);
-        const local = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
-        try self.name_locals.put(self.allocator, name, local);
-        return local;
+    // -- Positions and plans --
+
+    /// The discriminant of the tag `name` under the tag union `ty`'s
+    /// descriptor (through nominal wrappers), as an index operand.
+    pub fn tagIndex(self: *Builder, ty: TypeId, name: types.NameId) Allocator.Error!LIR.DynIndex {
+        // Only the row extension can change label order. Open payload types
+        // affect storage, not the discriminant; expose its value in LIR.
+        const structural = try self.structuralType(try self.program.rowNodesAsVariables(self.worker_id, ty));
+        const represented = self.program.store.get(structural);
+        if (represented == .tag_union and represented.tag_union.ext == null) {
+            return .{ .immediate = try self.program.static_descs.variantPosition(structural, name) };
+        }
+        return try self.tagIndexIn(try self.descWord(ty), name);
     }
 
-    /// The types whose descriptors compose `ty`'s. Caller frees.
-    pub fn descComponents(self: *Builder, ty: TypeId) Allocator.Error![]TypeId {
-        const store = &self.program.store;
-        var out: std.ArrayList(TypeId) = .empty;
-        errdefer out.deinit(self.allocator);
-        switch (store.get(ty)) {
-            .list => |elem| try out.append(self.allocator, elem),
-            .box => |payload| try out.append(self.allocator, payload),
-            .tuple => |items| try out.appendSlice(self.allocator, store.span(items)),
-            .record => |record| {
-                if (record.ext) |ext| try out.append(self.allocator, ext);
-                const storage = try self.program.layouts.recordStorage(record);
-                defer self.allocator.free(storage);
-                try out.appendSlice(self.allocator, storage);
-            },
-            .tag_union => |tag_union| {
-                if (tag_union.ext) |ext| try out.append(self.allocator, ext);
-                for (store.tagSpan(tag_union.tags)) |tag| try out.appendSlice(self.allocator, store.span(tag.payloads));
-            },
-            .nominal => try out.append(self.allocator, try self.program.converter().backing(ty)),
-            .primitive, .empty_record, .function, .variable => {},
-        }
-        return try out.toOwnedSlice(self.allocator);
+    /// The discriminant of the tag `name` under the tag union the
+    /// descriptor word `desc` describes, as an index operand.
+    pub fn tagIndexIn(self: *Builder, desc: Word, name: types.NameId) Allocator.Error!LIR.DynIndex {
+        return try self.indexOperand(.{ .tag_index = .{ .desc = desc, .name = name } });
     }
 
-    /// Emit the composition of `ty`'s descriptor from its components'.
-    pub fn composeDesc(self: *Builder, ty: TypeId) Allocator.Error!LocalId {
-        const store = &self.program.store;
-        const local = try self.closedLocal(.opaque_ptr);
-        if (self.program.layouts.presenceSlotPayload(ty)) |payload| {
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_presence_slot = .{
-                .missing = try self.nameDesc(try store.internName(@import("layouts.zig").missing_label)),
-                .present = try self.nameDesc(try store.internName(@import("layouts.zig").present_label)),
-                .payload = try self.slotDesc(ty, .{ .child = payload, .slot = .payload }),
-            } }), .next = undefined } });
-            return local;
-        }
-        const op: LIR.DynOp = switch (store.get(ty)) {
-            // A list or box points at its component, so an open recursive
-            // member's placeholder stands in for it directly.
-            .list => |elem| .{ .desc_list = .{ .elem = self.type_descs.get(elem).? } },
-            .box => |payload| .{ .desc_box = .{ .payload = self.type_descs.get(payload).? } },
-            .tuple => |items_span| blk: {
-                const items = try self.allocator.dupe(TypeId, store.span(items_span));
-                defer self.allocator.free(items);
-                const descs = try self.allocator.alloc(LocalId, items.len);
-                defer self.allocator.free(descs);
-                for (items, descs) |item, *desc| desc.* = try self.slotDesc(ty, .{ .child = item, .slot = .field });
-                break :blk .{ .desc_tuple = .{ .elems = try self.store.addLocalSpan(descs) } };
-            },
-            .record => |record| blk: {
-                if (record.declared) |declared| break :blk try self.declaredRecordDesc(ty, record, declared);
-                const fields = try self.allocator.dupe(types.Field, store.fieldSpan(record.fields));
-                defer self.allocator.free(fields);
-                const names = try self.allocator.alloc(LocalId, fields.len);
-                defer self.allocator.free(names);
-                const descs = try self.allocator.alloc(LocalId, fields.len);
-                defer self.allocator.free(descs);
-                for (fields, names, descs) |field, *name, *desc| {
-                    name.* = try self.nameDesc(field.name);
-                    desc.* = try self.slotDesc(ty, .{ .child = try self.program.layouts.fieldStorage(field), .slot = .field });
-                }
-                break :blk .{ .desc_record = .{
-                    .names = try self.store.addLocalSpan(names),
-                    .descs = try self.store.addLocalSpan(descs),
-                    .ext = if (record.ext) |ext| self.type_descs.get(ext).? else null,
-                } };
-            },
-            .tag_union => |tag_union| blk: {
-                const tags = try self.allocator.dupe(types.Tag, store.tagSpan(tag_union.tags));
-                defer self.allocator.free(tags);
-                var names: std.ArrayList(LocalId) = .empty;
-                defer names.deinit(self.allocator);
-                var counts: std.ArrayList(u32) = .empty;
-                defer counts.deinit(self.allocator);
-                var payloads: std.ArrayList(LocalId) = .empty;
-                defer payloads.deinit(self.allocator);
-                for (tags) |tag| {
-                    try names.append(self.allocator, try self.nameDesc(tag.name));
-                    const tag_payloads = try self.allocator.dupe(TypeId, store.span(tag.payloads));
-                    defer self.allocator.free(tag_payloads);
-                    try counts.append(self.allocator, @intCast(tag_payloads.len));
-                    for (tag_payloads) |payload| try payloads.append(self.allocator, try self.slotDesc(ty, .{
-                        .child = payload,
-                        .slot = if (tag_payloads.len == 1) .payload else .field,
-                    }));
-                }
-                break :blk .{ .desc_tag_union = .{
-                    .names = try self.store.addLocalSpan(names.items),
-                    .payload_counts = try self.store.addU32Span(counts.items),
-                    .payloads = try self.store.addLocalSpan(payloads.items),
-                    .ext = if (tag_union.ext) |ext| self.type_descs.get(ext).? else null,
-                } };
-            },
-            .nominal => |nominal| blk: {
-                if (nominal.builtin == .bool) invariant("Bool is never an open type");
-                break :blk .{ .desc_nominal = .{
-                    .backing = try self.slotDesc(ty, .{ .child = try self.program.converter().backing(ty), .slot = .backing }),
-                    .name = try self.nameDesc(nominal.name),
-                    .methods = try self.composedMethods(ty),
-                    .inspect_opaque = nominal.is_opaque,
-                } };
-            },
-            .primitive, .empty_record, .function, .variable => unreachable, // `leafDesc` answers these
+    /// The label-order index of the field `name` of the record `ty`'s
+    /// descriptor (through nominal wrappers), as an index operand.
+    pub fn fieldIndex(self: *Builder, ty: TypeId, name: types.NameId) Allocator.Error!LIR.DynIndex {
+        return try self.indexOperand(.{ .field_index = .{ .desc = try self.descWord(ty), .name = name } });
+    }
+
+    /// The position recipe `recipe` as an index operand: its value where it
+    /// reads no input, otherwise the `u32` local reading its slot of this
+    /// worker's type table.
+    fn indexOperand(self: *Builder, recipe: Tables.Recipe) Allocator.Error!LIR.DynIndex {
+        const id = try self.recipes.intern(recipe);
+        if (try self.readsInputs(id)) return .{ .local = try self.materialize(.{ .recipe = id }) };
+        return switch (try self.foldWord(id)) {
+            .int => |value| .{ .immediate = value },
+            .desc, .scoped_desc, .callable, .table, .node, .zero => invariant("a position recipe's word is not a position"),
         };
-        try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, op), .next = undefined } });
-        return local;
     }
 
-    /// The composition of the padded nominal backing `ty`, in declared order.
-    fn declaredRecordDesc(self: *Builder, ty: TypeId, record: types.Record, declared: types.DeclaredOrder) Allocator.Error!LIR.DynOp {
-        if (record.ext != null) invariant("a padded nominal's record row is closed");
-        const store = &self.program.store;
-        const storage = try self.program.layouts.recordStorage(record);
-        defer self.allocator.free(storage);
-        const slots = store.declaredSlots(declared);
-        const descs = try self.allocator.alloc(LocalId, slots.len);
-        defer self.allocator.free(descs);
-        var names: std.ArrayList(LocalId) = .empty;
-        defer names.deinit(self.allocator);
-        var padding: std.ArrayList(u32) = .empty;
-        defer padding.deinit(self.allocator);
-        for (slots, descs, 0..) |slot, *desc, position| {
-            desc.* = try self.slotDesc(ty, .{ .child = storage[slot], .slot = .field });
-            if (slot < record.fields.len) {
-                try names.append(self.allocator, try self.nameDesc(store.fieldSpan(record.fields)[slot].name));
-            } else {
-                try padding.append(self.allocator, @intCast(position));
-            }
+    /// Write the index operand `index` to the `u32` local `target`.
+    pub fn assignIndex(self: *Builder, target: LocalId, index: LIR.DynIndex) Allocator.Error!void {
+        switch (index) {
+            .immediate => |value| try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = value, .layout_idx = .u32 } }, .next = undefined } }),
+            .local => |local| try self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(local), .next = undefined } }),
         }
-        return .{ .desc_declared_record = .{
-            .names = try self.store.addLocalSpan(names.items),
-            .descs = try self.store.addLocalSpan(descs),
-            .padding = try self.store.addU32Span(padding.items),
+    }
+
+    /// A `u32` local holding the index operand `index`.
+    pub fn indexLocal(self: *Builder, index: LIR.DynIndex) Allocator.Error!LocalId {
+        return switch (index) {
+            .local => |local| local,
+            .immediate => blk: {
+                const local = try self.closedLocal(.u32);
+                try self.assignIndex(local, index);
+                break :blk local;
+            },
+        };
+    }
+
+    /// The local holding the coercion plan from `from`'s descriptor to
+    /// `to`'s (`DynOp.adapt`).
+    pub fn adaptPlan(self: *Builder, from: TypeId, to: TypeId) Allocator.Error!LocalId {
+        return try self.adaptPlanIn(try self.descWord(from), try self.descWord(to));
+    }
+
+    /// The local holding the coercion plan between the descriptor words
+    /// `from` and `to`.
+    pub fn adaptPlanIn(self: *Builder, from: Word, to: Word) Allocator.Error!LocalId {
+        return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .adapt_plan = .{ .from = from, .to = to } }) });
+    }
+
+    /// The local holding the names block of `ty`'s descriptor, which an
+    /// inspection of a value of `ty` reads its labels and tag names from.
+    pub fn namesOf(self: *Builder, ty: TypeId) Allocator.Error!LocalId {
+        return try self.namesIn(try self.descWord(ty));
+    }
+
+    /// The local holding the names block of the type the descriptor word
+    /// `desc` describes.
+    pub fn namesIn(self: *Builder, desc: Word) Allocator.Error!LocalId {
+        return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .names_block = .{ .desc = desc } }) });
+    }
+
+    /// Convert `src`, of type `from`, into `target`, of type `to`, by their
+    /// coercion plan.
+    pub fn emitAdapt(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
+        try self.emitDyn(target, .{ .adapt = .{ .src = src, .plan = try self.adaptPlan(from, to) } });
+    }
+
+    // -- Words --
+
+    /// The counts of this worker's scope inputs.
+    pub fn scopeCounts(self: *const Builder) Tables.InputCounts {
+        return self.layout.scopeCounts();
+    }
+
+    /// Scope input `index` of this worker: in scope order, the descriptors
+    /// of its variables, its dictionaries, then its literal arguments. One
+    /// its creator's scope holds is read through its creator's table.
+    pub fn inputWord(self: *Builder, index: usize) Allocator.Error!Word {
+        return .{ .recipe = switch (self.layout.locate(@intCast(index))) {
+            .input => |input| try self.recipes.intern(.{ .input = input }),
+            .inherited => |inherited| try self.recipes.intern(.{ .inherited = inherited }),
         } };
     }
 
-    /// The `Methods` record of the nominal type `ty`'s overrides, composed
-    /// at runtime from the descriptors of the types each method's scheme
-    /// takes, or null when it has none.
-    pub fn composedMethods(self: *Builder, ty: TypeId) Allocator.Error!?LocalId {
+    /// The input word of dictionary `position` of this worker's scope.
+    pub fn dictInputWord(self: *Builder, position: usize) Allocator.Error!Word {
+        const counts = self.scopeCounts();
+        if (position >= counts.dicts) invariant("a dictionary input names a dictionary its worker does not take");
+        return try self.inputWord(counts.descs + position);
+    }
+
+    /// The input word of literal argument `position` of this worker's scope.
+    pub fn literalInputWord(self: *Builder, position: usize) Allocator.Error!Word {
+        const counts = self.scopeCounts();
+        if (position >= counts.literals) invariant("a literal input names a literal argument its worker does not take");
+        return try self.inputWord(counts.descs + counts.dicts + position);
+    }
+
+    /// The input words of the descriptors of scope variables `start..end`.
+    pub fn descInputWords(self: *Builder, start: usize, end: usize) Allocator.Error![]Word {
+        const words = try self.program.arena.allocator().alloc(Word, end - start);
+        for (words, start..) |*word, index| word.* = try self.inputWord(index);
+        return words;
+    }
+
+    /// Every input word of this worker's table, in input order.
+    pub fn allInputWords(self: *Builder) Allocator.Error![]Word {
+        const words = try self.program.arena.allocator().alloc(Word, self.layout.inputCount());
+        for (words, 0..) |*word, index| word.* = .{ .recipe = try self.recipes.intern(.{ .input = @intCast(index) }) };
+        return words;
+    }
+
+    /// The input words of this worker's dictionaries from `start` on, then
+    /// of its literal arguments from `literal_start` on.
+    pub fn dictLiteralInputWords(self: *Builder, start: usize, literal_start: usize) Allocator.Error![]Word {
+        const counts = self.scopeCounts();
+        const words = try self.program.arena.allocator().alloc(Word, counts.dicts - start + counts.literals - literal_start);
+        for (words[0 .. counts.dicts - start], start..) |*word, position| word.* = try self.dictInputWord(position);
+        for (words[counts.dicts - start ..], literal_start..) |*word, position| word.* = try self.literalInputWord(position);
+        return words;
+    }
+
+    /// The type table of worker `scope`, which is this worker or one of its
+    /// chain of creators: a lambda's creator is `WorkerKey.lambda.outer`.
+    /// Null for a worker without inputs, which has no table.
+    pub fn scopeTableWord(self: *Builder, scope: WorkerId) Allocator.Error!?Word {
+        if (self.program.inputCount(scope) == 0) return null;
+        var levels: u32 = 0;
+        var current = self.worker_id;
+        while (current != scope) : (levels += 1) {
+            switch (self.program.worker(current).key) {
+                .lambda => |key| current = key.outer,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a scope's table is read outside its chain of lambdas"),
+            }
+        }
+        if (self.table_local == null) invariant("a worker without a type table read a scope's table");
+        // One level up is this table's own first input.
+        if (levels == 1) return .{ .recipe = try self.recipes.intern(.{ .input = 0 }) };
+        return .{ .recipe = try self.recipes.intern(.{ .scope_table = levels }) };
+    }
+
+    /// The inputs of a lambda worker `callee`'s table: the table of its
+    /// creator `scope_table` when the callee reads its creator's scope
+    /// through one, then `own`, the inputs its own scope adds.
+    pub fn lambdaInputs(self: *Builder, callee: WorkerId, scope_table: ?Word, own: []const Word) Allocator.Error![]const Word {
+        const inputs_layout = self.program.inputLayout(callee);
+        if (inputs_layout.scope_table != (scope_table != null)) invariant("a lambda's table is given its creator's table exactly when its creator has one");
+        if (inputs_layout.own.total() != own.len) invariant("a lambda's own inputs differ from its scope's");
+        const table = scope_table orelse return own;
+        return try std.mem.concat(self.program.arena.allocator(), Word, &.{ &.{table}, own });
+    }
+
+    /// The inputs of worker `callee`'s table given its whole scope's inputs
+    /// `scope` in scope order: for a lambda, its creator's table at the part
+    /// of `scope` its creator's scope is, then the inputs its own scope
+    /// adds. Its creator's table is composed here, and its creator's own
+    /// creator's before that, which is how a function value restored from
+    /// its stored inputs rebuilds the chain.
+    pub fn scopeInputs(self: *Builder, callee: WorkerId, scope: []const Word) Allocator.Error![]const Word {
+        const arena = self.program.arena.allocator();
+        const counts = self.program.inputLayout(callee).scopeCounts();
+        if (scope.len != counts.total()) invariant("a scope's inputs differ from its worker's");
+        // The callee, then each creator whose scope it reads through a table.
+        var chain: std.ArrayList(WorkerId) = .empty;
+        defer chain.deinit(self.allocator);
+        var current = callee;
+        while (true) {
+            try chain.append(self.allocator, current);
+            if (!self.program.inputLayout(current).scope_table) break;
+            current = self.program.worker(current).key.lambda.outer;
+        }
+        var creator_table: ?Word = null;
+        var index = chain.items.len;
+        while (index > 0) {
+            index -= 1;
+            const worker = chain.items[index];
+            const worker_layout = self.program.inputLayout(worker);
+            // A creator's scope is a part of each scope extending it: its
+            // variables lead, and its dictionaries and literal arguments
+            // trail.
+            const part = worker_layout.scopeCounts();
+            const descs = scope[0..part.descs];
+            const dicts = scope[counts.descs + counts.dicts - part.dicts ..][0..part.dicts];
+            const literals = scope[counts.descs + counts.dicts + counts.literals - part.literals ..];
+            const own = try std.mem.concat(arena, Word, &.{ descs[worker_layout.inherited.descs..], dicts[0..worker_layout.own.dicts], literals[0..worker_layout.own.literals] });
+            const inputs: []const Word = if (worker_layout.scope_table)
+                try self.lambdaInputs(worker, creator_table, own)
+            else if (worker_layout.inherited.total() == 0)
+                own
+            else
+                invariant("a lambda inheriting a scope reads it through no table");
+            if (index == 0) return inputs;
+            creator_table = try self.tableWord(worker, inputs);
+        }
+        unreachable; // the chain holds the callee, which returns
+    }
+
+    /// The word of `ty`'s descriptor: a static descriptor of a closed type
+    /// (unless a body must compose it, `Program.composedInBody`), a scope
+    /// variable's input, or the recipe of a type over the worker's
+    /// variables.
+    pub fn descWord(self: *Builder, written: TypeId) Allocator.Error!Word {
+        // A record or tag union of the signature whose row ends in a row
+        // variable is described as a whole, by its own input.
+        const ty = try self.program.rowNodesAsVariables(self.worker_id, written);
+        if (try self.closed(ty) and !try self.program.composedInBody(ty)) return .{ .static = .{ .desc = ty } };
+        switch (self.program.store.get(ty)) {
+            .variable => |index| {
+                if (index >= self.scopeCounts().descs) invariant("a scope variable's descriptor is not among its worker's inputs");
+                return try self.inputWord(index);
+            },
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function => {},
+        }
+        return .{ .recipe = try self.descRecipe(ty) };
+    }
+
+    /// The descriptor words of `tys`.
+    pub fn descWords(self: *Builder, tys: []const TypeId) Allocator.Error![]Word {
+        const words = try self.program.arena.allocator().alloc(Word, tys.len);
+        for (words, tys) |*word, ty| word.* = try self.descWord(ty);
+        return words;
+    }
+
+    /// The descriptor recipe of `ty`, a type this body composes: with the
+    /// override words of every nominal type its composition reaches, which
+    /// only this body builds. It is reserved before those are built, since
+    /// an override generic in its receiver captures this descriptor.
+    fn descRecipe(self: *Builder, root: TypeId) Allocator.Error!Tables.RecipeId {
+        if (self.desc_recipes.get(root)) |known| return known;
+        const id = try self.recipes.reserve();
+        try self.desc_recipes.put(self.allocator, root, id);
+        var scoped: std.ArrayList(Tables.ScopedOverride) = .empty;
+        defer scoped.deinit(self.allocator);
+        var seen: collections.DenseMapUnmanaged(TypeId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        var pending: std.ArrayList(TypeId) = .empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        while (pending.pop()) |ty| {
+            if ((try seen.getOrPut(self.allocator, ty)).found_existing) continue;
+            // A component with a static descriptor holds its own overrides.
+            if (ty != root and try self.closed(ty) and !try self.program.composedInBody(ty)) continue;
+            if (self.program.store.get(ty) == .nominal) {
+                if (try self.overrideWords(ty)) |methods| try scoped.append(self.allocator, .{ .nominal = ty, .methods = methods });
+            }
+            try self.program.appendDescriptorComponents(ty, &pending, self.allocator);
+        }
+        try self.recipes.set(id, .{ .desc = .{ .ty = root, .scoped = scoped.items } });
+        return id;
+    }
+
+    /// The override callables of the nominal type `ty`
+    /// (`Program.nominalOverrides`) as words of this body, in `Methods`
+    /// order, or null when it has none. A procedure's override is its
+    /// dictionary entry capturing the descriptors of the types its scheme
+    /// takes, the dictionaries of its requirements resolved from those
+    /// types, and literal thunks derived from them (a descriptor records no
+    /// checked edge, design.md "Literal Arguments"); a method declared in a
+    /// function body is its local procedure's function value at the method's
+    /// interface. Each is reserved before its captures are built, since an
+    /// override generic in its receiver captures `ty`'s descriptor.
+    pub fn overrideWords(self: *Builder, ty: TypeId) Allocator.Error!?[3]?Word {
+        if (self.override_words.get(ty)) |known| return known;
         const overrides = try self.program.nominalOverrides(ty);
         if (overrides[0] == null and overrides[1] == null and overrides[2] == null) return null;
-        var callables: [3]LocalId = undefined;
-        for (overrides, &callables) |maybe, *callable| {
-            const override = maybe orelse {
-                callable.* = try self.closedLocal(.opaque_ptr);
-                try self.emitEntry(.{ .assign_literal = .{ .target = callable.*, .value = .{ .static_data = .{ .id = try self.program.static_descs.nullWordSlot() } }, .next = undefined } });
-                continue;
-            };
+        var reserved: [3]?Tables.RecipeId = .{ null, null, null };
+        var words: [3]?Word = .{ null, null, null };
+        for (overrides, &reserved, &words) |maybe, *id, *word| if (maybe != null) {
+            id.* = try self.recipes.reserve();
+            word.* = .{ .recipe = id.*.? };
+        };
+        try self.override_words.put(self.allocator, ty, words);
+        for (overrides, reserved) |maybe, id| {
+            const override = maybe orelse continue;
             switch (override) {
                 .procedure => |procedure| {
-                    // The entry's literal arguments are derived from the
-                    // nominal's types, as its dictionaries are: a descriptor
-                    // records no checked edge (design.md "Literal
-                    // Arguments").
                     const literal_count = self.program.worker(procedure.target).literal_params;
-                    const hidden = try self.allocator.alloc(LocalId, procedure.bound.len + procedure.dicts.len + literal_count);
-                    defer self.allocator.free(hidden);
-                    for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descOf(bound_ty);
-                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *local| local.* = try self.dictionaryFromType(requirement);
-                    for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| {
-                        literal.* = try self.emitIntoEntry(derivedLiteralArg, .{ procedure.target, procedure.bound, @as(u32, @intCast(index)) });
-                    }
-                    callable.* = try self.composeDictionary(procedure.entry, hidden);
+                    const hidden = try self.program.arena.allocator().alloc(Word, procedure.bound.len + procedure.dicts.len + literal_count);
+                    for (procedure.bound, hidden[0..procedure.bound.len]) |bound_ty, *desc| desc.* = try self.descWord(bound_ty);
+                    for (procedure.dicts, hidden[procedure.bound.len..][0..procedure.dicts.len]) |requirement, *dict| dict.* = try self.dictionaryOfTree(.{ .requirement = requirement }, .checked_error);
+                    for (hidden[procedure.bound.len + procedure.dicts.len ..], 0..) |*literal, index| literal.* = try self.derivedLiteralArg(procedure.target, procedure.bound, @intCast(index));
+                    try self.recipes.set(id.?, try self.dictionaryRecipe(procedure.entry, hidden));
                 },
-                // A local procedure's function value is built in the entry
-                // chain, where the descriptor that holds it is composed.
+                // The local procedure's immortal callable is the override.
                 .local => |local| {
                     if (local.module != self.module) invariant("a local-procedure override's descriptor is composed outside its declaring module");
-                    const saved = self.immortal_closures;
-                    self.immortal_closures = true;
-                    defer self.immortal_closures = saved;
-                    callable.* = try self.emitIntoEntry(localProcInstanceValueAt, .{ local.binding, local.interface });
+                    const word = try self.localProcWord(local.binding, local.interface, null, null, &.{}, null);
+                    self.recipes.setSame(id.?, word.recipe);
                 },
             }
         }
-        const methods = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .dyn = .{ .target = methods, .data = try self.store.addStmtRow(LIR.DynOp, .{ .dict_record = .{ .methods = try self.store.addLocalSpan(&callables) } }), .next = undefined } });
-        return methods;
+        return words;
+    }
+
+    /// The immortal callable of `entry` capturing the hidden words
+    /// `captures`, its inputs: an erased callable of the entry capturing
+    /// the entry's type table at those inputs, or nothing for an entry with
+    /// no inputs.
+    pub fn composeDictionary(self: *Builder, entry: WorkerId, captures: []const Word) Allocator.Error!Word {
+        return .{ .recipe = try self.recipes.intern(try self.dictionaryRecipe(entry, captures)) };
+    }
+
+    /// The recipe `composeDictionary` interns.
+    fn dictionaryRecipe(self: *Builder, entry: WorkerId, inputs: []const Word) Allocator.Error!Tables.Recipe {
+        if (std.debug.runtime_safety and self.program.inputCount(entry) != inputs.len) invariant("a dictionary's captures differ from its entry's inputs");
+        if (inputs.len == 0) return .{ .callable = .{ .entry = entry, .captures = &.{} } };
+        const captures = try self.program.arena.allocator().alloc(Word, 1);
+        captures[0] = try self.tableWord(entry, inputs);
+        return .{ .callable = .{ .entry = entry, .captures = captures } };
+    }
+
+    /// The word of `callee`'s type table at the inputs `inputs`.
+    pub fn tableWord(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!Word {
+        if (std.debug.runtime_safety and self.program.inputCount(callee) != inputs.len) invariant("a type table's inputs differ from its worker's");
+        // This worker's table at its own inputs, in order, is the table it
+        // holds, so a call of itself at its own instantiation passes that
+        // table along unchanged (design.md "Tail Return Continuations").
+        if (callee == self.worker_id and self.table_local != null and self.isOwnInputs(inputs)) {
+            return .{ .recipe = try self.recipes.intern(.{ .scope_table = 0 }) };
+        }
+        try self.program.demandBody(callee);
+        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = callee, .inputs = inputs } }) };
+    }
+
+    /// Whether `inputs` are this worker's own table inputs, each read from
+    /// where the worker received it, in the order it received them.
+    fn isOwnInputs(self: *const Builder, inputs: []const Word) bool {
+        if (inputs.len != self.layout.inputCount()) return false;
+        for (inputs, 0..) |word, index| switch (word) {
+            .static => return false,
+            .recipe => |id| switch (self.recipes.get(self.recipes.resolve(id))) {
+                .input => |input| if (input != index) return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return false,
+            },
+        };
+        return true;
+    }
+
+    /// A direct call's arguments: `explicit`, then `callee`'s type table at
+    /// `inputs` when it takes one. Caller frees.
+    pub fn callArgs(self: *Builder, explicit: []const LocalId, callee: WorkerId, inputs: []const Word) Allocator.Error![]LocalId {
+        const table = try self.tableLocal(callee, inputs) orelse return try self.allocator.dupe(LocalId, explicit);
+        return try std.mem.concat(self.allocator, LocalId, &.{ explicit, &.{table} });
+    }
+
+    /// The local holding `callee`'s type table at `inputs`, or null for a
+    /// worker with no inputs, which takes no table.
+    pub fn tableLocal(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!?LocalId {
+        if (inputs.len == 0 and self.program.inputCount(callee) == 0) return null;
+        return try self.materialize(try self.tableWord(callee, inputs));
+    }
+
+    /// The local holding `word`, emitted in the entry chain on first use:
+    /// an input read from where the worker received it; a recipe that
+    /// reads no input, evaluated now and read from static data; any other
+    /// recipe read from its slot of this worker's type table.
+    pub fn materialize(self: *Builder, word: Word) Allocator.Error!LocalId {
+        const named = switch (word) {
+            .static => |static| return try self.staticWordLocal(static),
+            .recipe => |named| named,
+        };
+        const id = self.recipes.resolve(named);
+        if (self.recipe_locals.get(id)) |known| return known;
+        const local = switch (self.recipes.get(id)) {
+            .input => |index| try self.inputLocal(index),
+            // This worker's own table is the hidden argument it holds.
+            .scope_table => |levels| if (levels == 0) self.table_local orelse invariant("a worker without a type table read its own table") else try self.slotLocal(id),
+            .inherited => try self.slotLocal(id),
+            .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => if (try self.readsInputs(id))
+                try self.slotLocal(id)
+            else
+                try self.staticWordLocal(try self.foldWord(id)),
+        };
+        try self.recipe_locals.put(self.allocator, id, local);
+        return local;
+    }
+
+    /// The locals of `words`.
+    pub fn materializeAll(self: *Builder, words: []const Word) Allocator.Error![]LocalId {
+        const locals = try self.allocator.alloc(LocalId, words.len);
+        errdefer self.allocator.free(locals);
+        for (locals, words) |*local, word| local.* = try self.materialize(word);
+        return locals;
+    }
+
+    /// Whether recipe `root` reads one of this worker's inputs: an input,
+    /// or a descriptor of a type over its variables, which their
+    /// descriptors determine.
+    fn readsInputs(self: *Builder, root: Tables.RecipeId) Allocator.Error!bool {
+        if (self.reads_inputs.get(root)) |known| return known;
+        var seen: collections.DenseMapUnmanaged(Tables.RecipeId, void) = .empty;
+        defer seen.deinit(self.allocator);
+        var pending: std.ArrayList(Tables.RecipeId) = .empty;
+        defer pending.deinit(self.allocator);
+        var operands: std.ArrayList(Word) = .empty;
+        defer operands.deinit(self.allocator);
+        try pending.append(self.allocator, root);
+        const found = walk: while (pending.pop()) |named| {
+            const id = self.recipes.resolve(named);
+            if ((try seen.getOrPut(self.allocator, id)).found_existing) continue;
+            if (self.reads_inputs.get(id)) |known| {
+                if (known) break :walk true;
+                continue;
+            }
+            const recipe = self.recipes.get(id);
+            switch (recipe) {
+                .input, .inherited, .scope_table => break :walk true,
+                .desc => |desc| if (!self.program.store.isClosed(desc.ty)) break :walk true,
+                .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            }
+            operands.clearRetainingCapacity();
+            try Tables.appendOperands(self.allocator, &operands, recipe);
+            for (operands.items) |operand| switch (operand) {
+                .recipe => |next| try pending.append(self.allocator, next),
+                .static => {},
+            };
+        } else false;
+        // A recipe that reads no input reaches only recipes that read none.
+        if (!found) {
+            var reached = seen.keyIterator();
+            while (reached.next()) |id| try self.reads_inputs.put(self.allocator, id.*, false);
+        }
+        try self.reads_inputs.put(self.allocator, root, found);
+        return found;
+    }
+
+    /// The word recipe `id`, which reads no input, is: evaluated now.
+    fn foldWord(self: *Builder, id: Tables.RecipeId) Allocator.Error!StaticDescs.CaptureWord {
+        if (self.fold == null) self.fold = Tables.Evaluation.init(self.program, .{ .building = &self.recipes }, &.{}, .{}, null);
+        return try self.fold.?.word(id);
+    }
+
+    /// The local reading recipe `id`'s slot of this worker's type table,
+    /// the slot given it now.
+    fn slotLocal(self: *Builder, id: Tables.RecipeId) Allocator.Error!LocalId {
+        const table = self.table_local orelse invariant("a worker without a type table read an input-dependent recipe");
+        const slot: u32 = @intCast(self.program.inputCount(self.worker_id) + self.slots.items.len);
+        try self.slots.append(self.allocator, id);
+        const local = try self.closedLocal(switch (self.recipes.get(id)) {
+            .callable => try self.erasedLayout(),
+            .desc, .args_desc, .table, .scope_table, .update_plan, .adapt_plan, .names_block => .opaque_ptr,
+            // A descriptor, or a dictionary's or literal argument's callable.
+            .inherited => |index| if (index < self.layout.inherited.descs) .opaque_ptr else try self.erasedLayout(),
+            .tag_index, .field_index => .u32,
+            .input => invariant("an input has no slot of its own"),
+        });
+        try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .table_entry = .{ .table = table, .index = slot } }), .next = undefined } });
+        return local;
+    }
+
+    /// The local holding the static word `word`, read from static data.
+    fn staticWordLocal(self: *Builder, word: StaticDescs.CaptureWord) Allocator.Error!LocalId {
+        switch (word) {
+            .desc => |ty| return try self.staticDesc(ty),
+            .zero => {
+                if (self.zero_local) |known| return known;
+                const local = try self.nullWord();
+                self.zero_local = local;
+                return local;
+            },
+            .scoped_desc, .callable, .table, .node => {},
+            .int => invariant("a position word is read as an operand, not from static data"),
+        }
+        if (self.static_word_locals.get(word)) |known| return known;
+        const local = try self.closedLocal(if (word == .callable) try self.erasedLayout() else .opaque_ptr);
+        const slot = try self.program.static_descs.wordSlot(word);
+        try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
+        try self.constant_slots.put(self.allocator, local, slot);
+        try self.static_word_locals.put(self.allocator, word, local);
+        return local;
+    }
+
+    /// Take this worker's inputs from its type table `table`, its one
+    /// hidden argument (`tables.zig`), each read in the entry chain on first
+    /// use (`inputLocal`).
+    pub fn beginTable(self: *Builder, table: LocalId) Allocator.Error!void {
+        self.table_local = table;
+        self.layout = self.program.inputLayout(self.worker_id);
+    }
+
+    /// The needs list of this worker's tables, once its body is lowered.
+    pub fn finishNeeds(self: *Builder) Allocator.Error!?Tables.Needs {
+        const input_count = self.program.inputCount(self.worker_id);
+        if (input_count == 0) {
+            if (self.slots.items.len != 0) invariant("a worker without inputs read a table slot");
+            if (self.table_demand.count() != 0) invariant("a worker without inputs demanded a table word");
+            return null;
+        }
+        const demand = try self.allocator.alloc(Tables.Demand, self.table_demand.count());
+        defer self.allocator.free(demand);
+        for (demand, self.table_demand.keys(), self.table_demand.values()) |*entry, word, ops| entry.* = .{ .word = word, .ops = ops };
+        std.mem.sort(Tables.Demand, demand, {}, struct {
+            fn lessThan(_: void, a: Tables.Demand, b: Tables.Demand) bool {
+                return a.word < b.word;
+            }
+        }.lessThan);
+        return try self.recipes.needs(self.program.arena.allocator(), self.allocator, input_count, self.slots.items, demand);
+    }
+
+    /// The local holding table input `index`, read from this worker's type
+    /// table in the entry chain (`materialize` reads each once).
+    fn inputLocal(self: *Builder, index: u32) Allocator.Error!LocalId {
+        const table = self.table_local orelse invariant("a worker without a type table read an input");
+        if (index >= self.layout.inputCount()) invariant("an input word names an input its worker does not take");
+        const first_own: u32 = @intFromBool(self.layout.scope_table);
+        // The creator's table, then descriptors, then callables.
+        const local = try self.closedLocal(if (index < first_own + self.layout.own.descs) .opaque_ptr else try self.erasedLayout());
+        try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .table_entry = .{ .table = table, .index = index } }), .next = undefined } });
+        return local;
+    }
+
+    /// The local holding the descriptor of scope variable `index`.
+    pub fn varDesc(self: *Builder, index: usize) Allocator.Error!LocalId {
+        if (index >= self.scopeCounts().descs) invariant("a scope variable's descriptor is not among its worker's inputs");
+        return try self.materialize(try self.inputWord(index));
+    }
+
+    /// The descriptor local of `ty` as the operand of the descriptor-guided
+    /// operation `op`, whose demand on that descriptor is recorded
+    /// (`demandDescriptor`).
+    pub fn opDescOf(self: *Builder, ty: TypeId, op: StaticDescs.DescOp) Allocator.Error!LocalId {
+        const local = try self.descOf(ty);
+        try self.demandDescriptor(try self.descWord(ty), op);
+        return local;
+    }
+
+    /// The descriptor of scope variable `index` as the operand of the
+    /// descriptor-guided operation `op` (`opDescOf`).
+    pub fn opVarDesc(self: *Builder, index: usize, op: StaticDescs.DescOp) Allocator.Error!LocalId {
+        const local = try self.varDesc(index);
+        try self.demandDescriptor(try self.inputWord(index), op);
+        return local;
+    }
+
+    /// Record that this body performs `op` on values the descriptor word
+    /// `word` describes, which this body has materialized (design.md "Type
+    /// Descriptors"): a static word, or a recipe that reads no input, is
+    /// demanded now; an input or a table slot is demanded at each table
+    /// this worker's needs fill.
+    fn demandDescriptor(self: *Builder, word: Word, op: StaticDescs.DescOp) Allocator.Error!void {
+        const id = switch (word) {
+            .static => |static| return try self.program.static_descs.demandWord(static, op),
+            .recipe => |named| self.recipes.resolve(named),
+        };
+        const table_word: u32 = switch (self.recipes.get(id)) {
+            .input => |index| index,
+            .scope_table => invariant("a descriptor demand named a scope table"),
+            .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => if (try self.readsInputs(id)) blk: {
+                const position = std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a demanded descriptor recipe has no slot of its worker's table");
+                break :blk self.program.inputCount(self.worker_id) + @as(u32, @intCast(position));
+            } else return try self.program.static_descs.demandWord(try self.foldWord(id), op),
+        };
+        const entry = try self.table_demand.getOrPut(self.allocator, table_word);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        entry.value_ptr.insert(op);
     }
 
     // -- Body --
@@ -1273,7 +2154,7 @@ pub const Builder = struct {
     pub fn lowerBody(self: *Builder) Allocator.Error!void {
         const worker = self.currentWorker().*;
         const template = switch (worker.key) {
-            .template => |key| self.view.view.checked_procedure_templates.templates.items[@backingInt(key.template)],
+            .template => |key| self.view.view.checked_procedure_templates.templates.items()[@backingInt(key.template)],
             .lambda => |key| return try self.lowerLambdaBody(key.expr),
             .adapter => |key| return try self.lowerAdapterBody(key.from),
             .method_entry => |target| return try self.lowerMethodEntry(target),
@@ -1281,32 +2162,31 @@ pub const Builder = struct {
             .structural_map => |map| return try self.lowerStructuralMap(map),
             .root => return try self.lowerRootWrapper(),
             .static_data => return try self.lowerStaticDataInitializer(),
+            .inline_literal => |key| return try self.lowerInlineLiteralInitializer(key.expr),
             .default => |key| return try self.lowerDefaultBody(key.expr),
             .codec => |piece| return try Codec.lowerPiece(self, piece),
             .crash_dictionary => |kind| return try self.lowerCrashDictionary(kind),
+            .callable_eval_entry => |binding| return try self.lowerCallableEvalEntry(binding),
             .convert => |key| return try self.lowerConvertBody(key.from, key.to),
             .literal_thunk => |key| return try self.lowerLiteralThunkBody(key),
             .root_slot => |key| return try self.lowerRootSlotThunkBody(key),
+            .root_restore => |key| return try self.lowerRootRestoreBody(key),
         };
-        // Signature: explicit parameters, then hidden descriptors,
-        // dictionaries, and literal arguments.
+        // Signature: explicit parameters, then the type table, which holds
+        // the descriptors, dictionaries, and literal arguments.
         var args: std.ArrayList(LocalId) = .empty;
         defer args.deinit(self.allocator);
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
-        self.var_descs = try self.program.arena.allocator().alloc(LocalId, worker.scheme_vars.len);
-        for (self.var_descs) |*slot| slot.* = try self.closedLocal(.opaque_ptr);
+        if (self.program.inputCount(self.worker_id) != 0) {
+            const table = try self.closedLocal(.opaque_ptr);
+            try self.beginTable(table);
+        }
         const params = try self.allocator.alloc(LocalId, worker.params.len);
         defer self.allocator.free(params);
         for (params, worker.params) |*param, param_ty| param.* = try self.localOf(param_ty, .param);
         try args.appendSlice(self.allocator, params);
-        try args.appendSlice(self.allocator, self.var_descs);
-        self.dict_locals = try self.program.arena.allocator().alloc(LocalId, worker.dictionary_params.len);
-        for (self.dict_locals) |*slot| slot.* = try self.closedLocal(try self.erasedLayout());
-        try args.appendSlice(self.allocator, self.dict_locals);
-        self.literal_locals = try self.program.arena.allocator().alloc(LocalId, worker.literal_params);
-        for (self.literal_locals) |*slot| slot.* = try self.closedLocal(try self.erasedLayout());
-        try args.appendSlice(self.allocator, self.literal_locals);
+        if (self.table_local) |table| try args.append(self.allocator, table);
         var ret_layout: layout.Idx = undefined;
         if (try self.closed(worker.ret)) {
             ret_layout = try self.program.layouts.layoutOf(worker.ret);
@@ -1318,18 +2198,19 @@ pub const Builder = struct {
         const body_start = try self.newHole();
         self.hole = body_start;
         switch (template.body) {
-            .checked_body => |body_id| {
-                const body = self.bodies().body(body_id);
-                const root = self.bodies().expr(body.root_expr);
-                switch (root.data) {
-                    .lambda => |lambda| {
+            .checked_body => |root_expr| {
+                switch (self.bodies().exprDataKind(root_expr)) {
+                    .lambda => {
+                        const lambda = self.bodies().exprDataOf(root_expr, .lambda);
                         if (lambda.args.len != params.len) invariant("a template's lambda arity differs from its signature");
-                        for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindIrrefutable(pattern, param, param_ty);
+                        self.locateProc(lambda.body);
+                        for (lambda.args, params, worker.params) |pattern, param, param_ty| try self.bindPattern(pattern, param, param_ty);
                         try self.tasks.append(self.allocator, .ret);
                         // The body's value is built at the function's result
                         // type, which its rows join (design.md "Row Joins").
                         try self.destination_types.put(self.allocator, lambda.body, worker.ret);
                         try self.tail_exprs.put(self.allocator, lambda.body, {});
+                        try self.markResultExprs(lambda.body);
                         try self.tasks.append(self.allocator, .{ .expr = lambda.body });
                     },
                     .hosted_lambda => {
@@ -1344,7 +2225,7 @@ pub const Builder = struct {
                                 const proc = self.store.getProcSpecPtr(worker.proc);
                                 proc.args = try self.store.addLocalSpan(params);
                                 proc.ret_layout = ret_layout;
-                                proc.hosted = .{ .symbol = try self.store.insertString(hosted.symbol), .dispatch_index = dispatch_index };
+                                proc.hosted = .some(.{ .symbol = try self.store.insertString(hosted.symbol), .dispatch_index = dispatch_index });
                                 return;
                             }
                             try self.callGenericExtern(hosted.symbol, dispatch_index, params, worker.params, worker.ret);
@@ -1355,10 +2236,11 @@ pub const Builder = struct {
                             try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = message }, .checked_error = true } });
                         }
                     },
-                    .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .run_low_level => {
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .run_low_level => {
                         if (params.len != 0) invariant("a non-lambda template body has parameters");
+                        self.locateProc(root_expr);
                         try self.tasks.append(self.allocator, .ret);
-                        try self.tasks.append(self.allocator, .{ .expr = body.root_expr });
+                        try self.tasks.append(self.allocator, .{ .own_expr = root_expr });
                     },
                 }
             },
@@ -1377,11 +2259,30 @@ pub const Builder = struct {
                 // whose unit result the evaluator discards.
                 if (params.len != 0) invariant("an entry wrapper has parameters");
                 self.own_root = wrapper.root;
+                self.comptime_root_body = root.kind != .literal_argument and root.literalConversionKind() == null;
                 try self.tasks.append(self.allocator, .ret);
+                const forwards = root.kind == .callable_binding and if (root.pattern.get()) |pattern| blk: {
+                    const id = self.program.callable_eval_by_pattern.get(.{ .module = self.module, .pattern = pattern }) orelse break :blk false;
+                    break :blk self.view.view.callable_eval_templates.templates[@backingInt(id)].forwarded_lookup != .none;
+                } else false;
+                // Unit producers also supply factories for CTFE, and contextual
+                // constants retain factory bodies. A construction whose type
+                // needs its use context has no scheduled evaluator result; its
+                // checked wrapper remains a generic runtime constructor. A whole
+                // runtime program instead promises a completed value for every
+                // requested closed root.
+                const runtime_constructor = root.request_eligibility == .ineligible;
+                if (self.program.moduleUnit() == null and !self.program.input.compile_time and root.payloadFor(.boxy) == .pending and
+                    !runtime_constructor and !forwards)
+                {
+                    invariantFmt("a runtime entry wrapper has no completed Boxy value: module={d} root={d} kind={s} source={any} eligibility={s}", .{
+                        @backingInt(self.module), @backingInt(root.id), @tagName(root.kind), root.source, @tagName(root.request_eligibility),
+                    });
+                }
                 if (root.boxy_value) |stored| {
                     try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = stored.node, .ty = self.currentWorker().ret } });
                 } else switch (root.kind) {
-                    .expect, .repl_expr, .callable_binding, .constant, .hoisted_constant, .numeral_conversion, .quote_conversion, .hoisted_validation => switch (root.payload) {
+                    .expect, .repl_expr, .callable_binding, .constant, .hoisted_constant, .numeral_conversion, .quote_conversion, .interpolation_conversion, .hoisted_validation => switch (root.payloadFor(.boxy)) {
                         // In a module's object, an evaluated root's wrapper
                         // produces the stored value: the object defines it
                         // for the other objects of a link that read the
@@ -1389,12 +2290,9 @@ pub const Builder = struct {
                         .const_node => |node| if (self.program.moduleUnit() != null)
                             try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = self.currentWorker().ret, .root = wrapper.root } })
                         else
-                            try self.tasks.append(self.allocator, .{ .expr = wrapper.body_expr }),
-                        .fn_value => |fn_id| if (self.program.moduleUnit() != null)
-                            try self.restoreFn(.{ .module = self.module }, fn_id, self.currentWorker().ret)
-                        else
-                            try self.tasks.append(self.allocator, .{ .expr = wrapper.body_expr }),
-                        .pending, .unevaluated, .discarded, .expect, .runtime => try self.tasks.append(self.allocator, .{ .expr = wrapper.body_expr }),
+                            try self.tasks.append(self.allocator, .{ .root_body = wrapper.root }),
+                        .fn_value => invariant("a Boxy root view exposed an LSS function"),
+                        .pending, .unevaluated, .discarded, .expect, .runtime => try self.tasks.append(self.allocator, .{ .root_body = wrapper.root }),
                     },
                     // A literal argument's body is the conversion its root
                     // names, called on another module's literal.
@@ -1404,6 +2302,9 @@ pub const Builder = struct {
         }
         try self.run();
 
+        self.tail_calls.loop_params = args.items;
+        self.tail_calls.instance_start = params.len;
+        defer self.tail_calls.loop_params = &.{};
         try self.finishProc(entry, body_start, args.items, ret_layout);
     }
 
@@ -1418,7 +2319,7 @@ pub const Builder = struct {
         const extern_params = try self.allocator.alloc(LocalId, params.len);
         defer self.allocator.free(extern_params);
         for (params, param_types, extern_args, extern_params) |param, param_ty, *arg, *extern_param| {
-            const abi = try self.hostAbiLayout(param_ty);
+            const abi = try self.program.layouts.hostAbiLayout(param_ty);
             extern_param.* = try self.closedLocal(abi);
             if (try self.closed(param_ty)) {
                 arg.* = param;
@@ -1427,14 +2328,14 @@ pub const Builder = struct {
             arg.* = try self.closedLocal(abi);
             try self.emitDyn(arg.*, .{ .copy = .{ .src = param, .desc = try self.descOf(param_ty) } });
         }
-        const ret_abi = try self.hostAbiLayout(ret_ty);
+        const ret_abi = try self.program.layouts.hostAbiLayout(ret_ty);
         const extern_proc = try self.store.addProcSpec(.{
             .name = self.store.freshSyntheticSymbol(),
             .identity = self.program.programLocalIdentity("boxy.hosted_extern", @backingInt(self.worker_id)),
             .emission_unit = .isolated,
             .args = try self.store.addLocalSpan(extern_params),
             .ret_layout = ret_abi,
-            .hosted = .{ .symbol = try self.store.insertString(symbol), .dispatch_index = dispatch_index },
+            .hosted = .some(.{ .symbol = try self.store.insertString(symbol), .dispatch_index = dispatch_index }),
         }, base.SourceLoc.none);
         const result = try self.closedLocal(ret_abi);
         try self.emitLinear(.{ .assign_call = .{ .target = result, .proc = extern_proc, .args = try self.store.addLocalSpan(extern_args), .next = undefined } });
@@ -1448,111 +2349,11 @@ pub const Builder = struct {
         try self.step(.ret);
     }
 
-    /// The layout a hosted declaration's type `root` has at the host: its
-    /// committed layout where it is closed, and where a `Box` holds one of
-    /// the declaration's variables, the opaque box `RocBox(RocUnknown)`
-    /// (design.md "Host ABI"). The worker's own values of such a box are
-    /// dynamic locals, and each crossing copies between the two, so a local
-    /// of the opaque box is never the last owner of its allocation.
-    fn hostAbiLayout(self: *Builder, root: TypeId) Allocator.Error!layout.Idx {
-        const store = &self.program.store;
-        const layouts = &self.program.result.layouts;
-        var done: collections.DenseMapUnmanaged(TypeId, layout.Idx) = .empty;
-        defer done.deinit(self.allocator);
-        const Frame = struct { ty: TypeId, expanded: bool };
-        var stack: std.ArrayList(Frame) = .empty;
-        defer stack.deinit(self.allocator);
-        var children: std.ArrayList(TypeId) = .empty;
-        defer children.deinit(self.allocator);
-        try stack.append(self.allocator, .{ .ty = root, .expanded = false });
-        while (stack.pop()) |frame| {
-            if (done.contains(frame.ty)) continue;
-            if (try self.closed(frame.ty)) {
-                try done.put(self.allocator, frame.ty, try self.program.layouts.layoutOf(frame.ty));
-                continue;
-            }
-            children.clearRetainingCapacity();
-            switch (store.get(frame.ty)) {
-                .box => |payload| if (!try self.closed(payload)) {
-                    try done.put(self.allocator, frame.ty, try layouts.insertBox(.opaque_ptr));
-                    continue;
-                } else try children.append(self.allocator, payload),
-                .nominal => try children.append(self.allocator, try self.program.converter().backing(frame.ty)),
-                .tuple => |items| try children.appendSlice(self.allocator, store.span(items)),
-                .record => |record| {
-                    if (record.ext != null) invariant("a hosted declaration's record row is closed, as checking requires");
-                    const storage = try self.program.layouts.recordStorage(record);
-                    defer self.allocator.free(storage);
-                    try children.appendSlice(self.allocator, storage);
-                },
-                .tag_union => |tag_union| {
-                    if (tag_union.ext != null) invariant("a hosted declaration's tag row is closed, as checking requires");
-                    const tags = try self.allocator.dupe(types.Tag, store.tagSpan(tag_union.tags));
-                    defer self.allocator.free(tags);
-                    for (tags) |tag| {
-                        const payloads = try self.allocator.dupe(TypeId, store.span(tag.payloads));
-                        defer self.allocator.free(payloads);
-                        if (try self.program.layouts.tagPayload(payloads)) |payload| try children.append(self.allocator, payload);
-                    }
-                },
-                .variable => invariant("a hosted declaration's variable appears only inside a Box, as checking requires"),
-                .list => invariant("a hosted declaration's variable inside a List is outside a Box, which checking rejects"),
-                .function, .primitive, .empty_record => unreachable, // closed
-            }
-            if (!frame.expanded) {
-                try stack.append(self.allocator, .{ .ty = frame.ty, .expanded = true });
-                for (children.items) |child| if (!done.contains(child)) try stack.append(self.allocator, .{ .ty = child, .expanded = false });
-                continue;
-            }
-            const child_layouts = try self.allocator.alloc(layout.Idx, children.items.len);
-            defer self.allocator.free(child_layouts);
-            for (children.items, child_layouts) |child, *child_layout| child_layout.* = done.get(child).?;
-            const built: layout.Idx = switch (store.get(frame.ty)) {
-                .box => try layouts.insertBox(child_layouts[0]),
-                .nominal => child_layouts[0],
-                .record => |record| blk: {
-                    const fields = try self.allocator.alloc(layout.StructField, child_layouts.len);
-                    defer self.allocator.free(fields);
-                    const declared = record.declared orelse {
-                        for (fields, child_layouts, 0..) |*field, child_layout, index| field.* = .{ .index = @intCast(index), .layout = child_layout };
-                        break :blk try layouts.putStructFields(fields);
-                    };
-                    for (fields, store.declaredSlots(declared)) |*field, slot| {
-                        field.* = .{ .index = slot, .layout = child_layouts[slot], .is_padding = slot >= record.fields.len };
-                    }
-                    break :blk try layouts.putNominalStructFields(fields);
-                },
-                .tuple => blk: {
-                    const fields = try self.allocator.alloc(layout.StructField, child_layouts.len);
-                    defer self.allocator.free(fields);
-                    for (fields, child_layouts, 0..) |*field, child_layout, index| field.* = .{ .index = @intCast(index), .layout = child_layout };
-                    break :blk try layouts.putStructFields(fields);
-                },
-                .tag_union => |tag_union| blk: {
-                    const tags = try self.allocator.dupe(types.Tag, store.tagSpan(tag_union.tags));
-                    defer self.allocator.free(tags);
-                    const variants = try self.allocator.alloc(layout.Idx, tags.len);
-                    defer self.allocator.free(variants);
-                    var next: usize = 0;
-                    for (tags, variants) |tag, *variant| {
-                        if (tag.payloads.len == 0) {
-                            variant.* = .zst;
-                        } else {
-                            variant.* = child_layouts[next];
-                            next += 1;
-                        }
-                    }
-                    break :blk try layouts.putTagUnion(variants);
-                },
-                .primitive, .empty_record, .list, .function, .variable => unreachable, // only the composite kinds above expand
-            };
-            try done.put(self.allocator, frame.ty, built);
-        }
-        return done.get(root).?;
-    }
-
     /// Whether any local of this procedure lives in the dynamic frame region.
     fn hasDynamicFrame(self: *const Builder) bool {
+        // ARC releases a boxable field it does not take through a frame
+        // temporary of its own.
+        if (self.has_boxable_shape) return true;
         for (self.frame_locals.items) |local| {
             const dyn = self.store.localDyn(local) orelse continue;
             if (dyn.storage == .frame) return true;
@@ -1563,15 +2364,46 @@ pub const Builder = struct {
     /// Link the entry chain to the body and finish the procedure.
     pub fn finishProc(self: *Builder, entry: CFStmtId, body_start: CFStmtId, args: []const LocalId, ret_layout: layout.Idx) Allocator.Error!void {
         const worker = self.currentWorker().*;
+        // A dynamic parameter that a self tail call changes is carried in
+        // frame storage, so the call loops (design.md "Tail Return
+        // Continuations"): the body's local for it becomes a frame local,
+        // which the entry chain copies a fresh parameter into once the
+        // region exists, and which each loop jump writes again.
+        const changed = try self.allocator.alloc(bool, self.tail_calls.loop_params.len);
+        defer self.allocator.free(changed);
+        const carried = try self.tail_calls.changedDynamicParams(self.store, changed);
+        const fresh_args = try self.allocator.dupe(LocalId, if (carried) args else &.{});
+        defer self.allocator.free(fresh_args);
+        const proc_args: []const LocalId = if (carried) fresh_args else args;
+        if (carried) {
+            if (args.ptr != self.tail_calls.loop_params.ptr) invariant("a procedure's loop parameters are not its parameters");
+            for (args, changed, fresh_args) |param, is_changed, *proc_arg| {
+                if (!is_changed) continue;
+                const local = self.store.getLocal(param);
+                const dyn = local.dyn orelse invariant("a carried loop parameter is not dynamic");
+                if (dyn.storage != .param) invariant("a carried loop parameter is not a parameter");
+                proc_arg.* = try self.addLocal(local);
+                self.store.getLocalPtr(param).dyn_storage = .frame;
+            }
+        }
         const has_dynamic_frame = self.hasDynamicFrame();
         // Entry chain, then the dynamic frame region, then the body.
         if (has_dynamic_frame) {
             try self.emitEntry(.{ .dyn = .{ .target = null, .data = try self.store.addStmtRow(LIR.DynOp, .frame_alloc), .next = undefined } });
         }
+        if (carried) {
+            for (args, proc_args, changed) |param, proc_arg, is_changed| {
+                if (!is_changed) continue;
+                try self.emitEntry(.{ .dyn = .{ .target = param, .data = try self.store.addStmtRow(LIR.DynOp, .{ .copy = .{ .src = proc_arg, .desc = self.store.localDyn(param).?.desc } }), .next = undefined } });
+            }
+        }
         // The entry chain's last hole continues into the body: it becomes a
         // copy of the body's first statement.
         const proc_body: CFStmtId = if (entry == self.entry_hole) body_start else blk: {
             try self.store.replaceCFStmt(self.entry_hole, self.store.getCFStmt(body_start), self.store.stmtOrigin(body_start));
+            // A self-tail loop re-enters the body after the entry chain,
+            // whose descriptors every iteration shares.
+            self.tail_calls.loop_entry = self.entry_hole;
             break :blk entry;
         };
 
@@ -1586,16 +2418,24 @@ pub const Builder = struct {
             }
         }.lessThan);
         const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.args = try self.store.addLocalSpan(args);
+        proc.args = try self.store.addLocalSpan(proc_args);
         proc.ret_layout = ret_layout;
-        proc.dyn_result = self.result_local;
+        proc.dyn_result = .of(self.result_local);
         proc.frame_locals = try self.store.addLocalSpan(self.frame_locals.items);
         proc.join_points = try self.store.addJoinPointSpan(self.join_points.items);
-        proc.body = proc_body;
+        proc.body = .some(proc_body);
         proc.shapes = self.store.shapes;
         self.store.shapes = .{};
-        if (has_dynamic_frame) self.tail_calls.self_calls = .replace_frame;
-        proc.tail_calls = try self.tail_calls.finish(self.store);
+        // A self call that passes every dynamic parameter along unchanged
+        // reads no argument from the dynamic frame region, so with its
+        // parameters known it loops even when the procedure has a region.
+        if (has_dynamic_frame and self.tail_calls.loop_params.len == 0) self.tail_calls.self_calls = .replace_frame;
+        var sites = try self.tail_calls.finish(self.store);
+        if (carried) {
+            if (sites) |*loop| loop.params = try self.store.addLocalSpan(args);
+        }
+        self.store.getProcSpecPtr(worker.proc).tail_calls = .of(sites);
+        try self.store.recordBodyChunk(worker.proc, self.body_mark);
     }
 
     /// Crash with a checked runtime error; the value of type `ty` it stands
@@ -1611,47 +2451,42 @@ pub const Builder = struct {
     /// A lambda worker in the uniform erased-callable ABI: its one argument
     /// is the packed argument record, and its captures hold the captured
     /// values followed by the outer worker's descriptors.
-    pub fn lowerLambdaBody(self: *Builder, lambda_expr: CheckedExprId) Allocator.Error!void {
+    pub fn lowerLambdaBody(self: *Builder, lambda_expr: ExprId) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const lambda = switch (self.bodies().expr(lambda_expr).data) {
-            .lambda => |lambda| lambda,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
+        const lambda = switch (self.bodies().exprDataKind(lambda_expr)) {
+            .lambda => self.bodies().exprDataOf(lambda_expr, .lambda),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a lambda worker's expression is not a lambda"),
         };
+        self.locateProc(lambda.body);
+        if (worker.direct) return try self.lowerDirectLambdaBody(lambda);
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
 
-        // Captures: values, then the outer scope's descriptors and
-        // dictionaries.
+        // Captures: values, then the type table, unless the procedure's
+        // calls pass it (`Program.perCall`).
         const capture_ptr = try self.closedLocal(.opaque_ptr);
-        const outer_descs = worker.scheme_vars.len - worker.own_descs;
-        const captured_dicts = worker.capturedDictionaryCount();
-        const captured_literals = worker.capturedLiteralCount();
-        self.var_descs = try self.program.arena.allocator().alloc(LocalId, worker.scheme_vars.len);
-        self.dict_locals = try self.program.arena.allocator().alloc(LocalId, worker.own_dicts + captured_dicts);
-        self.literal_locals = try self.program.arena.allocator().alloc(LocalId, worker.own_literals + captured_literals);
-        const capture_count = worker.capture_types.len + outer_descs + captured_dicts + captured_literals;
+        const per_call = self.program.perCall(self.worker_id);
+        // A procedure whose calls pass its table reads it from its argument
+        // record, before the captured values whose types it describes.
+        const own_record: ?LocalId = if (per_call) try self.ownScopeArgs(worker) else null;
+        const captured_words: usize = if (self.program.inputCount(self.worker_id) != 0 and !per_call) 1 else 0;
+        const capture_count = worker.capture_types.len + captured_words;
         var capture_values: []LocalId = &.{};
         if (!try self.allClosed(worker.capture_types)) {
-            capture_values = try self.dynamicCaptures(worker, capture_ptr);
+            _ = try self.beginReuseArg(.dynamic);
+            capture_values = try self.dynamicCaptures(worker, capture_ptr, captured_words);
         } else if (capture_count != 0) {
-            const capture_layout = try self.captureLayout(worker.capture_types, outer_descs, captured_dicts + captured_literals);
+            const capture_layout = try self.captureLayout(worker.capture_types, captured_words);
+            _ = try self.beginReuseArg(.{ .static = capture_layout });
             // A record of zero-sized captures has no storage to read.
             const record: ?LocalId = if (capture_layout == .zst) null else try self.closedLocal(capture_layout);
-            if (record) |loaded| try self.emitEntry(.{ .assign_low_level = .{
-                .target = loaded,
-                .op = .erased_capture_load,
-                .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
-                .args = try self.store.addLocalSpan(&.{capture_ptr}),
-                .next = undefined,
-            } });
+            if (record) |loaded| try self.emitCaptureLoad(loaded, capture_ptr);
             capture_values = try self.allocator.alloc(LocalId, capture_count);
             for (capture_values, 0..) |*slot, index| {
                 const field_layout = if (index < worker.capture_types.len)
                     try self.program.layouts.layoutOf(worker.capture_types[index])
-                else if (index < worker.capture_types.len + outer_descs)
-                    layout.Idx.opaque_ptr
                 else
-                    try self.erasedLayout();
+                    layout.Idx.opaque_ptr;
                 slot.* = try self.closedLocal(field_layout);
                 if (record) |loaded| {
                     try self.emitEntry(.{ .assign_ref = .{ .target = slot.*, .op = LIR.RefOp.field(loaded, @intCast(index)), .next = undefined } });
@@ -1661,16 +2496,11 @@ pub const Builder = struct {
                 }
             }
         }
-        if (capture_count != 0) {
-            @memcpy(self.var_descs[0..outer_descs], capture_values[worker.capture_types.len..][0..outer_descs]);
-            @memcpy(self.dict_locals[worker.own_dicts..], capture_values[worker.capture_types.len + outer_descs ..][0..captured_dicts]);
-            @memcpy(self.literal_locals[worker.own_literals..], capture_values[worker.capture_types.len + outer_descs + captured_dicts ..][0..captured_literals]);
-        }
+        if (captured_words != 0 and self.table_local == null) try self.beginTable(capture_values[worker.capture_types.len]);
         defer if (capture_count != 0) self.allocator.free(capture_values);
         for (worker.captures, worker.capture_types, 0..) |capture, capture_ty, index| {
-            const binder = self.bodies().pattern_binder_by_pattern[@backingInt(capture.pattern)].get() orelse
-                invariant("a closure capture named a pattern without a binder");
-            if (self.bodies().patternBinder(binder).recursive_value) {
+            const binder = capture.pattern;
+            if (self.bodies().binder(binder).recursive_value) {
                 // A recursive value's slot: the value is read from it on
                 // entry, and the slot stays in scope for the callables this
                 // body builds that capture the binder too.
@@ -1685,10 +2515,10 @@ pub const Builder = struct {
         var args: std.ArrayList(LocalId) = .empty;
         defer args.deinit(self.allocator);
         var record_param: ?LocalId = null;
-        const own_words = worker.own_descs + worker.own_dicts + worker.own_literals;
-        if (own_words != 0) {
-            record_param = try self.ownScopeArgs(worker, outer_descs);
-            try args.append(self.allocator, record_param.?);
+        const own_words: u32 = if (per_call) 1 else 0;
+        if (own_record) |own| {
+            record_param = own;
+            try args.append(self.allocator, own);
         } else if (worker.params.len != 0) {
             record_param = try self.erasedParamLocal(worker.params);
             try args.append(self.allocator, record_param.?);
@@ -1705,23 +2535,77 @@ pub const Builder = struct {
         self.hole = body_start;
         if (lambda.args.len != worker.params.len) invariant("a lambda's arity differs from its type");
         for (lambda.args, worker.params, 0..) |pattern, param_ty, index| {
-            const value = if (own_words != 0) blk: {
-                const local = try self.localOf(param_ty, .view);
-                try self.emitDyn(local, .{ .field_addr = .{ .base = record_param.?, .desc = self.store.localDyn(record_param.?).?.desc, .field_index = @intCast(own_words + index) } });
-                break :blk local;
-            } else try self.erasedParamValue(record_param.?, worker.params, @intCast(index));
-            try self.bindIrrefutable(pattern, value, param_ty);
+            const value = if (own_words != 0)
+                try self.argsRecordField(record_param.?, @intCast(own_words + index), param_ty)
+            else
+                try self.erasedParamValue(record_param.?, worker.params, @intCast(index));
+            try self.bindPattern(pattern, value, param_ty);
         }
         try self.tasks.append(self.allocator, .ret);
         try self.destination_types.put(self.allocator, lambda.body, worker.ret);
         try self.tail_exprs.put(self.allocator, lambda.body, {});
+        try self.markResultExprs(lambda.body);
         try self.tasks.append(self.allocator, .{ .expr = lambda.body });
         try self.run();
-        try args.append(self.allocator, capture_ptr);
+        if (self.reuse_arg == null) _ = try self.beginReuseArg(.none);
+        try self.finishErasedProc(entry, body_start, args.items, ret_layout, capture_ptr);
+    }
+
+    /// The body of a local procedure only direct calls reach
+    /// (`Worker.direct`): an ordinary procedure whose parameters are its
+    /// captured values, then its explicit parameters, then its type table
+    /// when it has inputs.
+    fn lowerDirectLambdaBody(self: *Builder, lambda: @FieldType(bodies_mod.ExprData, "lambda")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        self.entry_hole = try self.newHole();
+        const entry = self.entry_hole;
+        // The table comes first: the parameters' descriptors are read from it.
+        if (self.program.inputCount(self.worker_id) != 0) try self.beginTable(try self.closedLocal(.opaque_ptr));
+        var args: std.ArrayList(LocalId) = .empty;
+        defer args.deinit(self.allocator);
+        for (worker.captures, worker.capture_types) |capture, capture_ty| {
+            const param = try self.localOf(capture_ty, .param);
+            try args.append(self.allocator, param);
+            const binder = capture.pattern;
+            if (self.bodies().binder(binder).recursive_value) {
+                // A recursive value's slot, as `lowerLambdaBody` binds one.
+                try self.recursive_slots.put(self.allocator, binder, param);
+                try self.binders.put(self.allocator, binder, try self.readRecursiveSlot(param, capture_ty));
+            } else {
+                try self.binders.put(self.allocator, binder, param);
+            }
+        }
+        if (lambda.args.len != worker.params.len) invariant("a lambda's arity differs from its type");
+        const params_start = args.items.len;
+        for (worker.params) |param_ty| try args.append(self.allocator, try self.localOf(param_ty, .param));
+        const instance_start = args.items.len;
+        if (self.table_local) |table| try args.append(self.allocator, table);
+        const reuse_kind = worker.key.lambda.reuse;
+        const reuse_param: ?LocalId = if (reuse_kind != .none) try self.beginReuseArg(reuse_kind) else null;
+        if (reuse_param) |param| try args.append(self.allocator, param);
+        var ret_layout: layout.Idx = undefined;
+        if (try self.closed(worker.ret)) {
+            ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        } else {
+            ret_layout = try self.program.result.layouts.dynamicLayout();
+            self.result_local = try self.localOf(worker.ret, .result);
+        }
+
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        for (lambda.args, worker.params, args.items[params_start..instance_start]) |pattern, param_ty, param| try self.bindPattern(pattern, param, param_ty);
+        try self.tasks.append(self.allocator, .ret);
+        try self.destination_types.put(self.allocator, lambda.body, worker.ret);
+        try self.tail_exprs.put(self.allocator, lambda.body, {});
+        try self.markResultExprs(lambda.body);
+        try self.tasks.append(self.allocator, .{ .expr = lambda.body });
+        try self.run();
+
+        self.tail_calls.loop_params = args.items;
+        self.tail_calls.instance_start = instance_start;
+        defer self.tail_calls.loop_params = &.{};
         try self.finishProc(entry, body_start, args.items, ret_layout);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = capture_ptr;
-        proc.abi = .erased_record;
+        if (reuse_param) |param| self.store.getProcSpecPtr(self.currentWorker().proc).erased_reuse_arg = .of(param);
     }
 
     /// An adapter's body (`WorkerKey.adapter`): each argument adapted to the
@@ -1731,23 +2615,18 @@ pub const Builder = struct {
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
         const capture_ptr = try self.closedLocal(.opaque_ptr);
-        const descs = worker.scheme_vars.len;
-        self.var_descs = try self.program.arena.allocator().alloc(LocalId, descs);
-        self.dict_locals = &.{};
-        const capture_layout = try self.captureLayout(worker.capture_types, descs, 0);
+        // Captures: the adapted function value, then the type table.
+        const has_table = self.program.inputCount(self.worker_id) != 0;
+        const capture_layout = try self.captureLayout(worker.capture_types, @intFromBool(has_table));
         const record = try self.closedLocal(capture_layout);
-        try self.emitEntry(.{ .assign_low_level = .{
-            .target = record,
-            .op = .erased_capture_load,
-            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{capture_ptr}),
-            .next = undefined,
-        } });
+        _ = try self.beginReuseArg(.none);
+        try self.emitCaptureLoad(record, capture_ptr);
         const inner = try self.closedLocal(try self.erasedLayout());
         try self.emitEntry(.{ .assign_ref = .{ .target = inner, .op = LIR.RefOp.field(record, 0), .next = undefined } });
-        for (self.var_descs, 0..) |*desc, index| {
-            desc.* = try self.closedLocal(.opaque_ptr);
-            try self.emitEntry(.{ .assign_ref = .{ .target = desc.*, .op = LIR.RefOp.field(record, @intCast(1 + index)), .next = undefined } });
+        if (has_table) {
+            const table = try self.closedLocal(.opaque_ptr);
+            try self.emitEntry(.{ .assign_ref = .{ .target = table, .op = LIR.RefOp.field(record, 1), .next = undefined } });
+            try self.beginTable(table);
         }
         var args: std.ArrayList(LocalId) = .empty;
         defer args.deinit(self.allocator);
@@ -1778,141 +2657,14 @@ pub const Builder = struct {
         try self.pushValue(try self.adaptValue(result, signature.ret, worker.ret));
         try self.tasks.append(self.allocator, .ret);
         try self.run();
-        try args.append(self.allocator, capture_ptr);
-        try self.finishProc(entry, body_start, args.items, ret_layout);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = capture_ptr;
-        proc.abi = .erased_record;
+        try self.finishErasedProc(entry, body_start, args.items, ret_layout, capture_ptr);
     }
 
-    /// Where two types of one value differ: nowhere; only in the tags of
-    /// rows, one widening the other along the coercion's reach (design.md
-    /// "Sealed Result Rows"); in the memory order of a record, one being the
-    /// record a padded nominal lifts it into (design.md "Nominal Record Field
-    /// Order"); or inside the function type the value has.
-    pub const StorageDifference = enum { none, rows, record_order, function };
+    pub const StorageDifference = Program.StorageDifference;
 
-    /// A function value inside data is outside every row widening's reach
-    /// (design.md "Row Coercion Primitive"), so both types of the value store
-    /// such a function's signature alike.
-    const nested_function_storage = "two types of one value store the signature of a function value inside data differently";
-
+    /// Where two types of one value differ (`Program.storageDifference`).
     pub fn storageDifference(self: *Builder, from_root: TypeId, to_root: TypeId) Allocator.Error!StorageDifference {
-        if (from_root == to_root) return .none;
-        const store = &self.program.store;
-        // Where a pair sits: in data, in the signature of the root function
-        // or of a function its signature passes (each adapted by its own
-        // adapter), in data such a signature passes, or in a function type
-        // inside data.
-        const Place = enum { data, root_function, signature_data, nested_function };
-        const Pair = struct { from: TypeId, to: TypeId, place: Place };
-        var pending: std.ArrayList(Pair) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .from = from_root, .to = to_root, .place = .data });
-        var result: StorageDifference = .none;
-        while (pending.pop()) |pair| {
-            if (pair.from == pair.to) continue;
-            const from = store.get(pair.from);
-            const to = store.get(pair.to);
-            if ((from == .variable) != (to == .variable)) {
-                // A value whose type a variable of the body leaves open, flowing
-                // into a tag row or out of one (a `?` return's error into the
-                // function's composed row): the variable's tags are known
-                // only at run time, so the value is re-tagged by name under
-                // the destination's descriptor. Elsewhere a variable has the
-                // one representation every type has.
-                if (pair.place == .data and try self.isTagRow(if (from == .variable) pair.to else pair.from)) {
-                    if (result == .none) result = .rows;
-                }
-                continue;
-            }
-            if (from == .variable) continue;
-            if (std.meta.activeTag(from) != std.meta.activeTag(to)) {
-                // A nominal shares its backing's representation.
-                if (from == .nominal and from.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ .from = try self.program.converter().backing(pair.from), .to = pair.to, .place = pair.place });
-                } else if (to == .nominal and to.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ .from = pair.from, .to = try self.program.converter().backing(pair.to), .place = pair.place });
-                } else if (paddedAgainstEmpty(from, to)) {
-                    switch (pair.place) {
-                        .data => result = .record_order,
-                        .root_function, .signature_data => return .function,
-                        .nested_function => invariant(nested_function_storage),
-                    }
-                }
-                continue;
-            }
-            // The place of a component of a non-function type.
-            const inner: Place = if (pair.place == .root_function) .signature_data else pair.place;
-            switch (from) {
-                .record => |record| {
-                    if (!store.sameRecordOrder(record, to.record)) switch (pair.place) {
-                        .data => result = .record_order,
-                        .root_function, .signature_data => return .function,
-                        .nested_function => invariant(nested_function_storage),
-                    };
-                    for (store.fieldSpan(to.record.fields)) |to_field| {
-                        for (store.fieldSpan(record.fields)) |from_field| {
-                            if (from_field.name != to_field.name) continue;
-                            if (from_field.kind != to_field.kind or from_field.slot_variable != to_field.slot_variable) {
-                                invariant("two types of one value store a record field differently, though a field has one storage at an instantiation");
-                            }
-                            try pending.append(self.allocator, .{ .from = from_field.ty, .to = to_field.ty, .place = inner });
-                        }
-                    }
-                    if (record.ext != null and to.record.ext != null) try pending.append(self.allocator, .{ .from = record.ext.?, .to = to.record.ext.?, .place = inner });
-                },
-                .tuple => |items| for (store.span(items), store.span(to.tuple)) |a, b| try pending.append(self.allocator, .{ .from = a, .to = b, .place = inner }),
-                .tag_union => |tag_union| {
-                    // A row the destination widens holds its tags under
-                    // other discriminants: the value is converted.
-                    if (tag_union.tags.len != to.tag_union.tags.len or (tag_union.ext == null) != (to.tag_union.ext == null)) switch (pair.place) {
-                        .data => if (result == .none) {
-                            result = .rows;
-                        },
-                        .root_function, .signature_data => return .function,
-                        .nested_function => invariant(nested_function_storage),
-                    };
-                    for (store.tagSpan(to.tag_union.tags)) |to_tag| {
-                        for (store.tagSpan(tag_union.tags)) |from_tag| {
-                            if (from_tag.name != to_tag.name or from_tag.payloads.len != to_tag.payloads.len) continue;
-                            for (store.span(from_tag.payloads), store.span(to_tag.payloads)) |a, b| try pending.append(self.allocator, .{ .from = a, .to = b, .place = inner });
-                        }
-                    }
-                    if (tag_union.ext != null and to.tag_union.ext != null) try pending.append(self.allocator, .{ .from = tag_union.ext.?, .to = to.tag_union.ext.?, .place = inner });
-                },
-                .list => |elem| try pending.append(self.allocator, .{ .from = elem, .to = to.list, .place = inner }),
-                .box => |payload| try pending.append(self.allocator, .{ .from = payload, .to = to.box, .place = inner }),
-                .nominal => |nominal| for (store.nominalArgs(nominal), store.nominalArgs(to.nominal)) |a, b| try pending.append(self.allocator, .{ .from = a, .to = b, .place = inner }),
-                .function => |function| {
-                    const place: Place = switch (pair.place) {
-                        .data => if (pair.from == from_root) .root_function else .nested_function,
-                        .root_function => .root_function,
-                        .signature_data, .nested_function => .nested_function,
-                    };
-                    for (store.span(function.args), store.span(to.function.args)) |a, b| try pending.append(self.allocator, .{ .from = a, .to = b, .place = place });
-                    try pending.append(self.allocator, .{ .from = function.ret, .to = to.function.ret, .place = place });
-                },
-                .primitive, .empty_record, .variable => {},
-            }
-        }
-        return result;
-    }
-
-    /// Whether one of two nodes is the backing of a padded nominal of no named
-    /// fields and the other the empty record, which has no storage.
-    fn paddedAgainstEmpty(a: types.Node, b: types.Node) bool {
-        return a == .empty_record and b == .record and b.record.declared != null or
-            b == .empty_record and a == .record and a.record.declared != null;
-    }
-
-    /// Whether `ty` is a tag union, through the backing of a nominal.
-    fn isTagRow(self: *Builder, ty: TypeId) Allocator.Error!bool {
-        return switch (self.program.store.get(ty)) {
-            .tag_union => true,
-            .nominal => |nominal| nominal.has_backing and try self.isTagRow(try self.program.converter().backing(ty)),
-            .primitive, .empty_record, .record, .tuple, .list, .box, .function, .variable => false,
-        };
+        return try self.program.storageDifference(from_root, to_root);
     }
 
     /// The value `value` of type `from` at type `to`, a type of the same
@@ -1942,19 +2694,17 @@ pub const Builder = struct {
             .rows => {
                 if (try self.closed(from) and try self.closed(to)) return try self.convertRows(value, from, to);
                 const target = try self.localOf(to, .frame);
-                try self.emitDyn(target, .{ .adapt = .{ .src = value, .from = try self.descOf(from), .to = try self.descOf(to) } });
-                return target;
-            },
-            // Records hold the difference at any depth, even below a list,
-            // so it is rebuilt by descriptors whatever the types.
-            .record_order => {
-                const target = try self.localOf(to, .frame);
-                try self.emitDyn(target, .{ .adapt = .{ .src = value, .from = try self.descOf(from), .to = try self.descOf(to) } });
+                try self.emitAdapt(target, value, from, to);
                 return target;
             },
             .function => {
                 const adapter = try self.program.adapterWorker(self.worker_id, from, to);
-                return try self.packClosure(adapter, &.{value}, &.{from}, self.var_descs, &.{});
+                const inputs = try self.descInputWords(0, self.program.descCount(adapter));
+                const static_inputs = for (inputs) |word| {
+                    if (word == .recipe and try self.readsInputs(word.recipe)) break false;
+                } else true;
+                if (static_inputs and self.constant_slots.contains(value)) return self.staticClosure(adapter, &.{value}, &.{from}, inputs, false, null);
+                return try self.packClosure(adapter, &.{value}, &.{from}, inputs);
             },
         }
     }
@@ -1969,7 +2719,7 @@ pub const Builder = struct {
     pub fn retagValue(self: *Builder, value: LocalId, from: TypeId, to: TypeId) Allocator.Error!LocalId {
         if (try self.closed(from) and try self.closed(to)) return try self.adaptValue(value, from, to);
         const target = try self.localOf(to, .frame);
-        try self.emitDyn(target, .{ .adapt = .{ .src = value, .from = try self.descOf(from), .to = try self.descOf(to) } });
+        try self.emitAdapt(target, value, from, to);
         return target;
     }
 
@@ -1990,8 +2740,6 @@ pub const Builder = struct {
     pub fn lowerConvertBody(self: *Builder, from: TypeId, to: TypeId) Allocator.Error!void {
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
         const param = try self.localOf(from, .param);
         const ret_layout = try self.program.layouts.layoutOf(to);
         const body_start = try self.newHole();
@@ -2056,13 +2804,7 @@ pub const Builder = struct {
             const values = try self.allocator.alloc(LocalId, payload_types.len);
             defer self.allocator.free(values);
             for (values, payload_types, destination_payloads, 0..) |*slot, payload_ty, destination_ty, index| {
-                const payload = if (committed.tag != .tag_union) blk: {
-                    // A union without storage has only zero-sized payloads.
-                    const payload_local = try self.localOf(payload_ty, .frame);
-                    if (self.store.getLocal(payload_local).layout_idx != .zst) invariant("a storage-free union has a payload with storage");
-                    try self.emitLinear(.{ .assign_struct = .{ .target = payload_local, .fields = LIR.LocalSpan.empty(), .next = undefined } });
-                    break :blk payload_local;
-                } else try self.readTagPayload(value, from, variant, payload_types, index);
+                const payload = try self.readTagPayload(value, from, variant, payload_types, index);
                 slot.* = try self.adaptValue(payload, payload_ty, destination_ty);
             }
             const built = try self.buildTag(to_raw, tag.name, values);
@@ -2072,14 +2814,25 @@ pub const Builder = struct {
         return result;
     }
 
-    /// Dictionary `dictionary` of type `from` adapted to `to`. A dictionary
-    /// is composed in the entry chain and lives as long as the process, so
-    /// its adapter is too.
-    pub fn adaptDictionary(self: *Builder, dictionary: LocalId, from: TypeId, to: TypeId) Allocator.Error!LocalId {
-        const saved = self.immortal_closures;
-        self.immortal_closures = true;
-        defer self.immortal_closures = saved;
-        return try self.adaptValue(dictionary, from, to);
+    /// Dictionary `dictionary` of callable type `from` adapted to `to`: an
+    /// immortal callable of the adapter worker (`WorkerKey.adapter`)
+    /// capturing the dictionary and this worker's descriptors, as an adapted
+    /// function value captures them, where the two types store the
+    /// function's signature differently.
+    pub fn adaptDictionary(self: *Builder, dictionary: Word, from: TypeId, to: TypeId) Allocator.Error!Word {
+        switch (try self.storageDifference(from, to)) {
+            .none => return dictionary,
+            .function => {
+                // The adapter captures the dictionary, then its table.
+                const adapter = try self.program.adapterWorker(self.worker_id, from, to);
+                const descs = try self.descInputWords(0, self.program.descCount(adapter));
+                var captures: [2]Word = .{ dictionary, undefined };
+                const count: usize = if (descs.len == 0) 1 else 2;
+                if (descs.len != 0) captures[1] = try self.tableWord(adapter, descs);
+                return .{ .recipe = try self.recipes.intern(.{ .callable = .{ .entry = adapter, .captures = captures[0..count] } }) };
+            },
+            .rows => invariant("two callable types of a dictionary differ outside the signature of the function it is"),
+        }
     }
 
     /// Read a dynamic capture record at `capture_ptr`: its descriptor word,
@@ -2091,52 +2844,49 @@ pub const Builder = struct {
     /// scope's descriptors and dictionaries, which vary per call, then its
     /// explicit arguments. The leading words are read through a descriptor
     /// of just those words; the whole record's descriptor composes from them.
-    pub fn ownScopeArgs(self: *Builder, worker: lower.Worker, outer_descs: usize) Allocator.Error!LocalId {
-        const own_words = worker.own_descs + worker.own_dicts + worker.own_literals;
-        const word = try self.opaqueWordDesc();
-        const full_desc = try self.closedLocal(.opaque_ptr);
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = full_desc, .storage = .param } });
-        const words = try self.allocator.alloc(LocalId, own_words);
-        defer self.allocator.free(words);
-        @memset(words, word);
-        const prefix_desc = try self.composedArgsDesc(words);
-        for (0..own_words) |index| {
-            const local = try self.closedLocal(if (index < worker.own_descs) .opaque_ptr else try self.erasedLayout());
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = @intCast(index) } }), .next = undefined } });
-            if (index < worker.own_descs) self.var_descs[outer_descs + index] = local else if (index < worker.own_descs + worker.own_dicts) self.dict_locals[index - worker.own_descs] = local else self.literal_locals[index - worker.own_descs - worker.own_dicts] = local;
-        }
-        const elems = try self.allocator.alloc(LocalId, own_words + worker.params.len);
-        defer self.allocator.free(elems);
-        @memset(elems[0..own_words], word);
-        for (elems[own_words..], worker.params) |*elem, param_ty| elem.* = try self.descOf(param_ty);
-        try self.emitEntry(.{ .dyn = .{ .target = full_desc, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_args = .{ .elems = try self.store.addLocalSpan(elems) } }), .next = undefined } });
+    /// The argument record of a procedure whose calls pass its type table
+    /// (`Program.perCall`): the table, which this reads first, then the
+    /// explicit arguments.
+    pub fn ownScopeArgs(self: *Builder, worker: lower.Worker) Allocator.Error!LocalId {
+        // The record is read through its own descriptor, which the table
+        // determines; the table is read through the descriptor of just the
+        // leading word first.
+        const desc_hole = try self.closedLocal(.opaque_ptr);
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc_hole, .storage = .param } });
+        const prefix_desc = try self.argsDesc(1, &.{});
+        const table = try self.closedLocal(.opaque_ptr);
+        try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = .{ .immediate = 0 } } }), .next = undefined } });
+        try self.beginTable(table);
+        const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
+        try self.emitEntry(.{ .assign_ref = .{ .target = desc_hole, .op = LIR.RefOp.local(full_desc), .next = undefined } });
+        const product = try self.productShapeFields(1, worker.params, &.{});
+        self.store.getLocalPtr(record).product = product;
         return record;
     }
 
-    pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId) Allocator.Error![]LocalId {
-        const outer_descs = worker.scheme_vars.len - worker.own_descs;
-        const word_count = outer_descs + worker.capturedDictionaryCount() + worker.capturedLiteralCount();
+    /// The captures of a dynamic capture record: its `word_count` words
+    /// after its own descriptor and capacity, then its values.
+    pub fn dynamicCaptures(self: *Builder, worker: lower.Worker, capture_ptr: LocalId, word_count: usize) Allocator.Error![]LocalId {
         const record_desc = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .assign_low_level = .{
-            .target = record_desc,
-            .op = .erased_capture_load,
-            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{capture_ptr}),
-            .next = undefined,
-        } });
+        try self.emitCaptureLoad(record_desc, capture_ptr);
+        // The record's bytes are in the allocation the reuse argument
+        // holds, so reads of them count as uses of it: a packing that
+        // reuses the allocation while a read is still to come retains it,
+        // and the runtime then packs afresh.
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .view } });
-        try self.emitEntry(.{ .dyn = .{ .target = record, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr } }), .next = undefined } });
+        try self.emitEntry(.{ .dyn = .{ .target = record, .data = try self.store.addStmtRow(LIR.DynOp, .{ .view = .{ .address = capture_ptr, .owner = self.reuse_arg } }), .next = undefined } });
         const values = try self.allocator.alloc(LocalId, worker.capture_types.len + word_count);
         for (0..word_count) |index| {
-            const word = try self.closedLocal(if (index < outer_descs) .opaque_ptr else try self.erasedLayout());
-            try self.emitEntry(.{ .dyn = .{ .target = word, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = @intCast(1 + index) } }), .next = undefined } });
+            const word = try self.closedLocal(.opaque_ptr);
+            try self.emitEntry(.{ .dyn = .{ .target = word, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + index) } } }), .next = undefined } });
             values[worker.capture_types.len + index] = word;
         }
-        // The captured values' types mention only the outer scope.
-        @memcpy(self.var_descs[0..outer_descs], values[worker.capture_types.len..][0..outer_descs]);
+        // The captured values' types are read from the table, so it is read
+        // before them.
+        if (word_count != 0) try self.beginTable(values[worker.capture_types.len]);
         for (worker.capture_types, 0..) |ty, index| {
             const local = try self.localOf(ty, .view);
-            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = @intCast(1 + word_count + index) } }), .next = undefined } });
+            try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = record_desc, .field_index = .{ .immediate = @intCast(capture_record_leading_words + word_count + index) } } }), .next = undefined } });
             values[index] = local;
         }
         return values;
@@ -2164,18 +2914,28 @@ pub const Builder = struct {
             return values;
         }
         const record = try self.closedLocal(record_layout);
-        try self.emitEntry(.{ .assign_low_level = .{
-            .target = record,
-            .op = .erased_capture_load,
-            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{capture_ptr}),
-            .next = undefined,
-        } });
+        try self.emitCaptureLoad(record, capture_ptr);
         for (values, field_layouts, 0..) |*value, field_layout, index| {
             value.* = try self.closedLocal(field_layout);
             try self.emitEntry(.{ .assign_ref = .{ .target = value.*, .op = LIR.RefOp.field(record, @intCast(index)), .next = undefined } });
         }
         return values;
+    }
+
+    /// Read an erased worker's capture bytes at `capture_ptr` into `target`
+    /// at the start of its entry chain. The worker's reuse argument names the
+    /// allocation those bytes live in whenever the caller transferred it, so
+    /// ARC reads the captures out of it as `Box.unbox` reads a payload out of
+    /// its box.
+    pub fn emitCaptureLoad(self: *Builder, target: LocalId, capture_ptr: LocalId) Allocator.Error!void {
+        const owner = self.reuse_arg orelse invariant("an erased worker read its captures before its reuse argument");
+        try self.emitEntry(.{ .assign_low_level = .{
+            .target = target,
+            .op = .erased_capture_load,
+            .rc_effect = try self.store.addRcEffect(LIR.LowLevel.erased_capture_load.rcEffect()),
+            .args = try self.store.addLocalSpan(&.{ capture_ptr, owner }),
+            .next = undefined,
+        } });
     }
 
     /// Begin an erased-ABI worker whose captures are `field_layouts`: entry
@@ -2191,10 +2951,13 @@ pub const Builder = struct {
         ret_layout: layout.Idx,
     };
 
-    pub fn beginErasedWorker(self: *Builder, field_layouts: []const layout.Idx) Allocator.Error!ErasedStart {
+    /// The worker's reuse argument holds an allocation of kind `reuse`
+    /// (`beginReuseArg`).
+    pub fn beginErasedWorker(self: *Builder, field_layouts: []const layout.Idx, reuse: ReuseKind) Allocator.Error!ErasedStart {
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
         const capture_ptr = try self.closedLocal(.opaque_ptr);
+        _ = try self.beginReuseArg(reuse);
         const captures = if (field_layouts.len == 0) try self.allocator.alloc(LocalId, 0) else try self.loadCaptures(capture_ptr, field_layouts);
         return .{
             .entry = entry,
@@ -2218,13 +2981,19 @@ pub const Builder = struct {
         const request = worker.static_data_request.?;
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
         const ret_layout = try self.program.layouts.layoutOf(worker.ret);
         const body_start = try self.newHole();
         self.hole = body_start;
         const owner = self.program.moduleByKey(checked.constModuleId(request.const_locator));
+        self.program.assertConstReadable(owner, request.const_locator);
         try self.tasks.append(self.allocator, .ret);
+        if (rootOfConstRef(owner, request.const_locator)) |root_id| {
+            if (owner.view.compile_time_roots.root(root_id).payloadFor(.boxy) == .pending) {
+                try self.pendingValueRead(owner.index, root_id, worker.ret);
+                try self.run();
+                return try self.finishProc(entry, body_start, &.{}, ret_layout);
+            }
+        }
         const boxy_value = if (rootOfConstRef(owner, request.const_locator)) |root_id| owner.view.compile_time_roots.root(root_id).boxy_value else null;
         if (boxy_value) |stored| try self.tasks.append(self.allocator, .{ .restore = .{ .source = .{ .module = owner.index }, .node = stored.node, .ty = worker.ret } }) else switch (owner.view.const_templates.get(request.const_locator).state) {
             .stored_const => |stored| try self.tasks.append(self.allocator, .{ .restore = .{ .source = .{ .module = owner.index }, .node = request.node orelse stored.node, .ty = worker.ret } }),
@@ -2245,8 +3014,6 @@ pub const Builder = struct {
         const request = worker.root_request.?;
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
         const params = try self.allocator.alloc(LocalId, worker.params.len);
         defer self.allocator.free(params);
         for (params, worker.params) |*param, param_ty| param.* = try self.localOf(param_ty, .param);
@@ -2259,11 +3026,11 @@ pub const Builder = struct {
         // root crashes with the checked runtime error when called.
         const callee: ?Callee = if (request.procedure_template) |template|
             .{ .worker = try self.program.templateRefWorker(template) }
-        else if (request.procedure_binding) |binding| switch (self.view.view.top_level_procedure_bindings.bindings.items[@backingInt(binding)].body) {
+        else if (request.procedure_binding) |binding| switch (self.view.view.top_level_procedure_bindings.bindings.items()[@backingInt(binding)].body) {
             .direct_template => |direct| .{ .worker = try self.program.templateRefWorker(Program.directTemplate(direct.template)) },
             // An exact procedure alias calls what it names.
-            .callable_eval_template => |template| if (self.view.view.callable_eval_templates.templates[@backingInt(template)].forwarded_lookup != null)
-                .{ .alias = try self.aliasCallee(self.module, template) }
+            .callable_eval_template => |template| if (self.view.view.callable_eval_templates.templates[@backingInt(template)].forwarded_lookup != .none)
+                .{ .alias = try self.aliasCallee(self.module, template, .body) }
             else
                 .{ .callable_eval = .{ .module = self.module, .template = template } },
             .checked_error => null,
@@ -2277,17 +3044,17 @@ pub const Builder = struct {
             .worker => |target| {
                 const target_worker = self.program.worker(target).*;
                 const formal = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                const bound = try self.relateVariables(formal, fn_ty, target_worker.scheme_vars.len);
+                const bound = try self.relateWorkerVariables(target, formal, fn_ty);
                 defer self.allocator.free(bound);
-                const hidden = try self.allocator.alloc(LocalId, bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
+                const hidden = try self.allocator.alloc(Word, bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
                 defer self.allocator.free(hidden);
-                for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
+                for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                 try self.derivedLiteralArgs(target, bound, hidden[bound.len + target_worker.dictionary_params.len ..]);
                 if (target_worker.dictionary_params.len != 0) {
                     const span = request.root_evidence orelse invariant("a root whose target takes dictionaries has no root evidence");
                     const owner = self.program.moduleByKey(span.checked_module);
                     if (owner.index != self.module) invariant("a root's evidence was recorded by another module");
-                    const evidence = owner.view.static_dispatch_plans.evidence_refs[span.span.start..][0..span.span.len];
+                    const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
                     const context = self.templateParamContext(target, bound);
                     for (target_worker.dictionary_params, hidden[bound.len..][0..target_worker.dictionary_params.len]) |param_index, *dict| {
                         if (param_index >= evidence.len) invariant("a root's evidence does not cover its target's dictionaries");
@@ -2295,13 +3062,13 @@ pub const Builder = struct {
                     }
                 }
                 for (params) |param| try self.pushValue(param);
-                try self.finishCall(target, hidden, bound, worker.params, try self.program.substitute(self.allocator, target_worker.ret, bound), worker.ret);
+                try self.finishCall(target, hidden, bound, worker.params, try self.program.signatureAt(target, target_worker.ret, bound), worker.ret);
             },
             .alias => |alias| {
                 const evidence: []const static_dispatch.CheckedEvidence = if (request.root_evidence) |span| blk: {
                     const owner = self.program.moduleByKey(span.checked_module);
                     if (owner.index != self.module) invariant("a root's evidence was recorded by another module");
-                    break :blk owner.view.static_dispatch_plans.evidence_refs[span.span.start..][0..span.span.len];
+                    break :blk owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
                 } else &.{};
                 const instance = try self.aliasUseInstance(alias, &.{}, evidence, fn_ty, .literal);
                 defer self.allocator.free(instance.hidden);
@@ -2322,56 +3089,99 @@ pub const Builder = struct {
         try self.finishProc(entry, body_start, params, ret_layout);
     }
 
-    /// A default expression's worker: the expression, in no scope.
-    pub fn lowerDefaultBody(self: *Builder, expr: CheckedExprId) Allocator.Error!void {
+    /// A default expression's worker: the expression, in the scope of its
+    /// own type's variables, whose descriptors are its parameters.
+    pub fn lowerDefaultBody(self: *Builder, expr: ExprId) Allocator.Error!void {
         const worker = self.currentWorker().*;
+        self.locateProc(expr);
         self.entry_hole = try self.newHole();
         const entry = self.entry_hole;
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
-        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const has_table = self.program.inputCount(self.worker_id) != 0;
+        var table_arg: [1]LocalId = undefined;
+        if (has_table) {
+            table_arg[0] = try self.closedLocal(.opaque_ptr);
+            try self.beginTable(table_arg[0]);
+        }
+        var ret_layout: layout.Idx = undefined;
+        if (try self.closed(worker.ret)) {
+            ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        } else {
+            ret_layout = try self.program.result.layouts.dynamicLayout();
+            self.result_local = try self.localOf(worker.ret, .result);
+        }
         const body_start = try self.newHole();
         self.hole = body_start;
         try self.tasks.append(self.allocator, .ret);
-        try self.tasks.append(self.allocator, .{ .expr = expr });
+        try self.tasks.append(self.allocator, .{ .own_expr = expr });
+        try self.run();
+        try self.finishProc(entry, body_start, if (has_table) &table_arg else &.{}, ret_layout);
+    }
+
+    /// A value-form expression's initializer body (`WorkerKey.inline_literal`):
+    /// the expression's own value, built from its literals.
+    pub fn lowerInlineLiteralInitializer(self: *Builder, expr: ExprId) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        self.locateProc(expr);
+        self.entry_hole = try self.newHole();
+        const entry = self.entry_hole;
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        // The reader may construct this value at a wider row than its
+        // checked expression. Freeze that representation, not the narrower
+        // value the initializer would build without the reader's destination.
+        if (self.bodies().rowCoercion(expr) != null) {
+            try self.coerced_destinations.put(self.allocator, expr, worker.ret);
+        } else {
+            try self.destination_types.put(self.allocator, expr, worker.ret);
+        }
+        try self.tasks.append(self.allocator, .ret);
+        try self.tasks.append(self.allocator, .{ .own_expr = expr });
         try self.run();
         try self.finishProc(entry, body_start, &.{}, ret_layout);
     }
 
-    /// The value of the `??` default `default`: its declaring module's
-    /// default expression, evaluated now.
-    pub fn defaultValue(self: *Builder, default: checked.CheckedFieldDefault) Allocator.Error!LocalId {
-        const origin_module = default.origin() orelse invariant("a field default has no declaring module");
-        const module_index = self.program.by_identity.get(self.view.nameStore().moduleIdentityBytes(origin_module).*) orelse
-            invariant("a field default's declaring module is not in this lowering");
-        const expr = self.program.module(module_index).bodies().defaultExpr(default.expr_node) orelse
-            invariant("a field default's expression was not archived");
-        const worker = try self.program.defaultWorker(module_index, expr);
-        const target = try self.localOf(self.program.worker(worker).ret, .frame);
-        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker).proc, .args = LIR.LocalSpan.empty(), .next = undefined } });
-        return target;
+    /// The value of the `??` default `default` for a field of type
+    /// `field_ty`: its declaring module's default expression, evaluated now
+    /// at the instantiation the field's type gives its variables.
+    pub fn defaultValue(self: *Builder, default: checked.CheckedFieldDefault, field_ty: TypeId) Allocator.Error!LocalId {
+        return self.fieldDefaultValue(try self.program.modules.fieldDefault(self.module, default), field_ty);
+    }
+
+    /// Materialize a default whose declaring module is already program-owned.
+    pub fn fieldDefaultValue(self: *Builder, default: types.FieldDefault, field_ty: TypeId) Allocator.Error!LocalId {
+        const worker_id = try self.program.defaultWorker(default.module, try self.program.defaultAt(default.module, default.ordinal));
+        const worker = self.program.worker(worker_id).*;
+        const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = field_ty, .effectful = false } });
+        const bound = try self.boundTypesAt(worker_id, &.{}, fn_ty);
+        defer self.allocator.free(bound);
+        const args = try self.callArgs(&.{}, worker_id, try self.descWords(bound));
+        defer self.allocator.free(args);
+        const ret = try self.program.signatureAt(worker_id, worker.ret, bound);
+        const target = try self.localOf(ret, .frame);
+        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = worker.proc, .args = try self.store.addLocalSpan(args), .next = undefined } });
+        return try self.adaptValue(target, ret, field_ty);
     }
 
     pub fn lowerMethodEntry(self: *Builder, target: WorkerId) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const target_worker = self.program.worker(target).*;
-        const field_layouts = try self.allocator.alloc(layout.Idx, target_worker.scheme_vars.len + target_worker.dictionary_params.len + target_worker.literal_params);
-        defer self.allocator.free(field_layouts);
-        for (field_layouts, 0..) |*field_layout, index| {
-            field_layout.* = if (index < target_worker.scheme_vars.len) .opaque_ptr else try self.erasedLayout();
-        }
-        var start = try self.beginErasedWorker(field_layouts);
+        // The entry captures its type table, whose inputs are the target's:
+        // its descriptors, then its dictionaries, then its literal
+        // arguments.
+        const has_table = self.program.inputCount(self.worker_id) != 0;
+        var start = try self.beginErasedWorker(if (has_table) &.{.opaque_ptr} else &.{}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = try self.program.arena.allocator().dupe(LocalId, start.captures[0..target_worker.scheme_vars.len]);
-        try self.runErasedBody(&start, worker.params, worker.ret, .{ .call = .{ .target = target, .hidden = start.captures } });
+        if (has_table) try self.beginTable(start.captures[0]);
+        const inputs = try self.allInputWords();
+        try self.runErasedBody(&start, worker.params, worker.ret, .{ .call = .{ .target = target, .inputs = inputs } });
     }
 
     /// A structural method over the one descriptor its dictionary captures.
     pub fn lowerStructuralMethod(self: *Builder, method: lower.StructuralMethod) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        var start = try self.beginErasedWorker(&.{.opaque_ptr});
+        var start = try self.beginErasedWorker(&.{.opaque_ptr}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = try self.program.arena.allocator().dupe(LocalId, start.captures);
+        try self.beginTable(start.captures[0]);
         try self.runErasedBody(&start, worker.params, worker.ret, .{ .structural = method });
     }
 
@@ -2382,12 +3192,9 @@ pub const Builder = struct {
     /// payloads unchanged.
     pub fn lowerStructuralMap(self: *Builder, map: lower.StructuralMap) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const field_layouts = try self.allocator.alloc(layout.Idx, worker.structural_descs);
-        defer self.allocator.free(field_layouts);
-        @memset(field_layouts, .opaque_ptr);
-        var start = try self.beginErasedWorker(field_layouts);
+        var start = try self.beginErasedWorker(&.{.opaque_ptr}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = try self.program.arena.allocator().dupe(LocalId, start.captures);
+        try self.beginTable(start.captures[0]);
         try self.runErasedBody(&start, worker.params, worker.ret, .{ .structural_map = map });
     }
 
@@ -2396,13 +3203,11 @@ pub const Builder = struct {
     /// worker's result of type `output_ty`.
     fn structuralMapBranches(self: *Builder, map: lower.StructuralMap, input: LocalId, transform: LocalId, input_ty: TypeId, output_ty: TypeId) Allocator.Error!void {
         const store = &self.program.store;
-        const input_desc = self.var_descs[0];
-        const output_desc = self.var_descs[1];
-        const name = try self.nameDesc(map.name);
+        const input_desc = try self.varDesc(0);
+        const output_desc = try self.varDesc(1);
         const discriminant = try self.closedLocal(.u32);
         try self.emitDyn(discriminant, .{ .tag_discriminant = .{ .base = input, .desc = input_desc } });
-        const selected = try self.closedLocal(.u32);
-        try self.emitDyn(selected, .{ .tag_discriminant_of = .{ .desc = input_desc, .name = name } });
+        const selected = try self.indexLocal(try self.tagIndexIn(try self.inputWord(0), map.name));
         const is_selected = try self.closedLocal(.bool);
         try self.emitLowLevel(is_selected, .num_is_eq, &.{ discriminant, selected });
         const holes = try self.emitBoolSwitch(is_selected);
@@ -2415,7 +3220,7 @@ pub const Builder = struct {
             const view = try self.localOf(payload_ty, .view);
             try self.emitDyn(view, .{ .tag_payload_addr = .{ .base = input, .desc = input_desc, .payload_index = @intCast(index) } });
             const copy = try self.localOf(payload_ty, .frame);
-            try self.emitDyn(copy, .{ .copy = .{ .src = view, .desc = self.var_descs[2 + index] } });
+            try self.emitDyn(copy, .{ .copy = .{ .src = view, .desc = try self.varDesc(2 + index) } });
             payload.* = copy;
         }
         const transform_ty = try store.intern(.{ .function = .{
@@ -2425,13 +3230,13 @@ pub const Builder = struct {
         } });
         payloads[map.payload_index] = try self.emitErasedCall(transform, transform_ty, &.{payloads[map.payload_index]}, try store.variable(2 + map.arity));
         const mapped = try self.localOf(output_ty, .frame);
-        try self.emitDyn(mapped, .{ .tag = .{ .desc = output_desc, .name = name, .payloads = try self.store.addLocalSpan(payloads) } });
+        try self.emitDyn(mapped, .{ .tag = .{ .desc = output_desc, .discriminant = try self.tagIndexIn(try self.inputWord(1), map.name), .payloads = try self.store.addLocalSpan(payloads) } });
         try self.pushValue(mapped);
         try self.step(.ret);
 
         self.hole = holes.otherwise;
         const unchanged = try self.localOf(output_ty, .frame);
-        try self.emitDyn(unchanged, .{ .adapt = .{ .src = input, .from = try self.descOf(input_ty), .to = output_desc } });
+        try self.emitDyn(unchanged, .{ .adapt = .{ .src = input, .plan = try self.adaptPlanIn(try self.descWord(input_ty), try self.inputWord(1)) } });
         try self.pushValue(unchanged);
         try self.step(.ret);
     }
@@ -2439,17 +3244,12 @@ pub const Builder = struct {
     /// A crashing dictionary method: it crashes as the dispatch it stands
     /// for would.
     pub fn lowerCrashDictionary(self: *Builder, kind: lower.CrashDictionary) Allocator.Error!void {
-        const worker = self.currentWorker().*;
-        const start = try self.beginErasedWorker(&.{});
+        const start = try self.beginErasedWorker(&.{}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = &.{};
         const body_start = try self.newHole();
         self.hole = body_start;
         try self.emitDispatchCrash(kind);
-        try self.finishProc(start.entry, body_start, &.{start.capture_ptr}, .zst);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = start.capture_ptr;
-        proc.abi = .erased_record;
+        try self.finishErasedProc(start.entry, body_start, &.{}, .zst, start.capture_ptr);
     }
 
     /// The crash of a dispatch that cannot run: a rejected one is checked-
@@ -2468,13 +3268,24 @@ pub const Builder = struct {
     }
 
     pub const ErasedBody = union(enum) {
-        call: struct { target: WorkerId, hidden: []const LocalId },
+        call: struct { target: WorkerId, inputs: []const Word },
         structural: lower.StructuralMethod,
         structural_map: lower.StructuralMap,
+        /// A call of the function value of a computed callable binding.
+        callable_eval: lower.CallableEvalBinding,
     };
 
-    pub fn runErasedBody(self: *Builder, start: *ErasedStart, params: []const TypeId, ret: TypeId, body: ErasedBody) Allocator.Error!void {
+    /// The erased entry of a method bound to a computed callable: it
+    /// restores the binding's function value and calls it with its
+    /// arguments (`WorkerKey.callable_eval_entry`).
+    pub fn lowerCallableEvalEntry(self: *Builder, binding: lower.CallableEvalBinding) Allocator.Error!void {
         const worker = self.currentWorker().*;
+        var start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        try self.runErasedBody(&start, worker.params, worker.ret, .{ .callable_eval = binding });
+    }
+
+    pub fn runErasedBody(self: *Builder, start: *ErasedStart, params: []const TypeId, ret: TypeId, body: ErasedBody) Allocator.Error!void {
         var args: std.ArrayList(LocalId) = .empty;
         defer args.deinit(self.allocator);
         var record: ?LocalId = null;
@@ -2496,7 +3307,7 @@ pub const Builder = struct {
         for (values, 0..) |*value, index| value.* = try self.erasedParamValue(record.?, params, @intCast(index));
         const result: ?LocalId = switch (body) {
             .call => |call| blk: {
-                const all = try std.mem.concat(self.allocator, LocalId, &.{ values, call.hidden });
+                const all = try self.callArgs(values, call.target, call.inputs);
                 defer self.allocator.free(all);
                 const target = try self.localOf(ret, .frame);
                 try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(call.target).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
@@ -2505,11 +3316,16 @@ pub const Builder = struct {
             .structural => |method| blk: {
                 const target = try self.localOf(ret, .frame);
                 switch (method) {
-                    .is_eq => try self.emitDyn(target, .{ .eq = .{ .lhs = values[0], .rhs = values[1], .desc = self.var_descs[0] } }),
-                    .to_hash => try self.emitDyn(target, .{ .hash = .{ .hasher = values[1], .value = values[0], .desc = self.var_descs[0] } }),
-                    .to_inspect => try self.emitDyn(target, .{ .inspect = .{ .value = values[0], .desc = self.var_descs[0] } }),
+                    .is_eq => try self.emitDyn(target, .{ .eq = .{ .lhs = values[0], .rhs = values[1], .desc = try self.opVarDesc(0, .eq) } }),
+                    .to_hash => try self.emitDyn(target, .{ .hash = .{ .hasher = values[1], .value = values[0], .desc = try self.opVarDesc(0, .hash) } }),
+                    .to_inspect => try self.emitDyn(target, .{ .inspect = .{ .value = values[0], .desc = try self.opVarDesc(0, .inspect), .names = try self.namesIn(try self.inputWord(0)) } }),
                 }
                 break :blk target;
+            },
+            .callable_eval => |binding| blk: {
+                const fn_ty = try self.program.store.intern(.{ .function = .{ .args = params, .ret = ret, .effectful = false } });
+                const value = try self.callableEvalValueAt(binding, fn_ty);
+                break :blk try self.emitErasedCall(value, fn_ty, values, ret);
             },
             .structural_map => |map| blk: {
                 try self.structuralMapBranches(map, values[0], values[1], params[0], ret);
@@ -2520,28 +3336,19 @@ pub const Builder = struct {
             try self.pushValue(value);
             try self.step(.ret);
         }
-        try args.append(self.allocator, start.capture_ptr);
-        try self.finishProc(start.entry, body_start, args.items, ret_layout);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = start.capture_ptr;
-        proc.abi = .erased_record;
+        try self.finishErasedProc(start.entry, body_start, args.items, ret_layout, start.capture_ptr);
     }
 
-    /// The closed layout of a lambda's capture record: the captured values,
-    /// then one descriptor pointer per scope variable, in that order of
-    /// checked field indices.
-    pub fn captureLayout(self: *Builder, capture_types: []const TypeId, descriptor_count: usize, dictionary_count: usize) Allocator.Error!layout.Idx {
-        const fields = try self.allocator.alloc(layout.StructField, capture_types.len + descriptor_count + dictionary_count);
+    /// The closed layout of an erased worker's capture record: the captured
+    /// values, then `word_count` pointer-sized words (its type table), in
+    /// that order of checked field indices.
+    pub fn captureLayout(self: *Builder, capture_types: []const TypeId, word_count: usize) Allocator.Error!layout.Idx {
+        const fields = try self.allocator.alloc(layout.StructField, capture_types.len + word_count);
         defer self.allocator.free(fields);
         for (fields, 0..) |*field, index| {
             field.* = .{
                 .index = @intCast(index),
-                .layout = if (index < capture_types.len)
-                    try self.program.layouts.layoutOf(capture_types[index])
-                else if (index < capture_types.len + descriptor_count)
-                    .opaque_ptr
-                else
-                    try self.erasedLayout(),
+                .layout = if (index < capture_types.len) try self.program.layouts.layoutOf(capture_types[index]) else .opaque_ptr,
             };
         }
         return try self.program.result.layouts.putStructFields(fields);
@@ -2563,12 +3370,13 @@ pub const Builder = struct {
     }
 
     /// The packed erased-call argument record of `params`: a declared-order
-    /// struct when every parameter type is closed, a dynamic record composed
-    /// with `desc_args` otherwise.
+    /// struct when every parameter type is closed, a dynamic record read
+    /// through its argument record descriptor (`argsDesc`) otherwise.
     pub fn argsRecordLocal(self: *Builder, params: []const TypeId, storage: LIR.DynStorage) Allocator.Error!LocalId {
         if (try self.allClosed(params)) return self.closedLocal(try self.argsRecordLayout(params));
         const desc = try self.argsRecordDesc(params);
-        return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage } });
+        const product = try self.productShapeFields(0, params, &.{});
+        return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage }, .product = product });
     }
 
     pub fn allClosed(self: *Builder, tys: []const TypeId) Allocator.Error!bool {
@@ -2586,36 +3394,22 @@ pub const Builder = struct {
     }
 
     pub fn argsRecordDesc(self: *Builder, params: []const TypeId) Allocator.Error!LocalId {
-        const descs = try self.allocator.alloc(LocalId, params.len);
-        defer self.allocator.free(descs);
-        for (descs, params) |*desc, param| desc.* = try self.descOf(param);
-        return self.composedArgsDesc(descs);
+        return try self.argsDesc(0, try self.descWords(params));
     }
 
-    /// Reuse an exact argument-layout computation in this worker's entry.
-    fn composedArgsDesc(self: *Builder, descs: []const LocalId) Allocator.Error!LocalId {
-        // Only completed descriptor graphs are immutable. A composition
-        // emitted while a recursive member is open is not shared across its
-        // close, which can change the layout it describes.
-        const finalized = self.open_members.count() == 0;
-        if (finalized) if (self.args_descs.get(.{ .descs = descs })) |existing| return existing;
-        const local = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .desc_args = .{ .elems = try self.store.addLocalSpan(descs) } }), .next = undefined } });
-        if (finalized) {
-            const key = try self.allocator.dupe(LocalId, descs);
-            errdefer self.allocator.free(key);
-            try self.args_descs.put(self.allocator, .{ .descs = key }, local);
-        }
-        return local;
+    /// The local holding the descriptor of an erased call's packed argument
+    /// record: `leading` pointer-sized words, then values of the types
+    /// whose descriptors `elems` are (`Tables.Recipe.args_desc`).
+    fn argsDesc(self: *Builder, leading: u32, elems: []const Word) Allocator.Error!LocalId {
+        return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .args_desc = .{ .leading = leading, .elems = elems } }) });
     }
 
-    /// Argument `index` of an argument record, as a borrowed read.
+    /// Copy argument `index` into independent storage. The ABI transfers the
+    /// contents, not ownership of the caller's argument buffer. ARC decides
+    /// whether this complete field moves, is retained, or remains borrowed.
     pub fn argsRecordField(self: *Builder, record: LocalId, index: u32, param_ty: TypeId) Allocator.Error!LocalId {
-        if (self.store.localDyn(record)) |dyn| {
-            const local = try self.localOf(param_ty, .view);
-            try self.emitDyn(local, .{ .field_addr = .{ .base = record, .desc = dyn.desc, .field_index = index } });
-            return local;
-        }
+        if (self.store.localDyn(record) != null and self.store.getLocal(record).product == .none)
+            invariant("a complete dynamic argument record omitted its product ownership shape");
         const local = try self.localOf(param_ty, .frame);
         if (self.store.getLocal(record).layout_idx == .zst) {
             // A record of zero-sized arguments has no storage to read.
@@ -2629,6 +3423,7 @@ pub const Builder = struct {
     pub fn run(self: *Builder) Allocator.Error!void {
         while (self.tasks.pop()) |task| try self.step(task);
         if (self.values.items.len != 0) invariant("body lowering left values on its value stack");
+        if (self.static_parts.items.len != 0) invariant("body lowering left static data slots on its parts stack");
     }
 
     pub fn push(self: *Builder, task: Task) Allocator.Error!void {
@@ -2649,11 +3444,47 @@ pub const Builder = struct {
             // lowered, and an expression there stands for a value no
             // execution produces.
             .expr => |expr| if (self.hole == null) {
-                const checked_ty = self.bodies().expr(expr).ty;
-                try self.pushValue(if (try self.program.converter().hasError(self.module, checked_ty)) try self.closedLocal(.zst) else try self.localOf(try self.exprType(expr), .frame));
+                const checked_ty = self.bodies().valueType(expr);
+                try self.pushValue(if (try self.program.hasError(self.module, checked_ty)) try self.closedLocal(.zst) else try self.localOf(try self.valueType(expr), .frame));
             } else try self.stepExpr(expr),
+            .own_expr => |expr| if (self.hole == null) {
+                const checked_ty = self.bodies().exprType(expr);
+                try self.pushValue(if (try self.program.hasError(self.module, checked_ty)) try self.closedLocal(.zst) else try self.localOf(try self.exprType(expr), .frame));
+            } else try self.stepOwnExpr(expr),
+            .root_body => |root| try self.lowerRootBody(root),
+            .root_pattern_match => |root| try self.rootPatternMatch(root),
+            .literal_pattern_guard => |pattern| if (self.hole == null) {
+                const checked_ty = self.bodies().literalPatternGuard(pattern).?.equality_ty;
+                try self.pushValue(if (try self.program.hasError(self.module, checked_ty)) try self.closedLocal(.zst) else try self.localOf(try self.convert(checked_ty), .frame));
+            } else {
+                try self.push(.{ .restore_region = self.region });
+                try self.lowerLiteralPatternGuard(pattern);
+            },
+            .literal_pattern_value => |pattern| if (self.hole == null) {
+                try self.pushValue(try self.literalPatternDeadValue(pattern));
+            } else {
+                try self.pushValue(self.binders.get(pattern) orelse invariant("a custom literal pattern's guard read a value the pattern never bound"));
+            },
+            .literal_pattern_conversion => |pattern| if (self.hole == null) {
+                try self.pushValue(try self.literalPatternDeadValue(pattern));
+            } else {
+                try self.push(.{ .restore_region = self.region });
+                self.region = self.nodeRegion(@backingInt(pattern));
+                const conversion = self.bodies().literalConversion(@backingInt(pattern));
+                switch (conversion.literal) {
+                    .numeral => |literal| try self.lowerNumeral(.{ .pattern = pattern }, literal, conversion.plan, conversion.conversion_root),
+                    .quote => |text| try self.lowerQuote(.{ .pattern = pattern }, text, conversion.plan, conversion.conversion_root),
+                }
+            },
             .stmt => |stmt| if (self.hole != null) try self.stepStmt(stmt),
-            .bind => |bind| try self.bindIrrefutable(bind.pattern, self.popValue(), bind.ty),
+            .bind => |bind| {
+                const value = self.popValue();
+                // A destructure that can miss has the checked site of the
+                // pending diagnostic checking left it.
+                const failure = if (self.view.view.exhaustiveness_sites.lookupByDestructurePattern(bind.pattern)) |site| try self.comptimeFailure(site) else null;
+                const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(failure, self.store), self.origin(.lowering_glue));
+                try self.testPattern(bind.pattern, value, bind.ty, miss);
+            },
             .discard => _ = self.popValue(),
             .runtime_error => |ty| try self.runtimeErrorValue(ty),
             .retag => |retag| {
@@ -2666,19 +3497,19 @@ pub const Builder = struct {
             },
             .dispatch_crash => |crash| {
                 try self.emitDispatchCrash(crash.kind);
-                try self.pushValue(try self.localOf(crash.result, .frame));
+                try self.pushValue(if (crash.result) |result_ty| try self.localOf(result_ty, .frame) else try self.closedLocal(.zst));
             },
             .push_value => |local| try self.pushValue(local),
             .unreachable_value => |ty| try self.pushValue(try self.localOf(ty, .frame)),
             .unreachable_or_unit => try self.pushValue(try self.unitValue()),
             .segments_arg => |arg| {
-                const interpolation = self.bodies().expr(arg.expr).data.interpolation;
-                const elems = try self.allocator.alloc(LocalId, interpolation.segments.len);
+                const interpolation = self.bodies().exprDataOf(arg.expr, .interpolation);
+                const elems = try self.allocator.alloc(LocalId, interpolation.segmentCount());
                 defer self.allocator.free(elems);
-                for (interpolation.segments, elems) |segment, *elem| {
-                    elem.* = switch (self.bodies().expr(segment).data) {
-                        .str_segment => |literal| try self.strLiteral(self.bodies().stringLiteral(literal)),
-                        .pending, .numeral, .str_from_quote, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
+                for (elems, 0..) |*elem, index| {
+                    elem.* = switch (self.bodies().exprData(interpolation.segment(index))) {
+                        .str_segment => |literal| try self.strLiteral(self.bodies().text(literal)),
+                        .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
                     };
                 }
                 const list = try self.localOf(arg.ty, .frame);
@@ -2690,18 +3521,57 @@ pub const Builder = struct {
             .finish_interpolation_call => |call| {
                 const values = try self.popValues(call.count);
                 defer self.allocator.free(values);
-                const list = try self.buildList(call.values_ty, values);
-                try self.pushValue(try self.emitErasedCall(call.assembler, call.assembler_ty, &.{list}, call.result));
+                // The iterator the assembler receives: `iter` on the list of
+                // the values. Every closure Boxy builds is boxed, so an
+                // iterator over one list costs one allocation and a box per
+                // step, where appending each value onto an empty list's
+                // iterator would nest a boxed closure per value per step.
+                const plan = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(call.plan)];
+                const iterator_ty = try self.convert(plan.iterator_ty);
+                const list = try self.buildList(try self.convert(plan.interpolationSite().seed_list_ty), values);
+                const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{list}, iterator_ty);
+                try self.pushValue(try self.emitErasedCall(call.assembler, call.assembler_ty, &.{iterator}, call.result));
+            },
+            .finish_str_from_parts => |call| {
+                const values = try self.popValues(call.count);
+                defer self.allocator.free(values);
+                const interpolation = self.bodies().exprDataOf(call.expr, .interpolation);
+                var parts: std.ArrayList(LocalId) = .empty;
+                defer parts.deinit(self.allocator);
+                for (0..interpolation.segmentCount()) |i| {
+                    const segment = interpolation.segment(i);
+                    if (!self.bodies().isEmptyStrSegment(segment)) {
+                        const text = switch (self.bodies().exprDataKind(segment)) {
+                            .str_segment => self.bodies().text(self.bodies().exprDataOf(segment, .str_segment)),
+                            .numeral, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("an interpolation segment is not a string segment"),
+                        };
+                        try parts.append(self.allocator, try self.strLiteral(text));
+                    }
+                    if (i < values.len) try parts.append(self.allocator, values[i]);
+                }
+                switch (parts.items.len) {
+                    0 => try self.pushValue(try self.strLiteral("")),
+                    1 => try self.pushValue(parts.items[0]),
+                    else => {
+                        const target = try self.localOf(call.result, .frame);
+                        try self.emitLowLevel(target, .str_from_parts, parts.items);
+                        try self.pushValue(target);
+                    },
+                }
             },
             .finish_local_call => |call| try self.finishLocalCall(call.closure, call.words, call.params, call.ret, call.arg_types, call.result),
+            .finish_direct_local_call => |call| {
+                self.hand_on_armed = call.hand_on;
+                try self.finishDirectLocalCall(call.callee, call.captures, call.inputs, call.params, call.arg_types, call.ret, call.result);
+            },
             .finish_hash => |hash| {
                 const hasher = self.popValue();
                 const value = self.popValue();
                 const target = try self.localOf(hash.result, .frame);
-                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.descOf(hash.value) } });
+                try self.emitDyn(target, .{ .hash = .{ .hasher = hasher, .value = value, .desc = try self.opDescOf(hash.value, .hash) } });
                 try self.pushValue(target);
             },
-            .push_value_str => |literal| try self.pushValue(try self.strLiteral(self.bodies().stringLiteral(literal))),
+            .push_value_quote => |node| try self.pushValue(try self.textLiteral(self.bodies().quoteText(node))),
 
             .resume_at => |hole| self.hole = hole,
             .ret => {
@@ -2722,12 +3592,13 @@ pub const Builder = struct {
             .jump => |join| try self.emitJump(join, self.popValue()),
             .jump_without_value => |join| try self.emitJump(join, null),
             .restore_merge => |merge| try self.restoreMerge(merge),
+            .bind_guard_versions => |versions| for (versions) |version| try self.binders.put(self.allocator, version.binder, version.local),
             .enter_merge => |merge| try self.enterMerge(merge),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
             .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
             .rejected_for => |plan_id| {
                 _ = self.popValue();
-                const plan = self.view.view.static_dispatch_plans.iterator_for_plans[@backingInt(plan_id)];
+                const plan = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)];
                 switch (plan.iter.resolution) {
                     .checked_error => try self.emitDispatchCrash(.checked_error),
                     .@"unreachable" => try self.emitDispatchCrash(.unreachable_value),
@@ -2742,6 +3613,20 @@ pub const Builder = struct {
                 const scope = self.alias_scopes.pop().?;
                 self.env = scope.saved_env;
             },
+            .read_binder => |binder| try self.pushValue(self.binders.get(binder) orelse invariant("a destructured alias's declaration did not bind the binder its use reads")),
+            .restore_env => |saved| self.env = saved,
+            .restore_destructured_use => |saved| self.destructured_use = saved,
+            .forwarded_lookup => |lookup| if (self.hole == null) {
+                try self.pushValue(try self.localOf(lookup.ty, .frame));
+            } else {
+                try self.push(.{ .restore_region = self.region });
+                self.region = self.bodies().exprRegion(lookup.expr);
+                if (self.bodies().resolvedRef(lookup.expr)) |id| {
+                    try self.lowerResolvedValueAt(lookup.expr, self.resolvedRef(id).ref, lookup.ty);
+                } else {
+                    try self.lowerOwnExpr(lookup.expr);
+                }
+            },
             .restore_scope => |saved| {
                 self.module = saved.module;
                 self.view = saved.view;
@@ -2755,7 +3640,7 @@ pub const Builder = struct {
                 const loop = self.loops.pop().?;
                 if (!loop.reached) try self.emitTerminal(.runtime_error);
             },
-            .for_start => |for_| try self.forStart(for_.pattern, for_.body, for_.plan, for_.mutations),
+            .for_start => |for_| try self.forStart(for_.loop, for_.pattern, for_.body, for_.plan),
             .numeral_arg => |arg| try self.pushValue(try self.numeralArgument(arg.literal, arg.ty)),
             .finish_call => |call| {
                 defer self.allocator.free(call.hidden);
@@ -2770,73 +3655,101 @@ pub const Builder = struct {
                 const template = owner.view.callable_eval_templates.templates[@backingInt(eval.template)];
                 const root = owner.view.compile_time_roots.root(template.root);
                 if (root.boxy_value) |stored| return try self.push(.{ .restore = .{ .source = .{ .module = eval.module }, .node = stored.node, .ty = eval.ty } });
-                switch (root.payload) {
-                    .fn_value => |fn_id| try self.restoreFn(.{ .module = eval.module }, fn_id, eval.ty),
+                const payload = root.payloadFor(.boxy);
+                switch (payload) {
+                    .fn_value => invariant("a Boxy callable root view exposed an LSS function"),
                     // Evaluation stored a value that is not a function: the
                     // crash a rejected binding is.
                     .const_node => |node| try self.push(.{ .restore = .{ .source = .{ .module = eval.module }, .node = node, .ty = eval.ty } }),
-                    // No compile-time evaluation produced the value (a
-                    // binding of the app a platform's roots name, or one
-                    // whose evaluation failed where it was guarded): its
-                    // entry wrapper computes it.
                     .pending, .unevaluated, .runtime => {
-                        const wrapper = self.program.wrapper_by_root.get(.{ .module = eval.module, .root = template.root }) orelse
-                            invariant("a callable-eval binding's root has no entry wrapper");
-                        const callee = try self.program.templateRefWorker(wrapper);
+                        // An ineligible root is a checked instantiation
+                        // template, not a value waiting for an evaluator.
+                        // Its wrapper receives this use's type arguments.
+                        // Eligible pending roots still require their producer.
+                        if (payload == .pending and root.request_eligibility != .ineligible) {
+                            return try self.pendingValueRead(eval.module, template.root, eval.ty);
+                        }
+                        const callee = try self.callableEvalWrapper(eval.module, eval.template);
+                        // A polymorphic binding is the instance its use's
+                        // edge names, or, read with no edge (a dictionary
+                        // entry), the root of its instance at the read's
+                        // closed type (design.md "Polymorphic Constants").
+                        if (self.constantInstanceRequirement(callee)) |own| {
+                            if (eval.use) |use| return try self.readConstantInstance(callee, self.useEdge(use), eval.ty);
+                            const site = self.program.worker(callee).literal_scopes[0][own].site;
+                            const instance = try self.program.constantInstance(site, eval.ty) orelse
+                                invariant("a polymorphic callable binding is read at a closed instance no compile-time root evaluates");
+                            return try self.callInstanceThunk(try self.composeDictionary(try self.program.rootThunkEntry(instance.module, instance.root, eval.ty), &.{}), eval.ty);
+                        }
                         const callee_worker = self.program.worker(callee).*;
-                        if (callee_worker.params.len != 0 or callee_worker.dictionary_params.len != 0) invariant("a callable-eval entry wrapper takes arguments");
-                        const bound = try self.relateVariables(callee_worker.ret, eval.ty, callee_worker.scheme_vars.len);
+                        if (callee_worker.params.len != 0) invariant("a callable-eval entry wrapper takes arguments");
+                        const bound = try self.relateWorkerVariables(callee, callee_worker.ret, eval.ty);
                         defer self.allocator.free(bound);
-                        const hidden = try self.allocator.alloc(LocalId, bound.len);
+                        if (callee_worker.dictionary_params.len != 0) {
+                            // The binding's type keeps a variable a
+                            // requirement is on: the read's evidence supplies
+                            // it, as it does a polymorphic constant's.
+                            const use = eval.use orelse invariant("a callable-eval binding whose entry wrapper takes requirements was read without a use site");
+                            const evidence = self.view.view.static_dispatch_plans.siteEvidence(use) orelse
+                                invariant("a read of a callable-eval binding whose entry wrapper takes requirements has no evidence");
+                            const instance = try self.callInstanceBound(callee, try self.program.arena.allocator().dupe(TypeId, bound), evidence, .literal);
+                            defer self.allocator.free(instance.hidden);
+                            try self.finishCall(callee, instance.hidden, instance.bound, &.{}, instance.ret, eval.ty);
+                            return;
+                        }
+                        const hidden = try self.allocator.alloc(Word, bound.len + callee_worker.literal_params);
                         defer self.allocator.free(hidden);
-                        for (bound, hidden) |ty, *desc| desc.* = try self.descOf(ty);
-                        try self.finishCall(callee, hidden, bound, &.{}, try self.program.substitute(self.allocator, callee_worker.ret, bound), eval.ty);
+                        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+                        // A read of the binding's value has no edge of its
+                        // own, so the wrapper's literal arguments derive
+                        // from this use's types.
+                        try self.derivedLiteralArgs(callee, bound, hidden[bound.len..]);
+                        try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), eval.ty);
                     },
                     .discarded, .expect => invariant("a callable-eval binding's root holds a value, which no expect or discarded root does"),
                 }
             },
             .finish_stored_fn => |stored| {
-                const captured = try self.popValues(@intCast(stored.shape.values.len + stored.shape.dicts));
-                defer self.allocator.free(captured);
-                const values = captured[0..stored.shape.values.len];
-                const dicts = captured[stored.shape.values.len..];
+                const values = try self.popValues(@intCast(stored.shape.values.len));
+                defer self.allocator.free(values);
                 if (stored.shape.composed) {
-                    const all = try std.mem.concat(self.allocator, LocalId, &.{ values, stored.descs, dicts });
-                    defer self.allocator.free(all);
-                    try self.pushValue(try self.composeDictionary(stored.worker, all));
-                } else if (try self.allClosed(stored.shape.values)) {
-                    try self.pushValue(try self.packClosure(stored.worker, values, stored.shape.values, stored.descs, dicts));
+                    if (values.len != 0) invariant("a stored dictionary captures values");
+                    try self.pushValue(try self.materialize(try self.composeDictionary(stored.worker, stored.inputs)));
                 } else {
-                    try self.pushValue(try self.packDynamicClosure(stored.worker, values, stored.capture_types, stored.descs, dicts));
+                    try self.pushValue(try self.staticClosure(stored.worker, values, stored.capture_types, stored.inputs, !try self.allClosed(stored.shape.values), stored.capture_descs));
                 }
             },
-            .finish_restore_closure => |closure| {
-                const values = try self.popValues(closure.count);
-                defer self.allocator.free(values);
-                const worker = self.program.worker(closure.worker).*;
-                const packed_closure = if (try self.allClosed(worker.capture_types))
-                    try self.packClosure(closure.worker, values, worker.capture_types, closure.descs, closure.dicts)
-                else
-                    try self.packDynamicClosure(closure.worker, values, closure.capture_types, closure.descs, closure.dicts);
-                try self.pushValue(try self.adaptValue(packed_closure, closure.worker_ty, closure.ty));
-            },
-            .finish_restore_struct => |restore| {
-                const values = try self.popValues(restore.count);
-                defer self.allocator.free(values);
-                try self.pushValue(try self.buildStruct(try self.structuralType(restore.ty), values));
-            },
+            .restore_part => |restore| try self.restorePartStep(restore.source, restore.node, restore.ty),
+            .value_part => try self.static_parts.append(self.allocator, try self.constantSlot(self.popValue())),
+            .read_static_part => try self.pushValue(try self.staticRead(self.popStaticPart())),
+            .read_static_enum => |read| try self.pushValue(try self.enumConstant(read.ty, read.name, self.popStaticPart())),
+            .finish_restore_struct => |restore| try self.finishStaticParts(restore.ty, restore.count, .product),
             .finish_restore_tag => |restore| {
-                const values = try self.popValues(restore.count);
-                defer self.allocator.free(values);
-                try self.pushValue(try self.buildTag(restore.ty, restore.name, values));
+                const structural = try self.structuralType(restore.ty);
+                const tags = self.program.store.tagSpan(self.program.store.get(structural).tag_union.tags);
+                const variant = for (tags, 0..) |tag, index| {
+                    if (tag.name == restore.name) break index;
+                } else invariant("a stored tag has no declared variant");
+                try self.finishStaticParts(restore.ty, restore.count, .{ .tag = @intCast(variant) });
             },
-            .finish_restore_list => |restore| try self.finishRestoreList(restore.ty, restore.count),
+            .finish_static_list => |value| try self.finishStaticParts(value.ty, value.count, .{ .list = value.capacity }),
+            .finish_static_box => |value| try self.finishStaticParts(value.ty, 1, .box),
+            .remember_static_value => |key| {
+                const value = self.popValue();
+                try self.program.stored_value_slots.put(self.allocator, key, try self.constantSlot(value));
+                try self.pushValue(value);
+            },
+            .remember_static_part => |key| {
+                const parts = self.static_parts.items;
+                if (parts.len == 0) invariant("a stored value's restore left no static data slot to remember");
+                try self.program.stored_value_slots.put(self.allocator, key, parts[parts.len - 1]);
+            },
             .finish_field_access => |expr| try self.finishFieldAccess(expr),
             .finish_discriminant_eq => |eq| try self.finishDiscriminantEq(eq.value_ty, eq.tag, eq.negated),
             .finish_tuple_access => |expr| {
-                const access = self.bodies().expr(expr).data.tuple_access;
+                const access = self.bodies().exprDataOf(expr, .tuple_access);
                 const tuple = self.popValue();
-                const tuple_ty = try self.structuralType(try self.exprType(access.tuple));
+                const tuple_ty = try self.structuralType(try self.valueType(access.tuple));
                 const elems = switch (self.program.store.get(tuple_ty)) {
                     .tuple => |span| self.program.store.span(span),
                     .primitive, .empty_record, .record, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a tuple access's receiver is not a tuple"),
@@ -2849,20 +3762,20 @@ pub const Builder = struct {
                 const value = self.popValue();
                 const expr = self.bodies().expr(fail.expr);
                 const rendered = try self.closedLocal(.str);
-                try self.emitDyn(rendered, .{ .inspect = .{ .value = value, .desc = try self.descOf(fail.value) } });
-                const prefix_text = try std.fmt.allocPrint(self.allocator, "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(", .{self.bodies().stringLiteral(expr.data.expect_err.snippet)});
+                try self.emitDyn(rendered, .{ .inspect = .{ .value = value, .desc = try self.opDescOf(fail.value, .inspect), .names = try self.namesOf(fail.value) } });
+                const prefix_text = try std.fmt.allocPrint(self.allocator, "The `?` operator in `{s}` evaluated an `Err` inside an `expect`. The value was: Err(", .{self.bodies().text(expr.data.expect_err.snippet)});
                 defer self.allocator.free(prefix_text);
                 const with_value = try self.closedLocal(.str);
-                try self.emitLowLevel(with_value, .str_concat, &.{ try self.strLiteral(prefix_text), rendered });
+                try self.emitLowLevel(with_value, .str_append, &.{ try self.strLiteral(prefix_text), rendered });
                 const message = try self.closedLocal(.str);
-                try self.emitLowLevel(message, .str_concat, &.{ with_value, try self.strLiteral(")") });
+                try self.emitLowLevel(message, .str_append, &.{ with_value, try self.strLiteral(")") });
                 try self.emitTerminal(.{ .expect_err = .{ .message = message, .region = expr.source_region } });
                 try self.pushValue(try self.localOf(try self.exprType(fail.expr), .frame));
             },
             .finish_dbg => |ty| {
                 const value = self.popValue();
                 const message = try self.closedLocal(.str);
-                try self.emitDyn(message, .{ .inspect = .{ .value = value, .desc = try self.descOf(ty) } });
+                try self.emitDyn(message, .{ .inspect = .{ .value = value, .desc = try self.opDescOf(ty, .inspect), .names = try self.namesOf(ty) } });
                 try self.emitLinear(.{ .debug = .{ .message = message, .next = undefined } });
                 // `dbg` evaluates to `{}`.
                 try self.pushValue(try self.unitValue());
@@ -2880,11 +3793,15 @@ pub const Builder = struct {
                 try self.pushValue(try self.unitValue());
             },
             .if_test => |test_| try self.ifTest(test_.expr, test_.index, test_.join, test_.merge),
-            .match_start => |expr| try self.matchStart(expr),
+            .match_start => |start| try self.matchStart(start.expr, start.binders),
             .short_circuit => |sc| try self.shortCircuit(sc.is_and, sc.rhs, sc.join),
             .match_advance => |advance| try self.matchAdvance(advance.state, advance.input),
             .match_guard_done => |done| {
                 const value = self.popValue();
+                for (done.versions) |version| {
+                    const current = self.binders.get(version.binder) orelse invariant("a binder a match merges went out of scope in a guard");
+                    try self.emitLinear(.{ .assign_ref = .{ .target = version.local, .op = LIR.RefOp.local(current), .next = undefined } });
+                }
                 try self.fill(try self.currentHole(), .{ .assign_ref = .{ .target = done.cond, .op = LIR.RefOp.local(value), .next = done.next } }, .source);
                 self.hole = null;
             },
@@ -2903,7 +3820,7 @@ pub const Builder = struct {
 
     pub fn expectSite(self: *Builder) Allocator.Error!?LIR.ExpectSiteId {
         if (!self.program.observe_expects) return null;
-        return try self.program.result.addExpectSite(self.program.sourceLoc(self.module, self.region), self.region);
+        return try self.program.result.addExpectSite(self.regionLoc(), self.region);
     }
 
     /// The `{}` value.
@@ -2914,7 +3831,14 @@ pub const Builder = struct {
     }
 
     pub fn boolValue(self: *Builder, value: bool) Allocator.Error!LocalId {
-        const local = try self.closedLocal(.bool);
+        return self.boolValueInto(value, null);
+    }
+
+    /// `boolValue` constructed in `into` when given, a `Bool` local this
+    /// construction defines.
+    fn boolValueInto(self: *Builder, value: bool, into: ?LocalId) Allocator.Error!LocalId {
+        const local = into orelse try self.closedLocal(.bool);
+        if (self.store.getLocal(local).layout_idx != .bool) invariant("a Bool is constructed in a local of another layout");
         const discriminant = @import("../common.zig").boolDiscriminant(value);
         try self.emitLinear(.{ .assign_tag = .{ .target = local, .variant_index = discriminant, .discriminant = discriminant, .payload = null, .next = undefined } });
         return local;
@@ -2934,9 +3858,9 @@ pub const Builder = struct {
 
     /// Lower `expr` now, at the current statement position, and return its
     /// value: the tasks it pushes run before this returns.
-    pub fn lowerExprNow(self: *Builder, expr: CheckedExprId) Allocator.Error!LocalId {
+    pub fn lowerNow(self: *Builder, task: Task) Allocator.Error!LocalId {
         const base_tasks = self.tasks.items.len;
-        try self.push(.{ .expr = expr });
+        try self.push(task);
         while (self.tasks.items.len > base_tasks) try self.step(self.tasks.pop().?);
         return self.popValue();
     }
@@ -2947,19 +3871,20 @@ pub const Builder = struct {
     /// reads it instead of computing it: not the root this body computes,
     /// not a root whose evaluation failed (it runs in place), and not a
     /// guarded binding's root, whose declaration keeps its right-hand side.
-    fn storedHoisted(self: *Builder, expr_id: CheckedExprId) ?HoistedRead {
+    fn storedHoisted(self: *Builder, expr_id: ExprId) Allocator.Error!?HoistedRead {
         const entry = self.view.view.hoisted_constants.lookupByExpr(expr_id) orelse return null;
         if (self.own_root) |own| if (own == entry.root) return null;
         const root = self.view.view.compile_time_roots.root(entry.root);
         if (root.boxy_value) |stored| return .{ .stored = stored };
-        if (root.payload == .runtime) return null;
-        if (entry.pattern != null and root.guarded) return null;
+        if (root.payloadFor(.boxy) == .pending and self.view.view.const_templates.get(entry.const_ref).state == .stored_const) return .{ .pending = entry.root };
+        if (root.payloadFor(.boxy) == .runtime) return null;
+        if (entry.pattern != .none and root.guarded) return null;
         return switch (self.view.view.const_templates.get(entry.const_ref).state) {
             .stored_const => |stored| .{ .stored = stored },
             // A value this compile-time program evaluates is read from its
             // slot; a polymorphic hoisted value computes at its instance, as
             // its entry procedure would.
-            .eval_template => if (self.program.readsRootSlot(self.module, entry.root)) .{ .pending = entry.root } else null,
+            .eval_template => if (try self.program.readsRootSlot(self.module, entry.root)) .{ .pending = entry.root } else null,
             // A compile-time evaluator reads a value its own level has not
             // completed only as a member of a group that reads itself.
             .reserved => if (self.program.input.compile_time) .{ .pending = entry.root } else invariant("a hoisted root reached runtime lowering without a stored value or an entry procedure"),
@@ -2967,12 +3892,36 @@ pub const Builder = struct {
         };
     }
 
+    /// The static data slot a value-form expression its body keeps is read
+    /// from (design.md "Value-Form Expressions Stay In Their Bodies"), or
+    /// null where the expression is built in place: every other expression,
+    /// the expression's own initializer, and an expression whose value is an
+    /// immediate (a scalar, a discriminant-only tag, or a zero-sized value),
+    /// which a construction holds with nothing to allocate.
+    fn inlineLiteralRead(self: *Builder, expr_id: ExprId) Allocator.Error!?LIR.StaticDataId {
+        if (!self.view.view.compile_time_roots.isInlineLiteral(expr_id)) return null;
+        switch (self.currentWorker().key) {
+            .inline_literal => |key| if (key.expr == expr_id and key.module == self.module) return null,
+            .template, .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => {},
+        }
+        const ty = try self.exprType(expr_id);
+        const layouts = &self.program.result.layouts;
+        const value_layout = layouts.getLayout(try self.program.layouts.layoutOf(ty));
+        const immediate = switch (value_layout.tag) {
+            .scalar, .zst => true,
+            .tag_union => layouts.getTagUnionInfo(value_layout).discriminant_offset == 0,
+            .box, .box_of_zst, .list, .list_of_zst, .struct_, .closure, .erased_callable, .ptr, .hole, .dynamic => false,
+        };
+        if (immediate) return null;
+        return try self.program.inlineLiteralSlot(self.module, expr_id, ty);
+    }
+
     /// The compile-time root of a hoisted constant of this module, or null
     /// for a constant of another module or one no root computes.
     fn hoistedRootOfConstRef(self: *Builder, const_ref: checked.ConstRef) ?checked.ComptimeRootId {
         if (!std.mem.eql(u8, &const_ref.artifact.bytes, &self.view.key.bytes)) return null;
         return switch (const_ref.owner) {
-            .hoisted_expr => |hoisted| (self.view.view.hoisted_constants.lookupByExpr(hoisted.expr) orelse return null).root,
+            .hoisted_root => |hoisted| hoisted.root,
             .top_level_binding => |top_level| self.view.view.compile_time_roots.lookupIdByPattern(top_level.pattern),
         };
     }
@@ -2989,12 +3938,19 @@ pub const Builder = struct {
     /// in, and the evaluator reruns the reading root once the value
     /// completes (design.md "Compile-Time Evaluation Strategy").
     fn pendingValueRead(self: *Builder, module_index: ModuleIndex, root: checked.ComptimeRootId, ty: TypeId) Allocator.Error!void {
+        if (!self.program.input.compile_time) invariant("a runtime body reads a root without its completed Boxy representation");
         if (self.program.evaluatesRoot(module_index, root)) {
-            if (!try self.closed(ty)) invariant("a compile-time root's value has an open type");
-            const slot = try self.program.rootValueSlot(module_index, root, ty);
-            const local = try self.closedLocal(try self.program.layouts.layoutOf(ty));
+            // The slot holds the value at the root's own type. A read in
+            // another module is checked at that module's own copy of the
+            // type, which can store the value differently (a record row
+            // lifted into a padded nominal), so it converts the value as a
+            // read of a stored value does (`pushStoredRestore`).
+            const own = try self.program.rootValueType(module_index, root);
+            if (!try self.closed(own)) invariant("a compile-time root's value has an open type");
+            const slot = try self.program.rootValueSlot(module_index, root);
+            const local = try self.closedLocal(try self.program.layouts.layoutOf(own));
             try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
-            try self.pushValue(local);
+            try self.pushValue(if (own == ty) local else try self.retagValue(local, own, ty));
             return;
         }
         // A value no program evaluates: the read fails as the recursion
@@ -3013,61 +3969,177 @@ pub const Builder = struct {
     /// Lower an expression. What its enclosing expression emits after it,
     /// such as the call taking it as an argument, belongs to the enclosing
     /// expression's region.
-    pub fn stepExpr(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
+    pub fn stepExpr(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         try self.push(.{ .restore_region = self.region });
         try self.lowerExpr(expr_id);
     }
 
-    fn lowerExpr(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
+    /// Lower an expression's own value. What its enclosing expression emits
+    /// after it belongs to the enclosing expression's region.
+    pub fn stepOwnExpr(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        try self.push(.{ .restore_region = self.region });
+        try self.lowerOwnExpr(expr_id);
+    }
+
+    /// Lower an expression as its parent reads it.
+    fn lowerExpr(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        if (self.bodies().rowCoercion(expr_id)) |wide| return try self.lowerRowCoercion(expr_id, wide);
+        try self.lowerOwnExpr(expr_id);
+    }
+
+    /// The coercion of a row-coerced result into the widened type its
+    /// parent reads it at: the value is built straight at the coercion's
+    /// row (design.md "Row Coercion Primitive").
+    fn lowerRowCoercion(self: *Builder, expr_id: ExprId, wide: checked.CheckedTypeId) Allocator.Error!void {
+        self.region = self.nodeRegion(@backingInt(expr_id));
+        if (self.destination_types.get(expr_id)) |destination| if (!try self.program.hasError(self.module, wide)) {
+            const own = try self.convert(wide);
+            if (try self.retagInto(own, destination)) |to| {
+                _ = self.value_destinations.remove(expr_id);
+                try self.push(.{ .retag = .{ .from = own, .to = to } });
+            }
+        };
+        try self.coerced_destinations.put(self.allocator, expr_id, try self.valueType(expr_id));
+        try self.push(.{ .own_expr = expr_id });
+    }
+
+    /// A strict expression that checking marked divergent is lowered as its
+    /// divergent operand sequence (design.md "Divergent expressions evaluate
+    /// their earlier operands"). Its operands evaluate in source order, each
+    /// for its effect, up to and including the first divergent one, and an
+    /// operand whose evaluation has no effect (`exprEvaluationHasNoEffect`)
+    /// is skipped. A dispatch that cannot run and none of whose operands
+    /// diverges crashes once they have evaluated. The call, comparison, or
+    /// dispatch itself is never built: no callee, callable type, dispatch
+    /// target, or operand representation is requested.
+    fn lowerDivergentOperands(self: *Builder, expr_id: ExprId, expr: bodies_mod.Expr) Allocator.Error!bool {
+        switch (expr.data) {
+            .call, .structural_eq, .structural_hash, .run_low_level, .dispatch_call, .method_eq, .type_dispatch_call, .list, .tuple, .tag, .record => {},
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda => return false,
+        }
+        const mode = self.inlineExpectMode();
+        if (!try self.bodies().exprDiverges(expr_id, mode)) return false;
+
+        var crash: ?lower.CrashDictionary = null;
+        var operands: std.ArrayList(ExprId) = .empty;
+        defer operands.deinit(self.allocator);
+        switch (expr.data) {
+            .call => |call| {
+                try operands.append(self.allocator, call.func);
+                try operands.appendSlice(self.allocator, call.args);
+            },
+            .structural_eq => |eq| try operands.appendSlice(self.allocator, &.{ eq.lhs, eq.rhs }),
+            .structural_hash => |hash| try operands.appendSlice(self.allocator, &.{ hash.value, hash.hasher }),
+            .list, .tuple => |items| try operands.appendSlice(self.allocator, items),
+            .tag => |tag| try operands.appendSlice(self.allocator, tag.args),
+            .record => |record| {
+                if (record.ext) |base_expr| try operands.append(self.allocator, base_expr);
+                for (record.fields) |field| try operands.append(self.allocator, self.bodies().recordFieldValue(field));
+            },
+            .run_low_level => |run_ll| try operands.appendSlice(self.allocator, run_ll.args[0 .. run_ll.args.len - run_ll.op.typeOnlyOperands()]),
+            .dispatch_call, .method_eq, .type_dispatch_call => {
+                const plan = self.dispatchPlan(self.bodies().dispatchPlan(@backingInt(expr_id)) orelse invariant("a dispatch had no checked plan"));
+                crash = switch (plan.resolution) {
+                    .checked_error => .checked_error,
+                    .@"unreachable" => .unreachable_value,
+                    .direct_closed, .direct_parametric, .evidence_dependent, .structural, .direct_pending => null,
+                };
+                for (plan.argsSlice(self.view.view.static_dispatch_plans)) |operand| switch (operand) {
+                    .checked_expr => |operand_expr| try operands.append(self.allocator, operand_expr),
+                    .generated_interpolation_segments => |interpolation_expr| {
+                        const interpolation = self.bodies().exprDataOf(interpolation_expr, .interpolation);
+                        try operands.append(self.allocator, interpolation.first);
+                        try operands.appendSlice(self.allocator, interpolation.parts);
+                    },
+                    .generated_numeral, .generated_quote => {},
+                    .literal_pattern_value, .literal_pattern_conversion => invariant("an expression's dispatch has a custom literal pattern operand"),
+                };
+            },
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .empty_list, .match_, .if_, .empty_record, .block, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .interpolation, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda => unreachable, // only a strict kind reaches here
+        }
+        const result: ?TypeId = if (try self.program.hasError(self.module, expr.ty)) null else try self.exprType(expr_id);
+        if (for (operands.items, 0..) |operand, index| {
+            if (try self.bodies().exprDiverges(operand, mode)) break index + 1;
+        } else null) |len| {
+            try self.push(.{ .diverged = result });
+            try self.pushDiscardedOperands(operands.items[0..len]);
+        } else if (crash) |kind| {
+            try self.push(.{ .dispatch_crash = .{ .kind = kind, .result = result } });
+            try self.pushDiscardedOperands(operands.items);
+        } else {
+            // The crash operation diverges by running, not through an operand.
+            if (expr.data == .run_low_level) return false;
+            invariant("checking marked a strict expression divergent with no divergent operand");
+        }
+        return true;
+    }
+
+    /// Push `operands` to evaluate in order, each for its effect, skipping
+    /// those whose evaluation has no effect.
+    fn pushDiscardedOperands(self: *Builder, operands: []const ExprId) Allocator.Error!void {
+        var index = operands.len;
+        while (index > 0) {
+            index -= 1;
+            const operand = operands[index];
+            if (checked.exprEvaluationHasNoEffect(self.bodies().exprDataKind(operand))) continue;
+            try self.push(.discard);
+            try self.push(.{ .expr = operand });
+        }
+    }
+
+    fn lowerOwnExpr(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const expr = self.bodies().expr(expr_id);
-        if (self.destination_types.get(expr_id)) |destination| try self.passDestination(expr.data, destination);
+        if (self.ownDestination(expr_id)) |destination| try self.passDestination(expr.data, destination);
         self.region = expr.source_region;
-        if (self.destination_types.contains(expr_id) and !try self.program.converter().hasError(self.module, expr.ty)) {
+        if (self.ownDestination(expr_id) != null and !try self.program.hasError(self.module, expr.ty)) {
             const own = try self.convert(expr.ty);
-            if (try self.retagTarget(expr_id, own)) |destination| try self.push(.{ .retag = .{ .from = own, .to = destination } });
+            if (try self.retagTarget(expr_id, own)) |destination| {
+                _ = self.value_destinations.remove(expr_id);
+                try self.push(.{ .retag = .{ .from = own, .to = destination } });
+            }
         }
         // An expression compile-time evaluation hoisted and stored is read
         // (design.md "Runtime Programs Read Stored Values").
-        if (self.storedHoisted(expr_id)) |read| switch (read) {
+        if (try self.storedHoisted(expr_id)) |read| switch (read) {
             .stored => |stored| return try self.pushStoredRestore(.{ .module = self.module }, stored, try self.exprType(expr_id), if (self.view.view.hoisted_constants.lookupByExpr(expr_id)) |hoisted| hoisted.root else null),
             .pending => |root| return try self.pendingValueRead(self.module, root, try self.exprType(expr_id)),
         };
+        if (try self.inlineLiteralRead(expr_id)) |slot| return try self.pushValue(try self.staticRead(slot));
+        if (try self.lowerDivergentOperands(expr_id, expr)) return;
+        const raw = @backingInt(expr_id);
         switch (expr.data) {
-            .numeral => |numeral| try self.lowerNumeral(expr_id, numeral),
-            .str_segment => |literal| try self.pushValue(try self.strLiteral(self.bodies().stringLiteral(literal))),
-            .str => |parts| {
-                try self.push(.{ .finish_str = .{ .count = @intCast(parts.len) } });
-                var index = parts.len;
-                while (index > 0) {
-                    index -= 1;
-                    try self.push(.{ .expr = parts[index] });
-                }
-            },
-            .lookup_local => |lookup| try self.lowerLookupLocal(expr_id, lookup.pattern, lookup.resolved),
-            .lookup_external => |resolved| try self.lowerLookupExternal(expr_id, resolved orelse invariant("an external lookup had no resolved reference")),
-            .lookup_required => |resolved| try self.lowerLookupExternal(expr_id, resolved orelse invariant("a platform requirement lookup had no resolved reference")),
+            .numeral => try self.lowerNumeral(.{ .expr = expr_id }, self.bodies().numeralLiteral(raw), self.bodies().numeralPlan(raw), self.bodies().literalConversionRoot(raw)),
+            .str_segment => |literal| try self.pushValue(try self.strLiteral(self.bodies().text(literal))),
+            .str => |segments| if (self.bodies().quoteIsCustom(raw))
+                try self.lowerQuote(.{ .expr = expr_id }, .{ .quote = segments }, self.bodies().quotePlan(raw), self.bodies().literalConversionRoot(raw))
+            else
+                try self.lowerStrParts(.{ .rest = segments }),
+            .lookup_local => |pattern| try self.lowerLookupLocal(expr_id, pattern, self.bodies().resolvedRef(expr_id)),
+            .lookup_external => try self.lowerLookupExternal(expr_id, self.bodies().resolvedRef(expr_id) orelse invariant("an external lookup had no resolved reference")),
+            .lookup_required => try self.lowerLookupExternal(expr_id, self.bodies().resolvedRef(expr_id) orelse invariant("a platform requirement lookup had no resolved reference")),
             .block => |block| {
-                if (self.tail_exprs.contains(expr_id)) try self.tail_exprs.put(self.allocator, block.final_expr, {});
+                if (self.isTail(expr_id)) try self.tail_exprs.put(self.allocator, block.final_expr, {});
+                if (self.value_destinations.get(expr_id)) |into| try self.value_destinations.put(self.allocator, block.final_expr, into);
                 // A divergent statement leaves the rest of the block
                 // unreachable: nothing after it is lowered, and the block's
                 // value is never produced.
                 const mode = self.inlineExpectMode();
                 const diverges_at: ?usize = for (block.statements, 0..) |stmt, position| {
-                    if (self.bodies().statementDiverges(stmt, mode)) break position;
+                    if (try self.bodies().statementDiverges(stmt, mode)) break position;
                     // A declaration whose value diverges binds nothing, so
                     // nothing after it is reached either.
-                    switch (self.bodies().statement(stmt).data) {
-                        .decl => |decl| if (self.bodies().exprDiverges(decl.expr, mode)) break position,
-                        .var_ => |var_| if (self.bodies().exprDiverges(var_.expr, mode)) break position,
-                        .pending, .promoted_proc, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
+                    switch (self.bodies().statementData(stmt)) {
+                        .decl => |decl| if (try self.bodies().exprDiverges(decl.expr, mode)) break position,
+                        .var_ => |var_| if (try self.bodies().exprDiverges(var_.expr, mode)) break position,
+                        .promoted_proc, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => {},
                     }
                 } else null;
                 var index = if (diverges_at) |position| position + 1 else block.statements.len;
                 if (diverges_at == null) {
                     try self.push(.{ .expr = block.final_expr });
                 } else {
-                    const block_ty = self.bodies().expr(expr_id).ty;
-                    try self.push(.{ .diverged = if (try self.program.converter().hasError(self.module, block_ty)) null else try self.exprType(expr_id) });
+                    const block_ty = self.bodies().exprType(expr_id);
+                    try self.push(.{ .diverged = if (try self.program.hasError(self.module, block_ty)) null else try self.exprType(expr_id) });
                 }
                 while (index > 0) {
                     index -= 1;
@@ -3075,13 +4147,13 @@ pub const Builder = struct {
                 }
             },
             .call => |call| try self.lowerCall(expr_id, call),
-            .dispatch_call => |plan| try self.lowerDispatch(expr_id, plan orelse invariant("a dispatch call had no checked plan")),
-            .method_eq => |plan| try self.lowerDispatch(expr_id, plan orelse invariant("a method equality had no checked plan")),
-            .type_dispatch_call => |plan| try self.lowerDispatch(expr_id, plan orelse invariant("a type dispatch call had no checked plan")),
+            .dispatch_call => try self.lowerDispatch(expr_id, self.bodies().dispatchPlan(raw) orelse invariant("a dispatch call had no checked plan")),
+            .method_eq => try self.lowerDispatch(expr_id, self.bodies().dispatchPlan(raw) orelse invariant("a method equality had no checked plan")),
+            .type_dispatch_call => try self.lowerDispatch(expr_id, self.bodies().dispatchPlan(raw) orelse invariant("a type dispatch call had no checked plan")),
             .run_low_level => |run_ll| {
                 const args = run_ll.args[0 .. run_ll.args.len - run_ll.op.typeOnlyOperands()];
                 const arg_types = try self.program.arena.allocator().alloc(TypeId, args.len);
-                for (args, arg_types) |arg, *arg_ty| arg_ty.* = try self.exprType(arg);
+                for (args, arg_types) |arg, *arg_ty| arg_ty.* = try self.valueType(arg);
                 try self.push(.{ .finish_low_level = .{ .op = run_ll.op, .arg_count = @intCast(args.len), .result = try self.exprType(expr_id), .arg_types = arg_types } });
                 try self.pushExprsReversed(args);
             },
@@ -3093,7 +4165,7 @@ pub const Builder = struct {
                 var index = record.fields.len;
                 while (index > 0) {
                     index -= 1;
-                    try self.push(.{ .expr = record.fields[index].value });
+                    try self.push(.{ .expr = self.bodies().recordFieldValue(record.fields[index]) });
                 }
                 // An update evaluates its base first.
                 if (record.ext) |base_expr| try self.push(.{ .expr = base_expr });
@@ -3108,6 +4180,7 @@ pub const Builder = struct {
             },
             .zero_argument_tag => try self.finishTag(expr_id, null),
             .list => |items| {
+                if (try self.packedNumeralList(expr_id, items)) |packed_list| return try self.pushValue(packed_list);
                 try self.push(.{ .finish_list = expr_id });
                 try self.pushExprsReversed(items);
             },
@@ -3116,16 +4189,20 @@ pub const Builder = struct {
                 // A tag constructing a nominal is built at the nominal's
                 // declared backing row (design.md "Nominal Constructor
                 // Backing Relation"), not at the tag's own narrower row.
-                const backing = self.bodies().expr(nominal.backing_expr);
-                switch (backing.data) {
+                const backing = self.bodies().exprData(nominal.backing_expr);
+                switch (backing) {
                     .tag => |tag| {
                         const nominal_ty = try self.exprType(expr_id);
-                        try self.passDestination(self.bodies().expr(nominal.backing_expr).data, nominal_ty);
+                        try self.passDestination(backing, nominal_ty);
+                        if (self.value_destinations.get(expr_id)) |into| try self.value_destinations.put(self.allocator, nominal.backing_expr, into);
                         try self.push(.{ .finish_tag_at = .{ .expr = nominal.backing_expr, .ty = nominal_ty } });
                         try self.pushExprsReversed(tag.args);
                     },
-                    .zero_argument_tag => try self.push(.{ .finish_tag_at = .{ .expr = nominal.backing_expr, .ty = try self.exprType(expr_id) } }),
-                    .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => {
+                    .zero_argument_tag => {
+                        if (self.value_destinations.get(expr_id)) |into| try self.value_destinations.put(self.allocator, nominal.backing_expr, into);
+                        try self.push(.{ .finish_tag_at = .{ .expr = nominal.backing_expr, .ty = try self.exprType(expr_id) } });
+                    },
+                    .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {
                         // The operand is the nominal's own backing, which a
                         // padded declaration lays out differently from the
                         // operand's record row.
@@ -3136,32 +4213,31 @@ pub const Builder = struct {
             },
             .lambda => try self.lowerClosure(expr_id, expr_id, try self.program.siteCaptures(self.module, expr_id)),
             .closure => |closure| try self.lowerClosure(expr_id, closure.lambda, try self.program.siteCaptures(self.module, expr_id)),
-            .row_coerce => |coerce| {
-                // The coerced value is built straight at its destination's
-                // row (design.md "Row Coercion Primitive").
-                try self.destination_types.put(self.allocator, coerce.value, try self.exprType(expr_id));
-                try self.push(.{ .expr = coerce.value });
-            },
             .structural_eq => |eq| {
-                if (eq.discriminant) |discriminant| {
-                    try self.push(.{ .finish_discriminant_eq = .{ .value_ty = try self.exprType(discriminant.value), .tag = discriminant.tag, .negated = eq.negated } });
+                if (self.bodies().tagDiscriminantEquality(eq.lhs, eq.rhs)) |discriminant| {
+                    try self.push(.{ .finish_discriminant_eq = .{ .value_ty = try self.valueType(discriminant.value), .tag = discriminant.tag, .negated = eq.negated } });
                     try self.push(.{ .expr = discriminant.value });
                     return;
                 }
-                try self.push(.{ .finish_eq = .{ .negated = eq.negated, .operand = try self.exprType(eq.lhs) } });
+                try self.push(.{ .finish_eq = .{ .negated = eq.negated, .operand = try self.valueType(eq.lhs) } });
                 try self.push(.{ .expr = eq.rhs });
                 try self.push(.{ .expr = eq.lhs });
             },
-            .expect => |cond| {
-                try self.push(.{ .finish_expect = expr_id });
-                try self.push(.{ .expr = cond });
+            // An omitted inline expect evaluates nothing: its condition is
+            // never lowered, and the expression is `{}`.
+            .expect => |cond| switch (self.inlineExpectMode()) {
+                .run => {
+                    try self.push(.{ .finish_expect = expr_id });
+                    try self.push(.{ .expr = cond });
+                },
+                .omit => try self.pushValue(try self.unitValue()),
             },
-            .crash => |literal| try self.crashValue(self.bodies().stringLiteral(literal), try self.exprType(expr_id)),
+            .crash => |literal| try self.crashValue(self.bodies().text(literal), try self.exprType(expr_id)),
             .runtime_error => |runtime_error| {
                 // A retired expression evaluates the operands it still
                 // evaluates, each for its effects, then crashes.
-                const checked_ty = self.bodies().expr(expr_id).ty;
-                try self.push(.{ .runtime_error = if (try self.program.converter().hasError(self.module, checked_ty)) null else try self.exprType(expr_id) });
+                const checked_ty = self.bodies().exprType(expr_id);
+                try self.push(.{ .runtime_error = if (try self.program.hasError(self.module, checked_ty)) null else try self.exprType(expr_id) });
                 var index = runtime_error.evaluated.len;
                 while (index > 0) {
                     index -= 1;
@@ -3170,28 +4246,31 @@ pub const Builder = struct {
                 }
             },
             .if_ => |if_| {
-                if (self.tail_exprs.contains(expr_id)) {
-                    for (if_.branches) |branch| try self.tail_exprs.put(self.allocator, branch.body, {});
+                const first_cond = self.bodies().ifBranch(if_.branches[0]).cond;
+                if (self.isTail(expr_id) and !try self.returnsConstructedTag(expr_id)) {
+                    for (if_.branches) |branch| try self.tail_exprs.put(self.allocator, self.bodies().ifBranch(branch).body, {});
                     try self.tail_exprs.put(self.allocator, if_.final_else, {});
                     // Each branch returns; nothing reads the construct's
                     // own value, and each branch starts from the binder
-                    // values the construct started with.
-                    const merge = try self.beginMerge(if (if_.state_merge) |plan| self.bodies().stateMergeBinders(plan) else &.{}, .tail);
+                    // values its condition leaves.
+                    const merge = try self.beginMerge(try self.bodies().stateMergeBinders(expr_id), .tail);
                     try self.push(.unreachable_or_unit);
                     try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = null, .merge = merge } });
-                    try self.push(.{ .expr = if_.branches[0].cond });
+                    try self.push(.{ .expr = first_cond });
                     return;
                 }
                 const result_ty = try self.exprType(expr_id);
                 const result = try self.localOf(result_ty, .frame);
                 const join = self.freshJoin();
-                const merge = try self.beginMerge(if (if_.state_merge) |plan| self.bodies().stateMergeBinders(plan) else &.{}, .joined);
+                const merge = try self.beginMerge(try self.bodies().stateMergeBinders(expr_id), .joined);
                 const after = try self.declareMergeJoin(join, result, merge);
+                for (if_.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().ifBranch(branch).body, result);
+                try self.value_destinations.put(self.allocator, if_.final_else, result);
                 try self.push(.{ .push_value = result });
                 if (merge) |m| try self.push(.{ .enter_merge = m });
                 try self.push(.{ .resume_at = after });
                 try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = join, .merge = merge } });
-                try self.push(.{ .expr = if_.branches[0].cond });
+                try self.push(.{ .expr = first_cond });
             },
             .match_ => |match| {
                 // A match on a layout-resolved low-level whose answer is
@@ -3200,14 +4279,23 @@ pub const Builder = struct {
                     try self.destination_types.put(self.allocator, value, try self.exprType(expr_id));
                     return try self.push(.{ .expr = value });
                 }
-                try self.push(.{ .match_start = expr_id });
+                // A scrutinee that diverges leaves every branch unreachable;
+                // checking relates no pattern to it, so it has no decision
+                // tree.
+                if (try self.bodies().exprDiverges(match.cond, self.inlineExpectMode())) {
+                    const match_ty = self.bodies().exprType(expr_id);
+                    try self.push(.{ .diverged = if (try self.program.hasError(self.module, match_ty)) null else try self.exprType(expr_id) });
+                    try self.push(.discard);
+                    return try self.push(.{ .expr = match.cond });
+                }
+                try self.push(.{ .match_start = .{ .expr = expr_id, .binders = try self.boundBinders(try self.bodies().stateMergeBinders(expr_id)) } });
                 try self.push(.{ .expr = match.cond });
             },
             .binop => |binop| switch (binop.op) {
                 .@"and", .@"or" => try self.lowerShortCircuit(binop.op == .@"and", binop.lhs, binop.rhs),
                 .add, .sub, .mul, .div, .rem, .lt, .gt, .le, .ge, .eq, .ne, .div_trunc, .range_exclusive, .range_inclusive => invariantFmt("binary operator {s} reached Boxy lowering outside a dispatch", .{@tagName(binop.op)}),
             },
-            .for_ => |for_| try self.pushForLoop(for_.pattern, for_.expr, for_.body, for_.plan, for_.mutations),
+            .for_ => |for_| try self.pushForLoop(raw, for_.pattern, for_.expr, for_.body, self.bodies().iteratorForPlan(raw)),
             .field_access => |access| {
                 try self.push(.{ .finish_field_access = expr_id });
                 try self.push(.{ .expr = access.receiver });
@@ -3217,24 +4305,16 @@ pub const Builder = struct {
                 try self.push(.{ .expr = access.tuple });
             },
             .dbg => |inner| {
-                try self.push(.{ .finish_dbg = try self.exprType(inner) });
+                try self.push(.{ .finish_dbg = try self.valueType(inner) });
                 try self.push(.{ .expr = inner });
             },
-            .interpolation => |interpolation| try self.lowerInterpolation(expr_id, interpolation),
+            .interpolation => |interpolation| if (self.bodies().interpolationIsBuiltinStr(expr_id))
+                try self.lowerStrParts(interpolation.strParts())
+            else
+                try self.lowerInterpolation(expr_id),
             .expect_err => |expect_err| {
-                try self.push(.{ .finish_expect_err = .{ .expr = expr_id, .value = try self.exprType(expect_err.expr) } });
+                try self.push(.{ .finish_expect_err = .{ .expr = expr_id, .value = try self.valueType(expect_err.expr) } });
                 try self.push(.{ .expr = expect_err.expr });
-            },
-            .str_from_quote => |quote| {
-                if (quote.conversion_root) |root| return try self.restoreConversionRoot(root, expr_id, .quote, quote.plan);
-                if (quote.plan) |plan| return try self.lowerPlannedLiteral(expr_id, .quote, plan, try self.exprType(expr_id));
-                const ty = try self.exprType(expr_id);
-                const is_str = switch (self.program.store.get(ty)) {
-                    .primitive => |primitive| primitive == .str,
-                    .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
-                };
-                if (!is_str) return try self.rejectedLiteralValue(ty);
-                try self.pushValue(try self.strLiteral(self.bodies().stringLiteral(quote.literal)));
             },
             .return_ => |ret| {
                 // The expression itself never produces a value; its successor
@@ -3244,17 +4324,13 @@ pub const Builder = struct {
                 try self.destination_types.put(self.allocator, ret.expr, self.currentWorker().ret);
                 try self.push(.{ .expr = ret.expr });
             },
-            .unary_not => |operand| {
-                try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = try self.exprType(expr_id) } });
-                try self.push(.{ .expr = operand });
-            },
             .structural_hash => |hash| {
-                try self.push(.{ .finish_hash = .{ .value = try self.exprType(hash.value), .result = try self.exprType(expr_id) } });
+                try self.push(.{ .finish_hash = .{ .value = try self.valueType(hash.value), .result = try self.exprType(expr_id) } });
                 try self.push(.{ .expr = hash.hasher });
                 try self.push(.{ .expr = hash.value });
             },
             .bytes_literal => |literal| {
-                const bytes = self.bodies().stringLiteral(literal);
+                const bytes = self.bodies().text(literal);
                 const local = try self.localOf(try self.exprType(expr_id), .frame);
                 const backing = try self.store.insertStringAligned(bytes, 16);
                 try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .bytes_literal = .{
@@ -3271,7 +4347,6 @@ pub const Builder = struct {
                 try self.emitJump(loop.join, null);
                 try self.push(.{ .unreachable_value = try self.exprType(expr_id) });
             },
-            .pending => invariant("a pending checked expression reached Boxy lowering, which reads only completed checking"),
             .unary_minus => invariant("a unary minus reached Boxy lowering without its checked dispatch"),
             .anno_only => invariant("an annotation-only declaration is read, which resolves to what it requests instead"),
             .hosted_lambda => invariant("a hosted lambda is a hosted template's body root, never a nested expression"),
@@ -3280,14 +4355,14 @@ pub const Builder = struct {
 
     /// Hand an expression's destination type to the subexpressions whose
     /// value is its value.
-    pub fn passDestination(self: *Builder, data: checked.CheckedExprData, destination: TypeId) Allocator.Error!void {
+    pub fn passDestination(self: *Builder, data: bodies_mod.ExprData, destination: TypeId) Allocator.Error!void {
         switch (data) {
             .block => |block| try self.destination_types.put(self.allocator, block.final_expr, destination),
             .if_ => |if_| {
-                for (if_.branches) |branch| try self.destination_types.put(self.allocator, branch.body, destination);
+                for (if_.branches) |branch| try self.destination_types.put(self.allocator, self.bodies().ifBranch(branch).body, destination);
                 try self.destination_types.put(self.allocator, if_.final_else, destination);
             },
-            .match_ => |match| for (match.branches) |branch| try self.destination_types.put(self.allocator, branch.value, destination),
+            .match_ => |match| for (match.branches) |branch| try self.destination_types.put(self.allocator, self.bodies().matchBranch(branch).value, destination),
             .nominal => |nominal| try self.destination_types.put(self.allocator, nominal.backing_expr, try self.structuralType(destination)),
             // A tag's payloads are reached positions of its destination's
             // row (design.md "Row Coercion Primitive").
@@ -3297,18 +4372,31 @@ pub const Builder = struct {
                     .tag_union => |value| value,
                     .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => return,
                 };
-                const name = try store.internName(self.view.nameStore().tagLabelText(tag.name));
+                const name = try store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(tag.name)));
                 for (store.tagSpan(tag_union.tags)) |candidate| {
                     if (candidate.name != name or candidate.payloads.len != tag.args.len) continue;
                     for (tag.args, store.span(candidate.payloads)) |arg, payload_ty| try self.destination_types.put(self.allocator, arg, payload_ty);
                     return;
                 }
             },
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => {},
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .call, .record, .empty_record, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => {},
         }
     }
 
-    pub fn pushExprsReversed(self: *Builder, exprs: []const CheckedExprId) Allocator.Error!void {
+    /// A string concatenated from its parts in order.
+    fn lowerStrParts(self: *Builder, parts: bodies_mod.StrParts) Allocator.Error!void {
+        // An empty literal segment writes nothing: it is not a part.
+        var count: u32 = 0;
+        for (0..parts.len()) |index| count += @intFromBool(!self.bodies().isEmptyStrSegment(parts.at(index)));
+        try self.push(.{ .finish_str = .{ .count = count } });
+        var index = parts.len();
+        while (index > 0) {
+            index -= 1;
+            if (!self.bodies().isEmptyStrSegment(parts.at(index))) try self.push(.{ .expr = parts.at(index) });
+        }
+    }
+
+    pub fn pushExprsReversed(self: *Builder, exprs: []const ExprId) Allocator.Error!void {
         var index = exprs.len;
         while (index > 0) {
             index -= 1;
@@ -3327,28 +4415,114 @@ pub const Builder = struct {
         return local;
     }
 
+    /// A `Str` literal's `count` lowered parts (its non-empty segments and
+    /// its values, in order) written once by `str_from_parts`.
     pub fn finishStr(self: *Builder, count: u32) Allocator.Error!void {
         const parts = try self.popValues(count);
         defer self.allocator.free(parts);
-        if (parts.len == 0) return try self.pushValue(try self.strLiteral(""));
-        var acc = parts[0];
-        for (parts[1..]) |part| {
-            const next = try self.closedLocal(.str);
-            try self.emitLowLevel(next, .str_concat, &.{ acc, part });
-            acc = next;
+        switch (parts.len) {
+            0 => try self.pushValue(try self.strLiteral("")),
+            1 => try self.pushValue(parts[0]),
+            else => {
+                const target = try self.closedLocal(.str);
+                try self.emitLowLevel(target, .str_from_parts, parts);
+                try self.pushValue(target);
+            },
         }
-        try self.pushValue(acc);
     }
 
-    pub fn lowerNumeral(self: *Builder, expr_id: CheckedExprId, numeral: checked.CheckedNumeralData) Allocator.Error!void {
-        if (numeral.conversion_root) |root| return try self.restoreConversionRoot(root, expr_id, .numeral, numeral.plan);
-        if (numeral.plan) |plan| return try self.lowerPlannedLiteral(expr_id, .numeral, plan, try self.exprType(expr_id));
+    /// A list of builtin numerals at a numeric primitive element type, as one
+    /// literal of the elements' packed bytes, exactly as Monotype lowers it
+    /// (`lowerPackedNumeralList`), so the list's code does not grow with its
+    /// length. Null for any other list, which builds its elements one by one.
+    fn packedNumeralList(self: *Builder, expr_id: ExprId, items: []const ExprId) Allocator.Error!?LocalId {
+        if (items.len == 0) return null;
         const ty = try self.exprType(expr_id);
+        if (!try self.closed(ty)) return null;
+        const elem = switch (self.program.store.get(try self.structuralType(ty))) {
+            .list => |elem| elem,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a list's type is not a List"),
+        };
+        const primitive = switch (self.program.store.get(elem)) {
+            .primitive => |primitive| primitive,
+            .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return null,
+        };
+        const width: usize = switch (primitive) {
+            .u8, .i8 => 1,
+            .u16, .i16 => 2,
+            .u32, .i32, .f32 => 4,
+            .u64, .i64, .f64 => 8,
+            .u128, .i128, .dec => 16,
+            .bool, .str, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => return null,
+        };
+        for (items) |item| switch (self.bodies().exprDataKind(item)) {
+            .numeral => if (self.bodies().numeralPlan(@backingInt(item)) != null or self.bodies().literalConversionRoot(@backingInt(item)) != null) return null,
+            .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
+        };
+        const exact_numeral = checked.exact_numeral;
+        const target: exact_numeral.Target = switch (primitive) {
+            inline .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec => |numeric| @field(exact_numeral.Target, @tagName(numeric)),
+            .bool, .str, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // the width switch admits only scalar numerics
+        };
+        const bytes = try self.allocator.alloc(u8, items.len * width);
+        defer self.allocator.free(bytes);
+        for (items, 0..) |item, index| {
+            const exact = self.view.view.module_env.exactNumeral(self.bodies().numeralLiteral(@backingInt(item)));
+            const encoded = (try exact_numeral.encodeBits(self.allocator, exact, target, .little)) orelse return null;
+            @memcpy(bytes[index * width ..][0..width], encoded[0..width]);
+        }
+        const local = try self.localOf(ty, .frame);
+        const backing = try self.store.insertStringAligned(bytes, @intCast(width));
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .bytes_literal = .{
+            .bytes = .{ .backing = backing, .offset = 0, .len = @intCast(bytes.len) },
+            .len = @intCast(items.len),
+        } }, .next = undefined } });
+        return local;
+    }
+
+    /// A numeric literal at `at`: its conversion root's value, its
+    /// conversion `plan`'s result, or a builtin number.
+    pub fn lowerNumeral(self: *Builder, at: LiteralAt, literal: NumeralLiteral, plan: ?static_dispatch.StaticDispatchPlanId, conversion_root: ?checked.ComptimeRootId) Allocator.Error!void {
+        if (conversion_root) |root| return try self.restoreConversionRoot(root, at, .numeral, plan);
+        if (plan) |plan_id| return try self.lowerPlannedLiteral(at.node(), .numeral, plan_id, try self.literalType(at));
+        const ty = try self.literalType(at);
         // A numeral at a non-builtin type with no conversion plan is one
         // whose conversion checking rejected and reported: the checked
         // module records no plan for it, and reaching it is a checked error.
         if (self.program.store.get(ty) != .primitive) return try self.rejectedLiteralValue(ty);
-        try self.pushValue(try self.builtinNumeral(numeral.literal, ty));
+        try self.pushValue(try self.builtinNumeral(literal, ty));
+    }
+
+    /// A literal-only string at `at` whose target is custom or open: its
+    /// conversion root's value, its conversion `plan`'s result, or the
+    /// string itself at a `Str` target.
+    pub fn lowerQuote(self: *Builder, at: LiteralAt, literal: bodies_mod.Text, plan: ?static_dispatch.StaticDispatchPlanId, conversion_root: ?checked.ComptimeRootId) Allocator.Error!void {
+        if (conversion_root) |root| return try self.restoreConversionRoot(root, at, .quote, plan);
+        if (plan) |plan_id| return try self.lowerPlannedLiteral(at.node(), .quote, plan_id, try self.literalType(at));
+        const ty = try self.literalType(at);
+        const is_str = switch (self.program.store.get(ty)) {
+            .primitive => |primitive| primitive == .str,
+            .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
+        };
+        if (!is_str) return try self.rejectedLiteralValue(ty);
+        try self.pushValue(try self.textLiteral(literal));
+    }
+
+    /// The type a literal converts to: a literal expression's own, or a
+    /// custom literal pattern's.
+    fn literalType(self: *Builder, at: LiteralAt) Allocator.Error!TypeId {
+        return switch (at) {
+            .expr => |expr| try self.exprType(expr),
+            .pattern => |pattern| try self.patternType(pattern),
+        };
+    }
+
+    /// A `Str` value of `text`'s bytes.
+    pub fn textLiteral(self: *Builder, text: bodies_mod.Text) Allocator.Error!LocalId {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(self.allocator);
+        try self.bodies().appendText(self.allocator, text, &bytes);
+        return try self.strLiteral(bytes.items);
     }
 
     /// A literal whose conversion checking rejected: the crash a
@@ -3363,10 +4537,10 @@ pub const Builder = struct {
     /// by its instance's literal argument where the plan is open, in place
     /// where it is closed, and a crash where checking rejected the plan or
     /// found its value unreachable.
-    fn lowerPlannedLiteral(self: *Builder, expr_id: CheckedExprId, kind: LIR.LiteralRejectionKind, plan_id: static_dispatch.StaticDispatchPlanId, lit_ty: TypeId) Allocator.Error!void {
+    fn lowerPlannedLiteral(self: *Builder, node: u32, kind: LIR.LiteralRejectionKind, plan_id: static_dispatch.StaticDispatchPlanId, lit_ty: TypeId) Allocator.Error!void {
         switch (self.dispatchPlan(plan_id).resolution) {
-            .direct_closed => try self.lowerLiteralConversion(expr_id, kind, plan_id, lit_ty),
-            .direct_parametric, .evidence_dependent => try self.lowerInstanceLiteral(expr_id, lit_ty),
+            .direct_closed => try self.lowerLiteralConversion(node, kind, plan_id, lit_ty),
+            .direct_parametric, .evidence_dependent => try self.lowerInstanceLiteral(node, lit_ty),
             .checked_error => {
                 try self.emitDispatchCrash(.checked_error);
                 try self.pushValue(try self.localOf(lit_ty, .frame));
@@ -3423,7 +4597,7 @@ pub const Builder = struct {
     /// produces `Try(result_ty, row)`: checking unifies the plan's `Ok`
     /// payload with the literal's type, which is `result_ty` here, and fixes
     /// its error row to closed tags carrying the message.
-    fn lowerLiteralConversion(self: *Builder, expr_id: CheckedExprId, kind: LIR.LiteralRejectionKind, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId) Allocator.Error!void {
+    fn lowerLiteralConversion(self: *Builder, node: u32, kind: LIR.LiteralRejectionKind, plan_id: static_dispatch.StaticDispatchPlanId, result_ty: TypeId) Allocator.Error!void {
         const call_plan = self.dispatchPlan(plan_id);
         if (call_plan.result_mode != .value) invariant("a literal conversion plan has a non-value result mode");
         const checked_types = self.view.types();
@@ -3439,8 +4613,8 @@ pub const Builder = struct {
             },
             .pending, .field_kind, .err, .flex, .rigid, .function, .record, .tuple, .empty_record, .tag_union, .empty_tag_union => invariant("a literal conversion's result is not a Try type"),
         };
-        const try_ty = try self.program.converter().nominalAt(self.module, ret, &.{ result_ty, try self.convert(row) }, self.env);
-        try self.push(.{ .finish_literal_conversion = .{ .expr = expr_id, .kind = kind, .try_ty = try_ty, .result = result_ty } });
+        const try_ty = try self.program.converter().nominalAt(self.module, ret, &.{ result_ty, try self.convert(row) });
+        try self.push(.{ .finish_literal_conversion = .{ .node = node, .kind = kind, .try_ty = try_ty, .result = result_ty } });
         try self.lowerDispatchAt(plan_id, try_ty);
     }
 
@@ -3469,9 +4643,8 @@ pub const Builder = struct {
             }
             try self.emitLinear(.{ .assign_literal = .{ .target = expected, .value = .{ .i64_literal = .{ .value = @intCast(ok_variant.index), .layout_idx = .u32 } }, .next = undefined } });
         } else {
-            const desc = try self.descOf(try_ty);
-            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = try_value, .desc = desc } });
-            try self.emitDyn(expected, .{ .tag_discriminant_of = .{ .desc = desc, .name = try self.nameDesc(ok_name) } });
+            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = try_value, .desc = try self.descOf(try_ty) } });
+            try self.assignIndex(expected, try self.tagIndex(try_ty, ok_name));
         }
         const is_ok = try self.closedLocal(.bool);
         try self.emitLowLevel(is_ok, .num_is_eq, &.{ actual, expected });
@@ -3496,7 +4669,7 @@ pub const Builder = struct {
         if (tags.len == 0) invariant("a literal conversion's error row has no tag");
         const site: LIR.LiteralRejectionSite = .{
             .owner = self.program.lowering_module_ids[@backingInt(self.module)],
-            .checked_expr = @backingInt(conversion.expr),
+            .node = conversion.node,
             .kind = conversion.kind,
         };
         // Each tag of the row carries the message as its one payload.
@@ -3539,13 +4712,13 @@ pub const Builder = struct {
     /// The literal argument in scope for literal requirement `index` (depth 0 is the
     /// innermost scope: an entered scheme's, then the worker's own): the
     /// immortal callable producing the literal's converted value.
-    pub fn scopeLiteral(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!LocalId {
+    pub fn scopeLiteral(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
         if (self.foreign_scopes) |first| {
             const scopes = self.alias_scopes.items[first..];
             // A frame of a literal thunk's chain that lies outside the
             // frames the thunk entered is one the chain never reads.
             if (index.depth >= scopes.len) {
-                if (self.thunk_frames != null) return try self.unreachableWord();
+                if (self.thunk_frames != null) return .{ .static = .zero };
                 invariant("an exact procedure alias's lookup names a literal argument outside the alias's scope");
             }
             return try self.frameLiteral(first + scopes.len - 1 - index.depth, index.index);
@@ -3558,14 +4731,53 @@ pub const Builder = struct {
         var offset: usize = 0;
         for (scopes[0..depth]) |scope| offset += scope.len;
         if (index.index >= scopes[depth].len) invariant("an edge named a literal argument its scope does not have");
-        return self.literal_locals[offset + index.index];
+        return try self.literalInputWord(offset + index.index);
     }
 
     /// Literal argument `index` of the frame at `position` of `alias_scopes`.
-    /// A deferred argument is composed at each read: a read can sit in one
-    /// branch of a conversion, which another branch's read must not reuse.
-    fn frameLiteral(self: *Builder, position: usize, index: u32) Allocator.Error!LocalId {
-        const scope = self.alias_scopes.items[position];
+    /// A deferred argument is resolved in the scope holding the frame's edge.
+    fn frameLiteral(self: *Builder, position: usize, index: u32) Allocator.Error!Word {
+        return try self.scopeFrameLiteral(self.alias_scopes.items[position], position, index);
+    }
+
+    /// Literal argument `index` of `scope`, the frame at `position` of
+    /// `alias_scopes`, whose frames below it are in place. A frame whose edge
+    /// forwards a literal argument of the frame below it holds that frame's,
+    /// so a chain of such frames is followed down to the frame that composes
+    /// it.
+    fn scopeFrameLiteral(self: *Builder, scope: AliasScope, position: usize, index: u32) Allocator.Error!Word {
+        var at_scope = scope;
+        var at = position;
+        var at_index = index;
+        while (self.forwardedFrameLiteral(at_scope, at, at_index)) |below| {
+            at = below.position;
+            at_index = below.index;
+            at_scope = self.alias_scopes.items[at];
+        }
+        return try self.composeFrameLiteral(at_scope, at, at_index);
+    }
+
+    /// The frame and literal argument that literal argument `index` of
+    /// `scope`, the frame at `position`, is, when its edge forwards one of
+    /// the frame below it in the current chain.
+    fn forwardedFrameLiteral(self: *const Builder, scope: AliasScope, position: usize, index: u32) ?struct { position: usize, index: u32 } {
+        const deferred = scope.deferred orelse return null;
+        const edge = switch (deferred) {
+            .edge => |edge| edge,
+            .thunks => return null,
+        };
+        if (index >= scope.literal_requirements.len) invariant("an edge named a literal argument its scope does not have");
+        const forwarded = switch (edge.args[index]) {
+            .forwarded => |forwarded| forwarded,
+            .root, .unbound => return null,
+        };
+        if (position <= (self.foreign_scopes orelse 0)) return null;
+        return .{ .position = position - 1, .index = forwarded };
+    }
+
+    /// Literal argument `index` of `scope`, the frame at `position`, in the
+    /// scope holding the frame's edge when it is deferred.
+    fn composeFrameLiteral(self: *Builder, scope: AliasScope, position: usize, index: u32) Allocator.Error!Word {
         const deferred = scope.deferred orelse {
             if (index >= scope.literals.len) invariant("an edge named a literal argument its scope does not have");
             return scope.literals[index];
@@ -3598,18 +4810,8 @@ pub const Builder = struct {
         }
     }
 
-    /// The word an edge argument the current body never reads takes: a
-    /// literal thunk's chain enters only the frames on the chain, and the
-    /// arguments of its edges that name scopes outside them are read by no
-    /// body the thunk lowers.
-    fn unreachableWord(self: *Builder) Allocator.Error!LocalId {
-        const local = try self.nullWord();
-        try self.static_words.put(self.allocator, local, .zero);
-        return local;
-    }
-
-    /// A word holding null. A recursive dictionary's placeholder is one, which
-    /// keeps that dictionary composed: `dict_patch` fills it at runtime.
+    /// A word holding null, which no reference counting reads: the static
+    /// word `zero`.
     fn nullWord(self: *Builder) Allocator.Error!LocalId {
         const local = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = try self.program.static_descs.nullWordSlot() } }, .next = undefined } });
@@ -3619,9 +4821,9 @@ pub const Builder = struct {
     /// Fill `out` with the literal arguments of a call of `callee` at the
     /// edge `edge` of this body's module: one per literal requirement of the callee's
     /// scheme, from the checked edge arguments (`literalEdgeArgs`).
-    pub fn fillLiteralArgs(self: *Builder, callee: ?WorkerId, edge: checked.LiteralEdge, out: []LocalId) Allocator.Error!void {
+    pub fn fillLiteralArgs(self: *Builder, callee: ?WorkerId, edge: checked.LiteralEdge, out: []Word) Allocator.Error!void {
         if (out.len == 0) return;
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(edge);
+        const args = self.edgeArgs(edge);
         if (args.len != out.len) invariantFmt("an edge's {d} literal arguments do not cover its callee's {d} literal requirements (caller {s}, callee {s}{s})", .{
             args.len,
             out.len,
@@ -3637,16 +4839,16 @@ pub const Builder = struct {
         return switch (self.program.worker(id).key) {
             .template => |key| blk: {
                 const view = self.program.module(key.module);
-                const template = view.view.checked_procedure_templates.templates.items[@backingInt(key.template)];
-                const export_name = view.nameStore().procBase(template.proc_base).export_name orelse break :blk "a template";
+                const template = view.view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
+                const export_name = view.nameStore().procBase(template.proc_base).export_name.get() orelse break :blk "a template";
                 break :blk view.nameStore().exportNameText(export_name);
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot => |_, kind| @tagName(kind),
+            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| @tagName(kind),
         };
     }
 
     /// The literal argument an edge argument source denotes.
-    fn literalArg(self: *Builder, source: checked.LiteralArgSource) Allocator.Error!LocalId {
+    fn literalArg(self: *Builder, source: checked.LiteralArgSource) Allocator.Error!Word {
         return switch (source) {
             .root => |root| try self.rootThunk(root),
             .forwarded => |index| try self.scopeLiteral(.{ .depth = 0, .index = index }),
@@ -3654,16 +4856,17 @@ pub const Builder = struct {
         };
     }
 
-    /// The literal argument of an instantiation no use fixes: like a
-    /// `from_scheme` dictionary, a crash nothing reads.
-    fn unreadLiteralArg(self: *Builder) Allocator.Error!LocalId {
+    /// The literal argument of a generalized lambda no use instantiated, or
+    /// of an instantiation whose literal no value reaches (`.unbound`): like
+    /// a `from_scheme` dictionary, a crash nothing reads.
+    fn unreadLiteralArg(self: *Builder) Allocator.Error!Word {
         return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .unreachable_value), &.{});
     }
 
     /// The immortal callable of this body's module's `literal_argument`
     /// root `root`: its entry wrapper's dictionary entry, which restores the
     /// stored value, or converts the literal where none is stored.
-    pub fn rootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!LocalId {
+    pub fn rootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!Word {
         const key: RootThunkKey = .{ .module = self.module, .root = root };
         if (self.root_thunks.get(key)) |existing| return existing;
         const thunk = try self.composeRootThunk(root);
@@ -3671,30 +4874,17 @@ pub const Builder = struct {
         return thunk;
     }
 
-    /// `rootThunk`'s callable, composed here.
-    fn composeRootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!LocalId {
-        const compile_time_root = self.view.view.compile_time_roots.root(root);
-        const argument = compile_time_root.literal_argument orelse invariant("a literal argument root records no literal argument");
-        // In the compile-time program evaluating the root, a reader reads
-        // its value from its slot once it completes; its wrapper converts
-        // the literal only as the root's own evaluation. A validate-only
-        // root stores no value, so its wrapper converts for every reader.
-        const slot_read = compile_time_root.payload == .pending and !argument.validate_only and self.program.evaluatesRoot(self.module, root);
-        const entry = if (slot_read)
-            try self.program.rootSlotThunkWorker(self.module, root, try self.convert(argument.ty))
-        else blk: {
-            const wrapper = self.program.wrapper_by_root.get(.{ .module = self.module, .root = root }) orelse
-                invariant("a literal argument root has no entry wrapper");
-            break :blk try self.program.methodEntryWorker(try self.program.templateRefWorker(wrapper));
-        };
-        return try self.composeDictionary(entry, &.{});
+    /// `rootThunk`'s callable.
+    fn composeRootThunk(self: *Builder, root: checked.ComptimeRootId) Allocator.Error!Word {
+        const argument = self.view.view.compile_time_roots.root(root).literal_argument orelse invariant("a literal argument root records no literal argument");
+        return try self.composeDictionary(try self.program.rootThunkEntry(self.module, root, try self.convert(argument.ty)), &.{});
     }
 
     /// The literal arguments of `worker` whose scheme takes `bound`, for an
     /// instantiation checking recorded no edge for: a thunk per literal requirement
     /// of each of its scopes, converting the literal at those types
     /// (`WorkerKey.literal_thunk`), captured scopes' after its own.
-    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []LocalId) Allocator.Error!void {
+    pub fn derivedLiteralArgs(self: *Builder, worker_id: WorkerId, bound: []const TypeId, out: []Word) Allocator.Error!void {
         if (out.len == 0) return;
         const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
         defer self.allocator.free(entries);
@@ -3704,7 +4894,7 @@ pub const Builder = struct {
 
     /// Literal argument `index` of `worker_id` whose scheme takes `bound`,
     /// derived as `derivedLiteralArgs` derives every one.
-    fn derivedLiteralArg(self: *Builder, worker_id: WorkerId, bound: []const TypeId, index: u32) Allocator.Error!LocalId {
+    fn derivedLiteralArg(self: *Builder, worker_id: WorkerId, bound: []const TypeId, index: u32) Allocator.Error!Word {
         const entries = try self.program.literalThunks(self.allocator, worker_id, bound);
         defer self.allocator.free(entries);
         if (index >= entries.len) invariant("a worker's literal arguments differ from its scopes' literal_requirements");
@@ -3722,15 +4912,38 @@ pub const Builder = struct {
     /// A literal whose conversion depends on the instance the body runs at:
     /// the value its literal argument produces (design.md "Literal
     /// Arguments"). An interpolation's argument produces its assembler.
-    pub fn lowerInstanceLiteral(self: *Builder, expr_id: CheckedExprId, lit_ty: TypeId) Allocator.Error!void {
-        const index = self.ownLiteralRequirementIndex(expr_id) orelse invariantFmt("a literal whose conversion depends on its instance has no literal_requirement in its scope (worker {s} #{d}, module {d}, expr {d}, alias scopes {d}, foreign {?}, literal scopes {d}, frames {?})", .{ @tagName(self.currentWorker().key), @backingInt(self.worker_id), @backingInt(self.module), @backingInt(expr_id), self.alias_scopes.items.len, self.foreign_scopes, self.currentWorker().literal_scopes.len, self.thunk_frames });
-        const thunk = try self.scopeLiteral(.{ .depth = 0, .index = index });
+    pub fn lowerInstanceLiteral(self: *Builder, node: u32, lit_ty: TypeId) Allocator.Error!void {
+        const index = self.ownLiteralRequirementIndex(node) orelse invariantFmt("a literal whose conversion depends on its instance has no literal_requirement in its scope (worker {s} #{d}, module {d}, expr {d}, alias scopes {d}, foreign {?}, literal scopes {d}, frames {?})", .{ @tagName(self.currentWorker().key), @backingInt(self.worker_id), @backingInt(self.module), node, self.alias_scopes.items.len, self.foreign_scopes, self.currentWorker().literal_scopes.len, self.thunk_frames });
+        const thunk = try self.literalThunkLocal(try self.scopeLiteral(.{ .depth = 0, .index = index }));
         const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = lit_ty, .effectful = false } });
         try self.pushValue(try self.emitErasedCall(thunk, fn_ty, &.{}, lit_ty));
     }
 
-    /// The literal requirement of the innermost scope whose literal is `expr`.
-    fn ownLiteralRequirementIndex(self: *Builder, expr: CheckedExprId) ?u32 {
+    /// The local holding `word`, the thunk of the literal being lowered. A
+    /// literal argument of this worker is read from its type table where its
+    /// literal is, not in the entry chain: only that literal reads it, so
+    /// the body holds each of its literal arguments only across the call
+    /// that converts it, however many it takes (design.md "Literal
+    /// Arguments").
+    fn literalThunkLocal(self: *Builder, word: Word) Allocator.Error!LocalId {
+        const index = switch (word) {
+            .static => return try self.materialize(word),
+            .recipe => |named| switch (self.recipes.get(self.recipes.resolve(named))) {
+                .input => |index| index,
+                // A literal argument of the creator's scope is read through
+                // its table, like any other word of it.
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return try self.materialize(word),
+            },
+        };
+        const table = self.table_local orelse invariant("a worker without a type table read a literal argument");
+        const local = try self.closedLocal(try self.erasedLayout());
+        try self.emitDyn(local, .{ .table_entry = .{ .table = table, .index = index } });
+        return local;
+    }
+
+    /// The literal requirement of the innermost scope whose literal is at
+    /// CIR node `node`.
+    fn ownLiteralRequirementIndex(self: *Builder, node: u32) ?u32 {
         const literal_requirements: []const checked.LiteralRequirement = if (self.foreign_scopes != null or self.alias_scopes.items.len != 0)
             self.alias_scopes.items[self.alias_scopes.items.len - 1].literal_requirements
         else if (self.currentWorker().literal_scopes.len != 0)
@@ -3738,9 +4951,81 @@ pub const Builder = struct {
         else
             &.{};
         for (literal_requirements, 0..) |literal_requirement, index| {
-            if (literal_requirement.edge == .literal and literal_requirement.site.expr == expr and literal_requirement.site.module.eql(self.view.key)) return @intCast(index);
+            if (literal_requirement.edge == .literal and literal_requirement.site.node == node and literal_requirement.site.module.eql(self.view.key)) return @intCast(index);
         }
         return null;
+    }
+
+    /// The body of compile-time root `root_id`'s entry wrapper, where it
+    /// computes the root's value: the root's expression; for a literal
+    /// conversion root, the conversion of its literal; or, for a hoisted
+    /// pattern root, the construct its `hoisted_body` describes. A rejected
+    /// destructure binder's root crashes; an extraction or validation root
+    /// matches its base expression against its pattern, crashing where the
+    /// pattern does not match (`rootPatternMatch`).
+    fn lowerRootBody(self: *Builder, root_id: checked.ComptimeRootId) Allocator.Error!void {
+        const root = self.view.view.compile_time_roots.root(root_id);
+        // An interpolation conversion root runs the conversion on the
+        // literal's segments alone: its values are runtime data.
+        if (root.kind == .interpolation_conversion) {
+            const node = (root.literalNode() orelse invariant("an interpolation conversion root has no literal")).node();
+            const plan = self.bodies().dispatchPlan(node) orelse invariant("an interpolation conversion root's literal has no conversion plan");
+            return try self.lowerLiteralConversion(node, .interpolation, plan, self.currentWorker().ret);
+        }
+        if (root.literalNode()) |literal| return switch (literal) {
+            .expr => |expr| try self.push(.{ .own_expr = expr }),
+            .pattern => |pattern| try self.push(.{ .literal_pattern_conversion = pattern }),
+        };
+        if (root.evaluatedExpr()) |evaluated| return try self.push(.{ .own_expr = evaluated });
+        const body = root.hoisted_body orelse invariant("a compile-time root that evaluates no expression has no hoisted body");
+        switch (body) {
+            .expr, .valueless_binding => invariant("a hoisted root evaluating its expression reached its pattern construct"),
+            .pattern_error => |pattern| {
+                try self.push(.{ .restore_region = self.region });
+                self.region = self.nodeRegion(@backingInt(pattern));
+                try self.push(.{ .runtime_error = if (try self.program.hasError(self.module, root.checked_type)) null else try self.convert(root.checked_type) });
+            },
+            .pattern_extraction => |extraction| try self.pushRootPatternMatch(root_id, extraction.scrutinee_pattern, extraction.base_expr),
+            .pattern_validation => |validation| try self.pushRootPatternMatch(root_id, validation.scrutinee_pattern, validation.base_expr),
+        }
+    }
+
+    /// Lower a hoisted pattern root's base expression, then match it
+    /// against the root's pattern (`rootPatternMatch`).
+    fn pushRootPatternMatch(self: *Builder, root_id: checked.ComptimeRootId, scrutinee_pattern: PatternId, base_expr: ExprId) Allocator.Error!void {
+        try self.push(.{ .restore_region = self.region });
+        self.region = self.nodeRegion(@backingInt(scrutinee_pattern));
+        try self.push(.{ .root_pattern_match = root_id });
+        try self.push(.{ .own_expr = base_expr });
+    }
+
+    /// Pop a hoisted pattern root's base value and match it against the
+    /// root's pattern: where it matches, an extraction root's value is its
+    /// result binder's, and a validation root's is `{}`; where it does not,
+    /// the root crashes.
+    fn rootPatternMatch(self: *Builder, root_id: checked.ComptimeRootId) Allocator.Error!void {
+        const root = self.view.view.compile_time_roots.root(root_id);
+        const body = root.hoisted_body orelse invariant("a hoisted pattern root has no hoisted body");
+        const scrutinee_pattern, const base_expr, const result_pattern: ?PatternId = switch (body) {
+            .pattern_extraction => |extraction| .{ extraction.scrutinee_pattern, extraction.base_expr, extraction.result_pattern },
+            .pattern_validation => |validation| .{ validation.scrutinee_pattern, validation.base_expr, null },
+            .expr, .valueless_binding, .pattern_error => invariant("a hoisted root without a pattern match reached its pattern match"),
+        };
+        const scrutinee = self.popValue();
+        if (self.hole == null) {
+            try self.pushValue(if (try self.program.hasError(self.module, root.checked_type)) try self.closedLocal(.zst) else try self.localOf(try self.convert(root.checked_type), .frame));
+            return;
+        }
+        // A miss fails as the destructure's checked site reports
+        // (`comptimeFailure`).
+        const failure = try self.comptimeFailure(self.view.view.exhaustiveness_sites.lookupByDestructurePattern(scrutinee_pattern));
+        const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(failure, self.store), self.origin(.lowering_glue));
+        try self.testPattern(scrutinee_pattern, scrutinee, try self.exprType(base_expr), miss);
+        if (result_pattern) |pattern| {
+            try self.pushValue(self.binders.get(pattern) orelse invariant("a hoisted extraction root's pattern never bound its result binder"));
+        } else {
+            try self.pushValue(try self.unitValue());
+        }
     }
 
     /// The body of a `literal_argument` root's entry wrapper: the stored
@@ -3749,7 +5034,7 @@ pub const Builder = struct {
     /// at the root's edge.
     pub fn lowerLiteralArgumentRoot(self: *Builder, root_id: checked.ComptimeRootId, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        switch (self.view.view.compile_time_roots.root(root_id).payload) {
+        switch (self.view.view.compile_time_roots.root(root_id).payloadFor(.boxy)) {
             .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = worker.ret, .root = root_id } }),
             .pending, .unevaluated, .discarded => {},
             inline .fn_value, .expect, .runtime => |_, tag| invariantFmt("a literal argument root holding {s} reached lowering", .{@tagName(tag)}),
@@ -3764,11 +5049,8 @@ pub const Builder = struct {
     /// literal converted there.
     pub fn lowerLiteralThunkBody(self: *Builder, key: @FieldType(lower.WorkerKey, "literal_thunk")) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const start = try self.beginErasedWorker(&.{});
+        const start = try self.beginErasedWorker(&.{}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
-        self.literal_locals = &.{};
         var ret_layout: layout.Idx = undefined;
         if (try self.closed(worker.ret)) {
             ret_layout = try self.program.layouts.layoutOf(worker.ret);
@@ -3799,31 +5081,41 @@ pub const Builder = struct {
         if (target.literal_scopes.len == 0) invariant("a literal thunk's target has no scope");
         try self.lowerLiteralChain(target.literal_scopes[0], key.literal_requirement, worker.ret);
         try self.run();
-        try self.finishProc(start.entry, body_start, &.{start.capture_ptr}, ret_layout);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = start.capture_ptr;
-        proc.abi = .erased_record;
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
     }
 
     /// The body of a root slot thunk (`WorkerKey.root_slot`): the read of
     /// the root's compile-time value slot (`pendingValueRead`).
     pub fn lowerRootSlotThunkBody(self: *Builder, key: @FieldType(lower.WorkerKey, "root_slot")) Allocator.Error!void {
         const worker = self.currentWorker().*;
-        const start = try self.beginErasedWorker(&.{});
+        const start = try self.beginErasedWorker(&.{}, .none);
         defer self.allocator.free(start.captures);
-        self.var_descs = &.{};
-        self.dict_locals = &.{};
-        self.literal_locals = &.{};
         const ret_layout = try self.program.layouts.layoutOf(worker.ret);
         const body_start = try self.newHole();
         self.hole = body_start;
         try self.tasks.append(self.allocator, .ret);
         try self.pendingValueRead(key.module, key.root, worker.ret);
         try self.run();
-        try self.finishProc(start.entry, body_start, &.{start.capture_ptr}, ret_layout);
-        const proc = self.store.getProcSpecPtr(worker.proc);
-        proc.erased_capture_arg = start.capture_ptr;
-        proc.abi = .erased_record;
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
+    }
+
+    /// The body of a root restore thunk (`WorkerKey.root_restore`): the
+    /// restore of the polymorphic constant instance its root stored.
+    pub fn lowerRootRestoreBody(self: *Builder, key: @FieldType(lower.WorkerKey, "root_restore")) Allocator.Error!void {
+        const worker = self.currentWorker().*;
+        const node = switch (self.program.module(key.module).view.compile_time_roots.root(key.root).payloadFor(.boxy)) {
+            .const_node => |node| node,
+            .fn_value, .pending, .unevaluated, .discarded, .expect, .runtime => invariant("a root restore thunk's root stored no Boxy value"),
+        };
+        const start = try self.beginErasedWorker(&.{}, .none);
+        defer self.allocator.free(start.captures);
+        const ret_layout = try self.program.layouts.layoutOf(worker.ret);
+        const body_start = try self.newHole();
+        self.hole = body_start;
+        try self.tasks.append(self.allocator, .ret);
+        try self.push(.{ .restore = .{ .source = .{ .module = key.module }, .node = node, .ty = worker.ret, .root = key.root } });
+        try self.run();
+        try self.finishErasedProc(start.entry, body_start, &.{}, ret_layout, start.capture_ptr);
     }
 
     /// Begin a literal chain: the frames it enters are left once the
@@ -3855,20 +5147,78 @@ pub const Builder = struct {
             switch (literal_requirement.edge) {
                 .literal => {
                     if (!literal_requirement.site.module.eql(self.view.key)) invariant("a literal literal_requirement's literal is in another module than its scheme");
-                    const expr = literal_requirement.site.expr;
-                    return switch (self.bodies().expr(expr).data) {
-                        .numeral => |numeral| try self.lowerLiteralConversion(expr, .numeral, numeral.plan orelse invariant("a literal literal_requirement's numeral has no conversion plan"), result_ty),
-                        .str_from_quote => |quote| try self.lowerLiteralConversion(expr, .quote, quote.plan orelse invariant("a literal literal_requirement's quote has no conversion plan"), result_ty),
-                        .interpolation => |interpolation| try self.lowerLiteralConversion(expr, .interpolation, interpolation.plan orelse invariant("a literal literal_requirement's interpolation has no conversion plan"), result_ty),
-                        .pending, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
+                    const node = literal_requirement.site.node;
+                    // Forwarding can enter an imported scheme whose linked
+                    // worker needed no body index. Reading its literal does.
+                    try self.bodies().demandIndex();
+                    // A polymorphic constant's own value is its entry
+                    // wrapper's at the instance (design.md "Polymorphic
+                    // Constants").
+                    if (literal_requirement.site.kind == .constant_instance) return try self.callConstantWrapper(literal_requirement.site.constantRoot(), index, result_ty);
+                    // A custom literal pattern's literal converts at the
+                    // pattern's type.
+                    if (self.bodies().index().nodeKind(node) == .pattern) {
+                        const conversion = self.bodies().literalConversion(node);
+                        const kind: LIR.LiteralRejectionKind = switch (conversion.literal) {
+                            .numeral => .numeral,
+                            .quote => .quote,
+                        };
+                        return try self.lowerLiteralConversion(node, kind, conversion.plan orelse invariant("a literal literal_requirement's pattern literal has no conversion plan"), result_ty);
+                    }
+                    return switch (self.bodies().exprDataKind(@fromBackingInt(node))) {
+                        .numeral => try self.lowerLiteralConversion(node, .numeral, self.bodies().numeralPlan(node) orelse invariant("a literal literal_requirement's numeral has no conversion plan"), result_ty),
+                        .str => try self.lowerLiteralConversion(node, .quote, self.bodies().quotePlan(node) orelse invariant("a literal literal_requirement's quote has no conversion plan"), result_ty),
+                        .interpolation => try self.lowerLiteralConversion(node, .interpolation, self.bodies().dispatchPlan(node) orelse invariant("a literal literal_requirement's interpolation has no conversion plan"), result_ty),
+                        .str_segment, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a literal literal_requirement's literal is not a literal expression"),
                     };
                 },
-                .node, .use => {
+                .node, .use, .requirement, .canonical => {
                     literal_requirements = try self.enterEdge(literal_requirement.edge);
                     index = literal_requirement.callee_requirement;
                 },
             }
         }
+    }
+
+    /// Call the entry wrapper of polymorphic constant `root` of the innermost
+    /// entered frame's module, the frame being its scheme's at the instance
+    /// whose value has type `result_ty`: the wrapper takes that instance's
+    /// descriptors, the frame's dictionaries (a constant hoisted out of a
+    /// generic function keeps the requirements of its variables) and
+    /// literal arguments, and for its own requirement `own`, which its body
+    /// never reads, a crash nothing calls. This is the instance root's
+    /// evaluation, the only place a polymorphic constant's body runs.
+    fn callConstantWrapper(self: *Builder, root: checked.ComptimeRootId, own: u32, result_ty: TypeId) Allocator.Error!void {
+        const wrapper = self.program.wrapper_by_root.get(.{ .module = self.module, .root = root }) orelse
+            invariant("a polymorphic constant's root has no entry wrapper");
+        const callee = try self.program.templateRefWorker(wrapper);
+        const callee_worker = self.program.worker(callee).*;
+        if (callee_worker.params.len != 0) invariant("a polymorphic constant's entry wrapper takes arguments");
+        // The entered frame is the wrapper's scheme at the instance: each
+        // variable takes the frame's type for it, including one the value's
+        // type does not mention, and each row node its position in the
+        // value's type.
+        const bound = try self.program.arena.allocator().alloc(TypeId, callee_worker.scheme_vars.len);
+        const row_node_start = callee_worker.scheme_vars.len - callee_worker.row_nodes.len;
+        for (callee_worker.scheme_vars[0..row_node_start], bound[0..row_node_start]) |variable, *slot| slot.* = try self.convert(variable);
+        const captured = try self.allocator.alloc(lower.Related, callee_worker.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        if (callee_worker.row_nodes.len != 0) {
+            const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ callee_worker.ret, result_ty }}, callee_worker.scheme_vars.len, null, callee_worker.row_nodes, captured);
+            self.allocator.free(related);
+        }
+        try self.program.fillRowNodes(callee, bound, captured);
+        const dictionaries = callee_worker.dictionary_params.len;
+        const hidden = try self.allocator.alloc(Word, bound.len + dictionaries + callee_worker.literal_params);
+        defer self.allocator.free(hidden);
+        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        const frame = self.alias_scopes.items.len - 1;
+        for (callee_worker.dictionary_params, hidden[bound.len..][0..dictionaries]) |param, *dictionary| dictionary.* = try self.frameDictionary(frame, param);
+        for (hidden[bound.len + dictionaries ..], 0..) |*literal, index| {
+            literal.* = if (index == own) try self.unreadLiteralArg() else try self.frameLiteral(frame, @intCast(index));
+        }
+        try self.finishCall(callee, hidden, bound, &.{}, try self.program.signatureAt(callee, callee_worker.ret, bound), result_ty);
     }
 
     /// Enter the frame of the scheme the edge `edge` of this body's module
@@ -3883,30 +5233,83 @@ pub const Builder = struct {
                 const node = table.evidenceNode(node_id);
                 const procedure = switch (node.target.kind) {
                     .procedure => |procedure| procedure,
+                    // A method bound to a polymorphic callable binding: the
+                    // binding's entry wrapper at the substitution checking
+                    // recorded for the dispatch.
+                    .callable_binding => |target| {
+                        const binding = self.program.callableEvalBinding(target);
+                        const callee = try self.callableEvalWrapper(binding.module, binding.template);
+                        const callable = switch (node.instantiation) {
+                            .callable => |callable| callable,
+                            .monomorphic, .alias, .derived_from_callable => invariant("a literal argument's edge to a callable binding has no callable"),
+                        };
+                        const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, .{ .value = callable });
+                    },
                     .local_proc, .structural => invariant("a literal argument's edge instantiates no procedure template"),
                 };
-                const callee = try self.program.templateRefWorker(procedure.template);
-                const subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
-                var deferred = false;
-                self.chain_frame = true;
-                defer self.chain_frame = false;
-                const instance = switch (node.instantiation) {
-                    .alias => try self.aliasTargetInstance(node, callee, edge),
+                const callee = try self.program.templateRefScope(procedure.template);
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                return switch (node.instantiation) {
+                    .alias => try self.enterLiteralAliasTarget(node, callee),
                     .monomorphic, .callable, .derived_from_callable => switch (node.nested) {
-                        .resolved => blk: {
-                            deferred = true;
-                            break :blk try self.callInstanceAt(callee, subst, table.nestedEvidence(node), try self.instantiationCallable(node.instantiation), edge);
-                        },
+                        .resolved => try self.enterSubstitutedWorkerFrame(callee, subst, table.nestedEvidence(node), edge, switch (node.instantiation) {
+                            .callable, .derived_from_callable => |callable| .{ .function = callable },
+                            .monomorphic => .none,
+                            .alias => unreachable, // the enclosing switch entered the alias-chain branch
+                        }),
                         .from_callable => invariant("callable-derived evidence carries no substitution, so checking records no literal edge for it"),
                         .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                     },
                 };
-                defer self.allocator.free(instance.hidden);
-                return try self.enterWorkerFrame(callee, instance, if (deferred) edge else null);
+            },
+            // The instantiation every compilation evaluates a polymorphic
+            // constant at (design.md "Polymorphic Constants"): its entry
+            // wrapper's scheme with every variable sealed, as a scope that
+            // binds none seals it; the frame derives its dictionaries and
+            // literal arguments from those types.
+            .canonical => |template| {
+                const callee = try self.program.templateRefWorker(self.view.view.checked_procedure_templates.templateRef(self.view.key, template));
+                const wrapper_template = self.view.view.checked_procedure_templates.templates.items()[@backingInt(template)];
+                const sealed_fn = try self.program.converter().convert(self.module, wrapper_template.checked_fn_root, .{ .module = self.module, .vars = &.{}, .bound = &.{} });
+                const owned = try self.boundTypesAt(callee, &.{}, sealed_fn);
+                defer self.allocator.free(owned);
+                const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+                try self.enterDerivedFrame(callee, bound);
+                const worker = self.program.worker(callee).*;
+                return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
+            },
+            // The platform's invocation of the app procedure: its frame
+            // derives its dictionaries and literal arguments from its types,
+            // as the invocation's literal thunks do.
+            .requirement => |requirement| {
+                const solution = self.view.view.platform_requirement_solutions.lookupByRequiredIndex(requirement.requires_idx) orelse
+                    invariant("a requirement edge names no solution of its module");
+                const callee = try self.program.templateRefScope(self.view.view.checked_procedure_templates.templateRef(self.view.key, requirement.template));
+                const subst = self.view.view.static_dispatch_plans.site_substitutions.items()[solution.root_subst.start..][0..solution.root_subst.len];
+                const invoked = try self.convert(solution.solved_root);
+                const call_fn = switch (requirement.invokes) {
+                    .procedure => invoked,
+                    .entry_wrapper => try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = invoked, .effectful = false } }),
+                };
+                const owned = try self.boundTypesAt(callee, subst, call_fn);
+                defer self.allocator.free(owned);
+                const bound = try self.program.arena.allocator().dupe(TypeId, owned);
+                try self.enterDerivedFrame(callee, bound);
+                const worker = self.program.worker(callee).*;
+                return if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
             },
             .use => |expr| {
-                if (self.view.view.resolved_value_refs.by_checked_expr[@backingInt(expr)].get()) |ref_id| {
-                    const record = self.view.view.resolved_value_refs.records[@backingInt(ref_id)];
+                // A use of a name a destructuring scheme alias binds
+                // instantiates the declaration's lookup at that use.
+                if (self.destructuredLookup(expr)) |lookup| {
+                    const saved = self.destructured_use;
+                    defer self.destructured_use = saved;
+                    self.destructured_use = .{ .module = self.module, .lookup = lookup, .use = if (saved) |outer| outer.use else expr };
+                    return try self.enterEdge(.{ .use = lookup });
+                }
+                if (self.view.view.resolved_value_refs.lookupIdByExpr(expr)) |ref_id| {
+                    const record = self.view.view.resolved_value_refs.get(ref_id);
                     switch (record.ref) {
                         .local_proc => |local| {
                             const scope_id = local.dispatch_scope orelse invariant("a literal argument's edge uses a local procedure without a scheme");
@@ -3914,30 +5317,38 @@ pub const Builder = struct {
                         },
                         inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| {
                             const use = if (tag == .platform_required_proc) ref.procedure else ref;
-                            const callee = switch (try self.procedureUseCallee(use)) {
+                            const callee = switch (try self.bindingCallee(use.binding, .scope)) {
                                 .worker => |worker_id| worker_id,
                                 .alias => |alias| {
                                     if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
                                     return try self.enterAliasFrame(alias, expr);
                                 },
-                                .callable_eval => invariant("a literal argument's edge uses a computed callable"),
+                                // A use of a callable binding instantiates
+                                // its entry wrapper's scheme, as a read of a
+                                // constant does.
+                                .callable_eval => |eval| return try self.enterSubstitutedWorkerFrame(try self.callableEvalWrapper(eval.module, eval.template), self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) }),
                             };
-                            const use_ty = try self.convert(self.bodies().expr(expr).ty);
-                            self.chain_frame = true;
-                            defer self.chain_frame = false;
-                            const instance = if (tag == .platform_required_proc)
-                                try self.requiredInstanceAt(callee, ref, self.siteSubstitution(expr), use_ty, edge)
-                            else
-                                try self.callInstanceAt(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, use_ty, edge);
-                            defer self.allocator.free(instance.hidden);
-                            return try self.enterWorkerFrame(callee, instance, edge);
+                            if (tag == .platform_required_proc) invariant("a platform requirement's use is no literal argument edge");
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .function = self.bodies().exprType(expr) });
                         },
-                        .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_const, .platform_required_declaration, .platform_required_checked_error => invariant("a literal argument's edge uses no procedure"),
+                        // A use of a constant instantiates its entry
+                        // procedure's scheme, as a read of its value does.
+                        inline .top_level_const, .imported_const, .selected_hoisted_const => |ref, tag| {
+                            const use = if (tag == .selected_hoisted_const) ref.const_use else ref;
+                            const owner = self.program.moduleByKey(use.const_ref.artifact);
+                            const eval = switch (owner.view.const_templates.get(use.const_ref).state) {
+                                .eval_template => |eval| eval,
+                                .reserved, .stored_const, .unimplemented => invariant("a literal argument's edge uses a constant with no entry procedure"),
+                            };
+                            const callee = try self.program.templateRefScope(eval.entry_template);
+                            return try self.enterSubstitutedWorkerFrame(callee, self.siteSubstitution(expr), self.view.view.static_dispatch_plans.siteEvidence(expr) orelse &.{}, edge, .{ .value = self.bodies().exprType(expr) });
+                        },
+                        .local_param, .local_value, .local_mutable_version, .pattern_binder, .platform_required_const, .platform_required_declaration, .platform_required_checked_error => invariant("a literal argument's edge uses no procedure"),
                     }
                 }
                 // A generalized local function's construction: the scope
                 // the function owns.
-                for (self.view.view.checked_procedure_templates.dispatch_scopes, 0..) |scope, scope_index| {
+                for (self.view.view.checked_procedure_templates.dispatch_scopes.items(), 0..) |scope, scope_index| {
                     if (scope.checked_expr == expr) return try self.enterLocalScopeFrame(@fromBackingInt(@intCast(scope_index)), expr);
                 }
                 invariant("a literal argument's edge is neither a use nor a construction");
@@ -3945,45 +5356,93 @@ pub const Builder = struct {
         }
     }
 
-    /// Enter the frame of the template worker `callee` called with
-    /// `instance`.
-    fn enterWorkerFrame(self: *Builder, callee: WorkerId, instance: CallInstance, deferred_edge: ?checked.LiteralEdge) Allocator.Error![]const checked.LiteralRequirement {
+    /// A literal frame borrows the checked substitution. It has no runtime
+    /// arguments, result representation, or hidden descriptor table to build.
+    fn enterSubstitutedWorkerFrame(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge, callable: DeferredDictionaries.Callable) Allocator.Error![]const checked.LiteralRequirement {
         const target = self.program.worker(callee).*;
         const arena = self.program.arena.allocator();
-        const dicts: []const LocalId = if (instance.deferred_dicts != null or target.dictionary_params.len == 0) &.{} else instance.hidden[instance.bound.len..][0..target.dictionary_params.len];
-        const literals = instance.hidden[instance.bound.len + target.dictionary_params.len ..];
-        if (literals.len != target.literal_params) invariant("a call instance's literal arguments differ from its target's literal_requirements");
+        const variables = target.scheme_vars[0 .. target.scheme_vars.len - target.row_nodes.len];
+        const env = try types.LazySubstitution.init(arena, target.module, variables, try self.program.keptSubstitution(callee, subst), self.module, self.env, .{ .module = target.module, .vars = &.{}, .bound = &.{} });
+        var requirements = self.ownScopeRequirements(callee, &.{});
+        requirements.env = env;
+        var dictionaries = try self.deferredDictionaries(evidence, requirements, target.dictionary_params.len);
+        dictionaries.declaring = callee;
+        dictionaries.callable = callable;
+        dictionaries.substitution = subst;
         const literal_requirements: []const checked.LiteralRequirement = if (target.literal_scopes.len == 0) &.{} else target.literal_scopes[0];
-        const deferred: ?DeferredLiterals = if (deferred_edge) |edge| blk: {
-            const args = self.view.view.checked_procedure_templates.literalEdgeArgs(edge);
-            if (args.len != literals.len) invariant("an edge's literal arguments do not cover its callee's literal requirements");
-            break :blk .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
-        } else null;
+        const args = self.edgeArgs(edge);
+        if (args.len != target.literal_params) invariant("an edge's literal arguments do not cover its callee's literal requirements");
+        const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = target.module;
         self.view = self.program.module(target.module);
-        self.env = .{ .module = target.module, .vars = target.scheme_vars, .bound = instance.bound };
+        self.env = env;
         try self.alias_scopes.append(self.allocator, .{
             .params = target.dictionary_params,
-            .dicts = try arena.dupe(LocalId, dicts),
-            .literals = if (deferred == null) try arena.dupe(LocalId, literals) else &.{},
+            .requirements = requirements,
+            .dicts = &.{},
             .literal_requirements = literal_requirements,
             .deferred = deferred,
-            .deferred_dicts = instance.deferred_dicts,
+            .deferred_dicts = dictionaries,
             .saved_env = self.env,
         });
         return literal_requirements;
     }
 
+    /// A dispatch through an exact alias retains every lexical evidence frame,
+    /// but substitutes none of the aliases' unrelated type arguments.
+    fn enterLiteralAliasTarget(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId) Allocator.Error![]const checked.LiteralRequirement {
+        const table = self.view.view.static_dispatch_plans;
+        var alias_step = self.aliasTargetFirstStep(node);
+        var subst: []const checked.CheckedTypeId = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+        var evidence = table.aliasScopeEvidence(node);
+        while (true) {
+            const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, subst, self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+            const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
+            var dictionaries = try self.deferredDictionaries(evidence, context, alias_step.params.len);
+            dictionaries.covered = true;
+            self.module = alias_step.module;
+            self.view = self.program.module(alias_step.module);
+            self.env = env;
+            try self.alias_scopes.append(self.allocator, .{
+                .params = try self.runtimeParams(alias_step.params),
+                .requirements = context,
+                .dicts = &.{},
+                .deferred_dicts = dictionaries,
+                .saved_env = env,
+            });
+            const lookup = alias_step.lookup;
+            subst = self.siteSubstitution(lookup);
+            evidence = self.view.view.static_dispatch_plans.siteEvidence(lookup) orelse &.{};
+            const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(lookup) orelse invariant("an alias's forwarded lookup has no resolved reference");
+            const ref = self.view.view.resolved_value_refs.ref(ref_id);
+            switch (ref) {
+                .local_proc => |local| {
+                    if (!local.is_alias) invariant("an alias chain reaches a non-alias local procedure");
+                    alias_step = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
+                },
+                .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| switch (try self.bindingCallee(use.binding, .scope)) {
+                    .alias => |alias| alias_step = self.callableEvalAliasStep(alias.module, alias.template),
+                    .worker => |target| {
+                        if (target != callee) invariant("an alias's forwarded lookup reaches another target");
+                        return try self.enterSubstitutedWorkerFrame(callee, subst, evidence, .{ .use = lookup }, .{ .function = self.bodies().exprType(lookup) });
+                    },
+                    .callable_eval => invariant("an exact procedure alias reaches a computed callable"),
+                },
+                .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc => invariant("an alias's forwarded lookup names no procedure"),
+            }
+        }
+    }
+
     /// Enter the scope of exact procedure alias `alias` as the site `site`
     /// of this body's module instantiates it. Its literal requirements are
     /// those its forwarded lookup's scheme gives it.
-    fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: CheckedExprId) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterAliasFrame(self: *Builder, alias: AliasCallee, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const alias_step = self.callableEvalAliasStep(alias.module, alias.template);
-        const bound = try self.aliasScopeBound(alias_step, self.siteSubstitution(site), try self.exprType(site));
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
-        const env: types.Env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound };
-        const deferred_dicts = try self.deferredDictionaries(evidence, .{ .module = alias_step.module, .params = alias_step.params, .env = env }, alias_step.params.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = site });
+        const env = try types.LazySubstitution.init(self.program.arena.allocator(), alias_step.module, alias_step.vars, self.siteSubstitution(site), self.module, self.env, .{ .module = alias_step.module, .vars = &.{}, .bound = &.{} });
+        const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = env };
+        const deferred_dicts = try self.deferredDictionaries(evidence, requirements, alias_step.params.len);
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != alias_step.literal_requirements.len) invariant("an alias's use has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.module = alias_step.module;
@@ -3991,6 +5450,7 @@ pub const Builder = struct {
         self.env = env;
         try self.alias_scopes.append(self.allocator, .{
             .params = try self.runtimeParams(alias_step.params),
+            .requirements = requirements,
             .dicts = &.{},
             .literal_requirements = alias_step.literal_requirements,
             .deferred = deferred,
@@ -4002,27 +5462,24 @@ pub const Builder = struct {
 
     /// Enter the frame of the generalized local scope `scope_id` of this
     /// body's module as the site `site` instantiates it.
-    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: CheckedExprId) Allocator.Error![]const checked.LiteralRequirement {
+    fn enterLocalScopeFrame(self: *Builder, scope_id: checked.DispatchScopeId, site: ExprId) Allocator.Error![]const checked.LiteralRequirement {
         const arena = self.program.arena.allocator();
         const scheme = try self.localScheme(scope_id);
         const subst = self.siteSubstitution(site);
-        if (subst.len != 0 and subst.len != scheme.scheme_vars.len) invariant("a local scope's site substitution differs from its scheme");
-        const own_types = try arena.alloc(TypeId, scheme.scheme_vars.len);
-        for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
-            own_ty.* = if (index < subst.len and self.view.types().payload(subst[index]) != .err)
-                try self.convert(subst[index])
-            else
-                try self.program.converter().sealedScheme(self.module, variable);
-        }
-        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const context: ParamContext = .{
+            .module = self.module,
+            .params = self.scopeParams(scope_id),
+            .env = try types.LazySubstitution.init(arena, self.module, scheme.scheme_vars, subst, self.module, self.env, self.env),
+        };
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(site) orelse &.{};
         const deferred_dicts = try self.deferredDictionaries(evidence, context, scheme.dictionaries.len);
-        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = site });
+        const args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(site));
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
         try self.alias_scopes.append(self.allocator, .{
             .params = scheme.dictionaries,
+            .requirements = context,
             .dicts = &.{},
             .literal_requirements = scheme.literal_requirements,
             .deferred = deferred,
@@ -4037,40 +5494,52 @@ pub const Builder = struct {
     /// derived from those types.
     fn enterDerivedFrame(self: *Builder, owner: WorkerId, bound: []const TypeId) Allocator.Error!void {
         const worker = self.program.worker(owner).*;
+        const requirements = self.ownScopeRequirements(owner, bound);
         self.module = worker.module;
         self.view = self.program.module(worker.module);
-        self.env = .{ .module = worker.module, .vars = worker.scheme_vars, .bound = bound };
+        self.env = requirements.env;
         const literal_requirements: []const checked.LiteralRequirement = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
         const params: []const u32 = if (worker.dict_scopes.len == 0) &.{} else worker.dict_scopes[0];
-        const records: []const static_dispatch.EvidenceParamRecord = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0];
         try self.alias_scopes.append(self.allocator, .{
             .params = params,
+            .requirements = requirements,
             .dicts = &.{},
             .literal_requirements = literal_requirements,
             .deferred = .{ .thunks = .{ .owner = owner, .bound = bound } },
-            .deferred_dicts = try self.deferredDictionaries(&.{}, .{ .module = worker.module, .params = records, .env = self.env }, params.len),
+            .deferred_dicts = try self.deferredDictionaries(&.{}, requirements, params.len),
             .saved_env = self.env,
         });
     }
 
-    pub fn restoreConversionRoot(self: *Builder, root_id: checked.ComptimeRootId, expr_id: CheckedExprId, kind: LIR.LiteralRejectionKind, plan_id: ?static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
-        switch (self.view.view.compile_time_roots.root(root_id).payload) {
-            .const_node => |node| try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = try self.exprType(expr_id), .root = root_id } }),
+    /// The requirements of worker `owner`'s own scope, read at the types
+    /// `bound` its scheme's variables take.
+    fn ownScopeRequirements(self: *const Builder, owner: WorkerId, bound: []const TypeId) ParamContext {
+        const worker = self.program.worker(owner).*;
+        return .{
+            .module = worker.module,
+            .params = if (worker.dict_scope_params.len == 0) &.{} else worker.dict_scope_params[0],
+            .env = .{ .module = worker.module, .vars = worker.scheme_vars, .bound = bound },
+        };
+    }
+
+    pub fn restoreConversionRoot(self: *Builder, root_id: checked.ComptimeRootId, at: LiteralAt, kind: LIR.LiteralRejectionKind, plan_id: ?static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
+        switch (self.view.view.compile_time_roots.root(root_id).payloadFor(.boxy)) {
+            .const_node => |node| try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = try self.literalType(at), .root = root_id } }),
             // The literal converts where it is reached: as the root's own
             // evaluation, or at a site no evaluation converts (a literal in
             // a branch). Any other body of the compile-time program
             // evaluating the root reads the value from the root's slot once
             // it completes.
             .pending, .unevaluated => if ((self.own_root != null and self.own_root.? == root_id) or !self.program.evaluatesRoot(self.module, root_id))
-                try self.lowerLiteralConversion(expr_id, kind, plan_id orelse invariant("a literal with a conversion root has no conversion plan"), try self.exprType(expr_id))
+                try self.lowerLiteralConversion(at.node(), kind, plan_id orelse invariant("a literal with a conversion root has no conversion plan"), try self.literalType(at))
             else
-                try self.pendingValueRead(self.module, root_id, try self.exprType(expr_id)),
+                try self.pendingValueRead(self.module, root_id, try self.literalType(at)),
             inline .fn_value, .discarded, .expect, .runtime => |_, tag| invariantFmt("a literal conversion root holding {s} reached runtime lowering", .{@tagName(tag)}),
         }
     }
 
-    pub fn lowerInterpolation(self: *Builder, expr_id: CheckedExprId, interpolation: checked.CheckedInterpolation) Allocator.Error!void {
-        const plan_id = interpolation.plan orelse invariant("an interpolation has no checked conversion plan");
+    pub fn lowerInterpolation(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const plan_id = self.bodies().dispatchPlan(@backingInt(expr_id)) orelse invariant("an interpolation has no checked conversion plan");
         const plan = self.dispatchPlan(plan_id);
         switch (plan.resolution) {
             .direct_closed, .direct_parametric, .evidence_dependent => {},
@@ -4084,6 +5553,23 @@ pub const Builder = struct {
             },
             .structural, .direct_pending => invariant("an interpolation's conversion plan has no callable resolution"),
         }
+        // A `Str` literal: its segments and values are written once by
+        // `str_from_parts`, exactly as a literal the checker already proved
+        // to be `Str` is, and the assembler is not called.
+        const dispatcher_is_str = switch (self.program.store.get(try self.convert(plan.dispatcher_ty))) {
+            .primitive => |primitive| primitive == .str,
+            .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
+        };
+        if (dispatcher_is_str) {
+            const interpolation = self.bodies().exprDataOf(expr_id, .interpolation);
+            try self.push(.{ .finish_str_from_parts = .{ .expr = expr_id, .count = @intCast(interpolation.valueCount()), .result = try self.exprType(expr_id) } });
+            var index = interpolation.valueCount();
+            while (index > 0) {
+                index -= 1;
+                try self.push(.{ .expr = interpolation.value(index) });
+            }
+            return;
+        }
         const try_ty = switch (self.program.store.get(try self.dispatchCallable(plan.resolution, plan.callable_ty))) {
             .function => |function| function.ret,
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("an interpolation's conversion type is not a function type"),
@@ -4094,8 +5580,8 @@ pub const Builder = struct {
         const assembler_ty = try self.tryOkPayload(try_ty);
         try self.push(.{ .finish_interpolation = expr_id });
         switch (plan.resolution) {
-            .direct_closed => try self.lowerLiteralConversion(expr_id, .interpolation, plan_id, assembler_ty),
-            .direct_parametric, .evidence_dependent => try self.lowerInstanceLiteral(expr_id, assembler_ty),
+            .direct_closed => try self.lowerLiteralConversion(@backingInt(expr_id), .interpolation, plan_id, assembler_ty),
+            .direct_parametric, .evidence_dependent => try self.lowerInstanceLiteral(@backingInt(expr_id), assembler_ty),
             .checked_error, .@"unreachable", .structural, .direct_pending => unreachable, // handled above
         }
     }
@@ -4114,21 +5600,18 @@ pub const Builder = struct {
         invariant("a conversion's Try type has no Ok payload");
     }
 
-    pub fn finishInterpolation(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
+    pub fn finishInterpolation(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const assembler = self.popValue();
-        const interpolation = self.bodies().expr(expr_id).data.interpolation;
-        const assembler_ty = try self.convert(interpolation.assembler_ty);
-        const values_ty = switch (self.program.store.get(assembler_ty)) {
-            .function => |function| blk: {
-                const args = self.program.store.span(function.args);
-                if (args.len != 1) invariant("an interpolation assembler does not take exactly the values list");
-                break :blk args[0];
-            },
-            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("an interpolation assembler is not a function"),
-        };
+        const interpolation = self.bodies().exprDataOf(expr_id, .interpolation);
+        const assembler_ty = try self.convert(self.bodies().interpolationAssemblerType(expr_id));
+        const plan = self.bodies().iteratorForPlan(@backingInt(expr_id)) orelse invariant("an interpolation has no checked iterator plan");
         // The values are lowered after the assembler, in order.
-        try self.push(.{ .finish_interpolation_call = .{ .assembler = assembler, .assembler_ty = assembler_ty, .values_ty = values_ty, .count = @intCast(interpolation.values.len), .result = try self.exprType(expr_id) } });
-        try self.pushExprsReversed(interpolation.values);
+        try self.push(.{ .finish_interpolation_call = .{ .assembler = assembler, .assembler_ty = assembler_ty, .plan = plan, .count = @intCast(interpolation.valueCount()), .result = try self.exprType(expr_id) } });
+        var index = interpolation.valueCount();
+        while (index > 0) {
+            index -= 1;
+            try self.push(.{ .expr = interpolation.value(index) });
+        }
     }
 
     /// The `Numeral` value `from_numeral` receives for `literal`, at the
@@ -4196,23 +5679,31 @@ pub const Builder = struct {
     }
 
     pub fn resolvedRef(self: *const Builder, id: checked.ResolvedValueRefId) checked.ResolvedValueRefRecord {
-        return self.view.view.resolved_value_refs.records[@backingInt(id)];
+        return self.view.view.resolved_value_refs.get(id);
     }
 
-    pub fn lowerLookupLocal(self: *Builder, expr_id: CheckedExprId, pattern: CheckedPatternId, resolved: ?checked.ResolvedValueRefId) Allocator.Error!void {
+    pub fn lowerLookupLocal(self: *Builder, expr_id: ExprId, pattern: PatternId, resolved: ?checked.ResolvedValueRefId) Allocator.Error!void {
         if (resolved) |id| return try self.lowerResolvedValue(expr_id, self.resolvedRef(id).ref);
-        const binder = self.bodies().pattern_binder_by_pattern[@backingInt(pattern)].get() orelse invariant("a local lookup named a pattern without a binder");
-        try self.pushValue(self.binders.get(binder) orelse invariant("a local lookup named a binder this body never bound"));
+        try self.pushValue(self.binders.get(pattern) orelse invariant("a local lookup named a binder this body never bound"));
     }
 
-    pub fn lowerLookupExternal(self: *Builder, expr_id: CheckedExprId, resolved: checked.ResolvedValueRefId) Allocator.Error!void {
+    pub fn lowerLookupExternal(self: *Builder, expr_id: ExprId, resolved: checked.ResolvedValueRefId) Allocator.Error!void {
         try self.lowerResolvedValue(expr_id, self.resolvedRef(resolved).ref);
     }
 
     /// The value a lookup `expr_id` resolved to `ref` reads.
-    fn lowerResolvedValue(self: *Builder, expr_id: CheckedExprId, ref: checked.ResolvedValueRef) Allocator.Error!void {
+    fn lowerResolvedValue(self: *Builder, expr_id: ExprId, ref: checked.ResolvedValueRef) Allocator.Error!void {
+        try self.lowerResolvedValueAt(expr_id, ref, null);
+    }
+
+    /// `lowerResolvedValue` with a procedure the lookup names used at the
+    /// function type `at`: for the forwarded lookup of a generalized scheme
+    /// alias, the type of the alias's use, which is the lookup's at that use
+    /// (`lowerAliasUse`), and otherwise (null) the lookup's own type.
+    fn lowerResolvedValueAt(self: *Builder, expr_id: ExprId, ref: checked.ResolvedValueRef, at: ?TypeId) Allocator.Error!void {
         switch (ref) {
             .local_param, .local_value, .pattern_binder, .local_mutable_version => |binding| {
+                if (self.bodies().index().destructuredAliasDecl(binding.binder)) |decl| return try self.lowerDestructuredAliasUse(expr_id, binding.binder, decl);
                 return try self.pushValue(self.binders.get(binding.binder) orelse invariant("a local lookup named a binder this body never bound"));
             },
             .top_level_const, .imported_const => |use| return try self.restoreConstUse(expr_id, use, try self.constReadType(expr_id)),
@@ -4226,24 +5717,84 @@ pub const Builder = struct {
                 return try self.restoreConstUse(expr_id, selected.const_use, try self.constReadType(expr_id));
             },
             .local_proc => |local| {
-                if (local.is_alias) return try self.lowerAliasUse(expr_id, local);
-                return try self.pushValue(try self.localProcUseValue(expr_id, local));
+                if (local.is_alias) {
+                    if (self.binders.get(local.binder)) |value| return try self.pushValue(value);
+                    return try self.lowerAliasUse(expr_id, local, at orelse try self.exprType(expr_id));
+                }
+                return try self.pushValue(try self.localProcUseValue(expr_id, local, at orelse try self.exprType(expr_id)));
             },
-            .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| return try self.procedureValue(expr_id, use, null),
-            .platform_required_proc => |required| return try self.procedureValue(expr_id, required.procedure, required),
+            .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |use| return try self.procedureValue(expr_id, use, null, at orelse try self.exprType(expr_id)),
+            .platform_required_proc => |required| return try self.procedureValue(expr_id, required.procedure, required, at orelse try self.exprType(expr_id)),
             .platform_required_const => |required| return try self.restoreConstUse(expr_id, required.const_use, try self.constReadType(expr_id)),
-            .platform_required_checked_error => return try self.crashValue("runtime error", try self.exprType(expr_id)),
+            .platform_required_checked_error => return try self.crashValue("runtime error", at orelse try self.exprType(expr_id)),
             .platform_required_declaration => invariant("a platform requirement reached lowering unpaired with its app binding"),
         }
     }
 
-    /// A use `expr_id` of a scheme alias: the value its declaration bound,
-    /// or, for an alias with a generalized scheme, its right-hand side
-    /// lowered in the alias's scope as this use instantiates it (its
-    /// variables bound to the use's types, its dictionaries to the use's
-    /// evidence).
-    fn lowerAliasUse(self: *Builder, expr_id: CheckedExprId, local: checked.LocalProcedureBinding) Allocator.Error!void {
-        if (self.binders.get(local.binder)) |value| return try self.pushValue(value);
+    /// A use `expr_id` of `binder`, which the destructuring scheme alias
+    /// declaration `stmt_id` binds: the declaration lowered as this use
+    /// instantiates it, and the value it then binds to `binder`. The
+    /// declaration's variables are those of its pattern's type that this
+    /// body's scope does not bind; each takes the type the use's type gives
+    /// it through the binder's type, and one the binder's type does not
+    /// mention seals as a variable no use relates. The declaration's lookup
+    /// resolves its own requirements at those types.
+    fn lowerDestructuredAliasUse(self: *Builder, expr_id: ExprId, binder: BinderId, stmt_id: StatementId) Allocator.Error!void {
+        const decl = switch (self.bodies().statementData(stmt_id)) {
+            .decl => |decl| decl,
+            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a destructured alias binder's declaration is not a declaration"),
+        };
+        const converter = self.program.converter();
+        const arena = self.program.arena.allocator();
+        const mentioned = try converter.typeVariables(arena, self.module, self.bodies().patternType(decl.pattern));
+        var own: std.ArrayList(checked.CheckedTypeId) = .empty;
+        defer own.deinit(self.allocator);
+        for (mentioned) |variable| {
+            if (std.mem.findScalar(checked.CheckedTypeId, self.env.vars, variable) == null) try own.append(self.allocator, variable);
+        }
+        const outer_count = self.env.vars.len;
+        const vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ own.items, self.env.vars });
+        const generic_bound = try self.allocator.alloc(TypeId, vars.len);
+        defer self.allocator.free(generic_bound);
+        for (generic_bound[0..own.items.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
+        for (generic_bound[own.items.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+        const generic_binder = try converter.convert(self.module, self.bodies().patternType(binder), .{ .module = self.module, .vars = vars, .bound = generic_bound });
+        const related = try self.relateVariablesPartial(&.{.{ generic_binder, try self.exprType(expr_id) }}, outer_count + own.items.len);
+        defer self.allocator.free(related);
+        const bound = try arena.alloc(TypeId, vars.len);
+        for (bound[0..own.items.len], related[outer_count..], own.items) |*slot, ty, variable| {
+            slot.* = ty.get() orelse try converter.sealedScheme(self.module, variable);
+        }
+        @memcpy(bound[own.items.len..], self.env.bound);
+        try self.push(.{ .restore_env = self.env });
+        self.env = .{ .module = self.module, .vars = vars, .bound = bound };
+        // A use nested in an outer destructured use's declaration is
+        // instantiated at the outer use, whose edge composes both.
+        const outer_use = self.destructured_use;
+        try self.push(.{ .restore_destructured_use = outer_use });
+        self.destructured_use = .{
+            .module = self.module,
+            .lookup = decl.expr,
+            .use = if (outer_use) |outer| outer.use else expr_id,
+        };
+        try self.push(.{ .read_binder = binder });
+        try self.push(.{ .bind = .{ .pattern = decl.pattern, .ty = try self.valueType(decl.expr) } });
+        try self.push(.{ .expr = decl.expr });
+    }
+
+    /// A use `expr_id`, at function type `use_ty`, of a scheme alias with a
+    /// generalized scheme (one without is bound where it is declared): its
+    /// right-hand side lowered in the alias's scope as this use instantiates
+    /// it (its variables bound to the use's types, its
+    /// dictionaries to the use's evidence). The right-hand side is the
+    /// alias's forwarded lookup, whose type is the alias's own: at this use
+    /// it is `use_ty`, so the procedure it names is used at `use_ty`, and
+    /// each row node of that procedure takes the type at its position there
+    /// (design.md "Procedure Aliases").
+    fn lowerAliasUse(self: *Builder, expr_id: ExprId, local: checked.LocalProcedureBinding, use_ty: TypeId) Allocator.Error!void {
+        if (base.dev_diagnostics.isSet(.trace_boxy_work)) {
+            std.debug.print("boxy-work: alias use module={d} alias={d} type={d}\n", .{ @backingInt(self.module), @backingInt(local.expr), @backingInt(use_ty) });
+        }
         const scope_id = local.dispatch_scope orelse invariant("an alias without a generalized scheme is bound where it is declared");
         const scheme = try self.localScheme(scope_id);
         const outer_count = self.env.vars.len;
@@ -4252,166 +5803,298 @@ pub const Builder = struct {
         defer self.allocator.free(generic_bound);
         for (generic_bound[0..scheme.scheme_vars.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
         for (generic_bound[scheme.scheme_vars.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
-        const alias_ty = self.bodies().expr(local.expr).ty;
+        const alias_ty = self.bodies().exprType(local.expr);
         const generic_fn = try self.program.converter().convert(self.module, alias_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, try self.exprType(expr_id) }}, outer_count + scheme.scheme_vars.len);
+        const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, outer_count + scheme.scheme_vars.len);
         defer self.allocator.free(related);
         const bound = try self.program.arena.allocator().alloc(TypeId, vars.len);
         // A variable the use's type does not relate takes the use's checked
         // instantiation of it, or, the checker having fixed none, seals as a
         // variable no use relates.
         const subst = self.siteSubstitution(expr_id);
-        for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty orelse
-            if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+        for (bound[0..scheme.scheme_vars.len], related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
+            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
         @memcpy(bound[scheme.scheme_vars.len..], self.env.bound);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
-        const dicts = try self.program.arena.allocator().alloc(LocalId, scheme.dictionaries.len);
+        const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
         const context: ParamContext = .{ .module = self.module, .params = self.scopeParams(scope_id), .env = .{ .module = self.module, .vars = vars, .bound = bound } };
         for (scheme.dictionaries, dicts) |param_index, *dict| {
             if (param_index >= evidence.len) invariant("an alias use's evidence does not cover its dictionaries");
             dict.* = try self.paramDictionary(evidence, param_index, context);
         }
-        const literals = try self.program.arena.allocator().alloc(LocalId, scheme.literal_requirements.len);
-        const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = expr_id });
+        const literals = try self.program.arena.allocator().alloc(Word, scheme.literal_requirements.len);
+        const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(expr_id));
         if (literal_args.len != literals.len) invariant("an alias use has no literal arguments for its scheme's literal_requirements");
         for (literal_args, literals) |source, *word| word.* = try self.literalArg(source);
-        try self.alias_scopes.append(self.allocator, .{ .params = scheme.dictionaries, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
-        self.env = .{ .module = self.module, .vars = vars, .bound = bound };
+        try self.alias_scopes.append(self.allocator, .{ .params = scheme.dictionaries, .requirements = context, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
+        self.env = context.env;
         try self.push(.leave_alias_scope);
-        try self.push(.{ .expr = local.expr });
+        try self.push(.{ .forwarded_lookup = .{ .expr = local.expr, .ty = use_ty } });
     }
 
     /// The function value a use `expr_id` of a local procedure denotes. A
     /// generalized local procedure whose calls pass its own scheme's
     /// instantiation is, as a value, instantiated where it is used: the
     /// value captures the use's descriptors and dictionaries of its scheme.
-    pub fn localProcUseValue(self: *Builder, expr_id: CheckedExprId, local: checked.LocalProcedureBinding) Allocator.Error!LocalId {
+    pub fn localProcUseValue(self: *Builder, expr_id: ExprId, local: checked.LocalProcedureBinding, use_ty: TypeId) Allocator.Error!LocalId {
         // A use checking recorded no evidence for (one inside a rejected
         // expression, evaluated only for its effects) resolves the
         // procedure's dictionaries from its types.
-        return try self.localProcInstanceValue(local, try self.exprType(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id), .{ .use = expr_id }, self.siteSubstitution(expr_id));
+        return try self.localProcInstanceValue(local, use_ty, self.view.view.static_dispatch_plans.siteEvidence(expr_id), .{ .use = expr_id }, self.siteSubstitution(expr_id), null);
     }
+
+    /// What the function value of a local procedure at one use packs: the
+    /// procedure's worker, the values it captures and their types, then its
+    /// table's inputs (`Tables.InputLayout`). A generalized procedure instantiated at the use has the
+    /// procedure's type there, `own_ty`, which the use's own type `use_ty`
+    /// may store differently.
+    pub const LocalProcClosure = struct {
+        callee: WorkerId,
+        values: []const LocalId,
+        capture_types: []const TypeId,
+        /// The callee's table's inputs; none for a procedure whose calls
+        /// pass its table (`Program.perCall`).
+        inputs: []const Word,
+        /// The declaring worker's table, which a call passing the callee's
+        /// table gives it.
+        scope_table: ?Word,
+        adapt: ?struct { own_ty: TypeId, use_ty: TypeId } = null,
+        /// Static methods capture only other checked local procedures. Their
+        /// edges are traversed after reserving the callable, never as LIR values.
+        static_scope: ?LocalProcScope = null,
+    };
+
+    const StaticCallable = struct {
+        closure: LocalProcClosure,
+        inputs: []const Word,
+        recipe: Tables.RecipeId,
+    };
 
     /// The function value of local procedure `local` used at the function
     /// type `use_ty`, whose own scheme's dictionaries `evidence` supplies
-    /// (or, when null, each dispatcher's type resolves).
-    /// `localProcInstanceValue` resolving the procedure's dictionaries from
-    /// its types.
-    fn localProcInstanceValueAt(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId) Allocator.Error!LocalId {
-        return try self.localProcInstanceValue(local, use_ty, null, null, &.{});
+    /// (or, when null, each dispatcher's type resolves). `edge` is the
+    /// checked edge the use is (design.md "Literal Arguments"), whose literal
+    /// arguments the procedure's own scheme's literal requirements take;
+    /// null derives them from the use's types, as the dictionaries are
+    /// derived when `evidence` is null. `subst` is the use's checked
+    /// instantiation of the procedure's scheme, when it recorded one, for
+    /// the variables its type does not relate. `site` owns the evidence and
+    /// substitution when a dispatch selects an imported body-local method.
+    pub fn localProcInstanceValue(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error!LocalId {
+        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site, false)) orelse return try self.localProcValue(local);
+        const inputs = closure.inputs;
+        const packed_closure = if (try self.allClosed(closure.capture_types))
+            try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
+        else
+            try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
+        const adapt = closure.adapt orelse return packed_closure;
+        return try self.adaptValue(packed_closure, adapt.own_ty, adapt.use_ty);
     }
 
-    /// `edge` is the checked edge the use is (design.md "Literal
-    /// Arguments"), whose literal arguments the procedure's own scheme's
-    /// literal requirements take; null derives them from the use's types, as the
-    /// dictionaries are derived when `evidence` is null. `subst` is the use's
-    /// checked instantiation of the procedure's scheme, when it recorded one,
-    /// for the variables its type does not relate.
-    pub fn localProcInstanceValue(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId) Allocator.Error!LocalId {
-        const lambda_expr = switch (self.bodies().expr(local.expr).data) {
+    /// The function value of local procedure `local` at the function type
+    /// `use_ty` as an immortal callable: a method declared in a function
+    /// body, which captures no values, as a descriptor's override or a
+    /// dictionary holds it. `localProcInstanceValue` gives its arguments.
+    pub fn localProcWord(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error!Word {
+        const closure = (try self.localProcClosureAt(local, use_ty, evidence, edge, subst, site, true)) orelse try self.localProcClosureWithCaptures(local, true);
+        return .{ .recipe = try self.immortalRecipe(closure) };
+    }
+
+    /// The immortal callable recipe of `closure`, adapted to its use's type.
+    fn immortalRecipe(self: *Builder, closure: LocalProcClosure) Allocator.Error!Tables.RecipeId {
+        if (closure.values.len != 0) invariant("an immortal function value captures a value, which methods never do");
+        if (self.program.worker(closure.callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
+        const scope = closure.static_scope orelse invariant("a static callable has no producer capture context");
+        const arena = self.program.arena.allocator();
+        const inputs = closure.inputs;
+        for (self.static_callables.items) |active| {
+            if (active.closure.callee != closure.callee or active.closure.static_scope.?.declaration != scope.declaration or
+                !std.meta.eql(active.closure.adapt, closure.adapt) or !std.mem.eql(TypeId, active.closure.capture_types, closure.capture_types) or
+                active.inputs.len != inputs.len) continue;
+            const same_inputs = for (active.inputs, inputs) |a, b| {
+                if (!std.meta.eql(a, b)) break false;
+            } else true;
+            if (same_inputs) return active.recipe;
+        }
+        const reserved = try self.recipes.reserve();
+        try self.static_callables.append(self.allocator, .{ .closure = closure, .inputs = inputs, .recipe = reserved });
+        defer _ = self.static_callables.pop();
+        const worker = self.program.worker(closure.callee).*;
+        const has_table = !self.program.perCall(closure.callee) and inputs.len != 0;
+        const captures = try arena.alloc(Word, worker.captures.len + @intFromBool(has_table));
+        for (worker.captures, closure.capture_types, captures[0..worker.captures.len]) |capture, ty, *word| {
+            const local = (try self.program.localProcBinding(self.module, capture.pattern)) orelse
+                invariant("an immortal local method captures invocation-specific data rather than a local procedure");
+            const use_ty = try self.program.substitute(self.allocator, ty, scope.bound);
+            word.* = try self.localProcWord(local, use_ty, null, null, &.{}, null);
+        }
+        if (has_table) captures[worker.captures.len] = try self.tableWord(closure.callee, inputs);
+        const callable = try self.recipes.intern(.{ .callable = .{ .entry = closure.callee, .captures = captures } });
+        const result = if (closure.adapt) |adapt| switch (try self.adaptDictionary(.{ .recipe = callable }, adapt.own_ty, adapt.use_ty)) {
+            .recipe => |id| id,
+            .static => invariant("an adapted recipe became static"),
+        } else callable;
+        self.recipes.setSame(reserved, result);
+        return reserved;
+    }
+
+    /// `localProcInstanceValue`'s closure for a generalized local procedure
+    /// whose calls pass its own scheme's instantiation, instantiated at the
+    /// use; null for any other local procedure, whose function value is the
+    /// one its declaration bound (`localProcClosure`).
+    fn localProcClosureAt(self: *Builder, local: checked.LocalProcedureBinding, use_ty: TypeId, evidence: ?[]const static_dispatch.CheckedEvidence, edge: ?checked.LiteralEdge, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView, comptime static_captures: bool) Allocator.Error!?LocalProcClosure {
+        const arena = self.program.arena.allocator();
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure| closure.lambda,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
-        const scope_id = self.program.local_scopes.get(.{ .module = self.module, .expr = lambda_expr }) orelse
-            return try self.localProcValue(local);
+        const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse return null;
         var scheme = try self.localScheme(scope_id);
-        if (!scheme.per_call or (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0)) return try self.localProcValue(local);
-        const scope_worker, const per_call = try self.localProcWorker(local);
+        if (!scheme.per_call or scheme.isEmpty()) return null;
+        const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
+        const scope_worker = scope.declaring;
         const declaring = self.program.worker(scope_worker).*;
-        const per_call_worker = self.program.worker(per_call).*;
+        const per_call_worker = self.program.worker(scope.worker).*;
         const outer_count = declaring.scheme_vars.len;
+        // Built from a declaration context, the procedure's types are read in
+        // its callee's scope, whose dictionaries the evidence of its scheme
+        // can name, and its function value is a dictionary's method, an
+        // immortal composition.
+        const saved_env = self.env;
+        const saved_foreign = self.foreign_scopes;
+        const saved_scopes = self.alias_scopes.items.len;
+        defer {
+            self.env = saved_env;
+            self.foreign_scopes = saved_foreign;
+            self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
+        }
+        if (scope.declaration != null) {
+            self.env = .{ .module = self.module, .vars = declaring.scheme_vars, .bound = scope.bound };
+            try self.alias_scopes.append(self.allocator, .{
+                .params = declaring.dictionary_params,
+                .requirements = .{ .module = self.module, .params = if (declaring.dict_scope_params.len == 0) &.{} else declaring.dict_scope_params[0], .env = self.env },
+                .dicts = scope.dicts,
+                .literals = scope.literals,
+                .literal_requirements = if (declaring.literal_scopes.len == 0) &.{} else declaring.literal_scopes[0],
+                .declaration = scope.declaration,
+                .saved_env = self.env,
+            });
+            self.foreign_scopes = saved_scopes;
+        }
         const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ declaring.scheme_vars, scheme.scheme_vars });
         defer self.allocator.free(vars);
-        const generic_bound = try self.allocator.alloc(TypeId, vars.len);
-        defer self.allocator.free(generic_bound);
-        for (generic_bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
-        const lambda_ty = self.bodies().expr(lambda_expr).ty;
-        const generic_fn = try self.program.converter().convert(self.module, lambda_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        // The procedure's own variables take the types the use's
-        // instantiation gives them.
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, vars.len);
+        const lambda_ty = self.bodies().exprType(lambda_expr);
+        const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, scope.bound, use_ty);
+        const generic_fn = relation.generic_fn;
+        const related = relation.related;
         defer self.allocator.free(related);
-        // A variable the use's type does not reach, like the type of a
-        // numeral only the body's methods fix, takes the type those methods
-        // give it.
-        for (related[0..outer_count], self.env.bound[0..outer_count]) |*slot, ty| {
-            if (slot.* == null) slot.* = ty;
-        }
-        try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
         scheme.per_call = false;
         const callee = try self.program.lambdaWorker(scope_worker, lambda_expr, per_call_worker.captures, per_call_worker.capture_types, generic_fn, scheme);
-        const values = try self.allocator.alloc(LocalId, per_call_worker.captures.len);
-        defer self.allocator.free(values);
-        const declared = self.declared_captures.get(lambda_expr);
-        for (per_call_worker.captures, values, 0..) |capture, *value, index| {
-            value.* = if (declared) |captured| captured[index] else self.capturedValue(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is used");
-        }
-        var declaring_dicts: usize = 0;
-        for (declaring.dict_scopes) |dict_scope| declaring_dicts += dict_scope.len;
-        const descs = try self.allocator.alloc(LocalId, vars.len);
-        defer self.allocator.free(descs);
-        @memcpy(descs[0..outer_count], self.var_descs[0..outer_count]);
-        const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
-        defer self.allocator.free(own_types);
-        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
-            own_ty.* = ty orelse if (index < subst.len and self.view.types().payload(subst[index]) != .err)
-                try self.convert(subst[index])
-            else
-                try self.program.converter().sealedScheme(self.module, variable);
-        }
-        try self.resolveOwnKinds(lambda_ty, scheme, own_types);
-        for (descs[outer_count..], own_types) |*desc, own_ty| desc.* = try self.descOf(own_ty);
-        const dicts = try self.allocator.alloc(LocalId, scheme.dictionaries.len + declaring_dicts);
-        defer self.allocator.free(dicts);
-        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
-        for (scheme.dictionaries, dicts[0..scheme.dictionaries.len]) |param_index, *dict| {
-            if (evidence) |entries| {
-                if (param_index >= entries.len) invariant("a local procedure use's evidence does not cover its dictionaries");
-                dict.* = try self.paramDictionary(entries, param_index, context);
-            } else {
-                const param = context.params[param_index];
-                const converter = self.program.converter();
-                dict.* = try self.dictionaryFromType(.{
-                    .module = context.module,
-                    .method = param.method,
-                    .structural = param.structural,
-                    .dispatcher = try converter.convert(context.module, param.dispatcher_ty, context.env),
-                    .callable = try converter.convert(context.module, param.callable_ty, context.env),
-                });
+        const values = try arena.alloc(LocalId, if (static_captures) 0 else per_call_worker.captures.len);
+        if (!static_captures) {
+            const declared = self.declared_captures.get(lambda_expr);
+            for (per_call_worker.captures, values, 0..) |capture, *value, index| {
+                value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
             }
         }
-        @memcpy(dicts[scheme.dictionaries.len..], self.dict_locals[self.dict_locals.len - declaring_dicts ..]);
+        const own_types = try self.localSchemeOwnTypes(scheme, lambda_ty, related[outer_count..], subst, site);
+        defer self.allocator.free(own_types);
+        const own_descs = try self.descWords(own_types);
+        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const dicts = try self.localSchemeDictionaries(scheme, context, evidence, site);
         // The procedure's own scheme's literal arguments, then the
         // declaring scope's.
-        var declaring_literals: usize = 0;
-        for (declaring.literal_scopes) |literal_scope| declaring_literals += literal_scope.len;
-        const literals = try self.allocator.alloc(LocalId, scheme.literal_requirements.len + declaring_literals);
-        defer self.allocator.free(literals);
+        const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         if (edge) |use_edge| {
-            try self.fillLiteralArgs(null, use_edge, literals[0..scheme.literal_requirements.len]);
+            try self.fillLiteralArgs(null, use_edge, literals);
         } else {
-            const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ self.env.bound[0..outer_count], own_types });
+            const bound_all = try std.mem.concat(self.allocator, TypeId, &.{ scope.bound, own_types });
             defer self.allocator.free(bound_all);
-            try self.derivedLiteralArgs(callee, bound_all, literals[0..scheme.literal_requirements.len]);
+            try self.derivedLiteralArgs(callee, bound_all, literals);
         }
-        @memcpy(literals[scheme.literal_requirements.len..], self.literal_locals[self.literal_locals.len - declaring_literals ..]);
-        const words = try std.mem.concat(self.allocator, LocalId, &.{ dicts, literals });
-        defer self.allocator.free(words);
-        const closure = if (try self.allClosed(per_call_worker.capture_types))
-            try self.packClosure(callee, values, per_call_worker.capture_types, descs, words)
-        else
-            try self.packDynamicClosure(callee, values, per_call_worker.capture_types, descs, words);
+        const inputs = try self.lambdaInputs(callee, scope.table, try std.mem.concat(arena, Word, &.{ own_descs, dicts, literals }));
         // The procedure's type at this use, in this worker's variables.
         const use_bound = try self.allocator.alloc(TypeId, vars.len);
         defer self.allocator.free(use_bound);
-        for (use_bound[0..outer_count], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+        @memcpy(use_bound[0..outer_count], scope.bound);
         @memcpy(use_bound[outer_count..], own_types);
         const procedure_ty = try self.program.converter().convert(self.module, lambda_ty, .{ .module = self.module, .vars = vars, .bound = use_bound });
-        return try self.adaptValue(closure, procedure_ty, use_ty);
+        return .{
+            .callee = callee,
+            .values = values,
+            .capture_types = per_call_worker.capture_types,
+            .inputs = inputs,
+            .scope_table = scope.table,
+            .adapt = .{ .own_ty = procedure_ty, .use_ty = use_ty },
+            .static_scope = if (static_captures) scope else null,
+        };
+    }
+
+    /// The generic function type of lambda `lambda_expr`, whose
+    /// generalized-local scope is `scheme`, over the variables `vars` (the
+    /// declaring scope's, whose types are `outer_bound`, then the scope's
+    /// own), and what a use at function type `use_ty` relates each to. A
+    /// declaring variable the use's type does not reach, like the type of a
+    /// numeral only the body's methods fix, takes its declaring type, and
+    /// the scope's requirements relate what they determine. Caller frees
+    /// `related`.
+    fn localSchemeRelation(self: *Builder, scheme: lower.LocalScheme, lambda_expr: ExprId, vars: []const checked.CheckedTypeId, outer_bound: []const TypeId, use_ty: TypeId) Allocator.Error!struct { generic_fn: TypeId, related: []lower.Related } {
+        const generic_bound = try self.allocator.alloc(TypeId, vars.len);
+        defer self.allocator.free(generic_bound);
+        for (generic_bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
+        const generic_fn = try self.program.converter().convert(self.module, self.bodies().exprType(lambda_expr), .{ .module = self.module, .vars = vars, .bound = generic_bound });
+        const related = try self.relateVariablesPartial(&.{.{ generic_fn, use_ty }}, vars.len);
+        errdefer self.allocator.free(related);
+        for (related[0..outer_bound.len], outer_bound) |*slot, ty| {
+            if (slot.* == .none) slot.* = .some(ty);
+        }
+        try self.program.relateThroughRequirements(self.module, vars, scheme.params, related);
+        return .{ .generic_fn = generic_fn, .related = related };
+    }
+
+    /// The types of a generalized-local scope's own variables at a use, from
+    /// what the use relates to them (`own_related`): where it relates
+    /// nothing, the use's checked substitution `subst` (read in `site`'s
+    /// view, when there is one), or the variable sealed. Caller frees.
+    fn localSchemeOwnTypes(self: *Builder, scheme: lower.LocalScheme, lambda_ty: checked.CheckedTypeId, own_related: []const lower.Related, subst: []const checked.CheckedTypeId, site: ?*const types.ModuleView) Allocator.Error![]TypeId {
+        const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
+        errdefer self.allocator.free(own_types);
+        const declaring_module = self.module;
+        const declaring_view = self.view;
+        for (own_types, own_related, scheme.scheme_vars, 0..) |*own_ty, ty, variable, index| {
+            own_ty.* = ty.get() orelse if (index < subst.len and (site orelse declaring_view).types().payloadTag(subst[index]) != .err) blk: {
+                self.enterSiteView(site);
+                defer self.leaveSiteView(declaring_module, declaring_view);
+                break :blk try self.convert(subst[index]);
+            } else try self.program.converter().sealedScheme(self.module, variable);
+        }
+        try self.resolveOwnKinds(lambda_ty, scheme, own_types);
+        return own_types;
+    }
+
+    /// The dictionaries of a generalized-local scope at a use whose
+    /// requirements `context` reads at the use's types: from the use's
+    /// `evidence` (read in `site`'s view, when there is one), or, when
+    /// checking recorded none, resolved from those types.
+    fn localSchemeDictionaries(self: *Builder, scheme: lower.LocalScheme, context: ParamContext, evidence: ?[]const static_dispatch.CheckedEvidence, site: ?*const types.ModuleView) Allocator.Error![]Word {
+        const dicts = try self.program.arena.allocator().alloc(Word, scheme.dictionaries.len);
+        const declaring_module = self.module;
+        const declaring_view = self.view;
+        for (scheme.dictionaries, dicts) |param_index, *dict| {
+            if (evidence) |entries| {
+                if (param_index >= entries.len) invariant("a local procedure use's evidence does not cover its dictionaries");
+                self.enterSiteView(site);
+                defer self.leaveSiteView(declaring_module, declaring_view);
+                dict.* = try self.paramDictionary(entries, param_index, context);
+            } else {
+                dict.* = try self.derivedParamDictionary(param_index, context);
+            }
+        }
+        return dicts;
     }
 
     /// The function value of the local procedure a dispatch edge `node`
@@ -4419,49 +6102,410 @@ pub const Builder = struct {
     /// in a function body is a local procedure of that body, which this
     /// body is, or is nested in.
     pub fn localMethodValue(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!LocalId {
-        const target = switch (node.target.kind) {
-            .local_proc => |target| target,
-            .procedure, .structural => invariant("a local method value names a procedure that is not local"),
-        };
-        if (self.program.moduleByIdx(node.target.module_idx).index != self.module) invariant("a method declared in a function body is dispatched outside its module");
-        const local: checked.LocalProcedureBinding = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope };
-        const table = self.view.view.static_dispatch_plans;
-        const evidence: ?[]const static_dispatch.CheckedEvidence = switch (node.nested) {
-            .resolved => table.nestedEvidence(node),
-            .from_callable => null,
-            .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
-        };
-        const subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
-        return try self.localProcInstanceValue(local, fn_ty, evidence, null, subst);
+        const method = try self.localMethod(node);
+        const site = self.view;
+        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        self.enterSiteView(declaring);
+        defer self.leaveSiteView(site.index, site);
+        return try self.localProcInstanceValue(method.local, fn_ty, method.evidence, null, method.subst, site);
     }
 
-    /// The worker that declares local procedure `local` (this worker or one
-    /// it is nested in) and the procedure's worker there. A procedure whose
-    /// declaring body never ran here (it ran at compile time, and a closure
-    /// it built was stored) gets its worker now.
-    pub fn localProcWorker(self: *Builder, local: checked.LocalProcedureBinding) Allocator.Error!struct { WorkerId, WorkerId } {
-        const closure_expr = self.bodies().expr(local.expr);
-        const lambda_expr = switch (closure_expr.data) {
-            .lambda => local.expr,
-            .closure => |closure| closure.lambda,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+    /// `localMethodValue` as an immortal callable, which a dictionary holds.
+    pub fn localMethodWord(self: *Builder, node: static_dispatch.EvidenceNode, fn_ty: TypeId) Allocator.Error!Word {
+        const method = try self.localMethod(node);
+        const site = self.view;
+        const declaring = self.program.moduleByIdx(node.target.module_idx);
+        self.enterSiteView(declaring);
+        defer self.leaveSiteView(site.index, site);
+        return try self.localProcWord(method.local, fn_ty, method.evidence, null, method.subst, site);
+    }
+
+    /// The local procedure a dispatch edge `node` selected, and the edge's
+    /// evidence and substitution of its scheme.
+    fn localMethod(self: *Builder, node: static_dispatch.EvidenceNode) Allocator.Error!struct { local: checked.LocalProcedureBinding, evidence: ?[]const static_dispatch.CheckedEvidence, subst: []const checked.CheckedTypeId } {
+        const target = switch (node.target.kind) {
+            .local_proc => |target| target,
+            .procedure, .structural, .callable_binding => invariant("a local method value names a procedure that is not local"),
         };
-        const captures = try self.program.siteCaptures(self.module, local.expr);
-        var scope_worker = self.worker_id;
-        while (true) {
-            if (self.program.worker_ids.get(.{ .lambda = .{ .module = self.module, .expr = lambda_expr, .outer = scope_worker } })) |id| return .{ scope_worker, id };
-            switch (self.program.worker(scope_worker).key) {
-                .lambda => |key| scope_worker = key.outer,
-                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot => break,
+        const table = self.view.view.static_dispatch_plans;
+        return .{
+            .local = .{ .binder = target.binder, .expr = target.expr, .dispatch_scope = target.dispatch_scope },
+            .evidence = switch (node.nested) {
+                .resolved => table.nestedEvidence(node),
+                .from_callable => null,
+                .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
+            },
+            .subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len],
+        };
+    }
+
+    /// Read in `site`'s view, when there is one (`localProcInstanceValue`).
+    fn enterSiteView(self: *Builder, site: ?*const types.ModuleView) void {
+        const view = site orelse return;
+        self.module = view.index;
+        self.view = view;
+    }
+
+    fn leaveSiteView(self: *Builder, module: ModuleIndex, view: *const types.ModuleView) void {
+        self.module = module;
+        self.view = view;
+    }
+
+    /// The declaration context a function value of the local procedure
+    /// whose lambda is `lambda_expr` is built from: the innermost one being
+    /// built whose callee is the template owning the procedure's site. There
+    /// is none when this body is, or is nested in, that template's body: a
+    /// local procedure named in this body is then this body's own, even
+    /// while it builds the dictionaries of a call of its own procedure.
+    fn localProcDeclaration(self: *Builder, lambda_expr: ExprId) Allocator.Error!?*Declaration {
+        const innermost = self.declaration orelse return null;
+        const owner = (try self.localProcOwnerTemplate(lambda_expr)) orelse return null;
+        var chain = self.worker_id;
+        while (!self.isTemplateWorker(chain, owner)) {
+            switch (self.program.worker(chain).key) {
+                .lambda => |key| chain = key.outer,
+                .template, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return try self.ownerDeclaration(innermost, owner),
             }
         }
-        // No body of the chain declared it: the chain is a stored closure
-        // restored in its procedure's scope, and the procedure is declared
-        // in that scope's body, which ran at compile time.
-        const scope = self.program.worker(scope_worker).*;
-        const own: ?lower.LocalScheme = if (self.program.local_scopes.get(.{ .module = self.module, .expr = lambda_expr })) |scope_id| blk: {
+        return null;
+    }
+
+    /// The declaration context of an instance of template `owner` for the
+    /// local procedure a slot of `innermost` reaches. A caller building the
+    /// dictionaries of a call of `owner` has that instance's context. A
+    /// captured codec requirement of `owner`'s scheme can also be handed on
+    /// to a scheme whose body instantiates `owner`, and from there outward,
+    /// so its codec is built by a caller of that scheme: the instance is
+    /// then the one reached by entering, from the slot being built, each
+    /// edge that handed the requirement on (`forwardedDeclaration`).
+    fn ownerDeclaration(self: *Builder, innermost: *Declaration, owner: TemplateKey) Allocator.Error!*Declaration {
+        var next: ?*Declaration = innermost;
+        while (next) |declaration| : (next = declaration.outer) {
+            if (declaration.scope == .procedure and self.isTemplateWorker(declaration.worker, owner)) return declaration;
+        }
+        var current = innermost;
+        while (current.scope != .procedure or !self.isTemplateWorker(current.worker, owner)) current = try self.forwardedDeclaration(current);
+        return current;
+    }
+
+    /// The template owning the site of the local procedure whose lambda is
+    /// `lambda_expr`, when it has one.
+    fn localProcOwnerTemplate(self: *Builder, lambda_expr: ExprId) Allocator.Error!?TemplateKey {
+        const site_index = (try self.program.nestedProcSite(self.module, lambda_expr)) orelse
+            invariant("a local procedure has no nested procedure site");
+        const owner = switch (self.view.view.nested_proc_sites.sites.items()[site_index].owner) {
+            .template => |ref| ref,
+            .default_root => return null,
+        };
+        return .{ .module = self.program.moduleByKey(.{ .bytes = owner.artifact.bytes }).index, .template = owner.template };
+    }
+
+    /// Whether worker `id` is template `template`'s.
+    fn isTemplateWorker(self: *Builder, id: WorkerId, template: TemplateKey) bool {
+        return switch (self.program.worker(id).key) {
+            .template => |key| key.module == template.module and key.template == template.template,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+        };
+    }
+
+    /// The declaration context of the instance the edge handing on the
+    /// captured requirement `declaration` is building a slot for
+    /// instantiates in its callee's body, the edge checking recorded
+    /// (`EvidenceParamRecord.forwarded`). The edge is read in the callee's
+    /// scope at the context's types, whose dictionaries are the context's,
+    /// so a dictionary the edge hands on from that scope is adapted to the
+    /// interface the instance's requirement names (design.md "Sealed Result
+    /// Rows"). The instance's own slot for the requirement is the slot being
+    /// built, which it reads as the reserved recipe.
+    fn forwardedDeclaration(self: *Builder, declaration: *Declaration) Allocator.Error!*Declaration {
+        const param = declaration.reading orelse invariant("a declaration context builds no slot for the local procedure reached from it");
+        for (declaration.forwards.items) |forward| {
+            if (forward.param == param) return forward.declaration;
+        }
+        try self.materializeDeclarationTypes(declaration);
+        const arena = self.program.arena.allocator();
+        switch (declaration.scope) {
+            .procedure => {},
+            // The alias chain's first scope hands the requirement on through
+            // each alias's forwarded lookup to the procedure it reaches.
+            .alias => |alias| {
+                const dicts = try arena.alloc(Word, declaration.dicts.len);
+                for (dicts, 0..) |*dict, slot| dict.* = try self.declarationDictionary(declaration, slot);
+                const instance = try self.aliasChainInstance(.{
+                    .callee = declaration.worker,
+                    .first = alias.first,
+                    .bound = declaration.bound,
+                    .dicts = dicts,
+                    .literals = alias.literals,
+                    .literal_source = alias.literal_source,
+                    .call_fn = alias.call_fn,
+                });
+                return try self.recordForwardedDeclaration(declaration, param, .{ .callee = declaration.worker, .instance = instance, .param = try self.aliasChainParam(alias.first, param) });
+            },
+        }
+        const context = self.templateParamContext(declaration.worker, declaration.bound);
+        if (param >= context.params.len) invariant("a declaration context's slot names a parameter its scheme does not have");
+        const worker = self.program.worker(declaration.worker).*;
+        const words = try self.declarationWords(declaration);
+        const saved_module = self.module;
+        const saved_view = self.view;
+        const saved_env = self.env;
+        const saved_foreign = self.foreign_scopes;
+        const saved_scopes = self.alias_scopes.items.len;
+        defer {
+            self.module = saved_module;
+            self.view = saved_view;
+            self.env = saved_env;
+            self.foreign_scopes = saved_foreign;
+            self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
+        }
+        // The instance is composed in full, whatever frame reads it.
+        self.module = context.module;
+        self.view = self.program.module(context.module);
+        try self.view.bodies().demandIndex();
+        self.env = context.env;
+        try self.alias_scopes.append(self.allocator, .{
+            .params = worker.dictionary_params,
+            .requirements = context,
+            .dicts = &.{},
+            .literals = words.literals,
+            .literal_requirements = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0],
+            .declaration = declaration,
+            .saved_env = self.env,
+        });
+        self.foreign_scopes = saved_scopes;
+        // The requirement is handed on edge by edge, through the local
+        // procedures of the body it is handed on in, each of whose scopes is
+        // entered at the edge into it, up to the procedure the last edge
+        // instantiates.
+        var params = context.params;
+        var at = param;
+        var outer_vars: []const checked.CheckedTypeId = worker.scheme_vars;
+        var outer_bound: []const TypeId = declaration.bound;
+        const reached: ForwardingTarget = while (true) {
+            if (at >= params.len) invariant("a forwarded requirement names a parameter its scope does not have");
+            const requirement = params[at];
+            if (requirement.source != .scheme_requirement) invariant("a local procedure of another body was reached from a requirement that is no captured codec requirement");
+            switch (requirement.forwarded.edge) {
+                .none => invariant("a captured codec requirement handed on to another scheme recorded no edge"),
+                .use => |expr| {
+                    const use: ExprId = @fromBackingInt(@backingInt(expr));
+                    const resolved = self.bodies().resolvedRef(use) orelse invariant("a forwarding edge's use resolves to nothing");
+                    const evidence = self.view.view.static_dispatch_plans.siteEvidence(use) orelse invariant("a forwarding edge's use has no evidence");
+                    // The use's function type, as its parent reads it; the
+                    // destinations this body's lowering records are another body's.
+                    const use_ty = if (self.bodies().rowCoercion(use)) |wide| try self.convert(wide) else try self.exprType(use);
+                    switch (self.resolvedRef(resolved).ref) {
+                        inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
+                            .worker => |id| break .{ .callee = id, .instance = try self.callInstanceAt(id, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }), .param = requirement.forwarded.callee_param },
+                            // The requirement reaches the procedure the
+                            // alias chain forwards to through each alias's
+                            // forwarded lookup.
+                            .alias => |alias| break .{
+                                .callee = alias.target,
+                                .instance = try self.aliasUseInstance(alias, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
+                                .param = try self.aliasChainParam(self.callableEvalAliasStep(alias.module, alias.template), requirement.forwarded.callee_param),
+                            },
+                            .callable_eval => invariant("a forwarding edge's use names a computed callable, which has no scheme to hand a requirement on to"),
+                        },
+                        .local_proc => |local| {
+                            // A local alias's chain reaches a procedure, as a
+                            // top-level alias's does.
+                            if (local.is_alias) {
+                                const first = self.localAliasStep(self.module, local.expr, local.dispatch_scope);
+                                const target = try self.aliasChainTarget(first);
+                                break .{
+                                    .callee = target,
+                                    .instance = try self.aliasStepUseInstance(first, target, self.siteSubstitution(use), evidence, use_ty, .{ .use = use }),
+                                    .param = try self.aliasChainParam(first, requirement.forwarded.callee_param),
+                                };
+                            }
+                            const entered = try self.enterForwardingLocalScope(local, use, use_ty, evidence, outer_vars, outer_bound);
+                            params = entered.params;
+                            outer_vars = entered.vars;
+                            outer_bound = entered.bound;
+                            at = requirement.forwarded.callee_param;
+                        },
+                        .platform_required_proc, .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("a forwarding edge's use names no procedure"),
+                    }
+                },
+                .node => |node_id| {
+                    const table = self.view.view.static_dispatch_plans;
+                    const node = table.evidenceNode(node_id);
+                    const callee = try self.methodTargetWorker(node.target);
+                    switch (node.instantiation) {
+                        // The edge instantiated the scope of the alias the
+                        // method is bound to, whose chain reaches the target.
+                        .alias => break .{
+                            .callee = callee,
+                            .instance = try self.aliasTargetInstance(node, callee, .{ .node = node_id }),
+                            .param = try self.aliasChainParam(self.aliasTargetFirstStep(node), requirement.forwarded.callee_param),
+                        },
+                        .monomorphic, .callable, .derived_from_callable => {},
+                    }
+                    const nested = switch (node.nested) {
+                        .resolved => table.nestedEvidence(node),
+                        .from_callable, .through_alias => invariant("a forwarding dispatch edge's evidence is not resolved at the edge"),
+                    };
+                    const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
+                    break .{ .callee = callee, .instance = try self.callInstanceAt(callee, subst, nested, try self.instantiationCallable(node.instantiation), .{ .node = node_id }), .param = requirement.forwarded.callee_param };
+                },
+            }
+        };
+        return try self.recordForwardedDeclaration(declaration, param, reached);
+    }
+
+    /// The declaration context of `reached`'s instance, entered from slot
+    /// `param` of `declaration`, recorded there for later reads.
+    fn recordForwardedDeclaration(self: *Builder, declaration: *Declaration, param: u32, reached: ForwardingTarget) Allocator.Error!*Declaration {
+        const arena = self.program.arena.allocator();
+        const callee = reached.callee;
+        const instance = reached.instance;
+        defer self.allocator.free(instance.hidden);
+        const target = self.program.worker(callee).*;
+        const count = target.dictionary_params.len;
+        if (std.mem.findScalar(u32, target.dictionary_params, reached.param) == null) invariant("a forwarding edge fills a parameter that is no dictionary of its callee");
+        const dicts = try arena.alloc(?Word, count);
+        for (dicts, instance.hidden[instance.bound.len..][0..count]) |*slot, word| slot.* = word;
+        const building = try arena.alloc(bool, count);
+        @memset(building, false);
+        const forwarded = try arena.create(Declaration);
+        forwarded.* = .{
+            .worker = callee,
+            .bound = instance.bound,
+            .words = .{
+                .descs = try arena.dupe(Word, instance.hidden[0..instance.bound.len]),
+                .literals = try arena.dupe(Word, instance.hidden[instance.bound.len + count ..]),
+            },
+            .dicts = dicts,
+            .building = building,
+            .source = .forwarded,
+            .outer = declaration,
+            .reading = reached.param,
+        };
+        try declaration.forwards.append(arena, .{ .param = param, .declaration = forwarded });
+        return forwarded;
+    }
+
+    /// The procedure the edges handing a captured requirement on reach, its
+    /// instance there, and its parameter the requirement fills.
+    const ForwardingTarget = struct { callee: WorkerId, instance: CallInstance, param: u32 };
+
+    /// Enter the scope of generalized local procedure `local` at its use
+    /// `use` (of function type `use_ty`, with `evidence` for the scope's
+    /// requirements) by a body whose variables `outer_vars` take
+    /// `outer_bound`: a frame holding the scope's dictionaries at its
+    /// requirements, read at the types the use gives the scope's variables.
+    /// Returns the scope's requirements, by parameter, and its variables
+    /// and their types after the body's.
+    fn enterForwardingLocalScope(self: *Builder, local: checked.LocalProcedureBinding, use: ExprId, use_ty: TypeId, evidence: []const static_dispatch.CheckedEvidence, outer_vars: []const checked.CheckedTypeId, outer_bound: []const TypeId) Allocator.Error!struct { params: []const static_dispatch.EvidenceParamRecord, vars: []const checked.CheckedTypeId, bound: []const TypeId } {
+        const arena = self.program.arena.allocator();
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
+            .lambda => local.expr,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+        };
+        const scope_id = (try self.program.localScope(self.module, lambda_expr)) orelse
+            invariant("a local procedure that hands a captured requirement on has no scope of its own");
+        const scheme = try self.localScheme(scope_id);
+        const vars = try std.mem.concat(arena, checked.CheckedTypeId, &.{ outer_vars, scheme.scheme_vars });
+        const relation = try self.localSchemeRelation(scheme, lambda_expr, vars, outer_bound, use_ty);
+        defer self.allocator.free(relation.related);
+        const own_types = try self.localSchemeOwnTypes(scheme, self.bodies().exprType(lambda_expr), relation.related[outer_bound.len..], self.siteSubstitution(use), null);
+        defer self.allocator.free(own_types);
+        const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
+        const dicts = try self.localSchemeDictionaries(scheme, context, evidence, null);
+        const literals = try arena.alloc(Word, scheme.literal_requirements.len);
+        try self.fillLiteralArgs(null, .{ .use = use }, literals);
+        try self.alias_scopes.append(self.allocator, .{
+            .params = scheme.dictionaries,
+            .requirements = context,
+            .dicts = dicts,
+            .literals = literals,
+            .literal_requirements = scheme.literal_requirements,
+            .saved_env = self.env,
+        });
+        self.env = context.env;
+        return .{ .params = context.params, .vars = vars, .bound = try std.mem.concat(arena, TypeId, &.{ outer_bound, own_types }) };
+    }
+
+    /// The parameter of the procedure an alias chain reaches that the chain
+    /// fills with parameter `param` of the scope of its first alias, `first`:
+    /// each alias's forwarded lookup is an edge whose evidence fills the next
+    /// scheme's parameter with the alias's own, evidence naming the alias's
+    /// scope at depth zero.
+    fn aliasChainParam(self: *Builder, first: AliasStep, param: u32) Allocator.Error!u32 {
+        var alias_step = first;
+        var at = param;
+        while (true) {
+            if (at >= alias_step.params.len) invariant("an alias chain hands on a parameter its alias's scope does not have");
+            const evidence = self.program.module(alias_step.module).view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse
+                invariant("an alias's forwarded lookup has no evidence");
+            var filled: ?u32 = null;
+            for (evidence, 0..) |entry, index| switch (entry.resolution) {
+                .constraint => |constraint| if (constraint.index.depth == 0 and constraint.index.index == at) {
+                    if (filled != null) invariant("an alias's forwarded lookup fills two parameters with one requirement");
+                    filled = @intCast(index);
+                },
+                .direct, .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+            };
+            at = filled orelse invariant("an alias's forwarded lookup does not hand its captured requirement on");
+            alias_step = (try self.nextAliasStep(alias_step)) orelse return at;
+        }
+    }
+
+    /// The procedure the alias chain whose first step is `first` reaches.
+    fn aliasChainTarget(self: *Builder, first: AliasStep) Allocator.Error!WorkerId {
+        var alias_step = first;
+        while (try self.nextAliasStep(alias_step)) |next| alias_step = next;
+        const view = self.program.module(alias_step.module);
+        const ref_id = view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
+            invariant("a forwarded procedure alias lookup has no resolved reference");
+        return switch (view.view.resolved_value_refs.ref(ref_id)) {
+            inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| switch (try self.procedureUseCallee(ref)) {
+                .worker => |id| id,
+                .alias, .callable_eval => invariant("an alias chain's last lookup names no procedure template"),
+            },
+            .platform_required_proc, .local_proc, .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("an alias chain's last lookup names no procedure template"),
+        };
+    }
+
+    /// The alias the forwarded lookup of alias step `alias_step` names, or null
+    /// when it names the procedure the chain reaches.
+    fn nextAliasStep(self: *Builder, alias_step: AliasStep) Allocator.Error!?AliasStep {
+        const view = self.program.module(alias_step.module);
+        const ref_id = view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
+            invariant("a forwarded procedure alias lookup has no resolved reference");
+        return switch (view.view.resolved_value_refs.ref(ref_id)) {
+            .local_proc => |local| if (local.is_alias)
+                self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
+            else
+                invariant("an alias chain reaches a local procedure, which a forwarding alias never does"),
+            inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc => |ref| blk: {
+                const resolved = self.program.procedureBinding(ref.binding);
+                break :blk switch (resolved.body) {
+                    .callable_eval_template => |template_id| if (self.program.module(resolved.module).view.callable_eval_templates.templates[@backingInt(template_id)].forwarded_lookup != .none)
+                        self.callableEvalAliasStep(resolved.module, template_id)
+                    else
+                        invariant("an alias chain reaches a computed callable, which a forwarding alias never does"),
+                    .direct_template => null,
+                    .checked_error => invariant("an alias chain reaches a rejected binding"),
+                };
+            },
+            .platform_required_proc => null,
+            .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .platform_required_declaration, .platform_required_checked_error, .platform_required_const => invariant("a procedure alias forwards only to a procedure, as checking requires"),
+        };
+    }
+
+    /// The worker of local procedure `lambda_expr` (of closure expression
+    /// `closure_expr`, capturing `captures`) declared in `outer`'s body,
+    /// created now when that body was never lowered here: it ran at compile
+    /// time, and a closure it built was stored.
+    fn declaredLambdaWorker(self: *Builder, outer: WorkerId, lambda_expr: ExprId, closure_ty: checked.CheckedTypeId, captures: []const checked.CheckedCapture) Allocator.Error!WorkerId {
+        const scope = self.program.worker(outer).*;
+        const own: ?lower.LocalScheme = if (try self.program.localScope(self.module, lambda_expr)) |scope_id| blk: {
             const scheme = try self.localScheme(scope_id);
-            break :blk if (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0) null else scheme;
+            break :blk if (scheme.isEmpty()) null else scheme;
         } else null;
         const vars = if (own) |scheme| try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ scope.scheme_vars, scheme.scheme_vars }) else try self.allocator.dupe(checked.CheckedTypeId, scope.scheme_vars);
         defer self.allocator.free(vars);
@@ -4469,29 +6513,108 @@ pub const Builder = struct {
         defer self.allocator.free(bound);
         for (bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
         const env: types.Env = .{ .module = self.module, .vars = vars, .bound = bound };
-        const fn_ty = try self.program.converter().convert(self.module, closure_expr.ty, env);
+        const fn_ty = try self.program.converter().convert(self.module, closure_ty, env);
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
-        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture.pattern, try self.program.converter().convert(self.module, self.bodies().pattern(capture.pattern).ty, env));
-        return .{ scope_worker, try self.program.lambdaWorker(scope_worker, lambda_expr, captures, capture_types, fn_ty, own) };
+        for (captures, capture_types) |capture, *capture_ty| capture_ty.* = try self.capturedType(capture.pattern, try self.program.converter().convert(self.module, self.bodies().patternType(capture.pattern), env));
+        return try self.program.lambdaWorker(outer, lambda_expr, captures, capture_types, fn_ty, own);
+    }
+
+    /// The scope a function value of local procedure `local` is built in.
+    /// From `declaration`, it is the context's callee's; otherwise it is the
+    /// worker of this worker's chain that declares the procedure, whose
+    /// body this body is or is nested in.
+    fn localProcWorker(self: *Builder, local: checked.LocalProcedureBinding, declaration: ?*Declaration) Allocator.Error!LocalProcScope {
+        const closure_expr = self.bodies().expr(local.expr);
+        const lambda_expr = switch (closure_expr.data) {
+            .lambda => local.expr,
+            .closure => |closure| closure.lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+        };
+        const captures = try self.program.siteCaptures(self.module, local.expr);
+        const context = declaration orelse {
+            var scope_worker = self.worker_id;
+            const found = while (true) {
+                if (self.program.worker_ids.get(.{ .lambda = .{ .module = self.module, .expr = lambda_expr, .outer = scope_worker } })) |id| break id;
+                switch (self.program.worker(scope_worker).key) {
+                    .lambda => |key| scope_worker = key.outer,
+                    // The chain's procedure declares it but never lowered
+                    // its declaration here: the chain is a stored closure
+                    // of that procedure, whose body ran at compile time.
+                    .template => if (if (try self.localProcOwnerTemplate(lambda_expr)) |owner| self.isTemplateWorker(scope_worker, owner) else false)
+                        break try self.declaredLambdaWorker(scope_worker, lambda_expr, closure_expr.ty, captures)
+                    else
+                        invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
+                    .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a local procedure's function value is built outside its declaring body with no declaration context"),
+                }
+            };
+            const declaring = self.program.worker(scope_worker).*;
+            return .{
+                .declaring = scope_worker,
+                .worker = found,
+                .bound = self.env.bound[0..declaring.scheme_vars.len],
+                .table = try self.scopeTableWord(scope_worker),
+                .dicts = &.{},
+                .literals = &.{},
+                .declaration = null,
+            };
+        };
+        // A procedure built from a declaration context is a method of a type
+        // its callee's body declares, outside every generalized local other
+        // than its own scheme's. What it captures are the other local
+        // procedures of that body it refers to (`localProcCaptureValue`).
+        switch (self.view.view.nested_proc_sites.sites.items()[(try self.program.nestedProcSite(self.module, lambda_expr)).?].lexical_scope) {
+            .root => {},
+            .generalized => |scope_id| if (try self.program.localScope(self.module, lambda_expr) != scope_id)
+                invariant("a local procedure built from a declaration context is declared in a generalized local"),
+        }
+        const worker = try self.declaredLambdaWorker(context.worker, lambda_expr, closure_expr.ty, captures);
+        const dicts = try self.program.arena.allocator().alloc(Word, context.dicts.len);
+        for (dicts, 0..) |*dict, slot| dict.* = try self.declarationDictionary(context, slot);
+        const words = try self.declarationWords(context);
+        // The declaring worker is a procedure template, whose table's inputs
+        // are its scope.
+        const table: ?Word = if (self.program.inputCount(context.worker) == 0) null else try self.tableWord(context.worker, try std.mem.concat(self.program.arena.allocator(), Word, &.{ words.descs, dicts, words.literals }));
+        return .{
+            .declaring = context.worker,
+            .worker = worker,
+            .bound = context.bound,
+            .table = table,
+            .dicts = dicts,
+            .literals = words.literals,
+            .declaration = context,
+        };
+    }
+
+    /// What a function value of a local procedure captures for `capture`:
+    /// the value its declaration captured (`declared`), when this body
+    /// declared it; built from the declaration context `declaration`, the
+    /// function value of the other local procedure of the callee's body it
+    /// names, built from the same context, since a method of a type declared
+    /// in a function body captures only the local procedures it refers to;
+    /// otherwise the value visible here.
+    fn localProcCaptureValue(self: *Builder, capture: checked.CheckedCapture, declared: ?LocalId, declaration: ?*Declaration) Allocator.Error!LocalId {
+        if (declared) |value| return value;
+        if (declaration != null) {
+            const local = (try self.program.localProcBinding(self.module, capture.pattern)) orelse
+                invariant("a local procedure built from a declaration context captures a value that is not a local procedure");
+            return try self.localProcValue(local);
+        }
+        return self.capturedValue(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is used");
     }
 
     /// The type a callable captures `pattern`'s binder at: its value's type
     /// `ty`, or for a recursive value, the slot's.
-    fn capturedType(self: *Builder, pattern: CheckedPatternId, ty: TypeId) Allocator.Error!TypeId {
-        const binder = self.bodies().pattern_binder_by_pattern[@backingInt(pattern)].get() orelse
-            invariant("a closure capture named a pattern without a binder");
-        if (!self.bodies().patternBinder(binder).recursive_value) return ty;
+    fn capturedType(self: *Builder, pattern: PatternId, ty: TypeId) Allocator.Error!TypeId {
+        if (!self.bodies().binder(pattern).recursive_value) return ty;
         return try self.recursiveSlotType(ty);
     }
 
     /// What a callable captures for `pattern`'s binder: its value, or for a
     /// recursive value, its slot.
-    fn capturedValue(self: *Builder, pattern: CheckedPatternId) ?LocalId {
-        const binder = self.bodies().pattern_binder_by_pattern[@backingInt(pattern)].get() orelse
-            invariant("a closure capture named a pattern without a binder");
-        if (self.bodies().patternBinder(binder).recursive_value) return self.recursive_slots.get(binder);
-        return self.binders.get(binder);
+    fn capturedValue(self: *Builder, pattern: PatternId) ?LocalId {
+        if (self.bodies().binder(pattern).recursive_value) return self.recursive_slots.get(pattern);
+        return self.binders.get(pattern);
     }
 
     /// The slot type of a recursive value of type `ty`: a `Box` of the
@@ -4514,45 +6637,45 @@ pub const Builder = struct {
         const payload = try self.localOf(tuple_ty, .view);
         try self.emitEntry(.{ .dyn = .{ .target = payload, .data = try self.store.addStmtRow(LIR.DynOp, .{ .box_payload_addr = .{ .box = slot, .desc = try self.descOf(tuple_ty) } }), .next = undefined } });
         const value = try self.localOf(value_ty, .view);
-        try self.emitEntry(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = 0 } }), .next = undefined } });
+        try self.emitEntry(.{ .dyn = .{ .target = value, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = payload, .desc = try self.descOf(tuple_ty), .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         return value;
     }
 
     /// The recursive value binders `pattern` binds.
-    fn recursiveBinders(self: *Builder, pattern: CheckedPatternId, out: *std.ArrayList(checked.PatternBinderId)) Allocator.Error!void {
-        var stack: std.ArrayList(CheckedPatternId) = .empty;
+    fn recursiveBinders(self: *Builder, pattern: PatternId, out: *std.ArrayList(BinderId)) Allocator.Error!void {
+        var stack: std.ArrayList(PatternId) = .empty;
         defer stack.deinit(self.allocator);
         try stack.append(self.allocator, pattern);
         while (stack.pop()) |current| {
-            switch (self.bodies().pattern(current).data) {
-                .assign => |binder| if (self.bodies().patternBinder(binder).recursive_value) try out.append(self.allocator, binder),
-                .as => |as| {
-                    if (self.bodies().patternBinder(as.binder).recursive_value) try out.append(self.allocator, as.binder);
+            switch (self.bodies().patternDataKind(current)) {
+                .assign => if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current),
+                .as => {
+                    const as = self.bodies().patternDataOf(current, .as);
+                    if (self.bodies().binder(current).recursive_value) try out.append(self.allocator, current);
                     try stack.append(self.allocator, as.pattern);
                 },
-                .applied_tag => |tag| try stack.appendSlice(self.allocator, tag.args),
-                .nominal => |nominal| try stack.append(self.allocator, nominal.backing_pattern),
-                .record_destructure => |destructs| for (destructs) |destruct| switch (destruct.kind) {
-                    .required, .sub_pattern, .rest => |sub| try stack.append(self.allocator, sub),
-                },
-                .list => |list| {
+                .applied_tag => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .applied_tag).args),
+                .nominal => try stack.append(self.allocator, self.bodies().patternDataOf(current, .nominal).backing_pattern),
+                .record_destructure => for (self.bodies().patternDataOf(current, .record_destructure)) |destruct| try stack.append(self.allocator, self.bodies().recordDestructPattern(destruct)),
+                .list => {
+                    const list = self.bodies().patternDataOf(current, .list);
                     try stack.appendSlice(self.allocator, list.patterns);
                     if (list.rest) |rest| if (rest.pattern) |sub| try stack.append(self.allocator, sub);
                 },
-                .tuple => |items| try stack.appendSlice(self.allocator, items),
-                .pending, .numeral_literal, .str_literal, .str_interpolation, .underscore, .runtime_error => {},
+                .tuple => try stack.appendSlice(self.allocator, self.bodies().patternDataOf(current, .tuple)),
+                .numeral_literal, .str_literal, .str_interpolation, .underscore, .runtime_error => {},
             }
         }
     }
 
     /// Allocate a zeroed slot for each recursive value binder `pattern`
     /// binds.
-    fn allocRecursiveSlots(self: *Builder, pattern: CheckedPatternId) Allocator.Error!void {
-        var binders: std.ArrayList(checked.PatternBinderId) = .empty;
+    fn allocRecursiveSlots(self: *Builder, pattern: PatternId) Allocator.Error!void {
+        var binders: std.ArrayList(BinderId) = .empty;
         defer binders.deinit(self.allocator);
         try self.recursiveBinders(pattern, &binders);
         for (binders.items) |binder| {
-            const value_ty = try self.patternType(self.bodies().patternBinder(binder).pattern);
+            const value_ty = try self.patternType(binder);
             const slot_ty = try self.recursiveSlotType(value_ty);
             const tuple_ty = try self.program.store.intern(.{ .tuple = &.{value_ty} });
             const slot = try self.localOf(slot_ty, .frame);
@@ -4562,13 +6685,13 @@ pub const Builder = struct {
     }
 
     /// Store each recursive value binder's value, now bound, in its slot.
-    fn fillRecursiveSlots(self: *Builder, pattern: CheckedPatternId) Allocator.Error!void {
-        var binders: std.ArrayList(checked.PatternBinderId) = .empty;
+    fn fillRecursiveSlots(self: *Builder, pattern: PatternId) Allocator.Error!void {
+        var binders: std.ArrayList(BinderId) = .empty;
         defer binders.deinit(self.allocator);
         try self.recursiveBinders(pattern, &binders);
         for (binders.items) |binder| {
             const value = self.binders.get(binder) orelse invariant("a recursive value's binder was not bound by its declaration");
-            const value_ty = try self.patternType(self.bodies().patternBinder(binder).pattern);
+            const value_ty = try self.patternType(binder);
             const tuple_ty = try self.program.store.intern(.{ .tuple = &.{value_ty} });
             const tuple = try self.buildStruct(tuple_ty, &.{value});
             const filled = try self.localOf(try self.recursiveSlotType(value_ty), .frame);
@@ -4583,55 +6706,79 @@ pub const Builder = struct {
 
     /// The function value of a local procedure: the closure its declaration
     /// bound, or, inside the procedure's own body, the same closure rebuilt
-    /// from the captures the body received.
+    /// from the captures the body received (`localProcClosure`).
     pub fn localProcValue(self: *Builder, local: checked.LocalProcedureBinding) Allocator.Error!LocalId {
-        // The entry chain reads only values the entry chain defines.
-        if (self.binders.get(local.binder)) |value| {
-            if (!self.emitting_entry or self.entry_locals.contains(value)) return value;
+        const declaration = if (local.is_alias) null else try self.localProcDeclaration(switch (self.bodies().exprDataKind(local.expr)) {
+            .lambda => local.expr,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+        });
+        if (declaration == null) {
+            // The entry chain reads only values the entry chain defines.
+            if (self.binders.get(local.binder)) |value| {
+                if (!self.emitting_entry or self.entry_locals.contains(value)) return value;
+            }
         }
         if (local.is_alias) invariant("an alias is used only after its declaration binds it");
-        // Referenced inside its own body or a nested function: build the
-        // procedure's function value from its captures, which the checker
-        // makes visible wherever the procedure is, and the scope it was
-        // declared in, whose descriptors and dictionaries this body holds.
-        switch (self.bodies().expr(local.expr).data) {
-            .lambda, .closure => {},
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
-        }
-        const scope_worker, const target = try self.localProcWorker(local);
-        const declaring = self.program.worker(scope_worker).*;
-        const target_worker = self.program.worker(target).*;
-        const values = try self.allocator.alloc(LocalId, target_worker.captures.len);
-        defer self.allocator.free(values);
-        const declared = self.declared_captures.get(target_worker.key.lambda.expr);
-        for (target_worker.captures, values, 0..) |capture, *value, index| {
-            value.* = if (declared) |captured| captured[index] else self.capturedValue(capture.pattern) orelse invariant("a local procedure's capture is not visible where the procedure is referenced");
-        }
-        var declaring_dicts: usize = 0;
-        for (declaring.dict_scopes) |scope| declaring_dicts += scope.len;
-        var declaring_literals: usize = 0;
-        for (declaring.literal_scopes) |scope| declaring_literals += scope.len;
-        const descs = self.var_descs[0..declaring.scheme_vars.len];
-        const dicts = try std.mem.concat(self.program.arena.allocator(), LocalId, &.{ self.dict_locals[self.dict_locals.len - declaring_dicts ..], self.literal_locals[self.literal_locals.len - declaring_literals ..] });
+        const closure = try self.localProcClosure(local);
+        if (self.program.worker(closure.callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
+        // A procedure whose calls pass its table captures none.
+        const inputs = closure.inputs;
         // A value built from entry locals only is built once, in the entry
         // chain, for every reference; one reading a value the body computes
         // is built where it is referenced.
-        const at_entry = for (values) |value| {
+        const at_entry = for (closure.values) |value| {
             if (!self.entry_locals.contains(value)) break false;
         } else true;
-        const all_closed = try self.allClosed(target_worker.capture_types);
+        const all_closed = try self.allClosed(closure.capture_types);
         if (!at_entry) {
             return if (all_closed)
-                try self.packClosure(target, values, target_worker.capture_types, descs, dicts)
+                try self.packClosure(closure.callee, closure.values, closure.capture_types, inputs)
             else
-                try self.packDynamicClosure(target, values, target_worker.capture_types, descs, dicts);
+                try self.packDynamicClosure(closure.callee, closure.values, closure.capture_types, inputs);
         }
-        const closure = if (all_closed)
-            try self.emitIntoEntry(packClosure, .{ target, values, target_worker.capture_types, descs, dicts })
+        const value = if (all_closed)
+            try self.emitIntoEntry(packClosure, .{ closure.callee, closure.values, closure.capture_types, inputs })
         else
-            try self.emitIntoEntry(packDynamicClosure, .{ target, values, target_worker.capture_types, descs, dicts });
-        if (!self.immortal_closures) try self.binders.put(self.allocator, local.binder, closure);
-        return closure;
+            try self.emitIntoEntry(packDynamicClosure, .{ closure.callee, closure.values, closure.capture_types, inputs });
+        if (declaration == null) try self.binders.put(self.allocator, local.binder, value);
+        return value;
+    }
+
+    /// What the function value of a local procedure packs, referenced
+    /// inside its own body or a nested function: its captures, which the
+    /// checker makes visible wherever the procedure is, and the scope it was
+    /// declared in, whose descriptors and dictionaries this body holds.
+    fn localProcClosure(self: *Builder, local: checked.LocalProcedureBinding) Allocator.Error!LocalProcClosure {
+        return try self.localProcClosureWithCaptures(local, false);
+    }
+
+    fn localProcClosureWithCaptures(self: *Builder, local: checked.LocalProcedureBinding, comptime static_captures: bool) Allocator.Error!LocalProcClosure {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
+            .lambda => local.expr,
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+        };
+        const scope = try self.localProcWorker(local, try self.localProcDeclaration(lambda_expr));
+        const target = scope.worker;
+        const target_worker = self.program.worker(target).*;
+        const values = try self.program.arena.allocator().alloc(LocalId, if (static_captures) 0 else target_worker.captures.len);
+        if (!static_captures) {
+            const declared = self.declared_captures.get(target_worker.key.lambda.expr);
+            for (target_worker.captures, values, 0..) |capture, *value, index| {
+                value.* = try self.localProcCaptureValue(capture, if (declared) |captured| captured[index] else null, scope.declaration);
+            }
+        }
+        // A procedure whose calls pass its table captures none.
+        const inputs: []const Word = if (self.program.perCall(target)) &.{} else try self.lambdaInputs(target, scope.table, &.{});
+        return .{
+            .callee = target,
+            .values = values,
+            .capture_types = target_worker.capture_types,
+            .inputs = inputs,
+            .scope_table = scope.table,
+            .static_scope = if (static_captures) scope else null,
+        };
     }
 
     /// The own scheme of generalized-local scope `scope_id`: its quantified
@@ -4642,35 +6789,38 @@ pub const Builder = struct {
 
     pub fn localSchemeIn(self: *Builder, view: *const types.ModuleView, scope_id: checked.DispatchScopeId) Allocator.Error!lower.LocalScheme {
         const templates = view.view.checked_procedure_templates;
-        const scope = templates.dispatch_scopes[@backingInt(scope_id)];
-        const evidence_params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, scope.evidence_params);
+        const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
+        const evidence_params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params);
         var dictionaries: std.ArrayList(u32) = .empty;
         for (evidence_params, 0..) |_, index| {
             try dictionaries.append(self.program.arena.allocator(), @intCast(index));
         }
         return .{
-            .scheme_vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool, scope.scheme_vars),
+            .scheme_vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
             .dictionaries = dictionaries.items,
             .params = evidence_params,
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
-            .per_call = self.program.local_procs.contains(.{ .module = view.index, .expr = scope.checked_expr }),
+            .per_call = try self.program.isLocalProc(view.index, scope.checked_expr),
         };
     }
 
     /// A call of a generalized local procedure: its function value, called
     /// with an argument record of the call's instantiation of the
     /// procedure's own scheme (descriptors, then dictionaries) followed by
-    /// the explicit arguments.
-    pub fn lowerGeneralizedLocalCall(self: *Builder, expr_id: CheckedExprId, call: @FieldType(checked.CheckedExprData, "call"), local: checked.LocalProcedureBinding, scheme: lower.LocalScheme) Allocator.Error!void {
-        const closure = try self.localProcValue(local);
+    /// the explicit arguments. A procedure only direct calls reach has no
+    /// function value: its worker is called with the values it captures,
+    /// the explicit arguments, and its table at that instantiation.
+    pub fn lowerGeneralizedLocalCall(self: *Builder, expr_id: ExprId, call: @FieldType(bodies_mod.ExprData, "call"), local: checked.LocalProcedureBinding, scheme: lower.LocalScheme) Allocator.Error!void {
+        const direct = try self.program.directCallsOnly(self.module, local.expr);
+        const closure: ?LocalId = if (direct) null else try self.localProcValue(local);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(call.func) orelse &.{};
         // The procedure's own variables take the types the call's
         // instantiation of its type gives them; the enclosing scope's stay as
         // they are here.
-        const lambda_expr = switch (self.bodies().expr(local.expr).data) {
+        const lambda_expr = switch (self.bodies().exprDataKind(local.expr)) {
             .lambda => local.expr,
-            .closure => |closure_expr| closure_expr.lambda,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
+            .closure => self.bodies().exprDataOf(local.expr, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a local procedure's expression is not a lambda or closure"),
         };
         const outer_count = self.env.vars.len;
         const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ scheme.scheme_vars, self.env.vars });
@@ -4679,9 +6829,9 @@ pub const Builder = struct {
         defer self.allocator.free(generic_bound);
         for (generic_bound[0..scheme.scheme_vars.len], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(outer_count + index));
         for (generic_bound[scheme.scheme_vars.len..], 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
-        const lambda_ty = self.bodies().expr(lambda_expr).ty;
+        const lambda_ty = self.bodies().exprType(lambda_expr);
         const generic_fn = try self.program.converter().convert(self.module, lambda_ty, .{ .module = self.module, .vars = vars, .bound = generic_bound });
-        const related = try self.relateVariablesPartial(&.{.{ generic_fn, try self.exprType(call.func) }}, outer_count + scheme.scheme_vars.len);
+        const related = try self.relateVariablesPartial(&.{.{ generic_fn, try self.valueType(call.func) }}, outer_count + scheme.scheme_vars.len);
         defer self.allocator.free(related);
         const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
         defer self.allocator.free(own_types);
@@ -4689,8 +6839,8 @@ pub const Builder = struct {
         // checked instantiation of it, or, the checker having fixed none,
         // seals as a variable no use relates.
         const subst = self.siteSubstitution(call.func);
-        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty orelse
-            if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+        for (own_types, related[outer_count..], scheme.scheme_vars, 0..) |*slot, ty, variable, index| slot.* = ty.get() orelse
+            if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
                 try self.program.converter().sealedScheme(self.module, variable);
@@ -4707,13 +6857,13 @@ pub const Builder = struct {
         defer self.allocator.free(params);
         if (params.len != call.args.len) invariant("a local procedure call's arity differs from its type");
         const arg_types = try self.program.arena.allocator().alloc(TypeId, call.args.len);
-        for (call.args, arg_types) |arg, *arg_ty| arg_ty.* = try self.exprType(arg);
+        for (call.args, arg_types) |arg, *arg_ty| arg_ty.* = try self.valueType(arg);
         // The procedure's own scheme's descriptors, dictionaries and
         // literal arguments, which the call passes with its arguments.
         const own_words = scheme.scheme_vars.len + scheme.dictionaries.len + scheme.literal_requirements.len;
-        const words = try self.allocator.alloc(LocalId, own_words);
+        const words = try self.allocator.alloc(Word, own_words);
         defer self.allocator.free(words);
-        for (own_types, words[0..own_types.len]) |ty, *desc| desc.* = try self.descOf(ty);
+        for (own_types, words[0..own_types.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const scope_id = local.dispatch_scope orelse invariant("a generalized local procedure has no checked scheme scope");
         const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
         for (scheme.dictionaries, words[own_types.len..][0..scheme.dictionaries.len]) |param_index, *dict| {
@@ -4721,9 +6871,29 @@ pub const Builder = struct {
             dict.* = try self.paramDictionary(evidence, param_index, context);
         }
         try self.fillLiteralArgs(null, .{ .use = call.func }, words[own_types.len + scheme.dictionaries.len ..]);
+        // The call passes the procedure's table: its inputs are the
+        // declaring worker's table, then its own scheme's descriptors,
+        // dictionaries and literal arguments.
+        const declared = try self.localProcClosure(local);
+        const target = self.program.worker(declared.callee).*;
+        if (target.own_descs != own_types.len or target.own_dicts != scheme.dictionaries.len or target.own_literals != scheme.literal_requirements.len) invariant("a local procedure call's own words differ from its worker's");
+        const table_inputs = try self.lambdaInputs(declared.callee, declared.scope_table, words);
+        if (direct) {
+            try self.push(.{ .finish_direct_local_call = .{
+                .callee = declared.callee,
+                .captures = declared.values,
+                .inputs = try self.program.arena.allocator().dupe(Word, table_inputs),
+                .params = try self.program.arena.allocator().dupe(TypeId, params),
+                .arg_types = arg_types,
+                .ret = ret,
+                .result = try self.exprType(expr_id),
+                .hand_on = self.result_exprs.contains(expr_id),
+            } });
+            return try self.pushExprsReversed(call.args);
+        }
         try self.push(.{ .finish_local_call = .{
-            .closure = closure,
-            .words = try self.program.arena.allocator().dupe(LocalId, words),
+            .closure = closure.?,
+            .words = try self.program.arena.allocator().dupe(Word, &.{try self.tableWord(declared.callee, table_inputs)}),
             .params = try self.program.arena.allocator().dupe(TypeId, params),
             .ret = ret,
             .arg_types = arg_types,
@@ -4732,7 +6902,9 @@ pub const Builder = struct {
         try self.pushExprsReversed(call.args);
     }
 
-    pub fn finishLocalCall(self: *Builder, closure: LocalId, words: []const LocalId, params: []const TypeId, ret: TypeId, arg_types: []const TypeId, result_ty: TypeId) Allocator.Error!void {
+    pub fn finishLocalCall(self: *Builder, closure: LocalId, word_values: []const Word, params: []const TypeId, ret: TypeId, arg_types: []const TypeId, result_ty: TypeId) Allocator.Error!void {
+        const words = try self.materializeAll(word_values);
+        defer self.allocator.free(words);
         const args = try self.popValues(@intCast(params.len));
         defer self.allocator.free(args);
         // The procedure stores record fields its own way where its kinds
@@ -4742,13 +6914,9 @@ pub const Builder = struct {
             const target = try self.callErased(closure, args[0], ret);
             return self.pushValue(try self.adaptValue(target, ret, result_ty));
         }
-        const word = try self.opaqueWordDesc();
-        const elems = try self.allocator.alloc(LocalId, words.len + params.len);
-        defer self.allocator.free(elems);
-        @memset(elems[0..words.len], word);
-        for (elems[words.len..], params) |*elem, param_ty| elem.* = try self.descOf(param_ty);
-        const desc = try self.composedArgsDesc(elems);
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .frame } });
+        const desc = try self.argsDesc(@intCast(words.len), try self.descWords(params));
+        const product = try self.productShapeFields(words.len, params, &.{});
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .frame }, .product = product });
         const fields = try std.mem.concat(self.allocator, LocalId, &.{ words, args });
         defer self.allocator.free(fields);
         try self.emitDyn(record, .{ .record = .{ .desc = desc, .fields = try self.store.addLocalSpan(fields) } });
@@ -4756,22 +6924,98 @@ pub const Builder = struct {
         try self.pushValue(try self.adaptValue(target, ret, result_ty));
     }
 
-    /// A procedure used as a function value: an immortal callable of its
-    /// dictionary entry, capturing the use site's hidden arguments.
-    pub fn procedureValue(self: *Builder, expr_id: CheckedExprId, use: checked.ProcedureUseTemplate, required: ?checked.PlatformRequiredProcedureResolvedRef) Allocator.Error!void {
+    /// A call of a local procedure only direct calls reach whose scheme is
+    /// not its own (`NestedProcSite.direct_calls_only`): its worker called
+    /// with the values it captures, the call's arguments at the call's
+    /// function type, and its table, whose inputs are the declaring worker's
+    /// table, as its function value would have captured them.
+    fn lowerDirectLocalCall(self: *Builder, expr_id: ExprId, call: @FieldType(bodies_mod.ExprData, "call"), local: checked.LocalProcedureBinding) Allocator.Error!void {
+        const closure = try self.localProcClosure(local);
+        const function = switch (self.program.store.get(try self.valueType(call.func))) {
+            .function => |function| function,
+            .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a called value's type is not a function type"),
+        };
+        const params = try self.program.arena.allocator().dupe(TypeId, self.program.store.span(function.args));
+        if (params.len != call.args.len) invariant("a local procedure call's arity differs from its type");
+        try self.push(.{ .finish_direct_local_call = .{
+            .callee = closure.callee,
+            .captures = closure.values,
+            .inputs = closure.inputs,
+            .params = params,
+            .arg_types = &.{},
+            .ret = function.ret,
+            .result = try self.exprType(expr_id),
+            .hand_on = self.result_exprs.contains(expr_id),
+        } });
+        try self.pushExprsReversed(call.args);
+    }
+
+    /// Pop the arguments of a call of a local procedure only direct calls
+    /// reach and call its worker `callee`: the values it captures, then the
+    /// arguments, adapted from `arg_types` to the procedure's `params` when
+    /// the call gives them (design.md "Field Kinds"), then its table at
+    /// `inputs`. A call from the procedure's own body at its own inputs
+    /// passes the table the body received, so a self tail call loops.
+    pub fn finishDirectLocalCall(self: *Builder, callee: WorkerId, captures: []const LocalId, inputs: []const Word, params: []const TypeId, arg_types: []const TypeId, ret: TypeId, result_ty: TypeId) Allocator.Error!void {
+        const args = try self.popValues(@intCast(params.len));
+        defer self.allocator.free(args);
+        if (arg_types.len != 0) {
+            for (args, arg_types, params) |*arg, arg_ty, param_ty| arg.* = try self.adaptValue(arg.*, arg_ty, param_ty);
+        }
+        // A call whose result holds exactly one erased-callable slot hands
+        // this body's unconsumed reuse allocation to the callee's variant
+        // that receives one of its kind.
+        var target_worker = callee;
+        const hand_on = self.hand_on_armed;
+        self.hand_on_armed = false;
+        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
+        const table: ?LocalId = if (self.isOwnTable(target_worker, inputs)) self.table_local else try self.tableLocal(target_worker, inputs);
+        const all = try self.allocator.alloc(LocalId, captures.len + args.len + @intFromBool(table != null) + @intFromBool(reuse != null));
+        defer self.allocator.free(all);
+        @memcpy(all[0..captures.len], captures);
+        @memcpy(all[captures.len..][0..args.len], args);
+        if (table) |local| all[captures.len + args.len] = local;
+        if (reuse) |local| all[all.len - 1] = local;
+        const target = try self.localOf(ret, .frame);
+        try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(target_worker).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
+        try self.pushValue(try self.adaptValue(target, ret, result_ty));
+    }
+
+    /// Whether the table of worker `callee` at `inputs` is this worker's own
+    /// table: `callee` is this worker, and each input is the same input of
+    /// this worker's table.
+    fn isOwnTable(self: *Builder, callee: WorkerId, inputs: []const Word) bool {
+        if (callee != self.worker_id or self.table_local == null) return false;
+        if (inputs.len != self.program.inputCount(callee)) return false;
+        for (inputs, 0..) |word, index| {
+            const named = switch (word) {
+                .recipe => |named| named,
+                .static => return false,
+            };
+            switch (self.recipes.get(self.recipes.resolve(named))) {
+                .input => |input| if (input != index) return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return false,
+            }
+        }
+        return true;
+    }
+
+    /// A procedure used as a function value at function type `use_ty`: an
+    /// immortal callable of its dictionary entry, capturing the use site's
+    /// hidden arguments.
+    pub fn procedureValue(self: *Builder, expr_id: ExprId, use: checked.ProcedureUseTemplate, required: ?checked.PlatformRequiredProcedureResolvedRef, use_ty: TypeId) Allocator.Error!void {
         const callee = try self.procedureUseCallee(use);
-        if (callee == .callable_eval) return try self.push(.{ .restore_callable_eval = .{ .module = callee.callable_eval.module, .template = callee.callable_eval.template, .ty = try self.exprType(expr_id) } });
-        const use_ty = try self.exprType(expr_id);
+        if (callee == .callable_eval) return try self.push(.{ .restore_callable_eval = .{ .module = callee.callable_eval.module, .template = callee.callable_eval.template, .ty = use_ty, .use = expr_id } });
         const target = callee.target();
         const instance = try self.procedureUseInstance(callee, expr_id, required, use_ty);
         defer self.allocator.free(instance.hidden);
-        const value = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
+        const value = try self.materialize(try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden));
         // The procedure stores record fields its own way where its kinds are
         // its own scheme's (design.md "Field Kinds"); the value is adapted to
         // the representation its use calls it with.
         const target_worker = self.program.worker(target).*;
         const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-        try self.pushValue(try self.adaptValue(value, try self.program.substitute(self.allocator, own_fn, instance.bound), use_ty));
+        try self.pushValue(try self.adaptValue(value, try self.program.signatureAt(target, own_fn, instance.bound), use_ty));
     }
 
     /// The instantiation of the procedure `callee` that use `expr_id`, at
@@ -4779,7 +7023,7 @@ pub const Builder = struct {
     /// when it is one, whose call checking recorded no edge for, so its
     /// literal arguments derive from the use's instantiation as its
     /// dictionaries do.
-    fn procedureUseInstance(self: *Builder, callee: Callee, expr_id: CheckedExprId, required: ?checked.PlatformRequiredProcedureResolvedRef, use_ty: TypeId) Allocator.Error!CallInstance {
+    fn procedureUseInstance(self: *Builder, callee: Callee, expr_id: ExprId, required: ?checked.PlatformRequiredProcedureResolvedRef, use_ty: TypeId) Allocator.Error!CallInstance {
         const subst = self.siteSubstitution(expr_id);
         const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
         return switch (callee) {
@@ -4795,46 +7039,111 @@ pub const Builder = struct {
         };
     }
 
-    /// A read of a stored constant: its value's construction at `ty`
+    /// A read of a stored constant: its immutable representation at `ty`
     /// (design.md "Compile-Time Evaluation Strategy").
     /// Restore stored constant `stored` read at `ty`: at `ty` when it is
     /// closed, and otherwise at the value's own stored type, re-tagged to
     /// `ty`.
     fn pushStoredRestore(self: *Builder, source: lower.ConstSource, stored: checked.StoredConstTemplate, ty: TypeId, root: ?checked.ComptimeRootId) Allocator.Error!void {
+        if (root) |id| if (self.program.module(source.module).view.compile_time_roots.root(id).needsEvaluation(.boxy)) invariant("a stored root read bypassed strategy readiness");
         if (self.program.store.isClosed(ty)) return try self.push(.{ .restore = .{ .source = source, .node = stored.node, .ty = ty, .root = root } });
         const stored_ty = try self.constType(source, stored.root_type);
         try self.push(.{ .retag = .{ .from = stored_ty, .to = ty } });
         try self.push(.{ .restore = .{ .source = source, .node = stored.node, .ty = stored_ty, .root = root } });
     }
 
+    /// The edge a use `expr` of this body's module instantiates its scheme
+    /// at: its own, or, for a destructuring scheme alias's lookup lowered at
+    /// a use of a name it binds, that use's.
+    fn useEdge(self: *const Builder, expr: ExprId) checked.LiteralEdge {
+        if (self.destructured_use) |destructured| {
+            if (destructured.module == self.module and destructured.lookup == expr) return .{ .use = destructured.use };
+        }
+        return .{ .use = expr };
+    }
+
+    /// The literal requirement of the scheme of `wrapper`, a polymorphic
+    /// constant's entry wrapper, that is the constant's own value.
+    fn constantInstanceRequirement(self: *Builder, wrapper: WorkerId) ?u32 {
+        const worker = self.program.worker(wrapper).*;
+        if (worker.literal_scopes.len == 0) return null;
+        for (worker.literal_scopes[0], 0..) |requirement, index| {
+            if (requirement.edge == .literal and requirement.site.kind == .constant_instance) return @intCast(index);
+        }
+        return null;
+    }
+
+    /// Push the value at `ty` of the polymorphic constant whose entry
+    /// wrapper is `wrapper`, read through edge `edge` of this body: the
+    /// stored instance a closed use's root holds, or the instance this
+    /// body's own literal argument forwards (design.md "Polymorphic
+    /// Constants"). Nothing computes the constant here.
+    fn readConstantInstance(self: *Builder, wrapper: WorkerId, edge: checked.LiteralEdge, ty: TypeId) Allocator.Error!void {
+        const own = self.constantInstanceRequirement(wrapper) orelse invariant("a read of a polymorphic constant names an entry wrapper that carries no instance");
+        const args = self.edgeArgs(edge);
+        if (own >= args.len) invariant("a read of a polymorphic constant has no instance argument");
+        switch (args[own]) {
+            .root => |root| switch (self.view.view.compile_time_roots.root(root).payloadFor(.boxy)) {
+                .const_node => |node| return try self.push(.{ .restore = .{ .source = .{ .module = self.module }, .node = node, .ty = ty, .root = root } }),
+                .pending, .unevaluated, .fn_value, .discarded, .expect, .runtime => {},
+            },
+            .forwarded => {},
+            // An instance whose variables no use fixes is a sealed root.
+            .unbound => invariant("a polymorphic constant's instance is unbound"),
+        }
+        try self.callInstanceThunk(try self.literalArg(args[own]), ty);
+    }
+
+    /// Push the value of `ty` the immortal thunk `word` produces.
+    fn callInstanceThunk(self: *Builder, word: Word, ty: TypeId) Allocator.Error!void {
+        const thunk = try self.literalThunkLocal(word);
+        const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = ty, .effectful = false } });
+        try self.pushValue(try self.emitErasedCall(thunk, fn_ty, &.{}, ty));
+    }
+
+    /// The entry wrapper worker of callable-eval binding `template` of
+    /// `module`: the procedure computing the binding's value.
+    fn callableEvalWrapper(self: *Builder, module: ModuleIndex, template: checked.CallableEvalTemplateId) Allocator.Error!WorkerId {
+        const root = self.program.module(module).view.callable_eval_templates.templates[@backingInt(template)].root;
+        const wrapper = self.program.wrapper_by_root.get(.{ .module = module, .root = root }) orelse
+            invariant("a callable-eval binding's root has no entry wrapper");
+        return try self.program.templateRefWorker(wrapper);
+    }
+
     /// The compile-time root whose value a stored constant reference is.
     fn rootOfConstRef(owner: *const types.ModuleView, const_ref: checked.ConstRef) ?checked.ComptimeRootId {
         return switch (const_ref.owner) {
-            .hoisted_expr => |hoisted| (owner.view.hoisted_constants.lookupByExpr(hoisted.expr) orelse return null).root,
+            .hoisted_root => |hoisted| hoisted.root,
             .top_level_binding => |top_level| owner.view.compile_time_roots.lookupIdByPattern(top_level.pattern),
         };
     }
 
-    pub fn restoreConstUse(self: *Builder, expr_id: CheckedExprId, use: checked.ConstUseTemplate, ty: TypeId) Allocator.Error!void {
+    pub fn restoreConstUse(self: *Builder, expr_id: ExprId, use: checked.ConstUseTemplate, ty: TypeId) Allocator.Error!void {
         const owner = self.program.moduleByKey(use.const_ref.artifact);
+        self.program.assertConstReadable(owner, use.const_ref);
         const template = owner.view.const_templates.get(use.const_ref);
-        if (rootOfConstRef(owner, use.const_ref)) |root_id| if (owner.view.compile_time_roots.root(root_id).boxy_value) |stored| {
-            return try self.pushStoredRestore(.{ .module = owner.index }, stored, ty, root_id);
-        };
+        if (rootOfConstRef(owner, use.const_ref)) |root_id| {
+            const root = owner.view.compile_time_roots.root(root_id);
+            if (root.boxy_value) |stored| return try self.pushStoredRestore(.{ .module = owner.index }, stored, ty, root_id);
+            if (root.payloadFor(.boxy) == .pending and template.state == .stored_const) return try self.pendingValueRead(owner.index, root_id, ty);
+        }
         switch (template.state) {
             .stored_const => |stored| try self.pushStoredRestore(.{ .module = owner.index }, stored, ty, rootOfConstRef(owner, use.const_ref)),
-            // A constant this compile-time program evaluates is read from
-            // its slot. A polymorphic constant compile-time evaluation did
-            // not store is its entry procedure's value at the read's
-            // instantiation.
+            // A polymorphic constant is the instance its use's edge names
+            // (design.md "Polymorphic Constants"). A constant this
+            // compile-time program evaluates is read from its slot. A
+            // constant whose type is a platform's abstract type is its entry
+            // procedure's value at the app's type, which no compile-time
+            // evaluation of the platform could produce.
             .eval_template => |eval| {
-                if (rootOfConstRef(owner, use.const_ref)) |root| if (self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
-                const callee = try self.program.templateRefWorker(eval.entry_template);
+                const wrapper = try self.program.templateRefWorker(eval.entry_template);
+                if (self.constantInstanceRequirement(wrapper) != null) return try self.readConstantInstance(wrapper, self.useEdge(expr_id), ty);
+                if (rootOfConstRef(owner, use.const_ref)) |root| if (try self.program.readsRootSlot(owner.index, root)) return try self.pendingValueRead(owner.index, root, ty);
                 const read_ty = try self.exprType(expr_id);
                 const fn_ty = try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = read_ty, .effectful = false } });
-                const instance = try self.callInstanceAt(callee, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
+                const instance = try self.callInstanceAt(wrapper, self.siteSubstitution(expr_id), self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{}, fn_ty, .{ .use = expr_id });
                 defer self.allocator.free(instance.hidden);
-                try self.finishCall(callee, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
+                try self.finishCall(wrapper, instance.hidden, instance.bound, &.{}, instance.ret, read_ty);
             },
             .unimplemented => |unimplemented| {
                 self.region = unimplemented.region;
@@ -4844,7 +7153,7 @@ pub const Builder = struct {
                 if (!self.program.input.compile_time) invariant("a constant read at runtime was not stored by compile-time evaluation");
                 const root = switch (use.const_ref.owner) {
                     .top_level_binding => |top_level| owner.view.compile_time_roots.lookupIdByPattern(top_level.pattern) orelse invariant("a reserved constant has no compile-time root"),
-                    .hoisted_expr => |hoisted| (owner.view.hoisted_constants.lookupByExpr(hoisted.expr) orelse invariant("a reserved hoisted constant has no hoisted entry")).root,
+                    .hoisted_root => |hoisted| hoisted.root,
                 };
                 try self.pendingValueRead(owner.index, root, ty);
             },
@@ -4860,28 +7169,24 @@ pub const Builder = struct {
         // closed type's components are closed.
         if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
         const ty = try self.structuralType(raw_ty);
-        switch (const_store.get(node)) {
+        const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
+        if (const_store.imageOf(node)) |image| return try self.restoreImageStep(source, node, image, raw_ty);
+        const data = const_store.get(node);
+        // A discriminant-only tag is a scalar value: its read is its
+        // construction (design.md "Compile-Time Evaluation").
+        const enum_tag = try self.storedEnumTag(source, node, raw_ty);
+        if (self.program.stored_value_slots.get(key)) |slot| {
+            return self.pushValue(if (enum_tag) |name| try self.enumConstant(raw_ty, name, slot) else try self.staticRead(slot));
+        }
+        // A value built from parts is remembered where its parts are
+        // restored (`restorePartStep`), and a failed value has no slot.
+        const remembered_here = switch (data) {
+            .image, .boxy_fn, .nominal, .fn_value => true,
+            .pending, .crash, .checked_error, .box, .tuple, .record, .tag, .list => false,
+        };
+        if (remembered_here) try self.push(.{ .remember_static_value = key });
+        switch (data) {
             .pending => invariant("a stored constant was never filled"),
-            .zst => {
-                const local = try self.localOf(raw_ty, .frame);
-                try self.emitLinear(.{ .assign_struct = .{ .target = local, .fields = LIR.LocalSpan.empty(), .next = undefined } });
-                try self.pushValue(local);
-            },
-            .scalar => |scalar| {
-                const local = try self.localOf(raw_ty, .frame);
-                const value: LIR.LiteralValue = switch (scalar) {
-                    inline .i8, .i16, .i32, .i64, .u8, .u16, .u32 => |v| .{ .i64_literal = .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx } },
-                    .u64 => |v| .{ .i64_literal = .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx } },
-                    .i128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx }) },
-                    .u128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx }) },
-                    .f32_bits => |bits| .{ .f32_literal = @bitCast(bits) },
-                    .f64_bits => |bits| .{ .f64_literal = @bitCast(bits) },
-                    .dec_bits => |bits| .{ .dec_literal = bits },
-                };
-                try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = value, .next = undefined } });
-                try self.pushValue(local);
-            },
-            .str => |str| try self.pushValue(try self.strLiteral(const_store.strBytes(str))),
             .crash => |message| {
                 if (root) |failed| {
                     // The value is a root's whose evaluation failed and was
@@ -4905,14 +7210,139 @@ pub const Builder = struct {
                 try self.pushValue(try self.localOf(raw_ty, .frame));
             },
             .boxy_fn => |function| try self.restoreStoredFn(source, const_store.strBytes(function.recipe), function.captures),
+            .image => invariant("a stored image reached a node restore"),
             .nominal => |nominal| try self.push(.{ .restore = .{ .source = source, .node = nominal.backing, .ty = ty } }),
+            // The body reads the whole value once: its parts are static
+            // data, never values of this body.
+            .box, .tuple, .record, .tag, .list => {
+                try self.push(if (enum_tag) |name| .{ .read_static_enum = .{ .ty = raw_ty, .name = name } } else .read_static_part);
+                try self.restorePartStep(source, node, raw_ty);
+            },
+            // Each strategy stores and restores only its own function
+            // representation (design.md "Stored Function Values"): a `.boxy`
+            // program's plans store every function as `.boxy_fn`
+            // (`ConstStoreWriter.planFunctionStrategy`), and
+            // `CompileTimeRoot.payloadFor(.boxy)` is `.pending` for an `.lss`
+            // value containing functions, so Boxy evaluates that root itself.
+            .fn_value => invariant("Boxy restored an .lss stored function value"),
+        }
+    }
+
+    /// Restore stored number `scalar`, the value of `node` of `source`, at
+    /// `ty` as its literal, whose immutable data is the node's slot.
+    fn restoreScalar(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId, scalar: check.ConstStore.ConstScalar) Allocator.Error!void {
+        const local = try self.localOf(ty, .frame);
+        const value: LIR.LiteralValue = switch (scalar) {
+            inline .i8, .i16, .i32, .i64, .u8, .u16, .u32 => |v| .{ .i64_literal = .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx } },
+            .u64 => |v| .{ .i64_literal = .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx } },
+            .i128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = v, .layout_idx = self.store.getLocal(local).layout_idx }) },
+            .u128 => |v| .{ .i128_literal = try self.store.addStmtRow(LIR.I128Literal, .{ .value = @bitCast(v), .layout_idx = self.store.getLocal(local).layout_idx }) },
+            .f32_bits => |bits| .{ .f32_literal = @bitCast(bits) },
+            .f64_bits => |bits| .{ .f64_literal = @bitCast(bits) },
+            .dec_bits => |bits| .{ .dec_literal = bits },
+        };
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = value, .next = undefined } });
+        const slot = try self.storedDataSlot(source, node, ty);
+        try self.constant_slots.put(self.allocator, local, slot);
+        try self.pushValue(local);
+    }
+
+    /// Restore root `node` of `source`, stored as image `image`, at
+    /// `raw_ty` from its image alone (design.md "Stored Images"): a number
+    /// or a discriminant-only tag is its literal, and every other value is
+    /// one static datum.
+    fn restoreImageStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, image: check.ConstStore.ConstImageId, raw_ty: TypeId) Allocator.Error!void {
+        const names = self.program.constNames(source);
+        const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
+        const literal = self.program.constStore(source).imageLiteral(image);
+        const enum_tag: ?types.NameId = if (literal) |decoded| switch (decoded) {
+            .tag => |name| try self.enumTagOf(raw_ty, names.tagLabelText(name)),
+            .scalar, .str => null,
+        } else null;
+        if (literal) |decoded| switch (decoded) {
+            .scalar => |scalar| {
+                try self.push(.{ .remember_static_value = key });
+                return try self.restoreScalar(source, node, try self.structuralType(raw_ty), scalar);
+            },
+            .tag, .str => {},
+        };
+        if (self.program.stored_value_slots.get(key)) |slot| {
+            return self.pushValue(if (enum_tag) |name| try self.enumConstant(raw_ty, name, slot) else try self.staticRead(slot));
+        }
+        try self.push(if (enum_tag) |name| .{ .read_static_enum = .{ .ty = raw_ty, .name = name } } else .read_static_part);
+        try self.pushStoredDataPart(source, node, raw_ty);
+    }
+
+    /// The tag name of stored constant `node` when it is a payload-free tag,
+    /// possibly inside nominal wrappers, of a closed `ty` whose committed
+    /// tag union stores its discriminant alone.
+    fn storedEnumTag(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!?types.NameId {
+        const const_store = self.program.constStore(source);
+        var current = node;
+        const tag = while (true) switch (const_store.get(current)) {
+            .nominal => |nominal| current = nominal.backing,
+            .tag => |tag| break tag,
+            .image, .pending, .boxy_fn, .fn_value, .crash, .checked_error, .box, .tuple, .record, .list => return null,
+        };
+        if (tag.payloads.len != 0) return null;
+        return try self.enumTagOf(ty, tag.tag_name);
+    }
+
+    /// The payload-free tag `tag_name` of a closed `ty` when its committed
+    /// tag union stores its discriminant alone.
+    fn enumTagOf(self: *Builder, ty: TypeId, tag_name: []const u8) Allocator.Error!?types.NameId {
+        const layouts = &self.program.result.layouts;
+        const committed = layouts.getLayout(try self.program.layouts.layoutOf(ty));
+        if (committed.tag != .tag_union or layouts.getTagUnionInfo(committed).discriminant_offset != 0) return null;
+        return try self.program.store.internName(tag_name);
+    }
+
+    /// The stored discriminant-only tag `name` of `ty` as its construction,
+    /// which keeps the constant visible to the passes that read a tag's
+    /// discriminant; `slot` is the value's immutable data for a use that
+    /// stores it in other static data.
+    fn enumConstant(self: *Builder, ty: TypeId, name: types.NameId, slot: LIR.StaticDataId) Allocator.Error!LocalId {
+        const local = try self.buildTag(ty, name, &.{});
+        try self.constant_slots.put(self.allocator, local, slot);
+        return local;
+    }
+
+    /// Restore stored constant `node` of `source` at `raw_ty` as static data
+    /// alone (`Task.restore_part`): push its slot on `static_parts`, with
+    /// tasks for its parts first, and emit no statement for it.
+    fn restorePartStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, raw_ty: TypeId) Allocator.Error!void {
+        const const_store = self.program.constStore(source);
+        const store = &self.program.store;
+        if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
+        const ty = try self.structuralType(raw_ty);
+        const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
+        if (self.program.stored_value_slots.get(key)) |slot| return try self.static_parts.append(self.allocator, slot);
+        const data = const_store.get(node);
+        // A value that is data alone is its image, one slot however many
+        // values it holds; a value stored as nodes holds a function.
+        if (const_store.imageOf(node) != null) return try self.pushStoredDataPart(source, node, raw_ty);
+        switch (data) {
+            .pending => invariant("a stored constant was never filled"),
+            .image => try self.pushStoredDataPart(source, node, raw_ty),
+            // A function value is built by its own restore, and a failed
+            // value fails where it is restored: each is restored as a value,
+            // whose slot is the part.
+            .crash, .checked_error, .boxy_fn, .fn_value => {
+                try self.push(.value_part);
+                try self.push(.{ .restore = .{ .source = source, .node = node, .ty = raw_ty } });
+            },
+            .nominal => |nominal| {
+                try self.push(.{ .remember_static_part = key });
+                try self.push(.{ .restore_part = .{ .source = source, .node = nominal.backing, .ty = ty } });
+            },
             .box => |child| {
                 const payload = switch (store.get(ty)) {
                     .box => |payload| payload,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .list, .nominal, .function, .variable => invariant("a stored box restored at a non-Box type"),
                 };
-                try self.push(.{ .finish_low_level = .{ .op = .box_box, .arg_count = 1, .result = raw_ty } });
-                try self.push(.{ .restore = .{ .source = source, .node = child, .ty = payload } });
+                try self.push(.{ .remember_static_part = key });
+                try self.push(.{ .finish_static_box = .{ .ty = raw_ty } });
+                try self.push(.{ .restore_part = .{ .source = source, .node = child, .ty = payload } });
             },
             .tuple, .record => |children| {
                 const component_types: []const TypeId = switch (store.get(ty)) {
@@ -4929,11 +7359,12 @@ pub const Builder = struct {
                     .primitive, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a stored product restored at a non-product type"),
                 };
                 if (component_types.len != children.len) invariant("a stored product's arity differs from its type");
+                try self.push(.{ .remember_static_part = key });
                 try self.push(.{ .finish_restore_struct = .{ .ty = raw_ty, .count = @intCast(children.len) } });
                 var index = children.len;
                 while (index > 0) {
                     index -= 1;
-                    try self.push(.{ .restore = .{ .source = source, .node = children[index], .ty = component_types[index] } });
+                    try self.push(.{ .restore_part = .{ .source = source, .node = children[index], .ty = component_types[index] } });
                 }
             },
             .tag => |tag| {
@@ -4947,11 +7378,12 @@ pub const Builder = struct {
                     if (candidate.name == name and candidate.payloads.len == tag.payloads.len) break index;
                 } else invariant("a stored tag is absent from its type");
                 const payload_types = store.span(tags[variant].payloads);
+                try self.push(.{ .remember_static_part = key });
                 try self.push(.{ .finish_restore_tag = .{ .ty = raw_ty, .name = name, .count = @intCast(tag.payloads.len) } });
                 var index = tag.payloads.len;
                 while (index > 0) {
                     index -= 1;
-                    try self.push(.{ .restore = .{ .source = source, .node = tag.payloads[index], .ty = payload_types[index] } });
+                    try self.push(.{ .restore_part = .{ .source = source, .node = tag.payloads[index], .ty = payload_types[index] } });
                 }
             },
             .list => |list| {
@@ -4959,268 +7391,47 @@ pub const Builder = struct {
                     .list => |elem| elem,
                     .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("a stored list restored at a non-List type"),
                 };
-                switch (list) {
+                switch (list.items) {
                     .nodes => |nodes| {
-                        try self.push(.{ .finish_restore_list = .{ .ty = raw_ty, .count = @intCast(nodes.len) } });
+                        try self.push(.{ .remember_static_part = key });
+                        try self.push(.{ .finish_static_list = .{ .ty = raw_ty, .count = @intCast(nodes.len), .capacity = list.capacity } });
+                        try self.tasks.ensureUnusedCapacity(self.allocator, nodes.len);
                         var index = nodes.len;
                         while (index > 0) {
                             index -= 1;
-                            try self.push(.{ .restore = .{ .source = source, .node = nodes[index], .ty = elem } });
+                            self.tasks.appendAssumeCapacity(.{ .restore_part = .{ .source = source, .node = nodes[index], .ty = elem } });
                         }
                     },
-                    .empty => try self.finishRestoreList(raw_ty, 0),
-                    .packed_bytes => |packed_list| {
-                        const local = try self.localOf(raw_ty, .frame);
-                        var bytes = const_store.blobBytes(packed_list.bytes);
-                        // A product's items are its scalar leaves in field
-                        // order, laid out here as its layout stores them.
-                        var decoded: ?[]u8 = null;
-                        defer if (decoded) |owned| self.allocator.free(owned);
-                        if (packed_list.element == null) {
-                            var plan = try lir_core.PackedData.Plan.init(self.allocator, &self.program.result.layouts, try self.program.layouts.layoutOf(elem));
-                            defer plan.deinit();
-                            if (plan.packed_width != packed_list.product_width) invariant("a stored packed list's items differ from their type's fields");
-                            const memory = try self.allocator.alloc(u8, @as(usize, packed_list.len) * plan.memory_width);
-                            decoded = memory;
-                            plan.decode(memory, bytes, packed_list.len);
-                            bytes = memory;
-                        }
-                        const backing = try self.store.insertStringAligned(bytes, 16);
-                        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .bytes_literal = .{
-                            .bytes = .{ .backing = backing, .offset = 0, .len = @intCast(bytes.len) },
-                            .len = packed_list.len,
-                        } }, .next = undefined } });
-                        try self.pushValue(local);
-                    },
+                    // An empty list of an open type (a part of a capture of
+                    // a polymorphic function) is frozen from its node.
+                    .empty => try self.pushStoredDataPart(source, node, raw_ty),
                 }
             },
-            .fn_value => |fn_id| try self.restoreFn(source, fn_id, raw_ty),
         }
     }
 
-    /// Restore stored function value `fn_id` of `module`'s const store as
-    /// an erased callable.
-    /// Restore a function value compile-time evaluation stored, used at the
-    /// closed function type `fn_ty`.
-    pub fn restoreFn(self: *Builder, source: lower.ConstSource, fn_id: check.ConstStore.ConstFnId, fn_ty: TypeId) Allocator.Error!void {
-        const const_store = self.program.constStore(source);
-        const stored = const_store.getFn(fn_id);
-        switch (stored.fn_def) {
-            // A procedure template's value, whether a checked body, a hosted
-            // procedure, or a checked-generated procedure.
-            .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated => |ref| {
-                const target = try self.program.templateRefWorker(ref);
-                const target_worker = self.program.worker(target).*;
-                const formal = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                // A scheme variable only the target's requirements mention is
-                // fixed by relating those requirements' methods.
-                const bound = (try self.program.instantiateTarget(target, formal, fn_ty)).bound;
-                const dicts = try self.storedDictionaries(source, stored, target, bound);
-                defer self.allocator.free(dicts);
-                const hidden = try self.allocator.alloc(LocalId, bound.len + dicts.len);
-                defer self.allocator.free(hidden);
-                for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-                @memcpy(hidden[bound.len..], dicts);
-                const entry = try self.program.methodEntryWorker(target);
-                try self.pushValue(try self.composeDictionary(entry, hidden));
-            },
-            .nested => |nested| {
-                // A closure of a defaulted field's expression belongs to the
-                // worker evaluating that default, which has no scheme and no
-                // dictionaries of its own.
-                const owner_worker = if (nested.default_root) |identity| blk: {
-                    const declaring = self.program.by_identity.get(identity.bytes) orelse invariant("a stored default-root closure's module is not in this lowering");
-                    const declaring_view = self.program.module(declaring);
-                    const default_site = declaring_view.view.nested_proc_sites.sites[@backingInt(nested.site)];
-                    break :blk switch (default_site.owner) {
-                        .default_root => |default_expr| try self.program.defaultWorker(declaring, default_expr),
-                        .template => invariant("a stored default-root closure's site is owned by a template"),
-                    };
-                } else try self.program.templateRefScope(nested.owner);
-                const owner = self.program.worker(owner_worker).*;
-                const owner_view = self.program.module(owner.module);
-                const site = owner_view.view.nested_proc_sites.sites[@backingInt(nested.site)];
-                const site_expr = site.checked_expr orelse invariant("a stored closure's site has no checked expression");
-                const expr = owner_view.bodies().expr(site_expr);
-                const lambda_expr = switch (expr.data) {
-                    .lambda => site_expr,
-                    .closure => |closure| closure.lambda,
-                    .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a stored closure's site is not a lambda or closure"),
-                };
-                const captures = try self.program.runtimeCaptures(owner_view, @backingInt(nested.site));
-                // The closure in its owner's scope (and, for a generalized
-                // lambda, its own scheme's), whose variables the stored
-                // value's type instantiates; the value captures them all.
-                const own_scope = self.program.local_scopes.get(.{ .module = owner.module, .expr = lambda_expr });
-                const own: ?lower.LocalScheme = if (own_scope) |scope_id| blk: {
-                    var scheme = try self.localSchemeIn(owner_view, scope_id);
-                    if (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0) break :blk null;
-                    scheme.per_call = false;
-                    break :blk scheme;
-                } else null;
-                const scope_vars = if (own) |scheme| try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ owner.scheme_vars, scheme.scheme_vars }) else try self.allocator.dupe(checked.CheckedTypeId, owner.scheme_vars);
-                defer self.allocator.free(scope_vars);
-                const variables = try self.allocator.alloc(TypeId, scope_vars.len);
-                defer self.allocator.free(variables);
-                for (variables, 0..) |*variable, index| variable.* = try self.program.store.variable(@intCast(index));
-                const generic: types.Env = .{ .module = owner.module, .vars = scope_vars, .bound = variables };
-                const generic_fn = try self.program.converter().convert(owner.module, expr.ty, generic);
-                const capture_types = try self.allocator.alloc(TypeId, captures.len);
-                defer self.allocator.free(capture_types);
-                const stored_captures = try self.allocator.alloc(check.ConstStore.ConstCapture, captures.len);
-                defer self.allocator.free(stored_captures);
-                // The variables relate through the function's type and
-                // through the stored captures' types, which can mention
-                // variables the function's type does not.
-                var relations: std.ArrayList([2]TypeId) = .empty;
-                defer relations.deinit(self.allocator);
-                try relations.append(self.allocator, .{ generic_fn, fn_ty });
-                for (captures, capture_types, stored_captures) |capture, *capture_ty, *stored_capture| {
-                    capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().pattern(capture.pattern).ty, generic);
-                    stored_capture.* = for (stored.captures) |candidate| {
-                        if (std.meta.eql(candidate.id, capture.capture_id)) break candidate;
-                    } else invariant("a stored closure lacks one of its site's captures");
-                    // A site's runtime captures are binders of enclosing
-                    // frames; a recursive-binding capture holds a top-level
-                    // root, which the restored closure reaches through its
-                    // own top-level reference and its site never lists.
-                    if (stored_capture.kind != .lexical) invariant("a closure site's runtime capture matched a stored recursive-binding capture");
-                    // A capture of erased function type names no signature
-                    // to relate; its type is its site's, at the variables
-                    // the rest relates.
-                    if (!try self.constTypeHasErased(source, stored_capture.ty)) {
-                        try relations.append(self.allocator, .{ capture_ty.*, try self.constType(source, stored_capture.ty) });
-                    }
-                }
-                // A scheme variable neither the value's type nor its captures
-                // mention reaches no value of the restored closure from
-                // outside; it seals as every scope seals a variable no use
-                // relates.
-                const related = try self.relateVariablesPartial(relations.items, scope_vars.len);
-                defer self.allocator.free(related);
-                // A variable only the closure's requirements mention (its own
-                // scheme's, then its owner's) is fixed by relating those
-                // requirements' methods.
-                {
-                    var params: std.ArrayList(static_dispatch.EvidenceParamRecord) = .empty;
-                    defer params.deinit(self.allocator);
-                    if (own) |scheme| {
-                        const templates = owner_view.view.checked_procedure_templates;
-                        const scope_params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, templates.dispatch_scopes[@backingInt(own_scope.?)].evidence_params);
-                        for (scheme.dictionaries) |param_index| try params.append(self.allocator, scope_params[param_index]);
-                    }
-                    if (owner.dictionary_params.len != 0) {
-                        const owner_params = self.templateEvidenceParams(owner_worker);
-                        for (owner.dictionary_params) |param_index| try params.append(self.allocator, owner_params[param_index]);
-                    }
-                    // A derived codec's or map's instantiation is the
-                    // callable its stored evidence recorded: its own
-                    // scheme's frame, then its owner's.
-                    var recorded: std.ArrayList([2]TypeId) = .empty;
-                    defer recorded.deinit(self.allocator);
-                    if (own) |scheme| if (scheme.dictionaries.len != 0) {
-                        const head = stored.evidence_frame_head orelse invariant("a stored generalized lambda with dictionaries has no evidence");
-                        const templates = owner_view.view.checked_procedure_templates;
-                        const scope_params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, templates.dispatch_scopes[@backingInt(own_scope.?)].evidence_params);
-                        try self.recordedDerivedCallables(source, stored, head, scope_params, owner.module, generic, &recorded);
-                    };
-                    if (owner.dictionary_params.len != 0) {
-                        var frame_index = stored.evidence_frame_head orelse invariant("a stored function value with dictionaries has no evidence");
-                        while (stored.evidence_frames[frame_index].parent) |parent| frame_index = parent;
-                        try self.recordedDerivedCallables(source, stored, frame_index, self.templateEvidenceParams(owner_worker), owner.module, generic, &recorded);
-                    }
-                    const from_edges = try self.relateVariablesPartial(recorded.items, scope_vars.len);
-                    defer self.allocator.free(from_edges);
-                    for (related, from_edges) |*slot, determined| {
-                        if (slot.* == null) slot.* = determined;
-                    }
-                    try self.program.relateThroughRequirements(owner.module, scope_vars, params.items, related);
-                }
-                const bound = try self.allocator.alloc(TypeId, scope_vars.len);
-                defer self.allocator.free(bound);
-                for (related, bound, scope_vars) |ty, *slot, variable| slot.* = ty orelse try self.program.converter().sealedScheme(owner.module, variable);
-                try self.program.resolveKindSlots(try self.program.schemeKinds(&.{generic_fn}, scope_vars.len), bound);
-                const concrete: types.Env = .{ .module = owner.module, .vars = scope_vars, .bound = bound };
-                const concrete_capture_types = try self.allocator.alloc(TypeId, captures.len);
-                defer self.allocator.free(concrete_capture_types);
-                for (captures, concrete_capture_types) |capture, *concrete_ty| {
-                    concrete_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().pattern(capture.pattern).ty, concrete);
-                }
-                const worker = try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own);
-                const descs = try self.program.arena.allocator().alloc(LocalId, bound.len);
-                for (bound, descs) |ty, *desc| desc.* = try self.descOf(ty);
-                const owner_dicts = if (nested.default_root != null) try self.allocator.alloc(LocalId, 0) else try self.storedDictionaries(source, stored, owner_worker, bound[0..owner.scheme_vars.len]);
-                defer self.allocator.free(owner_dicts);
-                // A generalized lambda's own dictionaries are the stored
-                // evidence's innermost frame, its own scope's, ahead of its
-                // owner's.
-                const own_dicts: []LocalId = if (own) |scheme| own: {
-                    if (scheme.dictionaries.len == 0) break :own try self.allocator.alloc(LocalId, 0);
-                    const head = stored.evidence_frame_head orelse invariant("a stored generalized lambda with dictionaries has no evidence");
-                    const frame = stored.evidence_frames[head];
-                    if (frame.scope() == .root) invariant("a stored generalized lambda's innermost evidence frame is its procedure's");
-                    const templates = owner_view.view.checked_procedure_templates;
-                    const params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, templates.dispatch_scopes[@backingInt(own_scope.?)].evidence_params);
-                    const roots = try self.storedEvidenceTrees(source, stored.evidence, frame.roots_start, frame.roots_len, params, concrete);
-                    defer self.allocator.free(roots);
-                    const out = try self.allocator.alloc(LocalId, scheme.dictionaries.len);
-                    for (scheme.dictionaries, out) |param_index, *dict| dict.* = roots[param_index] orelse invariant("a stored dictionary's evidence denotes no dictionary");
-                    break :own out;
-                } else try self.allocator.alloc(LocalId, 0);
-                defer self.allocator.free(own_dicts);
-                // The closure's literal arguments, derived from its scopes'
-                // types as a stored closure records no edge.
-                const closure_worker = self.program.worker(worker).*;
-                const literals = try self.allocator.alloc(LocalId, closure_worker.own_literals + closure_worker.capturedLiteralCount());
-                defer self.allocator.free(literals);
-                try self.derivedLiteralArgs(worker, bound, literals);
-                const dicts = try std.mem.concat(self.allocator, LocalId, &.{ own_dicts, owner_dicts, literals });
-                defer self.allocator.free(dicts);
-                try self.push(.{ .finish_restore_closure = .{
-                    .worker = worker,
-                    .count = @intCast(captures.len),
-                    .descs = descs,
-                    .dicts = try self.program.arena.allocator().dupe(LocalId, dicts),
-                    .capture_types = try self.program.arena.allocator().dupe(TypeId, concrete_capture_types),
-                    .worker_ty = try self.program.converter().convert(owner.module, expr.ty, concrete),
-                    .ty = fn_ty,
-                } });
-                var index = captures.len;
-                while (index > 0) {
-                    index -= 1;
-                    try self.push(.{ .restore = .{ .source = source, .node = stored_captures[index].value, .ty = concrete_capture_types[index] } });
-                }
-            },
-            inline .parser_runtime, .encoder_for_runtime => |runtime| try Codec.restoreRuntime(self, source, fn_id, runtime.owner, runtime.expr, fn_ty),
-        }
+    /// Push the slot of stored constant `node`, which static data holds as
+    /// it is stored, and remember it as the value's.
+    fn pushStoredDataPart(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!void {
+        const slot = try self.storedDataSlot(source, node, ty);
+        try self.program.stored_value_slots.put(self.allocator, .{ .module = source.module, .node = node, .ty = ty }, slot);
+        try self.static_parts.append(self.allocator, slot);
     }
 
-    /// Restore a function value a `.boxy` evaluation stored: its worker,
-    /// packing what it captured.
+    /// Restore a completed function as immutable code and capture references.
     pub fn restoreStoredFn(self: *Builder, source: lower.ConstSource, recipe: []const u8, captures: []const checked.ConstNodeId) Allocator.Error!void {
         const decoded = try StoredFn.decode(self, recipe);
-        if (decoded.rebuilt) {
-            const target = switch (self.program.worker(decoded.worker).key) {
-                .method_entry => |target| target,
-                .template, .adapter, .default, .lambda, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot => invariant("a rebuilt stored dictionary is not a method entry's"),
-            };
-            const instance = try self.program.targetRequirements(target, decoded.bound);
-            return try self.pushValue(try self.dictionaryOfTree(.{ .target = .{ .target = target, .instance = instance } }));
-        }
-        const shape = StoredFn.captureShape(self.program, decoded.worker);
+        const shape = try StoredFn.captureShape(self.program, decoded.worker);
         const arena = self.program.arena.allocator();
-        const descs = try arena.alloc(LocalId, decoded.bound.len);
-        for (decoded.bound, descs) |ty, *desc| desc.* = try self.descOf(ty);
+        if (captures.len != shape.values.len) invariant("a stored function's captures differ from its worker's");
+        if (!try self.allClosed(shape.values) and decoded.capture_descs.len != captures.len) invariant("a stored dynamic capture record has the wrong descriptor arity");
         const capture_types = try arena.alloc(TypeId, shape.values.len);
         for (shape.values, capture_types) |generic, *concrete| concrete.* = try self.program.substitute(self.allocator, generic, decoded.bound);
-        if (captures.len != shape.values.len + shape.dicts) invariant("a stored function's captures differ from its worker's");
-        try self.push(.{ .finish_stored_fn = .{ .worker = decoded.worker, .shape = shape, .descs = descs, .capture_types = capture_types } });
-        const function = try self.program.anyFunction();
-        var index = captures.len;
+        try self.push(.{ .finish_stored_fn = .{ .worker = decoded.worker, .shape = shape, .inputs = decoded.inputs, .capture_types = capture_types, .capture_descs = decoded.capture_descs } });
+        var index = shape.values.len;
         while (index > 0) {
             index -= 1;
-            const ty = if (index < capture_types.len) capture_types[index] else function;
-            try self.push(.{ .restore = .{ .source = source, .node = captures[index], .ty = ty } });
+            try self.push(.{ .restore = .{ .source = source, .node = captures[index], .ty = capture_types[index] } });
         }
     }
 
@@ -5228,14 +7439,14 @@ pub const Builder = struct {
     /// `owner_worker`, as a stored function names it: the closure's scheme
     /// and capture types in its owner's variables, which every construction
     /// of it shares.
-    pub fn storedLambdaWorker(self: *Builder, owner_worker: WorkerId, lambda_expr: CheckedExprId, captured_scheme: bool) Allocator.Error!WorkerId {
+    pub fn storedLambdaWorker(self: *Builder, owner_worker: WorkerId, lambda_expr: ExprId, captured_scheme: bool) Allocator.Error!WorkerId {
         const owner = self.program.worker(owner_worker).*;
         const owner_view = self.program.module(owner.module);
         const expr = owner_view.bodies().expr(lambda_expr);
         const captures = try self.program.siteCaptures(owner.module, lambda_expr);
-        const own: ?lower.LocalScheme = if (self.program.local_scopes.get(.{ .module = owner.module, .expr = lambda_expr })) |scope_id| blk: {
+        const own: ?lower.LocalScheme = if (try self.program.localScope(owner.module, lambda_expr)) |scope_id| blk: {
             var scheme = try self.localSchemeIn(owner_view, scope_id);
-            if (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0) break :blk null;
+            if (scheme.isEmpty()) break :blk null;
             if (captured_scheme) scheme.per_call = false;
             break :blk scheme;
         } else null;
@@ -5249,260 +7460,82 @@ pub const Builder = struct {
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
         defer self.allocator.free(capture_types);
         for (captures, capture_types) |capture, *capture_ty| {
-            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().pattern(capture.pattern).ty, generic);
+            capture_ty.* = try self.program.converter().convert(owner.module, owner_view.bodies().patternType(capture.pattern), generic);
         }
         return try self.program.lambdaWorker(owner_worker, lambda_expr, captures, capture_types, generic_fn, own);
-    }
-
-    /// The dictionaries a stored function value's procedure was
-    /// instantiated with: for each of the worker `owner`'s dictionary
-    /// parameters, the dictionary its stored evidence denotes, with the
-    /// owner's scheme variables bound to `bound`.
-    pub fn storedDictionaries(self: *Builder, source: lower.ConstSource, stored: check.ConstStore.ConstFn, owner: WorkerId, bound: []const TypeId) Allocator.Error![]LocalId {
-        const owner_worker = self.program.worker(owner).*;
-        const dicts = try self.allocator.alloc(LocalId, owner_worker.dictionary_params.len);
-        errdefer self.allocator.free(dicts);
-        if (dicts.len == 0) return dicts;
-        // The procedure's evidence is the outermost frame's roots.
-        var frame_index = stored.evidence_frame_head orelse invariant("a stored function value with dictionaries has no evidence");
-        while (stored.evidence_frames[frame_index].parent) |parent| frame_index = parent;
-        const frame = stored.evidence_frames[frame_index];
-        if (frame.scope() != .root) invariant("a stored function value's outermost evidence frame is not its procedure's");
-        const owner_record = self.program.worker(owner).*;
-        const roots = try self.storedEvidenceTrees(source, stored.evidence, frame.roots_start, frame.roots_len, self.templateEvidenceParams(owner), .{ .module = owner_record.module, .vars = owner_record.scheme_vars, .bound = bound });
-        defer self.allocator.free(roots);
-        for (owner_worker.dictionary_params, dicts) |param_index, *dict| {
-            dict.* = roots[param_index] orelse invariant("a stored dictionary's evidence denotes no dictionary");
-        }
-        return dicts;
-    }
-
-    /// Append, for each derived codec or map root of stored evidence frame
-    /// `frame_index` (whose roots are `params`, over `env`), the parameter's
-    /// callable type paired with the instantiated callable its stored edge
-    /// recorded.
-    fn recordedDerivedCallables(self: *Builder, source: lower.ConstSource, stored: check.ConstStore.ConstFn, frame_index: u32, params: []const static_dispatch.EvidenceParamRecord, module_index: types.ModuleIndex, env: types.Env, out: *std.ArrayList([2]TypeId)) Allocator.Error!void {
-        const frame = stored.evidence_frames[frame_index];
-        const roots = try self.storedEvidenceRoots(stored.evidence, frame.roots_start, frame.roots_len);
-        defer self.allocator.free(roots);
-        for (roots, 0..) |node_index, position| switch (stored.evidence.nodes[node_index]) {
-            .structural => |index| if (stored.evidence.structural(index).checked) |checked_edge| {
-                if (position >= params.len) invariant("stored evidence has more entries than its scope has evidence parameters");
-                const edge = try Codec.storedEdge(self, source, checked_edge);
-                const edge_callable = try self.program.converter().convert(edge.module, edge.callable_ty, .{ .module = edge.module, .vars = &.{}, .bound = &.{} });
-                try out.append(self.allocator, .{ try self.program.converter().convert(module_index, params[position].callable_ty, env), edge_callable });
-            },
-            .target, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-        };
-    }
-
-    /// The node indices of `count` stored evidence trees starting at
-    /// `start`: each tree's root, skipping its nested evidence and callable
-    /// contracts.
-    pub fn storedEvidenceRoots(self: *Builder, evidence: check.ConstStore.ConstFnEvidenceVector, start: u32, count: u32) Allocator.Error![]u32 {
-        const roots = try self.allocator.alloc(u32, count);
-        errdefer self.allocator.free(roots);
-        // Entries left to read in each open vector; the outermost is the
-        // roots.
-        var open: std.ArrayList(u32) = .empty;
-        defer open.deinit(self.allocator);
-        try open.append(self.allocator, count);
-        var cursor: u32 = start;
-        var root_count: u32 = 0;
-        while (open.items.len > 0) {
-            const top = &open.items[open.items.len - 1];
-            if (top.* == 0) {
-                _ = open.pop();
-                continue;
-            }
-            top.* -= 1;
-            if (open.items.len == 1) {
-                roots[root_count] = cursor;
-                root_count += 1;
-            }
-            if (cursor >= evidence.nodes.len) invariant("stored evidence ended before its declared vector length");
-            const node = evidence.nodes[cursor];
-            cursor += 1;
-            const contracts = evidence.callableContracts(node);
-            if (contracts != 0) try open.append(self.allocator, contracts);
-            switch (node) {
-                .target => |target| switch (evidence.target(target).nested) {
-                    .resolved => |nested| if (nested.count != 0) try open.append(self.allocator, nested.count),
-                    .from_callable => {},
-                },
-                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-            }
-        }
-        return roots;
     }
 
     /// A template worker's evidence parameters.
     pub fn templateEvidenceParams(self: *Builder, worker_id: WorkerId) []const static_dispatch.EvidenceParamRecord {
         const key = switch (self.program.worker(worker_id).key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot => invariant("evidence parameters of a worker that is not a procedure template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("evidence parameters of a worker that is not a procedure template's"),
         };
         const view = self.program.module(key.module).view;
-        const template = view.checked_procedure_templates.templates.items[@backingInt(key.template)];
-        return lower.poolSlice(static_dispatch.EvidenceParamRecord, view.checked_procedure_templates.evidence_params_pool, template.evidence_params);
+        const template = view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
+        return lower.poolSlice(static_dispatch.EvidenceParamRecord, view.checked_procedure_templates.evidence_params_pool.items(), template.evidence_params);
     }
 
-    /// The dictionaries of the stored evidence trees of `owner`'s evidence
-    /// parameters, `count` pre-order trees starting at `start`: a target's
-    /// nested vector is the evidence of the target's own parameters, and
-    /// each entry's callable contracts, which no dictionary reads, follow
-    /// it. A target takes the instantiation its parameter's callable type,
-    /// bound by its owner's instantiation, relates it to.
-    pub fn storedEvidenceTrees(self: *Builder, source: lower.ConstSource, evidence: check.ConstStore.ConstFnEvidenceVector, start: u32, count: u32, root_params: []const static_dispatch.EvidenceParamRecord, root_env: types.Env) Allocator.Error![]?LocalId {
-        const Parsed = struct {
-            node: u32,
-            /// The parsed target whose nested vector holds this entry and
-            /// the entry's position there; null for a root.
-            parent: ?u32,
-            position: u32,
-            /// Whether the entry is a callable contract.
-            contract: bool = false,
-            children: std.ArrayList(u32) = .empty,
-            target: ?WorkerId = null,
-            bound: []const TypeId = &.{},
-        };
-        var parsed: std.ArrayList(Parsed) = .empty;
-        defer {
-            for (parsed.items) |*entry| {
-                entry.children.deinit(self.allocator);
-                self.allocator.free(entry.bound);
-            }
-            parsed.deinit(self.allocator);
-        }
-        // An open vector: its entries left to read and read so far, and the
-        // parsed target whose nested evidence it is; contracts and roots
-        // have no owner.
-        const Open = struct { remaining: u32, read: u32 = 0, owner: ?u32, contracts: bool };
-        var open: std.ArrayList(Open) = .empty;
-        defer open.deinit(self.allocator);
-        var roots: std.ArrayList(u32) = .empty;
-        defer roots.deinit(self.allocator);
-        try open.append(self.allocator, .{ .remaining = count, .owner = null, .contracts = false });
-        var cursor: u32 = start;
-        while (open.items.len > 0) {
-            const top = &open.items[open.items.len - 1];
-            if (top.remaining == 0) {
-                _ = open.pop();
-                continue;
-            }
-            top.remaining -= 1;
-            const position = top.read;
-            top.read += 1;
-            const contracts_vector = top.contracts;
-            const parent = top.owner;
-            const is_root = open.items.len == 1;
-            if (cursor >= evidence.nodes.len) invariant("stored evidence ended before its declared vector length");
-            const node = evidence.nodes[cursor];
-            cursor += 1;
-            const index: u32 = @intCast(parsed.items.len);
-            if (contracts_vector) {
-                try parsed.append(self.allocator, .{ .node = cursor - 1, .parent = null, .position = 0, .contract = true });
-            } else {
-                try parsed.append(self.allocator, .{ .node = cursor - 1, .parent = parent, .position = position });
-                if (parent) |owner_index| try parsed.items[owner_index].children.append(self.allocator, index);
-                if (is_root) try roots.append(self.allocator, index);
-            }
-            const contracts = evidence.callableContracts(node);
-            if (contracts != 0) try open.append(self.allocator, .{ .remaining = contracts, .owner = null, .contracts = true });
-            switch (node) {
-                .target => |target| switch (evidence.target(target).nested) {
-                    .resolved => |nested| if (nested.count != 0) try open.append(self.allocator, .{ .remaining = nested.count, .owner = index, .contracts = false }),
-                    .from_callable => {},
-                },
-                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-            }
-        }
-        // Parents precede their children: bind each target's scheme from
-        // its parameter's callable type at its parent's instantiation.
-        const callables = try self.allocator.alloc(?TypeId, parsed.items.len);
-        defer self.allocator.free(callables);
-        const dispatchers = try self.allocator.alloc(?TypeId, parsed.items.len);
-        defer self.allocator.free(dispatchers);
-        for (parsed.items, callables, dispatchers) |*entry, *callable, *dispatcher| {
-            callable.* = null;
-            dispatcher.* = null;
-            if (entry.contract) continue;
-            const params, const env: types.Env = if (entry.parent) |p| blk: {
-                const parent = parsed.items[p];
-                const owner_record = self.program.worker(parent.target.?).*;
-                break :blk .{ self.templateEvidenceParams(parent.target.?), .{ .module = owner_record.module, .vars = owner_record.scheme_vars, .bound = parent.bound } };
-            } else .{ root_params, root_env };
-            if (entry.position >= params.len) invariant("stored evidence has more entries than its owner has evidence parameters");
-            const param = params[entry.position];
-            callable.* = try self.program.converter().convert(env.module, param.callable_ty, env);
-            dispatcher.* = try self.program.converter().convert(env.module, param.dispatcher_ty, env);
-            switch (evidence.nodes[entry.node]) {
-                .target => |target_index| {
-                    const stored = evidence.target(target_index).*;
-                    const target = try self.methodTargetWorker(stored.method);
-                    const target_worker = self.program.worker(target).*;
-                    const formal = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                    entry.target = target;
-                    // A scheme variable only the target's own requirements
-                    // mention is fixed by relating those requirements'
-                    // methods (`Program.instantiateTarget`).
-                    entry.bound = try self.allocator.dupe(TypeId, (try self.program.instantiateTarget(target, formal, callable.*.?)).bound);
-                },
-                .structural, .from_callable, .from_scheme, .unreachable_value, .checked_error => {},
-            }
-        }
-        // Children follow their parents, so the reverse order builds every
-        // nested dictionary before the dictionary that captures it.
-        const dicts = try self.allocator.alloc(?LocalId, parsed.items.len);
-        defer self.allocator.free(dicts);
-        @memset(dicts, null);
-        var index = parsed.items.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = parsed.items[index];
-            if (callables[index] == null) continue;
-            dicts[index] = switch (evidence.nodes[entry.node]) {
-                .target => blk: {
-                    const target_worker = self.program.worker(entry.target.?).*;
-                    const hidden = try self.allocator.alloc(LocalId, entry.bound.len + target_worker.dictionary_params.len + target_worker.literal_params);
-                    defer self.allocator.free(hidden);
-                    for (entry.bound, hidden[0..entry.bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-                    try self.derivedLiteralArgs(entry.target.?, entry.bound, hidden[entry.bound.len + target_worker.dictionary_params.len ..]);
-                    for (target_worker.dictionary_params, hidden[entry.bound.len..][0..target_worker.dictionary_params.len]) |param_index, *dict| {
-                        if (param_index >= entry.children.items.len) invariant("stored method evidence does not cover its target's dictionaries");
-                        dict.* = dicts[entry.children.items[param_index]] orelse invariant("a stored dictionary's evidence denotes no dictionary");
-                    }
-                    break :blk try self.composeDictionary(try self.program.methodEntryWorker(entry.target.?), hidden);
-                },
-                .structural => |structural_index| try self.storedStructuralDictionary(source, evidence.structural(structural_index).*, dispatchers[index].?, callables[index].?),
-                // Evidence no dictionary reads restores to none.
-                .from_callable, .from_scheme, .unreachable_value, .checked_error => null,
-            };
-        }
-        const result = try self.allocator.alloc(?LocalId, roots.items.len);
-        for (roots.items, result) |root, *dict| dict.* = dicts[root];
-        return result;
+    /// A read of immutable target data. No runtime constructor exists.
+    pub fn staticRead(self: *Builder, slot: LIR.StaticDataId) Allocator.Error!LocalId {
+        const local = try self.closedLocal(self.program.result.static_data_values.items[@backingInt(slot)].layout_idx);
+        try self.emitLinear(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = slot } }, .next = undefined } });
+        try self.constant_slots.put(self.allocator, local, slot);
+        return local;
     }
 
-    pub fn storedStructuralDictionary(self: *Builder, source: lower.ConstSource, stored: check.ConstStore.ConstFnStructuralEvidence, dispatcher: TypeId, callable: TypeId) Allocator.Error!?LocalId {
-        const method: lower.StructuralMethod = switch (stored.derivation) {
-            .equality => .is_eq,
-            .hash => .to_hash,
-            .parser, .encoder => {
-                const edge = try Codec.storedEdge(self, source, stored.checked orelse invariant("stored structural codec evidence records no checked edge"));
-                return try Codec.dictionaryAt(self, edge.module, edge.id orelse invariant("stored structural codec evidence names no generated derivation"), callable);
-            },
-            .map, .map_effectful => |plan| return try self.structuralMapDictionary(plan, stored.derivation == .map_effectful, callable),
-        };
-        return try self.composeDictionary(try self.program.structuralWorker(self.module, method), &.{try self.descOf(dispatcher)});
+    fn storedDataSlot(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!LIR.StaticDataId {
+        if (self.program.stored_value_slots.get(.{ .module = source.module, .node = node, .ty = ty })) |slot| return slot;
+        const value_layout = try self.program.layouts.layoutOf(ty);
+        const plan = try @import("const_schema.zig").constPlanOf(self.program, ty);
+        const slot: LIR.StaticDataId = @fromBackingInt(@intCast(self.program.result.static_data_values.items.len));
+        try self.program.result.static_data_values.append(self.allocator, .{
+            .initializer = .none,
+            .layout_idx = value_layout,
+            .stored = .{ .module = self.program.module(source.module).key, .node = node, .plan = plan },
+        });
+        return slot;
     }
 
-    pub fn finishRestoreList(self: *Builder, ty: TypeId, count: u32) Allocator.Error!void {
-        const values = try self.popValues(count);
-        defer self.allocator.free(values);
-        const target = try self.localOf(ty, .frame);
-        try self.emitLinear(.{ .assign_list = .{ .target = target, .elems = try self.store.addLocalSpan(values), .next = undefined } });
-        try self.pushValue(target);
+    pub fn constantSlot(self: *Builder, value: LocalId) Allocator.Error!LIR.StaticDataId {
+        if (self.constant_slots.get(value)) |slot| return slot;
+        invariant("a completed compile-time value has no immutable data slot");
+    }
+
+    /// The static data slot of a value of `value_layout` built from the
+    /// parts `children`. Nothing reads the slot until a statement does
+    /// (`staticRead`), so a part of a larger static value costs the body no
+    /// statement.
+    fn staticPartsSlot(self: *Builder, value_layout: layout.Idx, kind: @FieldType(lir_core.Program.StaticDataParts, "kind"), children: []const LIR.StaticDataId) Allocator.Error!LIR.StaticDataId {
+        const owned = try self.allocator.dupe(LIR.StaticDataId, children);
+        errdefer self.allocator.free(owned);
+        const slot: LIR.StaticDataId = @fromBackingInt(@intCast(self.program.result.static_data_values.items.len));
+        try self.program.result.static_data_values.append(self.allocator, .{
+            .initializer = .none,
+            .layout_idx = value_layout,
+            .parts = .{ .kind = kind, .children = owned },
+        });
+        return slot;
+    }
+
+    fn popStaticPart(self: *Builder) LIR.StaticDataId {
+        return self.static_parts.pop() orelse invariant("body lowering popped an empty static parts stack");
+    }
+
+    /// Pop the slots of the `count` restored parts of a stored value of
+    /// `ty` and push the value's own slot.
+    fn finishStaticParts(self: *Builder, ty: TypeId, count: u32, kind: @FieldType(lir_core.Program.StaticDataParts, "kind")) Allocator.Error!void {
+        const parts = self.static_parts.items;
+        if (parts.len < count) invariant("a stored value's restore left fewer static data slots than the value has parts");
+        const first = parts.len - count;
+        const value_layout = try self.program.layouts.layoutOf(ty);
+        // Box(function) has the callable's own representation, with no
+        // second allocation or pointer around it: the box's slot is its
+        // payload's.
+        if (kind == .box and self.program.result.layouts.getLayout(value_layout).tag == .erased_callable) return;
+        const slot = try self.staticPartsSlot(value_layout, kind, parts[first..]);
+        self.static_parts.shrinkRetainingCapacity(first);
+        try self.static_parts.append(self.allocator, slot);
     }
 
     /// What a procedure use calls: a template's worker, the worker an exact
@@ -5533,34 +7566,48 @@ pub const Builder = struct {
     };
 
     pub fn procedureUseCallee(self: *Builder, use: checked.ProcedureUseTemplate) Allocator.Error!Callee {
-        return try self.bindingCallee(use.binding);
+        return try self.bindingCallee(use.binding, .body);
     }
+
+    /// How much of a procedure a reference to it reaches: its body, which a
+    /// call or a function value runs, or only its scope, which a literal
+    /// chain frame enters to convert a literal there.
+    pub const Reach = enum { body, scope };
 
     /// What a procedure binding calls: for an exact procedure alias, the
     /// alias and the worker its chain reaches.
-    pub fn bindingCallee(self: *Builder, binding: @FieldType(checked.ProcedureUseTemplate, "binding")) Allocator.Error!Callee {
+    pub fn bindingCallee(self: *Builder, binding: @FieldType(checked.ProcedureUseTemplate, "binding"), reach: Reach) Allocator.Error!Callee {
         const resolved = self.program.procedureBinding(binding);
         switch (resolved.body) {
-            .direct_template => |direct| return .{ .worker = try self.program.templateRefWorker(Program.directTemplate(direct.template)) },
+            .direct_template => |direct| return .{ .worker = try self.templateRefReached(Program.directTemplate(direct.template), reach) },
             .checked_error => invariant("a call reached a rejected procedure binding"),
             .callable_eval_template => |template_id| {
                 const owner = self.program.module(resolved.module);
                 const template = owner.view.callable_eval_templates.templates[@backingInt(template_id)];
-                if (template.forwarded_lookup == null) return .{ .callable_eval = .{ .module = resolved.module, .template = template_id } };
-                return .{ .alias = try self.aliasCallee(resolved.module, template_id) };
+                if (template.forwarded_lookup == .none) return .{ .callable_eval = .{ .module = resolved.module, .template = template_id } };
+                return .{ .alias = try self.aliasCallee(resolved.module, template_id, reach) };
             },
         }
+    }
+
+    /// The worker of the template `ref` names, with its body queued for
+    /// lowering when `reach` is its body.
+    fn templateRefReached(self: *Builder, ref: checked_names.ProcedureTemplateRef, reach: Reach) Allocator.Error!WorkerId {
+        return switch (reach) {
+            .body => try self.program.templateRefWorker(ref),
+            .scope => try self.program.templateRefScope(ref),
+        };
     }
 
     /// The exact procedure alias `template_id` of `module`, with the worker
     /// its chain reaches. Checking forwards only to a procedure or another
     /// forwarding alias, so a chain ends in no computed callable.
-    pub fn aliasCallee(self: *Builder, module: ModuleIndex, template_id: checked.CallableEvalTemplateId) Allocator.Error!AliasCallee {
+    pub fn aliasCallee(self: *Builder, module: ModuleIndex, template_id: checked.CallableEvalTemplateId, reach: Reach) Allocator.Error!AliasCallee {
         var binding = self.forwardedBinding(module, template_id);
         while (true) {
             const resolved = self.program.procedureBinding(binding);
             switch (resolved.body) {
-                .direct_template => |direct| return .{ .target = try self.program.templateRefWorker(Program.directTemplate(direct.template)), .module = module, .template = template_id },
+                .direct_template => |direct| return .{ .target = try self.templateRefReached(Program.directTemplate(direct.template), reach), .module = module, .template = template_id },
                 .checked_error => invariant("a procedure alias forwards to a rejected binding"),
                 .callable_eval_template => |next| binding = self.forwardedBinding(resolved.module, next),
             }
@@ -5572,15 +7619,15 @@ pub const Builder = struct {
     fn forwardedBinding(self: *Builder, module: types.ModuleIndex, template_id: checked.CallableEvalTemplateId) @FieldType(checked.ProcedureUseTemplate, "binding") {
         const owner = self.program.module(module);
         const template = owner.view.callable_eval_templates.templates[@backingInt(template_id)];
-        const forwarded = template.forwarded_lookup orelse invariant("a callable-eval template that is no alias forwards nothing");
-        const ref_id = owner.view.resolved_value_refs.by_checked_expr[@backingInt(forwarded)].get() orelse
+        const forwarded = template.forwarded_lookup.get() orelse invariant("a callable-eval template that is no alias forwards nothing");
+        const ref_id = owner.view.resolved_value_refs.lookupIdByExpr(forwarded) orelse
             invariant("a procedure alias's lookup has no resolved reference");
-        var ref = owner.view.resolved_value_refs.records[@backingInt(ref_id)].ref;
+        var ref = owner.view.resolved_value_refs.ref(ref_id);
         while (true) switch (ref) {
             .local_proc => |local| {
                 if (!local.is_alias) invariant("a top-level procedure alias names a top-level procedure, as checking forwards only those");
                 const final = local.alias_target orelse invariant("a callable alias has no recorded target");
-                ref = owner.view.resolved_value_refs.records[@backingInt(final)].ref;
+                ref = owner.view.resolved_value_refs.ref(final);
             },
             .local_param, .local_value, .local_mutable_version, .pattern_binder, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => break,
         };
@@ -5591,13 +7638,13 @@ pub const Builder = struct {
         };
     }
 
-    pub fn lowerCall(self: *Builder, expr_id: CheckedExprId, call: @FieldType(checked.CheckedExprData, "call")) Allocator.Error!void {
+    pub fn lowerCall(self: *Builder, expr_id: ExprId, call: @FieldType(bodies_mod.ExprData, "call")) Allocator.Error!void {
         const func = self.bodies().expr(call.func);
         const resolved: ?checked.ResolvedValueRefId = switch (func.data) {
-            .lookup_external => |r| r orelse invariant("a call's external callee was unresolved"),
-            .lookup_required => |r| r orelse invariant("a call's platform requirement callee was unresolved"),
-            .lookup_local => |lookup| lookup.resolved,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => null,
+            .lookup_external => self.bodies().resolvedRef(call.func) orelse invariant("a call's external callee was unresolved"),
+            .lookup_required => self.bodies().resolvedRef(call.func) orelse invariant("a call's platform requirement callee was unresolved"),
+            .lookup_local => self.bodies().resolvedRef(call.func),
+            .numeral, .str_segment, .str, .bytes_literal, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => null,
         };
         const callee: Callee = if (resolved) |id| switch (self.resolvedRef(id).ref) {
             inline .top_level_proc, .imported_proc, .hosted_proc, .promoted_top_level_proc, .platform_required_proc => |ref, tag| try self.procedureUseCallee(if (tag == .platform_required_proc) ref.procedure else ref),
@@ -5605,19 +7652,20 @@ pub const Builder = struct {
                 if (local.is_alias) return try self.lowerValueCall(expr_id, call);
                 if (local.dispatch_scope) |scope_id| {
                     const scheme = try self.localScheme(scope_id);
-                    if (scheme.scheme_vars.len != 0 or scheme.dictionaries.len != 0) return try self.lowerGeneralizedLocalCall(expr_id, call, local, scheme);
+                    if (!scheme.isEmpty()) return try self.lowerGeneralizedLocalCall(expr_id, call, local, scheme);
                 }
+                if (try self.program.directCallsOnly(self.module, local.expr)) return try self.lowerDirectLocalCall(expr_id, call, local);
                 return try self.lowerValueCall(expr_id, call);
             },
             .local_param, .local_value, .pattern_binder, .local_mutable_version, .platform_required_const, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_checked_error => return try self.lowerValueCall(expr_id, call),
             .platform_required_declaration => invariant("a platform requirement reached lowering unpaired with its app binding"),
         } else return try self.lowerValueCall(expr_id, call);
-        const call_fn = try self.exprType(call.func);
+        const call_fn = try self.valueType(call.func);
         if (callee == .callable_eval) {
             const eval = callee.callable_eval;
             try self.push(.{ .finish_erased_call = .{ .fn_ty = call_fn, .arg_count = @intCast(call.args.len), .result = try self.exprType(expr_id) } });
             try self.pushExprsReversed(call.args);
-            try self.push(.{ .restore_callable_eval = .{ .module = eval.module, .template = eval.template, .ty = call_fn } });
+            try self.push(.{ .restore_callable_eval = .{ .module = eval.module, .template = eval.template, .ty = call_fn, .use = call.func } });
             return;
         }
         // A platform requirement's call of the app's binding is checked
@@ -5639,17 +7687,10 @@ pub const Builder = struct {
 
     /// A call of a function value: evaluate the function, then its
     /// arguments, then call through the erased-callable ABI.
-    pub fn lowerValueCall(self: *Builder, expr_id: CheckedExprId, call: @FieldType(checked.CheckedExprData, "call")) Allocator.Error!void {
-        try self.push(.{ .finish_erased_call = .{ .fn_ty = try self.exprType(call.func), .arg_count = @intCast(call.args.len), .result = try self.exprType(expr_id) } });
+    pub fn lowerValueCall(self: *Builder, expr_id: ExprId, call: @FieldType(bodies_mod.ExprData, "call")) Allocator.Error!void {
+        try self.push(.{ .finish_erased_call = .{ .fn_ty = try self.valueType(call.func), .arg_count = @intCast(call.args.len), .result = try self.exprType(expr_id) } });
         try self.pushExprsReversed(call.args);
         try self.push(.{ .expr = call.func });
-    }
-
-    /// The hidden descriptor arguments of a call whose target's scheme
-    /// variables `subst` instantiates (checked types of this body's module,
-    /// in the target's `scheme_vars` order), followed by its dictionaries.
-    pub fn hiddenArgs(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, edge: checked.LiteralEdge) Allocator.Error![]LocalId {
-        return try self.hiddenArgsAt(callee, subst, evidence, null, edge);
     }
 
     /// The hidden arguments of a call of `callee` whose function type at the
@@ -5657,16 +7698,14 @@ pub const Builder = struct {
     /// erroneous is a scheme variable the call's own type does not fix: it
     /// takes what the call's function type relates it to, or, related to
     /// nothing, what a variable no use relates seals to.
-    pub fn hiddenArgsAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error![]LocalId {
+    pub fn hiddenArgsAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error![]Word {
         return (try self.callInstanceAt(callee, subst, evidence, call_fn, edge)).hidden;
     }
 
     /// One instantiation of a direct call of a template worker: its hidden
     /// arguments (owned by the caller), the types its scheme variables take
     /// (arena-owned), and the callee's result type at that instantiation.
-    /// A literal chain frame's instance sets only the literal arguments the
-    /// frame reads eagerly in `hidden`: `deferred_dicts` holds its dictionaries.
-    pub const CallInstance = struct { hidden: []LocalId, bound: []const TypeId, ret: TypeId, deferred_dicts: ?DeferredDictionaries = null };
+    pub const CallInstance = struct { hidden: []Word, bound: []const TypeId, ret: TypeId };
 
     /// `hiddenArgsAt` with the instantiation it computed.
     pub fn callInstanceAt(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: ?TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
@@ -5696,7 +7735,7 @@ pub const Builder = struct {
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
         const span = required.root_evidence orelse return try self.callInstanceFrom(callee, bound, &.{}, null, edge);
         const owner = self.program.moduleByKey(span.checked_module);
-        const evidence = owner.view.static_dispatch_plans.evidence_refs[span.span.start..][0..span.span.len];
+        const evidence = owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len];
         return try self.callInstanceFrom(callee, bound, evidence, owner, edge);
     }
 
@@ -5704,50 +7743,10 @@ pub const Builder = struct {
     /// when it is not this body's module's, resolved in that module at the
     /// instance's bindings of the callee's scheme.
     fn callInstanceFrom(self: *Builder, callee: WorkerId, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence, evidence_owner: ?*const types.ModuleView, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        // Only this instance's frame reads as it goes, not the instances its
-        // dictionaries are built from.
-        const chain_frame = self.chain_frame;
-        self.chain_frame = false;
         const target = self.program.worker(callee).*;
-        const hidden = try self.allocator.alloc(LocalId, bound.len + target.dictionary_params.len + target.literal_params);
+        const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
         errdefer self.allocator.free(hidden);
-        if (chain_frame) {
-            const ret = try self.program.substitute(self.allocator, target.ret, bound);
-            if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = bound, .ret = ret };
-            const context = self.templateParamContext(callee, bound);
-            var deferred = try self.deferredDictionaries(evidence, context, target.dictionary_params.len);
-            if (evidence_owner) |owner| {
-                deferred.module = owner.index;
-                deferred.view = owner;
-                deferred.env = context.env;
-                deferred.foreign_scopes = self.alias_scopes.items.len;
-            }
-            return .{ .hidden = hidden, .bound = bound, .ret = ret, .deferred_dicts = deferred };
-        }
-        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-        if (target.dictionary_params.len != 0) {
-            const context = self.templateParamContext(callee, bound);
-            const saved_module = self.module;
-            const saved_view = self.view;
-            const saved_env = self.env;
-            const saved_foreign = self.foreign_scopes;
-            defer {
-                self.module = saved_module;
-                self.view = saved_view;
-                self.env = saved_env;
-                self.foreign_scopes = saved_foreign;
-            }
-            if (evidence_owner) |owner| {
-                self.module = owner.index;
-                self.view = owner;
-                self.env = context.env;
-                self.foreign_scopes = self.alias_scopes.items.len;
-            }
-            for (target.dictionary_params, hidden[bound.len..][0..target.dictionary_params.len]) |param_index, *dict| {
-                if (param_index >= evidence.len) invariant("a call's evidence does not cover its target's dictionaries");
-                dict.* = try self.paramDictionary(evidence, param_index, context);
-            }
-        }
+        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
         const literals = hidden[bound.len + target.dictionary_params.len ..];
         if (edge == .literal) {
             // A call checking recorded no edge for (a platform requirement's
@@ -5757,14 +7756,126 @@ pub const Builder = struct {
         } else {
             try self.fillLiteralArgs(callee, edge, literals);
         }
-        return .{ .hidden = hidden, .bound = bound, .ret = try self.program.substitute(self.allocator, target.ret, bound) };
+        if (target.dictionary_params.len != 0) {
+            const count = target.dictionary_params.len;
+            const dicts = try self.allocator.alloc(?Word, count);
+            defer self.allocator.free(dicts);
+            @memset(dicts, null);
+            const building = try self.allocator.alloc(bool, count);
+            defer self.allocator.free(building);
+            @memset(building, false);
+            var declaration: Declaration = .{
+                .worker = callee,
+                .bound = bound,
+                .words = .{ .descs = hidden[0..bound.len], .literals = literals },
+                .dicts = dicts,
+                .building = building,
+                .source = .{ .call = .{ .evidence = evidence, .context = self.templateParamContext(callee, bound), .owner = evidence_owner } },
+                .outer = self.declaration,
+            };
+            for (hidden[bound.len..][0..count], 0..) |*dict, slot| {
+                dict.* = try self.declarationDictionary(&declaration, slot);
+            }
+        }
+        return .{ .hidden = hidden, .bound = bound, .ret = try self.program.signatureAt(callee, target.ret, bound) };
+    }
+
+    /// Dictionary slot `slot`, with a reserved recipe for a recursive read.
+    fn declarationDictionary(self: *Builder, declaration: *Declaration, slot: usize) Allocator.Error!Word {
+        if (declaration.dicts[slot]) |dictionary| return dictionary;
+        if (declaration.building[slot]) {
+            const pending: Word = .{ .recipe = try self.recipes.reserve() };
+            declaration.dicts[slot] = pending;
+            return pending;
+        }
+        declaration.building[slot] = true;
+        // The slot is built in the scope its instance's evidence is read
+        // in, whose innermost declaration context is the instance's.
+        const saved_declaration = self.declaration;
+        self.declaration = declaration;
+        defer self.declaration = saved_declaration;
+        const param_index: u32 = switch (declaration.scope) {
+            .procedure => self.program.worker(declaration.worker).dictionary_params[slot],
+            .alias => @intCast(slot),
+        };
+        const saved_reading = declaration.reading;
+        declaration.reading = param_index;
+        defer declaration.reading = saved_reading;
+        const dictionary = switch (declaration.source) {
+            .call => |call| blk: {
+                if (param_index >= call.evidence.len) invariant("a call's evidence does not cover its target's dictionaries");
+                const saved_module = self.module;
+                const saved_view = self.view;
+                const saved_env = self.env;
+                const saved_foreign = self.foreign_scopes;
+                defer {
+                    self.module = saved_module;
+                    self.view = saved_view;
+                    self.env = saved_env;
+                    self.foreign_scopes = saved_foreign;
+                }
+                if (call.owner) |owner| {
+                    self.module = owner.index;
+                    self.view = owner;
+                    self.env = call.context.env;
+                    self.foreign_scopes = self.alias_scopes.items.len;
+                }
+                break :blk try self.paramDictionary(call.evidence, param_index, call.context);
+            },
+            .frame => |frame| try self.frameDictionary(frame.position, param_index),
+            .restored => invariant("a restored declaration context's dictionary is neither restored nor being composed"),
+            .forwarded => invariant("a forwarded declaration context's dictionary was not composed when its edge was entered"),
+        };
+        self.completeDeclarationSlot(declaration, slot, dictionary);
+        return dictionary;
+    }
+
+    /// Complete the reserved node before returning the dictionary's recipe.
+    fn completeDeclarationSlot(self: *Builder, declaration: *Declaration, slot: usize, dictionary: Word) void {
+        declaration.building[slot] = false;
+        if (declaration.dicts[slot]) |pending| switch (dictionary) {
+            .recipe => |recipe| self.recipes.setSame(pending.recipe, recipe),
+            .static => invariant("a recursive dictionary resolves to no callable recipe"),
+        };
+        declaration.dicts[slot] = dictionary;
+    }
+
+    /// The descriptors and literal arguments of `declaration`, composed at
+    /// the first read of a literal chain frame's.
+    fn declarationWords(self: *Builder, declaration: *Declaration) Allocator.Error!Declaration.Words {
+        if (declaration.words) |words| return words;
+        try self.materializeDeclarationTypes(declaration);
+        const frame = switch (declaration.source) {
+            .frame => |frame| frame,
+            .call, .restored, .forwarded => invariant("a call's declaration context has no descriptors or literal arguments"),
+        };
+        const arena = self.program.arena.allocator();
+        const descs = try arena.alloc(Word, declaration.bound.len);
+        for (declaration.bound, descs) |ty, *desc| desc.* = try self.descWord(ty);
+        const literals = try arena.alloc(Word, self.program.worker(declaration.worker).literal_params);
+        for (literals, 0..) |*literal, index| literal.* = try self.scopeFrameLiteral(frame.scope, frame.position, @intCast(index));
+        declaration.words = .{ .descs = descs, .literals = literals };
+        return declaration.words.?;
+    }
+
+    /// The declaration context of the literal chain frame whose
+    /// dictionaries are `composed`, when one is being built.
+    fn frameDeclaration(self: *const Builder, composed: []?Word) ?*Declaration {
+        var next = self.declaration;
+        while (next) |declaration| : (next = declaration.outer) {
+            switch (declaration.source) {
+                .frame => |frame| if (frame.composed == composed.ptr) return declaration,
+                .call, .restored, .forwarded => {},
+            }
+        }
+        return null;
     }
 
     /// The dictionaries of a literal chain frame with `count` parameters,
     /// whose edge is in the current scope: none is composed until it is read
     /// (`frameDictionary`).
-    fn deferredDictionaries(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, context: ?ParamContext, count: usize) Allocator.Error!DeferredDictionaries {
-        const composed = try self.program.arena.allocator().alloc(?LocalId, count);
+    fn deferredDictionaries(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, context: ParamContext, count: usize) Allocator.Error!DeferredDictionaries {
+        const composed = try self.program.arena.allocator().alloc(?Word, count);
         @memset(composed, null);
         return .{
             .evidence = evidence,
@@ -5813,7 +7924,11 @@ pub const Builder = struct {
         // of a procedure the app provides) takes every variable from the
         // call's function type.
         const recorded = subst.len != 0;
-        if (recorded and subst.len != target.scheme_vars.len) invariant("a call's checked substitution differs from its target's scheme");
+        // The row nodes follow the variables; each takes the type at its
+        // position of the call's function type, or the plain value
+        // (`Program.fillRowNodes`).
+        const first_node = target.scheme_vars.len - target.row_nodes.len;
+        if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         errdefer self.allocator.free(bound);
         // A row variable takes its open row's remainder of the call's row
@@ -5822,26 +7937,34 @@ pub const Builder = struct {
         const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
         defer self.allocator.free(row_vars);
         @memset(row_vars, false);
-        const related: []?TypeId = if (call_fn) |actual| blk: {
+        const captured = try self.allocator.alloc(lower.Related, target.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related: []lower.Related = if (call_fn) |actual| blk: {
             const formal = try self.program.store.intern(.{ .function = .{ .args = target.params, .ret = target.ret, .effectful = false } });
-            break :blk try self.program.relateVariablesRows(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars);
-        } else try self.allocator.alloc(?TypeId, 0);
+            break :blk try self.program.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target.scheme_vars.len, row_vars, target.row_nodes, captured);
+        } else try self.allocator.alloc(lower.Related, 0);
         defer self.allocator.free(related);
         // Without a recorded instantiation, a variable the function type
         // doesn't mention is one the target's own requirements fix.
         if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(callee, related);
         for (bound, 0..) |*slot, index| {
-            const ty = if (index < related.len) related[index] else null;
+            const ty = if (index < related.len) related[index].get() else null;
             if (row_vars[index] and ty != null) {
                 slot.* = ty.?;
                 continue;
             }
-            if (recorded and self.view.types().payload(subst[index]) != .err) {
+            if (index >= first_node) {
+                slot.* = try self.program.store.emptyRecord();
+                continue;
+            }
+            if (recorded and self.view.types().payloadTag(subst[index]) != .err) {
                 slot.* = try self.convert(subst[index]);
                 continue;
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
         }
+        try self.program.fillRowNodes(callee, bound, captured);
         try self.program.resolveKindSlots(target.kinds, bound);
         return bound;
     }
@@ -5876,35 +7999,86 @@ pub const Builder = struct {
         return switch (target.kind) {
             .procedure => |procedure| try self.program.templateRefWorker(procedure.template),
             .local_proc => invariant("a method declared in a function body is a local procedure, called through its function value, never as a worker"),
+            .callable_binding => invariant("a method bound to a computed callable is called through its function value, never as a worker"),
             .structural => invariant("a structural method reached a procedure dispatch"),
         };
     }
 
-    /// The dictionary `evidence` denotes (design.md "Dictionaries"),
-    /// composed in the entry chain.
-    pub fn dictionaryOf(self: *Builder, evidence: static_dispatch.CheckedEvidence) Allocator.Error!LocalId {
+    /// The function value of the callable-eval binding `binding`, at `fn_ty`:
+    /// the value its compile-time root evaluated, or, where this program
+    /// evaluated none, the value its entry wrapper computes.
+    pub fn callableEvalValueAt(self: *Builder, binding: lower.CallableEvalBinding, fn_ty: TypeId) Allocator.Error!LocalId {
+        return try self.lowerNow(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty } });
+    }
+
+    /// The function value of a method bound to a computed callable, at the
+    /// callable type `fn_ty` a dispatch calls it at.
+    pub fn callableBindingMethodValue(self: *Builder, binding: static_dispatch.CallableBindingTarget, fn_ty: TypeId) Allocator.Error!LocalId {
+        return try self.callableEvalValueAt(self.program.callableEvalBinding(binding), fn_ty);
+    }
+
+    /// The dictionary `evidence` denotes (design.md "Dictionaries").
+    pub fn dictionaryOf(self: *Builder, evidence: static_dispatch.CheckedEvidence) Allocator.Error!Word {
         return try self.dictionaryOfAt(evidence, null);
     }
 
     /// `dictionaryOf`, its method adapted to the callable type `interface`
     /// its consumer calls it at when one is known (the parameter it fills).
-    pub fn dictionaryOfAt(self: *Builder, evidence: static_dispatch.CheckedEvidence, interface: ?TypeId) Allocator.Error!LocalId {
+    pub fn dictionaryOfAt(self: *Builder, evidence: static_dispatch.CheckedEvidence, interface: ?TypeId) Allocator.Error!Word {
         const table = self.view.view.static_dispatch_plans;
         switch (evidence.resolution) {
-            .constraint => |constraint| return try self.scopeDictionary(constraint.index),
+            // A dictionary of a scope in reach, the worker's own or one it
+            // entered, has the storage of the interface that scope's
+            // requirement names (`scopeInterface`), at the types this edge
+            // fixes its row tails to (`Program.dictionaryTypeAtEdge`). A
+            // consumer whose requirement names another storage of that
+            // signature (a result row the consumer's instantiation widens, a
+            // record whose fields it stores in presence slots) takes it
+            // adapted, as it takes any other method (design.md "Sealed
+            // Result Rows"); a consumer whose requirement names the same
+            // storage takes the dictionary itself, so forwarding one, to
+            // another worker or around a recursive call, builds nothing.
+            .constraint => |constraint| {
+                const dictionary = try self.scopeDictionary(constraint.index);
+                const expected = interface orelse return dictionary;
+                const declared = try self.scopeInterface(constraint.index);
+                const own = try self.program.dictionaryTypeAtEdge(self.allocator, declared, expected);
+                return try self.adaptDictionary(dictionary, own, expected);
+            },
             .direct => |node_id| {
                 const node = table.evidenceNode(node_id);
                 if (node.target.kind == .local_proc) {
                     const fn_ty = (try self.instantiationCallable(node.instantiation)) orelse try self.convert(node.target.callable_ty);
-                    return try self.localMethodValue(node, fn_ty);
+                    return try self.localMethodWord(node, fn_ty);
+                }
+                if (node.target.kind == .callable_binding) {
+                    // The entry restores the value when called, so the
+                    // dictionary holds the entry, adapted to the callable
+                    // type it is called at.
+                    const entry = try self.program.callableEvalEntryWorker(self.module, self.program.callableEvalBinding(node.target.kind.callable_binding));
+                    const dictionary = try self.composeDictionary(entry, &.{});
+                    const expected = interface orelse (try self.instantiationCallable(node.instantiation)) orelse return dictionary;
+                    const entry_worker = self.program.worker(entry).*;
+                    const own_fn = try self.program.store.intern(.{ .function = .{ .args = entry_worker.params, .ret = entry_worker.ret, .effectful = false } });
+                    return try self.adaptDictionary(dictionary, own_fn, expected);
                 }
                 const target = try self.methodTargetWorker(node.target);
-                const subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 switch (node.instantiation) {
+                    // The target takes the instantiation its callable or its
+                    // alias chain gives it, and its dictionary is adapted
+                    // from the target's own type there to the type its
+                    // consumer calls it at, as any other target's is.
                     .derived_from_callable, .alias => |callable| {
-                        const hidden = if (node.instantiation == .alias) try self.aliasTargetHidden(node, target, .{ .node = node_id }) else try self.relatedHiddenArgs(target, callable);
-                        defer self.allocator.free(hidden);
-                        return try self.composeDictionary(try self.program.methodEntryWorker(target), hidden);
+                        const instance = if (node.instantiation == .alias)
+                            try self.aliasTargetInstance(node, target, .{ .node = node_id })
+                        else
+                            try self.callableDerivedInstance(target, &.{}, try self.convert(callable));
+                        defer self.allocator.free(instance.hidden);
+                        const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target), instance.hidden);
+                        const target_worker = self.program.worker(target).*;
+                        const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
+                        return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, instance.bound), interface orelse try self.convert(callable));
                     },
                     .monomorphic, .callable => {},
                 }
@@ -5926,7 +8100,7 @@ pub const Builder = struct {
                 const bound = try self.boundTypesAt(target, subst, callable);
                 defer self.allocator.free(bound);
                 const own_fn = try self.program.store.intern(.{ .function = .{ .args = target_worker.params, .ret = target_worker.ret, .effectful = false } });
-                return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, bound), expected);
+                return try self.adaptDictionary(dictionary, try self.program.signatureAt(target, own_fn, bound), expected);
             },
             .structural => |structural| {
                 const method: lower.StructuralMethod = switch (structural.derivation) {
@@ -5936,8 +8110,7 @@ pub const Builder = struct {
                     .map, .map_effectful => |plan| return try self.structuralMapDictionary(plan, structural.derivation == .map_effectful, try self.convert(structural.callable_ty)),
                 };
                 const entry = try self.program.structuralWorker(self.module, method);
-                const desc = try self.descOf(try self.convert(structural.dispatcher_ty));
-                return try self.composeDictionary(entry, &.{desc});
+                return try self.composeDictionary(entry, &.{try self.descWord(try self.convert(structural.dispatcher_ty))});
             },
             .checked_error => return try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
             // A lambda stored with its own dictionaries takes them where it is
@@ -5962,19 +8135,19 @@ pub const Builder = struct {
         const target = self.program.worker(callee).*;
         const key = switch (target.key) {
             .template => |key| key,
-            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .crash_dictionary, .convert, .literal_thunk, .root_slot => invariant("a worker with dictionary parameters is not a template's"),
+            .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker with dictionary parameters is not a template's"),
         };
         const templates = self.program.module(key.module).view.checked_procedure_templates;
         return .{
             .module = key.module,
-            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, templates.templates.items[@backingInt(key.template)].evidence_params),
+            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.templates.items()[@backingInt(key.template)].evidence_params),
             .env = .{ .module = key.module, .vars = target.scheme_vars, .bound = bound },
         };
     }
 
     fn scopeParams(self: *Builder, scope_id: checked.DispatchScopeId) []const static_dispatch.EvidenceParamRecord {
         const templates = self.view.view.checked_procedure_templates;
-        return lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, templates.dispatch_scopes[@backingInt(scope_id)].evidence_params);
+        return lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), templates.dispatch_scopes.items()[@backingInt(scope_id)].evidence_params);
     }
 
     /// The parameter context of generalized-local scope `scope_id` whose own
@@ -5996,7 +8169,7 @@ pub const Builder = struct {
     /// the checker left to the concrete callable (`from_callable`) is the
     /// dictionary of the parameter's dispatcher at the types the context
     /// binds.
-    pub fn paramDictionary(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, index: u32, context: ParamContext) Allocator.Error!LocalId {
+    pub fn paramDictionary(self: *Builder, evidence: []const static_dispatch.CheckedEvidence, index: u32, context: ParamContext) Allocator.Error!Word {
         switch (evidence[index].resolution) {
             // A literal chain reads only the requirements of the literal's
             // closed type, and evidence for a closed type names no scope
@@ -6022,14 +8195,14 @@ pub const Builder = struct {
 
     /// The dictionary of scheme parameter `index`, resolved from the types
     /// its instantiation `context` binds its requirement at.
-    fn derivedParamDictionary(self: *Builder, index: u32, context: ParamContext) Allocator.Error!LocalId {
+    fn derivedParamDictionary(self: *Builder, index: u32, context: ParamContext) Allocator.Error!Word {
         if (index >= context.params.len) invariant("a dictionary parameter names a requirement its scheme does not have");
         const param = context.params[index];
         const converter = self.program.converter();
         return try self.dictionaryFromType(.{
             .module = context.module,
             .method = param.method,
-            .structural = param.structural,
+            .structural = param.structural.get(),
             .dispatcher = try converter.convert(context.module, param.dispatcher_ty, context.env),
             .callable = try converter.convert(context.module, param.callable_ty, context.env),
         });
@@ -6037,140 +8210,118 @@ pub const Builder = struct {
 
     /// The dictionary of `root`, resolved from its dispatcher's type
     /// (`Program.resolveRequirement`), with each method target's own
-    /// requirements resolved the same way (`Program.dictionaryTree`). A target
-    /// a back edge returns to composes before the dictionaries that reach it,
-    /// a null word in each of their capture slots, which `dict_patch` then
-    /// fills, so its identity is what remains. Nested requirements are
-    /// resolved with an explicit stack.
-    pub fn dictionaryFromType(self: *Builder, root: lower.DictRequirement) Allocator.Error!LocalId {
-        return try self.dictionaryOfTree(.{ .requirement = root });
+    /// requirements resolved the same way (`Program.dictionaryTree`).
+    pub fn dictionaryFromType(self: *Builder, root: lower.DictRequirement) Allocator.Error!Word {
+        return try self.dictionaryOfTree(.{ .requirement = root }, .invariant);
     }
 
-    fn dictionaryOfTree(self: *Builder, root: lower.DictionaryRoot) Allocator.Error!LocalId {
-        const Frame = struct {
-            node: u32,
-            /// The entry's captures: descriptors, dictionaries, literals.
-            hidden: []LocalId,
-            /// The next dictionary to compose, once through the requirements
-            /// the composition captures, then through those it is patched
-            /// with.
-            next: usize,
-            patching: bool,
-            /// The latest of the composition and its patches.
-            composed: ?LocalId,
-        };
+    /// What a dictionary tree holds for a requirement on a scope variable
+    /// that this body's scopes hold no dictionary for. A body's own dispatch
+    /// never names one, since checking requires the dictionary in scope. A
+    /// nominal's override does where the body composes the nominal's
+    /// descriptor at its own variables without the override's `where`
+    /// clause in scope; checking reports a missing method at any dispatch
+    /// from this body that reaches that override, so it crashes as that
+    /// checked error.
+    const MissingScopeDictionary = enum { invariant, checked_error };
+
+    /// The dictionary of the requirement tree `root`: a target's dictionary
+    /// is its entry capturing the descriptors of the types its scheme takes,
+    /// its children's dictionaries, and literal thunks derived from those
+    /// types, each adapted to the callable its requirement names. A target a
+    /// back edge returns to is reserved before its children are built, so
+    /// the dictionaries of a requirement that reaches itself capture one
+    /// another (`materializeCallable`). Children follow their parents in the
+    /// tree, so building it from the last node builds every child first.
+    fn dictionaryOfTree(self: *Builder, root: lower.DictionaryRoot, missing: MissingScopeDictionary) Allocator.Error!Word {
         const tree = try self.program.dictionaryTree(root);
-        const composed = try self.allocator.alloc(?LocalId, tree.len);
-        defer self.allocator.free(composed);
-        @memset(composed, null);
-        var frames: std.ArrayList(Frame) = .empty;
-        defer {
-            for (frames.items) |frame| self.allocator.free(frame.hidden);
-            frames.deinit(self.allocator);
-        }
-        var pending: ?u32 = 0;
-        var delivered: ?LocalId = null;
-        while (true) {
-            if (pending) |index| {
-                pending = null;
-                const node = tree[index];
-                switch (node.kind) {
-                    .resolved => |resolution| switch (resolution) {
-                        .structural => |structural| delivered = try self.composeDictionary(try self.program.structuralWorker(self.module, structural.method), &.{try self.descOf(structural.over)}),
-                        .crash => |kind| delivered = try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, kind), &.{}),
-                        .scope_variable => |variable| delivered = self.variableDictionary(variable, self.program.module(node.requirement.?.module).nameStore().methodNameText(node.requirement.?.method)),
-                        .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
-                        .target => invariant("a dictionary's target requirement is not a resolved node"),
+        const words = try self.allocator.alloc(?Word, tree.len);
+        defer self.allocator.free(words);
+        @memset(words, null);
+        // The reserved recipe of each target a back edge returns to.
+        const heads = try self.allocator.alloc(collections.OptionalId(Tables.RecipeId), tree.len);
+        defer self.allocator.free(heads);
+        for (tree, heads) |node, *head| head.* = switch (node.kind) {
+            .target => |target| if (target.recursive) .some(try self.recipes.reserve()) else .none,
+            .resolved, .back_edge => .none,
+        };
+        var index = tree.len;
+        while (index > 0) {
+            index -= 1;
+            const node = tree[index];
+            words[index] = switch (node.kind) {
+                .resolved => |resolution| switch (resolution) {
+                    .structural => |structural| try self.composeDictionary(try self.program.structuralWorker(self.module, structural.method), &.{try self.descWord(structural.over)}),
+                    .crash => |kind| try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, kind), &.{}),
+                    .scope_variable => |variable| try self.variableDictionary(variable, node.requirement.?) orelse switch (missing) {
+                        .invariant => invariant("a scope variable's method requirement has no dictionary in its scope, which checking requires"),
+                        .checked_error => try self.composeDictionary(try self.program.crashDictionaryWorker(self.module, .checked_error), &.{}),
                     },
-                    .back_edge => |head| delivered = try self.adaptTargetDictionary(composed[head].?, tree[head].kind.target, node.requirement.?.callable),
-                    .target => |target| {
-                        const worker = self.program.worker(target.target).*;
-                        const bound = target.instance.bound;
-                        const hidden = try self.allocator.alloc(LocalId, bound.len + target.instance.requirements.len + worker.literal_params);
-                        errdefer self.allocator.free(hidden);
-                        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-                        try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.instance.requirements.len ..]);
-                        try frames.append(self.allocator, .{ .node = index, .hidden = hidden, .next = 0, .patching = false, .composed = null });
-                    },
-                }
-            }
-            const frame = if (frames.items.len > 0) &frames.items[frames.items.len - 1] else return delivered.?;
-            const target = tree[frame.node].kind.target;
-            const dictionaries = frame.hidden[target.instance.bound.len..][0..target.children.len];
-            if (delivered) |dictionary| {
-                delivered = null;
-                const slot = frame.next - 1;
-                if (frame.patching) {
-                    const local = try self.closedLocal(try self.erasedLayout());
-                    try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .dict_patch = .{
-                        .dict = frame.composed.?,
-                        .index = @intCast(target.instance.bound.len + slot),
-                        .value = dictionary,
-                    } }), .next = undefined } });
-                    frame.composed = local;
-                } else {
-                    dictionaries[slot] = dictionary;
-                }
-            }
-            while (frame.next < target.children.len) {
-                const slot = frame.next;
-                const child = target.children[slot];
-                const waits = target.recursive and tree[child].reaches <= target.depth;
-                frame.next += 1;
-                if (waits == frame.patching) {
-                    pending = child;
-                    break;
-                }
-                if (waits) dictionaries[slot] = try self.nullWord();
-            }
-            if (pending != null) continue;
-            if (!frame.patching) {
-                const dictionary = try self.composeDictionary(try self.program.methodEntryWorker(target.target), frame.hidden);
-                frame.composed = dictionary;
-                composed[frame.node] = dictionary;
-                if (target.recursive) {
-                    frame.patching = true;
-                    frame.next = 0;
-                    continue;
-                }
-            }
-            const dictionary = frame.composed.?;
-            const node = tree[frame.node];
-            self.allocator.free(frames.pop().?.hidden);
-            delivered = if (node.requirement) |requirement| try self.adaptTargetDictionary(dictionary, target, requirement.callable) else dictionary;
+                    .callable_eval => |entry| try self.composeDictionary(entry, &.{}),
+                    .derived => invariant("a derived codec or map dictionary is resolved from a type alone, but checking records each with its plan at the dispatch it serves"),
+                    .target => invariant("a dictionary's target requirement is not a resolved node"),
+                },
+                .back_edge => |head| try self.adaptTargetDictionary(.{ .recipe = heads[head].get().? }, tree[head].kind.target, node.requirement.?.callable),
+                .target => |target| blk: {
+                    const worker = self.program.worker(target.target).*;
+                    const bound = target.instance.bound;
+                    const hidden = try self.program.arena.allocator().alloc(Word, bound.len + target.children.len + worker.literal_params);
+                    for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+                    for (target.children, hidden[bound.len..][0..target.children.len]) |child, *dictionary| dictionary.* = words[child].?;
+                    try self.derivedLiteralArgs(target.target, bound, hidden[bound.len + target.children.len ..]);
+                    const entry = try self.program.methodEntryWorker(target.target);
+                    const dictionary: Word = if (heads[index].get()) |head| head: {
+                        try self.recipes.set(head, try self.dictionaryRecipe(entry, hidden));
+                        break :head .{ .recipe = head };
+                    } else try self.composeDictionary(entry, hidden);
+                    break :blk if (node.requirement) |requirement| try self.adaptTargetDictionary(dictionary, target, requirement.callable) else dictionary;
+                },
+            };
         }
+        return words[0].?;
     }
 
     /// `dictionary`, of `target`'s method entry, at the method's `callable`.
-    fn adaptTargetDictionary(self: *Builder, dictionary: LocalId, target: lower.DictionaryNode.Target, callable: TypeId) Allocator.Error!LocalId {
+    fn adaptTargetDictionary(self: *Builder, dictionary: Word, target: lower.DictionaryNode.Target, callable: TypeId) Allocator.Error!Word {
         const worker = self.program.worker(target.target).*;
         const own_fn = try self.program.store.intern(.{ .function = .{ .args = worker.params, .ret = worker.ret, .effectful = false } });
-        return try self.adaptDictionary(dictionary, try self.program.substitute(self.allocator, own_fn, target.instance.bound), callable);
+        return try self.adaptDictionary(dictionary, try self.program.signatureAt(target.target, own_fn, target.instance.bound), callable);
     }
 
-    /// The dictionary this body's scopes hold for method `method_text` on
-    /// scope variable `index`.
-    fn variableDictionary(self: *Builder, index: u32, method_text: []const u8) LocalId {
+    /// The dictionary this body's scopes hold for `requirement`'s method on
+    /// scope variable `index`, as `requirement` calls it, or null when they
+    /// hold none (`MissingScopeDictionary`). The worker's scope
+    /// holds the dictionary at the interface its own requirement names, so
+    /// a requirement naming another storage of that signature (the wider
+    /// result row of a nominal override's or a target's own requirement)
+    /// takes it adapted, as evidence handing the dictionary on does
+    /// (`dictionaryOfAt`, design.md "Sealed Result Rows").
+    fn variableDictionary(self: *Builder, index: u32, requirement: lower.DictRequirement) Allocator.Error!?Word {
         const worker = self.currentWorker().*;
         if (index >= worker.scheme_vars.len) invariant("a dispatcher variable is outside its worker's scope");
         const variable = worker.scheme_vars[index];
-        const names = self.view.nameStore();
+        const method_text = self.program.module(requirement.module).nameStore().methodNameText(requirement.method);
+        const names = self.program.module(worker.module).nameStore();
         var offset: usize = 0;
         for (worker.dict_scopes, worker.dict_scope_params) |scope, params| {
             for (scope, 0..) |param_index, position| {
                 const param = params[param_index];
-                if (param.dispatcher_ty == variable and std.mem.eql(u8, names.methodNameText(param.method), method_text)) return self.dict_locals[offset + position];
+                if (param.dispatcher_ty != variable or !std.mem.eql(u8, names.methodNameText(param.method), method_text)) continue;
+                const dictionary = try self.dictInputWord(offset + position);
+                const declared = try self.program.converter().convert(worker.module, param.callable_ty, (try self.program.scopeEnv(self.worker_id)).*);
+                const own = try self.program.dictionaryTypeAtEdge(self.allocator, declared, requirement.callable);
+                return try self.adaptDictionary(dictionary, own, requirement.callable);
             }
             offset += scope.len;
         }
-        invariant("a scope variable's method requirement has no dictionary in its scope, which checking requires");
+        return null;
     }
 
     /// The dictionary of a derived map with the checked selection `plan`,
     /// at the function type `fn_ty` (`input, transform -> output`): its
     /// worker captures the descriptors of the input and output unions, of
     /// the selected variant's payloads, and of the transformed payload.
-    pub fn structuralMapDictionary(self: *Builder, plan: static_dispatch.DerivedMapPlan, effectful: bool, fn_ty: TypeId) Allocator.Error!LocalId {
+    pub fn structuralMapDictionary(self: *Builder, plan: static_dispatch.DerivedMapPlan, effectful: bool, fn_ty: TypeId) Allocator.Error!Word {
         const store = &self.program.store;
         const function = switch (store.get(fn_ty)) {
             .function => |value| value,
@@ -6195,66 +8346,69 @@ pub const Builder = struct {
         defer self.allocator.free(payload_types);
         if (plan.payload_index >= payload_types.len) invariant("a derived map's selected payload is past its tag's payloads");
         const map: lower.StructuralMap = .{ .name = name, .payload_index = plan.payload_index, .arity = @intCast(payload_types.len), .effectful = effectful };
-        const descs = try self.allocator.alloc(LocalId, 3 + payload_types.len);
+        const descs = try self.allocator.alloc(Word, 3 + payload_types.len);
         defer self.allocator.free(descs);
-        descs[0] = try self.descOf(args[0]);
-        descs[1] = try self.descOf(function.ret);
-        for (payload_types, descs[2..][0..payload_types.len]) |ty, *desc| desc.* = try self.descOf(ty);
-        descs[2 + payload_types.len] = try self.descOf(mapped);
+        descs[0] = try self.descWord(args[0]);
+        descs[1] = try self.descWord(function.ret);
+        for (payload_types, descs[2..][0..payload_types.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        descs[2 + payload_types.len] = try self.descWord(mapped);
         return try self.composeDictionary(try self.program.structuralMapWorker(self.module, map), descs);
     }
 
-    /// The hidden arguments of `callee`, the procedure a dispatch edge
-    /// reached through the exact procedure alias the method is bound to
-    /// (`EvidenceTargetInstantiation.alias`). The edge instantiated the
-    /// alias's scope (`node.subst`) and resolved its requirements
+    /// The instantiation and hidden arguments of `callee`, the procedure a
+    /// dispatch edge reached through the exact procedure alias the method is
+    /// bound to (`EvidenceTargetInstantiation.alias`). The edge instantiated
+    /// the alias's scope (`node.subst`) and resolved its requirements
     /// (`through_alias`); each alias's forwarded lookup recorded its own
     /// substitution and evidence over that scope, so lowering the lookup's
     /// in the scope so instantiated gives the next alias's, alias by alias,
-    /// up to the procedure the chain reaches.
-    pub fn aliasTargetHidden(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, edge: checked.LiteralEdge) Allocator.Error![]LocalId {
-        return (try self.aliasTargetInstance(node, callee, edge)).hidden;
-    }
-
-    /// `aliasTargetHidden` with the instantiation the chain's last lookup
-    /// gives the target.
+    /// up to the procedure the chain reaches, whose instantiation the
+    /// chain's last lookup gives.
     pub fn aliasTargetInstance(self: *Builder, node: static_dispatch.EvidenceNode, callee: WorkerId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
         const table = self.view.view.static_dispatch_plans;
         const alias = node.target.alias orelse invariant("an alias-instantiated target has no alias binding");
-        const alias_module = self.program.moduleByIdx(node.target.module_idx).index;
-        const chain_frame = self.chain_frame;
-        self.chain_frame = false;
-        const first: AliasStep = switch (alias) {
-            .top_level => |pattern| self.callableEvalAliasStep(alias_module, self.program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
-                invariant("a method's alias binding has no callable-eval template")),
-            .local => |local| self.localAliasStep(alias_module, local.lookup, local.dispatch_scope),
-        };
+        const alias_module = self.program.moduleByKey(alias.module).index;
+        const first = self.aliasTargetFirstStep(node);
         // The edge's instantiation of the first alias's scope, in this body.
-        const node_subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
+        const node_subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
         if (node_subst.len != first.vars.len) invariant("an alias edge's substitution differs from its alias's scope");
         const bound = try self.program.arena.allocator().alloc(TypeId, node_subst.len);
         for (node_subst, bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
         const evidence = table.aliasScopeEvidence(node);
         // The module holding the alias chain records the target's
         // instantiation composed through it (design.md "Literal Arguments").
-        // A dispatch through another module's alias derives the literal
-        // arguments from that instantiation.
+        // A dispatch through another module's alias whose first scope takes
+        // no literal argument reads each alias's forwarded lookup, an edge of
+        // the alias's module, in that alias's scope, as a use of the alias
+        // does; one whose first scope takes literal arguments derives them
+        // from that instantiation.
         const literal_source: AliasLiterals = if (alias_module == self.module) blk: {
-            const literals = try self.program.arena.allocator().alloc(LocalId, self.program.worker(callee).literal_params);
+            const literals = try self.program.arena.allocator().alloc(Word, self.program.worker(callee).literal_params);
             try self.fillLiteralArgs(null, edge, literals);
             break :blk .{ .edge = literals };
-        } else .derived;
+        } else if (first.literal_requirements.len == 0) .scopes else .derived;
+        const call_fn = try self.convert(node.instantiation.alias);
         return try self.aliasChainInstance(.{
             .callee = callee,
             .first = first,
             .bound = bound,
-            .dicts = if (chain_frame) &.{} else try self.scopeDictionaries(first, bound, evidence),
+            .dicts = try self.aliasUseDictionaries(callee, bound, .{ .first = first, .evidence = evidence, .literals = &.{}, .literal_source = literal_source, .call_fn = call_fn }),
             .literals = &.{},
-            .evidence = evidence,
             .literal_source = literal_source,
-            .chain_frame = chain_frame,
-            .call_fn = null,
+            .call_fn = call_fn,
         });
+    }
+
+    /// The first step of the alias chain of the alias the target of dispatch
+    /// edge `node` is bound to.
+    fn aliasTargetFirstStep(self: *Builder, node: static_dispatch.EvidenceNode) AliasStep {
+        const alias = node.target.alias orelse invariant("an alias-instantiated target has no alias binding");
+        const alias_module = self.program.moduleByKey(alias.module).index;
+        return switch (alias.binding) {
+            .top_level => |pattern| self.callableEvalAliasStep(alias_module, self.program.callable_eval_by_pattern.get(.{ .module = alias_module, .pattern = pattern }) orelse
+                invariant("a method's alias binding has no callable-eval template")),
+            .local => |local| self.localAliasStep(alias_module, local.lookup, local.dispatch_scope),
+        };
     }
 
     /// The instantiation of the procedure a use reaches through exact
@@ -6264,17 +8418,27 @@ pub const Builder = struct {
     /// `edge` supplies its literal arguments (`.literal` where checking
     /// recorded none).
     pub fn aliasUseInstance(self: *Builder, alias: AliasCallee, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
-        const first = self.callableEvalAliasStep(alias.module, alias.template);
+        return try self.aliasStepUseInstance(self.callableEvalAliasStep(alias.module, alias.template), alias.target, subst, evidence, call_fn, edge);
+    }
+
+    /// `aliasUseInstance` for the alias chain whose first step is `first`,
+    /// reaching procedure `target`.
+    fn aliasStepUseInstance(self: *Builder, first: AliasStep, target: WorkerId, subst: []const checked.CheckedTypeId, evidence: []const static_dispatch.CheckedEvidence, call_fn: TypeId, edge: checked.LiteralEdge) Allocator.Error!CallInstance {
         const bound = try self.aliasScopeBound(first, subst, call_fn);
+        const alias: Declaration.AliasUse = .{
+            .first = first,
+            .evidence = evidence,
+            .literals = try self.aliasLiteralArgs(first, edge),
+            .literal_source = if (edge == .literal) .derived else .scopes,
+            .call_fn = call_fn,
+        };
         return try self.aliasChainInstance(.{
-            .callee = alias.target,
+            .callee = target,
             .first = first,
             .bound = bound,
-            .dicts = try self.scopeDictionaries(first, bound, evidence),
-            .literals = try self.aliasLiteralArgs(first, edge),
-            .evidence = evidence,
-            .literal_source = if (edge == .literal) .derived else .scopes,
-            .chain_frame = false,
+            .dicts = try self.aliasUseDictionaries(target, bound, alias),
+            .literals = alias.literals,
+            .literal_source = alias.literal_source,
             .call_fn = call_fn,
         });
     }
@@ -6293,9 +8457,7 @@ pub const Builder = struct {
             .bound = scope.bound,
             .dicts = scope.dicts,
             .literals = &.{},
-            .evidence = &.{},
             .literal_source = .derived,
-            .chain_frame = false,
             .call_fn = call_fn,
         });
     }
@@ -6303,7 +8465,7 @@ pub const Builder = struct {
     /// The instantiation and dictionaries of the scope of alias `alias_step`
     /// that platform requirement `required` enters. The evidence is the app's,
     /// resolved in its module at the scope's types.
-    fn requiredAliasScope(self: *Builder, alias_step: AliasStep, required: checked.PlatformRequiredProcedureResolvedRef, call_fn: TypeId) Allocator.Error!struct { bound: []const TypeId, dicts: []const LocalId } {
+    fn requiredAliasScope(self: *Builder, alias_step: AliasStep, required: checked.PlatformRequiredProcedureResolvedRef, call_fn: TypeId) Allocator.Error!struct { bound: []const TypeId, dicts: []const Word } {
         const bound = try self.aliasScopeBound(alias_step, &.{}, call_fn);
         const span = required.root_evidence orelse return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, &.{}) };
         const owner = self.program.moduleByKey(span.checked_module);
@@ -6321,7 +8483,7 @@ pub const Builder = struct {
         self.view = owner;
         self.env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound };
         self.foreign_scopes = self.alias_scopes.items.len;
-        return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, owner.view.static_dispatch_plans.evidence_refs[span.span.start..][0..span.span.len]) };
+        return .{ .bound = bound, .dicts = try self.scopeDictionaries(alias_step, bound, owner.view.static_dispatch_plans.evidence_refs.items()[span.span.start..][0..span.span.len]) };
     }
 
     /// The types the variables of alias `alias_step`'s scope take at a use: those
@@ -6332,7 +8494,7 @@ pub const Builder = struct {
         if (subst.len != 0 and subst.len != alias_step.vars.len) invariant("a use's substitution differs from its alias's scope");
         const bound = try self.program.arena.allocator().alloc(TypeId, alias_step.vars.len);
         var unrecorded = subst.len != alias_step.vars.len;
-        for (subst) |checked_ty| unrecorded = unrecorded or self.view.types().payload(checked_ty) == .err;
+        for (subst) |checked_ty| unrecorded = unrecorded or self.view.types().payloadTag(checked_ty) == .err;
         if (!unrecorded) {
             for (subst, bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
             return bound;
@@ -6345,19 +8507,19 @@ pub const Builder = struct {
         const related = try self.relateVariablesPartial(&.{.{ generic_fn, call_fn }}, alias_step.vars.len);
         defer self.allocator.free(related);
         for (bound, related, alias_step.vars, 0..) |*slot, ty, variable, index| {
-            slot.* = if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+            slot.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                 try self.convert(subst[index])
             else
-                ty orelse try self.program.converter().sealedScheme(alias_step.module, variable);
+                ty.get() orelse try self.program.converter().sealedScheme(alias_step.module, variable);
         }
         return bound;
     }
 
     /// The literal arguments the edge `edge` of this body's module gives the
     /// scope of alias `alias_step`.
-    fn aliasLiteralArgs(self: *Builder, alias_step: AliasStep, edge: checked.LiteralEdge) Allocator.Error![]const LocalId {
+    fn aliasLiteralArgs(self: *Builder, alias_step: AliasStep, edge: checked.LiteralEdge) Allocator.Error![]const Word {
         if (edge == .literal) return &.{};
-        const literals = try self.program.arena.allocator().alloc(LocalId, alias_step.literal_requirements.len);
+        const literals = try self.program.arena.allocator().alloc(Word, alias_step.literal_requirements.len);
         try self.fillLiteralArgs(null, edge, literals);
         return literals;
     }
@@ -6368,13 +8530,11 @@ pub const Builder = struct {
     fn aliasChainInstance(self: *Builder, chain: AliasChain) Allocator.Error!CallInstance {
         const arena = self.program.arena.allocator();
         const callee = chain.callee;
-        const chain_frame = chain.chain_frame;
         var alias_step = chain.first;
         var bound = chain.bound;
         var dicts = chain.dicts;
         var literals = chain.literals;
         var literal_source = chain.literal_source;
-        var step_evidence = chain.evidence;
 
         const saved_module = self.module;
         const saved_view = self.view;
@@ -6386,30 +8546,21 @@ pub const Builder = struct {
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            if (!chain_frame) self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
+            self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
         }
         while (true) {
-            // A chain's alias scopes stay entered under the frame of the
-            // procedure they reach, each read in the scope before it.
-            const deferred_dicts: ?DeferredDictionaries = if (chain_frame) blk: {
-                if (step_evidence.len != alias_step.params.len) invariant("an alias scope's evidence differs from its requirements");
-                break :blk try self.deferredDictionaries(step_evidence, null, alias_step.params.len);
-            } else null;
+            const requirements: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound } };
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
-            self.env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound };
-            if (chain_frame) {
-                try self.alias_scopes.append(self.allocator, .{ .params = try self.runtimeParams(alias_step.params), .dicts = &.{}, .literals = &.{}, .literal_requirements = &.{}, .deferred_dicts = deferred_dicts, .saved_env = self.env });
-            } else {
-                self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
-                try self.alias_scopes.append(self.allocator, .{ .params = self.runtimeParams(alias_step.params) catch return error.OutOfMemory, .dicts = dicts, .literals = literals, .literal_requirements = &.{}, .saved_env = self.env });
-                self.foreign_scopes = saved_scopes;
-            }
+            self.env = requirements.env;
+            self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
+            try self.alias_scopes.append(self.allocator, .{ .params = try self.runtimeParams(alias_step.params), .requirements = requirements, .dicts = dicts, .literals = literals, .literal_requirements = &.{}, .saved_env = self.env });
+            self.foreign_scopes = saved_scopes;
             const lookup_subst = self.siteSubstitution(alias_step.lookup);
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse &.{};
-            const ref_id = self.view.view.resolved_value_refs.by_checked_expr[@backingInt(alias_step.lookup)].get() orelse
+            const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(alias_step.lookup) orelse
                 invariant("a forwarded procedure alias lookup has no resolved reference");
-            const lookup_ref = self.view.view.resolved_value_refs.records[@backingInt(ref_id)].ref;
+            const lookup_ref = self.view.view.resolved_value_refs.ref(ref_id);
             const next: AliasStep = switch (lookup_ref) {
                 .local_proc => |local| if (local.is_alias)
                     self.localAliasStep(alias_step.module, local.expr, local.dispatch_scope)
@@ -6421,7 +8572,7 @@ pub const Builder = struct {
                     switch (resolved.body) {
                         .callable_eval_template => |template_id| {
                             const template = self.program.module(resolved.module).view.callable_eval_templates.templates[@backingInt(template_id)];
-                            if (template.forwarded_lookup != null) break :blk self.callableEvalAliasStep(resolved.module, template_id);
+                            if (template.forwarded_lookup != .none) break :blk self.callableEvalAliasStep(resolved.module, template_id);
                             invariant("an alias chain reaches a computed callable, which a forwarding alias never does");
                         },
                         .direct_template => {},
@@ -6429,32 +8580,24 @@ pub const Builder = struct {
                     }
                     // A platform requirement's lookup records no
                     // instantiation of the app's procedure.
-                    if (tag == .platform_required_proc) {
-                        if (chain.call_fn) |call_fn| return try self.requiredInstanceAt(callee, ref, lookup_subst, call_fn, .literal);
-                    }
+                    if (tag == .platform_required_proc) return try self.requiredInstanceAt(callee, ref, lookup_subst, chain.call_fn, .literal);
                     // The procedure the chain reaches: its substitution and
                     // evidence are the lookup's.
                     const target = self.program.worker(callee).*;
-                    if (chain.call_fn == null and lookup_subst.len == 0 and target.scheme_vars.len != 0) invariant("an alias's forwarded lookup's substitution differs from its target's scheme");
                     const owned_bound = try self.boundTypesAt(callee, lookup_subst, chain.call_fn);
                     defer self.allocator.free(owned_bound);
                     const target_bound = try arena.dupe(TypeId, owned_bound);
-                    const hidden = try self.allocator.alloc(LocalId, target_bound.len + target.dictionary_params.len + target.literal_params);
+                    const hidden = try self.allocator.alloc(Word, target_bound.len + target.dictionary_params.len + target.literal_params);
                     errdefer self.allocator.free(hidden);
-                    if (!chain_frame) {
-                        for (target_bound, hidden[0..target_bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-                    }
+                    for (target_bound, hidden[0..target_bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
                     const target_literals = hidden[target_bound.len + target.dictionary_params.len ..];
                     switch (literal_source) {
                         .edge => |literal_args| @memcpy(target_literals, literal_args),
                         .scopes => try self.fillLiteralArgs(null, .{ .use = alias_step.lookup }, target_literals),
                         .derived => try self.derivedLiteralArgs(callee, target_bound, target_literals),
                     }
-                    const ret = try self.program.substitute(self.allocator, target.ret, target_bound);
-                    if (chain_frame) {
-                        if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = target_bound, .ret = ret };
-                        return .{ .hidden = hidden, .bound = target_bound, .ret = ret, .deferred_dicts = try self.deferredDictionaries(evidence, null, target.dictionary_params.len) };
-                    }
+                    const ret = try self.program.signatureAt(callee, target.ret, target_bound);
+                    if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = target_bound, .ret = ret };
                     const context = self.templateParamContext(callee, target_bound);
                     for (target.dictionary_params, hidden[target_bound.len..][0..target.dictionary_params.len]) |param_index, *dict| {
                         if (param_index >= evidence.len) invariant("an alias's forwarded lookup's evidence does not cover its target's dictionaries");
@@ -6466,23 +8609,19 @@ pub const Builder = struct {
             };
             // A platform requirement bound to the app's alias enters that
             // alias's scope as a use with no recorded instantiation.
-            if (lookup_ref == .platform_required_proc) if (chain.call_fn) |call_fn| {
-                const scope = try self.requiredAliasScope(next, lookup_ref.platform_required_proc, call_fn);
+            if (lookup_ref == .platform_required_proc) {
+                const scope = try self.requiredAliasScope(next, lookup_ref.platform_required_proc, chain.call_fn);
                 bound = scope.bound;
                 dicts = scope.dicts;
                 literals = &.{};
                 literal_source = .derived;
                 alias_step = next;
                 continue;
-            };
+            }
             if (lookup_subst.len != next.vars.len) invariant("an alias's forwarded lookup's substitution differs from the next alias's scope");
             const next_bound = try arena.alloc(TypeId, lookup_subst.len);
             for (lookup_subst, next_bound) |checked_ty, *ty| ty.* = try self.convert(checked_ty);
-            if (chain_frame) {
-                step_evidence = evidence;
-            } else {
-                dicts = try self.scopeDictionaries(next, next_bound, evidence);
-            }
+            dicts = try self.scopeDictionaries(next, next_bound, evidence);
             literals = switch (literal_source) {
                 .scopes => try self.aliasLiteralArgs(next, .{ .use = alias_step.lookup }),
                 .edge, .derived => &.{},
@@ -6495,15 +8634,15 @@ pub const Builder = struct {
     /// The step of an alias chain through a local exact procedure alias of
     /// `module`, which owns generalized scope `dispatch_scope` when its
     /// scheme has one.
-    fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: CheckedExprId, dispatch_scope: ?checked.DispatchScopeId) AliasStep {
+    fn localAliasStep(self: *Builder, module: ModuleIndex, lookup: ExprId, dispatch_scope: ?checked.DispatchScopeId) AliasStep {
         const scope_id = dispatch_scope orelse return .{ .module = module, .lookup = lookup, .vars = &.{}, .params = &.{} };
         const templates = self.program.module(module).view.checked_procedure_templates;
-        const scope = templates.dispatch_scopes[@backingInt(scope_id)];
+        const scope = templates.dispatch_scopes.items()[@backingInt(scope_id)];
         return .{
             .module = module,
             .lookup = lookup,
-            .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool, scope.scheme_vars),
-            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, scope.evidence_params),
+            .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), scope.scheme_vars),
+            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), scope.evidence_params),
             .literal_requirements = templates.scopeLiteralRequirements(&scope),
         };
     }
@@ -6518,12 +8657,12 @@ pub const Builder = struct {
             invariant("a callable-eval template's root has no entry wrapper");
         const owner = self.program.moduleByKey(.{ .bytes = wrapper.artifact.bytes });
         const templates = owner.view.checked_procedure_templates;
-        const wrapper_template = templates.templates.items[@backingInt(wrapper.template)];
+        const wrapper_template = templates.templates.items()[@backingInt(wrapper.template)];
         return .{
             .module = module_index,
-            .lookup = template.forwarded_lookup orelse invariant("a method's alias binding is not an exact procedure alias"),
-            .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool, wrapper_template.scheme_vars),
-            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool, wrapper_template.evidence_params),
+            .lookup = template.forwarded_lookup.get() orelse invariant("a method's alias binding is not an exact procedure alias"),
+            .vars = lower.poolSlice(checked.CheckedTypeId, templates.scheme_vars_pool.items(), wrapper_template.scheme_vars),
+            .params = lower.poolSlice(static_dispatch.EvidenceParamRecord, templates.evidence_params_pool.items(), wrapper_template.evidence_params),
             .literal_requirements = templates.templateLiteralRequirements(&wrapper_template),
             .fn_ty = template.checked_fn_root,
         };
@@ -6531,9 +8670,44 @@ pub const Builder = struct {
 
     /// The dictionaries of the scope of alias `alias_step` whose variables
     /// take `bound`, from `evidence` (one entry per parameter).
-    fn scopeDictionaries(self: *Builder, alias_step: AliasStep, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence) Allocator.Error![]const LocalId {
+    /// The dictionaries of the scope of the first alias of a chain a use
+    /// enters (`alias`), whose variables take `bound`, reaching procedure
+    /// `target`: built in a declaration context of that scope, since a
+    /// captured codec requirement the chain hands on to `target` has a codec
+    /// that calls `target`'s local procedures, built from the instance the
+    /// chain reaches (`forwardedDeclaration`).
+    fn aliasUseDictionaries(self: *Builder, target: WorkerId, bound: []const TypeId, alias: Declaration.AliasUse) Allocator.Error![]const Word {
+        const params = alias.first.params;
+        if (alias.evidence.len != params.len) invariant("an alias scope's evidence differs from its requirements");
+        const words = try self.program.arena.allocator().alloc(Word, params.len);
+        if (params.len == 0) return words;
+        const dicts = try self.allocator.alloc(?Word, params.len);
+        defer self.allocator.free(dicts);
+        @memset(dicts, null);
+        const building = try self.allocator.alloc(bool, params.len);
+        defer self.allocator.free(building);
+        @memset(building, false);
+        var declaration: Declaration = .{
+            .worker = target,
+            .bound = bound,
+            .words = .{ .descs = &.{}, .literals = alias.literals },
+            .dicts = dicts,
+            .building = building,
+            .source = .{ .call = .{
+                .evidence = alias.evidence,
+                .context = .{ .module = alias.first.module, .params = params, .env = .{ .module = alias.first.module, .vars = alias.first.vars, .bound = bound } },
+                .owner = null,
+            } },
+            .outer = self.declaration,
+            .scope = .{ .alias = alias },
+        };
+        for (words, 0..) |*word, slot| word.* = try self.declarationDictionary(&declaration, slot);
+        return words;
+    }
+
+    fn scopeDictionaries(self: *Builder, alias_step: AliasStep, bound: []const TypeId, evidence: []const static_dispatch.CheckedEvidence) Allocator.Error![]const Word {
         if (evidence.len != alias_step.params.len) invariant("an alias scope's evidence differs from its requirements");
-        const dicts = try self.program.arena.allocator().alloc(LocalId, alias_step.params.len);
+        const dicts = try self.program.arena.allocator().alloc(Word, alias_step.params.len);
         const context: ParamContext = .{ .module = alias_step.module, .params = alias_step.params, .env = .{ .module = alias_step.module, .vars = alias_step.vars, .bound = bound } };
         for (dicts, 0..) |*dict, index| dict.* = try self.paramDictionary(evidence, @intCast(index), context);
         return dicts;
@@ -6547,16 +8721,12 @@ pub const Builder = struct {
         return indices.items;
     }
 
-    pub fn relatedHiddenArgs(self: *Builder, callee: WorkerId, callable: checked.CheckedTypeId) Allocator.Error![]LocalId {
-        return try self.callableDerivedHidden(callee, &.{}, try self.convert(callable));
-    }
-
     /// The hidden arguments of `callee` instantiated at `subst` (or, with
     /// none recorded, at what `call_fn` relates its variables to), its
     /// dictionaries derived from those types: each requirement dispatches on
     /// its dispatcher's type at the instantiation, as checking selects
     /// targets.
-    pub fn callableDerivedHidden(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]LocalId {
+    pub fn callableDerivedHidden(self: *Builder, callee: WorkerId, subst: []const checked.CheckedTypeId, call_fn: ?TypeId) Allocator.Error![]Word {
         return (try self.callableDerivedInstance(callee, subst, call_fn)).hidden;
     }
 
@@ -6566,46 +8736,15 @@ pub const Builder = struct {
         const owned = try self.boundTypesAt(callee, subst, call_fn);
         defer self.allocator.free(owned);
         const bound = try self.program.arena.allocator().dupe(TypeId, owned);
-        const hidden = try self.allocator.alloc(LocalId, bound.len + target.dictionary_params.len + target.literal_params);
+        const hidden = try self.allocator.alloc(Word, bound.len + target.dictionary_params.len + target.literal_params);
         errdefer self.allocator.free(hidden);
-        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descOf(ty);
-        const ret = try self.program.substitute(self.allocator, target.ret, bound);
+        for (bound, hidden[0..bound.len]) |ty, *desc| desc.* = try self.descWord(ty);
+        const ret = try self.program.signatureAt(callee, target.ret, bound);
         try self.derivedLiteralArgs(callee, bound, hidden[bound.len + target.dictionary_params.len ..]);
         if (target.dictionary_params.len == 0) return .{ .hidden = hidden, .bound = bound, .ret = ret };
         const instance = try self.program.targetRequirements(callee, bound);
         for (instance.requirements, hidden[bound.len..][0..target.dictionary_params.len]) |requirement, *dict| dict.* = try self.dictionaryFromType(requirement);
         return .{ .hidden = hidden, .bound = bound, .ret = ret };
-    }
-
-    /// Whether stored type evidence `root` of `source` holds an erased
-    /// function type, which names no signature.
-    fn constTypeHasErased(self: *Builder, source: lower.ConstSource, root: check.ConstStore.ConstTypeId) Allocator.Error!bool {
-        const const_types = &self.program.constStore(source).type_store;
-        var stack: std.ArrayList(check.ConstStore.ConstTypeId) = .empty;
-        defer stack.deinit(self.allocator);
-        var seen: collections.DenseMapUnmanaged(check.ConstStore.ConstTypeId, void) = .empty;
-        defer seen.deinit(self.allocator);
-        try stack.append(self.allocator, root);
-        while (stack.pop()) |id| {
-            if ((try seen.getOrPut(self.allocator, id)).found_existing) continue;
-            switch (const_types.get(id)) {
-                .erased => return true,
-                .primitive, .zst => {},
-                .list, .box => |child| try stack.append(self.allocator, child),
-                .tuple => |range| try stack.appendSlice(self.allocator, const_types.typeSpan(range)),
-                .record => |range| for (const_types.fieldSpan(range)) |field| {
-                    try stack.append(self.allocator, field.ty);
-                    if (field.value_ty) |value_ty| try stack.append(self.allocator, value_ty);
-                },
-                .tag_union => |range| for (const_types.tagSpan(range)) |tag| try stack.appendSlice(self.allocator, const_types.typeSpan(tag.payloads)),
-                .func => |func| {
-                    try stack.appendSlice(self.allocator, const_types.typeSpan(func.args));
-                    try stack.append(self.allocator, func.ret);
-                },
-                .named => |named| try stack.appendSlice(self.allocator, const_types.typeSpan(named.args)),
-            }
-        }
-        return false;
     }
 
     /// The Boxy type of a stored constant's type evidence `root` in the
@@ -6630,7 +8769,7 @@ pub const Builder = struct {
                     .tuple => |range| for (const_types.typeSpan(range)) |child| try stack.append(self.allocator, .{ .id = child, .expanded = false }),
                     .record => |range| for (const_types.fieldSpan(range)) |field| {
                         try stack.append(self.allocator, .{ .id = field.ty, .expanded = false });
-                        if (field.value_ty) |value_ty| try stack.append(self.allocator, .{ .id = value_ty, .expanded = false });
+                        if (field.value_ty.get()) |value_ty| try stack.append(self.allocator, .{ .id = value_ty, .expanded = false });
                     },
                     .tag_union => |range| for (const_types.tagSpan(range)) |tag| {
                         for (const_types.typeSpan(tag.payloads)) |child| try stack.append(self.allocator, .{ .id = child, .expanded = false });
@@ -6643,7 +8782,7 @@ pub const Builder = struct {
                         for (const_types.typeSpan(named.args)) |child| try stack.append(self.allocator, .{ .id = child, .expanded = false });
                         // A stored alias is its backing.
                         if (named.kind == .alias) {
-                            const backing = named.backing orelse invariant("a stored alias has no backing type");
+                            const backing = named.backing.get() orelse invariant("a stored alias has no backing type");
                             try stack.append(self.allocator, .{ .id = backing.ty, .expanded = false });
                         }
                     },
@@ -6669,7 +8808,7 @@ pub const Builder = struct {
                         // An optional field is stored as its presence slot
                         // over the value type; a defaulted field is stored
                         // inline like a required one.
-                        out.* = if (field.value_ty) |value_ty|
+                        out.* = if (field.value_ty.get()) |value_ty|
                             .{ .name = try store.internName(names.recordFieldLabelText(field.name)), .ty = done.get(value_ty).?, .kind = .presence_slot }
                         else
                             .{ .name = try store.internName(names.recordFieldLabelText(field.name)), .ty = done.get(field.ty).?, .kind = .inline_slot };
@@ -6715,24 +8854,29 @@ pub const Builder = struct {
                 // store of another module: the program a value was evaluated
                 // in need not be the one restoring it.
                 .named => |named| blk: {
-                    if (named.kind == .alias) break :blk done.get(named.backing.?.ty).?;
-                    if (named.def.generated != null) invariant("a stored type names a generated nominal, which only specialization mints");
+                    if (named.kind == .alias) break :blk done.get(named.backing.get().?.ty).?;
                     const identity = names.moduleIdentityBytes(named.def.module).*;
-                    const declaring = self.program.by_identity.get(identity) orelse
+                    const declaring = self.program.modules.by_identity.get(identity) orelse
                         invariant("a stored type's declaring module is not in this lowering");
-                    const source_decl = named.def.source_decl orelse invariant("a stored nominal type names no declaring statement");
+                    const source_decl = named.def.source_decl.get() orelse invariant("a stored nominal type names no declaring statement");
                     const view = self.program.module(declaring);
                     const declaration_id = try self.program.store.declarationBySourceDecl(view, source_decl) orelse
                         invariant("a stored type names a declaration its module does not make");
                     const declaration = view.types().nominalDeclarationById(declaration_id);
-                    const args = try self.allocator.alloc(TypeId, named.args.len);
+                    // A declaration in a function body takes its context
+                    // arguments, which a stored type leaves out, from the
+                    // restoring scope.
+                    const context = declaration.contextFormalArgs(view.types());
+                    const args = try self.allocator.alloc(TypeId, named.args.len + context.len);
                     defer self.allocator.free(args);
-                    for (const_types.typeSpan(named.args), args) |child, *arg| arg.* = done.get(child).?;
-                    break :blk try self.program.converter().nominalAt(declaring, declaration.declaration_root, args, self.env);
+                    for (const_types.typeSpan(named.args), args[0..named.args.len]) |child, *arg| arg.* = done.get(child).?;
+                    for (context, args[named.args.len..]) |formal, *arg| arg.* = try self.program.converter().convert(declaring, formal, self.env);
+                    break :blk try self.program.converter().nominalAt(declaring, declaration.declaration_root, args);
                 },
-                // Only a closure's capture holds an erased function type, and
-                // its restore relates no such capture (`constTypeHasErased`).
-                .erased => invariant("a stored type converted for Boxy holds an erased function type, which only captures, which relate none, hold"),
+                // An erased function type is the type of an `.lss` function
+                // value or of its captures, which Boxy never restores (design.md
+                // "Stored Function Values").
+                .erased => invariant("a stored type converted for Boxy holds an erased function type"),
             };
             try done.put(self.allocator, frame.id, converted);
         }
@@ -6747,12 +8891,29 @@ pub const Builder = struct {
         return try self.relateVariablesAll(&.{.{ formal_root, actual_root }}, count);
     }
 
+    /// `relateVariables` for the scheme of worker `target`, whose row nodes
+    /// take the actual types at their positions (`Worker.row_nodes`).
+    pub fn relateWorkerVariables(self: *Builder, target: WorkerId, formal: TypeId, actual: TypeId) Allocator.Error![]TypeId {
+        const target_worker = self.program.worker(target).*;
+        const captured = try self.allocator.alloc(lower.Related, target_worker.row_nodes.len);
+        defer self.allocator.free(captured);
+        @memset(captured, .none);
+        const related = try self.program.relateVariablesCapturing(self.allocator, &.{.{ formal, actual }}, target_worker.scheme_vars.len, null, target_worker.row_nodes, captured);
+        defer self.allocator.free(related);
+        const result = try self.allocator.alloc(TypeId, related.len);
+        const row_node_start = target_worker.scheme_vars.len - target_worker.row_nodes.len;
+        for (related[0..row_node_start], result[0..row_node_start], 0..) |ty, *slot, index| slot.* = ty.get() orelse
+            invariantFmt("a related type leaves variable {d} of {d} unrelated", .{ index, related.len });
+        try self.program.fillRowNodes(target, result, captured);
+        return result;
+    }
+
     /// `relateVariables` over several formal and actual type pairs at once.
     pub fn relateVariablesAll(self: *Builder, roots: []const [2]TypeId, count: usize) Allocator.Error![]TypeId {
         const bound = try self.relateVariablesPartial(roots, count);
         defer self.allocator.free(bound);
         const result = try self.allocator.alloc(TypeId, count);
-        for (bound, result, 0..) |ty, *slot, index| slot.* = ty orelse {
+        for (bound, result, 0..) |ty, *slot, index| slot.* = ty.get() orelse {
             var formal_text: std.Io.Writer.Allocating = .init(self.allocator);
             defer formal_text.deinit();
             var actual_text: std.Io.Writer.Allocating = .init(self.allocator);
@@ -6770,44 +8931,60 @@ pub const Builder = struct {
 
     /// The relation of `relateVariablesAll`, leaving variables the types do
     /// not relate null.
-    pub fn relateVariablesPartial(self: *Builder, roots: []const [2]TypeId, count: usize) Allocator.Error![]?TypeId {
+    pub fn relateVariablesPartial(self: *Builder, roots: []const [2]TypeId, count: usize) Allocator.Error![]lower.Related {
         return try self.program.relateVariablesPartial(self.allocator, roots, count);
     }
 
-    pub fn composeDictionary(self: *Builder, entry: WorkerId, captures: []const LocalId) Allocator.Error!LocalId {
-        if (try self.staticDictionary(entry, captures)) |local| return local;
-        const local = try self.closedLocal(try self.erasedLayout());
-        try self.emitEntry(.{ .dyn = .{ .target = local, .data = try self.store.addStmtRow(LIR.DynOp, .{ .dict_compose = .{
-            .worker = self.program.worker(entry).proc,
-            .captures = try self.store.addLocalSpan(captures),
-        } }), .next = undefined } });
-        return local;
+    /// Reserve the constructor before following its local-method capture edges.
+    /// Re-entry names that same node only in the same declaration instance.
+    pub fn beginCodecComposition(self: *Builder, family: u32, bound: []const TypeId, actual: TypeId) Allocator.Error!union(enum) { composing: u32, back_edge: Word } {
+        for (self.codec_compositions.items) |composition| {
+            if (composition.family != family or composition.declaration != self.declaration or !std.mem.eql(TypeId, composition.bound, bound)) continue;
+            const formal = try self.program.substitute(self.allocator, self.program.codec.families.items[family].constructor_fn, bound);
+            return .{ .back_edge = try self.adaptDictionary(.{ .recipe = composition.recipe }, formal, actual) };
+        }
+        const index: u32 = @intCast(self.codec_compositions.items.len);
+        const recipe = try self.recipes.reserve();
+        try self.codec_compositions.append(self.allocator, .{ .family = family, .bound = bound, .recipe = recipe, .declaration = self.declaration });
+        return .{ .composing = index };
     }
 
-    /// The dictionary of `entry` as static data, when all of `captures` are
-    /// themselves static. A compile-time program reads its function values'
-    /// types back from what its compositions noted, so it composes them.
-    fn staticDictionary(self: *Builder, entry: WorkerId, captures: []const LocalId) Allocator.Error!?LocalId {
-        if (self.program.input.stored_functions) return null;
-        const words = try self.allocator.alloc(StaticDescs.CaptureWord, captures.len);
-        defer self.allocator.free(words);
-        for (captures, words) |capture, *word| word.* = self.static_words.get(capture) orelse return null;
-        const dictionary = try self.program.static_descs.dictionary(self.program.worker(entry).proc, words);
-        const local = try self.closedLocal(try self.erasedLayout());
-        try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = dictionary.slot } }, .next = undefined } });
-        try self.static_words.put(self.allocator, local, .{ .callable = dictionary.node });
-        return local;
+    pub fn finishCodecComposition(self: *Builder, index: u32, composed: Word) void {
+        if (self.codec_compositions.items.len != index + 1) invariant("generated codec constructor compositions did not nest");
+        const composition = self.codec_compositions.pop().?;
+        switch (composed) {
+            .recipe => |recipe| self.recipes.setSame(composition.recipe, recipe),
+            .static => invariant("a generated codec constructor has no callable recipe"),
+        }
+    }
+
+    /// The position in `alias_scopes` of the entered scope `depth` scopes
+    /// out from the innermost, or null when that scope is one of the
+    /// worker's own.
+    fn enteredScope(self: *const Builder, depth: u32) ?usize {
+        if (self.foreign_scopes) |first| {
+            const count = self.alias_scopes.items.len - first;
+            if (depth >= count) invariant("an exact procedure alias's lookup names evidence outside the alias's scope");
+            return first + count - 1 - depth;
+        }
+        const count = self.alias_scopes.items.len;
+        return if (depth < count) count - 1 - depth else null;
     }
 
     /// The callable type the requirement of evidence parameter `index` of
-    /// this worker's scopes names, at this body's types: what its
-    /// dictionary's method is called at. Null for an alias scope's
-    /// parameter.
-    pub fn scopeInterface(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!?TypeId {
-        if (self.foreign_scopes != null) return null;
-        const aliases = self.alias_scopes.items.len;
-        if (index.depth < aliases) return null;
-        const depth = index.depth - aliases;
+    /// the scopes in reach names, at the types its scope is read at: what
+    /// its dictionary's method is called at. An entered scope (a scheme
+    /// alias's, an exact procedure alias's, a literal chain frame's, a
+    /// declaration context's) reads its requirements at the types it was
+    /// entered with (`AliasScope.requirements`); the worker's own scopes
+    /// read theirs at this body's types.
+    pub fn scopeInterface(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!TypeId {
+        if (self.enteredScope(index.depth)) |position| {
+            const requirements = self.alias_scopes.items[position].requirements;
+            if (index.index >= requirements.params.len) invariant("evidence named a parameter its scope does not have");
+            return try self.program.converter().convert(requirements.module, requirements.params[index.index].callable_ty, requirements.env);
+        }
+        const depth = index.depth - self.alias_scopes.items.len;
         const worker = self.currentWorker().*;
         if (depth >= worker.dict_scope_params.len) invariant("evidence named a generalized scope outside its worker's scopes");
         const params = worker.dict_scope_params[depth];
@@ -6818,7 +8995,7 @@ pub const Builder = struct {
     /// The dictionary in scope for checked evidence parameter `index`, or
     /// null when the parameter is no dictionary of the worker's scopes: a
     /// requirement on a sealed scheme variable.
-    pub fn scopeDictionaryIfAny(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!?LocalId {
+    pub fn scopeDictionaryIfAny(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!?Word {
         if (self.foreign_scopes != null) return try self.scopeDictionary(index);
         const aliases = self.alias_scopes.items;
         if (index.depth < aliases.len) return try self.scopeDictionary(index);
@@ -6828,7 +9005,7 @@ pub const Builder = struct {
         var offset: usize = 0;
         for (scopes[0..depth]) |scope| offset += scope.len;
         for (scopes[depth], 0..) |param_index, position| {
-            if (param_index == index.index) return self.dict_locals[offset + position];
+            if (param_index == index.index) return try self.dictInputWord(offset + position);
         }
         return null;
     }
@@ -6836,7 +9013,7 @@ pub const Builder = struct {
     /// The dictionary of the requirement that evidence parameter `index`
     /// of the worker's scopes names, resolved from the sealed type of the
     /// variable it dispatches on.
-    fn sealedScopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!LocalId {
+    fn sealedScopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
         const aliases = self.alias_scopes.items.len;
         if (index.depth < aliases) invariant("a scheme alias scope's requirement has no dictionary");
         const depth = index.depth - aliases;
@@ -6849,7 +9026,7 @@ pub const Builder = struct {
         return try self.dictionaryFromType(.{
             .module = self.module,
             .method = param.method,
-            .structural = param.structural,
+            .structural = param.structural.get(),
             .dispatcher = try converter.convert(self.module, param.dispatcher_ty, self.env),
             .callable = try converter.convert(self.module, param.callable_ty, self.env),
         });
@@ -6857,12 +9034,104 @@ pub const Builder = struct {
 
     /// Dictionary parameter `param` of the frame at `position` of
     /// `alias_scopes`. A literal chain frame's is composed at its first read,
-    /// in the scope that holds the frame's edge.
-    fn frameDictionary(self: *Builder, position: usize, param: u32) Allocator.Error!LocalId {
-        const scope = self.alias_scopes.items[position];
-        const slot = std.mem.findScalar(u32, scope.params, param) orelse invariant("evidence named a dictionary parameter its alias scope does not have");
+    /// in the scope that holds the frame's edge. Composing one reads the
+    /// dictionaries of the frames below it its evidence names, one frame per
+    /// scheme a literal is forwarded through, so those are composed first,
+    /// lowest first (`frameReads`): each composition then reads only
+    /// dictionaries already composed.
+    fn frameDictionary(self: *Builder, position: usize, param: u32) Allocator.Error!Word {
+        var demands = std.ArrayList(FrameParam).empty;
+        defer demands.deinit(self.allocator);
+        try demands.append(self.allocator, .{ .position = position, .param = param });
+        while (true) {
+            const demand = demands.items[demands.items.len - 1];
+            const dictionary = (try self.frameDictionaryAfterReads(demand, &demands)) orelse continue;
+            _ = demands.pop();
+            if (demands.items.len == 0) return dictionary;
+        }
+    }
+
+    /// A dictionary parameter of the frame at `position` of `alias_scopes`.
+    const FrameParam = struct { position: usize, param: u32 };
+
+    /// The dictionary `demand` names, or null after appending to `demands`
+    /// the uncomposed frame dictionaries composing it reads. Each frame
+    /// composes through its own parameter interface, including when its
+    /// evidence forwards a dictionary from a frame below it.
+    fn frameDictionaryAfterReads(self: *Builder, demand: FrameParam, demands: *std.ArrayList(FrameParam)) Allocator.Error!?Word {
+        const scope = self.alias_scopes.items[demand.position];
+        const slot = std.mem.findScalar(u32, scope.params, demand.param) orelse invariant("evidence named a dictionary parameter its alias scope does not have");
+        // A declaration context's frame holds the context's dictionaries,
+        // a slot still being built standing for its reserved recipe.
+        if (scope.declaration) |declaration| return try self.declarationDictionary(declaration, slot);
         const deferred = scope.deferred_dicts orelse return scope.dicts[slot];
-        if (deferred.composed[slot]) |dictionary| return dictionary;
+        if (deferred.composed[slot]) |composed| return composed;
+        const unread = demands.items.len;
+        try self.frameReads(deferred, demand.param, demands);
+        if (demands.items.len != unread) return null;
+        return try self.composeFrameDictionary(demand.position, demand.param, slot);
+    }
+
+    /// Append to `demands` each uncomposed literal chain frame dictionary
+    /// that composing parameter `param` of a frame whose dictionaries are
+    /// `deferred` reads through its evidence: a scope of the chain that a
+    /// leaf of the evidence names, through the resolved evidence of each
+    /// procedure dictionary's hidden dictionaries (`callInstanceFrom`).
+    fn frameReads(self: *Builder, deferred: DeferredDictionaries, param: u32, demands: *std.ArrayList(FrameParam)) Allocator.Error!void {
+        if (param >= deferred.evidence.len) return;
+        const table = deferred.view.view.static_dispatch_plans;
+        var pending = std.ArrayList(static_dispatch.CheckedEvidence).empty;
+        defer pending.deinit(self.allocator);
+        try pending.append(self.allocator, deferred.evidence[param]);
+        while (pending.pop()) |evidence| switch (evidence.resolution) {
+            .constraint => |constraint| {
+                const read = forwardedConstraint(deferred, constraint.index) orelse continue;
+                const scope = self.alias_scopes.items[read.position];
+                const below = scope.deferred_dicts orelse continue;
+                const slot = std.mem.findScalar(u32, scope.params, read.param) orelse invariant("evidence named a dictionary parameter its alias scope does not have");
+                if (below.composed[slot] == null) try demands.append(self.allocator, read);
+            },
+            .direct => |node_id| {
+                const node = table.evidenceNode(node_id);
+                switch (node.target.kind) {
+                    .procedure => {},
+                    .local_proc, .callable_binding, .structural => continue,
+                }
+                switch (node.instantiation) {
+                    .monomorphic, .callable => {},
+                    .alias, .derived_from_callable => continue,
+                }
+                const nested = switch (node.nested) {
+                    .resolved => table.nestedEvidence(node),
+                    .from_callable, .through_alias => continue,
+                };
+                const target = self.program.worker(try self.methodTargetWorker(node.target)).*;
+                for (target.dictionary_params) |param_index| {
+                    if (param_index >= nested.len) invariant("a call's evidence does not cover its target's dictionaries");
+                    try pending.append(self.allocator, nested[param_index]);
+                }
+            },
+            .structural, .from_callable, .from_scheme, .checked_error, .unreachable_value => {},
+        };
+    }
+
+    /// The frame dictionary that evidence `index`, read in the scope holding
+    /// the edge of a frame whose dictionaries are `deferred`, names: a frame
+    /// below the edge, or null for a scope of the worker's own.
+    fn forwardedConstraint(deferred: DeferredDictionaries, index: static_dispatch.EvidenceChainIndex) ?FrameParam {
+        if (deferred.foreign_scopes) |first| {
+            if (index.depth >= deferred.frames - first) invariant("a literal chain read evidence of a scope it never entered");
+        } else if (index.depth >= deferred.frames) return null;
+        return .{ .position = deferred.frames - 1 - index.depth, .param = index.index };
+    }
+
+    /// Compose dictionary `slot` (parameter `param`) of the literal chain
+    /// frame at `position`, in the scope that holds the frame's edge.
+    fn composeFrameDictionary(self: *Builder, position: usize, param: u32, slot: usize) Allocator.Error!Word {
+        const deferred = self.alias_scopes.items[position].deferred_dicts.?;
+        if (deferred.declaring) |declaring| if (self.frameDeclaration(deferred.composed) == null) {
+            return try self.frameDeclarationDictionary(position, declaring, deferred, slot);
+        };
         const saved_module = self.module;
         const saved_view = self.view;
         const saved_env = self.env;
@@ -6882,34 +9151,83 @@ pub const Builder = struct {
         self.env = deferred.env;
         self.foreign_scopes = deferred.foreign_scopes;
         self.alias_scopes.shrinkRetainingCapacity(deferred.frames);
-        const dictionary = if (deferred.context) |context|
-            (if (param < deferred.evidence.len) try self.paramDictionary(deferred.evidence, param, context) else try self.derivedParamDictionary(param, context))
-        else if (param < deferred.evidence.len)
-            try self.dictionaryOf(deferred.evidence[param])
+        const dictionary = if (param < deferred.evidence.len)
+            try self.paramDictionary(deferred.evidence, param, deferred.context)
+        else if (deferred.covered)
+            invariant("an alias's evidence does not cover the parameter a chain read")
         else
-            invariant("an alias's evidence does not cover the parameter a chain read");
+            try self.derivedParamDictionary(param, deferred.context);
         deferred.composed[slot] = dictionary;
         return dictionary;
+    }
+
+    /// Only a local procedure reading its declaration's runtime table needs
+    /// the complete instance. Converting a literal's dictionary does not.
+    fn materializeDeclarationTypes(self: *Builder, declaration: *Declaration) Allocator.Error!void {
+        if (declaration.bound_ready) return;
+        const frame = switch (declaration.source) {
+            .frame => |frame| frame,
+            .call, .restored, .forwarded => invariant("a non-frame declaration has unmaterialized types"),
+        };
+        const deferred = frame.scope.deferred_dicts.?;
+        declaration.bound = blk: {
+            const saved_module = self.module;
+            const saved_view = self.view;
+            const saved_env = self.env;
+            defer {
+                self.module = saved_module;
+                self.view = saved_view;
+                self.env = saved_env;
+            }
+            self.module = deferred.module;
+            self.view = self.program.module(self.module);
+            self.env = deferred.env;
+            const callable = switch (deferred.callable) {
+                .none => null,
+                .function => |ty| try self.convert(ty),
+                .value => |ty| try self.program.store.intern(.{ .function = .{ .args = &.{}, .ret = try self.convert(ty), .effectful = false } }),
+            };
+            const owned = try self.boundTypesAt(declaration.worker, deferred.substitution, callable);
+            defer self.allocator.free(owned);
+            break :blk try self.program.arena.allocator().dupe(TypeId, owned);
+        };
+        declaration.bound_ready = true;
+    }
+
+    /// Dictionary `slot` of the literal chain frame at `position`, a call
+    /// instance of template worker `declaring`, built in the frame's
+    /// declaration context.
+    fn frameDeclarationDictionary(self: *Builder, position: usize, declaring: WorkerId, deferred: DeferredDictionaries, slot: usize) Allocator.Error!Word {
+        const dicts = try self.allocator.dupe(?Word, deferred.composed);
+        defer self.allocator.free(dicts);
+        const building = try self.allocator.alloc(bool, dicts.len);
+        defer self.allocator.free(building);
+        @memset(building, false);
+        var declaration: Declaration = .{
+            .worker = declaring,
+            .bound = deferred.context.env.bound,
+            .bound_ready = false,
+            .words = null,
+            .dicts = dicts,
+            .building = building,
+            .source = .{ .frame = .{ .position = position, .composed = deferred.composed.ptr, .scope = self.alias_scopes.items[position] } },
+            .outer = self.declaration,
+        };
+        return try self.declarationDictionary(&declaration, slot);
     }
 
     /// The dictionary in scope for checked evidence parameter `index`.
     /// Depth 0 is the innermost scope: an entered scheme alias's, then the
     /// worker's own.
-    pub fn scopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!LocalId {
-        if (self.foreign_scopes) |first| {
-            const scopes = self.alias_scopes.items[first..];
-            if (index.depth >= scopes.len) invariant("an exact procedure alias's lookup names evidence outside the alias's scope");
-            return try self.frameDictionary(first + scopes.len - 1 - index.depth, index.index);
-        }
-        const aliases = self.alias_scopes.items;
-        if (index.depth < aliases.len) return try self.frameDictionary(aliases.len - 1 - index.depth, index.index);
-        const depth = index.depth - aliases.len;
+    pub fn scopeDictionary(self: *Builder, index: static_dispatch.EvidenceChainIndex) Allocator.Error!Word {
+        if (self.enteredScope(index.depth)) |position| return try self.frameDictionary(position, index.index);
+        const depth = index.depth - self.alias_scopes.items.len;
         const scopes = self.currentWorker().dict_scopes;
         if (depth >= scopes.len) invariant("evidence named a generalized scope outside its worker's scopes");
         var offset: usize = 0;
         for (scopes[0..depth]) |scope| offset += scope.len;
         for (scopes[depth], 0..) |param_index, position| {
-            if (param_index == index.index) return self.dict_locals[offset + position];
+            if (param_index == index.index) return try self.dictInputWord(offset + position);
         }
         const worker = self.currentWorker().*;
         const named = self.workerName(self.worker_id);
@@ -6932,8 +9250,42 @@ pub const Builder = struct {
         });
     }
 
-    pub fn siteSubstitution(self: *Builder, site: CheckedExprId) []const checked.CheckedTypeId {
+    pub fn siteSubstitution(self: *Builder, site: ExprId) []const checked.CheckedTypeId {
+        // A destructuring scheme alias's lookup lowered at a use of a name it
+        // binds is instantiated at that use (`destructured_use`), when the
+        // lookup instantiates a scheme at all.
+        if (self.destructured_use) |destructured| {
+            if (destructured.module == self.module and destructured.lookup == site) {
+                if (self.view.view.static_dispatch_plans.destructuredUseSubstitution(destructured.use)) |subst| return subst;
+            }
+        }
         return self.view.view.static_dispatch_plans.siteSubstitution(site) orelse &.{};
+    }
+
+    /// The lookup of the destructuring scheme alias that binds the name a
+    /// use `expr` reads, when `expr` is such a use.
+    fn destructuredLookup(self: *Builder, expr: ExprId) ?ExprId {
+        if (self.view.view.static_dispatch_plans.destructuredUseFormals(expr) == null) return null;
+        const ref_id = self.view.view.resolved_value_refs.lookupIdByExpr(expr) orelse invariant("a destructured use has no resolved reference");
+        const binder = switch (self.view.view.resolved_value_refs.ref(ref_id)) {
+            .pattern_binder, .local_value => |binding| binding.binder,
+            .local_param, .local_mutable_version, .local_proc, .selected_hoisted_const, .top_level_const, .imported_const, .top_level_proc, .imported_proc, .hosted_proc, .platform_required_declaration, .platform_required_checked_error, .platform_required_const, .platform_required_proc, .promoted_top_level_proc => invariant("a destructured use reads no local binder"),
+        };
+        const statement = self.bodies().index().destructuredAliasDecl(binder) orelse invariant("a destructured use's name is bound by no destructuring scheme alias");
+        return switch (self.bodies().statement(statement).data) {
+            .decl => |decl| decl.expr,
+            .promoted_proc, .var_, .var_uninitialized, .reassign, .crash, .dbg, .expr, .expect, .for_, .while_, .infinite_loop, .breakable_loop, .break_, .return_, .rejected_method_decl, .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias, .runtime_error => invariant("a destructured alias binder's declaration is not a declaration"),
+        };
+    }
+
+    /// The checked literal arguments of edge `edge` of this body's module,
+    /// a destructuring scheme alias's lookup's being its use's.
+    fn edgeArgs(self: *const Builder, edge: checked.LiteralEdge) []const checked.LiteralArgSource {
+        const mapped: checked.LiteralEdge = switch (edge) {
+            .use => |expr| self.useEdge(expr),
+            .literal, .node, .requirement, .canonical => edge,
+        };
+        return self.view.view.checked_procedure_templates.literalEdgeArgs(mapped);
     }
 
     /// Redirect an immediately returned call or constructor from its fresh
@@ -6960,7 +9312,7 @@ pub const Builder = struct {
                         // must remain an explicit operation.
                         if (dyn.desc != self.store.localDyn(result).?.desc) return false;
                     },
-                    .frame_alloc, .desc_list, .desc_box, .desc_record, .desc_declared_record, .desc_tuple, .desc_presence_slot, .desc_tag_union, .desc_args, .desc_nominal, .desc_recursive_box, .desc_recursive_open, .desc_recursive_close, .desc_note, .dict_patch, .dict_compose, .dict_record, .dict_method, .copy, .field_addr, .field_addr_named, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_discriminant_of, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
+                    .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => return false,
                 }
                 op.target = result;
             },
@@ -6977,76 +9329,38 @@ pub const Builder = struct {
     /// instantiation, `ret`; the call's own type `result_ty` may widen a
     /// sealed row of it, which the result is converted to (design.md
     /// "Sealed Result Rows").
-    pub fn finishCall(self: *Builder, callee: WorkerId, hidden: []const LocalId, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result_ty: TypeId) Allocator.Error!void {
+    pub fn finishCall(self: *Builder, callee: WorkerId, hidden_words: []const Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result_ty: TypeId) Allocator.Error!void {
         const explicit = try self.popValues(@intCast(arg_types.len));
         defer self.allocator.free(explicit);
-        try self.argsAtParams(explicit, arg_types, callee, bound);
-        const args = try std.mem.concat(self.allocator, LocalId, &.{ explicit, hidden });
+        // Checking identifies compiler-provided operations explicitly. Emit
+        // that operation at its checked instantiation, using the same path
+        // as the wrapper's own body, rather than calling the wrapper.
+        const worker = self.program.worker(callee).*;
+        if (worker.key == .template) {
+            const key = worker.key.template;
+            const owner = self.program.module(key.module);
+            const template = owner.view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
+            if (template.provided_low_level) |op| {
+                // The wrapper's body drops its type-only operands, so this
+                // path does too.
+                const runtime_count = explicit.len - op.typeOnlyOperands();
+                try self.emitLowLevelCall(op, explicit[0..runtime_count], ret, arg_types[0..runtime_count]);
+                const value = self.popValue();
+                return try self.pushValue(try self.adaptValue(value, ret, result_ty));
+            }
+        }
+        // A `List` template called at a fixed-size integer item type calls
+        // its integer list worker for that type, whose inputs are the
+        // generic worker's.
+        const direct = try self.program.directCallTarget(callee, bound);
+        // The callee's one hidden argument: its type table at the hidden
+        // words.
+        const args = try self.callArgs(explicit, direct, hidden_words);
         defer self.allocator.free(args);
         const target = try self.localOf(ret, .frame);
-        const proc = self.program.worker(callee).proc;
+        const proc = self.program.worker(direct).proc;
         try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = proc, .args = try self.store.addLocalSpan(args), .next = undefined } });
         try self.pushValue(try self.adaptValue(target, ret, result_ty));
-    }
-
-    /// `args` of types `arg_types`, where one parameter of `callee` under
-    /// `bound` stores a record in another order: a padded nominal passed to
-    /// a parameter of its record row (design.md "Nominal Record Field
-    /// Order"), which the callee reads by the structural rule.
-    fn argsAtParams(self: *Builder, args: []LocalId, arg_types: []const TypeId, callee: WorkerId, bound: []const TypeId) Allocator.Error!void {
-        const store = &self.program.store;
-        for (args, arg_types, self.program.worker(callee).params[0..args.len]) |*arg, arg_ty, param| {
-            // A variable has the one representation of whatever it binds.
-            if (store.get(param) == .variable) continue;
-            const param_ty = if (store.isClosed(param)) param else try self.program.substitute(self.allocator, param, bound);
-            if (try self.recordOrderDiffers(arg_ty, param_ty)) arg.* = try self.adaptValue(arg.*, arg_ty, param_ty);
-        }
-    }
-
-    /// Whether two types of one value store a record in different orders,
-    /// outside the function values each holds.
-    fn recordOrderDiffers(self: *Builder, from_root: TypeId, to_root: TypeId) Allocator.Error!bool {
-        const store = &self.program.store;
-        var pending: std.ArrayList([2]TypeId) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ from_root, to_root });
-        while (pending.pop()) |pair| {
-            if (pair[0] == pair[1]) continue;
-            const from = store.get(pair[0]);
-            const to = store.get(pair[1]);
-            if (std.meta.activeTag(from) != std.meta.activeTag(to)) {
-                if (from == .nominal and from.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ try self.program.converter().backing(pair[0]), pair[1] });
-                } else if (to == .nominal and to.nominal.has_backing) {
-                    try pending.append(self.allocator, .{ pair[0], try self.program.converter().backing(pair[1]) });
-                } else if (paddedAgainstEmpty(from, to)) {
-                    return true;
-                }
-                continue;
-            }
-            switch (from) {
-                .record => |record| {
-                    if (!store.sameRecordOrder(record, to.record)) return true;
-                    for (store.fieldSpan(to.record.fields)) |to_field| {
-                        for (store.fieldSpan(record.fields)) |from_field| {
-                            if (from_field.name == to_field.name) try pending.append(self.allocator, .{ from_field.ty, to_field.ty });
-                        }
-                    }
-                },
-                .tuple => |items| for (store.span(items), store.span(to.tuple)) |a, b| try pending.append(self.allocator, .{ a, b }),
-                .tag_union => |tag_union| for (store.tagSpan(to.tag_union.tags)) |to_tag| {
-                    for (store.tagSpan(tag_union.tags)) |from_tag| {
-                        if (from_tag.name != to_tag.name or from_tag.payloads.len != to_tag.payloads.len) continue;
-                        for (store.span(from_tag.payloads), store.span(to_tag.payloads)) |a, b| try pending.append(self.allocator, .{ a, b });
-                    }
-                },
-                .list => |elem| try pending.append(self.allocator, .{ elem, to.list }),
-                .box => |payload| try pending.append(self.allocator, .{ payload, to.box }),
-                .nominal => |nominal| for (store.nominalArgs(nominal), store.nominalArgs(to.nominal)) |a, b| try pending.append(self.allocator, .{ a, b }),
-                .primitive, .empty_record, .function, .variable => {},
-            }
-        }
-        return false;
     }
 
     /// A debug rendering of `ty`, for invariant messages.
@@ -7082,7 +9396,7 @@ pub const Builder = struct {
                     try writer.print("{s}#{s}: ", .{ store.nameText(field.name), @tagName(field.kind) });
                     try self.debugTypeText(field.ty, writer, depth + 1);
                 }
-                if (record.ext) |ext| {
+                if (record.ext.get()) |ext| {
                     try writer.writeAll(" | ");
                     try self.debugTypeText(ext, writer, depth + 1);
                 }
@@ -7106,7 +9420,7 @@ pub const Builder = struct {
                 try writer.writeAll("]");
             },
             .nominal => |nominal| {
-                try writer.print("{s}#{d}.{d}{s}{s}(", .{ store.nameText(nominal.name), @backingInt(nominal.decl.module), @backingInt(nominal.decl.decl), if (nominal.is_opaque) "!" else "", if (nominal.has_backing) "" else "?" });
+                try writer.print("{s}#{d}.{?d}{s}{s}(", .{ store.nameText(nominal.name), @backingInt(nominal.decl.module), if (nominal.decl.decl.get()) |decl| @backingInt(decl) else null, if (nominal.is_opaque) "!" else "", if (nominal.has_backing) "" else "?" });
                 for (store.nominalArgs(nominal), 0..) |arg, index| {
                     if (index != 0) try writer.writeAll(", ");
                     try self.debugTypeText(arg, writer, depth + 1);
@@ -7127,22 +9441,50 @@ pub const Builder = struct {
     }
 
     pub fn dispatchPlan(self: *const Builder, id: static_dispatch.StaticDispatchPlanId) static_dispatch.StaticDispatchCallPlan {
-        return self.view.view.static_dispatch_plans.plans[@backingInt(id)];
+        return self.view.view.static_dispatch_plans.plans.items()[@backingInt(id)];
     }
 
-    pub fn lowerDispatch(self: *Builder, expr_id: CheckedExprId, plan_id: static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
+    pub fn lowerDispatch(self: *Builder, expr_id: ExprId, plan_id: static_dispatch.StaticDispatchPlanId) Allocator.Error!void {
         try self.lowerDispatchAt(plan_id, try self.exprType(expr_id));
     }
 
-    /// Push a dispatch operand: a checked expression, or a value the checker
-    /// generated for a literal conversion.
+    /// The equality test of a custom literal pattern: its `is_eq` dispatch
+    /// on the value the pattern matches and the pattern's literal converted
+    /// at its type (`checked_bodies.LiteralPatternGuard`).
+    fn lowerLiteralPatternGuard(self: *Builder, pattern: PatternId) Allocator.Error!void {
+        const guard = self.bodies().literalPatternGuard(pattern) orelse invariant("a literal guard was asked of a pattern compared directly");
+        self.region = self.nodeRegion(@backingInt(pattern));
+        try self.lowerDispatchAt(guard.equality_plan orelse invariant("a custom literal pattern had no checked equality plan"), try self.convert(guard.equality_ty));
+    }
+
+    /// The value of a custom literal pattern's guard operand where no
+    /// execution reaches it: a value of the pattern's type.
+    fn literalPatternDeadValue(self: *Builder, pattern: PatternId) Allocator.Error!LocalId {
+        if (try self.program.hasError(self.module, self.bodies().patternType(pattern))) return try self.closedLocal(.zst);
+        return try self.localOf(try self.patternType(pattern), .frame);
+    }
+
+    /// Push a dispatch operand: a checked expression, a value the checker
+    /// generated for a literal conversion, or an operand of a custom
+    /// literal pattern's equality.
     pub fn pushOperand(self: *Builder, operand: static_dispatch.StaticDispatchOperand, ty: TypeId) Allocator.Error!void {
         switch (operand) {
-            .checked_expr => |expr| try self.push(.{ .expr = expr }),
+            .checked_expr => |expr| try self.push(.{ .own_expr = expr }),
             .generated_numeral => |literal| try self.push(.{ .numeral_arg = .{ .literal = literal, .ty = ty } }),
-            .generated_quote => |literal| try self.push(.{ .push_value_str = literal }),
+            .generated_quote => |node| try self.push(.{ .push_value_quote = node }),
             .generated_interpolation_segments => |expr| try self.push(.{ .segments_arg = .{ .expr = expr, .ty = ty } }),
+            .literal_pattern_value => |pattern| try self.push(.{ .literal_pattern_value = pattern }),
+            .literal_pattern_conversion => |pattern| try self.push(.{ .literal_pattern_conversion = pattern }),
         }
+    }
+
+    /// The type of a structural equality's operand.
+    fn operandType(self: *Builder, operand: static_dispatch.StaticDispatchOperand) Allocator.Error!TypeId {
+        return switch (operand) {
+            .checked_expr => |expr| try self.exprType(expr),
+            .literal_pattern_value, .literal_pattern_conversion => |pattern| try self.patternType(pattern),
+            .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
+        };
     }
 
     pub fn operandTypes(self: *Builder, call_plan: static_dispatch.StaticDispatchCallPlan) Allocator.Error![]const TypeId {
@@ -7182,6 +9524,26 @@ pub const Builder = struct {
                     try self.pushValue(value);
                     return;
                 }
+                if (node.target.kind == .callable_binding) {
+                    // A method bound to a computed callable is a call of
+                    // the function value its root evaluated.
+                    const fn_ty = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
+                    switch (call_plan.result_mode) {
+                        .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
+                        .equality => |equality| if (equality.negated) {
+                            try self.push(.{ .finish_low_level = .{ .op = .bool_not, .arg_count = 1, .result = result_ty } });
+                        },
+                    }
+                    try self.push(.{ .finish_erased_call = .{ .fn_ty = fn_ty, .arg_count = @intCast(operands.len), .result = if (call_plan.result_mode == .equality) try self.program.store.primitive(.bool) else result_ty } });
+                    var index = operands.len;
+                    while (index > 0) {
+                        index -= 1;
+                        try self.pushOperand(operands[index], operand_types[index]);
+                    }
+                    const binding = self.program.callableEvalBinding(node.target.kind.callable_binding);
+                    try self.push(.{ .restore_callable_eval = .{ .module = binding.module, .template = binding.template, .ty = fn_ty } });
+                    return;
+                }
                 const callee = try self.methodTargetWorker(node.target);
                 const call_fn = try self.dispatchCallable(call_plan.resolution, call_plan.callable_ty);
                 const instance = switch (node.instantiation) {
@@ -7189,7 +9551,7 @@ pub const Builder = struct {
                     // instantiation the call's callable type gives it.
                     .alias => try self.aliasTargetInstance(node, callee, .{ .node = direct.evidence }),
                     .monomorphic, .callable, .derived_from_callable => blk: {
-                        const subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
+                        const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                         break :blk switch (node.nested) {
                             .resolved => try self.callInstanceAt(callee, subst, table.nestedEvidence(node), call_fn, .{ .node = direct.evidence }),
                             .from_callable => try self.callableDerivedInstance(callee, subst, call_fn),
@@ -7224,17 +9586,13 @@ pub const Builder = struct {
                         .value, .hash, .parser_for, .encoder_for, .map, .map_effectful => false,
                     };
                     if (operands.len != 2) invariant("structural equality has two operands");
-                    const lhs = switch (operands[0]) {
-                        .checked_expr => |operand| operand,
+                    switch (operands[1]) {
+                        .checked_expr, .literal_pattern_value, .literal_pattern_conversion => {},
                         .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
-                    };
-                    const rhs = switch (operands[1]) {
-                        .checked_expr => |operand| operand,
-                        .generated_interpolation_segments, .generated_numeral, .generated_quote => invariant("structural equality operand is not an expression"),
-                    };
-                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.exprType(lhs) } });
-                    try self.push(.{ .expr = rhs });
-                    try self.push(.{ .expr = lhs });
+                    }
+                    try self.push(.{ .finish_eq = .{ .negated = negated, .operand = try self.operandType(operands[0]) } });
+                    try self.pushOperand(operands[1], operand_types[1]);
+                    try self.pushOperand(operands[0], operand_types[0]);
                 },
                 .parser, .encoder => try Codec.dispatch(self, call_plan, operands, operand_types, result_ty),
                 .map, .map_effectful => |plan| {
@@ -7247,7 +9605,7 @@ pub const Builder = struct {
                         index -= 1;
                         try self.pushOperand(operands[index], operand_types[index]);
                     }
-                    try self.pushValue(dict);
+                    try self.pushValue(try self.materialize(dict));
                 },
             },
             .evidence_dependent => |dependent| {
@@ -7255,11 +9613,11 @@ pub const Builder = struct {
                 // dictionary parameter (design.md "Sealed Result Rows"): its
                 // dictionary is resolved from the variable's sealed type,
                 // as a callable-derived requirement's is.
-                const dict = (try self.scopeDictionaryIfAny(dependent.index)) orelse try self.sealedScopeDictionary(dependent.index);
+                const dict = try self.materialize((try self.scopeDictionaryIfAny(dependent.index)) orelse try self.sealedScopeDictionary(dependent.index));
                 // The dictionary's method is called at the interface its
                 // scope's requirement names; its result is read at the
                 // dispatch's type.
-                const fn_ty = (try self.scopeInterface(dependent.index)) orelse try self.convert(call_plan.callable_ty);
+                const fn_ty = try self.scopeInterface(dependent.index);
                 switch (call_plan.result_mode) {
                     // A codec method is an ordinary call of its target.
                     .value, .parser_for, .encoder_for, .hash, .map, .map_effectful => {},
@@ -7304,6 +9662,10 @@ pub const Builder = struct {
     pub fn finishLowLevel(self: *Builder, op: LIR.LowLevel, arg_count: u32, result_ty: TypeId, arg_types: []const TypeId) Allocator.Error!void {
         const args = try self.popValues(arg_count);
         defer self.allocator.free(args);
+        try self.emitLowLevelCall(op, args, result_ty, arg_types);
+    }
+
+    fn emitLowLevelCall(self: *Builder, op: LIR.LowLevel, args: []const LocalId, result_ty: TypeId, arg_types: []const TypeId) Allocator.Error!void {
         const store = &self.program.store;
         var open = !store.isClosed(result_ty);
         for (arg_types) |arg_ty| open = open or !store.isClosed(arg_ty);
@@ -7340,9 +9702,10 @@ pub const Builder = struct {
         // `Box(function)` is the function's erased callable: boxing or
         // unboxing one is the callable itself.
         switch (op) {
+            .dec_mul_saturated => {},
             .box_box => if (store.get(result_ty) == .box and store.get(store.get(result_ty).box) == .function) return try self.pushValue(args[0]),
             .box_unbox, .box_unbox_borrowed => if (store.get(result_ty) == .function) return try self.pushValue(args[0]),
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_take_first, .list_take_last, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         if (!open) {
             const target = try self.localOf(result_ty, .frame);
@@ -7352,6 +9715,7 @@ pub const Builder = struct {
             return try self.pushValue(target);
         }
         switch (op) {
+            .dec_mul_saturated => {},
             .box_box => {
                 const target = try self.localOf(result_ty, .frame);
                 try self.emitDyn(target, .{ .box = .{ .desc = try self.descOf(arg_types[0]), .payload = args[0] } });
@@ -7364,7 +9728,7 @@ pub const Builder = struct {
                 try self.emitDyn(target, .{ .copy = .{ .src = view, .desc = try self.descOf(result_ty) } });
                 return try self.pushValue(target);
             },
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_take_first, .list_take_last, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_capacity, .list_get_unsafe, .list_prefetched, .list_prefetch, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_prepare_reuse, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         // Every Builtin low-level whose operands or result can mention a type
         // variable is a list or box operation; every other one is declared
@@ -7399,15 +9763,14 @@ pub const Builder = struct {
     /// Builtin wrapper of `list_map_can_reuse` with local arguments, every
     /// branch tests an integer literal or nothing, and the answer is the
     /// same on every pointer width.
-    fn layoutResolvedBranch(self: *Builder, cond: CheckedExprId, branches: []const checked.CheckedMatchBranch) Allocator.Error!?CheckedExprId {
-        const call = switch (self.bodies().expr(cond).data) {
-            .call => |call| call,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
+    fn layoutResolvedBranch(self: *Builder, cond: ExprId, branches: []const CIR.Expr.Match.Branch.Idx) Allocator.Error!?ExprId {
+        const call = switch (self.bodies().exprDataKind(cond)) {
+            .call => self.bodies().exprDataOf(cond, .call),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
-        const resolved = switch (self.bodies().expr(call.func).data) {
-            .lookup_external => |r| r orelse return null,
-            .lookup_local => |lookup| lookup.resolved orelse return null,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
+        const resolved = switch (self.bodies().exprDataKind(call.func)) {
+            .lookup_external, .lookup_local => self.bodies().resolvedRef(call.func) orelse return null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
         const use = switch (self.resolvedRef(resolved).ref) {
             .top_level_proc, .imported_proc => |use| use,
@@ -7419,22 +9782,23 @@ pub const Builder = struct {
             .callable_eval_template, .checked_error => return null,
         };
         const owner = self.program.moduleByKey(.{ .bytes = template_ref.artifact.bytes });
-        const op = (owner.view.checked_procedure_templates.templates.items[@backingInt(template_ref.template)].provided_low_level orelse return null).layoutResolved() orelse return null;
-        for (call.args) |arg| switch (self.bodies().expr(arg).data) {
+        const op = (owner.view.checked_procedure_templates.templates.items()[@backingInt(template_ref.template)].provided_low_level orelse return null).layoutResolved() orelse return null;
+        for (call.args) |arg| switch (self.bodies().exprDataKind(arg)) {
             .lookup_local => {},
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => return null,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return null,
         };
-        for (branches) |branch| {
+        for (branches) |branch_idx| {
+            const branch = self.bodies().matchBranch(branch_idx);
             if (branch.guard != null) return null;
-            for (branch.patternsSlice(self.bodies())) |pattern| switch (self.bodies().pattern(pattern.pattern).data) {
+            for (branch.patterns) |pattern| switch (self.bodies().patternDataKind(self.bodies().matchBranchPattern(pattern).pattern)) {
                 .underscore => {},
-                .numeral_literal => |numeral| if (numeral.guard != null) return null,
-                .pending, .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_literal, .str_interpolation, .runtime_error => return null,
+                .numeral_literal => if (self.bodies().literalPatternIsCustom(self.bodies().matchBranchPattern(pattern).pattern)) return null,
+                .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_literal, .str_interpolation, .runtime_error => return null,
             };
         }
         const arg_types = try self.allocator.alloc(TypeId, call.args.len);
         defer self.allocator.free(arg_types);
-        for (call.args, arg_types) |arg, *ty| ty.* = try self.exprType(arg);
+        for (call.args, arg_types) |arg, *ty| ty.* = try self.valueType(arg);
         const answer: u8 = switch (op) {
             .list_map_can_reuse => blk: {
                 const decision = try self.listMapInterchangeable(arg_types);
@@ -7444,18 +9808,20 @@ pub const Builder = struct {
             // Its answer is computed where it runs.
             .list_item_size_at_most => return null,
         };
-        for (branches) |branch| {
-            for (branch.patternsSlice(self.bodies())) |pattern| switch (self.bodies().pattern(pattern.pattern).data) {
+        for (branches) |branch_idx| {
+            const branch = self.bodies().matchBranch(branch_idx);
+            for (branch.patterns) |pattern| switch (self.bodies().patternDataKind(self.bodies().matchBranchPattern(pattern).pattern)) {
                 .underscore => return branch.value,
-                .numeral_literal => |numeral| {
-                    const bits = checked.exact_numeral.intBits(self.view.view.module_env.exactNumeral(numeral.literal), .u8) orelse continue;
+                .numeral_literal => {
+                    const literal = self.bodies().numeralLiteral(@backingInt(self.bodies().matchBranchPattern(pattern).pattern));
+                    const bits = checked.exact_numeral.intBits(self.view.view.module_env.exactNumeral(literal), .u8) orelse continue;
                     const value: i128 = switch (bits) {
                         .i128 => |value| value,
                         .u128 => |value| @bitCast(value),
                     };
                     if (value == answer) return branch.value;
                 },
-                .pending, .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_literal, .str_interpolation, .runtime_error => unreachable, // only literal and wildcard branches reach here
+                .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_literal, .str_interpolation, .runtime_error => unreachable, // only literal and wildcard branches reach here
             };
         }
         return null;
@@ -7507,7 +9873,7 @@ pub const Builder = struct {
             .rc_effect = try self.store.addRcEffect(LIR.LowLevel.list_map_can_reuse.rcEffect()),
             .extra = try self.store.addStmtRow(LIR.LowLevelExtra, .{
                 .interchangeable = decision.widths,
-                .map_output_elem = decision.output_elem.?,
+                .map_output_elem = .some(decision.output_elem.?),
             }),
             .args = try self.store.addLocalSpan(args),
             .next = undefined,
@@ -7515,44 +9881,90 @@ pub const Builder = struct {
         return target;
     }
 
-    /// A function value: an erased callable of the lambda's worker, whose
-    /// captures hold the captured values and this worker's descriptors.
-    pub fn lowerClosure(self: *Builder, expr_id: CheckedExprId, lambda_expr: CheckedExprId, captures: []const checked.CheckedCapture) Allocator.Error!void {
+    /// The worker of a lambda or closure expression `expr_id` (whose lambda
+    /// is `lambda_expr`, capturing `captures`) built in this body, the
+    /// values it captures here, which the expression's declaration records
+    /// (`declared_captures`), and their types (caller frees).
+    const ClosureWorker = struct {
+        callee: WorkerId,
+        values: []const LocalId,
+        capture_types: []TypeId,
+        generalized: ?lower.LocalScheme,
+    };
+
+    fn closureWorker(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const checked.CheckedCapture) Allocator.Error!ClosureWorker {
         // A generalized local procedure's type is converted with its own
         // scheme's variables in scope.
-        const own: ?lower.LocalScheme = if (self.program.local_scopes.get(.{ .module = self.module, .expr = lambda_expr })) |scope_id|
+        const own: ?lower.LocalScheme = if (try self.program.localScope(self.module, lambda_expr)) |scope_id|
             try self.localScheme(scope_id)
         else
             null;
         const fn_ty = if (own) |scheme| blk: {
-            if (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0) break :blk try self.exprType(expr_id);
+            if (scheme.isEmpty()) break :blk try self.exprType(expr_id);
             const vars = try std.mem.concat(self.allocator, checked.CheckedTypeId, &.{ self.env.vars, scheme.scheme_vars });
             defer self.allocator.free(vars);
             const bound = try self.allocator.alloc(TypeId, vars.len);
             defer self.allocator.free(bound);
             for (bound, 0..) |*slot, index| slot.* = try self.program.store.variable(@intCast(index));
-            break :blk try self.program.converter().convert(self.module, self.bodies().expr(expr_id).ty, .{ .module = self.module, .vars = vars, .bound = bound });
+            break :blk try self.program.converter().convert(self.module, self.bodies().exprType(expr_id), .{ .module = self.module, .vars = vars, .bound = bound });
         } else try self.exprType(expr_id);
-        const generalized: ?lower.LocalScheme = if (own) |scheme| (if (scheme.scheme_vars.len == 0 and scheme.dictionaries.len == 0) null else scheme) else null;
+        const generalized: ?lower.LocalScheme = if (own) |scheme| (if (scheme.isEmpty()) null else scheme) else null;
         const capture_types = try self.allocator.alloc(TypeId, captures.len);
-        defer self.allocator.free(capture_types);
-        const values = try self.allocator.alloc(LocalId, captures.len + self.var_descs.len + self.dict_locals.len);
-        defer self.allocator.free(values);
-        for (captures, capture_types, 0..) |capture, *capture_ty, index| {
+        errdefer self.allocator.free(capture_types);
+        const values = try self.program.arena.allocator().alloc(LocalId, captures.len);
+        for (captures, capture_types, values) |capture, *capture_ty, *value| {
             capture_ty.* = try self.capturedType(capture.pattern, try self.patternType(capture.pattern));
-            values[index] = self.capturedValue(capture.pattern) orelse invariant("a closure captured a binder this body never bound");
+            value.* = self.capturedValue(capture.pattern) orelse invariant("a closure captured a binder this body never bound");
         }
-        try self.declared_captures.put(self.allocator, lambda_expr, try self.program.arena.allocator().dupe(LocalId, values[0..captures.len]));
-        const callee = try self.program.lambdaWorker(self.worker_id, lambda_expr, captures, capture_types, fn_ty, generalized);
-        // A generalized lambda that is not a local procedure is instantiated
-        // where it is constructed: its function value captures its own
-        // scheme's descriptors and dictionaries after the enclosing scope's.
-        var descs: []const LocalId = self.var_descs;
-        var dicts: []const LocalId = try std.mem.concat(self.program.arena.allocator(), LocalId, &.{ self.dict_locals, self.literal_locals });
-        var own_descs: std.ArrayList(LocalId) = .empty;
-        defer own_descs.deinit(self.allocator);
-        var own_dicts: std.ArrayList(LocalId) = .empty;
-        defer own_dicts.deinit(self.allocator);
+        try self.declared_captures.put(self.allocator, lambda_expr, values);
+        return .{
+            .callee = try self.program.lambdaWorker(self.worker_id, lambda_expr, captures, capture_types, fn_ty, generalized),
+            .values = values,
+            .capture_types = capture_types,
+            .generalized = generalized,
+        };
+    }
+
+    /// The declaration of a local procedure only direct calls reach, when
+    /// `expr_id`, a declaration's value, is one (`NestedProcSite.direct_calls_only`):
+    /// it binds no value, and only creates the procedure's worker and
+    /// records the values it captures, which each call in this body passes.
+    fn declareDirectLocalProc(self: *Builder, expr_id: ExprId) Allocator.Error!bool {
+        const lambda_expr = switch (self.bodies().exprDataKind(expr_id)) {
+            .lambda => expr_id,
+            .closure => self.bodies().exprDataOf(expr_id, .closure).lambda,
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => return false,
+        };
+        if (!try self.program.directCallsOnly(self.module, expr_id)) return false;
+        const made = try self.closureWorker(expr_id, lambda_expr, try self.program.siteCaptures(self.module, expr_id));
+        self.allocator.free(made.capture_types);
+        return true;
+    }
+
+    /// A function value: an erased callable of the lambda's worker, whose
+    /// captures hold the captured values and this worker's descriptors.
+    pub fn lowerClosure(self: *Builder, expr_id: ExprId, lambda_expr: ExprId, captures: []const checked.CheckedCapture) Allocator.Error!void {
+        // rejectCapturingMethods removes methods that transitively capture
+        // invocation-specific values before the registry records a target.
+        // Only that checked proof authorizes immutable capture edges here.
+        if (try self.program.localMethodBinding(self.module, lambda_expr)) |method| {
+            const closure = try self.localProcClosureWithCaptures(method, true);
+            return try self.pushValue(try self.materialize(.{ .recipe = try self.immortalRecipe(closure) }));
+        }
+        const made = try self.closureWorker(expr_id, lambda_expr, captures);
+        defer self.allocator.free(made.capture_types);
+        const callee = made.callee;
+        if (self.program.worker(callee).direct) invariant("a function value was built of a local procedure only direct calls reach");
+        const capture_types = made.capture_types;
+        const values = made.values;
+        const generalized = made.generalized;
+        // The function value captures the lambda's table, whose inputs are
+        // this worker's table, through which it reads this scope, then the
+        // inputs its own scope adds. A generalized lambda that is not a
+        // local procedure is instantiated where it is constructed: its own
+        // scheme's descriptors, dictionaries and literal arguments are those.
+        var own_words: std.ArrayList(Word) = .empty;
+        defer own_words.deinit(self.allocator);
         if (generalized) |scheme| if (!scheme.per_call) {
             // A variable the construction's checked instantiation fixes takes
             // that type; one it fixes none for (no use relates the value's
@@ -7561,105 +9973,119 @@ pub const Builder = struct {
             const subst = self.siteSubstitution(expr_id);
             if (subst.len != 0 and subst.len != scheme.scheme_vars.len) invariant("a generalized lambda's construction substitution differs from its scheme");
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(expr_id) orelse &.{};
-            try own_descs.appendSlice(self.allocator, self.var_descs);
             const own_types = try self.allocator.alloc(TypeId, scheme.scheme_vars.len);
             defer self.allocator.free(own_types);
             for (own_types, scheme.scheme_vars, 0..) |*own_ty, variable, index| {
-                own_ty.* = if (index < subst.len and self.view.types().payload(subst[index]) != .err)
+                own_ty.* = if (index < subst.len and self.view.types().payloadTag(subst[index]) != .err)
                     try self.convert(subst[index])
                 else
                     try self.program.converter().sealedScheme(self.module, variable);
             }
-            try self.resolveOwnKinds(self.bodies().expr(expr_id).ty, scheme, own_types);
-            for (own_types) |own_ty| try own_descs.append(self.allocator, try self.descOf(own_ty));
-            const scope_id = self.program.local_scopes.get(.{ .module = self.module, .expr = lambda_expr }).?;
+            try self.resolveOwnKinds(self.bodies().exprType(expr_id), scheme, own_types);
+            for (own_types) |own_ty| try own_words.append(self.allocator, try self.descWord(own_ty));
+            const scope_id = (try self.program.localScope(self.module, lambda_expr)).?;
             const context = try self.scopeParamContext(scope_id, scheme.scheme_vars, own_types);
             for (scheme.dictionaries) |param_index| {
                 if (param_index >= evidence.len) invariant("a generalized lambda's construction evidence does not cover its dictionaries");
-                try own_dicts.append(self.allocator, try self.paramDictionary(evidence, param_index, context));
+                try own_words.append(self.allocator, try self.paramDictionary(evidence, param_index, context));
             }
-            try own_dicts.appendSlice(self.allocator, self.dict_locals);
             // Its own scheme's literal arguments, from the construction's
-            // edge, then the enclosing scope's. A construction with no checked
-            // instantiation has no edge: no use instantiated the lambda, so
-            // nothing calls it, and like a `from_scheme` dictionary each
-            // argument is a crash nothing reads.
+            // edge. A construction with no checked instantiation has no
+            // edge: no use instantiated the lambda, so nothing calls it, and
+            // like a `from_scheme` dictionary each argument is a crash
+            // nothing reads.
             const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(.{ .use = expr_id });
             if (literal_args.len == scheme.literal_requirements.len) {
-                for (literal_args) |source| try own_dicts.append(self.allocator, try self.literalArg(source));
+                for (literal_args) |source| try own_words.append(self.allocator, try self.literalArg(source));
             } else {
                 if (subst.len != 0) invariant("a generalized lambda's instantiated construction has no literal arguments for its scheme's literal_requirements");
-                for (scheme.literal_requirements) |_| try own_dicts.append(self.allocator, try self.unreadLiteralArg());
+                for (scheme.literal_requirements) |_| try own_words.append(self.allocator, try self.unreadLiteralArg());
             }
-            try own_dicts.appendSlice(self.allocator, self.literal_locals);
-            descs = own_descs.items;
-            dicts = own_dicts.items;
         };
+        // A procedure whose calls pass its table captures none.
+        const inputs: []const Word = if (self.program.perCall(callee)) &.{} else try self.lambdaInputs(callee, try self.scopeTableWord(self.worker_id), own_words.items);
         if (try self.allClosed(capture_types)) {
-            try self.pushValue(try self.packClosure(callee, values[0..captures.len], capture_types, descs, dicts));
+            try self.pushValue(try self.packClosure(callee, values[0..captures.len], capture_types, inputs));
         } else {
-            try self.pushValue(try self.packDynamicClosure(callee, values[0..captures.len], capture_types, descs, dicts));
+            try self.pushValue(try self.packDynamicClosure(callee, values[0..captures.len], capture_types, inputs));
         }
     }
 
     /// The descriptor of a dynamic capture record (design.md "Function
-    /// Values"): a declared-order record of its own descriptor word, the
-    /// descriptor and dictionary words, then the captured values.
+    /// Values"): a declared-order record of its own descriptor word, its
+    /// allocation's capture capacity word, the descriptor and dictionary
+    /// words, then the captured values.
     pub fn dynamicCaptureDesc(self: *Builder, capture_types: []const TypeId, word_count: usize) Allocator.Error!LocalId {
-        const word = try self.opaqueWordDesc();
-        const descs = try self.allocator.alloc(LocalId, 1 + word_count + capture_types.len);
-        defer self.allocator.free(descs);
-        @memset(descs[0 .. 1 + word_count], word);
-        for (descs[1 + word_count ..], capture_types) |*desc, ty| desc.* = try self.descOf(ty);
-        return self.composedArgsDesc(descs);
+        return try self.captureRecordDesc(@intCast(capture_record_leading_words + word_count), try self.descWords(capture_types));
     }
 
-    pub fn opaqueWordDesc(self: *Builder) Allocator.Error!LocalId {
-        if (self.opaque_word_desc) |local| return local;
-        const local = try self.closedLocal(.opaque_ptr);
-        try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .static_data = .{ .id = try self.program.static_descs.opaqueWordSlot() } }, .next = undefined } });
-        self.opaque_word_desc = local;
-        return local;
+    /// A capture record's purpose is explicit, including when its fields
+    /// happen to match an ordinary argument buffer's fields.
+    fn captureRecordDesc(self: *Builder, leading: u32, elems: []const Word) Allocator.Error!LocalId {
+        return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .args_desc = .{ .leading = leading, .elems = elems, .capture_record = true } }) });
     }
+
+    /// The words before a dynamic capture record's descriptor and
+    /// dictionary words: its descriptor and its capture capacity.
+    pub const capture_record_leading_words = 2;
 
     /// A function value whose captures include values of open types: the
     /// capture record is built in the dynamic frame region and moved into
     /// the callable. `capture_types` are the captured values' types in this
     /// body's scope.
-    pub fn packDynamicClosure(self: *Builder, callee: WorkerId, captured: []const LocalId, capture_types: []const TypeId, descs: []const LocalId, dicts: []const LocalId) Allocator.Error!LocalId {
-        if (self.immortal_closures) invariant("a method override captures a value of an open type, which methods never capture");
-        const record_desc = try self.dynamicCaptureDesc(capture_types, descs.len + dicts.len);
+    pub fn packDynamicClosure(self: *Builder, callee: WorkerId, captured: []const LocalId, capture_types: []const TypeId, inputs: []const Word) Allocator.Error!LocalId {
+        var table_word: [1]LocalId = undefined;
+        const words: []const LocalId = if (try self.capturedTable(callee, inputs)) |table| blk: {
+            table_word[0] = table;
+            break :blk &table_word;
+        } else &.{};
+        const record_desc = try self.dynamicCaptureDesc(capture_types, words.len);
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = record_desc, .storage = .frame } });
-        const fields = try std.mem.concat(self.allocator, LocalId, &.{ &.{record_desc}, descs, dicts, captured });
+        // The capacity word is the runtime's to write when it packs the
+        // callable; the record carries its descriptor there until then.
+        const fields = try std.mem.concat(self.allocator, LocalId, &.{ &.{ record_desc, record_desc }, words, captured });
         defer self.allocator.free(fields);
         try self.emitDyn(record, .{ .record = .{ .desc = record_desc, .fields = try self.store.addLocalSpan(fields) } });
         const target = try self.closedLocal(try self.erasedLayout());
-        try self.emitDyn(target, .{ .closure = .{ .proc = self.program.worker(callee).proc, .capture = record } });
+        try self.emitDyn(target, .{ .closure = .{ .proc = self.program.worker(callee).proc, .capture = record, .reuse = self.takeReuse(.dynamic) } });
         return target;
     }
 
-    /// The erased callable of lambda worker `callee` capturing `values`
-    /// (of `capture_types`), then descriptors and dictionaries.
-    pub fn packClosure(self: *Builder, callee: WorkerId, captured: []const LocalId, capture_types: []const TypeId, descs: []const LocalId, dicts: []const LocalId) Allocator.Error!LocalId {
-        const values = try std.mem.concat(self.allocator, LocalId, &.{ captured, descs, dicts });
-        defer self.allocator.free(values);
-        if (self.immortal_closures) {
-            // Only function values (an adapted override's or dictionary's
-            // own callable, itself immortal) are captured: methods capture
-            // no values.
-            for (capture_types) |capture_ty| {
-                if (self.program.store.get(capture_ty) != .function) invariant("a method override captures a value, which methods never do");
-            }
-            return try self.composeDictionary(callee, values);
+    /// The type table an erased callable of `callee` captures at `inputs`:
+    /// none for a worker without inputs, or one whose calls pass its table
+    /// (`Program.perCall`), which takes no inputs here.
+    pub fn capturedTable(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!?LocalId {
+        if (self.program.perCall(callee)) {
+            if (inputs.len != 0) invariant("a procedure whose calls pass its table was packed with inputs");
+            return null;
         }
+        return try self.tableLocal(callee, inputs);
+    }
+
+    /// The erased callable of worker `callee` capturing `values` (of
+    /// `capture_types`), then its type table at `inputs`.
+    pub fn packClosure(self: *Builder, callee: WorkerId, captured: []const LocalId, capture_types: []const TypeId, inputs: []const Word) Allocator.Error!LocalId {
+        var table_word: [1]LocalId = undefined;
+        const words: []const LocalId = if (try self.capturedTable(callee, inputs)) |table| blk: {
+            table_word[0] = table;
+            break :blk &table_word;
+        } else &.{};
+        const values = try std.mem.concat(self.allocator, LocalId, &.{ captured, words });
+        defer self.allocator.free(values);
+        // Producer-authored constant slots prove that this environment has
+        // no invocation-specific data, including the capture-free case.
+        const all_static = for (values) |value| {
+            if (!self.constant_slots.contains(value)) break false;
+        } else true;
+        if (all_static) return try self.staticClosure(callee, captured, capture_types, inputs, false, null);
         const target = try self.closedLocal(try self.erasedLayout());
         var capture: ?LocalId = null;
         var capture_layout: ?layout.Idx = null;
         var on_drop: LIR.ErasedCallableOnDrop = .none;
         if (values.len != 0) {
-            const record_layout = try self.captureLayout(capture_types, descs.len, dicts.len);
+            const record_layout = try self.captureLayout(capture_types, words.len);
             const record = try self.closedLocal(record_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = record, .fields = try self.store.addLocalSpan(values), .next = undefined } });
+            try self.emitStruct(record, values);
             capture = record;
             capture_layout = record_layout;
             const layouts = &self.program.result.layouts;
@@ -7667,17 +10093,80 @@ pub const Builder = struct {
                 on_drop = .{ .rc_helper = .{ .op = .host_drop, .layout_idx = record_layout } };
             }
         }
+        // A transferred allocation of this worker's own closed capture
+        // layout is repacked in place when unique.
+        const reuse: ?LocalId = if (capture_layout != null and self.reuse_kind == .static and self.reuse_kind.static == capture_layout.?) self.takeReuse(.static) else null;
         try self.emitLinear(.{ .assign_packed_erased_fn = .{
             .target = target,
             .data = try self.store.addStmtRow(LIR.PackedErasedFnData, .{
                 .proc = self.program.worker(callee).proc,
-                .capture = capture,
-                .capture_layout = capture_layout,
+                .capture = .of(capture),
+                .capture_layout = .of(capture_layout),
                 .on_drop = on_drop,
+                .on_copy = on_drop.copyCallback(),
+                .frozen_capture_layout = switch (on_drop) {
+                    .none => .none,
+                    .rc_helper => |helper| .some(try self.program.result.layouts.putPrefixedCaptureLayout(helper.layout_idx, self.program.result.erased_capture_prefix)),
+                },
+                .reuse = .of(reuse),
             }),
             .next = undefined,
         } });
         return target;
+    }
+
+    /// Encode a completed callable and its captures as immutable target data.
+    /// The layout follows the worker's declared ABI; no closure packing executes
+    /// when the constant is read.
+    fn staticClosure(self: *Builder, worker: WorkerId, captured: []const LocalId, capture_types: []const TypeId, inputs: []const Word, dynamic: bool, capture_descs: ?[]const Word) Allocator.Error!LocalId {
+        const per_call = self.program.perCall(worker);
+        if (per_call and inputs.len != 0) invariant("a completed per-call worker captures unexpected inputs");
+        const table = if (per_call or (inputs.len == 0 and self.program.inputCount(worker) == 0)) null else table: {
+            const word = try self.tableWord(worker, inputs);
+            const static = switch (word) {
+                .static => |value| value,
+                .recipe => |id| value: {
+                    if (try self.readsInputs(id)) invariant("a completed function's type table depends on runtime inputs");
+                    break :value try self.foldWord(id);
+                },
+            };
+            break :table try self.program.static_descs.wordSlot(static);
+        };
+        const table_count: usize = @intFromBool(table != null);
+        // The callable's parts are static data slots: the body reads the
+        // callable alone.
+        var fields: std.ArrayList(LIR.StaticDataId) = .empty;
+        defer fields.deinit(self.allocator);
+        try fields.ensureTotalCapacity(self.allocator, capture_record_leading_words + table_count + captured.len);
+        var record_layout: layout.Idx = .zst;
+        if (dynamic) {
+            const count = capture_record_leading_words + table_count + captured.len;
+            const layouts = try self.allocator.alloc(layout.StructField, count);
+            defer self.allocator.free(layouts);
+            const words = capture_record_leading_words + table_count;
+            for (layouts, 0..) |*field, i| {
+                field.* = .{ .index = @intCast(i), .layout = if (i < words) .opaque_ptr else try self.program.layouts.layoutOf(capture_types[i - words]) };
+            }
+            record_layout = try self.program.result.layouts.putNominalStructFields(layouts);
+            const record_desc = try self.constantSlot(try self.captureRecordDesc(@intCast(words), capture_descs orelse try self.descWords(capture_types)));
+            const capacity = try self.staticPartsSlot(.opaque_ptr, .{ .word = self.program.result.layouts.layoutSize(self.program.result.layouts.getLayout(record_layout)) }, &.{});
+            fields.appendSliceAssumeCapacity(&.{ record_desc, capacity });
+            if (table) |slot| fields.appendAssumeCapacity(slot);
+            for (captured) |value| fields.appendAssumeCapacity(try self.constantSlot(value));
+        } else {
+            record_layout = try self.captureLayout(capture_types, table_count);
+            for (captured) |value| fields.appendAssumeCapacity(try self.constantSlot(value));
+            if (table) |slot| fields.appendAssumeCapacity(slot);
+        }
+        const proc = self.program.worker(worker).proc;
+        if (fields.items.len == 0) return self.staticRead(try self.staticPartsSlot(try self.erasedLayout(), .{ .callable = .{ .proc = proc } }, &.{}));
+        const record = try self.staticPartsSlot(record_layout, .product, fields.items);
+        const layouts = &self.program.result.layouts;
+        const on_drop: LIR.ErasedCallableOnDrop = if (layouts.layoutContainsRefcounted(layouts.getLayout(record_layout)))
+            .{ .rc_helper = .{ .op = .host_drop, .layout_idx = try layouts.putPrefixedCaptureLayout(record_layout, self.program.result.erased_capture_prefix) } }
+        else
+            .none;
+        return self.staticRead(try self.staticPartsSlot(try self.erasedLayout(), .{ .callable = .{ .proc = proc, .on_drop = on_drop } }, &.{record}));
     }
 
     /// Pop a function value's arguments and the function value, and call it
@@ -7705,7 +10194,7 @@ pub const Builder = struct {
             if (self.store.localDyn(local)) |dyn| {
                 try self.emitDyn(local, .{ .record = .{ .desc = dyn.desc, .fields = try self.store.addLocalSpan(args) } });
             } else {
-                try self.emitLinear(.{ .assign_struct = .{ .target = local, .fields = try self.store.addLocalSpan(args), .next = undefined } });
+                try self.emitStruct(local, args);
             }
             record = local;
         }
@@ -7735,7 +10224,16 @@ pub const Builder = struct {
     /// `record` (possibly a single value), for a result of `result_ty`.
     pub fn callErased(self: *Builder, closure: LocalId, record: ?LocalId, result_ty: TypeId) Allocator.Error!LocalId {
         const target = try self.localOf(result_ty, .frame);
-        try self.emitDyn(target, .{ .call_erased = .{ .closure = closure, .args = record } });
+        // ARC transfers the callable's allocation into the call when it dies
+        // there. A call whose result holds one erased-callable slot can
+        // repack that allocation as its result, so it demands the unit
+        // (design.md "Destination-Passing Results and Allocation Reuse").
+        try self.emitDyn(target, .{ .call_erased = .{
+            .closure = closure,
+            .args = record,
+            .reuse_source = .some(closure),
+            .result_reuse = try self.program.converter().erasedResultSlots(result_ty) == .single,
+        } });
         return target;
     }
 
@@ -7743,7 +10241,7 @@ pub const Builder = struct {
         const rhs = self.popValue();
         const lhs = self.popValue();
         const result = try self.closedLocal(.bool);
-        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.descOf(operand_ty) } });
+        try self.emitDyn(result, .{ .eq = .{ .lhs = lhs, .rhs = rhs, .desc = try self.opDescOf(operand_ty, .eq) } });
         if (!negated) return try self.pushValue(result);
         const flipped = try self.closedLocal(.bool);
         try self.emitLowLevel(flipped, .bool_not, &.{result});
@@ -7752,7 +10250,7 @@ pub const Builder = struct {
 
     /// `a and b` evaluates `b` only when `a` is true; `a or b` only when
     /// `a` is false.
-    pub fn lowerShortCircuit(self: *Builder, is_and: bool, lhs: CheckedExprId, rhs: CheckedExprId) Allocator.Error!void {
+    pub fn lowerShortCircuit(self: *Builder, is_and: bool, lhs: ExprId, rhs: ExprId) Allocator.Error!void {
         const result = try self.closedLocal(.bool);
         const join = self.freshJoin();
         const after = try self.declareMergeJoin(join, result, null);
@@ -7762,7 +10260,7 @@ pub const Builder = struct {
         try self.push(.{ .expr = lhs });
     }
 
-    pub fn shortCircuit(self: *Builder, is_and: bool, rhs: CheckedExprId, join: LIR.JoinPointId) Allocator.Error!void {
+    pub fn shortCircuit(self: *Builder, is_and: bool, rhs: ExprId, join: LIR.JoinPointId) Allocator.Error!void {
         const holes = try self.emitBoolSwitch(self.popValue());
         // The side that decides the result alone jumps with the constant.
         self.hole = if (is_and) holes.otherwise else holes.then;
@@ -7774,11 +10272,11 @@ pub const Builder = struct {
 
     // -- Aggregates --
 
-    pub fn finishRecord(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
-        const record: @FieldType(checked.CheckedExprData, "record") = switch (self.bodies().expr(expr_id).data) {
-            .record => |record| record,
+    pub fn finishRecord(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprDataKind(expr_id)) {
+            .record => self.bodies().exprDataOf(expr_id, .record),
             .empty_record => .{ .fields = &.{}, .unsets = &.{}, .ext = null },
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => invariant("a record construction is not a record expression"),
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => invariant("a record construction is not a record expression"),
         };
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(record.fields.len));
@@ -7794,60 +10292,68 @@ pub const Builder = struct {
         // Values arrive in source order; store them by checked field index. An
         // optional field's slot holds `#Present(value)`, or `#Missing` when
         // the literal omits it (design.md "Field Kinds").
-        const ordered = try self.allocator.alloc(?LocalId, fields.len);
+        const ordered = try self.allocator.alloc(OptionalLocal, fields.len);
         defer self.allocator.free(ordered);
-        @memset(ordered, null);
+        @memset(ordered, .none);
         const name_store = self.view.nameStore();
-        for (record.fields, values) |field, value| {
+        for (record.fields, values) |field_id, value| {
+            const field = self.bodies().recordField(field_id);
             const name = try self.program.store.internName(name_store.recordFieldLabelText(field.label));
             const position = for (fields, 0..) |candidate, index| {
                 if (candidate.name == name) break index;
             } else invariant("a record expression's field is absent from its type");
-            ordered[position] = switch (fields[position].kind) {
+            ordered[position] = .some(switch (fields[position].kind) {
                 .inline_slot => value,
                 .presence_slot => try self.buildTag(try self.program.layouts.presenceSlot(fields[position].ty), try self.program.store.internName(@import("layouts.zig").present_label), &.{value}),
                 .variable_slot => blk: {
                     const storage = try self.program.layouts.fieldStorage(fields[position]);
                     const slot_local = try self.localOf(storage, .frame);
-                    try self.emitDyn(slot_local, .{ .adapt = .{ .src = value, .from = try self.descOf(fields[position].ty), .to = try self.descOf(storage) } });
+                    try self.emitAdapt(slot_local, value, fields[position].ty, storage);
                     break :blk slot_local;
                 },
-            };
+            });
         }
         // Unset fields (`name: _`) are missing.
-        for (record.unsets) |label| {
+        for (record.unsets) |unset| {
+            const label = self.bodies().unsetField(unset);
             const name = try self.program.store.internName(name_store.recordFieldLabelText(label));
             for (fields, ordered) |field, *slot| {
                 if (field.name != name) continue;
                 if (field.kind != .presence_slot) invariant("an unset field is not optional");
-                slot.* = try self.buildTag(try self.program.layouts.presenceSlot(field.ty), try self.program.store.internName(@import("layouts.zig").missing_label), &.{});
+                slot.* = .some(try self.buildTag(try self.program.layouts.presenceSlot(field.ty), try self.program.store.internName(@import("layouts.zig").missing_label), &.{}));
             }
         }
         // An update copies the fields it does not mention from its base.
         if (update_base) |base_value| {
             // A record of an open row takes the fields its update names and
             // the rest of its base's, which only its descriptor lists.
-            if (record_ty.ext != null) {
-                var names: std.ArrayList(LocalId) = .empty;
+            if (record_ty.ext != .none) {
+                var names: std.ArrayList(types.NameId) = .empty;
                 defer names.deinit(self.allocator);
                 var updated: std.ArrayList(LocalId) = .empty;
                 defer updated.deinit(self.allocator);
                 for (fields, ordered) |field, value| {
-                    const local = value orelse continue;
-                    try names.append(self.allocator, try self.nameDesc(field.name));
+                    const local = value.get() orelse continue;
+                    try names.append(self.allocator, field.name);
                     try updated.append(self.allocator, local);
                 }
+                const base_ty = try self.valueType(record.ext.?);
+                const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
+                    .base = try self.descWord(base_ty),
+                    .result = try self.descWord(ty),
+                    .names = names.items,
+                } }) });
                 const result = try self.localOf(ty, .frame);
                 try self.emitDyn(result, .{ .record_update = .{
                     .base = base_value,
-                    .base_desc = try self.descOf(try self.exprType(record.ext.?)),
+                    .base_desc = try self.descOf(base_ty),
                     .desc = try self.descOf(ty),
-                    .names = try self.store.addLocalSpan(names.items),
+                    .plan = plan,
                     .values = try self.store.addLocalSpan(updated.items),
                 } });
                 return try self.pushValue(result);
             }
-            const base_ty = try self.structuralType(try self.exprType(record.ext.?));
+            const base_ty = try self.structuralType(try self.valueType(record.ext.?));
             const base_record = switch (self.program.store.get(base_ty)) {
                 .record => |value| value,
                 .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record update's base is not a record"),
@@ -7855,32 +10361,41 @@ pub const Builder = struct {
             const base_fields = try self.allocator.dupe(types.Field, self.program.store.fieldSpan(base_record.fields));
             defer self.allocator.free(base_fields);
             for (fields, ordered) |field, *slot| {
-                if (slot.* != null) continue;
+                if (slot.* != .none) continue;
                 const storage = try self.program.layouts.fieldStorage(field);
                 const base_index = for (base_fields, 0..) |candidate, index| {
                     if (candidate.name == field.name) break index;
                 } else null;
                 if (base_index) |index| {
-                    slot.* = try self.readField(base_ty, base_value, @intCast(index), storage);
+                    slot.* = .some(try self.readField(base_ty, base_value, @intCast(index), storage));
                 } else {
-                    if (base_record.ext == null) invariant("a record update's field is absent from its base");
+                    if (base_record.ext == .none) invariant("a record update's field is absent from its base");
                     const local = try self.localOf(storage, .view);
-                    try self.emitDyn(local, .{ .field_addr_named = .{ .base = base_value, .desc = try self.descOf(base_ty), .name = try self.nameDesc(field.name) } });
-                    slot.* = local;
+                    try self.emitDyn(local, .{ .field_addr = .{ .base = base_value, .desc = try self.descOf(base_ty), .field_index = try self.fieldIndex(base_ty, field.name) } });
+                    slot.* = .some(local);
                 }
             }
         }
         const slots = try self.allocator.alloc(LocalId, fields.len);
         defer self.allocator.free(slots);
         for (fields, ordered, slots) |field, value, *slot| {
-            slot.* = value orelse switch (field.kind) {
+            slot.* = value.get() orelse switch (field.kind) {
                 .presence_slot => try self.buildTag(try self.program.layouts.presenceSlot(field.ty), try self.program.store.internName(@import("layouts.zig").missing_label), &.{}),
-                .inline_slot => try self.defaultValue(self.program.omitted_defaults.get(.{ .module = self.module, .expr = expr_id, .name = field.name }) orelse
-                    invariant("a record construction omits a field it has no default for")),
+                .inline_slot => try self.defaultValue((try self.program.omittedDefault(.{ .module = self.module, .expr = expr_id, .name = field.name })) orelse
+                    invariant("a record construction omits a field it has no default for"), field.ty),
                 .variable_slot => invariant("a record construction omits a field of undetermined kind"),
             };
         }
         try self.pushValue(try self.buildStruct(ty, slots));
+    }
+
+    /// Assign `target` the struct of `fields`. A struct whose committed
+    /// layout is zero-sized stores no fields, so its `assign_struct` names
+    /// none, as every LIR producer writes it and every consumer reads it.
+    fn emitStruct(self: *Builder, target: LocalId, fields: []const LocalId) Allocator.Error!void {
+        const stored = self.program.result.layouts.getLayout(self.store.getLocal(target).layout_idx).tag != .zst;
+        const span = if (stored) try self.store.addLocalSpan(fields) else LIR.LocalSpan.empty();
+        try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = span, .next = undefined } });
     }
 
     /// A record or tuple of `ty` from its fields in checked field order.
@@ -7898,54 +10413,62 @@ pub const Builder = struct {
                 else
                     field;
             }
-            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(target, slots);
         } else {
             try self.emitDyn(target, .{ .record = .{ .desc = try self.descOf(ty), .fields = try self.store.addLocalSpan(fields) } });
         }
         return target;
     }
 
-    pub fn finishTuple(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
-        const items = self.bodies().expr(expr_id).data.tuple;
+    pub fn finishTuple(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const items = self.bodies().exprDataOf(expr_id, .tuple);
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(items.len));
         defer self.allocator.free(values);
         try self.pushValue(try self.buildStruct(ty, values));
     }
 
-    pub fn finishTag(self: *Builder, expr_id: CheckedExprId, at_ty: ?TypeId) Allocator.Error!void {
+    pub fn finishTag(self: *Builder, expr_id: ExprId, at_ty: ?TypeId) Allocator.Error!void {
         const expr = self.bodies().expr(expr_id);
         const label, const arg_count: usize = switch (expr.data) {
             .tag => |tag| .{ tag.name, tag.args.len },
             .zero_argument_tag => |tag| .{ tag.name, 0 },
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => unreachable, // only tag expressions finish as tags
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .list, .empty_list, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .nominal, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only tag expressions finish as tags
         };
         const ty = at_ty orelse try self.exprType(expr_id);
         const values = try self.popValues(@intCast(arg_count));
         defer self.allocator.free(values);
-        const name = try self.program.store.internName(self.view.nameStore().tagLabelText(label));
-        try self.pushValue(try self.buildTag(ty, name, values));
+        const name = try self.program.store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(label)));
+        try self.pushValue(try self.buildTagInto(ty, name, values, self.value_destinations.get(expr_id)));
     }
 
     /// The tag `name` of the tag union `ty` (through nominal wrappers) with
     /// `values` as its payloads.
     pub fn buildTag(self: *Builder, ty: TypeId, name: types.NameId, values: []const LocalId) Allocator.Error!LocalId {
+        return self.buildTagInto(ty, name, values, null);
+    }
+
+    /// `buildTag` whose closed result is constructed in `into` when given:
+    /// a local of the tag's own layout that this construction defines.
+    fn buildTagInto(self: *Builder, ty: TypeId, name: types.NameId, values: []const LocalId, into: ?LocalId) Allocator.Error!LocalId {
         if (!try self.closed(ty)) {
             const target = try self.localOf(ty, .frame);
-            try self.emitDyn(target, .{ .tag = .{ .desc = try self.descOf(try self.structuralType(ty)), .name = try self.nameDesc(name), .payloads = try self.store.addLocalSpan(values) } });
+            const union_ty = try self.structuralType(ty);
+            try self.emitDyn(target, .{ .tag = .{ .desc = try self.descOf(union_ty), .discriminant = try self.tagIndex(union_ty, name), .payloads = try self.store.addLocalSpan(values) } });
             return target;
         }
         switch (self.program.store.get(try self.structuralType(ty))) {
             .tag_union => {},
             .primitive => |primitive| {
                 if (primitive != .bool) invariant("a tag expression's type is a non-Bool primitive");
-                return try self.boolValue(std.mem.eql(u8, self.program.store.nameText(name), "True"));
+                return try self.boolValueInto(std.mem.eql(u8, self.program.store.nameText(name), "True"), into);
             },
             .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a tag expression's type is not a tag union"),
         }
         const selected = try self.selectVariant(try self.structuralType(ty), self.ownTag(try self.structuralType(ty), name, values.len));
         const variant = selected.index;
-        const target = try self.localOf(ty, .frame);
+        const target = into orelse try self.localOf(ty, .frame);
+        if (self.store.getLocal(target).layout_idx != try self.program.layouts.layoutOf(ty)) invariant("a tag is constructed in a local of another layout");
         const committed = self.program.result.layouts.getLayout(try self.program.layouts.layoutOf(ty));
         const payload: ?LocalId = if (values.len == 0 or committed.tag != .tag_union) null else blk: {
             const payload_layout = try self.variantPayloadLayout(try self.structuralType(ty), variant);
@@ -7958,7 +10481,7 @@ pub const Builder = struct {
                 slot.* = try self.intoSlot(value, payload_ty, self.structFieldLayout(payload_layout, @intCast(index)));
             }
             const payload_struct = try self.closedLocal(payload_layout);
-            try self.emitLinear(.{ .assign_struct = .{ .target = payload_struct, .fields = try self.store.addLocalSpan(slots), .next = undefined } });
+            try self.emitStruct(payload_struct, slots);
             break :blk payload_struct;
         };
         if (committed.tag != .tag_union) {
@@ -7970,12 +10493,12 @@ pub const Builder = struct {
         return target;
     }
 
-    pub fn finishList(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
+    pub fn finishList(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const expr = self.bodies().expr(expr_id);
         const count: usize = switch (expr.data) {
             .list => |items| items.len,
             .empty_list => 0,
-            .pending, .numeral, .str_from_quote, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .unary_not, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .row_coerce, .for_, .hosted_lambda, .run_low_level => unreachable, // only list expressions finish as lists
+            .numeral, .str_segment, .str, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .tuple, .match_, .if_, .call, .record, .empty_record, .block, .tag, .nominal, .zero_argument_tag, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => unreachable, // only list expressions finish as lists
         };
         const ty = try self.exprType(expr_id);
         const values = try self.popValues(@intCast(count));
@@ -8000,16 +10523,18 @@ pub const Builder = struct {
 
     // -- Control flow --
 
-    pub fn ifTest(self: *Builder, expr_id: CheckedExprId, index: u32, join: ?LIR.JoinPointId, merge: ?MergeId) Allocator.Error!void {
-        const if_ = self.bodies().expr(expr_id).data.if_;
+    pub fn ifTest(self: *Builder, expr_id: ExprId, index: u32, join: ?LIR.JoinPointId, merge: ?MergeId) Allocator.Error!void {
+        const if_ = self.bodies().exprDataOf(expr_id, .if_);
         const cond = self.popValue();
         const holes = try self.emitBoolSwitch(cond);
+        // The condition runs before either side, so each side starts from the
+        // binder values it leaves, not those the construct started with.
+        if (merge) |m| self.markMergeStart(m);
         // Pushed in reverse execution order: the then-branch runs first, then
-        // the else side continues at its own hole. Each side starts from the
-        // binder values the construct started with.
+        // the else side continues at its own hole.
         if (index + 1 < if_.branches.len) {
             try self.push(.{ .if_test = .{ .expr = expr_id, .index = index + 1, .join = join, .merge = merge } });
-            try self.push(.{ .expr = if_.branches[index + 1].cond });
+            try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index + 1]).cond });
         } else {
             try self.pushBranchEnd(join);
             try self.push(.{ .expr = if_.final_else });
@@ -8017,7 +10542,7 @@ pub const Builder = struct {
         if (merge) |m| try self.push(.{ .restore_merge = m });
         try self.push(.{ .resume_at = holes.otherwise });
         try self.pushBranchEnd(join);
-        try self.push(.{ .expr = if_.branches[index].body });
+        try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index]).body });
         if (merge) |m| try self.restoreMerge(m);
         self.hole = holes.then;
     }
@@ -8028,11 +10553,17 @@ pub const Builder = struct {
         try self.push(if (join) |id| .{ .jump = id } else .ret);
     }
 
-    pub fn matchStart(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
+    /// What a match reports when no branch matches (`comptimeFailure`).
+    fn comptimeMatchFailure(self: *Builder, expr_id: ExprId, match: @FieldType(bodies_mod.ExprData, "match_")) Allocator.Error!?Match.ComptimeFailure {
+        if (match.skip_exhaustiveness) return null;
+        return try self.comptimeFailure(self.view.view.exhaustiveness_sites.lookupByMatchExpr(expr_id));
+    }
+
+    pub fn matchStart(self: *Builder, expr_id: ExprId, merge_binders: []const BinderId) Allocator.Error!void {
         const scrutinee = self.popValue();
-        const match = self.bodies().expr(expr_id).data.match_;
-        const scrutinee_ty = try self.exprType(match.cond);
-        const tail = self.tail_exprs.contains(expr_id);
+        const match = self.bodies().exprDataOf(expr_id, .match_);
+        const scrutinee_ty = try self.valueType(match.cond);
+        const tail = self.isTail(expr_id) and !try self.returnsConstructedTag(expr_id);
         const state = try self.program.arena.allocator().create(Match.State);
         state.* = .{
             .arena = std.heap.ArenaAllocator.init(self.allocator),
@@ -8040,23 +10571,25 @@ pub const Builder = struct {
             .tail = tail,
             .merge = null,
             .remainder = undefined,
+            .comptime_failure = try self.comptimeMatchFailure(expr_id, match),
         };
-        const merge_binders: []const checked.PatternBinderId = if (match.state_merge) |plan| self.bodies().stateMergeBinders(plan) else &.{};
         if (tail) {
             // Each branch returns; nothing reads the construct's own value,
             // and each branch starts from the binder values the construct
             // started with.
-            for (match.branches) |branch| try self.tail_exprs.put(self.allocator, branch.value, {});
+            for (match.branches) |branch| try self.tail_exprs.put(self.allocator, self.bodies().matchBranch(branch).value, {});
             state.merge = try self.beginMerge(merge_binders, .tail);
             try self.push(.unreachable_or_unit);
         } else {
             const result = try self.localOf(try self.exprType(expr_id), .frame);
             state.merge = try self.beginMerge(merge_binders, .joined);
             const after = try self.declareMergeJoin(state.done, result, state.merge);
+            for (match.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().matchBranch(branch).value, result);
             try self.push(.{ .push_value = result });
             if (state.merge) |m| try self.push(.{ .enter_merge = m });
             try self.push(.{ .resume_at = after });
         }
+        if (state.merge) |m| try self.reserveGuardVersions(state, match, m);
         state.remainder = try self.currentHole();
         self.hole = null;
 
@@ -8065,16 +10598,26 @@ pub const Builder = struct {
         const arena = state.arena.allocator();
         const ctx: Match.Ctx = .{ .b = self, .state = state };
         var rows: std.ArrayList(Match.Compiler.Branch) = .empty;
-        for (match.branches, 0..) |branch, index| {
-            const patterns = branch.patternsSlice(self.bodies());
-            try state.alternatives.put(arena, branch.value, @intCast(patterns.len));
-            for (patterns) |alternative| {
-                for (alternative.binderRemapsSlice(self.bodies())) |remap| {
-                    try state.representatives.put(arena, remap.candidate_binder, remap.representative_binder);
+        var remaps: std.ArrayList(checked.AlternativeBinderRemap) = .empty;
+        for (match.branches, 0..) |branch_idx, index| {
+            const branch = self.bodies().matchBranch(branch_idx);
+            try state.alternatives.put(arena, branch.value, @intCast(branch.patterns.len));
+            // A later alternative's binders read the locals of the
+            // branch's first pattern's binders of the same names.
+            if (branch.patterns.len > 1) {
+                const representative = self.bodies().matchBranchPattern(branch.patterns[0]).pattern;
+                for (branch.patterns[1..]) |alternative_idx| {
+                    const alternative = self.bodies().matchBranchPattern(alternative_idx);
+                    if (alternative.degenerate) continue;
+                    remaps.clearRetainingCapacity();
+                    try self.bodies().appendAlternativeBinderRemaps(arena, representative, alternative.pattern, &remaps);
+                    for (remaps.items) |remap| {
+                        try state.representatives.put(arena, remap.candidate_binder, remap.representative_binder);
+                    }
                 }
             }
-            for (patterns) |alternative| try rows.append(arena, .{
-                .pat = alternative.pattern,
+            for (branch.patterns) |alternative_idx| try rows.append(arena, .{
+                .pat = self.bodies().matchBranchPattern(alternative_idx).pattern,
                 .guard = branch.guard,
                 .body = branch.value,
                 .branch_index = @intCast(index),
@@ -8113,32 +10656,27 @@ pub const Builder = struct {
                     try self.push(.{ .match_advance = .{ .state = state, .input = answer } });
                     try self.pushBranchEnd(if (state.tail) null else state.done);
                     try self.push(.{ .expr = requested.body });
+                    // A guarded body starts from the versions its guard leaves.
+                    if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = body_hole });
                 },
                 .guard => |guard| {
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = state.guard_versions.get(guard.guard) orelse &.{} } });
                     try self.push(.{ .expr = guard.guard });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .resume_at = guard_hole });
                 },
                 .literal_guard => |guard| {
                     // The literal's checked equality reads the matched value
-                    // through the pattern's binder.
-                    const binder = self.bodies().pattern_binder_by_pattern[@backingInt(guard.pat)].get() orelse
-                        invariant("a converted literal pattern has no binder for its guard");
-                    try self.binders.put(self.allocator, binder, guard.value);
-                    const expr = switch (self.bodies().pattern(guard.pat).data) {
-                        .numeral_literal => |numeral| numeral.guard.?,
-                        .str_literal => |literal| literal.guard.?,
-                        .pending, .assign, .as, .applied_tag, .nominal, .record_destructure, .list, .tuple, .str_interpolation, .underscore, .runtime_error => invariant("a literal guard was asked of a non-literal pattern"),
-                    };
+                    // through the pattern itself, its binder.
+                    try self.binders.put(self.allocator, guard.pat, guard.value);
                     const guard_hole = try self.newHole();
                     try self.push(.{ .match_advance = .{ .state = state, .input = guard_hole } });
-                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next } });
-                    try self.push(.{ .expr = expr });
+                    try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = &.{} } });
+                    try self.push(.{ .literal_pattern_guard = guard.pat });
                     try self.push(.{ .resume_at = guard_hole });
                 },
                 // Checked branches bind nothing beyond their patterns.
@@ -8207,23 +10745,24 @@ pub const Builder = struct {
     /// does not, and bind the pattern's binders: a destructuring pattern
     /// outside a match (a parameter, a declaration, a loop's pattern).
     /// Continues in the matched path.
-    pub fn testPattern(self: *Builder, root_pattern: CheckedPatternId, root_value: LocalId, root_ty: TypeId, miss: CFStmtId) Allocator.Error!void {
+    pub fn testPattern(self: *Builder, root_pattern: PatternId, root_value: LocalId, root_ty: TypeId, miss: CFStmtId) Allocator.Error!void {
         var pending: std.ArrayList(PatternItem) = .empty;
         defer pending.deinit(self.allocator);
         try pending.append(self.allocator, .{ .pattern = root_pattern, .value = root_value, .ty = root_ty });
         while (pending.pop()) |item| {
-            const pattern = self.bodies().pattern(item.pattern);
-            switch (pattern.data) {
-                .assign => |binder| try self.binders.put(self.allocator, binder, item.value),
+            switch (self.bodies().patternDataKind(item.pattern)) {
+                .assign => try self.binders.put(self.allocator, item.pattern, item.value),
                 .underscore => {},
-                .as => |as| {
-                    try self.binders.put(self.allocator, as.binder, item.value);
+                .as => {
+                    const as = self.bodies().patternDataOf(item.pattern, .as);
+                    try self.binders.put(self.allocator, item.pattern, item.value);
                     try pending.append(self.allocator, .{ .pattern = as.pattern, .value = item.value, .ty = item.ty });
                 },
-                .nominal => |nominal| try pending.append(self.allocator, .{ .pattern = nominal.backing_pattern, .value = item.value, .ty = try self.structuralType(item.ty) }),
-                .applied_tag => |tag| {
+                .nominal => try pending.append(self.allocator, .{ .pattern = self.bodies().patternDataOf(item.pattern, .nominal).backing_pattern, .value = item.value, .ty = try self.structuralType(item.ty) }),
+                .applied_tag => {
+                    const tag = self.bodies().patternDataOf(item.pattern, .applied_tag);
                     const ty = item.ty;
-                    const name = try self.program.store.internName(self.view.nameStore().tagLabelText(tag.name));
+                    const name = try self.program.store.internName(self.view.nameStore().tagLabelText(self.bodies().tagLabel(tag.name)));
                     if (!try self.closed(ty)) {
                         try self.testDynamicTag(ty, name, tag.args, item.value, miss, &pending);
                         continue;
@@ -8256,15 +10795,6 @@ pub const Builder = struct {
                             }
                             const payloads = self.program.store.span(tags[variant].payloads);
                             for (tag.args, 0..) |arg_pattern, arg_index| {
-                                if (committed.tag != .tag_union) {
-                                    // A union without storage has only
-                                    // zero-sized payloads.
-                                    const payload_local = try self.localOf(payloads[arg_index], .frame);
-                                    if (self.store.getLocal(payload_local).layout_idx != .zst) invariant("a storage-free union has a payload with storage");
-                                    try self.emitLinear(.{ .assign_struct = .{ .target = payload_local, .fields = LIR.LocalSpan.empty(), .next = undefined } });
-                                    try pending.append(self.allocator, .{ .pattern = arg_pattern, .value = payload_local, .ty = payloads[arg_index] });
-                                    continue;
-                                }
                                 const payload_local = try self.readTagPayload(item.value, structural, variant, payloads, arg_index);
                                 try pending.append(self.allocator, .{ .pattern = arg_pattern, .value = payload_local, .ty = payloads[arg_index] });
                             }
@@ -8272,7 +10802,8 @@ pub const Builder = struct {
                         .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a tag pattern's type is not a tag union"),
                     }
                 },
-                .tuple => |items| {
+                .tuple => {
+                    const items = self.bodies().patternDataOf(item.pattern, .tuple);
                     const ty = try self.structuralType(item.ty);
                     const elems = switch (self.program.store.get(ty)) {
                         .tuple => |span| self.program.store.span(span),
@@ -8283,26 +10814,28 @@ pub const Builder = struct {
                         try pending.append(self.allocator, .{ .pattern = sub, .value = local, .ty = elems[index] });
                     }
                 },
-                .record_destructure => |destructs| {
+                .record_destructure => {
+                    const destruct_ids = self.bodies().patternDataOf(item.pattern, .record_destructure);
                     const ty = try self.structuralType(item.ty);
                     const record = switch (self.program.store.get(ty)) {
                         .record => |record| record,
-                        .empty_record => if (destructs.len == 0) continue else invariant("a record pattern names a field of the empty record"),
+                        .empty_record => if (destruct_ids.len == 0) continue else invariant("a record pattern names a field of the empty record"),
                         .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
                     };
                     const fields = self.program.store.fieldSpan(record.fields);
-                    for (destructs) |destruct| {
+                    for (destruct_ids) |destruct_id| {
+                        const destruct = self.bodies().recordDestruct(destruct_id);
                         const name = try self.program.store.internName(self.view.nameStore().recordFieldLabelText(destruct.label));
                         const sub = switch (destruct.kind) {
                             .required, .sub_pattern => |p| p,
                             .rest => |rest| {
                                 // `..` with nothing to bind reads nothing.
-                                if (self.bodies().pattern(rest).data == .underscore) continue;
+                                if (self.bodies().patternDataKind(rest) == .underscore) continue;
                                 // The rest is the fields the pattern does
                                 // not name, read by name.
                                 const rest_ty = try self.patternType(rest);
                                 const rest_value = try self.localOf(rest_ty, .frame);
-                                try self.emitDyn(rest_value, .{ .adapt = .{ .src = item.value, .from = try self.descOf(item.ty), .to = try self.descOf(rest_ty) } });
+                                try self.emitAdapt(rest_value, item.value, item.ty, rest_ty);
                                 try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
                                 continue;
                             },
@@ -8326,43 +10859,49 @@ pub const Builder = struct {
                         } else {
                             // A field of an open row's remainder: only the
                             // record's descriptor knows where it is.
-                            if (record.ext == null) invariant("a record pattern's field is absent from its type");
+                            if (record.ext == .none) invariant("a record pattern's field is absent from its type");
                             const field_ty = try self.patternType(sub);
                             const local = try self.localOf(field_ty, .view);
-                            try self.emitDyn(local, .{ .field_addr_named = .{ .base = item.value, .desc = try self.descOf(ty), .name = try self.nameDesc(name) } });
+                            try self.emitDyn(local, .{ .field_addr = .{ .base = item.value, .desc = try self.descOf(ty), .field_index = try self.fieldIndex(ty, name) } });
                             try pending.append(self.allocator, .{ .pattern = sub, .value = local, .ty = field_ty });
                         }
                     }
                 },
-                .list => |list| try self.testListPattern(item, list.patterns, list.rest, miss, &pending),
-                .numeral_literal => |numeral| {
-                    if (numeral.guard) |guard| {
-                        try self.literalPatternGuard(item, guard, miss);
+                .list => list_blk: {
+                    const list = self.bodies().patternDataOf(item.pattern, .list);
+                    break :list_blk try self.testListPattern(item, list.patterns, list.rest, miss, &pending);
+                },
+                .numeral_literal => {
+                    if (self.bodies().literalPatternIsCustom(item.pattern)) {
+                        try self.literalPatternGuard(item, miss);
                     } else {
-                        const expected = try self.builtinNumeral(numeral.literal, item.ty);
+                        const expected = try self.builtinNumeral(self.bodies().numeralLiteral(@backingInt(item.pattern)), item.ty);
                         const matches = try self.closedLocal(.bool);
                         try self.emitLowLevel(matches, .num_is_eq, &.{ item.value, expected });
                         try self.branchOrMiss(matches, miss);
                     }
                 },
-                .str_literal => |literal| {
-                    if (literal.guard) |guard| {
-                        try self.literalPatternGuard(item, guard, miss);
+                .str_literal => {
+                    const literal = self.bodies().patternDataOf(item.pattern, .str_literal);
+                    if (self.bodies().literalPatternIsCustom(item.pattern)) {
+                        try self.literalPatternGuard(item, miss);
                     } else {
-                        const expected = try self.strLiteral(self.bodies().stringLiteral(literal.literal));
+                        const expected = try self.strLiteral(self.bodies().text(literal));
                         const matches = try self.closedLocal(.bool);
                         try self.emitLowLevel(matches, .str_is_eq, &.{ item.value, expected });
                         try self.branchOrMiss(matches, miss);
                     }
                 },
-                .str_interpolation => |str| {
+                .str_interpolation => {
+                    const str = self.bodies().patternDataOf(item.pattern, .str_interpolation);
                     // The match binds each captured span as a `Str` view of
                     // the matched string.
                     const str_ty = try self.program.store.primitive(.str);
-                    const steps = try self.allocator.alloc(LIR.StrMatchStep, str.steps.len);
+                    const steps = try self.allocator.alloc(LIR.StrMatchStep, str.steps.span.len);
                     defer self.allocator.free(steps);
-                    for (steps, str.steps) |*out, str_step| {
-                        const delimiter = self.bodies().stringLiteral(str_step.delimiter);
+                    for (steps, 0..) |*out, step_index| {
+                        const str_step = self.bodies().strPatternStep(str.steps, @intCast(step_index));
+                        const delimiter = self.bodies().text(str_step.delimiter);
                         const capture: LIR.StrMatchCapture = if (str_step.capture) |capture_pattern| blk: {
                             const local = try self.closedLocal(.str);
                             try pending.append(self.allocator, .{ .pattern = capture_pattern, .value = local, .ty = str_ty });
@@ -8370,7 +10909,7 @@ pub const Builder = struct {
                         } else .discard;
                         out.* = .{ .capture = capture, .delimiter = .{ .backing = try self.store.insertString(delimiter), .offset = 0, .len = @intCast(delimiter.len) } };
                     }
-                    const prefix = self.bodies().stringLiteral(str.prefix);
+                    const prefix = self.bodies().text(str.prefix);
                     const then = try self.newHole();
                     try self.emitTerminal(.{ .str_match = .{
                         .source = item.value,
@@ -8387,14 +10926,14 @@ pub const Builder = struct {
                     } });
                     self.hole = then;
                 },
-                .runtime_error, .pending => invariant("an erroneous pattern reached Boxy pattern lowering, which code holding one never reaches"),
+                .runtime_error => invariant("an erroneous pattern reached Boxy pattern lowering, which code holding one never reaches"),
             }
         }
     }
 
     /// A list pattern: the length test (exact, or at least the items' count
     /// with a rest), then each item and the rest's sublist.
-    pub fn testListPattern(self: *Builder, item: PatternItem, items: []const CheckedPatternId, rest: ?checked.CheckedListRestPattern, miss: CFStmtId, pending: *std.ArrayList(PatternItem)) Allocator.Error!void {
+    pub fn testListPattern(self: *Builder, item: PatternItem, items: []const PatternId, rest: ?checked.CheckedListRestPattern, miss: CFStmtId, pending: *std.ArrayList(PatternItem)) Allocator.Error!void {
         const store = &self.program.store;
         const list_ty = try self.structuralType(item.ty);
         const elem_ty = switch (store.get(list_ty)) {
@@ -8421,7 +10960,7 @@ pub const Builder = struct {
             try pending.append(self.allocator, .{ .pattern = sub, .value = elem, .ty = elem_ty });
         }
         if (rest) |rest_info| if (rest_info.pattern) |rest_pattern| {
-            if (self.bodies().pattern(rest_pattern).data == .underscore) return;
+            if (self.bodies().patternDataKind(rest_pattern) == .underscore) return;
             const rest_len = try self.closedLocal(.u64);
             try self.emitLowLevel(rest_len, .num_int_sub_wrap, &.{ len, count });
             // `{ len, start }` in field-name order.
@@ -8453,13 +10992,11 @@ pub const Builder = struct {
     }
 
     /// A literal pattern at a type whose literals convert through a method:
-    /// the pattern's binder holds the tested value, and the checked equality
-    /// against the converted literal decides the match.
-    pub fn literalPatternGuard(self: *Builder, item: PatternItem, guard: CheckedExprId, miss: CFStmtId) Allocator.Error!void {
-        const binder = self.bodies().pattern_binder_by_pattern[@backingInt(item.pattern)].get() orelse
-            invariant("a converted literal pattern has no binder for its guard");
-        try self.binders.put(self.allocator, binder, item.value);
-        const matches = try self.lowerExprNow(guard);
+    /// the pattern, its own binder, holds the tested value, and the checked
+    /// equality against the converted literal decides the match.
+    pub fn literalPatternGuard(self: *Builder, item: PatternItem, miss: CFStmtId) Allocator.Error!void {
+        try self.binders.put(self.allocator, item.pattern, item.value);
+        const matches = try self.lowerNow(.{ .literal_pattern_guard = item.pattern });
         try self.branchOrMiss(matches, miss);
     }
 
@@ -8508,9 +11045,8 @@ pub const Builder = struct {
             }
             try self.emitLinear(.{ .assign_literal = .{ .target = expected, .value = .{ .i64_literal = .{ .value = @intCast(variant), .layout_idx = .u32 } }, .next = undefined } });
         } else {
-            const desc = try self.descOf(ty);
-            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = value, .desc = desc } });
-            try self.emitDyn(expected, .{ .tag_discriminant_of = .{ .desc = desc, .name = try self.nameDesc(name) } });
+            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = value, .desc = try self.descOf(ty) } });
+            try self.assignIndex(expected, try self.tagIndex(ty, name));
         }
         const result = try self.closedLocal(.bool);
         try self.emitLowLevel(result, .num_is_eq, &.{ actual, expected });
@@ -8522,17 +11058,18 @@ pub const Builder = struct {
 
     /// A record field access: each segment reads one field of the record
     /// the previous segment produced.
-    pub fn finishFieldAccess(self: *Builder, expr_id: CheckedExprId) Allocator.Error!void {
-        const access = self.bodies().expr(expr_id).data.field_access;
+    pub fn finishFieldAccess(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const access = self.bodies().exprDataOf(expr_id, .field_access);
         var value = self.popValue();
-        var record_ty = try self.exprType(access.receiver);
+        var record_ty = try self.valueType(access.receiver);
         var misses: std.ArrayList(CFStmtId) = .empty;
         defer misses.deinit(self.allocator);
         const present = try self.program.store.internName(@import("layouts.zig").present_label);
         // A path with a `.?` segment is one flat `Try(value, [MissingField])`,
         // which every exit of the path delivers to one join.
-        const optional = for (access.segments) |segment| {
-            if (segment.mode == .optional) break true;
+        const segment_count = access.segments.len;
+        const optional = for (0..segment_count) |position| {
+            if (self.bodies().fieldAccessSegment(access.segments, @intCast(position)).mode == .optional) break true;
         } else false;
         var result_join: ?struct { join: LIR.JoinPointId, after: CFStmtId, result: LocalId } = null;
         if (optional) {
@@ -8541,7 +11078,8 @@ pub const Builder = struct {
             const after = try self.declareMergeJoin(join, result, null);
             result_join = .{ .join = join, .after = after, .result = result };
         }
-        for (access.segments) |segment| {
+        for (0..segment_count) |segment_position| {
+            const segment = self.bodies().fieldAccessSegment(access.segments, @intCast(segment_position));
             const name = try self.program.store.internName(self.view.nameStore().recordFieldLabelText(segment.field_name));
             const structural = try self.structuralType(record_ty);
             const record = switch (self.program.store.get(structural)) {
@@ -8560,11 +11098,11 @@ pub const Builder = struct {
                 .optional => try self.program.layouts.presenceSlot(field_ty),
             };
             var stored: LocalId = undefined;
-            if (record.ext != null and position == null) {
+            if (record.ext != .none and position == null) {
                 // A field of an open row's remainder: only the record's
                 // descriptor knows where it is.
                 stored = try self.localOf(slot_ty, .view);
-                try self.emitDyn(stored, .{ .field_addr_named = .{ .base = value, .desc = try self.descOf(structural), .name = try self.nameDesc(name) } });
+                try self.emitDyn(stored, .{ .field_addr = .{ .base = value, .desc = try self.descOf(structural), .field_index = try self.fieldIndex(structural, name) } });
             } else {
                 const index = position orelse invariant("a field access's field is absent from its record type");
                 const expected_kind: types.FieldKind = switch (segment.mode) {
@@ -8631,7 +11169,7 @@ pub const Builder = struct {
     /// Field `field_index` (of type `field_ty`) of the record or tuple
     /// `base` of type `ty`, as a borrowed read.
     pub fn readField(self: *Builder, ty: TypeId, base_local: LocalId, field_index: u32, field_ty: TypeId) Allocator.Error!LocalId {
-        const local = try self.localOf(field_ty, if (try self.closed(ty)) .frame else .view);
+        const local = try self.localOf(field_ty, if (try self.closed(ty) or self.store.getLocal(base_local).product != .none) .frame else .view);
         try self.readFieldInto(local, ty, base_local, field_index, field_ty);
         return local;
     }
@@ -8640,27 +11178,42 @@ pub const Builder = struct {
     pub fn readFieldInto(self: *Builder, target: LocalId, ty: TypeId, base_local: LocalId, field_index: u32, field_ty: TypeId) Allocator.Error!void {
         if (try self.closed(ty)) {
             const base_layout = self.store.getLocal(base_local).layout_idx;
+            if (base_layout == .zst) {
+                // A zero-sized product has no stored fields. Its field is
+                // the same zero-bit value, independent of how the base was
+                // produced (including an immutable constant read).
+                if (self.store.getLocal(target).layout_idx != .zst) invariant("a zero-sized record has a field with storage");
+                return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(base_local), .next = undefined } });
+            }
             if (self.program.result.layouts.getLayout(base_layout).tag != .struct_) {
                 try self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.field(base_local, field_index), .next = undefined } });
                 return;
             }
             return try self.readSlotInto(target, LIR.RefOp.field(base_local, field_index), field_ty, self.structFieldLayout(base_layout, field_index));
         }
+        if (self.store.getLocal(base_local).product != .none) {
+            // Independent representation storage permits an ownership take;
+            // retaining contents would not keep an interior address alive.
+            if (self.store.localDyn(target)) |dyn| {
+                if (dyn.storage == .view) self.store.getLocalPtr(target).dyn_storage = .frame;
+            }
+            return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.field(base_local, field_index), .next = undefined } });
+        }
         // A field of an open row ranks among the remainder's fields too, so
-        // it is addressed by name.
+        // its position is the instantiation's.
         switch (self.program.store.get(try self.structuralType(ty))) {
-            .record => |record| if (record.ext != null) {
+            .record => |record| if (record.ext != .none) {
                 const name = self.program.store.fieldSpan(record.fields)[field_index].name;
-                return try self.emitDyn(target, .{ .field_addr_named = .{ .base = base_local, .desc = try self.descOf(ty), .name = try self.nameDesc(name) } });
+                return try self.emitDyn(target, .{ .field_addr = .{ .base = base_local, .desc = try self.descOf(ty), .field_index = try self.fieldIndex(ty, name) } });
             },
             .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => {},
         }
-        try self.emitDyn(target, .{ .field_addr = .{ .base = base_local, .desc = try self.descOf(ty), .field_index = field_index } });
+        try self.emitDyn(target, .{ .field_addr = .{ .base = base_local, .desc = try self.descOf(ty), .field_index = .{ .immediate = field_index } } });
     }
 
     /// Test that the dynamic tag union `value` holds tag `name`, and queue
     /// its payloads against `args`.
-    pub fn testDynamicTag(self: *Builder, nominal_ty: TypeId, name: types.NameId, args: []const CheckedPatternId, value: LocalId, miss: CFStmtId, pending: anytype) Allocator.Error!void {
+    pub fn testDynamicTag(self: *Builder, nominal_ty: TypeId, name: types.NameId, args: []const PatternId, value: LocalId, miss: CFStmtId, pending: anytype) Allocator.Error!void {
         const store = &self.program.store;
         const ty = try self.structuralType(nominal_ty);
         const union_ty = switch (store.get(ty)) {
@@ -8668,20 +11221,20 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a tag pattern's type is not a tag union"),
         };
         const desc = try self.descOf(ty);
-        const name_local = try self.nameDesc(name);
         const actual = try self.closedLocal(.u32);
         try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = value, .desc = desc } });
-        const expected = try self.closedLocal(.u32);
-        try self.emitDyn(expected, .{ .tag_discriminant_of = .{ .desc = desc, .name = name_local } });
+        const expected = try self.indexLocal(try self.tagIndex(ty, name));
         const matches = try self.closedLocal(.bool);
         try self.emitLowLevel(matches, .num_is_eq, &.{ actual, expected });
         try self.branchOrMiss(matches, miss);
-        const payload_types = for (store.tagSpan(union_ty.tags)) |tag| {
-            if (tag.name == name and tag.payloads.len == args.len) break store.span(tag.payloads);
+        const tags = store.tagSpan(union_ty.tags);
+        const variant = for (tags, 0..) |tag, position| {
+            if (tag.name == name and tag.payloads.len == args.len) break position;
         } else invariant("a tag pattern's tag is absent from its type");
+        const payload_types = store.span(tags[variant].payloads);
         for (args, payload_types, 0..) |arg, payload_ty, index| {
             const local = try self.localOf(payload_ty, .view);
-            try self.emitDyn(local, .{ .tag_payload_addr = .{ .base = value, .desc = desc, .payload_index = @intCast(index) } });
+            try self.readDynamicTagPayloadInto(local, value, desc, variant, @intCast(index), payload_types.len == 1, payload_ty);
             try pending.append(self.allocator, .{ .pattern = arg, .value = local, .ty = payload_ty });
         }
     }
@@ -8697,7 +11250,7 @@ pub const Builder = struct {
 
     // -- Statements --
 
-    pub fn stepStmt(self: *Builder, stmt_id: CheckedStatementId) Allocator.Error!void {
+    pub fn stepStmt(self: *Builder, stmt_id: StatementId) Allocator.Error!void {
         const stmt = self.bodies().statement(stmt_id);
         self.region = stmt.source_region;
         switch (stmt.data) {
@@ -8705,57 +11258,66 @@ pub const Builder = struct {
                 // An annotation-only declaration (a method requesting its
                 // derivation) has no value, and every use of it resolves to
                 // what it requests.
-                if (self.bodies().expr(decl.expr).data == .anno_only) return;
+                if (self.bodies().exprDataKind(decl.expr) == .anno_only) return;
+                // A local procedure only direct calls reach binds no value.
+                if (try self.declareDirectLocalProc(decl.expr)) return;
                 // A recursive value's binders get slots before its value is
                 // built, which the callables in the value capture, and the
                 // slots are filled once the value is bound.
-                if (decl.recursive) {
+                if (self.bodies().declIsRecursive(stmt_id)) {
                     try self.allocRecursiveSlots(decl.pattern);
                     try self.push(.{ .fill_recursive_slots = decl.pattern });
                 }
                 // A scheme alias with a generalized scheme binds nothing:
                 // each use lowers its right-hand side at the use's
-                // instantiation (`lowerAliasUse`).
-                if (self.bodies().pattern_binder_by_pattern[@backingInt(decl.pattern)].get()) |binder| {
-                    if (self.bodies().patternBinder(binder).is_scheme_alias) {
-                        if (self.program.local_scopes.get(.{ .module = self.module, .expr = decl.expr })) |scope_id| {
-                            const scheme = try self.localScheme(scope_id);
-                            if (scheme.scheme_vars.len != 0 or scheme.dictionaries.len != 0) return;
-                        }
+                // instantiation (`lowerAliasUse`). A scheme with no variable
+                // is generalized too when the alias's type holds an
+                // uncommitted tag tail, which each use copies and may lift
+                // (the dispatch scope's `holds_uncommitted_tag_tail`).
+                if (self.bodies().binder(decl.pattern).is_scheme_alias) {
+                    if (try self.program.localScope(self.module, decl.expr)) |scope_id| {
+                        const scheme = try self.localScheme(scope_id);
+                        const scope = self.view.view.checked_procedure_templates.dispatch_scopes.items()[@backingInt(scope_id)];
+                        if (std.debug.runtime_safety) std.debug.assert(scope.holds_uncommitted_tag_tail == try self.program.holdsUncommittedTagTail(self.module, self.bodies().exprType(decl.expr)));
+                        if (!scheme.isEmpty() or scope.holds_uncommitted_tag_tail) return;
                     }
                 }
+                // A destructuring scheme alias binds nothing either: each
+                // use of one of its binders lowers the declaration at the
+                // use's instantiation (`lowerDestructuredAliasUse`).
+                if (self.bodies().index().isDestructuredAliasDecl(stmt_id)) return;
                 // A value that diverges binds nothing.
-                if (self.bodies().exprDiverges(decl.expr, self.inlineExpectMode())) {
+                if (try self.bodies().exprDiverges(decl.expr, self.inlineExpectMode())) {
                     try self.push(.discard);
                 } else {
-                    try self.push(.{ .bind = .{ .pattern = decl.pattern, .ty = try self.exprType(decl.expr) } });
+                    try self.push(.{ .bind = .{ .pattern = decl.pattern, .ty = try self.valueType(decl.expr) } });
                 }
                 try self.push(.{ .expr = decl.expr });
             },
             .var_ => |var_| {
-                if (self.bodies().exprDiverges(var_.expr, self.inlineExpectMode())) {
+                if (try self.bodies().exprDiverges(var_.expr, self.inlineExpectMode())) {
                     try self.push(.discard);
                 } else {
-                    try self.push(.{ .bind = .{ .pattern = var_.pattern, .ty = try self.exprType(var_.expr) } });
+                    try self.push(.{ .bind = .{ .pattern = var_.pattern, .ty = try self.valueType(var_.expr) } });
                 }
                 try self.push(.{ .expr = var_.expr });
             },
             .reassign => |reassign| {
-                try self.push(.{ .bind = .{ .pattern = reassign.pattern, .ty = try self.exprType(reassign.expr) } });
+                try self.push(.{ .bind = .{ .pattern = reassign.pattern, .ty = try self.valueType(reassign.expr) } });
                 try self.push(.{ .expr = reassign.expr });
             },
             .var_uninitialized => |var_| {
                 const local = try self.localOf(try self.patternType(var_.pattern), .frame);
                 try self.emitLinear(.{ .init_uninitialized = .{ .target = local, .next = undefined } });
-                try self.bindIrrefutable(var_.pattern, local, try self.patternType(var_.pattern));
+                try self.bindPattern(var_.pattern, local, try self.patternType(var_.pattern));
             },
-            .while_ => |loop| try self.lowerLoop(loop, true),
+            .while_ => |loop| try self.lowerLoop(@backingInt(stmt_id), loop, true),
             // `while True`: the body runs unconditionally, and only a break
             // (in a breakable loop) leaves it.
-            .infinite_loop, .breakable_loop => |loop| try self.lowerLoop(loop, false),
+            .infinite_loop, .breakable_loop => |loop| try self.lowerLoop(@backingInt(stmt_id), loop, false),
             .for_ => |for_| {
                 try self.push(.discard);
-                try self.pushForLoop(for_.pattern, for_.expr, for_.body, for_.plan, for_.mutations);
+                try self.pushForLoop(@backingInt(stmt_id), for_.pattern, for_.expr, for_.body, self.bodies().iteratorForPlan(@backingInt(stmt_id)));
             },
             .break_ => {
                 if (self.loops.items.len == 0) invariant("a break outside every loop reached Boxy lowering");
@@ -8767,13 +11329,17 @@ pub const Builder = struct {
                 try self.push(.discard);
                 try self.push(.{ .expr = expr });
             },
-            .expect => |cond| {
-                try self.push(.discard);
-                try self.push(.{ .finish_expect = cond });
-                try self.push(.{ .expr = cond });
+            // An omitted inline expect evaluates nothing.
+            .expect => |cond| switch (self.inlineExpectMode()) {
+                .run => {
+                    try self.push(.discard);
+                    try self.push(.{ .finish_expect = cond });
+                    try self.push(.{ .expr = cond });
+                },
+                .omit => {},
             },
             .crash => |literal| {
-                const message = try self.store.insertString(self.bodies().stringLiteral(literal));
+                const message = try self.store.insertString(self.bodies().text(literal));
                 try self.emitTerminal(.{ .crash = .{ .msg = .{ .literal = message } } });
             },
             .runtime_error => {
@@ -8782,11 +11348,13 @@ pub const Builder = struct {
             },
             .dbg => |expr| {
                 try self.push(.discard);
-                try self.push(.{ .finish_dbg = try self.exprType(expr) });
+                try self.push(.{ .finish_dbg = try self.valueType(expr) });
                 try self.push(.{ .expr = expr });
             },
             .import_, .alias_decl, .where_alias_decl, .nominal_decl, .type_anno, .type_var_alias => {},
             .promoted_proc => {},
+            // A method declaration checking rejected evaluates nothing.
+            .rejected_method_decl => {},
             .return_ => |ret| {
                 // The enclosing function returns the value; nothing after the
                 // statement is reached.
@@ -8794,18 +11362,15 @@ pub const Builder = struct {
                 try self.destination_types.put(self.allocator, ret.expr, self.currentWorker().ret);
                 try self.push(.{ .expr = ret.expr });
             },
-            .pending => invariant("a pending checked statement reached Boxy lowering, which reads only completed checking"),
         }
     }
 
     /// A condition-driven loop: a head join carrying the loop's mutated
     /// binders, entered first with their current values, and an exit join
     /// carrying them out.
-    pub fn lowerLoop(self: *Builder, loop: checked.CheckedConditionLoop, tests_condition: bool) Allocator.Error!void {
-        const binders: []const checked.PatternBinderId = if (loop.mutations) |plan| blk: {
-            const range = self.bodies().loopMutations(plan).binders;
-            break :blk self.bodies().patternBinderIdPool()[range.start..][0..range.len];
-        } else &.{};
+    /// A condition loop, the statement at CIR node `loop_node`.
+    pub fn lowerLoop(self: *Builder, loop_node: u32, loop: bodies_mod.ConditionLoop, tests_condition: bool) Allocator.Error!void {
+        const binders = try self.bodies().loopMutationBinders(loop_node);
         const exit_merge = try self.beginMerge(binders, .joined);
         const head_merge = try self.beginMerge(binders, .joined);
         const exit = self.freshJoin();
@@ -8831,36 +11396,35 @@ pub const Builder = struct {
         }
     }
 
-    pub fn pushForLoop(self: *Builder, pattern: CheckedPatternId, iterable: CheckedExprId, body: CheckedExprId, plan: ?static_dispatch.IteratorForPlanId, mutations: ?checked.LoopMutationPlanId) Allocator.Error!void {
+    /// A `for` loop, the expression or statement at CIR node `loop_node`.
+    pub fn pushForLoop(self: *Builder, loop_node: u32, pattern: PatternId, iterable: ExprId, body: ExprId, plan: ?static_dispatch.IteratorForPlanId) Allocator.Error!void {
         const plan_id = plan orelse invariant("a for loop has no checked iterator plan");
         // A loop whose pattern checking rejected evaluates its iterable,
         // then crashes where it would begin: its pattern binds nothing.
-        const item_ty = self.view.view.static_dispatch_plans.iterator_for_plans[@backingInt(plan_id)].item_ty;
-        if (try self.program.converter().hasError(self.module, item_ty) or try self.program.converter().hasError(self.module, self.bodies().pattern(pattern).ty)) {
+        const item_ty = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)].item_ty;
+        if (try self.program.hasError(self.module, item_ty) or try self.program.hasError(self.module, self.bodies().patternType(pattern))) {
             try self.push(.{ .rejected_for = plan_id });
             try self.push(.{ .expr = iterable });
             return;
         }
         try self.push(.{ .unreachable_or_unit = {} });
-        try self.push(.{ .for_start = .{ .pattern = pattern, .body = body, .plan = plan_id, .mutations = mutations } });
+        try self.push(.{ .for_start = .{ .loop = loop_node, .pattern = pattern, .body = body, .plan = plan_id } });
         try self.push(.{ .expr = iterable });
     }
 
     /// `for pattern in iterable { body }`: the iterable's iterator is the
     /// loop's state; each step calls `next` and matches its Done, Skip, or
     /// One tag (design.md "Iterator `for`").
-    pub fn forStart(self: *Builder, pattern: CheckedPatternId, body: CheckedExprId, plan_id: static_dispatch.IteratorForPlanId, mutations: ?checked.LoopMutationPlanId) Allocator.Error!void {
+    pub fn forStart(self: *Builder, loop_node: u32, pattern: PatternId, body: ExprId, plan_id: static_dispatch.IteratorForPlanId) Allocator.Error!void {
         const table = self.view.view.static_dispatch_plans;
-        const plan = table.iterator_for_plans[@backingInt(plan_id)];
+        const plan = table.iterator_for_plans.items()[@backingInt(plan_id)];
         const iterable = self.popValue();
         const iterator_ty = try self.convert(plan.iterator_ty);
-        const step_ty = try self.convert(plan.step_ty);
+        const for_site = plan.forLoopSite();
+        const step_ty = try self.convert(for_site.step_ty);
         const iterator = try self.emitDispatch(plan.iter.resolution, plan.iter.callable_ty, &.{iterable}, iterator_ty);
 
-        const binders: []const checked.PatternBinderId = if (mutations) |id| blk: {
-            const range = self.bodies().loopMutations(id).binders;
-            break :blk self.bodies().patternBinderIdPool()[range.start..][0..range.len];
-        } else &.{};
+        const binders = try self.bodies().loopMutationBinders(loop_node);
         const exit_merge = try self.beginMerge(binders, .joined);
         const head_merge = try self.beginMerge(binders, .joined);
         const exit = self.freshJoin();
@@ -8875,11 +11439,11 @@ pub const Builder = struct {
         if (head_merge) |m| try self.enterMerge(m);
         const step_value = try self.emitDispatch(plan.next.resolution, plan.next.callable_ty, &.{state}, step_ty);
         const names = self.view.nameStore();
-        const done = try self.program.store.internName(names.tagLabelText(plan.step_topology.done_tag));
-        const skip = try self.program.store.internName(names.tagLabelText(plan.step_topology.skip_tag));
-        const one = try self.program.store.internName(names.tagLabelText(plan.step_topology.one_tag));
-        const item_name = try self.program.store.internName(names.recordFieldLabelText(plan.step_topology.item_field));
-        const rest_name = try self.program.store.internName(names.recordFieldLabelText(plan.step_topology.rest_field));
+        const done = try self.program.store.internName(names.tagLabelText(for_site.step_topology.done_tag));
+        const skip = try self.program.store.internName(names.tagLabelText(for_site.step_topology.skip_tag));
+        const one = try self.program.store.internName(names.tagLabelText(for_site.step_topology.one_tag));
+        const item_name = try self.program.store.internName(names.recordFieldLabelText(for_site.step_topology.item_field));
+        const rest_name = try self.program.store.internName(names.recordFieldLabelText(for_site.step_topology.rest_field));
 
         // Done: leave the loop.
         const not_done_hole = try self.newHole();
@@ -8899,7 +11463,7 @@ pub const Builder = struct {
         const payload = try self.tagPayloadValue(step_value, step_ty, one, 0);
         const item = try self.recordFieldValue(payload.value, payload.ty, item_name);
         const rest = try self.recordFieldValue(payload.value, payload.ty, rest_name);
-        try self.bindIrrefutable(pattern, item.value, item.ty);
+        try self.bindPattern(pattern, item.value, item.ty);
         try self.loops.append(self.allocator, .{ .join = exit, .reached = true });
         try self.push(.end_loop);
         if (exit_merge) |m| try self.push(.{ .enter_merge = m });
@@ -8926,9 +11490,8 @@ pub const Builder = struct {
             }
             try self.emitLinear(.{ .assign_literal = .{ .target = expected, .value = .{ .i64_literal = .{ .value = @intCast(variant.index), .layout_idx = .u32 } }, .next = undefined } });
         } else {
-            const desc = try self.descOf(ty);
-            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = value, .desc = desc } });
-            try self.emitDyn(expected, .{ .tag_discriminant_of = .{ .desc = desc, .name = try self.nameDesc(name) } });
+            try self.emitDyn(actual, .{ .tag_discriminant = .{ .base = value, .desc = try self.descOf(ty) } });
+            try self.assignIndex(expected, try self.tagIndex(ty, name));
         }
         const matches = try self.closedLocal(.bool);
         try self.emitLowLevel(matches, .num_is_eq, &.{ actual, expected });
@@ -8980,11 +11543,14 @@ pub const Builder = struct {
         const ty = try self.structuralType(raw_ty);
         if (!try self.closed(ty)) {
             const union_ty = self.program.store.get(ty).tag_union;
-            const payload_ty = for (self.program.store.tagSpan(union_ty.tags)) |tag| {
-                if (tag.name == name) break self.program.store.span(tag.payloads)[index];
+            const tags = self.program.store.tagSpan(union_ty.tags);
+            const variant = for (tags, 0..) |tag, position| {
+                if (tag.name == name) break position;
             } else invariant("a tag payload's tag is absent from its type");
+            const payloads = self.program.store.span(tags[variant].payloads);
+            const payload_ty = payloads[index];
             const local = try self.localOf(payload_ty, .view);
-            try self.emitDyn(local, .{ .tag_payload_addr = .{ .base = value, .desc = try self.descOf(ty), .payload_index = index } });
+            try self.readDynamicTagPayloadInto(local, value, try self.descOf(ty), variant, index, payloads.len == 1, payload_ty);
             return .{ .value = local, .ty = payload_ty };
         }
         const variant = try self.closedVariant(ty, name);
@@ -9043,11 +11609,28 @@ pub const Builder = struct {
         return local;
     }
 
-    /// `readTagPayload` into `target`.
+    /// `readTagPayload` into `target`. A union whose committed layout has no
+    /// storage holds only zero-sized payloads, so its payload is the
+    /// zero-sized value of the payload's type and reads nothing.
     pub fn readTagPayloadInto(self: *Builder, target: LocalId, value: LocalId, union_ty: TypeId, variant: usize, payloads: []const TypeId, index: usize) Allocator.Error!void {
+        const committed = self.program.result.layouts.getLayout(try self.program.layouts.layoutOf(union_ty));
+        if (committed.tag != .tag_union) {
+            if (self.store.getLocal(target).layout_idx != .zst) invariant("a storage-free union has a payload with storage");
+            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+            return;
+        }
         const payload_layout = try self.variantPayloadLayout(union_ty, variant);
         const whole = LIR.RefOp.tagPayloadStruct(value, @intCast(variant), @intCast(variant));
         if (payloads.len == 1) return try self.readSlotInto(target, whole, payloads[0], payload_layout);
+        if (payload_layout == .zst) {
+            // A variant whose payloads are all zero-sized commits a
+            // zero-sized payload struct, which has no stored fields to read:
+            // each payload is the zero-sized value of its type, as a field
+            // of a zero-sized record is (`readFieldInto`).
+            if (self.store.getLocal(target).layout_idx != .zst) invariant("a zero-sized variant payload has a payload with storage");
+            try self.emitLinear(.{ .assign_struct = .{ .target = target, .fields = LIR.LocalSpan.empty(), .next = undefined } });
+            return;
+        }
         const payload_struct = try self.closedLocal(payload_layout);
         try self.emitLinear(.{ .assign_ref = .{ .target = payload_struct, .op = whole, .next = undefined } });
         const field_layout = self.structFieldLayout(payload_layout, @intCast(index));
@@ -9093,8 +11676,12 @@ pub const Builder = struct {
                     const fn_ty = try self.dispatchCallable(resolution, callable_ty);
                     return try self.emitErasedCall(try self.localMethodValue(node, fn_ty), fn_ty, args, result_ty);
                 }
+                if (node.target.kind == .callable_binding) {
+                    const fn_ty = try self.dispatchCallable(resolution, callable_ty);
+                    return try self.emitErasedCall(try self.callableBindingMethodValue(node.target.kind.callable_binding, fn_ty), fn_ty, args, result_ty);
+                }
                 const callee = try self.methodTargetWorker(node.target);
-                const subst = table.site_substitutions[node.subst.start..][0..node.subst.len];
+                const subst = table.site_substitutions.items()[node.subst.start..][0..node.subst.len];
                 const call_fn = try self.dispatchCallable(resolution, callable_ty);
                 // Reached through a procedure alias, the target takes the
                 // instantiation the call's callable type gives it.
@@ -9104,15 +11691,16 @@ pub const Builder = struct {
                     .through_alias => invariant("alias-scope evidence accompanies only an alias instantiation"),
                 };
                 defer self.allocator.free(instance.hidden);
-                const all = try std.mem.concat(self.allocator, LocalId, &.{ args, instance.hidden });
+                const worker_id = try self.program.directCallTarget(callee, instance.bound);
+                const all = try self.callArgs(args, worker_id, instance.hidden);
                 defer self.allocator.free(all);
                 const target = try self.localOf(instance.ret, .frame);
-                try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(callee).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
+                try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = self.program.worker(worker_id).proc, .args = try self.store.addLocalSpan(all), .next = undefined } });
                 return try self.adaptValue(target, instance.ret, result_ty);
             },
             .evidence_dependent => |dependent| {
-                const fn_ty = (try self.scopeInterface(dependent.index)) orelse try self.convert(callable_ty);
-                return try self.emitErasedCall(try self.scopeDictionary(dependent.index), fn_ty, args, result_ty);
+                const fn_ty = try self.scopeInterface(dependent.index);
+                return try self.emitErasedCall(try self.materialize(try self.scopeDictionary(dependent.index)), fn_ty, args, result_ty);
             },
             .checked_error, .@"unreachable" => {
                 try self.emitDispatchCrash(if (resolution == .checked_error) .checked_error else .unreachable_value);
@@ -9123,7 +11711,7 @@ pub const Builder = struct {
         }
     }
 
-    pub fn loopTest(self: *Builder, body: CheckedExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId) Allocator.Error!void {
+    pub fn loopTest(self: *Builder, body: ExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId) Allocator.Error!void {
         const holes = try self.emitBoolSwitch(self.popValue());
         self.hole = holes.otherwise;
         try self.emitJump(exit, null);
@@ -9133,11 +11721,11 @@ pub const Builder = struct {
         try self.push(.{ .expr = body });
     }
 
-    /// Bind an irrefutable pattern (a parameter or a `decl`) to `value`.
-    /// Destructuring binds through the same tests a match uses; an
-    /// irrefutable pattern never takes their miss path.
-    pub fn bindIrrefutable(self: *Builder, pattern_id: CheckedPatternId, value: LocalId, ty: TypeId) Allocator.Error!void {
-        const miss = try self.newHole();
+    /// Bind a parameter's, `var`'s or loop's pattern to `value`.
+    /// Destructuring binds through the same tests a match uses; a value the
+    /// pattern does not cover fails as an unmatched value does.
+    pub fn bindPattern(self: *Builder, pattern_id: PatternId, value: LocalId, ty: TypeId) Allocator.Error!void {
+        const miss = try self.store.addCFStmt(try Match.ComptimeFailure.terminal(null, self.store), self.origin(.lowering_glue));
         try self.testPattern(pattern_id, value, ty, miss);
     }
 };

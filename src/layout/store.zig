@@ -17,6 +17,10 @@ const field_order = layout_shape.field_order;
 const digest_mod = @import("./digest.zig");
 
 const target = base.target;
+/// A strongly connected component of one layout graph commit.
+const LayoutComponentId = enum(u32) { _ };
+const LayoutComponentColumn = collections.OptionalIndexColumn(LayoutComponentId);
+const BoxNodeColumn = collections.OptionalIndexColumn(GraphNodeId);
 const Layout = layout_mod.Layout;
 const LayoutTag = layout_mod.LayoutTag;
 const Idx = layout_mod.Idx;
@@ -78,8 +82,7 @@ const GraphChildren = struct {
 /// that names it. A table that has already filled every position reports
 /// allocation failure rather than narrowing past the field.
 fn nextRowPosition(comptime Position: type, len: u64) std.mem.Allocator.Error!Position {
-    if (len > std.math.maxInt(Position)) return error.OutOfMemory;
-    return @intCast(len);
+    return std.math.cast(Position, len) orelse error.OutOfMemory;
 }
 
 /// Errors that can occur during layout computation
@@ -111,8 +114,13 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
 
     layouts: collections.SafeList(Layout),
-    /// The list layout each layout resolves to through boxes, or `Idx.none`.
-    resolved_list_layouts: std.ArrayList(Idx),
+    /// The list layout each layout resolves to through boxes, if any.
+    resolved_list_layouts: collections.SafeList(collections.OptionalId(Idx)),
+    /// Whether each layout lies on a cycle of the layout graph: a value of
+    /// it can hold, at some depth, another value of the same layout. Every
+    /// such cycle passes through a list or a box, and those are the layouts
+    /// whose teardown is queued (see `rc_helper.Plan`).
+    layouts_on_cycle: collections.SafeList(bool),
     tuple_elems: collections.SafeList(Idx),
     struct_fields: StructField.SafeMultiList,
     /// Each committed struct field's byte offset for both pointer widths,
@@ -139,16 +147,22 @@ pub const Store = struct {
     // Recursive layout graphs need a representation-complete key because their
     // ordinary layout keys necessarily contain provisional cycle indices.
     // These keys identify a node by its position in its reduced recursive
-    // group (see `RecursiveGraphAnalysis`), so exactly the nodes describing
-    // the same infinite runtime representation share a layout.
-    /// The recursive-graph key of every layout committed as part of a
-    /// recursive graph, in commit order. A key is recorded only together with
-    /// the layout its commit creates, so each layout has at most one key and
-    /// a key never names a layout that existed before its commit. Content
-    /// digests read these keys, so a viewed store carries them.
+    // group (see `RecursiveGraphAnalysis`), so nodes describing the same
+    // infinite logical graph share a layout. Graphs that differ only in
+    // their recursion boxes meet at `recursive_commit_layouts`.
+    /// The recursive-graph key of every node committed as part of a
+    /// recursive graph, with the layout it committed to, in commit order.
+    /// Keys identify logical graphs, not layouts: graphs that differ only in
+    /// whether a recursion box is explicit or inserted by the commit have
+    /// different keys and the same layout, so one layout can have several
+    /// keys. Only commits read them, so a viewed store has none.
     recursive_layout_keys: collections.SafeList(RecursiveLayoutKey),
     /// Position in `recursive_layout_keys` of each key, looked up by key.
     interned_recursive_graphs: RecursiveGraphIndex,
+    /// Every layout a commit with recursive nodes created, by content digest,
+    /// so a later such commit reuses the layout for the same representation
+    /// rather than building a second one (see `commitWorkingGraph`).
+    recursive_commit_layouts: std.AutoHashMapUnmanaged(digest_mod.Digest, Idx),
     // Every recursive group settled by a commit, so a graph committed later
     // that unrolls one (possibly against `committed` leaves) or ties a copy
     // whose references lead back into one resolves to that group's keys.
@@ -187,7 +201,8 @@ pub const Store = struct {
         var self = Self{
             .allocator = allocator,
             .layouts = .{},
-            .resolved_list_layouts = .empty,
+            .resolved_list_layouts = .{},
+            .layouts_on_cycle = .{},
             .tuple_elems = .{},
             .struct_fields = .{},
             .struct_field_offsets = .{},
@@ -200,6 +215,7 @@ pub const Store = struct {
             .scratch_intern_key = .empty,
             .recursive_layout_keys = .{},
             .interned_recursive_graphs = .empty,
+            .recursive_commit_layouts = .empty,
             .recursive_digests = recursive_digest.Settled.init(allocator, recursive_digest_domain),
             .target_usize = target_usize,
             .digest_cache = try digest_mod.DigestCache.create(allocator),
@@ -225,7 +241,7 @@ pub const Store = struct {
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = tag_union_data.items.items.len;
+            const expected_idx = tag_union_data.items().len;
             const idx = try tag_union_data.append(allocator, .{
                 .size = layout_mod.WidthValues(u32).both(1, 1),
                 .discriminant_offset = layout_mod.WidthValues(u32).both(0, 0),
@@ -244,92 +260,92 @@ pub const Store = struct {
         // Pre-populate primitive type layouts in order matching the Idx enum.
         // Changing the order of these can break things!
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.boolType());
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.str());
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.u8));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.i8));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.u16));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.i16));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.u32));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.i32));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.u64));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.i64));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.u128));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.int(.i128));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.frac(.f32));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.frac(.f64));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.frac(.dec));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.opaquePtr());
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.zst());
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
         inline for (std.enums.values(layout_mod.Vector)) |vector| {
-            const expected_idx = layouts.items.items.len;
+            const expected_idx = layouts.items().len;
             const idx = try layouts.append(allocator, Layout.vector(vector));
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
@@ -345,8 +361,10 @@ pub const Store = struct {
         try self.buildExistingLayoutInternKey(Layout.boolType());
         try self.rememberScratchInternKey(.bool);
         try self.resolved_list_layouts.ensureTotalCapacity(allocator, num_primitives);
+        try self.layouts_on_cycle.ensureTotalCapacity(allocator, num_primitives);
         for (0..num_primitives) |_| {
-            self.resolved_list_layouts.appendAssumeCapacity(.none);
+            _ = self.resolved_list_layouts.appendAssumeCapacity(.none);
+            _ = self.layouts_on_cycle.appendAssumeCapacity(false);
         }
         return self;
     }
@@ -368,6 +386,7 @@ pub const Store = struct {
 
     pub fn deinit(self: *Self) void {
         self.resolved_list_layouts.deinit(self.allocator);
+        self.layouts_on_cycle.deinit(self.allocator);
         self.layouts.deinit(self.allocator);
         self.tuple_elems.deinit(self.allocator);
         self.struct_fields.deinit(self.allocator);
@@ -382,6 +401,7 @@ pub const Store = struct {
         self.scratch_field_offsets.deinit(self.allocator);
         self.recursive_layout_keys.deinit(self.allocator);
         self.interned_recursive_graphs.deinit(self.allocator);
+        self.recursive_commit_layouts.deinit(self.allocator);
         self.recursive_digests.deinit();
         self.digest_cache.destroy(self.allocator);
         self.commit_scratch.promote(self.allocator).deinit();
@@ -561,11 +581,15 @@ pub const Store = struct {
     }
 
     pub fn reserveLayout(self: *Self, layout: Layout) std.mem.Allocator.Error!Idx {
-        // The top position is `Idx.none`, so it is never a layout's.
-        if (self.layouts.len() >= @backingInt(Idx.none)) return error.OutOfMemory;
+        // Every layout index must fit `Idx`.
+        const idx: Idx = @fromBackingInt(std.math.cast(@typeInfo(Idx).@"enum".tag_type, self.layouts.len()) orelse return error.OutOfMemory);
         const safe_list_idx = try self.layouts.append(self.allocator, layout);
-        const idx: Idx = @fromBackingInt(@intCast(@backingInt(safe_list_idx)));
-        try self.resolved_list_layouts.append(self.allocator, self.computeResolvedListLayoutIdx(idx) orelse .none);
+        std.debug.assert(@backingInt(safe_list_idx) == @backingInt(idx));
+        _ = try self.resolved_list_layouts.append(self.allocator, .of(self.computeResolvedListLayoutIdx(idx)));
+        // A layout reserved outside a graph commit names only finished
+        // layouts, so it closes no cycle. A graph commit marks the cycles
+        // among the layouts it reserved once they are finished.
+        _ = try self.layouts_on_cycle.append(self.allocator, false);
         return idx;
     }
 
@@ -579,9 +603,9 @@ pub const Store = struct {
         try self.buildStructInternKeyFromFields(sort_key, fields);
         if (self.lookupInternedScratchKey()) |existing| return existing;
 
-        const fields_start = self.struct_fields.items.len;
+        const fields_start = self.struct_fields.len();
         for (fields) |field| {
-            const expected_idx = self.struct_fields.items.len;
+            const expected_idx = self.struct_fields.len();
             const idx = try self.struct_fields.append(self.allocator, field);
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
@@ -590,7 +614,7 @@ pub const Store = struct {
         const contains_refcounted = self.computeStructContainsRefcounted(fields);
         const slots = self.computeStructOwnershipSlots(fields, contains_refcounted);
         const struct_idx = StructIdx{ .int_idx = try nextRowPosition(@FieldType(StructIdx, "int_idx"), self.struct_data.len()) };
-        const expected_idx = self.struct_data.items.items.len;
+        const expected_idx = self.struct_data.items().len;
         const struct_data_idx = try self.struct_data.append(self.allocator, .{
             .size = metrics.sizes,
             .fields = .{
@@ -636,7 +660,7 @@ pub const Store = struct {
         const contains_refcounted = self.computeTagUnionContainsRefcounted(variant_layouts);
         const tag_union_data_idx: u32 = try nextRowPosition(@FieldType(TagUnionIdx, "int_idx"), self.tag_union_data.len());
         {
-            const expected_idx = self.tag_union_data.items.items.len;
+            const expected_idx = self.tag_union_data.items().len;
             const idx = try self.tag_union_data.append(self.allocator, .{
                 .size = sizes,
                 .discriminant_offset = discriminant_offsets,
@@ -769,6 +793,26 @@ pub const Store = struct {
         return self.internStructShape(metrics, fields);
     }
 
+    /// Describe a capture's owned fields after a non-owning runtime prefix.
+    /// Static callable callbacks must skip the same prefix as their entrypoint.
+    pub fn putPrefixedCaptureLayout(self: *Self, capture: Idx, prefix_size: u32) std.mem.Allocator.Error!Idx {
+        if (prefix_size == 0) return capture;
+        var fields = std.ArrayList(StructField).empty;
+        defer fields.deinit(self.allocator);
+        var remaining = prefix_size;
+        while (remaining != 0) {
+            const width: u32 = if (remaining >= 16) 16 else 1;
+            try fields.append(self.allocator, .{
+                .index = @intCast(fields.items.len),
+                .layout = if (width == 16) .u128 else .u8,
+                .is_padding = true,
+            });
+            remaining -= width;
+        }
+        try fields.append(self.allocator, .{ .index = @intCast(fields.items.len), .layout = capture });
+        return self.putNominalStructFields(fields.items);
+    }
+
     /// Insert a tuple layout from concrete element layouts. The shared layout
     /// commit sorts by descending sort key, then original tuple index.
     pub fn putTuple(self: *Self, element_layouts: []const Layout) std.mem.Allocator.Error!Idx {
@@ -861,9 +905,9 @@ pub const Store = struct {
             return Layout.zst();
         }
 
-        const fields_start = self.struct_fields.items.len;
+        const fields_start = self.struct_fields.len();
         for (temp_fields.items) |field| {
-            const expected_idx = self.struct_fields.items.len;
+            const expected_idx = self.struct_fields.len();
             const idx = try self.struct_fields.append(self.allocator, field);
             std.debug.assert(@backingInt(idx) == expected_idx);
         }
@@ -872,7 +916,7 @@ pub const Store = struct {
         const contains_refcounted = self.computeStructContainsRefcounted(temp_fields.items);
         const slots = self.computeStructOwnershipSlots(temp_fields.items, contains_refcounted);
         const struct_idx = StructIdx{ .int_idx = try nextRowPosition(@FieldType(StructIdx, "int_idx"), self.struct_data.len()) };
-        const expected_idx = self.struct_data.items.items.len;
+        const expected_idx = self.struct_data.items().len;
         const struct_data_idx = try self.struct_data.append(self.allocator, .{
             .size = metrics.sizes,
             .fields = .{
@@ -913,7 +957,7 @@ pub const Store = struct {
         const contains_refcounted = self.computeTagUnionContainsRefcounted(variant_layouts);
         const tag_union_data_idx: u32 = try nextRowPosition(@FieldType(TagUnionIdx, "int_idx"), self.tag_union_data.len());
         {
-            const expected_idx = self.tag_union_data.items.items.len;
+            const expected_idx = self.tag_union_data.items().len;
             const idx = try self.tag_union_data.append(self.allocator, .{
                 .size = sizes,
                 .discriminant_offset = discriminant_offsets,
@@ -930,7 +974,7 @@ pub const Store = struct {
         return Layout.tagUnion(self.tagUnionVariantsSortKey(variant_layouts, discriminant_size), .{ .int_idx = @intCast(tag_union_data_idx) });
     }
 
-    /// One committed recursive layout and its recursive-graph key.
+    /// One recursive-graph key and the layout it committed to.
     pub const RecursiveLayoutKey = struct {
         key: RecursiveGraphAnalysis.RecursiveKey,
         layout: Idx,
@@ -973,22 +1017,22 @@ pub const Store = struct {
 
     /// The committed layout of a recursive-graph key, if any.
     fn recursiveGraphLayout(self: *const Self, key: RecursiveGraphAnalysis.RecursiveKey) ?Idx {
-        const entries = self.recursive_layout_keys.items.items;
+        const entries = self.recursive_layout_keys.items();
         const position = self.interned_recursive_graphs.getKeyAdapted(key, RecursiveKeyAdapter{ .entries = entries }) orelse return null;
         return entries[position].layout;
     }
 
-    /// Record the key of a layout this commit created.
+    /// Record the layout a new recursive-graph key committed to.
     fn recordRecursiveLayoutKey(self: *Self, key: RecursiveGraphAnalysis.RecursiveKey, layout_idx: Idx) std.mem.Allocator.Error!void {
         const position: u32 = @intCast(self.recursive_layout_keys.len());
-        try self.interned_recursive_graphs.ensureUnusedCapacityContext(self.allocator, 1, .{ .entries = self.recursive_layout_keys.items.items });
+        try self.interned_recursive_graphs.ensureUnusedCapacityContext(self.allocator, 1, .{ .entries = self.recursive_layout_keys.items() });
         _ = try self.recursive_layout_keys.append(self.allocator, .{ .key = key, .layout = layout_idx });
-        self.interned_recursive_graphs.putAssumeCapacityNoClobberContext(position, {}, .{ .entries = self.recursive_layout_keys.items.items });
+        self.interned_recursive_graphs.putAssumeCapacityNoClobberContext(position, {}, .{ .entries = self.recursive_layout_keys.items() });
     }
 
-    /// Every committed recursive layout with its key, in commit order.
+    /// Every recursive-graph key with its layout, in commit order.
     pub fn recursiveLayoutKeys(self: *const Self) []const RecursiveLayoutKey {
-        return self.recursive_layout_keys.items.items;
+        return self.recursive_layout_keys.items();
     }
     /// Digest domain of recursive layout keys.
     pub const recursive_digest_domain = "roc.layout.recursive-graph.v3";
@@ -1013,8 +1057,6 @@ pub const Store = struct {
 
         pub const RecursiveKey = graph_mod.Digest;
 
-        const no_node = std.math.maxInt(u32);
-
         /// Analyze `graph` with temporaries and results in `scratch`; the
         /// store's `settled` groups grow in their own allocator.
         fn init(
@@ -1028,17 +1070,17 @@ pub const Store = struct {
             const node_digests = try scratch.alloc(?RecursiveKey, node_count);
 
             // The reduction node of every node that is neither nominal nor
-            // committed.
-            const reduction_node = try scratch.alloc(u32, node_count);
+            // committed; absent for those.
+            const reduction_node = try scratch.alloc(collections.OptionalU32, node_count);
             var reduction = recursive_digest.Graph.init(scratch);
             for (graph.nodes.items, reduction_node) |node, *index| {
                 index.* = switch (node) {
-                    .nominal, .committed => no_node,
-                    .pending, .box, .list, .closure, .erased_callable, .struct_, .tag_union => try reduction.addNode(),
+                    .nominal, .committed => .none,
+                    .pending, .box, .list, .closure, .erased_callable, .struct_, .tag_union => .some(try reduction.addNode()),
                 };
             }
-            for (reduction_node, 0..) |index, i| {
-                if (index == no_node) continue;
+            for (reduction_node, 0..) |optional_index, i| {
+                const index = optional_index.get() orelse continue;
                 reduction.beginNode(index);
                 var hasher = TypeDigestHasher.init();
                 try encodeNode(graph, @intCast(i), ContentSink{
@@ -1051,8 +1093,8 @@ pub const Store = struct {
             }
             try reduction.resolve(settled, null);
 
-            for (reduction_node, keys) |index, *key| {
-                if (index == no_node) continue;
+            for (reduction_node, keys) |optional_index, *key| {
+                const index = optional_index.get() orelse continue;
                 switch (reduction.resolution(index)) {
                     .acyclic => {},
                     .folded, .cyclic => key.* = reduction.digest(index),
@@ -1063,7 +1105,7 @@ pub const Store = struct {
                     .canonical => null,
                     .local => |node_id| switch (graph.getNode(node_id)) {
                         .committed => |committed| graph.committedDigest(committed),
-                        .pending, .nominal, .box, .list, .closure, .erased_callable, .struct_, .tag_union => reduction.digest(reduction_node[@backingInt(node_id)]),
+                        .pending, .nominal, .box, .list, .closure, .erased_callable, .struct_, .tag_union => reduction.digest(reduction_node[@backingInt(node_id)].get().?),
                     },
                 };
             }
@@ -1136,7 +1178,7 @@ pub const Store = struct {
         const ContentSink = struct {
             graph: *const LayoutGraph,
             reduction: *recursive_digest.Graph,
-            reduction_node: []const u32,
+            reduction_node: []const collections.OptionalU32,
             hasher: *TypeDigestHasher,
 
             fn writeByte(self_sink: ContentSink, value: u8) Allocator.Error!void {
@@ -1154,7 +1196,7 @@ pub const Store = struct {
                     .local => |node_id| switch (self_sink.graph.getNode(node_id)) {
                         .committed => |committed| .{ .settled = self_sink.graph.committedDigest(committed) },
                         .nominal => unreachable, // children resolve through nominals before reaching the sink
-                        .pending, .box, .list, .closure, .erased_callable, .struct_, .tag_union => .{ .node = self_sink.reduction_node[@backingInt(node_id)] },
+                        .pending, .box, .list, .closure, .erased_callable, .struct_, .tag_union => .{ .node = self_sink.reduction_node[@backingInt(node_id)].get().? },
                     },
                 });
             }
@@ -1206,6 +1248,7 @@ pub const Store = struct {
         try working.fields.ensureTotalCapacity(scratch, graph.fields.items.len);
         try working.refs.ensureTotalCapacity(scratch, graph.refs.items.len);
         var pending_recursive = std.AutoHashMap(RecursiveGraphAnalysis.RecursiveKey, GraphRef).init(scratch);
+        var has_recursive_node = false;
 
         for (graph.nodes.items, 0..) |node, i| {
             switch (node) {
@@ -1229,63 +1272,19 @@ pub const Store = struct {
             const node_id = try working.reserveNode(scratch);
             const local: GraphRef = .{ .local = node_id };
             mapping[i] = local;
-            if (analysis.keys[i]) |key| try pending_recursive.put(key, local);
+            if (analysis.keys[i]) |key| {
+                try pending_recursive.put(key, local);
+                has_recursive_node = true;
+            }
         }
 
-        const initialized = try scratch.alloc(bool, working.nodes.items.len);
-        @memset(initialized, false);
-        var fields = std.ArrayList(graph_mod.Field).empty;
-        var refs = std.ArrayList(GraphRef).empty;
-
-        for (graph.nodes.items, 0..) |node, i| {
-            const working_node_id = switch (mapping[i]) {
-                .canonical => continue,
-                .local => |node_id| node_id,
-            };
-            const working_index = @backingInt(working_node_id);
-            if (initialized[working_index]) continue;
-            initialized[working_index] = true;
-
-            const translated_node: graph_mod.Node = switch (node) {
-                .committed => unreachable, // the mapping loop above sends committed nodes to canonical refs
-                .pending => base.invariant("layout.Store invariant violated: commitGraph received a reserved node that was never filled", .{}),
-                .nominal => |child| .{ .nominal = translateGraphRef(mapping, child) },
-                .box => |child| .{ .box = translateGraphRef(mapping, child) },
-                .list => |child| .{ .list = translateGraphRef(mapping, child) },
-                .closure => |child| .{ .closure = translateGraphRef(mapping, child) },
-                .erased_callable => .erased_callable,
-                .struct_ => |span| blk: {
-                    fields.clearRetainingCapacity();
-                    try fields.ensureTotalCapacity(scratch, span.len);
-                    for (graph.getFields(span)) |field| {
-                        fields.appendAssumeCapacity(.{
-                            .index = field.index,
-                            .child = translateGraphRef(mapping, field.child),
-                            .is_padding = field.is_padding,
-                        });
-                    }
-                    var translated = try working.appendFields(scratch, fields.items);
-                    if (span.order == .declared) translated = working.declaredOrder(translated);
-                    break :blk .{ .struct_ = translated };
-                },
-                .tag_union => |span| blk: {
-                    refs.clearRetainingCapacity();
-                    try refs.ensureTotalCapacity(scratch, span.len);
-                    for (graph.getRefs(span)) |child| {
-                        refs.appendAssumeCapacity(translateGraphRef(mapping, child));
-                    }
-                    break :blk .{ .tag_union = try working.appendRefs(scratch, refs.items) };
-                },
-            };
-            working.setNode(working_node_id, translated_node);
-        }
+        try translateGraphNodes(scratch, graph, mapping, &working);
 
         const value_layouts = try self.allocator.alloc(Idx, node_count);
         errdefer self.allocator.free(value_layouts);
 
-        const layouts_before_commit = self.layouts.len();
         const working_layouts: []const Idx = if (working.nodes.items.len != 0)
-            try self.commitGraphUncached(scratch, &working)
+            try self.commitWorkingGraph(scratch, &working, has_recursive_node)
         else
             &.{};
 
@@ -1301,9 +1300,6 @@ pub const Store = struct {
             if (self.recursiveGraphLayout(key)) |existing| {
                 std.debug.assert(existing == value_layouts[i]);
             } else {
-                // A new key names a layout this commit created, so no
-                // digest taken before this commit depends on it.
-                std.debug.assert(@backingInt(value_layouts[i]) >= layouts_before_commit);
                 try self.recordRecursiveLayoutKey(key, value_layouts[i]);
             }
         }
@@ -1317,6 +1313,195 @@ pub const Store = struct {
             .value_layouts = value_layouts,
             .digests = try self.allocator.dupe(?graph_mod.Digest, analysis.digests),
         };
+    }
+
+    /// Fill every reserved node of `destination` from the `source` nodes
+    /// `mapping` sends to it, with children translated through `mapping`. Several
+    /// source nodes may map to one target node; the first fills it. Callers
+    /// map `committed` source nodes to canonical refs.
+    fn translateGraphNodes(
+        scratch: Allocator,
+        source: *const LayoutGraph,
+        mapping: []const GraphRef,
+        destination: *LayoutGraph,
+    ) Allocator.Error!void {
+        const initialized = try scratch.alloc(bool, destination.nodes.items.len);
+        @memset(initialized, false);
+        var fields = std.ArrayList(graph_mod.Field).empty;
+        var refs = std.ArrayList(GraphRef).empty;
+
+        for (source.nodes.items, 0..) |node, i| {
+            const destination_node_id = switch (mapping[i]) {
+                .canonical => continue,
+                .local => |node_id| node_id,
+            };
+            const destination_index = @backingInt(destination_node_id);
+            if (initialized[destination_index]) continue;
+            initialized[destination_index] = true;
+
+            const translated_node: graph_mod.Node = switch (node) {
+                .committed => unreachable, // callers map committed nodes to canonical refs
+                .pending => base.invariant("layout.Store invariant violated: commitGraph received a reserved node that was never filled", .{}),
+                .nominal => |child| .{ .nominal = translateGraphRef(mapping, child) },
+                .box => |child| .{ .box = translateGraphRef(mapping, child) },
+                .list => |child| .{ .list = translateGraphRef(mapping, child) },
+                .closure => |child| .{ .closure = translateGraphRef(mapping, child) },
+                .erased_callable => .erased_callable,
+                .struct_ => |span| blk: {
+                    fields.clearRetainingCapacity();
+                    try fields.ensureTotalCapacity(scratch, span.len);
+                    for (source.getFields(span)) |field| {
+                        fields.appendAssumeCapacity(.{
+                            .index = field.index,
+                            .child = translateGraphRef(mapping, field.child),
+                            .is_padding = field.is_padding,
+                        });
+                    }
+                    var translated = try destination.appendFields(scratch, fields.items);
+                    if (span.order == .declared) translated = destination.declaredOrder(translated);
+                    break :blk .{ .struct_ = translated };
+                },
+                .tag_union => |span| blk: {
+                    refs.clearRetainingCapacity();
+                    try refs.ensureTotalCapacity(scratch, span.len);
+                    for (source.getRefs(span)) |child| {
+                        refs.appendAssumeCapacity(translateGraphRef(mapping, child));
+                    }
+                    break :blk .{ .tag_union = try destination.appendRefs(scratch, refs.items) };
+                },
+            };
+            destination.setNode(destination_node_id, translated_node);
+        }
+    }
+
+    /// The explicit `.box` node over `ref`'s target, seen through nominal
+    /// wrappers, if the commit's graph has one.
+    fn explicitBoxNode(
+        graph: *const LayoutGraph,
+        box_node_of_target: BoxNodeColumn.View,
+        ref: GraphRef,
+    ) ?GraphNodeId {
+        return switch (RecursiveGraphAnalysis.resolveNominalRef(graph, ref)) {
+            .canonical => null,
+            .local => |target_id| box_node_of_target.get(@backingInt(target_id)),
+        };
+    }
+
+    /// Commit a working graph, returning each node's value layout.
+    ///
+    /// Distinct logical graphs can describe one layout: a graph whose
+    /// recursion box is explicit and one whose box the commit inserts have
+    /// different recursive-graph keys and the same runtime representation.
+    /// Structural interning gives such acyclic layouts one index, but a
+    /// cyclic layout is built in raw slots of its own, so a commit with
+    /// recursive nodes checks the content digest of every layout it created
+    /// against those of earlier recursive commits and against each other.
+    /// A node whose layout duplicates another is redirected to that layout
+    /// (or to the node that made it) and the graph is committed again
+    /// without the duplicates, so every representation keeps one layout
+    /// index, which is what lets equal content digests stand for equal
+    /// layouts. The layouts of the first attempt that the second does not
+    /// reuse stay in the store unreferenced. The recursion boxes a commit
+    /// inserts are not nodes, so the redirect cannot reach them; a commit
+    /// instead gives a recursive slot an explicit `.box` node over the same
+    /// target when the graph has one (`explicitBoxNode`).
+    fn commitWorkingGraph(
+        self: *Self,
+        scratch: Allocator,
+        working: *const LayoutGraph,
+        has_recursive_node: bool,
+    ) Allocator.Error![]const Idx {
+        const layouts_before = self.layouts.len();
+        const first = try self.commitGraphUncached(scratch, working);
+        if (!has_recursive_node) return first;
+
+        const node_count = working.nodes.items.len;
+        const redirect = try scratch.alloc(?GraphRef, node_count);
+        @memset(redirect, null);
+        var has_duplicate = false;
+        var created = std.AutoHashMap(digest_mod.Digest, u32).init(scratch);
+        for (first, 0..) |layout_idx, i| {
+            if (@backingInt(layout_idx) < layouts_before) continue;
+            const digest = try self.contentDigest(layout_idx);
+            if (self.recursive_commit_layouts.get(digest)) |existing| {
+                redirect[i] = .{ .canonical = existing };
+                has_duplicate = true;
+                continue;
+            }
+            const entry = try created.getOrPut(digest);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = @intCast(i);
+            } else if (first[entry.value_ptr.*] != layout_idx) {
+                redirect[i] = .{ .local = @fromBackingInt(entry.value_ptr.*) };
+                has_duplicate = true;
+            }
+        }
+
+        const committed = if (!has_duplicate) first else blk: {
+            // A redirect target is a layout an earlier commit created or
+            // the first node with its digest, which is never redirected.
+            const mapping = try scratch.alloc(GraphRef, node_count);
+            var deduplicated = LayoutGraph{};
+            for (redirect, mapping) |redirected, *mapped| {
+                if (redirected == null) mapped.* = .{ .local = try deduplicated.reserveNode(scratch) };
+            }
+            for (redirect, mapping) |redirected, *mapped| {
+                mapped.* = translateGraphRef(mapping, redirected orelse continue);
+            }
+            try translateGraphNodes(scratch, working, mapping, &deduplicated);
+            const second = try self.commitGraphUncached(scratch, &deduplicated);
+            const layouts = try scratch.alloc(Idx, node_count);
+            for (mapping, layouts) |mapped, *layout_idx| layout_idx.* = switch (mapped) {
+                .canonical => |canonical| canonical,
+                .local => |node_id| second[@backingInt(node_id)],
+            };
+            break :blk layouts;
+        };
+
+        for (committed) |layout_idx| {
+            if (@backingInt(layout_idx) < layouts_before) continue;
+            const entry = try self.recursive_commit_layouts.getOrPut(self.allocator, try self.contentDigest(layout_idx));
+            if (entry.found_existing) {
+                std.debug.assert(entry.value_ptr.* == layout_idx);
+            } else {
+                entry.value_ptr.* = layout_idx;
+            }
+        }
+        if (std.debug.runtime_safety) try self.assertOneLayoutPerDigest(scratch, layouts_before, committed);
+        return committed;
+    }
+
+    /// Debug-only check that no two layouts a recursive commit created and
+    /// its committed layouts reach have the same content, including the
+    /// recursion boxes the commit inserted, which are not graph nodes.
+    fn assertOneLayoutPerDigest(
+        self: *Self,
+        scratch: Allocator,
+        layouts_before: u64,
+        committed: []const Idx,
+    ) Allocator.Error!void {
+        var by_digest = std.AutoHashMap(digest_mod.Digest, Idx).init(scratch);
+        var visited = std.AutoHashMap(Idx, void).init(scratch);
+        var stack: std.ArrayList(Idx) = .empty;
+        for (committed) |root| {
+            if (@backingInt(root) < layouts_before) continue;
+            try stack.append(scratch, root);
+            while (stack.pop()) |layout_idx| {
+                if ((try visited.getOrPut(layout_idx)).found_existing) continue;
+                const entry = try by_digest.getOrPut(try self.contentDigest(layout_idx));
+                if (entry.found_existing) {
+                    base.invariant(
+                        "layout.Store invariant violated: a recursive commit gave one runtime representation layouts {d} and {d}",
+                        .{ @backingInt(entry.value_ptr.*), @backingInt(layout_idx) },
+                    );
+                }
+                entry.value_ptr.* = layout_idx;
+                var children = digest_mod.Digests.Children.init(self, layout_idx);
+                while (children.next()) |child| {
+                    if (@backingInt(child) >= layouts_before) try stack.append(scratch, child);
+                }
+            }
+        }
     }
 
     /// Commit a graph of uncommitted nodes, returning each node's value
@@ -1334,17 +1519,18 @@ pub const Store = struct {
         const value_layouts = try scratch.alloc(Idx, node_count);
         const resolved = try scratch.alloc(bool, node_count);
         const recursive_nodes = try scratch.alloc(bool, node_count);
-        const component_ids = try scratch.alloc(u32, node_count);
+        var component_ids = try LayoutComponentColumn.initFilled(scratch, node_count);
         const reaches_cycle = try scratch.alloc(bool, node_count);
         @memset(resolved, false);
         @memset(recursive_nodes, false);
-        @memset(component_ids, std.math.maxInt(u32));
         @memset(reaches_cycle, false);
 
-        const visit_index = try scratch.alloc(i32, graph.nodes.items.len);
-        const lowlink = try scratch.alloc(i32, graph.nodes.items.len);
+        // Visit indices are issued from one, so zero marks an unvisited node.
+        const unvisited: u32 = 0;
+        const visit_index = try scratch.alloc(u32, graph.nodes.items.len);
+        const lowlink = try scratch.alloc(u32, graph.nodes.items.len);
         const on_stack = try scratch.alloc(bool, graph.nodes.items.len);
-        @memset(visit_index, -1);
+        @memset(visit_index, unvisited);
         @memset(lowlink, 0);
         @memset(on_stack, false);
 
@@ -1354,14 +1540,14 @@ pub const Store = struct {
             allocator: std.mem.Allocator,
             graph: *const LayoutGraph,
             edges: Edges,
-            visit_index: []i32,
-            lowlink: []i32,
+            visit_index: []u32,
+            lowlink: []u32,
             on_stack: []bool,
             stack: *std.ArrayList(GraphNodeId),
             recursive_nodes: []bool,
-            component_ids: []u32,
+            component_ids: *LayoutComponentColumn,
             reaches_cycle: []bool,
-            next_index: i32 = 0,
+            next_index: u32 = 1,
             next_component_id: u32 = 0,
 
             /// Which references the walk follows. `size` edges are the ones
@@ -1395,7 +1581,7 @@ pub const Store = struct {
                 for (component) |member| {
                     const index = @backingInt(member);
                     self_finder.recursive_nodes[index] = true;
-                    self_finder.component_ids[index] = component_id;
+                    self_finder.component_ids.set(index, @fromBackingInt(component_id));
                 }
 
                 var has_boxable_slot_edge = false;
@@ -1406,7 +1592,7 @@ pub const Store = struct {
                                 switch (field.child) {
                                     .canonical => {},
                                     .local => |child_id| {
-                                        if (self_finder.component_ids[@backingInt(child_id)] == component_id) {
+                                        if (self_finder.component_ids.get(@backingInt(child_id)) == @as(LayoutComponentId, @fromBackingInt(component_id))) {
                                             has_boxable_slot_edge = true;
                                             break;
                                         }
@@ -1419,7 +1605,7 @@ pub const Store = struct {
                                 switch (child) {
                                     .canonical => {},
                                     .local => |child_id| {
-                                        if (self_finder.component_ids[@backingInt(child_id)] != component_id) continue;
+                                        if (self_finder.component_ids.get(@backingInt(child_id)) != @as(LayoutComponentId, @fromBackingInt(component_id))) continue;
                                         switch (self_finder.graph.getNode(child_id)) {
                                             .struct_ => {},
                                             .pending, .committed, .nominal, .box, .list, .closure, .erased_callable, .tag_union => {
@@ -1496,7 +1682,7 @@ pub const Store = struct {
                         const child_id = walk_children.items[frame.next];
                         frame.next += 1;
                         const child_index = @backingInt(child_id);
-                        if (self_finder.visit_index[child_index] == -1) {
+                        if (self_finder.visit_index[child_index] == unvisited) {
                             try self_finder.enterWalkNode(child_id, &frames, &walk_children);
                         } else if (self_finder.on_stack[child_index]) {
                             self_finder.lowlink[frame_index] = @min(self_finder.lowlink[frame_index], self_finder.visit_index[child_index]);
@@ -1600,12 +1786,12 @@ pub const Store = struct {
             .on_stack = on_stack,
             .stack = &tarjan_stack,
             .recursive_nodes = recursive_nodes,
-            .component_ids = component_ids,
+            .component_ids = &component_ids,
             .reaches_cycle = reaches_cycle,
         };
 
         for (graph.nodes.items, 0..) |_, i| {
-            if (visit_index[i] == -1) {
+            if (visit_index[i] == unvisited) {
                 try cycle_finder.strongConnect(@fromBackingInt(@intCast(i)));
             }
         }
@@ -1614,12 +1800,12 @@ pub const Store = struct {
         for (reaches_cycle) |reaches| has_cycle = has_cycle or reaches;
         if (has_cycle) {
             // Size cycles are cycles, so only a graph with a cycle can have them.
-            @memset(visit_index, -1);
+            @memset(visit_index, unvisited);
             @memset(lowlink, 0);
             cycle_finder.edges = .size;
-            cycle_finder.next_index = 0;
+            cycle_finder.next_index = 1;
             for (graph.nodes.items, 0..) |_, i| {
-                if (visit_index[i] == -1) {
+                if (visit_index[i] == unvisited) {
                     try cycle_finder.strongConnect(@fromBackingInt(@intCast(i)));
                 }
             }
@@ -1630,6 +1816,11 @@ pub const Store = struct {
         @memset(finalize_state, .unseen);
         const raw_used = try scratch.alloc(bool, node_count);
         @memset(raw_used, false);
+        // The first explicit `.box` node over each non-nominal node, filled
+        // while raw slots are reserved. A recursive slot edge to a node with
+        // one reads that box node rather than minting a box of its own, so
+        // `box(target)` has one layout in the commit.
+        var box_node_of_target = try BoxNodeColumn.initFilled(scratch, node_count);
 
         const Finalizer = struct {
             store: *Self,
@@ -1640,7 +1831,8 @@ pub const Store = struct {
             finalize_state: []FinalizeState,
             raw_used: []bool,
             recursive_nodes: []bool,
-            component_ids: []u32,
+            component_ids: LayoutComponentColumn.View,
+            box_node_of_target: BoxNodeColumn.View,
 
             /// The layout of child `ref`, or the node that must be finalized
             /// first to produce it.
@@ -1692,7 +1884,7 @@ pub const Store = struct {
                 if (!self_finalizer.recursive_nodes[parent_index] or !self_finalizer.recursive_nodes[child_index]) {
                     return false;
                 }
-                if (self_finalizer.component_ids[parent_index] != self_finalizer.component_ids[child_index]) {
+                if (self_finalizer.component_ids.get(parent_index) != self_finalizer.component_ids.get(child_index)) {
                     return false;
                 }
 
@@ -1719,8 +1911,14 @@ pub const Store = struct {
                     switch (self_finalizer.graph.getNode(child_id)) {
                         .nominal => |child| current = child,
                         .pending, .committed, .box, .list, .closure, .erased_callable, .struct_, .tag_union => {
-                            self_finalizer.raw_used[@backingInt(child_id)] = true;
-                            return self_finalizer.raw_layouts[@backingInt(child_id)];
+                            // A finished node's raw slot is used only if a
+                            // reference read it while the node was unfinished;
+                            // later references take its value layout, so the
+                            // node keeps exactly one layout.
+                            const index = @backingInt(child_id);
+                            if (self_finalizer.finalize_state[index] == .done) return self_finalizer.value_layouts[index];
+                            self_finalizer.raw_used[index] = true;
+                            return self_finalizer.raw_layouts[index];
                         },
                     }
                 }
@@ -1778,6 +1976,7 @@ pub const Store = struct {
                             while (frame.children.items.len < graph_fields.len) {
                                 const field = graph_fields[frame.children.items.len];
                                 if (!self_finalizer.shouldBoxRecursiveSlotEdge(node_id, field.child)) break :blk field.child;
+                                if (explicitBoxNode(self_finalizer.graph, self_finalizer.box_node_of_target, field.child)) |box_node| break :blk .{ .local = box_node };
                                 try frame.children.append(allocator, try self_finalizer.recursiveSlotLayout(field.child));
                             }
                             break :blk null;
@@ -1787,6 +1986,7 @@ pub const Store = struct {
                             while (frame.children.items.len < graph_refs.len) {
                                 const variant_ref = graph_refs[frame.children.items.len];
                                 if (!self_finalizer.shouldBoxRecursiveSlotEdge(node_id, variant_ref)) break :blk variant_ref;
+                                if (explicitBoxNode(self_finalizer.graph, self_finalizer.box_node_of_target, variant_ref)) |box_node| break :blk .{ .local = box_node };
                                 try frame.children.append(allocator, try self_finalizer.recursiveSlotLayout(variant_ref));
                             }
                             break :blk null;
@@ -1804,13 +2004,24 @@ pub const Store = struct {
                     }
 
                     const children = frame.children.items;
+                    const index = @backingInt(node_id);
                     const value_layout = switch (node) {
                         .pending, .committed => unreachable, // commitGraph builds this working graph with committed leaves as canonical refs and every reserved node filled
                         .nominal => children[0],
-                        .box => if (self_finalizer.store.isZeroSized(self_finalizer.store.getLayout(children[0])))
-                            try self_finalizer.store.insertLayout(Layout.boxOfZst())
-                        else
-                            try self_finalizer.store.insertBox(children[0]),
+                        .box => blk_box: {
+                            const box_layout = if (self_finalizer.store.isZeroSized(self_finalizer.store.getLayout(children[0])))
+                                Layout.boxOfZst()
+                            else
+                                Layout.box(children[0]);
+                            // A box read before it finished keeps its raw slot,
+                            // so it fills that slot rather than interning a
+                            // second layout of the same content.
+                            if (self_finalizer.raw_used[index]) {
+                                self_finalizer.store.setCommitLayout(self_finalizer.raw_layouts[index], box_layout);
+                                break :blk_box self_finalizer.raw_layouts[index];
+                            }
+                            break :blk_box try self_finalizer.store.insertLayout(box_layout);
+                        },
                         .list => if (self_finalizer.store.isZeroSized(self_finalizer.store.getLayout(children[0])))
                             try self_finalizer.store.insertLayout(Layout.listOfZst())
                         else
@@ -1835,8 +2046,7 @@ pub const Store = struct {
                         .tag_union => try self_finalizer.store.putTagUnion(children),
                     };
 
-                    const index = @backingInt(node_id);
-                    if (self_finalizer.raw_used[index]) {
+                    if (self_finalizer.raw_used[index] and value_layout != self_finalizer.raw_layouts[index]) {
                         self_finalizer.store.setCommitLayout(
                             self_finalizer.raw_layouts[index],
                             self_finalizer.store.getLayout(value_layout),
@@ -1863,7 +2073,8 @@ pub const Store = struct {
             .finalize_state = finalize_state,
             .raw_used = raw_used,
             .recursive_nodes = recursive_nodes,
-            .component_ids = component_ids,
+            .component_ids = component_ids.view(),
+            .box_node_of_target = box_node_of_target.view(),
         };
 
         // A node that reaches no cycle reads no raw slot, and neither does
@@ -1881,6 +2092,18 @@ pub const Store = struct {
         const layouts_start = self.layouts.len();
         for (graph.nodes.items, reaches_cycle, 0..) |node, reaches, i| {
             if (!reaches) continue;
+            // A box over a node on a cycle reaches that cycle itself, so this
+            // loop sees every box a recursive slot edge can read.
+            switch (node) {
+                .box => |child| switch (RecursiveGraphAnalysis.resolveNominalRef(graph, child)) {
+                    .canonical => {},
+                    .local => |target_id| {
+                        const target_index = @backingInt(target_id);
+                        if (!box_node_of_target.isPresent(target_index)) box_node_of_target.set(target_index, @fromBackingInt(@intCast(i)));
+                    },
+                },
+                .pending, .committed, .nominal, .list, .closure, .erased_callable, .struct_, .tag_union => {},
+            }
             raw_layouts[i] = try self.reserveLayout(switch (node) {
                 .pending, .committed => unreachable, // commitGraph builds this working graph with committed leaves as canonical refs and every reserved node filled
                 .nominal, .struct_, .tag_union => Layout.zst(),
@@ -1900,7 +2123,8 @@ pub const Store = struct {
             value_layouts: []Idx,
             resolved: []bool,
             recursive_nodes: []bool,
-            component_ids: []u32,
+            component_ids: LayoutComponentColumn.View,
+            box_node_of_target: BoxNodeColumn.View,
 
             fn valueIdx(self_resolver: *@This(), ref: GraphRef) Idx {
                 return switch (ref) {
@@ -1973,7 +2197,7 @@ pub const Store = struct {
                 if (!self_resolver.recursive_nodes[parent_index] or !self_resolver.recursive_nodes[child_index]) {
                     return false;
                 }
-                if (self_resolver.component_ids[parent_index] != self_resolver.component_ids[child_index]) {
+                if (self_resolver.component_ids.get(parent_index) != self_resolver.component_ids.get(child_index)) {
                     return false;
                 }
 
@@ -1994,10 +2218,15 @@ pub const Store = struct {
                 return self_resolver.pointerTargetLayout(child_ref);
             }
 
+            /// The target's explicit box node, whose raw slot is ready from
+            /// the start, or else a box minted over the target's raw slot.
             fn recursiveSlotLayout(
                 self_resolver: *@This(),
                 child_ref: GraphRef,
             ) std.mem.Allocator.Error!Idx {
+                if (explicitBoxNode(self_resolver.graph, self_resolver.box_node_of_target, child_ref)) |box_node| {
+                    return self_resolver.raw_layouts[@backingInt(box_node)];
+                }
                 return try self_resolver.store.insertBox(self_resolver.recursiveSlotTargetLayout(child_ref));
             }
 
@@ -2113,7 +2342,8 @@ pub const Store = struct {
             .value_layouts = value_layouts,
             .resolved = resolved,
             .recursive_nodes = recursive_nodes,
-            .component_ids = component_ids,
+            .component_ids = component_ids.view(),
+            .box_node_of_target = box_node_of_target.view(),
         };
 
         // A node resolves once the children it waits on have, so each node is
@@ -2184,10 +2414,90 @@ pub const Store = struct {
         const layouts_end: usize = @intCast(self.layouts.len());
         for (@as(usize, @intCast(layouts_start))..layouts_end) |i| {
             const idx: Idx = @fromBackingInt(@intCast(i));
-            self.resolved_list_layouts.items[i] = self.computeResolvedListLayoutIdx(idx) orelse .none;
+            self.resolved_list_layouts.items()[i] = .of(self.computeResolvedListLayoutIdx(idx));
         }
+        try self.markLayoutCycles(scratch, @intCast(layouts_start));
 
         return value_layouts;
+    }
+
+    /// Mark every layout from `first` on that lies on a cycle of the layout
+    /// graph. Only those layouts are walked: an earlier layout was finished
+    /// before any of them existed, so it reaches none of them and lies on no
+    /// cycle with them.
+    fn markLayoutCycles(self: *Self, scratch: Allocator, first: usize) Allocator.Error!void {
+        const count = @as(usize, @intCast(self.layouts.len())) - first;
+        if (count == 0) return;
+        // Visit indices are issued from one, so zero marks an unvisited node.
+        const unvisited: u32 = 0;
+        const visit_index = try scratch.alloc(u32, count);
+        const lowlink = try scratch.alloc(u32, count);
+        const on_stack = try scratch.alloc(bool, count);
+        const names_itself = try scratch.alloc(bool, count);
+        @memset(visit_index, unvisited);
+        @memset(on_stack, false);
+        @memset(names_itself, false);
+
+        const Visit = struct { node: u32, children: digest_mod.Digests.Children };
+        var visits = std.ArrayList(Visit).empty;
+        var component_stack = std.ArrayList(u32).empty;
+        var next_index: u32 = 1;
+        const on_cycle = self.layouts_on_cycle.items();
+
+        for (0..count) |root| {
+            if (visit_index[root] != unvisited) continue;
+            try visits.append(scratch, .{ .node = @intCast(root), .children = undefined });
+            var entering = true;
+            while (visits.items.len != 0) {
+                const visit = &visits.items[visits.items.len - 1];
+                const node = visit.node;
+                if (entering) {
+                    visit.children = digest_mod.Digests.Children.init(self, @fromBackingInt(@intCast(first + node)));
+                    visit_index[node] = next_index;
+                    lowlink[node] = next_index;
+                    next_index += 1;
+                    on_stack[node] = true;
+                    try component_stack.append(scratch, node);
+                    entering = false;
+                }
+                if (visit.children.next()) |child_idx| {
+                    const child_raw: usize = @intCast(@backingInt(child_idx));
+                    if (child_raw < first) continue;
+                    const child: u32 = @intCast(child_raw - first);
+                    if (child == node) names_itself[node] = true;
+                    if (visit_index[child] == unvisited) {
+                        try visits.append(scratch, .{ .node = child, .children = undefined });
+                        entering = true;
+                    } else if (on_stack[child]) {
+                        lowlink[node] = @min(lowlink[node], visit_index[child]);
+                    }
+                    continue;
+                }
+                _ = visits.pop();
+                if (visits.items.len != 0) {
+                    const parent = visits.items[visits.items.len - 1].node;
+                    lowlink[parent] = @min(lowlink[parent], lowlink[node]);
+                }
+                if (lowlink[node] != visit_index[node]) continue;
+                // `node` roots a strongly connected component: everything
+                // above it on the component stack, and itself.
+                var component_start = component_stack.items.len - 1;
+                while (component_stack.items[component_start] != node) component_start -= 1;
+                const component = component_stack.items[component_start..];
+                const cyclic = component.len > 1 or names_itself[node];
+                for (component) |member| {
+                    on_stack[member] = false;
+                    on_cycle[first + member] = cyclic;
+                }
+                component_stack.shrinkRetainingCapacity(component_start);
+            }
+        }
+    }
+
+    /// Whether a value of this layout can hold, at some depth, another value
+    /// of the same layout.
+    pub fn layoutOnCycle(self: *const Self, idx: Idx) bool {
+        return self.layouts_on_cycle.items()[@backingInt(idx)];
     }
 
     /// Create a struct layout representing the sequential layout of closure captures.
@@ -2439,7 +2749,7 @@ pub const Store = struct {
 
         const order_start: usize = @intCast(self.struct_field_original_order.len());
         for (0..fields.len) |position| _ = try self.struct_field_original_order.append(self.allocator, @intCast(position));
-        const order = self.struct_field_original_order.items.items[order_start..];
+        const order = self.struct_field_original_order.items()[order_start..];
         std.mem.sort(u32, order, fields, struct {
             fn lessThan(sorted_fields: []const StructField, a: u32, b: u32) bool {
                 return sorted_fields[a].index < sorted_fields[b].index;
@@ -2467,7 +2777,7 @@ pub const Store = struct {
         const fields = self.getStructData(struct_idx).getFields();
         std.debug.assert(field_index_in_sorted_fields < fields.count);
         const absolute_index: u32 = @backingInt(fields.start) + field_index_in_sorted_fields;
-        return self.struct_field_offsets.items.items[absolute_index].get(target_usize);
+        return self.struct_field_offsets.items()[absolute_index].get(target_usize);
     }
 
     pub fn getStructFieldOffset(self: *const Self, struct_idx: StructIdx, field_index_in_sorted_fields: u32) u32 {
@@ -2505,7 +2815,7 @@ pub const Store = struct {
         // binary search.
         const fields = self.getStructData(struct_idx).getFields();
         const start: usize = @backingInt(fields.start);
-        const order = self.struct_field_original_order.items.items[start .. start + fields.count];
+        const order = self.struct_field_original_order.items()[start .. start + fields.count];
         var low: usize = 0;
         var high: usize = order.len;
         while (low < high) {
@@ -2946,7 +3256,7 @@ pub const Store = struct {
         const ptr = self.layouts.get(@fromBackingInt(@intCast(@backingInt(idx))));
         ptr.* = layout;
         self.digest_cache.invalidateLayout(idx);
-        self.resolved_list_layouts.items[@backingInt(idx)] = self.computeResolvedListLayoutIdx(idx) orelse .none;
+        self.resolved_list_layouts.items()[@backingInt(idx)] = .of(self.computeResolvedListLayoutIdx(idx));
     }
 
     /// Overwrite a layout that the running graph commit reserved. The commit
@@ -2975,8 +3285,7 @@ pub const Store = struct {
     }
 
     pub fn resolvedListLayoutIdx(self: *const Self, layout_idx: Idx) ?Idx {
-        const resolved = self.resolved_list_layouts.items[@backingInt(layout_idx)];
-        return if (resolved == Idx.none) null else resolved;
+        return self.resolved_list_layouts.items()[@backingInt(layout_idx)].get();
     }
 };
 
@@ -3992,6 +4301,44 @@ test "commitGraph resolves recursive Box back-edges to the union layout itself (
     }
 }
 
+/// Commits `T := [Nil, Cons({ t : T, bt : Box(T) })]` and returns the layouts
+/// of the `t` and `bt` fields, with the explicit box node reserved first when
+/// `box_first`, so the finalizer reaches it before its target.
+fn commitRecursionBoxBesideExplicitBox(store: *Store, box_first: bool) Allocator.Error![2]Idx {
+    const allocator = std.testing.allocator;
+    var graph = LayoutGraph{};
+    defer graph.deinit(allocator);
+    var box_node: GraphNodeId = undefined;
+    if (box_first) box_node = try graph.reserveNode(allocator);
+    const union_node = try graph.reserveNode(allocator);
+    const cons_node = try graph.reserveNode(allocator);
+    if (!box_first) box_node = try graph.reserveNode(allocator);
+    graph.setNode(box_node, .{ .box = .{ .local = union_node } });
+    graph.setNode(cons_node, .{ .struct_ = try graph.appendFields(allocator, &[_]graph_mod.Field{
+        .{ .index = 0, .child = .{ .local = union_node } },
+        .{ .index = 1, .child = .{ .local = box_node } },
+    }) });
+    graph.setNode(union_node, .{ .tag_union = try graph.appendRefs(allocator, &[_]GraphRef{ .{ .canonical = .zst }, .{ .local = cons_node } }) });
+    var commit = try store.commitGraph(&graph, .{ .local = if (box_first) box_node else union_node });
+    defer commit.deinit(allocator);
+    const cons_struct = store.getLayout(commit.value_layouts[@backingInt(cons_node)]).getStruct().idx;
+    return .{
+        store.getStructFieldLayoutByOriginalIndex(cons_struct, 0),
+        store.getStructFieldLayoutByOriginalIndex(cons_struct, 1),
+    };
+}
+
+test "commitGraph gives a recursion box and an explicit Box of the same type one layout (issue #12927)" {
+    const testing = std.testing;
+    for ([_]bool{ true, false }) |box_first| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+        const fields = try commitRecursionBoxBesideExplicitBox(&store, box_first);
+        try testing.expectEqual(LayoutTag.box, store.getLayout(fields[0]).tag);
+        try testing.expectEqual(fields[0], fields[1]);
+    }
+}
+
 test "recursive nominal through Box keeps a single box indirection (issue #8916)" {
     const testing = std.testing;
     var store = try Store.init(testing.allocator, .u64);
@@ -4119,6 +4466,104 @@ test "layoutSizeAlign computes finite sizes for a recursive union whose record p
             try testing.expectEqual(commit.root_idx, block_layout.getIdx());
         }
     }
+}
+
+test "issue 12917: lists and boxes on a cycle of their type get queued teardown plans" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .u64);
+    defer store.deinit();
+
+    // Statement := [
+    //     Call({ name: Str, args: List(U64) }),
+    //     Loop({ names: List(Str), block: List(Statement) }),
+    //     Boxed(Box(Statement)),
+    // ]
+    var graph = LayoutGraph{};
+    defer graph.deinit(testing.allocator);
+    const union_node = try graph.reserveNode(testing.allocator);
+    const list_stmt_node = try graph.reserveNode(testing.allocator);
+    const box_stmt_node = try graph.reserveNode(testing.allocator);
+    const list_u64_node = try graph.reserveNode(testing.allocator);
+    const list_str_node = try graph.reserveNode(testing.allocator);
+    const call_node = try graph.reserveNode(testing.allocator);
+    const loop_node = try graph.reserveNode(testing.allocator);
+    graph.setNode(list_stmt_node, .{ .list = .{ .local = union_node } });
+    graph.setNode(box_stmt_node, .{ .box = .{ .local = union_node } });
+    graph.setNode(list_u64_node, .{ .list = .{ .canonical = .u64 } });
+    graph.setNode(list_str_node, .{ .list = .{ .canonical = .str } });
+    graph.setNode(call_node, .{ .struct_ = try graph.appendFields(testing.allocator, &[_]graph_mod.Field{
+        .{ .index = 0, .child = .{ .canonical = .str } },
+        .{ .index = 1, .child = .{ .local = list_u64_node } },
+    }) });
+    graph.setNode(loop_node, .{ .struct_ = try graph.appendFields(testing.allocator, &[_]graph_mod.Field{
+        .{ .index = 0, .child = .{ .local = list_str_node } },
+        .{ .index = 1, .child = .{ .local = list_stmt_node } },
+    }) });
+    graph.setNode(union_node, .{ .tag_union = try graph.appendRefs(testing.allocator, &[_]GraphRef{
+        .{ .local = call_node },
+        .{ .local = loop_node },
+        .{ .local = box_stmt_node },
+    }) });
+
+    var commit = try store.commitGraph(&graph, .{ .local = union_node });
+    defer commit.deinit(testing.allocator);
+    const statement = commit.root_idx;
+    const variants = store.getTagUnionInfo(store.getLayout(statement)).variants;
+    const call = variants.get(0).payload_layout;
+    const loop = variants.get(1).payload_layout;
+    const box_stmt = variants.get(2).payload_layout;
+    const loop_fields = store.getStructInfo(store.getLayout(loop)).fields;
+    const list_str = loop_fields.get(0).layout;
+    const list_stmt = loop_fields.get(1).layout;
+    try testing.expectEqual(LayoutTag.list, store.getLayout(list_stmt).tag);
+    try testing.expectEqual(statement, store.getLayout(list_stmt).getIdx());
+    try testing.expectEqual(LayoutTag.box, store.getLayout(box_stmt).tag);
+
+    // Exactly the layouts a value of which can hold another value of the
+    // same layout.
+    for ([_]Idx{ statement, loop, list_stmt, box_stmt }) |on_cycle| try testing.expect(store.layoutOnCycle(on_cycle));
+    for ([_]Idx{ call, list_str, .str, .u64 }) |off_cycle| try testing.expect(!store.layoutOnCycle(off_cycle));
+
+    // The list and the box on the cycle are torn down through a queue, and
+    // their children take it.
+    const queued_child: rc_helper.HelperKey = .{ .op = .decref_queued, .layout_idx = statement };
+    try testing.expectEqual(queued_child, store.rcHelperPlan(.{ .op = .decref, .layout_idx = list_stmt }).list_decref_queued.child);
+    try testing.expectEqual(queued_child, store.rcHelperPlan(.{ .op = .free, .layout_idx = list_stmt }).list_free_queued.child);
+    try testing.expectEqual(queued_child, store.rcHelperPlan(.{ .op = .decref_queued, .layout_idx = list_stmt }).list_decref_queued.child);
+    try testing.expectEqual(queued_child, store.rcHelperPlan(.{ .op = .decref, .layout_idx = box_stmt }).box_decref_queued.child);
+    try testing.expectEqual(queued_child, store.rcHelperPlan(.{ .op = .free, .layout_idx = box_stmt }).box_free_queued.child);
+    try testing.expectEqual(std.meta.Tag(rc_helper.Plan).list_incref, std.meta.activeTag(store.rcHelperPlan(.{ .op = .incref, .layout_idx = list_stmt })));
+
+    // A list on no cycle keeps its plan and its plain child.
+    const list_str_plan = store.rcHelperPlan(.{ .op = .decref, .layout_idx = list_str }).list_decref;
+    try testing.expectEqual(rc_helper.HelperKey{ .op = .decref, .layout_idx = .str }, list_str_plan.child.?);
+
+    // A helper between two queued teardowns passes the queue only to the
+    // children on a cycle.
+    const union_plan = store.rcHelperPlan(.{ .op = .decref, .layout_idx = statement }).tag_union;
+    try testing.expectEqual(rc_helper.HelperKey{ .op = .decref, .layout_idx = call }, store.rcHelperTagUnionVariantPlan(union_plan, 0).?);
+    try testing.expectEqual(rc_helper.HelperKey{ .op = .decref_queued, .layout_idx = loop }, store.rcHelperTagUnionVariantPlan(union_plan, 1).?);
+    try testing.expectEqual(rc_helper.HelperKey{ .op = .decref_queued, .layout_idx = box_stmt }, store.rcHelperTagUnionVariantPlan(union_plan, 2).?);
+    const loop_plan = store.rcHelperPlan(.{ .op = .decref_queued, .layout_idx = loop }).struct_;
+    var queued_fields: usize = 0;
+    var plain_fields: usize = 0;
+    for (0..store.rcHelperStructFieldCount(loop_plan)) |field_index| {
+        const field_plan = store.rcHelperStructFieldPlan(loop_plan, @intCast(field_index)) orelse continue;
+        if (field_plan.child.layout_idx == list_stmt) {
+            try testing.expectEqual(rc_helper.RcOp.decref_queued, field_plan.child.op);
+            queued_fields += 1;
+        } else {
+            try testing.expectEqual(rc_helper.RcOp.decref, field_plan.child.op);
+            plain_fields += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), queued_fields);
+    try testing.expectEqual(@as(usize, 1), plain_fields);
+
+    // An increment reaches only the counts a value holds directly, so its
+    // children never take a queue.
+    const incref_plan = store.rcHelperPlan(.{ .op = .incref, .layout_idx = statement }).tag_union;
+    try testing.expectEqual(rc_helper.HelperKey{ .op = .incref, .layout_idx = loop }, store.rcHelperTagUnionVariantPlan(incref_plan, 1).?);
 }
 
 test "commitGraph resolves an unrolled copy against a committed leaf to the recursive layout (issue 11693)" {

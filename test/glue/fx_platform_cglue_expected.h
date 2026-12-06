@@ -12,6 +12,15 @@
  * count reaches zero, which is what compiled Roc code does when it drops one
  * it owns. Releasing the elements unconditionally double-frees them whenever
  * the Roc caller still holds the container.
+ *
+ * Opaque values:
+ * A RocBox whose payload type the application chooses, and a RocOpaqueList,
+ * refer to values whose layout this header cannot describe. The host may
+ * store them, retain them, and pass them back to Roc. It cannot release
+ * them, and neither can it release a record, tag union, box, or list that
+ * holds one: the allocation header and the payload teardown both depend on
+ * the missing layout. Pass the value to a Roc function that takes ownership
+ * of it instead.
  */
 
 #ifndef ROC_PLATFORM_ABI_H
@@ -138,6 +147,10 @@ ROC_STATIC_ASSERT(offsetof(RocList, elements) == 0, "RocList.elements offset mis
 ROC_STATIC_ASSERT(offsetof(RocList, length) == sizeof(size_t), "RocList.length offset mismatch");
 ROC_STATIC_ASSERT(offsetof(RocList, capacity_or_alloc_ptr) == 2 * sizeof(size_t), "RocList.capacity_or_alloc_ptr offset mismatch");
 
+/* A list whose items are, or hold, values of a type the application chooses.
+ * The host cannot allocate or release one; see "Opaque values" above. */
+typedef RocList RocOpaqueList;
+
 typedef void* RocBox;
 
 struct RocOps;
@@ -148,6 +161,8 @@ typedef void (*RocErasedCallableOnDrop)(uint8_t* capture, struct RocOps* ops);
 typedef struct {
     RocErasedCallableFn callable_fn_ptr;
     RocErasedCallableOnDrop on_drop;
+    void (*on_copy)(uint8_t* capture, intptr_t amount);
+    size_t capture_size;
 } RocErasedCallablePayload;
 ROC_STATIC_ASSERT(offsetof(RocErasedCallablePayload, callable_fn_ptr) == 0, "RocErasedCallablePayload.callable_fn_ptr offset mismatch");
 ROC_STATIC_ASSERT(offsetof(RocErasedCallablePayload, on_drop) == sizeof(RocErasedCallableFn), "RocErasedCallablePayload.on_drop offset mismatch");
@@ -169,6 +184,9 @@ static inline uint8_t* roc_erased_callable_capture_ptr(RocErasedCallable callabl
 typedef struct Builder Builder;
 typedef struct HostTree HostTree;
 typedef struct Host Host;
+typedef struct Iter Iter;
+typedef struct TryType20 TryType20;
+typedef struct Stream Stream;
 typedef struct Padded Padded;
 typedef struct PaddedMixed PaddedMixed;
 typedef struct PaddedSlot PaddedSlot;
@@ -299,6 +317,99 @@ struct Host {
 ROC_STATIC_ASSERT(sizeof(Host) == 12, "Host size mismatch");
 ROC_STATIC_ASSERT(ROC_ALIGNOF(Host) == 4, "Host alignment mismatch");
 ROC_STATIC_ASSERT(offsetof(Host, name) == 0, "Host.name offset mismatch");
+#endif
+
+typedef uint8_t TryType20Tag;
+enum {
+    TryType20Tag_Err = 0,
+    TryType20Tag_Ok = 1
+};
+typedef union {
+    uint8_t err;
+    uint64_t ok;
+} TryType20TagPayloadStorage;
+#if UINTPTR_MAX == UINT64_MAX
+struct TryType20 {
+    TryType20TagPayloadStorage payload;
+    TryType20Tag tag;
+};
+ROC_STATIC_ASSERT(sizeof(TryType20) == 16, "TryType20 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType20) == 8, "TryType20 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(TryType20, tag) == 8, "TryType20.tag offset mismatch");
+#else
+struct TryType20 {
+    ROC_ALIGNAS(8) uint8_t payload[8];
+    TryType20Tag tag;
+};
+ROC_STATIC_ASSERT(sizeof(TryType20) == 16, "TryType20 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType20) == 8, "TryType20 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(TryType20, tag) == 8, "TryType20.tag offset mismatch");
+#endif
+static inline TryType20 TryType20_make_err(void) {
+    TryType20 out = {0};
+    out.tag = TryType20Tag_Err;
+    return out;
+}
+
+static inline TryType20 TryType20_make_ok(uint64_t payload) {
+    TryType20 out = {0};
+    out.tag = TryType20Tag_Ok;
+#if UINTPTR_MAX == UINT64_MAX
+    out.payload.ok = payload;
+#else
+    roc_abi_copy_bytes(out.payload, &payload, sizeof(payload));
+#endif
+    return out;
+}
+
+static inline uint64_t TryType20_payload_ok(const TryType20* value) {
+#if UINTPTR_MAX == UINT64_MAX
+    return value->payload.ok;
+#else
+    uint64_t payload;
+    roc_abi_copy_bytes(&payload, value->payload, sizeof(payload));
+    return payload;
+#endif
+}
+
+#if UINTPTR_MAX == UINT64_MAX
+struct Iter {
+    TryType20 len_if_known;
+    RocErasedCallable step;
+};
+ROC_STATIC_ASSERT(sizeof(Iter) == 24, "Iter size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(Iter) == 8, "Iter alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(Iter, len_if_known) == 0, "Iter.len_if_known offset mismatch");
+ROC_STATIC_ASSERT(offsetof(Iter, step) == 16, "Iter.step offset mismatch");
+#else
+struct Iter {
+    TryType20 len_if_known;
+    RocErasedCallable step;
+};
+ROC_STATIC_ASSERT(sizeof(Iter) == 24, "Iter size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(Iter) == 8, "Iter alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(Iter, len_if_known) == 0, "Iter.len_if_known offset mismatch");
+ROC_STATIC_ASSERT(offsetof(Iter, step) == 16, "Iter.step offset mismatch");
+#endif
+
+#if UINTPTR_MAX == UINT64_MAX
+struct Stream {
+    TryType20 len_if_known;
+    RocErasedCallable step_bang;
+};
+ROC_STATIC_ASSERT(sizeof(Stream) == 24, "Stream size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(Stream) == 8, "Stream alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(Stream, len_if_known) == 0, "Stream.len_if_known offset mismatch");
+ROC_STATIC_ASSERT(offsetof(Stream, step_bang) == 16, "Stream.step_bang offset mismatch");
+#else
+struct Stream {
+    TryType20 len_if_known;
+    RocErasedCallable step_bang;
+};
+ROC_STATIC_ASSERT(sizeof(Stream) == 24, "Stream size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(Stream) == 8, "Stream alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(Stream, len_if_known) == 0, "Stream.len_if_known offset mismatch");
+ROC_STATIC_ASSERT(offsetof(Stream, step_bang) == 16, "Stream.step_bang offset mismatch");
 #endif
 
 #if UINTPTR_MAX == UINT64_MAX
@@ -535,6 +646,10 @@ static inline RocStr ProcHandleCloseResult_payload_err(const ProcHandleCloseResu
 
 typedef HostTree HostTreeNode;
 typedef ProcHandlePollResult ProcHandleReadExactlyResult;
+typedef Iter HostReleaseBoxedIterArg0;
+typedef TryType20 IterLenIfKnownResult;
+typedef Stream HostReleaseBoxedStreamArg0;
+typedef TryType20 StreamLenIfKnownResult;
 
 // Hosted Function Infrastructure
 
@@ -545,7 +660,7 @@ typedef void (*HostedFn)(void);
 
 // Hosted Function Count
 
-#define HOSTED_FUNCTION_COUNT 30
+#define HOSTED_FUNCTION_COUNT 32
 
 
 #define HOSTED_IDX_BUILDER_PRINT_VALUE 0
@@ -578,6 +693,8 @@ typedef void (*HostedFn)(void);
 #define HOSTED_IDX_STDERR_LINE 27
 #define HOSTED_IDX_STDIN_LINE 28
 #define HOSTED_IDX_STDOUT_LINE 29
+#define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 30
+#define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 31
 
 // Argument Structures
 
@@ -901,6 +1018,24 @@ typedef struct {
     RocStr arg0;
 } StdoutLineArgs;
 
+/**
+ * Arguments for Host.release_boxed_iter!
+ * Roc signature: Box(Iter(U8)) => {}
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    Iter* arg0;
+} HostReleaseBoxedIterArgs;
+
+/**
+ * Arguments for Host.release_boxed_stream!
+ * Roc signature: Box(Stream(U8)) => {}
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    Stream* arg0;
+} HostReleaseBoxedStreamArgs;
+
 
 // Runtime Symbols
 
@@ -1015,6 +1150,12 @@ extern RocStr roc_stdin_line(void);
 /* Stdout.line!: Str => {} */
 extern void roc_stdout_line(RocStr arg0);
 
+/* Host.release_boxed_iter!: Box(Iter(U8)) => {} */
+extern void roc_host_release_boxed_iter(Iter* arg0);
+
+/* Host.release_boxed_stream!: Box(Stream(U8)) => {} */
+extern void roc_host_release_boxed_stream(Stream* arg0);
+
 
 // Provided Symbols
 
@@ -1059,6 +1200,8 @@ typedef struct {
     HostedFn stderr_line_bang;  /* index 27, C name: stderr_line */
     HostedFn stdin_line_bang;  /* index 28, C name: stdin_line */
     HostedFn stdout_line_bang;  /* index 29, C name: stdout_line */
+    HostedFn host_release_boxed_iter_bang;  /* index 30, C name: host_release_boxed_iter */
+    HostedFn host_release_boxed_stream_bang;  /* index 31, C name: host_release_boxed_stream */
 } HostedFunctions;
 
 

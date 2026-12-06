@@ -24,12 +24,8 @@ const CIR = can.CIR;
 const Var = types.Var;
 pub const NumericDefaultPhase = types.literal_defaulting.NumericDefaultPhase;
 const CheckedTypeId = checked_ids.CheckedTypeId;
-const CheckedExprId = checked_ids.CheckedExprId;
-const CheckedPatternId = checked_ids.CheckedPatternId;
-const CheckedStatementId = checked_ids.CheckedStatementId;
-const CheckedStringLiteralId = checked_ids.CheckedStringLiteralId;
-const PatternBinderId = checked_ids.PatternBinderId;
 const DispatchScopeId = checked_ids.DispatchScopeId;
+const CallableEvalTemplateId = checked_ids.CallableEvalTemplateId;
 
 const DispatchExprTag = enum {
     e_dispatch_call,
@@ -158,16 +154,9 @@ pub const BuiltinOwner = enum(u8) {
     iter,
     stream,
 };
-/// The builtin `Iter`/`Stream` nominals hold their step closure by value inside
-/// a finite backing record. Later stages consult this to keep that closure a
-/// lambda set (inline captures) instead of erasing it to a boxed callable.
-pub fn isIteratorOwner(owner: BuiltinOwner) bool {
-    return iteratorOwner(owner) != null;
-}
-
 /// The public iterator types. `Iter` steps purely and `Stream` steps
-/// effectfully; their representation, producer operations, and minted chains
-/// are otherwise one shared protocol keyed by this owner.
+/// effectfully; their backing records otherwise share one topology keyed by
+/// this owner.
 pub const IteratorOwner = enum(u8) {
     iter,
     stream,
@@ -191,390 +180,6 @@ pub fn iteratorOwner(owner: BuiltinOwner) ?IteratorOwner {
     };
 }
 
-/// Producer-owned identity of an internal iterator representation. This is
-/// shared by Monotype and ConstStore so crossing that boundary never depends
-/// on the ordinal layout of two separately maintained enums. A kind names the
-/// producing operation, not the public type: a minted `Stream` map and a minted
-/// `Iter` map are both `.map`, distinguished by their declaration identity.
-pub const IteratorKind = enum(u8) {
-    none,
-    custom,
-    list,
-    list_rev,
-    str,
-    single,
-    numeric_until,
-    numeric_to,
-    map,
-    keep_if,
-    drop_if,
-    take_first,
-    drop_first,
-    concat,
-    append,
-    with_index,
-    step_by,
-    from_iter,
-    forced_dynamic,
-
-    /// See `IteratorComponentTopology`. Null for `none` (no minted kind) and
-    /// `forced_dynamic` (no static topology).
-    pub fn componentTopology(self: IteratorKind) ?IteratorComponentTopology {
-        return switch (self) {
-            .none, .forced_dynamic => null,
-            .numeric_until, .numeric_to => .source_without_components,
-            .custom, .list, .list_rev, .str, .single => .source_with_components,
-            .map, .keep_if, .drop_if, .take_first, .drop_first, .concat, .append, .with_index, .step_by, .from_iter => .adapter,
-        };
-    }
-};
-
-/// Structural role of a minted iterator kind's nominal component arguments.
-/// This is the one partition consumed by Monotype's mint-depth assignment,
-/// graph depth finalization, and expected-producer request shaping; consumers
-/// must never re-derive it independently, since a kind classified as source
-/// in one consumer and adapter in another compiles clean and mints the wrong
-/// representation far from the edit.
-pub const IteratorComponentTopology = enum {
-    /// A source whose construction inputs initialize generated step state
-    /// without being stored as nominal component arguments (ranges). Its
-    /// representation depth is exactly one.
-    source_without_components,
-    /// A source that stores its construction inputs as nominal components.
-    /// Its representation depth is exactly one.
-    source_with_components,
-    /// An adapter over iterator components; its representation depth derives
-    /// from those components.
-    adapter,
-};
-
-/// Semantic identity assigned to compiler-owned iterator procedures while
-/// checking still has the defining builtin declaration in hand. An id names
-/// an operation, not the public type that provides it: `Iter.map` and
-/// `Stream.map` carry the same `.map` stamp, and every consumer reads which
-/// public type it is lowering from the solved result type. The Builtin
-/// definitions carrying each stamp are declared once, per owner, by
-/// `builtinNames`.
-pub const IteratorProcedureId = enum(u8) {
-    identity,
-    next,
-    custom,
-    single,
-    list_iter,
-    list_iter_rev,
-    str_iter_utf8,
-    map,
-    keep_if,
-    drop_if,
-    take_first,
-    drop_first,
-    concat,
-    append,
-    with_index,
-    step_by,
-    from_iter,
-    /// `Range.iter` and the numeric `range_iter` implementations it
-    /// dispatches to. They produce iterators but mint no representation of
-    /// their own: the result is exactly the `Iter.custom` chain the numeric
-    /// implementation builds.
-    range_iter,
-    numeric_range_iter,
-    numeric_to,
-    numeric_until,
-    from_step,
-    range_done,
-
-    /// Whether this exact checked procedure returns an iterator value. Keep
-    /// this exhaustive: adding an iterator procedure must declare its producer
-    /// role here instead of letting a later pass infer it from result shape.
-    pub fn producesIteratorValue(self: IteratorProcedureId) bool {
-        return switch (self) {
-            .next,
-            .range_done,
-            => false,
-            .identity,
-            .custom,
-            .single,
-            .list_iter,
-            .list_iter_rev,
-            .str_iter_utf8,
-            .map,
-            .keep_if,
-            .drop_if,
-            .take_first,
-            .drop_first,
-            .concat,
-            .append,
-            .with_index,
-            .step_by,
-            .from_iter,
-            .range_iter,
-            .numeric_range_iter,
-            .numeric_to,
-            .numeric_until,
-            .from_step,
-            => true,
-        };
-    }
-
-    /// Whether Monotype's representation-graph protocol owns this operation's
-    /// result. The delegating range producers are ordinary procedures there:
-    /// their result representation is completed from their bodies, like any
-    /// procedure that returns an iterator. Keep this exhaustive.
-    pub fn participatesInRepresentationGraph(self: IteratorProcedureId) bool {
-        return switch (self) {
-            .range_iter,
-            .numeric_range_iter,
-            => false,
-            .identity,
-            .next,
-            .custom,
-            .single,
-            .list_iter,
-            .list_iter_rev,
-            .str_iter_utf8,
-            .map,
-            .keep_if,
-            .drop_if,
-            .take_first,
-            .drop_first,
-            .concat,
-            .append,
-            .with_index,
-            .step_by,
-            .from_iter,
-            .numeric_to,
-            .numeric_until,
-            .from_step,
-            .range_done,
-            => true,
-        };
-    }
-
-    /// The minted iterator kind this procedure constructs, or null for
-    /// procedures that pass through or consume an existing iterator
-    /// (`Iter.iter`, `next`) and the internal step constructors. This is
-    /// the one producer-to-kind mapping; Monotype's per-procedure request
-    /// construction reads it instead of restating kinds beside each arm.
-    pub fn iteratorKind(self: IteratorProcedureId) ?IteratorKind {
-        return switch (self) {
-            .identity, .next, .range_iter, .numeric_range_iter, .from_step, .range_done => null,
-            .custom => .custom,
-            .single => .single,
-            .list_iter => .list,
-            .list_iter_rev => .list_rev,
-            .str_iter_utf8 => .str,
-            .map => .map,
-            .keep_if => .keep_if,
-            .drop_if => .drop_if,
-            .take_first => .take_first,
-            .drop_first => .drop_first,
-            .concat => .concat,
-            .append => .append,
-            .with_index => .with_index,
-            .step_by => .step_by,
-            .from_iter => .from_iter,
-            .numeric_to => .numeric_to,
-            .numeric_until => .numeric_until,
-        };
-    }
-
-    /// Whether the checker must keep a call to this producer out of hoist
-    /// root/cover position so its closed source expression stays available as
-    /// a separate hoist root.
-    ///
-    /// List-backed conversions need this so an inline collection remains
-    /// available for static-data hoisting, and the `Iter.iter` identity needs
-    /// it so its step-closure-bearing result is never selected as a
-    /// static-data root itself. Adapter inputs are already iterator
-    /// expressions, while ranges and custom iterators have no eager source
-    /// expression to preserve.
-    pub fn preservesHoistableSourceInput(self: IteratorProcedureId) bool {
-        return switch (self) {
-            .list_iter, .list_iter_rev, .identity => true,
-            .next,
-            .custom,
-            .single,
-            .str_iter_utf8,
-            .map,
-            .keep_if,
-            .drop_if,
-            .take_first,
-            .drop_first,
-            .concat,
-            .append,
-            .with_index,
-            .step_by,
-            .from_iter,
-            .range_iter,
-            .numeric_range_iter,
-            .numeric_to,
-            .numeric_until,
-            .from_step,
-            .range_done,
-            => false,
-        };
-    }
-
-    /// The Builtin definitions stamped with this operation, by the public
-    /// iterator type whose values they produce or consume. Every operation
-    /// answers for both owners, so an operation added to one type states
-    /// explicitly whether, and under which definitions, the other type
-    /// provides it; the stamp table is generated from this alone.
-    pub fn builtinNames(self: IteratorProcedureId) IteratorProcedureNames {
-        return switch (self) {
-            .identity => .{ .iter = &.{"Builtin.Iter.iter"}, .stream = &.{"Builtin.Stream.stream"} },
-            .next => .{ .iter = &.{"Builtin.Iter.next"}, .stream = &.{"Builtin.Stream.next!"} },
-            .custom => .{ .iter = &.{"Builtin.Iter.custom"}, .stream = &.{"Builtin.Stream.custom"} },
-            .single => .{ .iter = &.{"Builtin.Iter.single"}, .stream = &.{} },
-            .list_iter => .{ .iter = &.{"Builtin.List.iter"}, .stream = &.{} },
-            .list_iter_rev => .{ .iter = &.{"Builtin.List.iter_rev"}, .stream = &.{} },
-            .str_iter_utf8 => .{ .iter = &.{"Builtin.Str.iter_utf8"}, .stream = &.{} },
-            .map => .{ .iter = &.{"Builtin.Iter.map"}, .stream = &.{ "Builtin.Stream.map", "Builtin.Stream.map!" } },
-            .keep_if => .{ .iter = &.{"Builtin.Iter.keep_if"}, .stream = &.{"Builtin.Stream.keep_if"} },
-            .drop_if => .{ .iter = &.{"Builtin.Iter.drop_if"}, .stream = &.{"Builtin.Stream.drop_if"} },
-            .take_first => .{ .iter = &.{"Builtin.Iter.take_first"}, .stream = &.{"Builtin.Stream.take_first"} },
-            .drop_first => .{ .iter = &.{"Builtin.Iter.drop_first"}, .stream = &.{"Builtin.Stream.drop_first"} },
-            .concat => .{ .iter = &.{"Builtin.Iter.concat"}, .stream = &.{} },
-            .append => .{ .iter = &.{"Builtin.Iter.append"}, .stream = &.{} },
-            .with_index => .{ .iter = &.{ "iter_with_index", "Builtin.with_index" }, .stream = &.{ "stream_with_index", "Builtin.stream_with_index" } },
-            .step_by => .{ .iter = &.{ "iter_step_by", "Builtin.step_by" }, .stream = &.{} },
-            .from_iter => .{ .iter = &.{"Builtin.Iter.stream"}, .stream = &.{"Builtin.Stream.from_iter"} },
-            .range_iter => .{ .iter = &.{"Builtin.Num.Range.iter"}, .stream = &.{} },
-            .numeric_range_iter => .{ .iter = &.{ "range_iter_standard", "Builtin.range_iter_standard", "range_iter_float", "Builtin.range_iter_float" }, .stream = &.{} },
-            .numeric_to => .{ .iter = &numeric_to_names, .stream = &.{} },
-            .numeric_until => .{ .iter = &numeric_until_names, .stream = &.{} },
-            .from_step => .{ .iter = &.{ "iter_from_step", "Builtin.from_step" }, .stream = &.{ "stream_from_step", "Builtin.stream_from_step" } },
-            .range_done => .{ .iter = &.{ "range_done", "Builtin.range_done" }, .stream = &.{} },
-        };
-    }
-};
-
-/// Builtin definitions carrying one `IteratorProcedureId`, per public
-/// iterator type. An empty list means that type does not provide the
-/// operation.
-pub const IteratorProcedureNames = struct {
-    iter: []const []const u8,
-    stream: []const []const u8,
-
-    pub fn forOwner(self: IteratorProcedureNames, owner: IteratorOwner) []const []const u8 {
-        return switch (owner) {
-            .iter => self.iter,
-            .stream => self.stream,
-        };
-    }
-};
-
-const IteratorProcedureNameEntry = struct { []const u8, IteratorProcedureId };
-
-// Single-sourced from BuiltinLowLevel so the numeric roster cannot drift from
-// the low-level registration tables. `to`/`until` need `minus_try` and
-// therefore exclude IEEE floats.
-const iterator_to_until_numeric_type_names = can.BuiltinLowLevel.non_float_numeric_type_names;
-
-fn numericMethodNames(comptime numerics: anytype, comptime method: []const u8) [numerics.len][]const u8 {
-    var out: [numerics.len][]const u8 = undefined;
-    for (numerics, 0..) |numeric, index| out[index] = "Builtin.Num." ++ numeric ++ "." ++ method;
-    return out;
-}
-
-const numeric_to_names = numericMethodNames(iterator_to_until_numeric_type_names, "to");
-const numeric_until_names = numericMethodNames(iterator_to_until_numeric_type_names, "until");
-
-const iterator_procedure_name_entries = blk: {
-    @setEvalBranchQuota(10_000);
-    var count: usize = 0;
-    for (std.enums.values(IteratorProcedureId)) |procedure| {
-        for (std.enums.values(IteratorOwner)) |owner| count += procedure.builtinNames().forOwner(owner).len;
-    }
-    var entries: [count]IteratorProcedureNameEntry = undefined;
-    var index: usize = 0;
-    for (std.enums.values(IteratorProcedureId)) |procedure| {
-        for (std.enums.values(IteratorOwner)) |owner| {
-            for (procedure.builtinNames().forOwner(owner)) |name| {
-                entries[index] = .{ name, procedure };
-                index += 1;
-            }
-        }
-    }
-    break :blk entries;
-};
-
-const iterator_procedure_by_name = std.StaticStringMap(IteratorProcedureId).initComptime(&iterator_procedure_name_entries);
-
-/// Return the compiler-owned iterator role assigned to a Builtin definition.
-pub fn iteratorProcedureForEnvDef(env: *const ModuleEnv, def_idx: CIR.Def.Idx) ?IteratorProcedureId {
-    if (env.module_role != .builtin) return null;
-    const def = env.store.getDef(def_idx);
-    const pattern = env.store.getPattern(def.pattern);
-    if (pattern != .assign) return null;
-    return iterator_procedure_by_name.get(env.getIdent(pattern.assign.ident));
-}
-
-/// Every method name a hoist-preserving iterator conversion can be reached
-/// through. The checker uses this as a cheap pre-filter before resolving a
-/// receiver and looking up its binding, and answers from a user-defined
-/// method's result type under these same names, so a producer reachable
-/// through any other name would silently lose its receiver's hoistability.
-/// The comptime block below keeps this in step with the two tables that
-/// decide the answer.
-pub const hoist_preserving_method_names = [_][]const u8{ "iter", "iter_rev", "stream" };
-
-/// Builtin nominals whose iterator conversions delegate to a registered
-/// producer (`Dict.iter` calls `List.iter` on its backing entries, and so on).
-/// They carry no `IteratorProcedureId` of their own—their iterator
-/// representation arrives through procedure-return propagation—but their
-/// closed receiver must stay hoistable exactly like the producer they
-/// delegate to.
-const hoist_preserving_delegating_owners = [_][]const u8{ "Builtin.Dict", "Builtin.Set", "Builtin.Num.Range" };
-
-/// Built from the two rosters above rather than listed separately, so the
-/// delegating names cannot drift from the method names the checker
-/// pre-filters on.
-const hoist_preserving_delegating_producer_names = blk: {
-    var entries: [hoist_preserving_delegating_owners.len * hoist_preserving_method_names.len]struct {
-        []const u8,
-    } = undefined;
-    var index: usize = 0;
-    for (hoist_preserving_delegating_owners) |owner| {
-        for (hoist_preserving_method_names) |method| {
-            entries[index] = .{owner ++ "." ++ method};
-            index += 1;
-        }
-    }
-    break :blk std.StaticStringMap(void).initComptime(&entries);
-};
-
-/// Producer definition names, exposed so the naming invariant that ties them
-/// to `hoist_preserving_method_names` can be asserted outside this file (the
-/// type checker's own sources may not compare strings).
-pub const iterator_procedure_names = iterator_procedure_name_entries;
-
-/// Whether this exact Builtin procedure needs its eager receiver preserved as
-/// a separate hoist root. Iterator identity covers public producers, the
-/// delegating Dict/Set conversions preserve their receiver the same way, and
-/// the generated FieldNames iterator is an intrinsic with the same
-/// source-lifetime requirement.
-pub fn procedurePreservesHoistableSourceInputForEnvDef(env: *const ModuleEnv, def_idx: CIR.Def.Idx) bool {
-    if (env.module_role != .builtin) return false;
-    if (iteratorProcedureForEnvDef(env, def_idx)) |producer| {
-        return producer.preservesHoistableSourceInput();
-    }
-    const def = env.store.getDef(def_idx);
-    const pattern = env.store.getPattern(def.pattern);
-    if (pattern == .assign and hoist_preserving_delegating_producer_names.has(env.getIdent(pattern.assign.ident))) {
-        return true;
-    }
-    const expr = env.store.getExpr(def.expr);
-    if (expr != .e_anno_only) return false;
-    return can.BuiltinLowLevel.intrinsicAnnotation(env, expr.e_anno_only.ident) == .field_names_iter;
-}
-
-/// Return the compiler-owned iterator role assigned to a Builtin definition.
-pub fn iteratorProcedureForDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?IteratorProcedureId {
-    return iteratorProcedureForEnvDef(module.moduleEnvConst(), def_idx);
-}
-
 /// Public `MethodKey` declaration.
 pub const MethodKey = struct {
     owner: MethodOwner,
@@ -584,67 +189,43 @@ pub const MethodKey = struct {
 /// Producer-authored runtime category for an exact procedure method target.
 pub const ProcedureRuntimeTarget = union(enum(u8)) {
     /// A normal Roc procedure specialization.
-    procedure: OrdinaryProcedureTarget,
+    procedure,
     /// One exact producer-authored low-level operation. Monotype emits this
     /// operation directly and must not request a procedure specialization.
     low_level: base.LowLevel,
     /// An annotation-only compiler intrinsic whose monomorphic implementation
     /// is emitted directly at the checked call site.
     intrinsic: can.BuiltinLowLevel.IntrinsicId,
-    /// A compiler-authored operation whose runtime representation must
-    /// participate in Monotype's graph protocol. The optional procedure
-    /// identity selects an exact iterator construction/lowering protocol;
-    /// representation-sensitive consumers such as methods on `Iter` and
-    /// `Stream` require the graph without selecting such a protocol.
-    /// Consumers must not infer this category from a callable's body or result
-    /// shape.
-    graph_participating: GraphParticipatingTarget,
-
-    pub fn iteratorProcedure(self: ProcedureRuntimeTarget) ?IteratorProcedureId {
-        return switch (self) {
-            .procedure => |target| target.iterator_procedure,
-            .graph_participating => |target| target.iterator_procedure,
-            .low_level, .intrinsic => null,
-        };
-    }
-};
-
-/// An ordinary procedure target. An iterator producer outside the
-/// representation-graph protocol still records its exact identity here, so
-/// post-check iterator fusion admits calls to it.
-pub const OrdinaryProcedureTarget = struct {
-    iterator_procedure: ?IteratorProcedureId = null,
-};
-
-/// Producer-authored graph requirements for a representation-sensitive target.
-pub const GraphParticipatingTarget = struct {
-    iterator_procedure: ?IteratorProcedureId = null,
 };
 
 /// Exact checked procedure selected for a method registry entry.
 pub const ProcedureMethodTarget = struct {
     proc: canonical.ProcedureValueRef,
     template: canonical.ProcedureTemplateRef,
-    runtime_target: ProcedureRuntimeTarget = .{ .procedure = .{} },
+    runtime_target: ProcedureRuntimeTarget = .procedure,
 };
 
 fn procedureRuntimeTargetForDef(
     module: TypedCIR.Module,
     def_idx: CIR.Def.Idx,
-    method_owner: MethodOwner,
 ) ProcedureRuntimeTarget {
-    if (intrinsicForProcedureDef(module, def_idx)) |intrinsic| {
-        if (intrinsic.callsiteArity() != null) return .{ .intrinsic = intrinsic };
+    return procedureRuntimeTarget(
+        intrinsicForProcedureDef(module, def_idx),
+        module.moduleEnvConst().providedLowLevelForDef(def_idx),
+    );
+}
+
+/// The runtime category of a method whose target is the procedure with
+/// these producer-recorded roles.
+pub fn procedureRuntimeTarget(
+    intrinsic: ?can.BuiltinLowLevel.IntrinsicId,
+    provided_low_level: ?base.LowLevel,
+) ProcedureRuntimeTarget {
+    if (intrinsic) |id| {
+        if (id.callsiteArity() != null) return .{ .intrinsic = id };
     }
-    if (iteratorProcedureForDef(module, def_idx)) |iterator| return if (iterator.participatesInRepresentationGraph())
-        .{ .graph_participating = .{ .iterator_procedure = iterator } }
-    else
-        .{ .procedure = .{ .iterator_procedure = iterator } };
-    if (std.meta.activeTag(method_owner) == .builtin and isIteratorOwner(method_owner.builtin)) {
-        return .{ .graph_participating = .{} };
-    }
-    if (module.moduleEnvConst().providedLowLevelForDef(def_idx)) |op| return .{ .low_level = op };
-    return .{ .procedure = .{} };
+    if (provided_low_level) |op| return .{ .low_level = op };
+    return .procedure;
 }
 
 /// Exact compiler-intrinsic identity for an annotation-only builtin procedure.
@@ -659,18 +240,32 @@ pub fn intrinsicForProcedureDef(module: TypedCIR.Module, def_idx: CIR.Def.Idx) ?
 
 /// Public `LocalProcedureMethodTarget` declaration.
 pub const LocalProcedureMethodTarget = struct {
-    binder: PatternBinderId,
-    expr: CheckedExprId,
+    binder: CIR.Pattern.Idx,
+    expr: CIR.Expr.Idx,
     /// Exact checked statement whose lexical position declares this target.
-    context_anchor: CheckedStatementId,
+    context_anchor: CIR.Statement.Idx,
     /// Exact generalized-local evidence scope owned by this target.
     dispatch_scope: ?DispatchScopeId = null,
+};
+
+/// The callable-eval template of a method bound to a computed callable, in
+/// the module that declares the method: the registry's own.
+pub const CallableBindingTarget = struct {
+    module: canonical.CheckedModuleDigest,
+    template: CallableEvalTemplateId,
 };
 
 /// Public `MethodTargetKind` declaration.
 pub const MethodTargetKind = union(enum(u8)) {
     procedure: ProcedureMethodTarget,
     local_proc: LocalProcedureMethodTarget,
+    /// A top-level method binding whose callable no procedure stands behind
+    /// (`to_inspect = make()`): its compile-time root evaluates the function
+    /// value, and a dispatch calls that value, as a call of the binding by
+    /// name does. The binding is a value, so it is monomorphic: the target
+    /// carries no scheme, no evidence, and no alias (design.md "Procedure
+    /// Aliases").
+    callable_binding: CallableBindingTarget,
     structural: StructuralKind,
 };
 
@@ -689,18 +284,54 @@ pub const MethodTarget = struct {
 };
 
 /// The exact procedure alias a method is bound to.
-pub const MethodAlias = union(enum(u8)) {
+pub const MethodAlias = struct {
+    /// The checked module that declares the alias binding: the module whose
+    /// registry holds the method. The procedure the alias chain reaches may
+    /// be another module's (`method = Other.function`).
+    module: canonical.CheckedModuleDigest,
+    binding: MethodAliasBinding,
+};
+
+/// The binding of an exact procedure alias, in its declaring module.
+pub const MethodAliasBinding = union(enum(u8)) {
     /// A top-level alias, by its checked binding pattern, which names its
     /// callable-eval template.
-    top_level: CheckedPatternId,
+    top_level: CIR.Pattern.Idx,
     /// A block-local alias: its checked lookup of the aliased procedure and
     /// the generalized-local evidence scope it owns.
     local: LocalMethodAlias,
 };
 
+/// What the value of a method bound by reference (`method = f`) reaches,
+/// following its exact procedure aliases. Publication resolves it from its
+/// resolved value references (`MethodRegistry.fromModule`'s
+/// `referenced_targets`).
+pub const ReferencedMethodTarget = union(enum) {
+    target: ReferencedTarget,
+    /// The chain reaches a binding checking rejected, so the method is a
+    /// rejected declaration: every dispatch to it is a checked error.
+    rejected,
+
+    pub const ReferencedTarget = struct {
+        kind: MethodTargetKind,
+        callable: ReferencedCallable,
+    };
+
+    /// The target's callable type. A procedure's is its template's checked
+    /// function root, in the store of the module that owns the template;
+    /// any other target's is a type of the registry's own module.
+    pub const ReferencedCallable = union(enum) {
+        template_root: CheckedTypeId,
+        source: Var,
+        /// The method binding's own type, for a structural declaration of
+        /// another module.
+        binding,
+    };
+};
+
 /// Public `LocalMethodAlias` declaration.
 pub const LocalMethodAlias = struct {
-    lookup: CheckedExprId,
+    lookup: CIR.Expr.Idx,
     dispatch_scope: ?DispatchScopeId = null,
 };
 
@@ -716,8 +347,8 @@ pub const CheckedMethodLookup = union(enum) {
     /// accepted at that use. A lookup that can land on a rejected declaration
     /// (a compiler-generated edge) matches on `rejected` instead, so a rejected
     /// declaration reaching this is a compiler bug, not a shape to route around.
-    pub fn requireTarget(self: CheckedMethodLookup, comptime context: []const u8) MethodTarget {
-        return switch (self) {
+    pub fn requireTarget(self: *const CheckedMethodLookup, comptime context: []const u8) MethodTarget {
+        return switch (self.*) {
             .target => |target| target,
             .rejected => base.invariant(
                 "checked method lookup invariant violated: rejected declaration reached " ++ context,
@@ -742,10 +373,10 @@ pub const MethodRegistryEntry = struct {
     /// `to_inspect`, or its declaration was rejected (`target` is `null`).
     /// Only `inspectOverride` reads it; ordinary method dispatch ignores
     /// it.
-    inspect_override: ?CheckedTypeId = null,
+    inspect_override: collections.OptionalId(CheckedTypeId) = .none,
     /// The evidence of inspection's use of this override at
     /// `inspect_override`, published with the module's dispatch evidence.
-    inspect_evidence: ?EvidenceNodeId = null,
+    inspect_evidence: collections.OptionalId(EvidenceNodeId) = .none,
 };
 
 /// The `to_inspect` method generic inspection calls for an owner, the checked
@@ -759,16 +390,13 @@ pub const InspectOverride = struct {
 
 /// Public `MethodRegistry` declaration.
 pub const MethodRegistry = struct {
-    entries: []MethodRegistryEntry = &.{},
+    entries: collections.SafeList(MethodRegistryEntry) = .{},
 
     pub const Serialized = extern struct {
         entries: SerializedSlice(MethodRegistryEntry) = .{},
-        pub fn serialize(self: *Serialized, t: *const MethodRegistry, gpa: Allocator, writer: *CompactWriter) Allocator.Error!void {
-            try self.entries.serialize(t.entries, gpa, writer);
-        }
-        pub fn deserialize(self: *const Serialized, base_addr: usize) MethodRegistry {
-            return .{ .entries = self.entries.deserialize(base_addr) };
-        }
+        const Serde = artifact_serialize.SliceStoreSerde(MethodRegistry, @This());
+        pub const serialize = Serde.serialize;
+        pub const deserialize = Serde.deserialize;
     };
 
     pub fn lookup(self: *const MethodRegistry, key: MethodKey) ?CheckedMethodLookup {
@@ -778,7 +406,7 @@ pub const MethodRegistry = struct {
         // every load is defined (entries are zeroed at build/serialization).
         var normalized = key;
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
-        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries, normalized, methodEntryOrder) orelse return null;
+        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
         const target = found.target orelse return .rejected;
         return .{ .target = target };
     }
@@ -790,32 +418,33 @@ pub const MethodRegistry = struct {
     pub fn inspectOverride(self: *const MethodRegistry, key: MethodKey) ?InspectOverride {
         var normalized = key;
         collections.CompactWriter.zeroValuePadding(MethodKey, @ptrCast(&normalized));
-        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries, normalized, methodEntryOrder) orelse return null;
-        const callable_ty = found.inspect_override orelse return null;
+        const found = artifact_serialize.binarySearchByKey(MethodRegistryEntry, MethodKey, self.entries.items(), normalized, methodEntryOrder) orelse return null;
+        const callable_ty = found.inspect_override.get() orelse return null;
         return .{
             .target = found.target orelse
                 std.debug.panic("checked static dispatch registry invariant violated: rejected declaration was recorded as an inspect override", .{}),
             .callable_ty = callable_ty,
-            .evidence = found.inspect_evidence orelse
+            .evidence = found.inspect_evidence.get() orelse
                 base.invariant("checked static dispatch registry invariant violated: inspect override had no published use evidence", .{}),
         };
     }
 
-    /// Build-time-only teardown (see `StaticDispatchPlanTable.deinit`): a frozen
-    /// table's `entries` alias the artifact buffer and are freed wholesale by the
-    /// artifact, never here.
-    pub fn deinit(self: *MethodRegistry, allocator: Allocator) void {
-        allocator.free(self.entries);
-        self.* = .{};
-    }
+    pub const deinit = artifact_serialize.SliceStoreDeinit(@This()).deinit;
 
+    /// `referenced_targets` resolves a method binding that is no procedure
+    /// of its own: `methodBindingTarget(binding, binding_expr)`
+    /// returns the `ReferencedMethodTarget` its value reaches (through
+    /// references, or its own compile-time root for a computed callable), or
+    /// null for an associated value that is not a callable.
     pub fn fromModule(
         allocator: Allocator,
         module: TypedCIR.Module,
         names: *canonical.CanonicalNameStore,
+        owner_artifact: canonical.CheckedModuleDigest,
         local_templates: *const ProcedureTemplateLookup,
         checked_types: anytype,
-        checked_bodies: anytype,
+        module_index: anytype,
+        referenced_targets: anytype,
     ) Allocator.Error!MethodRegistry {
         var entries = std.ArrayList(MethodRegistryEntry).empty;
         errdefer entries.deinit(allocator);
@@ -832,109 +461,141 @@ pub const MethodRegistry = struct {
         const idents = module.identStoreConst();
         const module_name = try names.internModuleName(module_env.module_name);
 
-        for (module.methodDefEntries()) |entry| {
-            const method_ident = module_env.lookupMethodIdentForMethodOwnerConst(entry.key.ownerIdent(), entry.key.methodIdent()) orelse {
-                base.invariant(
-                    "checked static dispatch registry invariant violated: method def for owner {d} method {d} has no method ident",
-                    .{ @backingInt(entry.key.owner), entry.key.method_ident_bits },
+        var remaining = module.methodDefEntries();
+        while (remaining.len != 0) {
+            // Canonicalization finalized this table in (owner statement, method)
+            // order. Resolve one owner for its entire group, including a rejection.
+            const stmt = remaining[0].key.owner;
+            var end: usize = 1;
+            while (end < remaining.len and remaining[end].key.owner == stmt) end += 1;
+            const group = remaining[0..end];
+            remaining = remaining[end..];
+            const method_owner: MethodOwner = if (builtinOwnerForRegistryEntry(module_env, stmt)) |owner|
+                .{ .builtin = owner }
+            else if (checked_types.nominalMethodOwner(module_env, stmt)) |key|
+                .{ .nominal = key }
+            else
+                continue;
+            for (group) |entry| {
+                const method_ident = module_env.lookupMethodIdentForMethodOwnerConst(entry.key.ownerIdent(), entry.key.methodIdent()) orelse {
+                    base.invariant(
+                        "checked static dispatch registry invariant violated: method def for owner {d} method {d} has no method ident",
+                        .{ @backingInt(entry.key.owner), entry.key.method_ident_bits },
+                    );
+                };
+                const def_idx = entry.value.def_idx;
+                if (unsupportedGeneratedMethodBinding(module, entry.value)) continue;
+                const method_key: MethodKey = .{
+                    .owner = method_owner,
+                    .method = try names.internMethodIdent(idents, entry.key.methodIdent()),
+                };
+                // A rejected declaration is still declared. Record the key with no
+                // target so dispatch resolution can tell it apart from a method no
+                // view declares, and resolve it to a checked error instead of
+                // hunting for a runtime target that cannot exist.
+                //
+                // A rejected `to_inspect` is never an inspect override: inspection
+                // renders its owner's values in the default form (design.md
+                // "Inspect Overrides"). This entry is that decision; inspection
+                // reads it through `inspectOverride`.
+                if (methodBindingIsRejectedDeclaration(module, entry.value)) {
+                    try entries.append(allocator, .{
+                        .key = method_key,
+                        .target = null,
+                        .inspect_override = .none,
+                    });
+                    continue;
+                }
+                var referenced_callable_var: ?Var = null;
+                var referenced_callable_ty: ?CheckedTypeId = null;
+                var alias: ?MethodAlias = null;
+                const target_kind: MethodTargetKind = if (generatedStructuralTargetForMethodBinding(module, entry.value)) |generated|
+                    .{ .structural = generated }
+                else if (local_templates.entryForDef(def_idx)) |template_entry| blk: {
+                    switch (template_entry.kind) {
+                        .structural => |kind| break :blk .{ .structural = kind },
+                        .callable => {
+                            const template = template_entry.template;
+                            const export_name = try names.internExportIdent(idents, method_ident);
+                            const proc_base = try names.internProcBase(.{
+                                .module_name = module_name,
+                                .export_name = .some(export_name),
+                                .kind = .checked_source,
+                                .ordinal = @backingInt(def_idx),
+                                .source_def_idx = .some(@backingInt(def_idx)),
+                            });
+                            break :blk .{ .procedure = .{
+                                .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
+                                .template = template,
+                                .runtime_target = procedureRuntimeTargetForDef(module, def_idx),
+                            } };
+                        },
+                    }
+                } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
+                    referenced_callable_var = promoted.callable_var;
+                    break :blk promoted.kind;
+                } else if (localProcedureTargetForMethodBinding(module, module_index, entry.key.owner, entry.value)) |local|
+                    .{ .local_proc = local }
+                else if (try referencedMethodTarget(module, referenced_targets, entry.value)) |referenced| switch (referenced) {
+                    // A method bound to a rejected binding is a rejected
+                    // declaration, exactly like one whose own value checking
+                    // rejected.
+                    .rejected => {
+                        try entries.append(allocator, .{
+                            .key = method_key,
+                            .target = null,
+                            .inspect_override = .none,
+                        });
+                        continue;
+                    },
+                    .target => |target| blk: {
+                        switch (target.callable) {
+                            .template_root => |root| referenced_callable_ty = root,
+                            .source => |source| referenced_callable_var = source,
+                            .binding => {},
+                        }
+                        if (std.meta.activeTag(target.kind) == .procedure) {
+                            alias = methodAliasForBinding(module, owner_artifact, module_index, entry.value);
+                        }
+                        break :blk target.kind;
+                    },
+                } else
+                    // Associated values that resolve to neither a callable nor an
+                    // explicitly structural declaration are checked field access,
+                    // not static-dispatch resolutions.
+                    continue;
+                const callable_ty = referenced_callable_ty orelse try checked_types.publishMethodCallableType(
+                    allocator,
+                    module,
+                    names,
+                    referenced_callable_var orelse methodTargetCallableVar(module, def_idx, entry.value, target_kind),
                 );
-            };
-            const def_idx = entry.value.def_idx;
-            if (unsupportedGeneratedMethodBinding(module, entry.value)) continue;
-            const method_owner = try methodOwnerForRegistryEntry(module, names, entry.key.ownerIdent());
-            const method_key: MethodKey = .{
-                .owner = method_owner,
-                .method = try names.internMethodIdent(idents, entry.key.methodIdent()),
-            };
-            // A rejected declaration is still declared. Record the key with no
-            // target so dispatch resolution can tell it apart from a method no
-            // view declares, and resolve it to a checked error instead of
-            // hunting for a runtime target that cannot exist.
-            //
-            // A rejected `to_inspect` is never an inspect override: inspection
-            // renders its owner's values in the default form (design.md
-            // "Inspect Overrides"). This entry is that decision; inspection
-            // reads it through `inspectOverride`.
-            if (methodBindingIsRejectedDeclaration(module, entry.value)) {
+
                 try entries.append(allocator, .{
                     .key = method_key,
-                    .target = null,
-                    .inspect_override = null,
-                });
-                continue;
-            }
-            var referenced_callable_var: ?Var = null;
-            var alias: ?MethodAlias = null;
-            const target_kind: MethodTargetKind = if (generatedStructuralTargetForMethodBinding(module, entry.value)) |generated|
-                .{ .structural = generated }
-            else if (local_templates.entryForDef(def_idx)) |template_entry| blk: {
-                switch (template_entry.kind) {
-                    .structural => |kind| break :blk .{ .structural = kind },
-                    .callable => {
-                        const template = template_entry.template;
-                        const export_name = try names.internExportIdent(idents, method_ident);
-                        const proc_base = try names.internProcBase(.{
-                            .module_name = module_name,
-                            .export_name = export_name,
-                            .kind = .checked_source,
-                            .ordinal = @backingInt(def_idx),
-                            .source_def_idx = @backingInt(def_idx),
-                        });
-                        break :blk .{ .procedure = .{
-                            .proc = .{ .artifact = template.artifact, .proc_base = proc_base },
-                            .template = template,
-                            .runtime_target = procedureRuntimeTargetForDef(module, def_idx, method_owner),
-                        } };
+                    .target = .{
+                        .module_idx = module_idx,
+                        .def_idx = def_idx,
+                        .kind = target_kind,
+                        .callable_ty = callable_ty,
+                        .alias = alias,
                     },
-                }
-            } else if (promotedProcedureTargetForMethodBinding(module, local_templates, entry.value)) |promoted| blk: {
-                referenced_callable_var = promoted.callable_var;
-                break :blk promoted.kind;
-            } else if (localProcedureTargetForMethodBinding(module, checked_bodies, entry.key.owner, entry.value)) |local|
-                .{ .local_proc = local }
-            else if (referencedProcedureTargetForMethodBinding(
-                module,
-                local_templates,
-                checked_bodies,
-                entry.value,
-                method_owner,
-            )) |referenced| blk: {
-                referenced_callable_var = referenced.callable_var;
-                if (std.meta.activeTag(referenced.kind) == .procedure) {
-                    alias = methodAliasForBinding(module, checked_bodies, entry.value);
-                }
-                break :blk referenced.kind;
-            } else
-                // Associated values that resolve to neither a callable nor an
-                // explicitly structural declaration are checked field access,
-                // not static-dispatch resolutions.
-                continue;
-            const callable_var = referenced_callable_var orelse methodTargetCallableVar(module, def_idx, entry.value, target_kind);
-            const callable_ty = try checked_types.publishMethodCallableType(allocator, module, names, callable_var);
-
-            try entries.append(allocator, .{
-                .key = method_key,
-                .target = .{
-                    .module_idx = module_idx,
-                    .def_idx = def_idx,
-                    .kind = target_kind,
-                    .callable_ty = callable_ty,
-                    .alias = alias,
-                },
-                // Inspection calls an override from rendering workers and
-                // generic code that never hold a local procedure's declaration
-                // context, so only a procedure can be one.
-                .inspect_override = if (entry.key.methodIdent().eql(module_env.idents.to_inspect) and
-                    std.meta.activeTag(target_kind) == .procedure)
-                    try inspectOverrideCallableType(allocator, module, names, checked_types, method_owner, def_idx)
-                else
-                    null,
-            });
+                    // Inspection calls an override from rendering workers and
+                    // generic code that never hold a local procedure's declaration
+                    // context, so only a procedure or a stored top-level value
+                    // can be one.
+                    .inspect_override = .of(if (entry.key.methodIdent().eql(module_env.idents.to_inspect) and
+                        (std.meta.activeTag(target_kind) == .procedure or std.meta.activeTag(target_kind) == .callable_binding))
+                        try inspectOverrideCallableType(allocator, module, names, checked_types, method_owner, def_idx)
+                    else
+                        null),
+                });
+            }
         }
 
         finalizeMethodRegistryEntries(entries.items);
 
-        return .{ .entries = try entries.toOwnedSlice(allocator) };
+        return .{ .entries = .fromOwnedSlice(try entries.toOwnedSlice(allocator)) };
     }
 };
 
@@ -959,7 +620,7 @@ fn methodTargetCallableVar(
     target_kind: MethodTargetKind,
 ) Var {
     return switch (target_kind) {
-        .procedure => module.defType(def_idx),
+        .procedure, .callable_binding => module.defType(def_idx),
         .structural => ModuleEnv.varFrom(binding.type_node_idx),
         .local_proc => blk: {
             const raw_node = @backingInt(binding.type_node_idx);
@@ -1019,18 +680,31 @@ fn methodBindingExpr(
 /// lookup chain reaching a procedure.
 fn methodAliasForBinding(
     module: TypedCIR.Module,
-    checked_bodies: anytype,
+    owner_artifact: canonical.CheckedModuleDigest,
+    module_index: anytype,
     binding: ModuleEnv.MethodBinding,
 ) MethodAlias {
     if (module.nodeTag(binding.type_node_idx) == .def) {
         const pattern = module.moduleEnvConst().store.getDef(binding.def_idx).pattern;
-        return .{ .top_level = checked_bodies.patternIdForSource(pattern) orelse
-            base.invariant("checked static dispatch registry invariant violated: a method alias binding pattern was not checked", .{}) };
+        if (!module_index.reachesPattern(pattern)) base.invariant("checked static dispatch registry invariant violated: a method alias binding pattern was not checked", .{});
+        return .{ .module = owner_artifact, .binding = .{ .top_level = pattern } };
     }
     const expr = methodBindingExpr(module, binding) orelse
         base.invariant("checked static dispatch registry invariant violated: a local method alias binding had no value", .{});
-    return .{ .local = .{ .lookup = checked_bodies.exprIdForSource(expr) orelse
-        base.invariant("checked static dispatch registry invariant violated: a local method alias lookup was not checked", .{}) } };
+    if (!module_index.reachesExpr(expr)) base.invariant("checked static dispatch registry invariant violated: a local method alias lookup was not checked", .{});
+    return .{ .module = owner_artifact, .binding = .{ .local = .{ .lookup = expr } } };
+}
+
+/// What a method binding that is no procedure of its own reaches: the
+/// procedure its references reach, its own computed callable, or null for an
+/// associated value that is not a callable.
+fn referencedMethodTarget(
+    module: TypedCIR.Module,
+    referenced_targets: anytype,
+    binding: ModuleEnv.MethodBinding,
+) Allocator.Error!?ReferencedMethodTarget {
+    const expr_idx = methodBindingExpr(module, binding) orelse return null;
+    return try referenced_targets.methodBindingTarget(binding, expr_idx);
 }
 
 fn unsupportedGeneratedMethodBinding(
@@ -1045,7 +719,7 @@ fn unsupportedGeneratedMethodBinding(
 
 fn localProcedureTargetForMethodBinding(
     module: TypedCIR.Module,
-    checked_bodies: anytype,
+    module_index: anytype,
     owner_statement: CIR.Statement.Idx,
     binding: ModuleEnv.MethodBinding,
 ) ?LocalProcedureMethodTarget {
@@ -1065,25 +739,24 @@ fn localProcedureTargetForMethodBinding(
 
     if (!localProcedureExpr(module, decl.expr)) return null;
 
-    const expr = checked_bodies.exprIdForSource(decl.expr) orelse return null;
-    const binder = checked_bodies.patternBinderForSource(decl.pattern) orelse {
+    if (!module_index.reachesExpr(decl.expr)) return null;
+    if (!module_index.reachesPattern(decl.pattern)) {
         base.invariant(
             "checked static dispatch registry invariant violated: local method pattern {d} has no checked binder",
             .{@backingInt(decl.pattern)},
         );
-    };
-
-    const context_anchor = checked_bodies.statementIdForSource(owner_statement) orelse {
+    }
+    if (!module_index.reachesStatement(owner_statement)) {
         base.invariant(
             "checked static dispatch registry invariant violated: local method owner statement {d} has no checked statement",
             .{@backingInt(owner_statement)},
         );
-    };
+    }
 
     return .{
-        .binder = binder,
-        .expr = expr,
-        .context_anchor = context_anchor,
+        .binder = decl.pattern,
+        .expr = decl.expr,
+        .context_anchor = owner_statement,
     };
 }
 
@@ -1126,126 +799,11 @@ fn promotedProcedureTarget(
     };
 }
 
-/// Resolve a function-typed associated value bound by reference
-/// (`method = top_level_fn`) to the referenced procedure. The reference chain
-/// is followed through top-level defs and associated declarations until it
-/// reaches a procedure-backed binding; a chain that never reaches one is an
-/// associated value, not a call target, and resolves to null.
-fn referencedProcedureTargetForMethodBinding(
-    module: TypedCIR.Module,
-    local_templates: *const ProcedureTemplateLookup,
-    checked_bodies: anytype,
-    binding: ModuleEnv.MethodBinding,
-    method_owner: MethodOwner,
-) ?ReferencedProcedureTarget {
-    const module_env = module.moduleEnvConst();
-    var expr_idx = methodBindingExpr(module, binding) orelse return null;
-    // Each hop follows one value binding, and a chain can visit each binding
-    // at most once before repeating, so the node count bounds the walk.
-    var remaining: usize = module.nodeCount();
-    while (remaining > 0) : (remaining -= 1) {
-        const expr_data = module.expr(expr_idx).data;
-        if (std.meta.activeTag(expr_data) != .e_lookup_local) return null;
-        const pattern_idx = expr_data.e_lookup_local.pattern_idx;
-        if (defForBoundPattern(module_env, pattern_idx)) |target_def_idx| {
-            if (local_templates.entryForDef(target_def_idx)) |template_entry| {
-                return .{
-                    .kind = switch (template_entry.kind) {
-                        .callable => .{ .procedure = .{
-                            .proc = .{ .artifact = template_entry.template.artifact, .proc_base = template_entry.template.proc_base },
-                            .template = template_entry.template,
-                            .runtime_target = procedureRuntimeTargetForDef(module, target_def_idx, method_owner),
-                        } },
-                        .structural => |kind| .{ .structural = kind },
-                    },
-                    .callable_var = module.defType(target_def_idx),
-                };
-            }
-            expr_idx = module_env.store.getDef(target_def_idx).expr;
-            continue;
-        }
-        if (statementDeclForBoundPattern(module, pattern_idx)) |decl| {
-            if (promotedProcedureTarget(module, local_templates, decl.pattern, decl.expr)) |promoted| return promoted;
-            if (localProcedureExpr(module, decl.expr)) {
-                const expr = checked_bodies.exprIdForSource(decl.expr) orelse return null;
-                const binder = checked_bodies.patternBinderForSource(decl.pattern) orelse return null;
-                return .{
-                    .kind = .{ .local_proc = .{
-                        .binder = binder,
-                        .expr = expr,
-                        .context_anchor = checked_bodies.statementIdForSource(decl.statement) orelse return null,
-                    } },
-                    .callable_var = module.exprType(decl.expr),
-                };
-            }
-            expr_idx = decl.expr;
-            continue;
-        }
-        return null;
-    }
-    return null;
-}
-
-fn defForBoundPattern(module_env: *const ModuleEnv, pattern_idx: CIR.Pattern.Idx) ?CIR.Def.Idx {
-    for (module_env.store.sliceDefs(module_env.global_value_defs)) |def_idx| {
-        if (module_env.store.getDef(def_idx).pattern == pattern_idx) return def_idx;
-    }
-    return null;
-}
-
-const BoundDecl = struct {
-    statement: CIR.Statement.Idx,
-    pattern: CIR.Pattern.Idx,
-    expr: CIR.Expr.Idx,
-};
-
-fn statementDeclForBoundPattern(module: TypedCIR.Module, pattern_idx: CIR.Pattern.Idx) ?BoundDecl {
-    var raw_node: u32 = 0;
-    while (raw_node < module.nodeCount()) : (raw_node += 1) {
-        if (module.nodeTag(@fromBackingInt(@intCast(raw_node))) != .statement_decl) continue;
-        const statement: CIR.Statement.Idx = @fromBackingInt(@intCast(raw_node));
-        const statement_data = module.getStatement(statement);
-        if (std.meta.activeTag(statement_data) != .s_decl) continue;
-        const decl = statement_data.s_decl;
-        if (decl.pattern == pattern_idx) return .{ .statement = statement, .pattern = decl.pattern, .expr = decl.expr };
-    }
-    return null;
-}
-
-fn methodOwnerForRegistryEntry(
-    module: TypedCIR.Module,
-    names: *canonical.CanonicalNameStore,
-    owner: ModuleEnv.MethodOwner,
-) Allocator.Error!MethodOwner {
-    const owner_env = module.moduleEnvConst();
-    if (builtinOwnerForRegistryEntry(owner_env, owner.owner)) |builtin_owner| {
-        return .{ .builtin = builtin_owner };
-    }
-
-    const identity_hash = owner_env.contentIdentityHash() orelse {
-        base.invariant(
-            "checked static dispatch registry invariant violated: module '{s}' has no content identity",
-            .{owner_env.module_name},
-        );
-    };
-    const stmt_tag = std.meta.activeTag(owner_env.store.getStatement(owner.owner));
-    if (stmt_tag != .s_nominal_decl and stmt_tag != .s_alias_decl) {
-        base.invariant(
-            "checked static dispatch registry invariant violated: method owner statement {d} is not a type declaration",
-            .{@backingInt(owner.owner)},
-        );
-    }
-    return .{ .nominal = .{
-        .module = try names.internModuleIdentity(identity_hash),
-        .source_decl = @backingInt(owner.owner),
-    } };
-}
-
 fn builtinOwnerForRegistryEntry(
     module_env: *const ModuleEnv,
     owner_stmt: CIR.Statement.Idx,
 ) ?BuiltinOwner {
-    const common = module_env.idents;
+    const common = &module_env.idents;
     if (module_env.module_role != .builtin) return null;
 
     const stmt = module_env.store.getStatement(owner_stmt);
@@ -1419,13 +977,21 @@ pub const StaticDispatchDispatcher = union(enum) {
 
 /// Public `StaticDispatchOperand` declaration.
 pub const StaticDispatchOperand = union(enum) {
-    checked_expr: CheckedExprId,
+    checked_expr: CIR.Expr.Idx,
     /// The literal segments of the checked interpolation expression, passed
     /// to `from_interpolation` as a `List(Str)`.
-    generated_interpolation_segments: CheckedExprId,
+    generated_interpolation_segments: CIR.Expr.Idx,
     generated_numeral: ModuleEnv.NumeralLiteral,
-    /// A string literal's post-escape contents, passed to `from_quote` as Str.
-    generated_quote: CheckedStringLiteralId,
+    /// The post-escape contents of the string literal at this CIR node (an
+    /// expression or a string literal pattern), passed to `from_quote` as Str
+    /// (`checked_bodies.CheckedBodies.quoteText`).
+    generated_quote: u32,
+    /// The value a custom literal pattern matches, read through the pattern
+    /// itself as its binder.
+    literal_pattern_value: CIR.Pattern.Idx,
+    /// A custom literal pattern's literal converted at the pattern's type
+    /// (`checked_bodies.CheckedBodies.literalConversion`).
+    literal_pattern_conversion: CIR.Pattern.Idx,
 };
 
 /// Public `StructuralKind` declaration.
@@ -1638,8 +1204,8 @@ pub const EvidenceNode = struct {
     target: MethodTarget,
     /// Exact checked dispatcher type that selected this target. Defaulted
     /// literal evidence has no concrete source type and records null.
-    dispatcher_ty: ?CheckedTypeId = null,
-    generated_codec_derivation: ?GeneratedCodecDerivationId = null,
+    dispatcher_ty: collections.OptionalId(CheckedTypeId) = .none,
+    generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
     instantiation: EvidenceTargetInstantiation,
     nested: EvidenceNested = .{ .resolved = .{} },
     /// Range into `StaticDispatchPlanTable.site_substitutions`: the checked
@@ -1649,6 +1215,24 @@ pub const EvidenceNode = struct {
     subst: artifact_serialize.Span = .{},
 };
 
+/// A use of a name a destructuring scheme alias binds (`(twice, _) =
+/// doubling`): the quantified variables of the name's scheme, in the order
+/// the use's site substitution (`SiteEvidenceEntry.subst_start`) gives
+/// their types, so the declaration's lookup can be instantiated at the use
+/// (design.md "Polymorphic Constants").
+pub const DestructuredUse = extern struct {
+    /// The CIR node of the use.
+    key: u32,
+    /// Range into `StaticDispatchPlanTable.site_substitutions`.
+    formals_start: u32,
+    formals_len: u32,
+    /// Range into `StaticDispatchPlanTable.site_substitutions`: the
+    /// declaration's lookup's substitution with the name's variables at the
+    /// use's types, which the use's edge instantiates the lookup's scheme at.
+    subst_start: u32 = 0,
+    subst_len: u32 = 0,
+};
+
 /// Public `SiteEvidenceEntry` declaration.
 ///
 /// Evidence for one instantiation site (keyed by the checked expression of the
@@ -1656,7 +1240,7 @@ pub const EvidenceNode = struct {
 /// order: a range into `StaticDispatchPlanTable.evidence_refs`. Sorted by key
 /// for binary search (transform D).
 pub const SiteEvidenceEntry = extern struct {
-    /// `@backingInt` of the site's `CheckedExprId`.
+    /// The CIR node of the instantiation site.
     key: u32,
     start: u32,
     len: u32,
@@ -1665,11 +1249,9 @@ pub const SiteEvidenceEntry = extern struct {
     /// at this site, in the scheme's `scheme_vars` order.
     subst_start: u32 = 0,
     subst_len: u32 = 0,
-    /// For a stored nested-function use, `@backingInt` of the checked type of
-    /// the instance the containing value stores; `no_site_instance` otherwise.
-    instance_ty: u32 = no_site_instance,
-
-    pub const no_site_instance = std.math.maxInt(u32);
+    /// For a stored nested-function use, the checked type of the instance the
+    /// containing value stores; absent otherwise.
+    instance_ty: collections.OptionalId(CheckedTypeId) = .none,
 };
 
 /// Public `EvidencePathStep` declaration: one semantic step from a type to a
@@ -1682,16 +1264,14 @@ pub const EvidencePathStep = dispatch_evidence.PathStep;
 /// param vector share their common prefixes.
 pub const EvidencePathNode = dispatch_evidence.PathNode;
 
-pub const no_evidence_path_node = dispatch_evidence.no_path_node;
-
 /// Public `EvidencePathMemo` declaration: resolves published path nodes once
 /// each per root.
 pub const EvidencePathMemo = dispatch_evidence.PathMemo;
 
 /// Public `EvidencePath` declaration: a published path, named by its last node
-/// in the template table's `evidence_path_nodes`.
+/// in the template table's `evidence_path_nodes`, absent for the empty path.
 pub const EvidencePath = struct {
-    last: u32 = no_evidence_path_node,
+    last: collections.OptionalU32 = .none,
     len: u32 = 0,
 };
 
@@ -1720,12 +1300,36 @@ pub const EvidenceParamRecord = struct {
     /// `DispatchRefScope.scheme_vars`): the substitution entry this
     /// obligation's receiver is read from. Composite scheme requirements are
     /// supplied by checked evidence and have no quantified-variable slot.
-    slot: ?u32,
+    slot: collections.OptionalU32,
     /// Checker-recorded derived implementation permitted when the concrete
     /// dispatcher has no registered method target.
-    structural: ?StructuralKind = null,
+    structural: collections.OptionalEnum(StructuralKind) = .none,
     source: EvidenceParamSource = .scheme_callable,
     path: EvidencePath = .{},
+    /// For a captured codec requirement (`.scheme_requirement`) that the
+    /// owning scheme's body hands on from an edge at its own scope rather
+    /// than dispatching it itself: that edge, and the evidence parameter of
+    /// the scheme the edge instantiates that this one fills there.
+    forwarded: ForwardedRequirement = .{},
+};
+
+/// An edge inside a scheme's body that instantiates another scheme: a use of
+/// a procedure (the use's lookup expression) or a dispatch edge (its
+/// evidence node).
+pub const RequirementEdge = union(enum(u8)) {
+    none,
+    use: CIR.Expr.Idx,
+    node: EvidenceNodeId,
+};
+
+/// Where a captured codec requirement of a scheme comes from when the
+/// scheme's body hands it on (`EvidenceParamRecord.forwarded`): the edge at
+/// the scheme's own scope whose evidence fills `callee_param` of the
+/// instantiated scheme with this requirement. A requirement the body
+/// dispatches itself has no edge.
+pub const ForwardedRequirement = struct {
+    edge: RequirementEdge = .none,
+    callee_param: u32 = 0,
 };
 
 /// Exact producer-authored source of an evidence parameter's dispatcher.
@@ -1743,7 +1347,16 @@ pub const EvidenceParamSource = union(enum) {
     /// the receiver by relating the selected targets of its requirements.
     use_site_only,
     explicit_default: NumericDefaultPhase,
-    erased_row_remainder,
+    /// A requirement a row variable holds for the record or tag union that
+    /// row ends (design.md "Methods On Open Rows"). `slot` is the row
+    /// variable's; `dispatcher_ty` is the record or tag union, whose type at
+    /// each instantiation answers the requirement.
+    open_row_value,
+    /// A requirement a row variable holds that is not about the value its row
+    /// ends (a derived codec's requirement on the fields the row stands
+    /// for): pathless, since closing erases the row variable; `dispatcher_ty`
+    /// is the row variable.
+    row_remainder,
 };
 
 /// Where a procedure target's nested evidence comes from. `from_target` is a
@@ -1776,7 +1389,7 @@ pub fn procedureEvidenceSchema(params: []const EvidenceParamRecord) ProcedureEvi
             } else {
                 return .requires_record;
             },
-            .constraint_callable, .use_site_only, .erased_row_remainder => return .requires_record,
+            .constraint_callable, .use_site_only, .open_row_value, .row_remainder => return .requires_record,
         }
     }
     if (scheme_requirements == params.len) return .from_target;
@@ -1837,7 +1450,10 @@ pub const CheckedCallResolution = union(enum) {
 
 /// Public `StaticDispatchCallPlan` declaration.
 pub const StaticDispatchCallPlan = struct {
-    expr: CheckedExprId,
+    /// The CIR node of the dispatch site: a dispatching expression, a
+    /// literal expression, or a custom literal pattern (whose node keys both
+    /// its conversion plan and its equality plan).
+    node: u32,
     method: canonical.MethodNameId,
     dispatcher: StaticDispatchDispatcher,
     dispatcher_ty: CheckedTypeId,
@@ -1846,17 +1462,24 @@ pub const StaticDispatchCallPlan = struct {
     args: artifact_serialize.Span = .{},
     result_mode: StaticDispatchResultMode,
     /// Exact generated-codec contract selected for a structural parser or
-    /// encoder call. Null for every other resolution kind.
-    generated_codec_derivation: ?GeneratedCodecDerivationId = null,
+    /// encoder call. Absent for every other resolution kind.
+    generated_codec_derivation: collections.OptionalId(GeneratedCodecDerivationId) = .none,
     /// Assigned by `resolveTotalDispatchPlans` during CheckedModule construction; the default is
     /// a construction placeholder the pass overwrites for every plan.
     resolution: CheckedCallResolution = .checked_error,
 
     /// The plan's operands within its table's pool.
-    pub fn argsSlice(self: StaticDispatchCallPlan, table: *const StaticDispatchPlanTable) []const StaticDispatchOperand {
-        return table.operand_pool[self.args.start .. self.args.start + self.args.len];
+    pub fn argsSlice(self: *const StaticDispatchCallPlan, table: *const StaticDispatchPlanTable) []const StaticDispatchOperand {
+        return table.operand_pool.items()[self.args.start .. self.args.start + self.args.len];
     }
 };
+
+comptime {
+    std.debug.assert(@sizeOf(StaticDispatchCallPlan) == 88);
+    std.debug.assert(@sizeOf(EvidenceNode) == 184);
+    std.debug.assert(@sizeOf(EvidenceParamRecord) == 56);
+    std.debug.assert(@sizeOf(MethodRegistryEntry) == 176);
+}
 
 /// Public `StaticDispatchPlanId` declaration.
 pub const StaticDispatchPlanId = enum(u32) { _ };
@@ -1885,6 +1508,12 @@ pub const GeneratedCodecCallResolution = union(enum(u8)) {
     checked_error,
     callable: EvidenceNodeId,
     structural: GeneratedCodecDerivationId,
+    /// The call's subject is a type variable of the definition whose dispatch
+    /// uses this contract, and its method is that variable's where-clause
+    /// requirement. The index names a `StaticDispatchPlanTable.evidence_refs`
+    /// entry whose resolution is `.constraint`: the enclosing evidence
+    /// parameter each specialization of the definition supplies.
+    forwarded: u32,
 };
 
 /// One exact method edge inside a compiler-generated parser or encoder.
@@ -1896,9 +1525,13 @@ pub const GeneratedCodecCall = struct {
     method_role: u32,
     dispatcher_ty: CheckedTypeId,
     callable_ty: CheckedTypeId,
-    subject_ty: ?CheckedTypeId = null,
+    subject_ty: collections.OptionalId(CheckedTypeId) = .none,
     resolution: GeneratedCodecCallResolution = .pending,
 };
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(GeneratedCodecCall) == 28);
+}
 
 /// Exact checked contract for one compiler-generated codec instantiation.
 pub const GeneratedCodecDerivation = struct {
@@ -1910,6 +1543,10 @@ pub const GeneratedCodecDerivation = struct {
     /// recorded it.
     content: GeneratedCodecContentDigest = .{},
     kind: GeneratedCodecDerivationKind,
+    /// Whether this contract, or a contract it nests, has a `.forwarded`
+    /// call. Lowering reads the selecting site's evidence for such a
+    /// contract's forwarded calls; any other contract needs none.
+    forwarded: bool = false,
     source_constructor_ty: CheckedTypeId,
     source_runtime_ty: CheckedTypeId,
     source_shape_ty: CheckedTypeId,
@@ -1929,8 +1566,8 @@ pub const GeneratedCodecDerivation = struct {
     error_ty: CheckedTypeId,
     calls: artifact_serialize.Span = .{},
 
-    pub fn callsSlice(self: GeneratedCodecDerivation, table: *const StaticDispatchPlanTable) []const GeneratedCodecCall {
-        return table.generated_codec_calls[self.calls.start .. self.calls.start + self.calls.len];
+    pub fn callsSlice(self: *const GeneratedCodecDerivation, table: *const StaticDispatchPlanTable) []const GeneratedCodecCall {
+        return table.generated_codec_calls.items()[self.calls.start .. self.calls.start + self.calls.len];
     }
 };
 
@@ -1939,8 +1576,14 @@ pub const IteratorForPlanId = enum(u32) { _ };
 
 /// Public `IteratorDispatchOperand` declaration.
 pub const IteratorDispatchOperand = union(enum) {
-    checked_expr: CheckedExprId,
+    checked_expr: CIR.Expr.Idx,
     loop_iterator_state,
+    /// The empty `List(item)` an interpolation's iterator is built from.
+    interpolation_seed,
+    /// The iterator an interpolation has built so far.
+    interpolation_iterator,
+    /// The interpolated value an interpolation appends next.
+    interpolation_value,
 };
 
 /// Public `IteratorDispatchCall` declaration.
@@ -1956,7 +1599,7 @@ pub const IteratorDispatchCall = struct {
     resolution: CheckedCallResolution = .checked_error,
 
     pub fn argsSlice(self: IteratorDispatchCall, table: *const StaticDispatchPlanTable) []const IteratorDispatchOperand {
-        return table.iter_operand_pool[self.args.start .. self.args.start + self.args.len];
+        return table.iter_operand_pool.items()[self.args.start .. self.args.start + self.args.len];
     }
 };
 
@@ -1973,13 +1616,17 @@ pub const IteratorStepTopology = struct {
     skip_payload_ty: CheckedTypeId,
 };
 
-/// Checker-owned labels that define the public iterator representation.
-/// Monotype consumes these exact ids when refining the public backing into a
-/// private generated iterator; it never recovers field or tag roles from text.
+/// Checker-owned labels of the public iterator backing record. Monotype
+/// consumes these exact ids where the compiler itself builds or reads an
+/// iterator value (the `FieldNames` intrinsic and the `for` step shape); it
+/// never recovers field or tag roles from text.
 pub const IteratorRepresentationTopology = struct {
     len_field: canonical.RecordFieldLabelId,
     step_field: canonical.RecordFieldLabelId,
-    known_tag: canonical.TagLabelId,
+    /// The length field's `Try(U64, [Unknown])`: its `Ok` and `Err` tags, and
+    /// the `Unknown` tag of `Err`'s payload.
+    ok_tag: canonical.TagLabelId,
+    err_tag: canonical.TagLabelId,
     unknown_tag: canonical.TagLabelId,
     done_tag: canonical.TagLabelId,
     one_tag: canonical.TagLabelId,
@@ -1989,14 +1636,47 @@ pub const IteratorRepresentationTopology = struct {
 };
 
 /// Public `IteratorForPlan` declaration.
+///
+/// The two synthetic iterator dispatches a construct owns: a `for` loop's
+/// `iter` over its iterable and `next` over its iterator state each round, or
+/// an interpolation's `iter` over an empty list and `append` over its
+/// iterator for each interpolated value.
 pub const IteratorForPlan = struct {
     iter: IteratorDispatchCall,
+    /// `next` for a loop, `append` for an interpolation.
     next: IteratorDispatchCall,
-    iterable: CheckedExprId,
     item_ty: CheckedTypeId,
     iterator_ty: CheckedTypeId,
-    step_ty: CheckedTypeId,
-    step_topology: IteratorStepTopology,
+    site: Site,
+
+    pub const Site = union(enum) {
+        for_loop: ForLoop,
+        interpolation: Interpolation,
+    };
+
+    pub const ForLoop = struct {
+        iterable: CIR.Expr.Idx,
+        step_ty: CheckedTypeId,
+        step_topology: IteratorStepTopology,
+    };
+
+    pub const Interpolation = struct {
+        expr: CIR.Expr.Idx,
+        /// The empty `List(item)` the iterator is built from.
+        seed_list_ty: CheckedTypeId,
+    };
+
+    /// The plan's `for` loop site; the plan is a loop's.
+    pub fn forLoopSite(self: *const IteratorForPlan) ForLoop {
+        std.debug.assert(self.site == .for_loop);
+        return self.site.for_loop;
+    }
+
+    /// The plan's interpolation site; the plan is an interpolation's.
+    pub fn interpolationSite(self: *const IteratorForPlan) Interpolation {
+        std.debug.assert(self.site == .interpolation);
+        return self.site.interpolation;
+    }
 };
 
 /// Public `StaticDispatchPlanTable` declaration.
@@ -2051,55 +1731,59 @@ fn sortedPlanKVs(allocator: Allocator, entries: *std.ArrayListUnmanaged(PlanKV))
 /// sorted expr/node → plan indexes, and the shared operand pools the plans reference
 /// (transform D). Reconstituted as plain slices on deserialize.
 pub const StaticDispatchPlanTable = struct {
-    plans: []StaticDispatchCallPlan = &.{},
-    /// `CIR.Expr.Idx` -> `StaticDispatchPlanId`, sorted by key (transform D).
-    by_expr: []PlanKV = &.{},
+    plans: collections.SafeList(StaticDispatchCallPlan) = .{},
+    /// The CIR node of a dispatching expression or of a custom literal
+    /// pattern's equality -> `StaticDispatchPlanId`, sorted by key
+    /// (transform D).
+    by_node: collections.SafeList(PlanKV) = .{},
     /// `CIR.Node.Idx` -> `StaticDispatchPlanId`, sorted by key.
-    numeral_by_node: []PlanKV = &.{},
+    numeral_by_node: collections.SafeList(PlanKV) = .{},
     /// `CIR.Node.Idx` -> `StaticDispatchPlanId`, sorted by key.
-    quote_by_node: []PlanKV = &.{},
-    iterator_for_plans: []IteratorForPlan = &.{},
+    quote_by_node: collections.SafeList(PlanKV) = .{},
+    iterator_for_plans: collections.SafeList(IteratorForPlan) = .{},
     /// One checker-authored public iterator representation topology per
     /// `IteratorOwner`, indexed by its ordinal.
-    iterator_topologies: []IteratorRepresentationTopology = &.{},
+    iterator_topologies: collections.SafeList(IteratorRepresentationTopology) = .{},
     /// `CIR.Node.Idx` -> `IteratorForPlanId`, sorted by key.
-    iterator_for_by_node: []PlanKV = &.{},
+    iterator_for_by_node: collections.SafeList(PlanKV) = .{},
     /// Build-time collection of every plan referenced by each template.
     /// CheckedModule construction consumes this to resolve evidence, then outputs the
     /// category-specific pools below for post-check consumers.
-    template_refs: []StaticDispatchPlanId = &.{},
+    template_refs: collections.SafeList(StaticDispatchPlanId) = .{},
     /// Direct calls grouped by checked procedure template.
-    direct_template_refs: []StaticDispatchPlanId = &.{},
+    direct_template_refs: collections.SafeList(StaticDispatchPlanId) = .{},
     /// Evidence-dependent or representation-sensitive relations grouped by
     /// checked procedure template.
-    dispatch_relation_refs: []StaticDispatchPlanId = &.{},
+    dispatch_relation_refs: collections.SafeList(StaticDispatchPlanId) = .{},
     /// Shared flat pool of plan operands (transform-B side list).
-    operand_pool: []const StaticDispatchOperand = &.{},
+    operand_pool: collections.SafeList(StaticDispatchOperand) = .{},
     /// Shared flat pool of iterator-plan operands.
-    iter_operand_pool: []const IteratorDispatchOperand = &.{},
+    iter_operand_pool: collections.SafeList(IteratorDispatchOperand) = .{},
     /// Concrete dispatch targets with nested evidence (`EvidenceNodeId`s).
-    evidence_nodes: []EvidenceNode = &.{},
+    evidence_nodes: collections.SafeList(EvidenceNode) = .{},
     /// Flat pool of evidence: node `nested` ranges and site-evidence ranges.
-    evidence_refs: []CheckedEvidence = &.{},
+    evidence_refs: collections.SafeList(CheckedEvidence) = .{},
     /// Checked-expr-keyed evidence for instantiation sites, sorted by key.
-    site_evidence: []SiteEvidenceEntry = &.{},
+    site_evidence: collections.SafeList(SiteEvidenceEntry) = .{},
     /// Flat pool backing `SiteEvidenceEntry` substitution ranges.
-    site_substitutions: []const CheckedTypeId = &.{},
+    site_substitutions: collections.SafeList(CheckedTypeId) = .{},
+    /// Each use of a name a destructuring scheme alias binds, sorted by key.
+    destructured_uses: collections.SafeList(DestructuredUse) = .{},
     /// Per procedure template (indexed like the template table), the
     /// chain-free evidence of the template's root edge: how each of its own
     /// obligations resolves when nothing instantiates it (a compile-time
     /// root, a platform requirement, a const-eval entry). A range into
     /// `evidence_refs`. Null explicitly marks a scheme-only procedure that
     /// requires instantiation evidence and cannot be invoked as a bare root.
-    template_root_evidence: []const ?artifact_serialize.Span = &.{},
+    template_root_evidence: collections.SafeList(?artifact_serialize.Span) = .{},
     /// Exact generated-codec contracts emitted by checking.
-    generated_codec_derivations: []GeneratedCodecDerivation = &.{},
+    generated_codec_derivations: collections.SafeList(GeneratedCodecDerivation) = .{},
     /// Shared flat pool backing `GeneratedCodecDerivation.calls`.
-    generated_codec_calls: []GeneratedCodecCall = &.{},
+    generated_codec_calls: collections.SafeList(GeneratedCodecCall) = .{},
 
     pub const Serialized = extern struct {
         plans: SerializedSlice(StaticDispatchCallPlan) = .{},
-        by_expr: SerializedSlice(PlanKV) = .{},
+        by_node: SerializedSlice(PlanKV) = .{},
         numeral_by_node: SerializedSlice(PlanKV) = .{},
         quote_by_node: SerializedSlice(PlanKV) = .{},
         iterator_for_plans: SerializedSlice(IteratorForPlan) = .{},
@@ -2114,14 +1798,15 @@ pub const StaticDispatchPlanTable = struct {
         evidence_refs: SerializedSlice(CheckedEvidence) = .{},
         site_evidence: SerializedSlice(SiteEvidenceEntry) = .{},
         site_substitutions: SerializedSlice(CheckedTypeId) = .{},
+        destructured_uses: SerializedSlice(DestructuredUse) = .{},
         template_root_evidence: SerializedSlice(?artifact_serialize.Span) = .{},
         generated_codec_derivations: SerializedSlice(GeneratedCodecDerivation) = .{},
         generated_codec_calls: SerializedSlice(GeneratedCodecCall) = .{},
 
         comptime {
-            // 19 side lists → 19 base-pointer fixups on deserialize, never a
+            // 20 side lists → 20 base-pointer fixups on deserialize, never a
             // function of how many plans/operands the table holds.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 19);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 20);
         }
 
         const Serde = artifact_serialize.SliceStoreSerde(StaticDispatchPlanTable, @This());
@@ -2134,7 +1819,7 @@ pub const StaticDispatchPlanTable = struct {
         module: TypedCIR.Module,
         names: *canonical.CanonicalNameStore,
         checked_types: anytype,
-        checked_bodies: anytype,
+        bodies: anytype,
         build_data: *PlanTableBuildData,
     ) Allocator.Error!StaticDispatchPlanTable {
         var plans = std.ArrayList(StaticDispatchCallPlan).empty;
@@ -2150,8 +1835,8 @@ pub const StaticDispatchPlanTable = struct {
         errdefer iter_operand_pool.deinit(allocator);
         // Each source node -> plan index is recorded as it is planned and
         // ordered by key once every plan is known.
-        var by_expr: std.ArrayListUnmanaged(PlanKV) = .empty;
-        defer by_expr.deinit(allocator);
+        var by_node: std.ArrayListUnmanaged(PlanKV) = .empty;
+        defer by_node.deinit(allocator);
         var numeral_by_node: std.ArrayListUnmanaged(PlanKV) = .empty;
         defer numeral_by_node.deinit(allocator);
         var quote_by_node: std.ArrayListUnmanaged(PlanKV) = .empty;
@@ -2169,7 +1854,8 @@ pub const StaticDispatchPlanTable = struct {
             iterator_topologies[@backingInt(owner)] = .{
                 .len_field = try names.internRecordFieldLabel("len_if_known"),
                 .step_field = try names.internRecordFieldLabel(owner.stepFieldName()),
-                .known_tag = try names.internTagLabel("Known"),
+                .ok_tag = try names.internTagLabel("Ok"),
+                .err_tag = try names.internTagLabel("Err"),
                 .unknown_tag = try names.internTagLabel("Unknown"),
                 .done_tag = try names.internTagLabel("Done"),
                 .one_tag = try names.internTagLabel("One"),
@@ -2181,33 +1867,24 @@ pub const StaticDispatchPlanTable = struct {
         var iterator_for_by_node: std.ArrayListUnmanaged(PlanKV) = .empty;
         defer iterator_for_by_node.deinit(allocator);
 
-        var constraint_index = try StaticDispatchConstraintIndex.fromModule(allocator, module, checked_bodies);
+        var constraint_index = try StaticDispatchConstraintIndex.fromModule(allocator, module, bodies);
         defer constraint_index.deinit(allocator);
 
-        var node_idx: u32 = 0;
-        while (node_idx < module.nodeCount()) : (node_idx += 1) {
-            const tag = module.nodeTag(@fromBackingInt(@intCast(node_idx)));
-            if (tag != .expr_dispatch_call and
-                tag != .expr_interpolation and
-                tag != .expr_type_dispatch_call and
-                tag != .expr_type_dispatch_call_dispatcher and
-                tag != .expr_method_eq) continue;
-
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_idx));
-            const checked_expr = checked_bodies.exprIdForSource(expr_idx) orelse continue;
+        for (bodies.index().dispatchExprs()) |node_idx| {
+            const expr_idx: CIR.Expr.Idx = @fromBackingInt(node_idx);
             const expr = module.expr(expr_idx);
-            const checked_expr_data = checked_bodies.expr(checked_expr).data;
+            const checked_expr_data = bodies.exprData(expr_idx);
             const idents = module.identStoreConst();
             const plan_id: StaticDispatchPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(plans.items.len))));
-            const dispatch_expr_tag = std.meta.stringToEnum(DispatchExprTag, @tagName(std.meta.activeTag(expr.data))) orelse unreachable; // the node-tag filter above admits only nodes that decode to these expression tags
+            const dispatch_expr_tag = std.meta.stringToEnum(DispatchExprTag, @tagName(std.meta.activeTag(expr.data))) orelse unreachable; // the module index lists only expressions that decode to these tags
             switch (dispatch_expr_tag) {
                 .e_dispatch_call => {
                     const dispatch_call = expr.data.e_dispatch_call;
                     const explicit_args = module.sliceExpr(dispatch_call.args);
-                    const ar = try pushExprOperands(&operand_pool, allocator, checked_bodies, dispatch_call.receiver, explicit_args);
+                    const ar = try pushExprOperands(&operand_pool, allocator, bodies, dispatch_call.receiver, explicit_args);
 
                     try plans.append(allocator, .{
-                        .expr = checked_expr,
+                        .node = node_idx,
                         .method = try names.internMethodIdent(idents, dispatch_call.method_name),
                         .dispatcher = .{ .arg = 0 },
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, module.exprType(dispatch_call.receiver)),
@@ -2223,16 +1900,18 @@ pub const StaticDispatchPlanTable = struct {
                 .e_interpolation => {
                     const interpolation = expr.data.e_interpolation;
                     if (std.meta.activeTag(checked_expr_data) != .interpolation) continue;
-                    const args = [_]StaticDispatchOperand{.{ .generated_interpolation_segments = checked_expr }};
+                    const args = [_]StaticDispatchOperand{.{ .generated_interpolation_segments = expr_idx }};
                     const from_interpolation = try names.internMethodName("from_interpolation");
-                    const constraint_fn_var = interpolation.constraint_fn_var orelse
-                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no constraint function variable", .{});
+                    // An interpolation introduced as the builtin `Str` has
+                    // no dispatch, so it has no plan (design.md "Concrete
+                    // Builtin Interpolation Introduction").
+                    const constraint_fn_var = interpolation.constraint_fn_var orelse continue;
                     const dispatcher_var = interpolation.dispatcher_var orelse
                         base.invariant("checked static dispatch registry invariant violated: checked interpolation has no dispatcher variable", .{});
                     const ar = try pushOperands(StaticDispatchOperand, &operand_pool, allocator, &args);
 
                     try plans.append(allocator, .{
-                        .expr = checked_expr,
+                        .node = node_idx,
                         .method = from_interpolation,
                         .dispatcher = .type_only,
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, dispatcher_var),
@@ -2245,13 +1924,59 @@ pub const StaticDispatchPlanTable = struct {
                         .constraint_fn_var = constraint_fn_var,
                         .literal_kind = .interpolation,
                     });
+
+                    // The iterator the assembler receives: `iter` on an empty
+                    // `List(item)`, then `append` for each value.
+                    const item_var = interpolation.item_var orelse
+                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no item variable", .{});
+                    const iterator_var = interpolation.iterator_var orelse
+                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no iterator variable", .{});
+                    const seed_list_var = interpolation.seed_list_var orelse
+                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no seed list variable", .{});
+                    const iter_fn_var = interpolation.iter_fn_var orelse
+                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no iter dispatch variable", .{});
+                    const append_fn_var = interpolation.append_fn_var orelse
+                        base.invariant("checked static dispatch registry invariant violated: checked interpolation has no append dispatch variable", .{});
+                    const iterator_ty = try checkedTypeIdForVar(allocator, module, checked_types, iterator_var);
+                    const seed_list_ty = try checkedTypeIdForVar(allocator, module, checked_types, seed_list_var);
+                    const iterator_for_id: IteratorForPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(iterator_for_plans.items.len))));
+                    var iter_args = [_]IteratorDispatchOperand{.interpolation_seed};
+                    const iter_ar = try pushOperands(IteratorDispatchOperand, &iter_operand_pool, allocator, &iter_args);
+                    var append_args = [_]IteratorDispatchOperand{ .interpolation_iterator, .interpolation_value };
+                    const append_ar = try pushOperands(IteratorDispatchOperand, &iter_operand_pool, allocator, &append_args);
+                    try iterator_for_plans.append(allocator, .{
+                        .iter = .{
+                            .method = try names.internMethodName("iter"),
+                            .dispatcher_ty = seed_list_ty,
+                            .callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, iter_fn_var),
+                            .dispatcher_arg_index = 0,
+                            .args = iter_ar,
+                        },
+                        .next = .{
+                            .method = try names.internMethodName("append"),
+                            .dispatcher_ty = iterator_ty,
+                            .callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, append_fn_var),
+                            .dispatcher_arg_index = 0,
+                            .args = append_ar,
+                        },
+                        .item_ty = try checkedTypeIdForVar(allocator, module, checked_types, item_var),
+                        .iterator_ty = iterator_ty,
+                        .site = .{ .interpolation = .{ .expr = expr_idx, .seed_list_ty = seed_list_ty } },
+                    });
+                    try iterator_plan_sources.append(allocator, .{
+                        .iter_dispatcher_var = seed_list_var,
+                        .next_dispatcher_var = iterator_var,
+                        .iter_fn_var = iter_fn_var,
+                        .next_fn_var = append_fn_var,
+                    });
+                    try iterator_for_by_node.append(allocator, .{ .key = @backingInt(expr_idx), .val = @backingInt(iterator_for_id) });
                 },
                 .e_type_dispatch_call => {
                     const dispatch_call = expr.data.e_type_dispatch_call;
-                    const ar = try pushExprOperands(&operand_pool, allocator, checked_bodies, null, module.sliceExpr(dispatch_call.args));
+                    const ar = try pushExprOperands(&operand_pool, allocator, bodies, null, module.sliceExpr(dispatch_call.args));
 
                     try plans.append(allocator, .{
-                        .expr = checked_expr,
+                        .node = node_idx,
                         .method = try names.internMethodIdent(idents, dispatch_call.method_name),
                         .dispatcher = .type_only,
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, typeDispatchCallDispatcherVar(module.moduleEnvConst(), dispatch_call.owner)),
@@ -2266,10 +1991,10 @@ pub const StaticDispatchPlanTable = struct {
                 },
                 .e_method_eq => {
                     const eq = expr.data.e_method_eq;
-                    const ar = try pushExprOperands(&operand_pool, allocator, checked_bodies, eq.lhs, &.{eq.rhs});
+                    const ar = try pushExprOperands(&operand_pool, allocator, bodies, eq.lhs, &.{eq.rhs});
 
                     try plans.append(allocator, .{
-                        .expr = checked_expr,
+                        .node = node_idx,
                         .method = try names.internMethodIdent(idents, module.commonIdents().is_eq),
                         .dispatcher = .{ .arg = 0 },
                         .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, module.exprType(eq.lhs)),
@@ -2292,7 +2017,7 @@ pub const StaticDispatchPlanTable = struct {
                     });
                 },
             }
-            try by_expr.append(allocator, .{ .key = @backingInt(expr_idx), .val = @backingInt(plan_id) });
+            try by_node.append(allocator, .{ .key = @backingInt(expr_idx), .val = @backingInt(plan_id) });
         }
 
         const module_env = module.moduleEnvConst();
@@ -2307,23 +2032,22 @@ pub const StaticDispatchPlanTable = struct {
             has_subject: bool,
             subject_bucket: u64,
         };
-        const no_role_candidate = std.math.maxInt(u32);
         const GeneratedCodecRoleCandidate = struct {
             subject_ty: ?CheckedTypeId,
             role: u32,
-            next: u32 = no_role_candidate,
+            next: collections.OptionalU32 = .none,
         };
         // A role key's candidates, chained through `role_candidate_pool` in
-        // the order they were added.
-        const GeneratedCodecRoleChain = struct { first: u32, last: u32 };
+        // the order they were added; absent ends for an empty chain.
+        const GeneratedCodecRoleChain = struct { first: collections.OptionalU32 = .none, last: collections.OptionalU32 = .none };
         var role_candidates: std.AutoHashMapUnmanaged(GeneratedCodecRoleKey, GeneratedCodecRoleChain) = .empty;
         defer role_candidates.deinit(allocator);
         var role_candidate_pool: std.ArrayListUnmanaged(GeneratedCodecRoleCandidate) = .empty;
         defer role_candidate_pool.deinit(allocator);
         var next_role_by_method = collections.DenseMap(canonical.MethodNameId, u32).init(allocator);
         defer next_role_by_method.deinit();
-        for (module_env.generated_codec_derivations.items.items) |derivation| {
-            const source_calls = module_env.generated_codec_calls.items.items[derivation.calls_start..][0..derivation.calls_len];
+        for (module_env.generated_codec_derivations.items()) |derivation| {
+            const source_calls = module_env.generated_codec_calls.items()[derivation.calls_start..][0..derivation.calls_len];
             const calls_start: u32 = @intCast(generated_codec_calls.items.len);
             role_candidates.clearRetainingCapacity();
             role_candidate_pool.clearRetainingCapacity();
@@ -2332,21 +2056,22 @@ pub const StaticDispatchPlanTable = struct {
                 const method = try names.internMethodIdent(module.identStoreConst(), @bitCast(call.method_ident));
                 const dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(call.dispatcher_var)));
                 const callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(call.callable_var)));
-                const subject_ty = if (call.subject_var == ModuleEnv.GeneratedCodecCall.no_subject_var)
-                    null
+                const subject_ty = if (call.subject_var.get()) |subject_var|
+                    try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(subject_var)))
                 else
-                    try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(call.subject_var)));
+                    null;
                 const role_key = GeneratedCodecRoleKey{
                     .method = method,
                     .has_subject = subject_ty != null,
                     .subject_bucket = if (subject_ty) |subject| checked_type_view.aliasTransparentBucketKey(subject) else 0,
                 };
                 const candidates_entry = try role_candidates.getOrPut(allocator, role_key);
-                if (!candidates_entry.found_existing) candidates_entry.value_ptr.* = .{ .first = no_role_candidate, .last = no_role_candidate };
+                if (!candidates_entry.found_existing) candidates_entry.value_ptr.* = .{};
                 var method_role: ?u32 = null;
-                var candidate_index = candidates_entry.value_ptr.first;
-                while (candidate_index != no_role_candidate) : (candidate_index = role_candidate_pool.items[candidate_index].next) {
+                var next_candidate = candidates_entry.value_ptr.first;
+                while (next_candidate.get()) |candidate_index| {
                     const candidate = role_candidate_pool.items[candidate_index];
+                    next_candidate = candidate.next;
                     if (subject_ty == null) {
                         method_role = candidate.role;
                         break;
@@ -2369,19 +2094,19 @@ pub const StaticDispatchPlanTable = struct {
                         .role = method_role.?,
                     });
                     const chain = candidates_entry.value_ptr;
-                    if (chain.last == no_role_candidate) {
-                        chain.first = added;
+                    if (chain.last.get()) |last| {
+                        role_candidate_pool.items[last].next = .some(added);
                     } else {
-                        role_candidate_pool.items[chain.last].next = added;
+                        chain.first = .some(added);
                     }
-                    chain.last = added;
+                    chain.last = .some(added);
                 }
                 try generated_codec_calls.append(allocator, .{
                     .method = method,
                     .method_role = method_role.?,
                     .dispatcher_ty = dispatcher_ty,
                     .callable_ty = callable_ty,
-                    .subject_ty = subject_ty,
+                    .subject_ty = .of(subject_ty),
                 });
             }
             try generated_codec_derivations.append(allocator, .{
@@ -2415,18 +2140,7 @@ pub const StaticDispatchPlanTable = struct {
                 .unresolved => base.invariant("unresolved numeral dispatch plan reached checked publication", .{}),
             }
             const node: CIR.Node.Idx = @fromBackingInt(@intCast(numeral_plan.node_idx));
-            const checked_expr = checked_bodies.exprIdAtRawNode(numeral_plan.node_idx) orelse
-                checked_bodies.numeralConversionExprAtRawNode(numeral_plan.node_idx) orelse
-                continue;
-            const checked_expr_data = checked_bodies.expr(checked_expr).data;
-            const checked_expr_tag = std.meta.activeTag(checked_expr_data);
-            if (checked_expr_tag == .runtime_error) continue;
-            if (checked_expr_tag != .numeral) {
-                base.invariant(
-                    "checked static dispatch invariant violated: numeral dispatch plan {d} points at a non-numeric checked expression ({s})",
-                    .{ numeral_plan.node_idx, @tagName(checked_expr_tag) },
-                );
-            }
+            if (!literalNodeConverts(bodies, numeral_plan.node_idx, .numeral)) continue;
             const literal = module_env.numeralLiteralForNode(node) orelse {
                 base.invariant(
                     "checked static dispatch invariant violated: runtime from_numeral plan {d} has no exact literal",
@@ -2444,7 +2158,7 @@ pub const StaticDispatchPlanTable = struct {
 
             const plan_id: StaticDispatchPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(plans.items.len))));
             try plans.append(allocator, .{
-                .expr = checked_expr,
+                .node = numeral_plan.node_idx,
                 .method = try names.internMethodName(Ident.FROM_NUMERAL_METHOD_NAME),
                 .dispatcher = .type_only,
                 .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(numeral_plan.target_var))),
@@ -2469,31 +2183,13 @@ pub const StaticDispatchPlanTable = struct {
                 .unresolved => base.invariant("unresolved quote dispatch plan reached checked publication", .{}),
             }
             const node: CIR.Node.Idx = @fromBackingInt(@intCast(quote_plan.node_idx));
-            const checked_expr = checked_bodies.exprIdAtRawNode(quote_plan.node_idx) orelse
-                checked_bodies.numeralConversionExprAtRawNode(quote_plan.node_idx) orelse
-                continue;
-            const checked_expr_data = checked_bodies.expr(checked_expr).data;
-            const checked_expr_tag = std.meta.activeTag(checked_expr_data);
-            if (checked_expr_tag == .runtime_error) continue;
-            if (checked_expr_tag == .str or checked_expr_tag == .str_segment) {
-                base.invariant(
-                    "checked static dispatch invariant violated: non-builtin quote target {d} lost its from_quote expression",
-                    .{quote_plan.node_idx},
-                );
-            }
-            if (checked_expr_tag != .str_from_quote) {
-                base.invariant(
-                    "checked static dispatch invariant violated: quote dispatch plan {d} points at a non-string checked expression ({s})",
-                    .{ quote_plan.node_idx, @tagName(checked_expr_tag) },
-                );
-            }
-            const literal = checked_expr_data.str_from_quote.literal;
-            var args = [_]StaticDispatchOperand{.{ .generated_quote = literal }};
+            if (!literalNodeConverts(bodies, quote_plan.node_idx, .quote)) continue;
+            var args = [_]StaticDispatchOperand{.{ .generated_quote = quote_plan.node_idx }};
             const ar = try pushOperands(StaticDispatchOperand, &operand_pool, allocator, &args);
 
             const plan_id: StaticDispatchPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(plans.items.len))));
             try plans.append(allocator, .{
-                .expr = checked_expr,
+                .node = quote_plan.node_idx,
                 .method = try names.internMethodName(Ident.FROM_QUOTE_METHOD_NAME),
                 .dispatcher = .type_only,
                 .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(quote_plan.target_var))),
@@ -2510,18 +2206,21 @@ pub const StaticDispatchPlanTable = struct {
             try quote_by_node.append(allocator, .{ .key = @backingInt(node), .val = @backingInt(plan_id) });
         }
 
-        // Only custom/generalized literal patterns have these synthesized
-        // guards. Builtin patterns produce neither a guard nor an equality plan.
-        for (checked_bodies.literal_pattern_exprs.items) |literal| {
-            const source = module_env.store.literalDispatchPlanForNode(@fromBackingInt(@intCast(literal.raw_node))) orelse unreachable; // literalPatternGuard records only pattern nodes that carry a literal dispatch plan
+        // Only custom/generalized literal patterns compare through their
+        // type's `is_eq`. Builtin patterns produce no equality plan.
+        for (bodies.index().node_kinds, 0..) |kind, raw| {
+            if (kind != .pattern) continue;
+            const pattern: CIR.Pattern.Idx = @fromBackingInt(@intCast(raw));
+            if (bodies.literalPatternGuard(pattern) == null) continue;
+            const source = module_env.store.literalDispatchPlanForNode(@fromBackingInt(@intCast(raw))) orelse unreachable; // literalPatternGuard reports only pattern nodes that carry a literal dispatch plan
             const context = source.patternContext(&module_env.store) orelse unreachable; // recordLiteralDispatchPlan allocates a pattern context for every pattern node's plan
-            std.debug.assert(context.equality_fn_var_plus_one != 0);
-            const constraint_fn: Var = @fromBackingInt(@intCast(context.equality_fn_var_plus_one - 1));
+            const constraint_fn: Var = context.equality_fn_var.get().?;
             const args = [_]StaticDispatchOperand{
-                .{ .checked_expr = literal.scrutinee }, .{ .checked_expr = literal.expr },
+                .{ .literal_pattern_value = pattern }, .{ .literal_pattern_conversion = pattern },
             };
+            const plan_id: StaticDispatchPlanId = @fromBackingInt(@intCast(@as(u32, @intCast(plans.items.len))));
             try plans.append(allocator, .{
-                .expr = literal.equality,
+                .node = @intCast(raw),
                 .method = try names.internMethodName(Ident.IS_EQ_METHOD_NAME),
                 .dispatcher = .{ .arg = 0 },
                 .dispatcher_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(source.target_var))),
@@ -2533,24 +2232,25 @@ pub const StaticDispatchPlanTable = struct {
                 .dispatcher_var = @fromBackingInt(@intCast(source.target_var)),
                 .constraint_fn_var = constraint_fn,
             });
+            try by_node.append(allocator, .{ .key = @intCast(raw), .val = @backingInt(plan_id) });
         }
 
-        for (module_env.for_loop_dispatch_plans.items.items) |for_plan| {
+        for (module_env.for_loop_dispatch_plans.items()) |for_plan| {
             const for_node_idx: CIR.Node.Idx = @fromBackingInt(@intCast(for_plan.node_idx));
             const pattern_idx: CIR.Pattern.Idx = @fromBackingInt(@intCast(for_plan.pattern_idx));
             const iterable_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(for_plan.iterable_idx));
 
-            if (checked_bodies.exprIdForSource(iterable_idx) == null) continue;
+            if (!bodies.index().reachesExpr(iterable_idx)) continue;
             const for_node_tag = module.nodeTag(for_node_idx);
             const for_has_checked_node = if (for_node_tag == .expr_for)
-                checked_bodies.exprIdForSource(@fromBackingInt(@intCast(for_plan.node_idx))) != null
+                bodies.index().nodeKind(for_plan.node_idx) == .expr
             else if (for_node_tag == .statement_for)
-                checked_bodies.statementIdForSource(@fromBackingInt(@intCast(for_plan.node_idx))) != null
+                bodies.index().nodeKind(for_plan.node_idx) == .statement
             else
                 false;
             if (!for_has_checked_node) continue;
 
-            const iterable_expr = checkedExprIdForSource(checked_bodies, iterable_idx);
+            const iterable_expr = iterable_idx;
             const item_ty = try checkedTypeIdForVar(allocator, module, checked_types, module.patternType(pattern_idx));
             const iter_callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(for_plan.iter_fn_var)));
             const next_callable_ty = try checkedTypeIdForVar(allocator, module, checked_types, @fromBackingInt(@intCast(for_plan.next_fn_var)));
@@ -2592,11 +2292,13 @@ pub const StaticDispatchPlanTable = struct {
                 try iterator_for_plans.append(allocator, .{
                     .iter = iter_call,
                     .next = next_call,
-                    .iterable = iterable_expr,
                     .item_ty = item_ty,
                     .iterator_ty = iterator_ty,
-                    .step_ty = step_ty,
-                    .step_topology = step_topology,
+                    .site = .{ .for_loop = .{
+                        .iterable = iterable_expr,
+                        .step_ty = step_ty,
+                        .step_topology = step_topology,
+                    } },
                 });
                 try iterator_plan_sources.append(allocator, .{
                     .iter_dispatcher_var = module.exprType(iterable_idx),
@@ -2610,8 +2312,8 @@ pub const StaticDispatchPlanTable = struct {
 
         // Order the recorded entries into sorted, relocatable PlanKV slices
         // (transform D).
-        const by_expr_sorted = try sortedPlanKVs(allocator, &by_expr);
-        errdefer allocator.free(by_expr_sorted);
+        const by_node_sorted = try sortedPlanKVs(allocator, &by_node);
+        errdefer allocator.free(by_node_sorted);
         const numeral_sorted = try sortedPlanKVs(allocator, &numeral_by_node);
         errdefer allocator.free(numeral_sorted);
         const quote_sorted = try sortedPlanKVs(allocator, &quote_by_node);
@@ -2625,36 +2327,48 @@ pub const StaticDispatchPlanTable = struct {
         };
 
         return .{
-            .plans = try plans.toOwnedSlice(allocator),
-            .by_expr = by_expr_sorted,
-            .numeral_by_node = numeral_sorted,
-            .quote_by_node = quote_sorted,
-            .iterator_for_plans = try iterator_for_plans.toOwnedSlice(allocator),
-            .iterator_topologies = iterator_topologies,
-            .iterator_for_by_node = iterator_for_sorted,
-            .operand_pool = try operand_pool.toOwnedSlice(allocator),
-            .iter_operand_pool = try iter_operand_pool.toOwnedSlice(allocator),
-            .generated_codec_derivations = try generated_codec_derivations.toOwnedSlice(allocator),
-            .generated_codec_calls = try generated_codec_calls.toOwnedSlice(allocator),
+            .plans = .fromOwnedSlice(try plans.toOwnedSlice(allocator)),
+            .by_node = .fromOwnedSlice(by_node_sorted),
+            .numeral_by_node = .fromOwnedSlice(numeral_sorted),
+            .quote_by_node = .fromOwnedSlice(quote_sorted),
+            .iterator_for_plans = .fromOwnedSlice(try iterator_for_plans.toOwnedSlice(allocator)),
+            .iterator_topologies = .fromOwnedSlice(iterator_topologies),
+            .iterator_for_by_node = .fromOwnedSlice(iterator_for_sorted),
+            .operand_pool = .fromOwnedSlice(try operand_pool.toOwnedSlice(allocator)),
+            .iter_operand_pool = .fromOwnedSlice(try iter_operand_pool.toOwnedSlice(allocator)),
+            .generated_codec_derivations = .fromOwnedSlice(try generated_codec_derivations.toOwnedSlice(allocator)),
+            .generated_codec_calls = .fromOwnedSlice(try generated_codec_calls.toOwnedSlice(allocator)),
         };
     }
 
+    /// The dispatch plan of a dispatching expression, or the equality plan
+    /// of a custom literal pattern, by CIR node.
+    pub fn lookupByNode(self: *const StaticDispatchPlanTable, node: u32) ?StaticDispatchPlanId {
+        return if (lookupPlanKV(self.by_node.items(), node)) |v| @fromBackingInt(@intCast(v)) else null;
+    }
+
+    /// The dispatch plan of a dispatching expression.
     pub fn lookupByExpr(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?StaticDispatchPlanId {
-        return if (lookupPlanKV(self.by_expr, @backingInt(expr))) |v| @fromBackingInt(@intCast(v)) else null;
+        return self.lookupByNode(@backingInt(expr));
     }
 
-    /// The `from_numeral` plan of the numeric literal at source node `node`.
-    pub fn lookupNumeralByNode(self: *const StaticDispatchPlanTable, node: u32) ?StaticDispatchPlanId {
-        return if (lookupPlanKV(self.numeral_by_node, node)) |v| @fromBackingInt(@intCast(v)) else null;
+    /// The `from_numeral` plan of the numeric literal at a CIR node.
+    pub fn numeralPlanForNode(self: *const StaticDispatchPlanTable, node: u32) ?StaticDispatchPlanId {
+        return if (lookupPlanKV(self.numeral_by_node.items(), node)) |v| @fromBackingInt(@intCast(v)) else null;
     }
 
-    /// The `from_quote` plan of the string literal at source node `node`.
-    pub fn lookupQuoteByNode(self: *const StaticDispatchPlanTable, node: u32) ?StaticDispatchPlanId {
-        return if (lookupPlanKV(self.quote_by_node, node)) |v| @fromBackingInt(@intCast(v)) else null;
+    /// The `from_quote` plan of the string literal at a CIR node.
+    pub fn quotePlanForNode(self: *const StaticDispatchPlanTable, node: u32) ?StaticDispatchPlanId {
+        return if (lookupPlanKV(self.quote_by_node.items(), node)) |v| @fromBackingInt(@intCast(v)) else null;
+    }
+
+    /// The iterator plan of the `for` loop at a CIR node.
+    pub fn iteratorForPlanForNode(self: *const StaticDispatchPlanTable, node: u32) ?IteratorForPlanId {
+        return if (lookupPlanKV(self.iterator_for_by_node.items(), node)) |v| @fromBackingInt(@intCast(v)) else null;
     }
 
     pub fn evidenceNode(self: *const StaticDispatchPlanTable, id: EvidenceNodeId) EvidenceNode {
-        return self.evidence_nodes[@backingInt(id)];
+        return self.evidence_nodes.items()[@backingInt(id)];
     }
 
     /// The evidence node's nested evidence, in the target scheme's canonical
@@ -2669,7 +2383,7 @@ pub const StaticDispatchPlanTable = struct {
                 base.invariant("alias-scope evidence was read as its target's own evidence", .{});
             },
         };
-        return self.evidence_refs[span.start .. span.start + span.len];
+        return self.evidence_refs.items()[span.start .. span.start + span.len];
     }
 
     /// The evidence an edge that instantiated a procedure alias's scheme
@@ -2681,7 +2395,7 @@ pub const StaticDispatchPlanTable = struct {
                 base.invariant("target evidence was read as an alias scope's evidence", .{});
             },
         };
-        return self.evidence_refs[span.start .. span.start + span.len];
+        return self.evidence_refs.items()[span.start .. span.start + span.len];
     }
 
     pub fn generatedCodecCallEvidence(self: *const StaticDispatchPlanTable, call: GeneratedCodecCall) []const CheckedEvidence {
@@ -2696,6 +2410,9 @@ pub const StaticDispatchPlanTable = struct {
             .structural => {
                 base.invariant("structural generated codec call had no callable evidence", .{});
             },
+            .forwarded => {
+                base.invariant("forwarded generated codec call had no target evidence of its own", .{});
+            },
         };
         return self.nestedEvidence(node);
     }
@@ -2704,14 +2421,14 @@ pub const StaticDispatchPlanTable = struct {
     /// definition reference or an expression-position function construction
     /// edge), in the scheme's canonical evidence-param order; null when no
     /// checked instantiation edge was recorded for the expression.
-    pub fn siteEvidence(self: *const StaticDispatchPlanTable, expr: CheckedExprId) ?[]const CheckedEvidence {
+    pub fn siteEvidence(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?[]const CheckedEvidence {
         const found = self.siteEvidenceSpan(expr) orelse return null;
-        return self.evidence_refs[found.start .. found.start + found.len];
+        return self.evidence_refs.items()[found.start .. found.start + found.len];
     }
 
     /// Exact durable range for a checker-recorded instantiation edge.
-    pub fn siteEvidenceSpan(self: *const StaticDispatchPlanTable, expr: CheckedExprId) ?artifact_serialize.Span {
-        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence, @backingInt(expr), siteEvidenceOrder) orelse return null;
+    pub fn siteEvidenceSpan(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?artifact_serialize.Span {
+        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence.items(), @backingInt(expr), siteEvidenceOrder) orelse return null;
         return .{ .start = found.start, .len = found.len };
     }
 
@@ -2719,10 +2436,10 @@ pub const StaticDispatchPlanTable = struct {
     /// requirements resolved without a caller.
     pub fn templateRootEvidence(self: *const StaticDispatchPlanTable, template: canonical.CheckedProcedureTemplateId) []const CheckedEvidence {
         const raw = @backingInt(template);
-        if (raw >= self.template_root_evidence.len) return &.{};
-        std.debug.assert(self.template_root_evidence[raw] != null);
-        const span = self.template_root_evidence[raw].?;
-        return self.evidence_refs[span.start .. span.start + span.len];
+        if (raw >= self.template_root_evidence.items().len) return &.{};
+        std.debug.assert(self.template_root_evidence.items()[raw] != null);
+        const span = self.template_root_evidence.items()[raw].?;
+        return self.evidence_refs.items()[span.start .. span.start + span.len];
     }
 
     /// The substitution recorded for the scheme used at `expr`: one checked
@@ -2731,15 +2448,31 @@ pub const StaticDispatchPlanTable = struct {
     /// all; empty when its entry recorded no instantiation.
     /// The checked type of the instance a stored nested-function use at
     /// `expr` places into its containing value.
-    pub fn siteInstanceType(self: *const StaticDispatchPlanTable, expr: CheckedExprId) ?CheckedTypeId {
-        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence, @backingInt(expr), siteEvidenceOrder) orelse return null;
-        if (found.instance_ty == SiteEvidenceEntry.no_site_instance) return null;
-        return @fromBackingInt(@intCast(found.instance_ty));
+    pub fn siteInstanceType(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence.items(), @backingInt(expr), siteEvidenceOrder) orelse return null;
+        return found.instance_ty.get();
     }
 
-    pub fn siteSubstitution(self: *const StaticDispatchPlanTable, expr: CheckedExprId) ?[]const CheckedTypeId {
-        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence, @backingInt(expr), siteEvidenceOrder) orelse return null;
-        return self.site_substitutions[found.subst_start .. found.subst_start + found.subst_len];
+    pub fn siteSubstitution(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?[]const CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(SiteEvidenceEntry, u32, self.site_evidence.items(), @backingInt(expr), siteEvidenceOrder) orelse return null;
+        return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    /// The substitution a use `expr` of a destructured name instantiates
+    /// its declaration's lookup's scheme at; null for any other expression.
+    pub fn destructuredUseSubstitution(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?[]const CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(DestructuredUse, u32, self.destructured_uses.items(), @backingInt(expr), destructuredUseOrder) orelse return null;
+        // A lookup whose scheme has no variable is instantiated as it is.
+        if (found.subst_len == 0) return null;
+        return self.site_substitutions.items()[found.subst_start .. found.subst_start + found.subst_len];
+    }
+
+    /// The quantified variables of the scheme of the destructured name a
+    /// use `expr` reads, which its site substitution is over; null for any
+    /// other expression.
+    pub fn destructuredUseFormals(self: *const StaticDispatchPlanTable, expr: CIR.Expr.Idx) ?[]const CheckedTypeId {
+        const found = artifact_serialize.binarySearchByKey(DestructuredUse, u32, self.destructured_uses.items(), @backingInt(expr), destructuredUseOrder) orelse return null;
+        return self.site_substitutions.items()[found.formals_start .. found.formals_start + found.formals_len];
     }
 
     /// Build-time-only teardown: frees the heap-owned slices. A frozen
@@ -2749,30 +2482,35 @@ pub const StaticDispatchPlanTable = struct {
     /// needed because, unlike the mutation-guarded stores, this table has no post-load
     /// mutators.)
     pub fn deinit(self: *StaticDispatchPlanTable, allocator: Allocator) void {
-        allocator.free(self.template_refs);
-        allocator.free(self.direct_template_refs);
-        allocator.free(self.dispatch_relation_refs);
-        allocator.free(self.by_expr);
-        allocator.free(self.numeral_by_node);
-        allocator.free(self.quote_by_node);
-        allocator.free(self.iterator_for_by_node);
-        allocator.free(self.plans);
-        allocator.free(self.iterator_for_plans);
-        allocator.free(self.iterator_topologies);
-        allocator.free(@constCast(self.operand_pool));
-        allocator.free(@constCast(self.iter_operand_pool));
-        allocator.free(self.evidence_nodes);
-        allocator.free(self.evidence_refs);
-        allocator.free(self.site_evidence);
-        allocator.free(@constCast(self.site_substitutions));
-        allocator.free(@constCast(self.template_root_evidence));
-        allocator.free(self.generated_codec_derivations);
-        allocator.free(self.generated_codec_calls);
+        self.template_refs.deinit(allocator);
+        self.direct_template_refs.deinit(allocator);
+        self.dispatch_relation_refs.deinit(allocator);
+        self.by_node.deinit(allocator);
+        self.numeral_by_node.deinit(allocator);
+        self.quote_by_node.deinit(allocator);
+        self.iterator_for_by_node.deinit(allocator);
+        self.plans.deinit(allocator);
+        self.iterator_for_plans.deinit(allocator);
+        self.iterator_topologies.deinit(allocator);
+        self.operand_pool.deinit(allocator);
+        self.iter_operand_pool.deinit(allocator);
+        self.evidence_nodes.deinit(allocator);
+        self.evidence_refs.deinit(allocator);
+        self.site_evidence.deinit(allocator);
+        self.site_substitutions.deinit(allocator);
+        self.destructured_uses.deinit(allocator);
+        self.template_root_evidence.deinit(allocator);
+        self.generated_codec_derivations.deinit(allocator);
+        self.generated_codec_calls.deinit(allocator);
         self.* = .{};
     }
 };
 
 fn siteEvidenceOrder(e: SiteEvidenceEntry, key: u32) std.math.Order {
+    return std.math.order(e.key, key);
+}
+
+fn destructuredUseOrder(e: DestructuredUse, key: u32) std.math.Order {
     return std.math.order(e.key, key);
 }
 
@@ -2817,35 +2555,32 @@ const StaticDispatchConstraintIndex = struct {
     constraints: []const types.StaticDispatchConstraint = &.{},
     by_fn_var: collections.DenseMapUnmanaged(Var, u32) = .empty,
 
-    fn fromModule(allocator: Allocator, module: TypedCIR.Module, checked_bodies: anytype) Allocator.Error!StaticDispatchConstraintIndex {
+    fn fromModule(allocator: Allocator, module: TypedCIR.Module, bodies: anytype) Allocator.Error!StaticDispatchConstraintIndex {
         const store = module.typeStoreConst();
         var live_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty;
         defer live_fn_vars.deinit(allocator);
 
-        var node_idx: u32 = 0;
-        while (node_idx < module.nodeCount()) : (node_idx += 1) {
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_idx));
-            const node_tag = module.nodeTag(@fromBackingInt(@intCast(node_idx)));
-            const constraint_fn_var: ?Var = if (node_tag == .expr_dispatch_call)
-                module.expr(expr_idx).data.e_dispatch_call.constraint_fn_var
-            else if (node_tag == .expr_interpolation)
-                module.expr(expr_idx).data.e_interpolation.constraint_fn_var
-            else if (node_tag == .expr_type_dispatch_call or node_tag == .expr_type_dispatch_call_dispatcher)
-                module.expr(expr_idx).data.e_type_dispatch_call.constraint_fn_var
-            else if (node_tag == .expr_method_eq)
-                module.expr(expr_idx).data.e_method_eq.constraint_fn_var
+        for (bodies.index().dispatchExprs()) |node_idx| {
+            const expr_idx: CIR.Expr.Idx = @fromBackingInt(node_idx);
+            const data = module.expr(expr_idx).data;
+            const constraint_fn_var: ?Var = if (data == .e_dispatch_call)
+                data.e_dispatch_call.constraint_fn_var
+            else if (data == .e_interpolation)
+                data.e_interpolation.constraint_fn_var
+            else if (data == .e_type_dispatch_call)
+                data.e_type_dispatch_call.constraint_fn_var
+            else if (data == .e_method_eq)
+                data.e_method_eq.constraint_fn_var
             else
-                null;
+                unreachable; // the module index lists only expressions that decode to these tags
             if (constraint_fn_var) |fn_var| {
-                const checked_expr = checked_bodies.exprIdForSource(expr_idx) orelse continue;
-                if (module.nodeTag(@fromBackingInt(@intCast(node_idx))) == .expr_interpolation and
-                    std.meta.activeTag(checked_bodies.expr(checked_expr).data) != .interpolation) continue;
+                if (data == .e_interpolation and bodies.exprDataKind(expr_idx) != .interpolation) continue;
                 try live_fn_vars.put(allocator, fn_var, {});
             }
         }
 
         var index = StaticDispatchConstraintIndex{
-            .constraints = store.static_dispatch_constraints.items.items,
+            .constraints = store.static_dispatch_constraints.items(),
         };
         errdefer index.deinit(allocator);
 
@@ -2991,10 +2726,6 @@ fn sourceCallableHasEqualityShape(
 }
 
 fn checkedTypeIsBuiltinBool(checked_types: anytype, ty: CheckedTypeId) bool {
-    const raw = @backingInt(ty);
-    if (raw >= checked_types.store.payloadCount()) {
-        base.invariant("checked static dispatch invariant violated: equality return type root was outside the checked type store", .{});
-    }
     const payload = checked_types.store.payload(ty);
     if (std.meta.activeTag(payload) != .nominal) return false;
     const builtin_owner = payload.nominal.builtin orelse return false;
@@ -3055,7 +2786,7 @@ fn isInspectOverrideCallable(checked_types: anytype, owner: MethodOwner, callabl
             .empty_tag_union,
             => return false,
         };
-        if (variable.constraints.len != 0 or variable.numeric_default_phase != null) return false;
+        if (variable.constraints.len() != 0 or variable.numeric_default_phase != null) return false;
         for (type_args[0..index]) |earlier| {
             if (earlier == type_arg) return false;
         }
@@ -3065,7 +2796,7 @@ fn isInspectOverrideCallable(checked_types: anytype, owner: MethodOwner, callabl
 
 fn checkedTypeThroughAliases(checked_types: anytype, ty: CheckedTypeId) CheckedTypeId {
     var current = ty;
-    var remaining = checked_types.store.payloadCount();
+    var remaining = checked_types.store.typeCount();
     while (true) {
         const payload = checked_types.store.payload(current);
         if (std.meta.activeTag(payload) != .alias) return current;
@@ -3149,13 +2880,7 @@ pub fn lookupCheckedMethodTarget(
         const imported_owner = methodOwnerInImportedStore(names, imported.canonical_names, owner) orelse continue;
         const imported_method = imported.canonical_names.lookupMethodName(method_name) orelse continue;
         if (imported.method_registry.lookup(.{ .owner = imported_owner, .method = imported_method })) |found| {
-            switch (found) {
-                .rejected => return found,
-                .target => |target| switch (target.kind) {
-                    .procedure, .structural => return found,
-                    .local_proc => continue,
-                },
-            }
+            return found;
         }
     }
     return null;
@@ -3195,7 +2920,7 @@ fn checkedTypeIdForVar(
 fn pushExprOperands(
     pool: *std.ArrayList(StaticDispatchOperand),
     allocator: Allocator,
-    checked_bodies: anytype,
+    bodies: anytype,
     first: ?CIR.Expr.Idx,
     rest: []const CIR.Expr.Idx,
 ) Allocator.Error!artifact_serialize.Span {
@@ -3204,8 +2929,8 @@ fn pushExprOperands(
     const start = std.math.cast(u32, pool.items.len) orelse return error.OutOfMemory;
     const len = std.math.cast(u32, count) orelse return error.OutOfMemory;
     try pool.ensureUnusedCapacity(allocator, count);
-    if (first) |expr| pool.appendAssumeCapacity(.{ .checked_expr = checkedExprIdForSource(checked_bodies, expr) });
-    for (rest) |expr| pool.appendAssumeCapacity(.{ .checked_expr = checkedExprIdForSource(checked_bodies, expr) });
+    if (first) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
+    for (rest) |expr| pool.appendAssumeCapacity(.{ .checked_expr = reachedOperand(bodies, expr) });
     return .{ .start = start, .len = len };
 }
 
@@ -3216,13 +2941,33 @@ fn zeroPayloadTagIdent(module: TypedCIR.Module, expr_idx: CIR.Expr.Idx) ?Ident.I
     return null;
 }
 
-fn checkedExprIdForSource(checked_bodies: anytype, expr: CIR.Expr.Idx) CheckedExprId {
-    return checked_bodies.exprIdForSource(expr) orelse {
+fn reachedOperand(bodies: anytype, expr: CIR.Expr.Idx) CIR.Expr.Idx {
+    if (!bodies.index().reachesExpr(expr)) {
         base.invariant(
-            "checked static dispatch invariant violated: dispatch expression {d} has no checked expression id",
+            "checked static dispatch invariant violated: dispatch operand {d} is not reached by the checked bodies",
             .{@backingInt(expr)},
         );
-    };
+    }
+    return expr;
+}
+
+const LiteralConversionKind = enum { numeral, quote };
+
+/// Whether the literal at `node` converts through its target's `from_numeral`
+/// or `from_quote`: a reached literal expression the body reader reports as a
+/// converting literal, or a reached custom literal pattern.
+fn literalNodeConverts(bodies: anytype, node: u32, kind: LiteralConversionKind) bool {
+    switch (bodies.index().nodeKind(node)) {
+        .expr => {
+            const data_kind = bodies.exprDataKind(@fromBackingInt(@intCast(node)));
+            return switch (kind) {
+                .numeral => data_kind == .numeral,
+                .quote => data_kind == .str and bodies.quoteIsCustom(node),
+            };
+        },
+        .pattern => return bodies.literalPatternGuard(@fromBackingInt(@intCast(node))) != null,
+        .statement, .unreached => return false,
+    }
 }
 
 test "method registry can be empty" {
@@ -3252,7 +2997,7 @@ test "method registry finalization sorts entries for binary lookup" {
 
     finalizeMethodRegistryEntries(entries);
 
-    var registry = MethodRegistry{ .entries = entries };
+    var registry = MethodRegistry{ .entries = .fromBorrowedSlice(entries) };
     const found = registry.lookup(.{ .owner = .{ .builtin = .box }, .method = @fromBackingInt(@intCast(1)) }) orelse return error.MissingSortedMethodTarget;
     try std.testing.expectEqual(@as(CIR.Def.Idx, @fromBackingInt(@intCast(15))), found.target.def_idx);
     const structural = registry.lookup(.{ .owner = .{ .builtin = .box }, .method = @fromBackingInt(@intCast(2)) }) orelse return error.MissingStructuralMethodTarget;
@@ -3277,7 +3022,7 @@ test "method registry distinguishes a rejected declaration from an undeclared me
 
     finalizeMethodRegistryEntries(entries);
 
-    var registry = MethodRegistry{ .entries = entries };
+    var registry = MethodRegistry{ .entries = .fromBorrowedSlice(entries) };
     const declared = registry.lookup(.{ .owner = .{ .builtin = .box }, .method = @fromBackingInt(@intCast(1)) }) orelse
         return error.MissingDeclaredMethodTarget;
     try std.testing.expectEqual(@as(CIR.Def.Idx, @fromBackingInt(@intCast(10))), declared.target.def_idx);
@@ -3294,9 +3039,9 @@ fn fixtureTableIndex(comptime index: u32) u32 {
     return index;
 }
 
-fn testPlan(expr_raw: u32, args_start: u32, args_len: u32) StaticDispatchCallPlan {
+fn testPlan(node: u32, args_start: u32, args_len: u32) StaticDispatchCallPlan {
     return .{
-        .expr = @fromBackingInt(@intCast(expr_raw)),
+        .node = node,
         .method = @fromBackingInt(@intCast(1)),
         .dispatcher = .{ .arg = 0 },
         .dispatcher_ty = @fromBackingInt(@intCast(2)),
@@ -3312,7 +3057,7 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
     // The fixup count is fixed by the number of serialized base pointers, never
     // by how much data each pool holds. The two tables below differ in operand
     // count by three orders of magnitude yet relocate identically.
-    comptime std.debug.assert(@typeInfo(StaticDispatchPlanTable.Serialized).@"struct".field_names.len == 19);
+    comptime std.debug.assert(@typeInfo(StaticDispatchPlanTable.Serialized).@"struct".field_names.len == 20);
 
     inline for (.{ @as(u32, 4), @as(u32, 4000) }) |operand_count| {
         const operands = try gpa.alloc(StaticDispatchOperand, operand_count);
@@ -3323,7 +3068,7 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
             testPlan(10, 0, 2),
             testPlan(11, 2, operand_count - 2),
         };
-        var by_expr = [_]PlanKV{
+        var by_node = [_]PlanKV{
             .{ .key = 10, .val = 0 },
             .{ .key = 11, .val = 1 },
         };
@@ -3338,7 +3083,7 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
                 } },
                 .callable_ty = @fromBackingInt(@intCast(11)),
             },
-            .dispatcher_ty = @fromBackingInt(@intCast(12)),
+            .dispatcher_ty = .some(@fromBackingInt(@intCast(12))),
             .instantiation = .{ .callable = @fromBackingInt(@intCast(13)) },
             .nested = .{ .resolved = .{ .start = 0, .len = 1 } },
         }};
@@ -3358,7 +3103,8 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
         var iterator_topologies = [_]IteratorRepresentationTopology{.{
             .len_field = @fromBackingInt(@intCast(20)),
             .step_field = @fromBackingInt(@intCast(21)),
-            .known_tag = @fromBackingInt(@intCast(22)),
+            .ok_tag = @fromBackingInt(@intCast(22)),
+            .err_tag = @fromBackingInt(@intCast(29)),
             .unknown_tag = @fromBackingInt(@intCast(23)),
             .done_tag = @fromBackingInt(@intCast(24)),
             .one_tag = @fromBackingInt(@intCast(25)),
@@ -3368,38 +3114,38 @@ test "StaticDispatchPlanTable: relocates with a constant number of fixups, opera
         }};
 
         const table = StaticDispatchPlanTable{
-            .plans = &plans,
-            .by_expr = &by_expr,
-            .iterator_topologies = &iterator_topologies,
-            .operand_pool = operands,
-            .evidence_nodes = &evidence_nodes,
-            .evidence_refs = &evidence_refs,
-            .site_evidence = &site_evidence,
+            .plans = .fromBorrowedSlice(&plans),
+            .by_node = .fromBorrowedSlice(&by_node),
+            .iterator_topologies = .fromBorrowedSlice(&iterator_topologies),
+            .operand_pool = .fromBorrowedSlice(operands),
+            .evidence_nodes = .fromBorrowedSlice(&evidence_nodes),
+            .evidence_refs = .fromBorrowedSlice(&evidence_refs),
+            .site_evidence = .fromBorrowedSlice(&site_evidence),
         };
 
         const rt = try artifact_serialize.roundTripForTest(gpa, StaticDispatchPlanTable, &table);
         defer gpa.free(rt.buffer);
 
         const loaded = rt.loaded;
-        try std.testing.expectEqual(@as(usize, 2), loaded.plans.len);
-        try std.testing.expectEqual(@as(usize, operand_count), loaded.operand_pool.len);
-        try std.testing.expectEqualSlices(IteratorRepresentationTopology, &iterator_topologies, loaded.iterator_topologies);
+        try std.testing.expectEqual(@as(usize, 2), loaded.plans.items().len);
+        try std.testing.expectEqual(@as(usize, operand_count), loaded.operand_pool.items().len);
+        try std.testing.expectEqualSlices(IteratorRepresentationTopology, &iterator_topologies, loaded.iterator_topologies.items());
 
-        const first_args = loaded.plans[0].argsSlice(&loaded);
+        const first_args = loaded.plans.items()[0].argsSlice(&loaded);
         try std.testing.expectEqual(@as(usize, 2), first_args.len);
-        try std.testing.expectEqual(@as(CheckedExprId, @fromBackingInt(@intCast(100))), first_args[0].checked_expr);
+        try std.testing.expectEqual(@as(CIR.Expr.Idx, @fromBackingInt(@intCast(100))), first_args[0].checked_expr);
 
-        const second_args = loaded.plans[1].argsSlice(&loaded);
+        const second_args = loaded.plans.items()[1].argsSlice(&loaded);
         try std.testing.expectEqual(@as(usize, operand_count - 2), second_args.len);
         try std.testing.expectEqual(
-            @as(CheckedExprId, @fromBackingInt(@intCast(operand_count - 1 + 100))),
+            @as(CIR.Expr.Idx, @fromBackingInt(@intCast(operand_count - 1 + 100))),
             second_args[second_args.len - 1].checked_expr,
         );
 
-        try std.testing.expectEqual(@as(?u32, 1), lookupPlanKV(loaded.by_expr, 11));
+        try std.testing.expectEqual(@as(?u32, 1), lookupPlanKV(loaded.by_node.items(), 11));
 
         const node = loaded.evidenceNode(@fromBackingInt(@intCast(fixtureTableIndex(0))));
-        try std.testing.expectEqual(@as(?CheckedTypeId, @fromBackingInt(@intCast(12))), node.dispatcher_ty);
+        try std.testing.expectEqual(@as(?CheckedTypeId, @fromBackingInt(@intCast(12))), node.dispatcher_ty.get());
         try std.testing.expectEqual(@as(CheckedTypeId, @fromBackingInt(@intCast(13))), node.instantiation.callable);
         const nested = loaded.nestedEvidence(node);
         try std.testing.expectEqual(@as(usize, 1), nested.len);
