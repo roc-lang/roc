@@ -1,7 +1,5 @@
 @ arm32 encoding oracle: `A32 assembly | arm32 Emit call`.
-@ See ci/arm32_encoding_oracle.py. Every emitter of
 @ src/backend/dev/arm32/Emit.zig needs at least one entry. Pick operands that
-@ exercise the high register bits (r8-r15, s-register odd halves, d16-d31) and
 @ both offset signs.
 
 @ Data processing: moves
@@ -219,3 +217,96 @@ vmov q8, q3                             | vmovQ(.q8, .q3)
 vld1.8 {d0, d1}, [r0]                   | vld1Q(.q0, .r0)
 vld1.8 {d16, d17}, [sp]                 | vld1Q(.q8, .r13)
 vst1.8 {d2, d3}, [r11]                  | vst1Q(.q1, .r11)
+
+@ NEON: three registers of the same length
+vadd.i8 q0, q1, q2                      | neonThreeSameQ(.vadd, .i8, .q0, .q1, .q2)
+vadd.i64 q8, q9, q15                    | neonThreeSameQ(.vadd, .i64, .q8, .q9, .q15)
+vsub.i16 q3, q4, q5                     | neonThreeSameQ(.vsub, .i16, .q3, .q4, .q5)
+vsub.i64 q0, q0, q1                     | neonThreeSameQ(.vsub, .i64, .q0, .q0, .q1)
+vqadd.s8 q0, q1, q2                     | neonThreeSameQ(.vqadd_s, .i8, .q0, .q1, .q2)
+vqadd.u64 q10, q11, q12                 | neonThreeSameQ(.vqadd_u, .i64, .q10, .q11, .q12)
+vqsub.s32 q1, q2, q3                    | neonThreeSameQ(.vqsub_s, .i32, .q1, .q2, .q3)
+vqsub.u64 q0, q1, q2                    | neonThreeSameQ(.vqsub_u, .i64, .q0, .q1, .q2)
+vrhadd.u8 q14, q13, q12                 | neonThreeSameQ(.vrhadd_u, .i8, .q14, .q13, .q12)
+vcgt.s8 q0, q1, q2                      | neonThreeSameQ(.vcgt_s, .i8, .q0, .q1, .q2)
+vcgt.u32 q8, q1, q9                     | neonThreeSameQ(.vcgt_u, .i32, .q8, .q1, .q9)
+vcge.s16 q0, q1, q2                     | neonThreeSameQ(.vcge_s, .i16, .q0, .q1, .q2)
+vcge.u8 q2, q3, q4                      | neonThreeSameQ(.vcge_u, .i8, .q2, .q3, .q4)
+vshl.s32 q0, q1, q2                     | neonThreeSameQ(.vshl_s, .i32, .q0, .q2, .q1)
+vshl.u64 q8, q9, q10                    | neonThreeSameQ(.vshl_u, .i64, .q8, .q10, .q9)
+vrshl.s8 q0, q1, q2                     | neonThreeSameQ(.vrshl_s, .i8, .q0, .q2, .q1)
+vmax.s8 q0, q1, q2                      | neonThreeSameQ(.vmax_s, .i8, .q0, .q1, .q2)
+vmax.u32 q0, q1, q2                     | neonThreeSameQ(.vmax_u, .i32, .q0, .q1, .q2)
+vmin.s16 q0, q1, q2                     | neonThreeSameQ(.vmin_s, .i16, .q0, .q1, .q2)
+vmin.u8 q15, q14, q13                   | neonThreeSameQ(.vmin_u, .i8, .q15, .q14, .q13)
+vabd.u16 q0, q1, q2                     | neonThreeSameQ(.vabd_u, .i16, .q0, .q1, .q2)
+vceq.i32 q0, q1, q2                     | neonThreeSameQ(.vceq, .i32, .q0, .q1, .q2)
+vmul.i16 q0, q1, q2                     | neonThreeSameQ(.vmul, .i16, .q0, .q1, .q2)
+vqrdmulh.s32 q0, q1, q2                 | neonThreeSameQ(.vqrdmulh, .i32, .q0, .q1, .q2)
+vqrdmulh.s16 q3, q4, q5                 | neonThreeSameQ(.vqrdmulh, .i16, .q3, .q4, .q5)
+vadd.i32 d0, d1, d2                     | neonThreeSameD(.vadd, .i32, .d0, .d1, .d2)
+vpadd.i8 d0, d1, d2                     | neonThreeSameD(.vpadd, .i8, .d0, .d1, .d2)
+vpadd.i32 d16, d17, d31                 | neonThreeSameD(.vpadd, .i32, .d16, .d17, .d31)
+
+@ NEON: bitwise
+vand q0, q1, q2                         | neonLogicQ(.vand, .q0, .q1, .q2)
+vorr q8, q9, q10                        | neonLogicQ(.vorr, .q8, .q9, .q10)
+vorr q1, q15, q15                       | neonLogicQ(.vorr, .q1, .q15, .q15)
+veor q0, q1, q2                         | neonLogicQ(.veor, .q0, .q1, .q2)
+vbsl q0, q1, q2                         | neonLogicQ(.vbsl, .q0, .q1, .q2)
+
+@ NEON: three registers of different lengths
+vabdl.u16 q0, d1, d2                    | neonThreeDiff(.vabdl_u, .i16, .q0, .d1, .d2)
+vmull.s16 q0, d1, d2                    | neonThreeDiff(.vmull_s, .i16, .q0, .d1, .d2)
+vmull.u32 q15, d30, d31                 | neonThreeDiff(.vmull_u, .i32, .q15, .d30, .d31)
+
+@ NEON: two registers, miscellaneous
+vrev64.8 q0, q1                         | neonTwoMiscQ(.vrev64, .i8, .q0, .q1)
+vpaddl.s8 q0, q1                        | neonTwoMiscQ(.vpaddl_s, .i8, .q0, .q1)
+vpaddl.u32 q8, q9                       | neonTwoMiscQ(.vpaddl_u, .i32, .q8, .q9)
+vmvn q0, q1                             | neonTwoMiscQ(.vmvn, .i8, .q0, .q1)
+vceq.i32 q0, q1, #0                     | neonTwoMiscQ(.vceq_zero, .i32, .q0, .q1)
+vabs.s8 q0, q1                          | neonTwoMiscQ(.vabs, .i8, .q0, .q1)
+vneg.s32 q10, q11                       | neonTwoMiscQ(.vneg, .i32, .q10, .q11)
+vuzp.16 q0, q1                          | neonTwoMiscQ(.vuzp, .i16, .q0, .q1)
+vzip.32 q8, q9                          | neonTwoMiscQ(.vzip, .i32, .q8, .q9)
+vmovn.i16 d0, q1                        | neonNarrow(.vmovn, .i8, .d0, .q1)
+vmovn.i64 d17, q9                       | neonNarrow(.vmovn, .i32, .d17, .q9)
+vqmovun.s32 d1, q2                      | neonNarrow(.vqmovun, .i16, .d1, .q2)
+vqmovn.s64 d2, q3                       | neonNarrow(.vqmovn_s, .i32, .d2, .q3)
+vqmovn.u16 d16, q9                      | neonNarrow(.vqmovn_u, .i8, .d16, .q9)
+
+@ NEON: shifts by an immediate
+vshr.s8 q0, q1, #1                      | neonShiftRightQ(.vshr_s, .i8, .q0, .q1, 1)
+vshr.u16 q0, q1, #16                    | neonShiftRightQ(.vshr_u, .i16, .q0, .q1, 16)
+vshr.s64 q8, q9, #63                    | neonShiftRightQ(.vshr_s, .i64, .q8, .q9, 63)
+vshl.i8 q0, q1, #0                      | neonShiftLeftQ(.i8, .q0, .q1, 0)
+vshl.i16 q0, q1, #15                    | neonShiftLeftQ(.i16, .q0, .q1, 15)
+vshl.i32 q0, q1, #31                    | neonShiftLeftQ(.i32, .q0, .q1, 31)
+vshl.i64 q8, q9, #63                    | neonShiftLeftQ(.i64, .q8, .q9, 63)
+vshrn.i16 d0, q1, #8                    | vshrn(.i8, .d0, .q1, 8)
+vmovl.s8 q0, d1                         | neonShiftLeftLong(.signed, .i8, .q0, .d1, 0)
+vmovl.u16 q1, d2                        | neonShiftLeftLong(.unsigned, .i16, .q1, .d2, 0)
+vmovl.u32 q8, d31                       | neonShiftLeftLong(.unsigned, .i32, .q8, .d31, 0)
+vshll.s32 q8, d17, #31                  | neonShiftLeftLong(.signed, .i32, .q8, .d17, 31)
+vshll.u8 q2, d3, #7                     | neonShiftLeftLong(.unsigned, .i8, .q2, .d3, 7)
+
+@ NEON: immediates, extract, table lookup
+vmov.i8 q0, #0xff                       | vmovI8Q(.q0, 0xff)
+vmov.i8 q9, #0x0                        | vmovI8Q(.q9, 0x00)
+vmov.i8 q1, #0x81                       | vmovI8Q(.q1, 0x81)
+vext.8 q0, q1, q2, #8                   | vextQ(.q0, .q1, .q2, 8)
+vext.8 q8, q9, q15, #15                 | vextQ(.q8, .q9, .q15, 15)
+vtbl.8 d0, {d2, d3}, d4                 | vtbl(.d0, .d2, 2, .d4)
+vtbl.8 d16, {d17}, d18                  | vtbl(.d16, .d17, 1, .d18)
+vtbl.8 d1, {d28, d29, d30, d31}, d0     | vtbl(.d1, .d28, 4, .d0)
+
+@ NEON: lanes and core registers
+vdup.8 q0, r1                           | vdupQFromCore(.i8, .q0, .r1)
+vdup.16 q9, r12                         | vdupQFromCore(.i16, .q9, .r12)
+vdup.32 q15, r0                         | vdupQFromCore(.i32, .q15, .r0)
+vmov.u8 r0, d1[5]                       | vmovCoreFromLane(.unsigned, .i8, .r0, .d1, 5)
+vmov.s8 r1, d2[0]                       | vmovCoreFromLane(.signed, .i8, .r1, .d2, 0)
+vmov.u16 r2, d16[3]                     | vmovCoreFromLane(.unsigned, .i16, .r2, .d16, 3)
+vmov.s16 r3, d17[1]                     | vmovCoreFromLane(.signed, .i16, .r3, .d17, 1)
+vmov.32 r4, d31[1]                      | vmovCoreFromLane(.unsigned, .i32, .r4, .d31, 1)

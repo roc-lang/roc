@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const invariant = @import("base").invariant;
 const RocTarget = @import("roc_target").RocTarget;
 const Abi = @import("../isa.zig").Abi;
 const Registers = @import("Registers.zig");
@@ -42,6 +43,199 @@ pub const Condition = enum(u4) {
     pub fn invert(self: Condition) Condition {
         std.debug.assert(self != .al);
         return @fromBackingInt(@backingInt(self) ^ 1);
+    }
+};
+
+/// Lane size of an Advanced SIMD (NEON) integer operation: the `size` field.
+pub const NeonSize = enum(u2) {
+    i8 = 0,
+    i16 = 1,
+    i32 = 2,
+    i64 = 3,
+
+    /// Lane width in bits.
+    pub fn bits(self: NeonSize) u7 {
+        return @as(u7, 8) << @backingInt(self);
+    }
+};
+
+/// Advanced SIMD "three registers of the same length" operations whose
+/// encoding takes a lane size. `_s`/`_u` select the signed or unsigned form
+/// (the U bit). For `vshl_*`/`vrshl_*` the second source (`m`) is the value
+/// and the first (`n`) holds the per-lane shift counts, as in `VSHL Qd, Qm,
+/// Qn`.
+pub const NeonThreeSame = enum {
+    vadd,
+    vsub,
+    vqadd_s,
+    vqadd_u,
+    vqsub_s,
+    vqsub_u,
+    vrhadd_u,
+    vcgt_s,
+    vcgt_u,
+    vcge_s,
+    vcge_u,
+    vshl_s,
+    vshl_u,
+    vrshl_s,
+    vmax_s,
+    vmax_u,
+    vmin_s,
+    vmin_u,
+    vabd_u,
+    vceq,
+    vmul,
+    vqrdmulh,
+    vpadd,
+
+    const Fields = struct { u: u1, opc: u4, o1: u1 };
+
+    fn fields(self: NeonThreeSame) Fields {
+        return switch (self) {
+            .vadd => .{ .u = 0, .opc = 0x8, .o1 = 0 },
+            .vsub => .{ .u = 1, .opc = 0x8, .o1 = 0 },
+            .vqadd_s => .{ .u = 0, .opc = 0x0, .o1 = 1 },
+            .vqadd_u => .{ .u = 1, .opc = 0x0, .o1 = 1 },
+            .vqsub_s => .{ .u = 0, .opc = 0x2, .o1 = 1 },
+            .vqsub_u => .{ .u = 1, .opc = 0x2, .o1 = 1 },
+            .vrhadd_u => .{ .u = 1, .opc = 0x1, .o1 = 0 },
+            .vcgt_s => .{ .u = 0, .opc = 0x3, .o1 = 0 },
+            .vcgt_u => .{ .u = 1, .opc = 0x3, .o1 = 0 },
+            .vcge_s => .{ .u = 0, .opc = 0x3, .o1 = 1 },
+            .vcge_u => .{ .u = 1, .opc = 0x3, .o1 = 1 },
+            .vshl_s => .{ .u = 0, .opc = 0x4, .o1 = 0 },
+            .vshl_u => .{ .u = 1, .opc = 0x4, .o1 = 0 },
+            .vrshl_s => .{ .u = 0, .opc = 0x5, .o1 = 0 },
+            .vmax_s => .{ .u = 0, .opc = 0x6, .o1 = 0 },
+            .vmax_u => .{ .u = 1, .opc = 0x6, .o1 = 0 },
+            .vmin_s => .{ .u = 0, .opc = 0x6, .o1 = 1 },
+            .vmin_u => .{ .u = 1, .opc = 0x6, .o1 = 1 },
+            .vabd_u => .{ .u = 1, .opc = 0x7, .o1 = 0 },
+            .vceq => .{ .u = 1, .opc = 0x8, .o1 = 1 },
+            .vmul => .{ .u = 0, .opc = 0x9, .o1 = 1 },
+            .vqrdmulh => .{ .u = 1, .opc = 0xB, .o1 = 0 },
+            .vpadd => .{ .u = 0, .opc = 0xB, .o1 = 1 },
+        };
+    }
+
+    /// Whether ARMv7 NEON defines this operation for `size`.
+    fn allows(self: NeonThreeSame, size: NeonSize) bool {
+        return switch (self) {
+            .vadd, .vsub, .vqadd_s, .vqadd_u, .vqsub_s, .vqsub_u, .vshl_s, .vshl_u, .vrshl_s => true,
+            .vqrdmulh => size == .i16 or size == .i32,
+            .vrhadd_u, .vcgt_s, .vcgt_u, .vcge_s, .vcge_u, .vmax_s, .vmax_u, .vmin_s, .vmin_u, .vabd_u, .vceq, .vmul, .vpadd => size != .i64,
+        };
+    }
+
+    /// Pairwise operations exist only on D registers.
+    fn pairwise(self: NeonThreeSame) bool {
+        return switch (self) {
+            .vpadd => true,
+            .vadd, .vsub, .vqadd_s, .vqadd_u, .vqsub_s, .vqsub_u, .vrhadd_u, .vcgt_s, .vcgt_u, .vcge_s, .vcge_u, .vshl_s, .vshl_u, .vrshl_s, .vmax_s, .vmax_u, .vmin_s, .vmin_u, .vabd_u, .vceq, .vmul, .vqrdmulh => false,
+        };
+    }
+};
+
+/// Advanced SIMD bitwise operations (three registers, no lane size).
+pub const NeonLogic = enum {
+    vand,
+    vorr,
+    veor,
+    vbsl,
+
+    fn uSize(self: NeonLogic) struct { u: u1, size: u2 } {
+        return switch (self) {
+            .vand => .{ .u = 0, .size = 0 },
+            .vorr => .{ .u = 0, .size = 2 },
+            .veor => .{ .u = 1, .size = 0 },
+            .vbsl => .{ .u = 1, .size = 1 },
+        };
+    }
+};
+
+/// Advanced SIMD "three registers of different lengths" long operations:
+/// a Q destination from two D sources whose lanes are `size`.
+pub const NeonThreeDiff = enum {
+    vabdl_u,
+    vmull_s,
+    vmull_u,
+
+    fn fields(self: NeonThreeDiff) struct { u: u1, opc: u4 } {
+        return switch (self) {
+            .vabdl_u => .{ .u = 1, .opc = 0x7 },
+            .vmull_s => .{ .u = 0, .opc = 0xC },
+            .vmull_u => .{ .u = 1, .opc = 0xC },
+        };
+    }
+};
+
+/// Advanced SIMD "two registers, miscellaneous" operations whose source and
+/// destination have the same shape.
+pub const NeonTwoMisc = enum {
+    vrev64,
+    vpaddl_s,
+    vpaddl_u,
+    vmvn,
+    vceq_zero,
+    vabs,
+    vneg,
+    vuzp,
+    vzip,
+
+    /// Bits 17:16 and bits 10:7 of the encoding.
+    fn fields(self: NeonTwoMisc) struct { a: u2, b: u4 } {
+        return switch (self) {
+            .vrev64 => .{ .a = 0, .b = 0x0 },
+            .vpaddl_s => .{ .a = 0, .b = 0x4 },
+            .vpaddl_u => .{ .a = 0, .b = 0x5 },
+            .vmvn => .{ .a = 0, .b = 0xB },
+            .vceq_zero => .{ .a = 1, .b = 0x2 },
+            .vabs => .{ .a = 1, .b = 0x6 },
+            .vneg => .{ .a = 1, .b = 0x7 },
+            .vuzp => .{ .a = 2, .b = 0x2 },
+            .vzip => .{ .a = 2, .b = 0x3 },
+        };
+    }
+
+    /// Whether ARMv7 NEON defines this operation for `size`.
+    fn allows(self: NeonTwoMisc, size: NeonSize) bool {
+        return switch (self) {
+            .vmvn => size == .i8,
+            .vpaddl_s, .vpaddl_u, .vrev64, .vceq_zero, .vabs, .vneg, .vuzp, .vzip => size != .i64,
+        };
+    }
+};
+
+/// Advanced SIMD narrowing moves: a D destination from a Q source. The lane
+/// size is the destination's.
+pub const NeonNarrow = enum {
+    vmovn,
+    vqmovun,
+    vqmovn_s,
+    vqmovn_u,
+
+    /// Bits 7:6 of the encoding.
+    fn op(self: NeonNarrow) u2 {
+        return switch (self) {
+            .vmovn => 0,
+            .vqmovun => 1,
+            .vqmovn_s => 2,
+            .vqmovn_u => 3,
+        };
+    }
+};
+
+/// Advanced SIMD right shifts by an immediate, same shape in and out.
+pub const NeonShiftRight = enum {
+    vshr_s,
+    vshr_u,
+
+    fn fields(self: NeonShiftRight) struct { u: u1, opc: u4 } {
+        return switch (self) {
+            .vshr_s => .{ .u = 0, .opc = 0x0 },
+            .vshr_u => .{ .u = 1, .opc = 0x0 },
+        };
     }
 };
 
@@ -1301,6 +1495,251 @@ pub fn Emit(comptime machine_abi: Abi) type {
                 (@as(u32, vm.one) << 7) |
                 (@as(u32, vm.one) << 5) |
                 vm.four;
+            try self.emit32(inst);
+        }
+
+        /// 1111 001U 0 D sz Vn Vd opc N Q M o1 Vm
+        fn neonThreeSameFields(self: *Self, u: u1, size: u2, opc: u4, o1: u1, quad: bool, vd: VfpField, vn: VfpField, vm: VfpField) Allocator.Error!void {
+            const inst: u32 = 0xF2000000 |
+                (@as(u32, u) << 24) |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, size) << 20) |
+                (@as(u32, vn.four) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, opc) << 8) |
+                (@as(u32, vn.one) << 7) |
+                (@as(u32, @intFromBool(quad)) << 6) |
+                (@as(u32, vm.one) << 5) |
+                (@as(u32, o1) << 4) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// <op>.<size> Qd, Qn, Qm (see `NeonThreeSame` for the shift forms'
+        /// operand order)
+        pub fn neonThreeSameQ(self: *Self, op: NeonThreeSame, size: NeonSize, dst: QReg, n: QReg, m: QReg) Allocator.Error!void {
+            std.debug.assert(op.allows(size) and !op.pairwise());
+            const f = op.fields();
+            try self.neonThreeSameFields(f.u, @backingInt(size), f.opc, f.o1, true, .d(dst.dLow()), .d(n.dLow()), .d(m.dLow()));
+        }
+
+        /// <op>.<size> Dd, Dn, Dm
+        pub fn neonThreeSameD(self: *Self, op: NeonThreeSame, size: NeonSize, dst: DReg, n: DReg, m: DReg) Allocator.Error!void {
+            std.debug.assert(op.allows(size));
+            const f = op.fields();
+            try self.neonThreeSameFields(f.u, @backingInt(size), f.opc, f.o1, false, .d(dst), .d(n), .d(m));
+        }
+
+        /// <op> Qd, Qn, Qm (bitwise). A register move, VORR Qd, Qm, Qm, uses
+        /// `vmovQ`.
+        pub fn neonLogicQ(self: *Self, op: NeonLogic, dst: QReg, n: QReg, m: QReg) Allocator.Error!void {
+            const f = op.uSize();
+            try self.neonThreeSameFields(f.u, f.size, 0x1, 1, true, .d(dst.dLow()), .d(n.dLow()), .d(m.dLow()));
+        }
+
+        /// <op>.<size> Qd, Dn, Dm: 1111 001U 1 D sz Vn Vd opc N 0 M 0 Vm
+        pub fn neonThreeDiff(self: *Self, op: NeonThreeDiff, size: NeonSize, dst: QReg, n: DReg, m: DReg) Allocator.Error!void {
+            std.debug.assert(size != .i64);
+            const f = op.fields();
+            const vd = VfpField.d(dst.dLow());
+            const vn = VfpField.d(n);
+            const vm = VfpField.d(m);
+            const inst: u32 = 0xF2800000 |
+                (@as(u32, f.u) << 24) |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, @backingInt(size)) << 20) |
+                (@as(u32, vn.four) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, f.opc) << 8) |
+                (@as(u32, vn.one) << 7) |
+                (@as(u32, vm.one) << 5) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// 1111 0011 1 D 11 size A Vd 0 B Q M 0 Vm (B = bits 10:7)
+        fn neonTwoMiscFields(self: *Self, size: u2, a: u2, b_bits: u4, bit6: u1, vd: VfpField, vm: VfpField) Allocator.Error!void {
+            const inst: u32 = 0xF3B00000 |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, size) << 18) |
+                (@as(u32, a) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, b_bits) << 7) |
+                (@as(u32, bit6) << 6) |
+                (@as(u32, vm.one) << 5) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// <op>.<size> Qd, Qm
+        pub fn neonTwoMiscQ(self: *Self, op: NeonTwoMisc, size: NeonSize, dst: QReg, src: QReg) Allocator.Error!void {
+            std.debug.assert(op.allows(size));
+            const f = op.fields();
+            try self.neonTwoMiscFields(@backingInt(size), f.a, f.b, 1, .d(dst.dLow()), .d(src.dLow()));
+        }
+
+        /// <op> Dd, Qm narrowing to `size` lanes
+        pub fn neonNarrow(self: *Self, op: NeonNarrow, size: NeonSize, dst: DReg, src: QReg) Allocator.Error!void {
+            std.debug.assert(size != .i64);
+            const code = op.op();
+            try self.neonTwoMiscFields(@backingInt(size), 2, @as(u4, 0x4) | (code >> 1), @intCast(code & 1), .d(dst), .d(src.dLow()));
+        }
+
+        /// 1111 001U 1 D imm6 Vd opc L Q M 1 Vm
+        fn neonShiftImmFields(self: *Self, u: u1, imm6: u6, opc: u4, l: u1, bit6: u1, vd: VfpField, vm: VfpField) Allocator.Error!void {
+            const inst: u32 = 0xF2800010 |
+                (@as(u32, u) << 24) |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, imm6) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, opc) << 8) |
+                (@as(u32, l) << 7) |
+                (@as(u32, bit6) << 6) |
+                (@as(u32, vm.one) << 5) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// L:imm6 for a right shift by `amount` (1..lane bits).
+        fn neonRightShiftImm(size: NeonSize, amount: u7) struct { l: u1, imm6: u6 } {
+            std.debug.assert(amount >= 1 and amount <= size.bits());
+            if (size == .i64) return .{ .l = 1, .imm6 = @intCast(64 - @as(u8, amount)) };
+            return .{ .l = 0, .imm6 = @intCast(2 * @as(u8, size.bits()) - amount) };
+        }
+
+        /// L:imm6 for a left shift by `amount` (0..lane bits - 1).
+        fn neonLeftShiftImm(size: NeonSize, amount: u7) struct { l: u1, imm6: u6 } {
+            std.debug.assert(amount < size.bits());
+            if (size == .i64) return .{ .l = 1, .imm6 = @intCast(amount) };
+            return .{ .l = 0, .imm6 = @intCast(@as(u8, size.bits()) + amount) };
+        }
+
+        /// <op>.<size> Qd, Qm, #amount (1..lane bits)
+        pub fn neonShiftRightQ(self: *Self, op: NeonShiftRight, size: NeonSize, dst: QReg, src: QReg, amount: u7) Allocator.Error!void {
+            const f = op.fields();
+            const imm = neonRightShiftImm(size, amount);
+            try self.neonShiftImmFields(f.u, imm.imm6, f.opc, imm.l, 1, .d(dst.dLow()), .d(src.dLow()));
+        }
+
+        /// VSHL.I<size> Qd, Qm, #amount (0..lane bits - 1)
+        pub fn neonShiftLeftQ(self: *Self, size: NeonSize, dst: QReg, src: QReg, amount: u7) Allocator.Error!void {
+            const imm = neonLeftShiftImm(size, amount);
+            try self.neonShiftImmFields(0, imm.imm6, 0x5, imm.l, 1, .d(dst.dLow()), .d(src.dLow()));
+        }
+
+        /// VSHRN.I<size*2> Dd, Qm, #amount: the low `size` half of each lane
+        /// shifted right (1..lane bits)
+        pub fn vshrn(self: *Self, size: NeonSize, dst: DReg, src: QReg, amount: u7) Allocator.Error!void {
+            std.debug.assert(size != .i64);
+            const imm = neonRightShiftImm(size, amount);
+            try self.neonShiftImmFields(0, imm.imm6, 0x8, 0, 0, .d(dst), .d(src.dLow()));
+        }
+
+        /// VSHLL.<sign><size> Qd, Dm, #amount (0..lane bits - 1; 0 is VMOVL)
+        pub fn neonShiftLeftLong(self: *Self, signedness: std.builtin.Signedness, size: NeonSize, dst: QReg, src: DReg, amount: u7) Allocator.Error!void {
+            std.debug.assert(size != .i64);
+            const imm = neonLeftShiftImm(size, amount);
+            try self.neonShiftImmFields(@intFromBool(signedness == .unsigned), imm.imm6, 0xA, 0, 0, .d(dst.dLow()), .d(src));
+        }
+
+        /// 1111 001 i 1 D 000 imm3 Vd cmode 0 Q op 1 imm4
+        fn neonModImm(self: *Self, dst: QReg, cmode: u4, op: u1, imm8: u8) Allocator.Error!void {
+            const vd = VfpField.d(dst.dLow());
+            const inst: u32 = 0xF2800050 |
+                (@as(u32, imm8 >> 7) << 24) |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, (imm8 >> 4) & 7) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, cmode) << 8) |
+                (@as(u32, op) << 5) |
+                (imm8 & 15);
+            try self.emit32(inst);
+        }
+
+        /// VMOV.I8 Qd, #imm (every byte lane)
+        pub fn vmovI8Q(self: *Self, dst: QReg, imm: u8) Allocator.Error!void {
+            try self.neonModImm(dst, 0xE, 0, imm);
+        }
+
+        /// VEXT.8 Qd, Qn, Qm, #bytes: bytes `bytes..` of Qn:Qm (Qn low)
+        pub fn vextQ(self: *Self, dst: QReg, n: QReg, m: QReg, bytes: u4) Allocator.Error!void {
+            const vd = VfpField.d(dst.dLow());
+            const vn = VfpField.d(n.dLow());
+            const vm = VfpField.d(m.dLow());
+            const inst: u32 = 0xF2B00040 |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, vn.four) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, bytes) << 8) |
+                (@as(u32, vn.one) << 7) |
+                (@as(u32, vm.one) << 5) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// VTBL.8 Dd, {Dn..Dn+count-1}, Dm (out-of-range indices give 0)
+        pub fn vtbl(self: *Self, dst: DReg, table_first: DReg, count: u3, index: DReg) Allocator.Error!void {
+            std.debug.assert(count >= 1 and count <= 4 and @as(u6, table_first.enc()) + count <= 32);
+            const vd = VfpField.d(dst);
+            const vn = VfpField.d(table_first);
+            const vm = VfpField.d(index);
+            const inst: u32 = 0xF3B00800 |
+                (@as(u32, vd.one) << 22) |
+                (@as(u32, vn.four) << 16) |
+                (@as(u32, vd.four) << 12) |
+                (@as(u32, count - 1) << 8) |
+                (@as(u32, vn.one) << 7) |
+                (@as(u32, vm.one) << 5) |
+                vm.four;
+            try self.emit32(inst);
+        }
+
+        /// VDUP.<size> Qd, Rt: cond 1110 1 b Q 0 Vd Rt 1011 D 0 e 1 0000
+        pub fn vdupQFromCore(self: *Self, size: NeonSize, dst: QReg, src: GeneralReg) Allocator.Error!void {
+            std.debug.assert(src != .r13 and src != .r15);
+            const be: struct { b: u1, e: u1 } = switch (size) {
+                .i8 => .{ .b = 1, .e = 0 },
+                .i16 => .{ .b = 0, .e = 1 },
+                .i32 => .{ .b = 0, .e = 0 },
+                .i64 => invariant("arm32 Emit invariant violated: VDUP from a core register has no 64-bit lane form", .{}),
+            };
+            const vd = VfpField.d(dst.dLow());
+            const inst: u32 = condBits(.al) |
+                0x0EA00B10 |
+                (@as(u32, be.b) << 22) |
+                (@as(u32, vd.four) << 16) |
+                (@as(u32, src.enc()) << 12) |
+                (@as(u32, vd.one) << 7) |
+                (@as(u32, be.e) << 5);
+            try self.emit32(inst);
+        }
+
+        /// opc1:opc2 selecting lane `lane` of `size` in VMOV (core <-> scalar).
+        fn neonScalarOpc(size: NeonSize, lane: u3) struct { opc1: u2, opc2: u2 } {
+            std.debug.assert(@as(u8, lane) < 64 / @as(u8, size.bits()));
+            return switch (size) {
+                .i8 => .{ .opc1 = 0b10 | @as(u2, @intCast(lane >> 2)), .opc2 = @intCast(lane & 3) },
+                .i16 => .{ .opc1 = @intCast(lane >> 1), .opc2 = (@as(u2, @intCast(lane & 1)) << 1) | 1 },
+                .i32 => .{ .opc1 = @intCast(lane), .opc2 = 0 },
+                .i64 => invariant("arm32 Emit invariant violated: VMOV between a core register and a scalar has no 64-bit lane form", .{}),
+            };
+        }
+
+        /// VMOV.<sign><size> Rt, Dn[lane] (32-bit lanes take no sign):
+        /// cond 1110 U opc1 1 Vn Rt 1011 N opc2 1 0000
+        pub fn vmovCoreFromLane(self: *Self, signedness: std.builtin.Signedness, size: NeonSize, dst: GeneralReg, src: DReg, lane: u3) Allocator.Error!void {
+            std.debug.assert(dst != .r13 and dst != .r15);
+            const opc = neonScalarOpc(size, lane);
+            const u: u1 = if (size == .i32) 0 else @intFromBool(signedness == .unsigned);
+            const vn = VfpField.d(src);
+            const inst: u32 = condBits(.al) |
+                0x0E100B10 |
+                (@as(u32, u) << 23) |
+                (@as(u32, opc.opc1) << 21) |
+                (@as(u32, vn.four) << 16) |
+                (@as(u32, dst.enc()) << 12) |
+                (@as(u32, vn.one) << 7) |
+                (@as(u32, opc.opc2) << 5);
             try self.emit32(inst);
         }
 
