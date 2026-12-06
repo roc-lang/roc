@@ -4700,6 +4700,31 @@ test "ListFusion preserves exact first-crash message across interpreter, dev, wa
             ,
             .expected_substr = "repeat_mwi_boom",
         },
+        // M3: map (trapping) |> Str.join_with(crashing_sep) — map must crash before non-local separator!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_before_join_sep" } else { "ok" })
+            \\    Str.join_with(mapped, if $a == 1 { crash "join_sep_boom" } else { "," })
+            \\}
+            ,
+            .expected_substr = "map_before_join_sep",
+        },
+        // M3: keep_if (idx 1 traps) |> map (idx 0 traps) |> Str.join_with — keep_if idx 1 must crash before map idx 0!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_map_join" } else { True })
+            \\    mapped = List.map(kept, |x| if x == 1 { crash "map_before_join" } else { "x" })
+            \\    Str.join_with(mapped, ",")
+            \\}
+            ,
+            .expected_substr = "keep_before_map_join",
+        },
     };
 
     const expectCrashMsg = struct {

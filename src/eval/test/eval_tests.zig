@@ -8954,6 +8954,23 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "(21, 42, [10, 10])" },
     },
+    .{
+        .name = "list fusion: Str.join_with over filtered, mapped, flattened, sliced, and repeated pipelines",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $xs = [1.U64, 2, 3, 4, 5]
+        \\    s_multi = Str.join_with(List.map(List.keep_if($xs, |x| x % 2 == 1), |x| "item-${x.to_str()}"), ", ")
+        \\    s_one = Str.join_with(List.map(List.keep_if($xs, |x| x == 4), |x| "only-${x.to_str()}"), ", ")
+        \\    s_empty = Str.join_with(List.map(List.keep_if($xs, |x| x > 99), |x| x.to_str()), ", ")
+        \\    s_nosep = Str.join_with(List.map(List.take_first(List.drop_first($xs, 1), 3), |x| x.to_str()), "")
+        \\    s_big = Str.join_with(List.map(List.repeat("abcdefghij", 4), |s| s), "::")
+        \\    s_jm = Str.join_with(List.join_map([1.U64, 2], |x| [x.to_str(), "λ"]), "|")
+        \\    (s_multi, s_one, s_empty, s_nosep, s_big, s_jm)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(\"item-1, item-3, item-5\", \"only-4\", \"\", \"234\", \"abcdefghij::abcdefghij::abcdefghij::abcdefghij\", \"1|λ|2|λ\")" },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;
