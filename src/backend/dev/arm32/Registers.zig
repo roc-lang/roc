@@ -182,6 +182,11 @@ pub const QReg = enum(u4) {
     pub fn dLow(self: QReg) DReg {
         return @fromBackingInt(@as(u5, self.enc()) * 2);
     }
+
+    /// The high D half d[2n+1].
+    pub fn dHigh(self: QReg) DReg {
+        return @fromBackingInt(@as(u5, self.enc()) * 2 + 1);
+    }
 };
 
 /// The allocation unit of the VFP/NEON bank. See the module doc.

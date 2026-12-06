@@ -581,3 +581,240 @@ test "arm32 encoding: vld1.8 {d16, d17}, [sp]" {
 test "arm32 encoding: vst1.8 {d2, d3}, [r11]" {
     try expectEncoding(E.vst1Q, .{ .q1, .r11 }, &.{0xf40b2a0f});
 }
+test "arm32 encoding: vadd.i8 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vadd, .i8, .q0, .q1, .q2 }, &.{0xf2020844});
+}
+test "arm32 encoding: vadd.i64 q8, q9, q15" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vadd, .i64, .q8, .q9, .q15 }, &.{0xf27208ee});
+}
+test "arm32 encoding: vsub.i16 q3, q4, q5" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vsub, .i16, .q3, .q4, .q5 }, &.{0xf318684a});
+}
+test "arm32 encoding: vsub.i64 q0, q0, q1" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vsub, .i64, .q0, .q0, .q1 }, &.{0xf3300842});
+}
+test "arm32 encoding: vqadd.s8 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqadd_s, .i8, .q0, .q1, .q2 }, &.{0xf2020054});
+}
+test "arm32 encoding: vqadd.u64 q10, q11, q12" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqadd_u, .i64, .q10, .q11, .q12 }, &.{0xf37640f8});
+}
+test "arm32 encoding: vqsub.s32 q1, q2, q3" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqsub_s, .i32, .q1, .q2, .q3 }, &.{0xf2242256});
+}
+test "arm32 encoding: vqsub.u64 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqsub_u, .i64, .q0, .q1, .q2 }, &.{0xf3320254});
+}
+test "arm32 encoding: vrhadd.u8 q14, q13, q12" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vrhadd_u, .i8, .q14, .q13, .q12 }, &.{0xf34ac1e8});
+}
+test "arm32 encoding: vcgt.s8 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vcgt_s, .i8, .q0, .q1, .q2 }, &.{0xf2020344});
+}
+test "arm32 encoding: vcgt.u32 q8, q1, q9" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vcgt_u, .i32, .q8, .q1, .q9 }, &.{0xf3620362});
+}
+test "arm32 encoding: vcge.s16 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vcge_s, .i16, .q0, .q1, .q2 }, &.{0xf2120354});
+}
+test "arm32 encoding: vcge.u8 q2, q3, q4" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vcge_u, .i8, .q2, .q3, .q4 }, &.{0xf3064358});
+}
+test "arm32 encoding: vshl.s32 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vshl_s, .i32, .q0, .q2, .q1 }, &.{0xf2240442});
+}
+test "arm32 encoding: vshl.u64 q8, q9, q10" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vshl_u, .i64, .q8, .q10, .q9 }, &.{0xf37404e2});
+}
+test "arm32 encoding: vrshl.s8 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vrshl_s, .i8, .q0, .q2, .q1 }, &.{0xf2040542});
+}
+test "arm32 encoding: vmax.s8 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vmax_s, .i8, .q0, .q1, .q2 }, &.{0xf2020644});
+}
+test "arm32 encoding: vmax.u32 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vmax_u, .i32, .q0, .q1, .q2 }, &.{0xf3220644});
+}
+test "arm32 encoding: vmin.s16 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vmin_s, .i16, .q0, .q1, .q2 }, &.{0xf2120654});
+}
+test "arm32 encoding: vmin.u8 q15, q14, q13" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vmin_u, .i8, .q15, .q14, .q13 }, &.{0xf34ce6fa});
+}
+test "arm32 encoding: vabd.u16 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vabd_u, .i16, .q0, .q1, .q2 }, &.{0xf3120744});
+}
+test "arm32 encoding: vceq.i32 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vceq, .i32, .q0, .q1, .q2 }, &.{0xf3220854});
+}
+test "arm32 encoding: vmul.i16 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vmul, .i16, .q0, .q1, .q2 }, &.{0xf2120954});
+}
+test "arm32 encoding: vqrdmulh.s32 q0, q1, q2" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqrdmulh, .i32, .q0, .q1, .q2 }, &.{0xf3220b44});
+}
+test "arm32 encoding: vqrdmulh.s16 q3, q4, q5" {
+    try expectEncoding(E.neonThreeSameQ, .{ .vqrdmulh, .i16, .q3, .q4, .q5 }, &.{0xf3186b4a});
+}
+test "arm32 encoding: vadd.i32 d0, d1, d2" {
+    try expectEncoding(E.neonThreeSameD, .{ .vadd, .i32, .d0, .d1, .d2 }, &.{0xf2210802});
+}
+test "arm32 encoding: vpadd.i8 d0, d1, d2" {
+    try expectEncoding(E.neonThreeSameD, .{ .vpadd, .i8, .d0, .d1, .d2 }, &.{0xf2010b12});
+}
+test "arm32 encoding: vpadd.i32 d16, d17, d31" {
+    try expectEncoding(E.neonThreeSameD, .{ .vpadd, .i32, .d16, .d17, .d31 }, &.{0xf2610bbf});
+}
+test "arm32 encoding: vand q0, q1, q2" {
+    try expectEncoding(E.neonLogicQ, .{ .vand, .q0, .q1, .q2 }, &.{0xf2020154});
+}
+test "arm32 encoding: vorr q8, q9, q10" {
+    try expectEncoding(E.neonLogicQ, .{ .vorr, .q8, .q9, .q10 }, &.{0xf26201f4});
+}
+test "arm32 encoding: vorr q1, q15, q15" {
+    try expectEncoding(E.neonLogicQ, .{ .vorr, .q1, .q15, .q15 }, &.{0xf22e21fe});
+}
+test "arm32 encoding: veor q0, q1, q2" {
+    try expectEncoding(E.neonLogicQ, .{ .veor, .q0, .q1, .q2 }, &.{0xf3020154});
+}
+test "arm32 encoding: vbsl q0, q1, q2" {
+    try expectEncoding(E.neonLogicQ, .{ .vbsl, .q0, .q1, .q2 }, &.{0xf3120154});
+}
+test "arm32 encoding: vabdl.u16 q0, d1, d2" {
+    try expectEncoding(E.neonThreeDiff, .{ .vabdl_u, .i16, .q0, .d1, .d2 }, &.{0xf3910702});
+}
+test "arm32 encoding: vmull.s16 q0, d1, d2" {
+    try expectEncoding(E.neonThreeDiff, .{ .vmull_s, .i16, .q0, .d1, .d2 }, &.{0xf2910c02});
+}
+test "arm32 encoding: vmull.u32 q15, d30, d31" {
+    try expectEncoding(E.neonThreeDiff, .{ .vmull_u, .i32, .q15, .d30, .d31 }, &.{0xf3eeecaf});
+}
+test "arm32 encoding: vrev64.8 q0, q1" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vrev64, .i8, .q0, .q1 }, &.{0xf3b00042});
+}
+test "arm32 encoding: vpaddl.s8 q0, q1" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vpaddl_s, .i8, .q0, .q1 }, &.{0xf3b00242});
+}
+test "arm32 encoding: vpaddl.u32 q8, q9" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vpaddl_u, .i32, .q8, .q9 }, &.{0xf3f802e2});
+}
+test "arm32 encoding: vmvn q0, q1" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vmvn, .i8, .q0, .q1 }, &.{0xf3b005c2});
+}
+test "arm32 encoding: vceq.i32 q0, q1, #0" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vceq_zero, .i32, .q0, .q1 }, &.{0xf3b90142});
+}
+test "arm32 encoding: vabs.s8 q0, q1" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vabs, .i8, .q0, .q1 }, &.{0xf3b10342});
+}
+test "arm32 encoding: vneg.s32 q10, q11" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vneg, .i32, .q10, .q11 }, &.{0xf3f943e6});
+}
+test "arm32 encoding: vuzp.16 q0, q1" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vuzp, .i16, .q0, .q1 }, &.{0xf3b60142});
+}
+test "arm32 encoding: vzip.32 q8, q9" {
+    try expectEncoding(E.neonTwoMiscQ, .{ .vzip, .i32, .q8, .q9 }, &.{0xf3fa01e2});
+}
+test "arm32 encoding: vmovn.i16 d0, q1" {
+    try expectEncoding(E.neonNarrow, .{ .vmovn, .i8, .d0, .q1 }, &.{0xf3b20202});
+}
+test "arm32 encoding: vmovn.i64 d17, q9" {
+    try expectEncoding(E.neonNarrow, .{ .vmovn, .i32, .d17, .q9 }, &.{0xf3fa1222});
+}
+test "arm32 encoding: vqmovun.s32 d1, q2" {
+    try expectEncoding(E.neonNarrow, .{ .vqmovun, .i16, .d1, .q2 }, &.{0xf3b61244});
+}
+test "arm32 encoding: vqmovn.s64 d2, q3" {
+    try expectEncoding(E.neonNarrow, .{ .vqmovn_s, .i32, .d2, .q3 }, &.{0xf3ba2286});
+}
+test "arm32 encoding: vqmovn.u16 d16, q9" {
+    try expectEncoding(E.neonNarrow, .{ .vqmovn_u, .i8, .d16, .q9 }, &.{0xf3f202e2});
+}
+test "arm32 encoding: vshr.s8 q0, q1, #1" {
+    try expectEncoding(E.neonShiftRightQ, .{ .vshr_s, .i8, .q0, .q1, 1 }, &.{0xf28f0052});
+}
+test "arm32 encoding: vshr.u16 q0, q1, #16" {
+    try expectEncoding(E.neonShiftRightQ, .{ .vshr_u, .i16, .q0, .q1, 16 }, &.{0xf3900052});
+}
+test "arm32 encoding: vshr.s64 q8, q9, #63" {
+    try expectEncoding(E.neonShiftRightQ, .{ .vshr_s, .i64, .q8, .q9, 63 }, &.{0xf2c100f2});
+}
+test "arm32 encoding: vshl.i8 q0, q1, #0" {
+    try expectEncoding(E.neonShiftLeftQ, .{ .i8, .q0, .q1, 0 }, &.{0xf2880552});
+}
+test "arm32 encoding: vshl.i16 q0, q1, #15" {
+    try expectEncoding(E.neonShiftLeftQ, .{ .i16, .q0, .q1, 15 }, &.{0xf29f0552});
+}
+test "arm32 encoding: vshl.i32 q0, q1, #31" {
+    try expectEncoding(E.neonShiftLeftQ, .{ .i32, .q0, .q1, 31 }, &.{0xf2bf0552});
+}
+test "arm32 encoding: vshl.i64 q8, q9, #63" {
+    try expectEncoding(E.neonShiftLeftQ, .{ .i64, .q8, .q9, 63 }, &.{0xf2ff05f2});
+}
+test "arm32 encoding: vshrn.i16 d0, q1, #8" {
+    try expectEncoding(E.vshrn, .{ .i8, .d0, .q1, 8 }, &.{0xf2880812});
+}
+test "arm32 encoding: vmovl.s8 q0, d1" {
+    try expectEncoding(E.neonShiftLeftLong, .{ .signed, .i8, .q0, .d1, 0 }, &.{0xf2880a11});
+}
+test "arm32 encoding: vmovl.u16 q1, d2" {
+    try expectEncoding(E.neonShiftLeftLong, .{ .unsigned, .i16, .q1, .d2, 0 }, &.{0xf3902a12});
+}
+test "arm32 encoding: vmovl.u32 q8, d31" {
+    try expectEncoding(E.neonShiftLeftLong, .{ .unsigned, .i32, .q8, .d31, 0 }, &.{0xf3e00a3f});
+}
+test "arm32 encoding: vshll.s32 q8, d17, #31" {
+    try expectEncoding(E.neonShiftLeftLong, .{ .signed, .i32, .q8, .d17, 31 }, &.{0xf2ff0a31});
+}
+test "arm32 encoding: vshll.u8 q2, d3, #7" {
+    try expectEncoding(E.neonShiftLeftLong, .{ .unsigned, .i8, .q2, .d3, 7 }, &.{0xf38f4a13});
+}
+test "arm32 encoding: vmov.i8 q0, #0xff" {
+    try expectEncoding(E.vmovI8Q, .{ .q0, 0xff }, &.{0xf3870e5f});
+}
+test "arm32 encoding: vmov.i8 q9, #0x0" {
+    try expectEncoding(E.vmovI8Q, .{ .q9, 0x00 }, &.{0xf2c02e50});
+}
+test "arm32 encoding: vmov.i8 q1, #0x81" {
+    try expectEncoding(E.vmovI8Q, .{ .q1, 0x81 }, &.{0xf3802e51});
+}
+test "arm32 encoding: vext.8 q0, q1, q2, #8" {
+    try expectEncoding(E.vextQ, .{ .q0, .q1, .q2, 8 }, &.{0xf2b20844});
+}
+test "arm32 encoding: vext.8 q8, q9, q15, #15" {
+    try expectEncoding(E.vextQ, .{ .q8, .q9, .q15, 15 }, &.{0xf2f20fee});
+}
+test "arm32 encoding: vtbl.8 d0, {d2, d3}, d4" {
+    try expectEncoding(E.vtbl, .{ .d0, .d2, 2, .d4 }, &.{0xf3b20904});
+}
+test "arm32 encoding: vtbl.8 d16, {d17}, d18" {
+    try expectEncoding(E.vtbl, .{ .d16, .d17, 1, .d18 }, &.{0xf3f108a2});
+}
+test "arm32 encoding: vtbl.8 d1, {d28, d29, d30, d31}, d0" {
+    try expectEncoding(E.vtbl, .{ .d1, .d28, 4, .d0 }, &.{0xf3bc1b80});
+}
+test "arm32 encoding: vdup.8 q0, r1" {
+    try expectEncoding(E.vdupQFromCore, .{ .i8, .q0, .r1 }, &.{0xeee01b10});
+}
+test "arm32 encoding: vdup.16 q9, r12" {
+    try expectEncoding(E.vdupQFromCore, .{ .i16, .q9, .r12 }, &.{0xeea2cbb0});
+}
+test "arm32 encoding: vdup.32 q15, r0" {
+    try expectEncoding(E.vdupQFromCore, .{ .i32, .q15, .r0 }, &.{0xeeae0b90});
+}
+test "arm32 encoding: vmov.u8 r0, d1[5]" {
+    try expectEncoding(E.vmovCoreFromLane, .{ .unsigned, .i8, .r0, .d1, 5 }, &.{0xeef10b30});
+}
+test "arm32 encoding: vmov.s8 r1, d2[0]" {
+    try expectEncoding(E.vmovCoreFromLane, .{ .signed, .i8, .r1, .d2, 0 }, &.{0xee521b10});
+}
+test "arm32 encoding: vmov.u16 r2, d16[3]" {
+    try expectEncoding(E.vmovCoreFromLane, .{ .unsigned, .i16, .r2, .d16, 3 }, &.{0xeeb02bf0});
+}
+test "arm32 encoding: vmov.s16 r3, d17[1]" {
+    try expectEncoding(E.vmovCoreFromLane, .{ .signed, .i16, .r3, .d17, 1 }, &.{0xee113bf0});
+}
+test "arm32 encoding: vmov.32 r4, d31[1]" {
+    try expectEncoding(E.vmovCoreFromLane, .{ .unsigned, .i32, .r4, .d31, 1 }, &.{0xee3f4b90});
+}
