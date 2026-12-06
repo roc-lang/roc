@@ -72,6 +72,13 @@ pub const RegisterCarrier = union(enum) {
     /// is the ELF AArch64 `alignstack` parameter attribute required by HFAs
     /// and transparent vector aggregates.
     array: ?u8,
+    /// An AAPCS32 composite passed in core registers: one LLVM array of
+    /// integers this many bytes wide (4 or 8), as clang passes it. An
+    /// 8-byte-aligned composite is `[N x i64]`, which starts it at an even
+    /// core register (C.3) and an 8-aligned stack slot (C.4); any other is
+    /// `[N x i32]`. The pieces stay 4-byte words, which is what
+    /// physical-call consumers place.
+    words: u8,
 };
 
 /// Logical register pieces for one value plus their indivisible LLVM form.
@@ -348,6 +355,7 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                             .integer => true,
                             .array => |alignment| alignment == 16,
                             .piecewise, .structure => false,
+                            .words => unreachable, // only arm32 classifies a composite as words
                         };
                         if (even_start and counts.gp > 1 and (target == .aarch64 or target == .aarch64_windows)) {
                             first_gp = std.mem.alignForward(u32, gp_used, 2);
@@ -852,7 +860,8 @@ fn placementArm32(
     ctx: Context,
     extend: RegExtension,
 ) std.mem.Allocator.Error!Placement {
-    const size = store.layoutSize(store.getLayout(idx));
+    const size_align = store.layoutSizeAlign(store.getLayout(idx));
+    const size = size_align.size;
     switch (arm32.classifyType(store, idx, if (ctx == .arg) .arg else .ret)) {
         .memory => return .indirect,
         .words => |words| {
@@ -866,14 +875,15 @@ fn placementArm32(
                     .extend = if (words.count == 1) extend else .none,
                 };
             }
-            // A 64-bit integer is one atomic carrier (C.3); a composite is a
-            // structure that C.5 may split.
+            // A 64-bit integer is one atomic carrier (C.3). A composite of
+            // more than one word is an array of words that C.5 may split,
+            // 8 bytes wide when the composite needs 8-byte alignment.
             const carrier: RegisterCarrier = if (words.count == 1)
                 .piecewise
             else if (words.fundamental)
                 .integer
             else
-                .structure;
+                .{ .words = if (size_align.alignment.toByteUnits() >= 8) 8 else 4 };
             return .{ .registers = .{ .pieces = pieces, .carrier = carrier } };
         },
         .float_array => |float_array| {
@@ -1655,6 +1665,41 @@ test "physical arm32: a 2 KiB composite fills r0-r3 and the rest goes on the sta
     try testing.expectEqual(@as(u32, 2040), physical.stack_size);
 }
 
+test "arm32 carriers follow the forms clang passes" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The C forms, from clang for arm-linux-musleabihf:
+    //   struct { int32_t a; int64_t b; }  -> [2 x i64]
+    //   struct { double a; float b; }     -> [2 x i64]
+    //   struct { int32_t a, b, c; }       -> [3 x i32]
+    //   struct { float a, b, c; }         -> %struct (a homogeneous float aggregate)
+    //   int64_t                           -> i64
+    const i32_i64 = try testStruct(&store, &.{ .i32, .i64 });
+    const f64_f32 = try testStruct(&store, &.{ .f64, .f32 });
+    const triple = try testStruct(&store, &.{ .i32, .i32, .i32 });
+    const floats = try testStruct(&store, &.{ .f32, .f32, .f32 });
+    const args = [_]Idx{ i32_i64, f64_f32, triple, floats, .i64 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[0].registers.carrier);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[1].registers.carrier);
+    try testing.expectEqual(RegisterCarrier{ .words = 4 }, lowered.args[2].registers.carrier);
+    try testing.expectEqual(RegisterCarrier.structure, lowered.args[3].registers.carrier);
+    try testing.expectEqual(RegisterCarrier.integer, lowered.args[4].registers.carrier);
+    // The pieces stay 4-byte words for the dev backend.
+    for (lowered.args[0].registers.pieces) |piece| try testing.expectEqual(@as(u32, 4), piece.size);
+
+    // A struct whose size is not a multiple of 4 is also words, as clang
+    // passes struct { uint16_t a, b, c; } as [2 x i32]. Its last piece holds
+    // only the value's own bytes.
+    const shorts = try testStruct(&store, &.{ .u16, .u16, .u16 });
+    const odd = try lower(arena, &store, .arm32, &.{shorts}, .i32, false);
+    try testing.expectEqual(RegisterCarrier{ .words = 4 }, odd.args[0].registers.carrier);
+    try testing.expectEqual(@as(u32, 2), odd.args[0].registers.pieces[1].size);
+}
+
 test "physical arm32: Dec starts at an even register and splits (C.3 then C.5)" {
     var store = try Store.init(testing.allocator, .u32);
     defer store.deinit();
@@ -1664,7 +1709,7 @@ test "physical arm32: Dec starts at an even register and splits (C.3 then C.5)" 
     const args = [_]Idx{ .u32, .dec };
     const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
     try testing.expectEqual(@as(usize, 4), lowered.args[1].registers.pieces.len);
-    try testing.expectEqual(RegisterCarrier.structure, lowered.args[1].registers.carrier);
+    try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[1].registers.carrier);
     const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
     const split = physical.args[1].split;
     try testing.expectEqual(@as(u8, 2), split.registers[0].register_index);
