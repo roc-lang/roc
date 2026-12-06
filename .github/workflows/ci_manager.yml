@@ -18,6 +18,7 @@ name: CI Manager
 #
 #   static-checks ────────────────────────────┐ (gates macOS + Windows)
 #   check-changes ─┬─> linux-extra-checks     │
+#                  ├─> fuzz-link-check        │
 #                  ├─> minici-build-linux ───>│ minici-linux   (5 shards)
 #                  ├─> minici-build-macos <───┤ minici-macos   (4 shards)
 #                  └─> minici-build-windows <─┘ minici-windows (6 shards)
@@ -263,7 +264,9 @@ jobs:
     needs: check-changes
     if: needs.check-changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # `-Dno-bin -Dfuzz` analyses the whole compiler once per fuzz target's
+    # repro executable, and took 26-55 minutes with eight targets.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -296,6 +299,46 @@ jobs:
       # Keeps the fuzz and Tracy build configurations compiling.
       - name: Check the fuzz and Tracy configurations
         run: zig build -Dno-bin -Dfuzz -Dtracy=./tracy
+
+  # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
+  # the one that left every Linux fuzzer unbuildable from October to
+  # December 2026 (distro afl-cc vs Zig's LLVM bitcode). This job links fuzz
+  # executables exactly as roc-compiler-fuzz's scheduled job does: ReleaseSafe,
+  # system AFL++'s afl-compiler-rt.o, the gnu target. Every target shares that
+  # link path; the three that do not compile the whole compiler keep this
+  # cheap. It is its own job so it runs beside `linux-extra-checks` instead of
+  # after it. ci_zig.yml's nightly `fuzz-link` job links every target.
+  fuzz-link-check:
+    needs: check-changes
+    if: needs.check-changes.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # See the same step in .github/actions/minici-build.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++
+          afl-fuzz --version || true
+
+      - name: Link fuzz executables
+        run: zig build -Dfuzz -Doptimize=ReleaseSafe -Dtarget=native-native-gnu -Dsystem-afl build-fuzz-tokenize build-fuzz-parse build-fuzz-format
 
   # One build job per OS, so each OS's shards need only that OS's build and a
   # slow or queued runner on one OS never delays another OS's tests. The three
@@ -635,6 +678,7 @@ jobs:
       - check-changes
       - static-checks
       - linux-extra-checks
+      - fuzz-link-check
       - minici-build-linux
       - minici-linux
       - minici-build-macos
@@ -661,6 +705,7 @@ jobs:
           DRAFT: ${{ github.event.pull_request.draft }}
           STATIC_CHECKS: ${{ needs.static-checks.result }}
           LINUX_EXTRA_CHECKS: ${{ needs.linux-extra-checks.result }}
+          FUZZ_LINK_CHECK: ${{ needs.fuzz-link-check.result }}
           BUILD_LINUX: ${{ needs.minici-build-linux.result }}
           MINICI_LINUX: ${{ needs.minici-linux.result }}
           BUILD_MACOS: ${{ needs.minici-build-macos.result }}
@@ -690,6 +735,7 @@ jobs:
 
           if [ "$CHECK_CHANGES" = success ] && [ "$HEAVY" = true ]; then
             expect linux-extra-checks "$LINUX_EXTRA_CHECKS" success
+            expect fuzz-link-check "$FUZZ_LINK_CHECK" success
             expect minici-build-linux "$BUILD_LINUX" success
             expect minici-linux "$MINICI_LINUX" success
             expect arm64-linux-hello-world "$ARM64_HELLO_WORLD" success

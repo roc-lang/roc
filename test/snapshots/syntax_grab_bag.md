@@ -1403,8 +1403,7 @@ EndOfFile,
 					(text "line!"))
 				(exposed-lower-ident
 					(text "write!"))))
-		(s-import (raw "pf # Comment after qualifier
-		.StdoutMultiline")
+		(s-import (raw "pf.StdoutMultiline")
 			(exposing
 				(exposed-lower-ident
 					(text "line!"))
@@ -2167,8 +2166,7 @@ expect {
 						(if-branch
 							(e-runtime-error (tag "erroneous_value_expr"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "erroneous_value_expr")))
+								(s-runtime-error (tag "erroneous_value_expr"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block

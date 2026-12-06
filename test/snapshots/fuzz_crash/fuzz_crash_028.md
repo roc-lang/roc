@@ -2954,8 +2954,7 @@ EndOfFile,
 							(e-lookup-local
 								(p-assign (ident "num")))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "empty_tuple")))
+								(s-runtime-error (tag "empty_tuple"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block

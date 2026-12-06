@@ -6352,7 +6352,14 @@ shared rank frame: members' patterns are ranked in it first, an in-group
 reference to an unannotated member unifies monomorphically with the member's
 in-flight type (call-site constraints flow into the inferred scheme), unannotated
 members' top-level lambdas stay in the frame instead of generalizing on their
-own, and the whole group generalizes at the frame's boundary. References to
+own, and the whole group generalizes at the frame's boundary. A member that
+is a value (its right-hand side is no function definition or value alias,
+Value Bindings Generalize By Expression) is weak in the group exactly as it
+would be alone: before the boundary's literal defaulting and again before it
+generalizes, every class the member's type reaches is pinned at the enclosing
+rank (`Check.keepWeakGroupMembersWeak`), so a member function sharing one of
+those classes shares it monomorphically, and the value is no polymorphic
+constant, which needs a group of its own. References to
 annotated members instantiate the pre-declared scheme, so a recursive use is
 typed like any other use; which instantiations a recursion may make is decided
 once the module's types are settled (Polymorphic Recursion). The same rule
@@ -7011,7 +7018,14 @@ A weak top-level value's type may keep a variable that nothing pins. The
 checker rejects such a value with `polymorphic_value` ("Polymorphic Value")
 when that variable carries a static-dispatch requirement
 (`reportPolymorphicTopLevelValues`): nothing chooses the type the method comes
-from. A variable without a requirement is never weak at the top level: the
+from. A binding that generalized by its right-hand side can be reported too:
+a function definition under a non-function annotation whose where clause
+constrains a variable it introduces (`f : {..a} where [a.g : a -> Str]` /
+`f = |_v| _v`) fails that annotation, and its scheme quantifies the
+constrained variable. Such a reported binding is retired (Every Rejection Is
+Explicit Recovery): its name is erroneous, so every use is a runtime error,
+and its own solved class is erroneous, so its compile-time root's type holds
+no quantified requirement. A variable without a requirement is never weak at the top level: the
 constant quantifies it, and each use instantiates it (`expect empty == []`
 compares the `expect`'s own instance, whose item type nothing else fixes, so
 it is decided; Decided Variables).
@@ -7119,7 +7133,10 @@ types, a lambda stub, the issue 12016 program, and every polymorphic constant
 form (an annotated or unannotated empty list, an eta-reduced call result, a
 tuple and a record holding a type variable, a tag row read at two unions, a
 placeholder constant, and a constant mixing an unconstrained and a
-constrained variable). Rejected: each local annotation listed above, a
+constrained variable). A top-level value in a recursive group with a
+function it reads without calling stays weak: used at two number types it
+is a mismatch, and otherwise its number defaults to `Dec`. Rejected: each
+local annotation listed above, a
 top-level annotation with a where clause, `...` and `crash` stubs in a local
 binding (with their dedicated hint), and a rejected binding used at two types
 (a list, a function value called at two types, a local, and a top-level
@@ -9883,6 +9900,11 @@ placeholder whose instantiated callable is valid. Its arguments consume
 its message's `Str` demand the same way: an erroneous message retires the
 crash, and a message whose own type is not `Str` is rejected by an owned
 relation that retires the crash while the message keeps its solved type.
+A `dbg` inspects its operand's value, so an erroneous operand retires a `dbg`
+expression the same way, and rejects a `dbg` statement exactly as an
+expression statement over an erroneous value is rejected: either becomes the
+evaluation of the operand's runtime error, and no lowering inspects a value of
+the erroneous type.
 A record field access and a tuple access consume their receiver the same way.
 An erroneous receiver retires the access before the access relates a row or a
 tuple shape to it, so the access never takes an error-free type from a field
@@ -9915,7 +9937,7 @@ order up to and including the first erroneous one: a call's callee then its
 arguments, a method call's receiver then its arguments, a binary operator's
 two operands, an interpolation's parts, a tuple's, list's, or tag's items, a
 record's update base then its fields in source order, a field or tuple
-access's receiver, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
+access's receiver, a `dbg`'s operand, and a `for` loop's iterable. The erroneous-value sweep records that sequence as the runtime
 error's `evaluated` operands (`CIR.Expr.e_runtime_error.evaluated`, checked
 `CheckedRuntimeError.evaluated`) and keeps those operands' subtrees live;
 only the operands after the erroneous one are invalidated. An operand whose
@@ -18192,7 +18214,11 @@ Other solved-graph mutations:
   over every settled tag and record row normalizes the rows that repeat a
   label; rows with invalid content or conflicting occurrences are set to `err`
   after every diagnostic has snapshotted the graph, so no checked module data
-  can contain an invalid row.
+  can contain an invalid row. A tag row whose open tail also ends a record row
+  is invalid content: a row variable is one kind of row, and a variable that
+  is only ever a row's tail (a rigid written as both `{ ..a }` and `[A, ..a]`)
+  is never unified with either row's structure. Alias declarations, which no
+  value reaches, apply the same rule in `validateAliasRows`.
 - `omitRowLabels` (`setVarContent`)—policy: Row Union Normalization
   (above). Rewrites the row part holding an outer copy of a repeated label to
   omit it, after relating the occurrences through ordinary unification.

@@ -11,7 +11,8 @@ pub const tests = regression_cases ++
     underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
     underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
     underEachStrategy(var_reassigned_in_match_guard) ++
-    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives);
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives) ++
+    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -24,6 +25,33 @@ fn underEachStrategy(comptime case: TestCase) [2]TestCase {
     boxy.skip.wasm = true;
     return .{ case, boxy };
 }
+
+// A top-level nominal record destructure in an imported type module must
+// materialize its required extraction roots so associated methods can read its
+// binders.
+const imported_top_level_nominal_record_destructure_read_from_method: TestCase = .{
+    .name = "imported top-level nominal record destructuring read from associated method",
+    .source_kind = .module,
+    .imports = &.{.{
+        .name = "T100",
+        .source =
+        \\v101000 : T100.T100004
+        \\v101000 = { ..(T100.T100004.{ r0: False, r1: T100.A100000 }), r0: False }
+        \\T100.T100004.{ r0: v101001, r1: v101002, r3: _ } = v101000
+        \\T100 := [A100000, A100001(U64), A100002({}), A100003({ r0 : Bool, r3 ?: U64 })].{
+        \\    T100004 := { r0 : Bool, r1 : T100, r3 ?: U64 }
+        \\    f110000 : Bool -> Bool
+        \\    f110000 = |_v110001| v101001
+        \\}
+        ,
+    }},
+    .source =
+    \\import T100
+    \\
+    \\main = T100.f110000(True)
+    ,
+    .expected = .{ .inspect_str = "False" },
+};
 
 // An `if` condition runs before both of its sides, so the branches and the
 // code after the `if` read a variable the condition reassigns at the version
@@ -2062,5 +2090,55 @@ const regression_cases = [_]TestCase{
         \\main = count.len()
         ,
         .expected = .{ .inspect_str = "0" },
+    },
+    .{
+        // `x` reads `f` without calling it and `f` reads `x`, so they are
+        // one binding group. `x` is a value, so it stays weak in the group's
+        // shared generalization: one number type, defaulted to `Dec`, and no
+        // polymorphic constant whose instance root seals that type to `[]`.
+        .name = "a value in a recursive group with a function is weak",
+        .source_kind = .module,
+        .source =
+        \\f = |_| x
+        \\
+        \\x = {
+        \\    _y = f
+        \\    3
+        \\}
+        \\
+        \\main = f({}) + x
+        ,
+        .expected = .{ .inspect_str = "6.0" },
+    },
+    .{
+        // Found by the check-syntax fuzzer. `dbg` inspects its operand's
+        // value, so an operand rejected by a type mismatch retires the `dbg`
+        // (design.md "Erroneous Call Operand Retirement"). Lowering the
+        // compile-time root `shown` must not inspect a value of the
+        // erroneous type.
+        .name = "dbg expression over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = dbg Str.concat(1.U8, "x")
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
+    },
+    .{
+        // The statement form: a `dbg` statement over a rejected operand is
+        // rejected like an expression statement over one, and evaluates the
+        // operand's runtime error.
+        .name = "dbg statement over a rejected operand reports a problem and crashes at runtime",
+        .source_kind = .module,
+        .source =
+        \\shown = {
+        \\    dbg Str.concat(1.U8, "x")
+        \\    {}
+        \\}
+        \\
+        \\main = shown
+        ,
+        .expected = .{ .problem_and_crash = {} },
     },
 };

@@ -114,8 +114,8 @@ NO CHANGE
 (inferred-types
 	(defs
 		(patt (type "Str => {}"))
-		(patt (type "Error")))
+		(patt (type "{}")))
 	(expressions
 		(expr (type "Str => {}"))
-		(expr (type "Error"))))
+		(expr (type "{}"))))
 ~~~

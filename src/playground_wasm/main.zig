@@ -1035,7 +1035,7 @@ fn compileReplInspectedModule(source: []const u8) PlaygroundCompileError!ReplCom
         .{
             .module_env_storage = .{ .checked_source = checked_module.module_env },
             .builtin_artifact = .{ .imported = builtin_artifact.key.digest() },
-            .hoisted_roots = .none,
+            .hoisted_roots = .top_level,
             .io = @as(std.Io, undefined),
             .imports = &publish_imports,
             .explicit_roots = &explicit_roots,

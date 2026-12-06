@@ -2782,8 +2782,7 @@ EndOfFile,
 						(if-branch
 							(e-runtime-error (tag "erroneous_value_expr"))
 							(e-block
-								(s-dbg
-									(e-runtime-error (tag "empty_tuple")))
+								(s-runtime-error (tag "empty_tuple"))
 								(e-num (value "0")))))
 					(if-else
 						(e-block
