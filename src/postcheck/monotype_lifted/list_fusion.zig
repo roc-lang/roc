@@ -3573,8 +3573,27 @@ const Context = struct {
         return loc;
     }
 
+    /// Build a dead-end cold trap block: `{ _ = cold_drain(...); _ = crash_op; unreachable }`.
+    /// Terminating with `unreachable` proves to LIR/MachOpt/RegAlloc that the cold
+    /// trap arm never rejoins the hot loop (eliminating fake join edges and keeping
+    /// the hot loop call-free for multiplicative-inverse, IV, and register allocation).
+    fn buildColdTrapBlock(
+        self: *Context,
+        gi: GuardInfo,
+        crash_op: Ast.ExprId,
+        res_ty: Type.TypeId,
+    ) Allocator.Error!Ast.ExprId {
+        const drain_stmt = try self.emitColdDrainStmt(gi);
+        const crash_stmt = try self.addLetWildcard(crash_op);
+        const unreach_e = try self.program.addExpr(.{ .ty = res_ty, .data = .@"unreachable" });
+        return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
+            .statements = try self.program.addStmtSpan(&.{ drain_stmt, crash_stmt }),
+            .final_expr = unreach_e,
+        } } });
+    }
+
     /// Rewrite one guardable trapping `low_level` into:
-    ///   `if <trap_cond> { _ = cold_drain(...); <original_op> } else { <non_trapping_op> }`
+    ///   `if <trap_cond> { _ = cold_drain(...); _ = <original_op>; unreachable } else { <non_trapping_op> }`
     /// When `pos == .operand`, binds the `if_` immediately in `hoist_stmts` so sibling
     /// operands do not interleave their overflow predicates ahead of this `if_`.
     fn emitGuardedLowLevel(
@@ -3622,15 +3641,11 @@ const Context = struct {
                 const ov_loc = try self.freshLocal(self.prim_bool_ty);
                 try hoist_stmts.append(self.allocator, try self.addLetLocal(ov_loc, ov_pred));
 
-                const drain_stmt = try self.emitColdDrainStmt(gi);
                 const crash_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                     .op = op,
                     .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
                 } } });
-                const true_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
-                    .statements = try self.program.addStmtSpan(&.{drain_stmt}),
-                    .final_expr = crash_op,
-                } } });
+                const true_block = try self.buildColdTrapBlock(gi, crash_op, res_ty);
                 const fast_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                     .op = ov.wrap_op,
                     .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
@@ -3664,15 +3679,11 @@ const Context = struct {
             const eq_zero_loc = try self.freshLocal(self.prim_bool_ty);
             try hoist_stmts.append(self.allocator, try self.addLetLocal(eq_zero_loc, eq_zero));
 
-            const drain_stmt1 = try self.emitColdDrainStmt(gi);
             const crash_op1 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                 .op = op,
                 .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
             } } });
-            const zero_trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
-                .statements = try self.program.addStmtSpan(&.{drain_stmt1}),
-                .final_expr = crash_op1,
-            } } });
+            const zero_trap_block = try self.buildColdTrapBlock(gi, crash_op1, res_ty);
 
             const fast_div_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                 .op = op,
@@ -3699,15 +3710,11 @@ const Context = struct {
                     .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(b_loc), try self.addLocalExpr(neg1_loc) }),
                 } } })));
 
-                const drain_stmt2 = try self.emitColdDrainStmt(gi);
                 const crash_op2 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                     .op = op,
                     .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
                 } } });
-                const ov_trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
-                    .statements = try self.program.addStmtSpan(&.{drain_stmt2}),
-                    .final_expr = crash_op2,
-                } } });
+                const ov_trap_block = try self.buildColdTrapBlock(gi, crash_op2, res_ty);
                 const fast_div_op2 = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
                     .op = op,
                     .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(b_loc) }),
@@ -3758,15 +3765,11 @@ const Context = struct {
             .args = try self.program.addExprSpan(&.{ try self.addLocalExpr(a_loc), try self.addLocalExpr(min_loc) }),
         } } })));
 
-        const drain_stmt = try self.emitColdDrainStmt(gi);
         const crash_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
             .op = op,
             .args = try self.program.addExprSpan(&.{try self.addLocalExpr(a_loc)}),
         } } });
-        const trap_block = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .block = .{
-            .statements = try self.program.addStmtSpan(&.{drain_stmt}),
-            .final_expr = crash_op,
-        } } });
+        const trap_block = try self.buildColdTrapBlock(gi, crash_op, res_ty);
         const fast_op = try self.program.addExpr(.{ .ty = res_ty, .data = .{ .low_level = .{
             .op = op,
             .args = try self.program.addExprSpan(&.{try self.addLocalExpr(a_loc)}),
