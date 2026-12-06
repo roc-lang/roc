@@ -1220,9 +1220,6 @@ pub const Store = struct {
         };
     }
 
-    /// Canonically intern a whole temporary logical layout graph.
-    /// This is the one shared commit point where recursive nominal size cycles
-    /// become explicit box layouts for final executable `LIR` consumption.
     /// Whether a slot edge between two nodes of one size cycle is boxed. A
     /// struct's slot edge is boxed. A tag union's payload edge is boxed unless
     /// the payload resolves through nominal wrappers to a struct, which stays
@@ -1243,6 +1240,9 @@ pub const Store = struct {
         };
     }
 
+    /// Canonically intern a whole temporary logical layout graph.
+    /// This is the one shared commit point where recursive nominal size cycles
+    /// become explicit box layouts for final executable `LIR` consumption.
     pub fn commitGraph(self: *Self, graph: *const LayoutGraph, root: GraphRef) Allocator.Error!GraphCommit {
         switch (root) {
             .canonical => |layout_idx| return .{

@@ -38,13 +38,13 @@ mirror = |tree|
 	}
 
 main! = |args| {
-	long = "a label long enough to be stored on the heap ".repeat(args.len())
+	long = "label stored on the heap".repeat(args.len())
 	tree = branch(branch(leaf("first ${long}"), "<${long}>", leaf("second")), "root", leaf("third ${long}"))
-	echo!(labels(tree))
-	echo!(Str.inspect(items(tree)))
+	echo!("${labels(tree)} ")
+	echo!("${Str.inspect(items(tree))} ")
 	mirrored = mirror(tree)
-	echo!(labels(mirrored))
-	echo!(Str.inspect(items(mirrored)))
+	echo!("${labels(mirrored)} ")
+	echo!("${Str.inspect(items(mirrored))} ")
 	echo!(Str.inspect(items(mirror(branch(leaf(1.U64), "n", leaf(2))))))
 	Ok({})
 }

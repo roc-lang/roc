@@ -19196,9 +19196,9 @@ has its backing's layout, so whether a producer spells a type as a nominal
 node over its backing or as the backing alone never changes which slots are
 boxed: the store classifies a payload through nominal wrappers, and Boxy's
 type-level statement of the rule (`Layouts.boxedEdge`) does the same. A
-boxed slot's descriptor is a recursion box over the member it leads back to, and descriptors reach one another through
-relocations, so the member's descriptor is the same static data wherever it
-appears. A type written over variables can close into a recursive type only
+boxed slot's descriptor is a recursion box over the member it leads back to,
+and descriptors reach one another through relocations, so the member's
+descriptor is the same static data wherever it appears. A type written over variables can close into a recursive type only
 once the variables have types (`[Leaf(a), Next(b)]` with `b` a nominal over
 `[Leaf(U64), Next(b)]` is that nominal's backing); its descriptor recipe is
 evaluated at the closed type, so it has the closed type's one layout.
