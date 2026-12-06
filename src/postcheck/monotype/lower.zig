@@ -29221,17 +29221,26 @@ const BodyContext = struct {
         return try self.graphFunctionNode(args, try self.graph.importMono(ret_ty));
     }
 
-    fn graphFunctionTypeCellFromMono(
+    /// The type cell of a function over `arg_tys` and `ret_ty`, for the phase
+    /// the graph is in. While the graph produces relations, its inputs may be
+    /// active snapshots, so the function is a graph node that seals with their
+    /// final types. Once relations are frozen, every type the body still
+    /// lowers at came from the final sealer, so the function is already a
+    /// final store type and the frozen graph gains no node.
+    fn functionTypeCellFromMono(
         self: *BodyContext,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
     ) Allocator.Error!DraftTypeCell {
-        return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        if (self.graph.acceptsRelationMutation()) {
+            return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        }
+        return DraftTypeCell.fromSealed(try self.functionType(arg_tys, ret_ty));
     }
 
     fn hashFnTypeCell(self: *BodyContext, value_ty: Type.TypeId, hasher_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
         const args = [_]Type.TypeId{ value_ty, hasher_ty };
-        return try self.graphFunctionTypeCellFromMono(&args, hasher_ty);
+        return try self.functionTypeCellFromMono(&args, hasher_ty);
     }
 
     /// Instantiate a checked type into this specialization's graph, caching by
@@ -72766,7 +72775,7 @@ const EqDeriver = struct {
     }
 
     fn fnType(self: *BodyContext, value_ty: Type.TypeId, result_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
-        return try self.graphFunctionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
+        return try self.functionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
     }
 
     fn callArgs(operand: Operand) [2]DraftExprId {
