@@ -1306,6 +1306,7 @@ const all_syntax_expected_stdout =
     \\The color is red.
     \\78
     \\Success
+    \\Ok(Multiply(42))
     \\Line 1
     \\Line 2
     \\Line 3
