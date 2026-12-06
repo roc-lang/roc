@@ -15,10 +15,23 @@ pub const EvalBackend = InspectedRun.Backend;
 pub fn backendAvailable(backend_kind: EvalBackend) bool {
     if (builtin.target.os.tag == .freestanding and backend_kind != .wasm) return false;
     return switch (backend_kind) {
-        .interpreter, .wasm => true,
+        .interpreter => true,
+        // Hosted builds run wasm programs under bytebox, which reserves a
+        // module's whole linear memory up front. Roc's wasm modules declare
+        // no memory maximum, so that is wasm32's full 4 GiB, which a 32-bit
+        // process cannot hold (bytebox reports
+        // `Uninstantiable64BitLimitsOn32BitArch`). Freestanding builds do not
+        // use bytebox.
+        .wasm => builtin.target.os.tag == .freestanding or @sizeOf(usize) >= 8,
         .dev => backend.host_lir_codegen_available,
         .llvm => builtin.target.os.tag != .freestanding,
     };
+}
+
+test "a 32-bit hosted compiler reports the wasm backend unavailable" {
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    try std.testing.expectEqual(@sizeOf(usize) >= 8, backendAvailable(.wasm));
+    try std.testing.expect(backendAvailable(.interpreter));
 }
 
 /// Executable memory for running generated code (re-exported from backend module)
