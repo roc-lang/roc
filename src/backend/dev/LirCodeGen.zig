@@ -795,14 +795,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// than as the program-wide id itself.
         relocatable_expect_sites: bool = false,
 
-        /// arm32 only: one bit per procedure of the program, set when it
-        /// holds a SIMD vector (`vector_procs.find`). arm32 has no SIMD code
-        /// yet, so each such procedure compiles to a trap, which its
-        /// excerpt marks, and a program that reaches it is refused with
-        /// `error.UnsupportedSimd`.
-        /// Borrowed from the object compiler.
-        vector_procs: ?*const std.DynamicBitSetUnmanaged = null,
-
         /// Native execution's hosted symbol addresses; see `HostedSymbolResolver`.
         hosted_symbol_resolver: ?HostedSymbolResolver = null,
         /// Compiler-internal hooks enabled only for native compile-time
@@ -1585,7 +1577,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             "allocator",                "cpu_level",              "store",                        "layout_store",
             "static_strings",           "native_static_data",     "stack_plan_indexes",           "owns_stack_plan_indexes",
             "stmt_histogram",           "generation_mode",        "erased_capture_prefix",        "enable_default_platform_runtime",
-            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols", "vector_procs",
+            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols",
         };
 
         /// The fields `resetFragmentLane` returns to their initial state.
@@ -23383,19 +23375,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return result;
         }
 
-        /// Whether a procedure holds a SIMD vector (`vector_procs`), so
-        /// compiles to a trap and a program keeping it is refused. Always
-        /// false off arm32, which has SIMD code.
-        pub fn procHoldsVector(self: *const Self, proc_id: lir.LIR.LirProcSpecId) bool {
-            switch (isa) {
-                .arm32 => {
-                    const procs = self.vector_procs orelse unreachable; // the object compiler sets it for every arm32 program
-                    return procs.isSet(@backingInt(proc_id));
-                },
-                .aarch64, .x86_64 => return false,
-            }
-        }
-
         /// Returns object-file symbol metadata for a compiled LIR procedure.
         ///
         /// This is used by native object emission to let readonly static data
@@ -23552,56 +23531,48 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             var hot_reload_code_ref_slot: ?i32 = null;
-            if (self.procHoldsVector(proc_id)) {
-                // arm32 has no SIMD code yet, so a procedure holding a vector
-                // is a trap in place of its parameters and body. No program
-                // runs it: one that keeps it is refused (`vector_procs`).
-                self.ret_ptr_slot = null;
-                try self.emitTrap();
+            const needs_ret_ptr = self.needsInternalReturnByPointer(proc.ret_layout);
+            // The erased ABI's last argument, saved before anything else
+            // reuses its register.
+            const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
+                const slot = self.codegen.allocStackSlot(8);
+                try self.saveIncomingPointerArg(slot, 5);
+                break :blk slot;
+            } else null;
+            if (proc.abi == .erased_callable) {
+                self.ret_ptr_slot = self.codegen.allocStackSlot(8);
+                const ret_ptr_reg = self.getArgumentRegister(1);
+                try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, ret_ptr_reg);
+                try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args.get() orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
+                hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
+            } else if (proc.abi == .erased_record) {
+                try self.bindErasedRecordParams(proc);
+                hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
             } else {
-                const needs_ret_ptr = self.needsInternalReturnByPointer(proc.ret_layout);
-                // The erased ABI's last argument, saved before anything else
-                // reuses its register.
-                const invocation_slot: ?i32 = if (proc.abi != .roc and proc.reads_caller_drives) blk: {
-                    const slot = self.codegen.allocStackSlot(8);
-                    try self.saveIncomingPointerArg(slot, 5);
-                    break :blk slot;
-                } else null;
-                if (proc.abi == .erased_callable) {
+                if (needs_ret_ptr) {
                     self.ret_ptr_slot = self.codegen.allocStackSlot(8);
-                    const ret_ptr_reg = self.getArgumentRegister(1);
-                    try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, ret_ptr_reg);
-                    try self.bindErasedCallableAdapterParams(proc, proc.erased_call_args.get() orelse base.invariant("LIR/codegen invariant violated: erased-callable proc has no erased call args", .{}));
-                    hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
-                } else if (proc.abi == .erased_record) {
-                    try self.bindErasedRecordParams(proc);
-                    hot_reload_code_ref_slot = try self.emitHotReloadEnterForHostCallable();
+                    const first_reg = self.getArgumentRegister(0);
+                    try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, first_reg);
                 } else {
-                    if (needs_ret_ptr) {
-                        self.ret_ptr_slot = self.codegen.allocStackSlot(8);
-                        const first_reg = self.getArgumentRegister(0);
-                        try self.codegen.emitStoreStack(widths.word_width, self.ret_ptr_slot.?, first_reg);
-                    } else {
-                        self.ret_ptr_slot = null;
-                    }
-
-                    // Bind parameters to argument registers. Large returns use a hidden
-                    // first argument register for the return buffer.
-                    const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
-                    try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
+                    self.ret_ptr_slot = null;
                 }
-                if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
-                if (proc.hosted.get()) |hosted| {
-                    try self.generateCAbiProcWrapper(.{ .hosted = hosted }, proc);
-                } else {
-                    const body = requireProcBody(proc_id, proc);
-                    try self.ensureStableLocationsForStmtLocals(body);
+                // Bind parameters to argument registers. Large returns use a hidden
+                // first argument register for the return buffer.
+                const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
+                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
+            }
+            if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
-                    // Generate the body (control flow statements)
-                    // Note: .return_stmt emits jumps that are patched to the shared epilogue below
-                    try self.generateStmt(body);
-                }
+            if (proc.hosted.get()) |hosted| {
+                try self.generateCAbiProcWrapper(.{ .hosted = hosted }, proc);
+            } else {
+                const body = requireProcBody(proc_id, proc);
+                try self.ensureStableLocationsForStmtLocals(body);
+
+                // Generate the body (control flow statements)
+                // Note: .return_stmt emits jumps that are patched to the shared epilogue below
+                try self.generateStmt(body);
             }
 
             // Emit shared epilogue using DeferredFrameBuilder with actual stack usage
@@ -28269,26 +28240,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Where a procedure placed from an excerpt set came from in the
-        /// source: its location and its source name, empty when it has none,
-        /// and whether its excerpt was marked `holds_vector`.
+        /// source: its location and its source name, empty when it has none.
         pub const AssembledProcSource = struct {
             loc: base.SourceLoc,
             name: []const u8,
-            holds_vector: bool,
         };
 
-        /// Remember the source location, name and vector mark a procedure
-        /// placed from an excerpt set carries; the first placement of an
-        /// identity wins, as for its code. The name is copied.
-        pub fn registerAssembledProcSource(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc, name: []const u8, holds_vector: bool) Allocator.Error!void {
+        /// Remember the source location and name a procedure placed from an
+        /// excerpt set carries; the first placement of an identity wins, as
+        /// for its code. The name is copied.
+        pub fn registerAssembledProcSource(self: *Self, identity: lir.ProcIdentity, loc: base.SourceLoc, name: []const u8) Allocator.Error!void {
             const gop = try self.assembled_proc_sources.getOrPut(self.allocator, identity);
             if (gop.found_existing) return;
-            gop.value_ptr.* = .{ .loc = loc, .name = "", .holds_vector = holds_vector };
+            gop.value_ptr.* = .{ .loc = loc, .name = "" };
             gop.value_ptr.name = try self.allocator.dupe(u8, name);
         }
 
-        /// The source location, name and vector mark a procedure placed from
-        /// an excerpt set carries, when one was placed.
+        /// The source location and name a procedure placed from an excerpt
+        /// set carries, when one was placed.
         pub fn assembledProcSource(self: *const Self, identity: lir.ProcIdentity) ?AssembledProcSource {
             return self.assembled_proc_sources.get(identity);
         }
@@ -29873,7 +29842,6 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.callArgBlock;
     _ = &CG.placeArg;
     _ = &CG.generateLowLevel;
-    _ = &CG.procHoldsVector;
     _ = &CG.loadCondOperand;
     _ = &CG.emitSwitchCondCompare;
     _ = &CG.emitMaskedCondCompare;
@@ -30755,8 +30723,6 @@ test "arm32 loads an expect site from a literal word the code skips" {
     }.build);
 }
 
-const vector_procs_mod = @import("vector_procs.zig");
-
 /// Expect `code` to hold `words`, in order and next to each other.
 fn expectArm32Words(code: []const u8, words: []const u32) error{TestExpectedEqual}!void {
     var bytes: [32 * 4]u8 = undefined;
@@ -30813,56 +30779,6 @@ test "arm32 C ABI calls split a value between r1-r3 and the stack, and pass an i
         });
     }
 }
-test "arm32 compiles a procedure holding a vector to a trap inside its frame" {
-    const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var layout_store = try layout.Store.init(allocator, .u32);
-    defer layout_store.deinit();
-    // A vector argument and result, and no body: the trap replaces both.
-    const vector = try store.addLocal(.{ .layout_idx = .u8x16 });
-    const proc_id = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = lir.ProcIdentity.forTest(1),
-        .args = try store.addLocalSpan(&.{vector}),
-        .frame_locals = try store.addLocalSpan(&.{vector}),
-        .body = .none,
-        .ret_layout = .u8x16,
-    }, .none);
-    var vector_procs = try vector_procs_mod.find(allocator, &store, &layout_store, store.getProcSpecs());
-    defer vector_procs.deinit(allocator);
-    try std.testing.expect(vector_procs.isSet(@backingInt(proc_id)));
-
-    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
-    defer cg.deinit();
-    cg.vector_procs = &vector_procs;
-    try cg.compileProcSpec(proc_id, store.getProcSpec(proc_id));
-
-    // The prologue, the trap with nothing for the parameters before it, and
-    // the epilogue.
-    const code = cg.codegen.getCode();
-    const want = [_]u32{
-        0xE92D4800, // push {fp, lr}
-        0xE1A0B00D, // mov fp, sp
-        0xE24DD020, // sub sp, sp, #32
-        0xE50BA01C, // str r10, [fp, #-28]: the RocOps register is callee-saved
-        0xE7F000F0, // udf #0
-        0xE51BA01C, // ldr r10, [fp, #-28]
-        0xE1A0D00B, // mov sp, fp
-        0xE8BD8800, // pop {fp, pc}
-    };
-    var want_bytes: [want.len * 4]u8 = undefined;
-    for (want, 0..) |word, index| std.mem.writeInt(u32, want_bytes[index * 4 ..][0..4], word, .little);
-    try std.testing.expectEqualSlices(u8, &want_bytes, code);
-    // The procedure is a region with a frame, as every procedure is.
-    const entry = cg.proc_registry.get(@backingInt(proc_id)).?;
-    try std.testing.expectEqual(@as(?u32, 0), entry.code_start.get());
-    try std.testing.expect(entry.uses_frame_pointer);
-    const region = cg.code_regions.items[cg.code_regions.items.len - 1];
-    try std.testing.expectEqual(proc_id, region.kind.proc);
-    try std.testing.expectEqual(code.len, region.end);
-}
-
 test "arm32 returns both words of a U64 constant through the return pointer" {
     try expectArm32Code(struct {
         fn run(cg: *Arm32CodeGen) Arm32TestError!void {
@@ -37241,11 +37157,8 @@ test "arm32 keeps a straight-line chain's totals in their stack slots" {
         var layout_store = try layout.Store.init(allocator, .u32);
         defer layout_store.deinit();
         const proc = try addDeadTempChainProc(&store, allocator, temp_count, 3);
-        var vector_procs = try vector_procs_mod.find(allocator, &store, &layout_store, store.getProcSpecs());
-        defer vector_procs.deinit(allocator);
         var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
         defer cg.deinit();
-        cg.vector_procs = &vector_procs;
         try cg.compileAllProcSpecs(store.getProcSpecs());
         const registered = cg.proc_registry.get(@backingInt(proc)).?;
         count.* = 0;

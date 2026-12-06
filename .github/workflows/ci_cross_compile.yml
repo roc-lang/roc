@@ -106,6 +106,23 @@ jobs:
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
         run: zig build run-check-arm32-linked
 
+      # `roc build` below reads the fx platform's hosts from the checkout.
+      - name: Publish fx platform hosts into the checkout (arm32)
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        uses: ./.github/actions/flaky-retry
+        with:
+          command: zig build update-test-fixtures -Dplatform=fx
+          retry_count: 3
+
+      # The self-checking SIMD corpus, built with the dev backend and run
+      # under qemu on the CPU floor. It prints its PASS line only when every
+      # SIMD operation matches its scalar reference.
+      - name: Run the SIMD corpus on arm32
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: |
+          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=simd-differential-arm32 test/simd/differential.roc
+          echo | qemu-arm-static -cpu cortex-a9 ./simd-differential-arm32 | grep -Fx "PASS simd differential"
+
       - name: Cross-compile int platform test app (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

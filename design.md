@@ -34984,36 +34984,13 @@ immediate load whose field a relocatable expect site's relocation names.
 
 ### arm32 Limits
 
-arm32 has no SIMD code yet, and its branches reach only 32 MiB. A program
-that needs either is refused at compile time, by data earlier steps
-produced, before any of its branches is patched.
+arm32's branches reach only 32 MiB. A program that needs more is refused
+at compile time, by data earlier steps produced, before any of its
+branches is patched.
 
-A procedure HOLDS A VECTOR when a local in its `frame_locals` is a vector
-or holds one in place: in a struct field, a tag union payload or a closure
-capture (`backend/dev/vector_procs.zig`). A vector behind a pointer, in a
-box or a list, does not count, because only a local loaded from it reads
-its lanes. Every SIMD operation has a vector operand or result, so a
-procedure with one holds a vector. On arm32 the object compiler finds
-these procedures before code generation and hands them to the driver
-(`LirCodeGen.vector_procs`). The driver compiles each one to a trap
-instead of its body, inside the usual frame, so no SIMD code is
-generated for arm32, and its excerpt carries the mark `holds_vector`,
-which unit pieces encode and which survives extracting an excerpt again
-from an image it was placed in. A unit
-keeps such a procedure rather than dropping it: the Builtin unit holds the
-SIMD types' procedures and Str's UTF-16 and UTF-32 decoders, which call
-them, and a library unit keeps every procedure.
-
-What a program reaches decides. Both ways of building a program's object
-keep only the excerpts its roots reach (`CodeExcerpt.retainReachable`):
-composition of unit pieces (`composeObject`) and the whole-program
-compile (`compileToObjectFile`). When an arm32 program keeps an excerpt
-marked `holds_vector`, either returns `error.UnsupportedSimd`, so a
-program that uses a vector, directly or through a builtin such as
-`Str.from_utf16`, is refused and every other program builds. Capturing
-every procedure of a whole-program compile, or composing pieces with no
-roots, refuses no vector, as a library unit's pieces refuse none.
-
+Both ways of building a program's object keep only the excerpts its
+roots reach (`CodeExcerpt.retainReachable`): composition of unit pieces
+(`composeObject`) and the whole-program compile (`compileToObjectFile`).
 The driver patches every branch and call inside an arm32 program itself;
 `b` and `bl` reach -32 MiB to +32 MiB - 4 from their own address + 8.
 Both lay the kept excerpts end to end (`CodeExcerpt.assembleArranged`)

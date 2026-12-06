@@ -279,11 +279,6 @@ pub const Excerpt = struct {
     /// (`LirStore.procDebugName`), the same wherever the procedure lands.
     /// Empty for a compiler-generated procedure and for every other kind.
     name: []const u8 = "",
-    /// A procedure that holds a SIMD vector on a target with no SIMD code
-    /// (arm32, `LirCodeGen.vector_procs`): its code is a trap, and a
-    /// program that reaches it is refused with `error.UnsupportedSimd`.
-    /// False for every other excerpt.
-    holds_vector: bool = false,
 };
 
 /// An ordered set of excerpts covering one code buffer. Order is emission
@@ -1539,15 +1534,15 @@ pub fn extractPrepared(
             for (symbolic_refs.items) |ref| CG.normalizeExcerptRefSite(bytes, ref.site, codeRefForm(ref.form), if (ref.veneer) |offset| offset else null);
             break :code_bytes bytes;
         };
-        // A procedure placed from another set carries the location, name and
-        // vector mark that set recorded; any other has its own.
-        const source: struct { loc: base.SourceLoc = .none, name: []const u8 = "", holds_vector: bool = false } = switch (region.kind) {
+        // A procedure placed from another set carries the location and name
+        // that set recorded; any other has its own.
+        const source: struct { loc: base.SourceLoc = .none, name: []const u8 = "" } = switch (region.kind) {
             .proc => |proc_id| if (codegen.assembledProcSource(proc_specs[@backingInt(proc_id)].identity)) |placed|
-                .{ .loc = placed.loc, .name = placed.name, .holds_vector = placed.holds_vector }
+                .{ .loc = placed.loc, .name = placed.name }
             else
-                .{ .loc = codegen.store.procLoc(proc_id), .name = codegen.store.procDebugName(proc_id) orelse "", .holds_vector = codegen.procHoldsVector(proc_id) },
+                .{ .loc = codegen.store.procLoc(proc_id), .name = codegen.store.procDebugName(proc_id) orelse "" },
             .spliced_proc => |identity| if (codegen.assembledProcSource(identity)) |placed|
-                .{ .loc = placed.loc, .name = placed.name, .holds_vector = placed.holds_vector }
+                .{ .loc = placed.loc, .name = placed.name }
             else
                 .{},
             .rc_helper, .entrypoint, .message_pool_run, .branch_island, .hosted_stub, .spliced_helper => .{},
@@ -1566,7 +1561,6 @@ pub fn extractPrepared(
             .data_graph = region_graph,
             .loc = source.loc,
             .name = try arena_allocator.dupe(u8, source.name),
-            .holds_vector = source.holds_vector,
         };
     }
 
@@ -2366,7 +2360,7 @@ fn appendMetadata(comptime CG: type, codegen: *CG, excerpt: Excerpt, start: usiz
                         base.invariant("a spliced procedure's location names a module the program lacks", .{}));
                     break :loc bound;
                 },
-            }, excerpt.name, excerpt.holds_vector);
+            }, excerpt.name);
         },
         .rc_helper => |name| try codegen.registerSplicedHelper(name, start + excerpt.entry),
         .entrypoint, .message_pool_run, .branch_island => {},
@@ -2982,7 +2976,7 @@ fn testPreparedData(allocator: Allocator) (ExtractError || error{ TestExpectedEq
     try std.testing.expectEqualStrings("literal", refs[0].name);
 }
 
-test "excerpt metadata queues unresolved targets, preserves same-offset line order, binds file domains, and keeps the vector mark" {
+test "excerpt metadata queues unresolved targets, preserves same-offset line order, and binds file domains" {
     const Recorder = struct {
         const Self = @This();
         refs: [2]SymbolicReference = undefined,
@@ -2992,14 +2986,11 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
         proc_entry: usize = 0,
         veneer_site: usize = 0,
         veneer_offset: usize = 0,
-        holds_vector: bool = false,
 
         pub fn registerAssembledProc(self: *Self, _: lir.ProcIdentity, entry: usize) Allocator.Error!void {
             self.proc_entry = entry;
         }
-        pub fn registerAssembledProcSource(self: *Self, _: lir.ProcIdentity, _: base.SourceLoc, _: []const u8, holds_vector: bool) Allocator.Error!void {
-            self.holds_vector = holds_vector;
-        }
+        pub fn registerAssembledProcSource(_: *Self, _: lir.ProcIdentity, _: base.SourceLoc, _: []const u8) Allocator.Error!void {}
         pub fn registerSplicedHelper(_: *Self, _: []const u8, _: usize) Allocator.Error!void {}
         pub fn queueAssembledSymbolicRef(self: *Self, ref: SymbolicReference) Allocator.Error!void {
             self.refs[self.refs_len] = ref;
@@ -3032,12 +3023,9 @@ test "excerpt metadata queues unresolved targets, preserves same-offset line ord
         },
         .relocations = &.{},
         .data = &.{},
-        .holds_vector = true,
     };
     try appendMetadata(Recorder, &recorder, excerpt, 100, .same_domain);
     try std.testing.expectEqual(@as(usize, 101), recorder.proc_entry);
-    // Extracting the placed procedure again marks it as its excerpt was.
-    try std.testing.expect(recorder.holds_vector);
     try std.testing.expectEqual(@as(u32, 100), recorder.refs[0].site);
     try std.testing.expectEqual(@as(?u32, 103), recorder.refs[0].veneer);
     try std.testing.expectEqualDeep(excerpt.symbolic_refs[0].target, recorder.refs[0].target);

@@ -41,7 +41,6 @@ const StaticStringData = @import("StaticStringData.zig");
 const UnitPieces = @import("UnitPieces.zig");
 const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
-const vector_procs_mod = @import("vector_procs.zig");
 const eh_frame_mod = @import("object/eh_frame.zig");
 const TargetUsize = @import("base").target.TargetUsize;
 
@@ -138,9 +137,6 @@ pub const CompilationError = error{
     CodeGenerationFailed,
     ObjectGenerationFailed,
     UnsupportedTarget,
-    /// The program reaches a procedure that holds a SIMD vector, on a
-    /// target with no SIMD code yet (arm32, `CodeExcerpt.Excerpt.holds_vector`).
-    UnsupportedSimd,
     /// The program's code, or one unit's, is larger than the target's
     /// branches reach (`arm32_code_limit`).
     CodeTooLarge,
@@ -148,15 +144,6 @@ pub const CompilationError = error{
 
 /// The most code bytes an arm32 program, or one unit of it, may hold.
 pub const arm32_code_limit = @import("arm32/mod.zig").code_limit;
-
-/// Refuse an arm32 program that reaches a procedure holding a SIMD vector.
-/// `excerpts` are the code the program's roots reach, composed or compiled
-/// whole.
-fn checkArm32Vectors(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
-    for (excerpts) |excerpt| {
-        if (excerpt.holds_vector) return CompilationError.UnsupportedSimd;
-    }
-}
 
 /// Refuse arm32 code, before any of its branches is patched, that is
 /// larger than its branches reach. `excerpts` are the code kept, which
@@ -176,23 +163,6 @@ fn checkArm32Wrapped(comptime CodeGen: type, code_size: usize) CompilationError!
         .arm32 => if (code_size > arm32_code_limit) return CompilationError.CodeTooLarge,
         .aarch64, .x86_64 => {},
     }
-}
-
-/// The procedures of `proc_specs` that hold a vector (`vector_procs.find`),
-/// which every arm32 code generator of the program compiles to traps and
-/// marks in its excerpts.
-/// Empty off arm32, whose code generators never read it.
-fn findVectorProcs(
-    comptime CodeGen: type,
-    allocator: Allocator,
-    lir_store: *const LirStore,
-    layout_store: *const layout.Store,
-    proc_specs: []const LirProcSpec,
-) CompilationError!std.DynamicBitSetUnmanaged {
-    return switch (comptime CodeGen.code_abi.isa()) {
-        .arm32 => vector_procs_mod.find(allocator, lir_store, layout_store, proc_specs) catch return CompilationError.OutOfMemory,
-        .aarch64, .x86_64 => .{},
-    };
 }
 
 /// Object file compiler that generates object files from LIR.
@@ -623,9 +593,6 @@ fn compileWithCodeGen(
     codegen.generation_mode = .object_file;
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
-    var vector_procs = try findVectorProcs(CodeGen, allocator, lir_store, layout_store, proc_specs);
-    defer vector_procs.deinit(allocator);
-    codegen.vector_procs = &vector_procs;
 
     const static_rc_helpers = static_data_export.collectRequiredRcHelpers(allocator, static_data_exports) catch {
         return CompilationError.OutOfMemory;
@@ -756,14 +723,8 @@ fn compileWithCodeGen(
     var canonical = CodeExcerpt.arrange(allocator, if (reachable) |*retained_set| retained_set else &staged, host_visible.items) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
     switch (comptime CodeGen.code_abi.isa()) {
-        .arm32 => {
-            // Only a program is refused for a vector: capturing every
-            // procedure keeps each one, as a library unit's pieces do. The
-            // size limit holds either way, since `final` patches the calls
-            // between whatever it keeps.
-            if (reachable != null) try checkArm32Vectors(canonical.set.excerpts);
-            try checkArm32Size(canonical.set.excerpts);
-        },
+        // `final` patches the calls between whatever it keeps.
+        .arm32 => try checkArm32Size(canonical.set.excerpts),
         .aarch64, .x86_64 => {},
     }
 
@@ -778,7 +739,6 @@ fn compileWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = enable_default_platform_runtime;
-    final.vector_procs = &vector_procs;
 
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
@@ -1001,7 +961,6 @@ fn compileWithCodeGen(
         fresh.generation_mode = .object_file;
         fresh.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
         fresh.enable_default_platform_runtime = enable_default_platform_runtime;
-        fresh.vector_procs = &vector_procs;
         CodeExcerpt.verifyRoundTrip(CodeGen, allocator, &final, &fresh, proc_specs, layout_store, static_strings.exports) catch |err| switch (err) {
             error.OutOfMemory => return CompilationError.OutOfMemory,
             error.NestedCodeRegion,
@@ -1543,9 +1502,6 @@ fn compilePiecesWithCodeGen(
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
     codegen.relocatable_expect_sites = relocatable_expect_sites;
-    var vector_procs = try findVectorProcs(CodeGen, allocator, lir_store, layout_store, proc_specs);
-    defer vector_procs.deinit(allocator);
-    codegen.vector_procs = &vector_procs;
     const static_rc_helpers = static_data_export.collectRequiredRcHelpers(allocator, static_data_exports) catch return CompilationError.OutOfMemory;
     defer allocator.free(static_rc_helpers);
     if (timing) |timings| timings.finish(backend_setup_started_ns, .backend_setup);
@@ -1734,14 +1690,8 @@ fn composeWithCodeGen(
     }, .{ .seeds = options.seeds, .executor = executor }) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
     switch (comptime CodeGen.code_abi.isa()) {
-        .arm32 => {
-            // Composing every procedure keeps each one, as a library unit's
-            // pieces do, so only a program with roots is refused for a
-            // vector. Entrypoint wrappers are excerpts here, so the size
-            // counts them.
-            if (options.roots != null) try checkArm32Vectors(canonical.set.excerpts);
-            try checkArm32Size(canonical.set.excerpts);
-        },
+        // Entrypoint wrappers are excerpts here, so the size counts them.
+        .arm32 => try checkArm32Size(canonical.set.excerpts),
         .aarch64, .x86_64 => {},
     }
     // The source-file table of the kept code, named from the units that
@@ -2469,7 +2419,7 @@ test "every function in an arm32 object has call frame information" {
     try std.testing.expectEqual(functions, fdes);
 }
 
-test "an arm32 program that reaches a procedure holding a vector, or has too much code, is refused" {
+test "an arm32 program with too much code is refused" {
     const code = try std.testing.allocator.alloc(u8, arm32_code_limit + 4);
     defer std.testing.allocator.free(code);
     const plain: CodeExcerpt.Excerpt = .{ .kind = .message_pool_run, .code = &.{}, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} };
@@ -2480,18 +2430,9 @@ test "an arm32 program that reaches a procedure holding a vector, or has too muc
     first.code = code[0 .. arm32_code_limit - 8];
     second.code = code[0..8];
     try checkArm32Size(&.{ first, second });
-    try checkArm32Vectors(&.{ first, second });
     // One word more.
     second.code = code[0..12];
     try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Size(&.{ first, second }));
-
-    // A procedure holding a vector, however small the program.
-    first.code = code[0..4];
-    second.code = code[0..4];
-    second.kind = .{ .proc = lir.ProcIdentity.forTest(3) };
-    second.holds_vector = true;
-    try std.testing.expectError(CompilationError.UnsupportedSimd, checkArm32Vectors(&.{ first, second }));
-    try checkArm32Size(&.{ first, second });
 
     // Code after the checked excerpts, such as entrypoint wrappers, counts
     // toward the same limit.
@@ -2499,68 +2440,4 @@ test "an arm32 program that reaches a procedure holding a vector, or has too muc
     try checkArm32Wrapped(Arm32, arm32_code_limit);
     try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Wrapped(Arm32, arm32_code_limit + 4));
     try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32_code_limit + 4);
-}
-
-test "an arm32 program is refused when it reaches a procedure holding a vector, and built when it does not" {
-    const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
-    var layouts = try layout.Store.init(allocator, .u32);
-    defer layouts.deinit();
-    const result_local = try store.addLocal(.{ .layout_idx = .i64 });
-    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
-    const body = try store.addCFStmt(.{ .assign_literal = .{
-        .target = result_local,
-        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
-        .next = ret,
-    } }, .test_fixture);
-    const answer = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = lir.LIR.ProcIdentity.forTest(1),
-        .args = lir.LIR.LocalSpan.empty(),
-        .frame_locals = try store.addLocalSpan(&.{result_local}),
-        .body = .some(body),
-        .ret_layout = .i64,
-    }, .none);
-    // Its body is never compiled: the procedure is a trap.
-    const vector_local = try store.addLocal(.{ .layout_idx = .u8x16 });
-    const uses_vector = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = lir.LIR.ProcIdentity.forTest(2),
-        .args = lir.LIR.LocalSpan.empty(),
-        .frame_locals = try store.addLocalSpan(&.{vector_local}),
-        .body = .none,
-        .ret_layout = .i64,
-    }, .none);
-
-    for ([_]lir.LirProcSpecId{ answer, uses_vector }) |root| {
-        const entrypoints = [_]Entrypoint{.{ .symbol_name = "roc__main", .proc = root, .arg_layouts = &.{}, .ret_layout = .i64 }};
-        const refused = root == uses_vector;
-
-        // The whole-program compile keeps only what the entrypoint reaches.
-        var compiler = ObjectFileCompiler.init(allocator);
-        if (compiler.compileToObjectFile(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl)) |result| {
-            var built = result;
-            defer built.deinit();
-            try std.testing.expect(!refused);
-            try std.testing.expect(std.mem.startsWith(u8, built.object_bytes, "\x7fELF"));
-        } else |err| {
-            try std.testing.expect(refused);
-            try std.testing.expectEqual(CompilationError.UnsupportedSimd, err);
-        }
-
-        // The unit's pieces hold both procedures; composition refuses only
-        // a program that keeps the trap.
-        var pieces = try compiler.compileToPieces(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
-        defer pieces.deinit();
-        if (compiler.composeObject(&.{&pieces}, .arm32musl, .{ .roots = &.{} })) |result| {
-            var composed = result;
-            defer composed.deinit();
-            try std.testing.expect(!refused);
-            try std.testing.expect(std.mem.startsWith(u8, composed.object_bytes, "\x7fELF"));
-        } else |err| {
-            try std.testing.expect(refused);
-            try std.testing.expectEqual(CompilationError.UnsupportedSimd, err);
-        }
-    }
 }

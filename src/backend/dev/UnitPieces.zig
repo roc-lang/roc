@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 11;
+pub const format_version: u32 = 12;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -126,7 +126,6 @@ pub fn encode(allocator: Allocator, pieces: *const Pieces) Allocator.Error![]u8 
             .proc => |identity| {
                 try writer.byte(0);
                 try writer.raw(&identity.bytes);
-                try writer.byte(@intFromBool(excerpt.holds_vector));
             },
             .rc_helper => |name| {
                 try writer.byte(1);
@@ -275,17 +274,8 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
     const excerpt_count = try reader.word();
     var excerpts_list = std.ArrayList(CodeExcerpt.Excerpt).empty;
     for (0..excerpt_count) |_| {
-        var holds_vector = false;
         const kind: CodeExcerpt.Kind = switch (try reader.byte()) {
-            0 => kind: {
-                const identity: lir.ProcIdentity = .{ .bytes = (try reader.raw(32))[0..32].* };
-                holds_vector = switch (try reader.byte()) {
-                    0 => false,
-                    1 => true,
-                    else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
-                };
-                break :kind .{ .proc = identity };
-            },
+            0 => .{ .proc = .{ .bytes = (try reader.raw(32))[0..32].* } },
             1 => .{ .rc_helper = try sa.dupe(u8, try reader.str()) },
             2 => .{ .entrypoint = try sa.dupe(u8, try reader.str()) },
             3 => .message_pool_run,
@@ -403,7 +393,6 @@ pub fn decode(allocator: Allocator, bytes: []const u8) ReadError!Pieces {
             .data_graph = if (roots.len == 0) null else .{ .graph = graph.graph, .roots = roots },
             .loc = loc,
             .name = source_name,
-            .holds_vector = holds_vector,
         });
     }
     const excerpts = excerpts_list.items;
@@ -747,7 +736,6 @@ test "pieces round-trip through their encoding" {
         .data = try sa.dupe(CodeExcerpt.DataItem, &.{.{ .name = try sa.dupe(u8, "roc__hcafe"), .bytes = try sa.dupe(u8, "constant"), .alignment = 8, .symbol_offset = 0 }}),
         .loc = .{ .file = .some(0), .line = 2, .column = 0 },
         .name = "Main.answer",
-        .holds_vector = true,
     };
     excerpts[1] = .{
         .kind = .{ .entrypoint = try sa.dupe(u8, "roc__main") },
@@ -783,8 +771,6 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqualStrings("roc__main", decoded.set.excerpts[1].kind.entrypoint);
     try std.testing.expectEqualStrings("Main.answer", decoded.set.excerpts[0].name);
     try std.testing.expect(decoded.set.excerpts[0].frame.?.eql(excerpts[0].frame.?));
-    try std.testing.expect(decoded.set.excerpts[0].holds_vector);
-    try std.testing.expect(!decoded.set.excerpts[1].holds_vector);
     try std.testing.expectEqual(@as(u32, 16), decoded.erased_capture_prefix);
     try std.testing.expectEqualStrings("Main.roc", decoded.source_files[0].name);
     try std.testing.expectEqualStrings("roc_answer", decoded.exported_data[0].name);
@@ -795,14 +781,6 @@ test "pieces round-trip through their encoding" {
     try std.testing.expectEqualStrings("constant", carried[0].bytes);
     try std.testing.expectEqualStrings("roc__helper_static", decoded.helper_aliases[0].alias);
     if (checks) try std.testing.expectError(error.MalformedPieces, decode(allocator, bytes[0 .. bytes.len - 1]));
-    if (checks) {
-        // The mark after a procedure's identity is 0 or 1.
-        const corrupt = try allocator.dupe(u8, bytes);
-        defer allocator.free(corrupt);
-        const mark = std.mem.find(u8, corrupt, &identity.bytes).? + identity.bytes.len;
-        corrupt[mark] = 2;
-        try std.testing.expectError(error.MalformedPieces, decode(allocator, corrupt));
-    }
 }
 
 test "Debug builds reject pieces with a huge section count before allocating" {

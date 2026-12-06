@@ -14,9 +14,9 @@
 //! The cases cover what a 4-byte word changes: list and string fields,
 //! lengths and copies, small and big strings, three-word arguments and
 //! results, heap pointers, integer arithmetic, compares and conversions at
-//! each width, 64-bit and 128-bit values, switches on wide conditions, and
-//! tail calls, and closures that capture values, which Boxy may build in the
-//! frame of the procedure that packs them.
+//! each width, 64-bit and 128-bit values, SIMD vectors, switches on wide
+//! conditions, and tail calls, and closures that capture values, which Boxy
+//! may build in the frame of the procedure that packs them.
 //!
 //!     zig build run-check-arm32-linked
 //!
@@ -104,6 +104,28 @@ const cases = [_]Case{
         \\}
         ,
         .expected = "(22, 5000000002)",
+    },
+    // SIMD vectors: a 16-byte vector is passed in four words and returned
+    // through a result pointer, and a 64-bit lane is a value of two words.
+    .{
+        .name = "a procedure takes and returns a vector",
+        .source =
+        \\{
+        \\    add_each = |v, n| v.plus_wrap(U8x16.splat(n))
+        \\    add_each(U8x16.from_u128_bits(0x0f0e0d0c0b0a09080706050403020100), 250.U8).to_list()
+        \\}
+        ,
+        .expected = "[250, 251, 252, 253, 254, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]",
+    },
+    .{
+        .name = "a vector of 64-bit lanes",
+        .source =
+        \\{
+        \\    widened_sum = |v| U32x4.to_u64x2_lo(v).plus_wrap(U32x4.to_u64x2_hi(v)).get_lane(1)
+        \\    widened_sum(U32x4.from_u128_bits(23_768_448_754_279_301_313_689_798_362_509_551_616))
+        \\}
+        ,
+        .expected = "4300000000",
     },
     // Tail calls replace the caller's frame, so deep recursion runs in
     // constant stack.

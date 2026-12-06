@@ -13128,8 +13128,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
 /// (design.md "arm32 Limits").
 fn logProgramObjectFailure(comptime step: []const u8, err: backend.dev.CompilationError) void {
     switch (err) {
-        // Only arm32 reports these two.
-        error.UnsupportedSimd => std.log.err("This program uses SIMD vectors, directly or through a builtin such as Str.from_utf16, and the arm32 dev backend has no SIMD code yet.", .{}),
+        // Only arm32 reports it.
         error.CodeTooLarge => std.log.err("This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes.", .{backend.dev.arm32_code_limit}),
         else => std.log.err(step ++ " failed: {}", .{err}),
     }
