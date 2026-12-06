@@ -1239,6 +1239,30 @@ fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *s
     });
 }
 
+/// The CLI's install manifest parser (`src/cli/install.zig`) as a standalone
+/// module so fuzzers can exercise `parseManifest` without pulling the CLI.
+fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/install.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "ctx", .module = roc_modules.ctx },
+            .{ .name = "unbundle", .module = roc_modules.unbundle },
+        },
+    });
+}
+
+/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
+/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
+fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+        },
+    });
+}
+
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
 /// Debug host tool builds when `embed` is set, an empty table otherwise. The
 /// table is an object of its own; `exe`'s compilation waits for it, so
@@ -3486,6 +3510,31 @@ pub fn build(b: *std.Build) void {
         run_snapshot_tool_step,
         run_args,
     );
+    // Check-only benchmark: parse, canonicalize and type-check, nothing after.
+    // Build it with -Doptimize=ReleaseFast to measure; it is never part of the
+    // default install. `build-ci` builds it too, so it keeps compiling as the
+    // checker's API changes even though nothing in CI runs it.
+    const check_bench_exe = b.addExecutable(.{
+        .name = "check_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(check_bench_exe, target);
+    check_bench_exe.root_module.addImport("base", roc_modules.base);
+    check_bench_exe.root_module.addImport("parse", roc_modules.parse);
+    check_bench_exe.root_module.addImport("can", roc_modules.can);
+    check_bench_exe.root_module.addImport("check", roc_modules.check);
+    check_bench_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    check_bench_exe.step.dependOn(&write_compiled_builtins.step);
+    add_tracy(b, roc_modules.build_options, check_bench_exe, target, false, flag_enable_tracy);
+    const build_bench_check_step = b.step("build-bench-check", "Build the check-only benchmark (use -Doptimize=ReleaseFast)");
+    build_bench_check_step.dependOn(&b.addInstallArtifact(check_bench_exe, .{}).step);
+    build_ci_step.dependOn(build_bench_check_step);
+
     const check_snapshot_diff = CheckSnapshotDiffStep.create(b);
     check_snapshot_diff.step.dependOn(run_snapshot_tool_step);
     run_check_snapshots_step.dependOn(&check_snapshot_diff.step);
@@ -5581,7 +5630,10 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "build-incremental",
+        "cache-decode",
         "check-syntax",
+        "eval",
     };
     // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
     // target's repro executable (see test/fuzzing/README.md). A target without a
@@ -5860,6 +5912,8 @@ fn addFuzzLane(
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 

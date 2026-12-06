@@ -63,7 +63,7 @@ jobs:
 
   # Links every fuzz executable as roc-compiler-fuzz's scheduled job builds
   # them (ReleaseSafe, system AFL++, the gnu target). PR CI links only the
-  # cheap targets (ci_manager.yml `linux-extra-checks`); the rest each compile
+  # cheap targets (ci_manager.yml `fuzz-link-check`); the rest each compile
   # the whole compiler, so they are linked here, one target per build to bound
   # peak memory. Nothing waits on this job.
   fuzz-link:
