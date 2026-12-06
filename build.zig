@@ -1239,6 +1239,30 @@ fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *s
     });
 }
 
+/// The CLI's install manifest parser (`src/cli/install.zig`) as a standalone
+/// module so fuzzers can exercise `parseManifest` without pulling the CLI.
+fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/install.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "ctx", .module = roc_modules.ctx },
+            .{ .name = "unbundle", .module = roc_modules.unbundle },
+        },
+    });
+}
+
+/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
+/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
+fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+        },
+    });
+}
+
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
 /// Debug host tool builds when `embed` is set, an empty table otherwise. The
 /// table is an object of its own; `exe`'s compilation waits for it, so
@@ -5606,7 +5630,10 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "build-incremental",
+        "cache-decode",
         "check-syntax",
+        "eval",
     };
     // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
     // target's repro executable (see test/fuzzing/README.md). A target without a
@@ -5885,6 +5912,8 @@ fn addFuzzLane(
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 

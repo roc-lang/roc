@@ -1364,6 +1364,10 @@ pub fn parseProgram(
         .strategy = options.strategy,
         .event_callback = options.event_callback,
     };
+    const hoisted_roots: check.CheckedArtifact.HoistedRootSelection = switch (options.roots) {
+        .eval, .inspected, .comptime_repl => .top_level,
+        .published_only => .selected,
+    };
     const import_artifacts = try publishImportArtifacts(
         allocator,
         options.io,
@@ -1372,6 +1376,7 @@ pub fn parseProgram(
         checked.extra_modules,
         &builtin_module_owned_by_artifact,
         pre_published_builtin,
+        hoisted_roots,
         options.problem_reporting,
         &import_ctfe_options,
     );
@@ -1429,10 +1434,7 @@ pub fn parseProgram(
             .imports = publish_imports,
             .available_artifacts = available_artifacts,
             .explicit_roots = explicit_roots,
-            .hoisted_roots = switch (options.roots) {
-                .eval, .inspected, .comptime_repl => .top_level,
-                .published_only => .selected,
-            },
+            .hoisted_roots = hoisted_roots,
             .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(&ctfe_options),
             .evaluation_phase = options.evaluation_phase,
             .problem_store = switch (options.problem_reporting) {
@@ -1901,6 +1903,7 @@ fn publishImportArtifacts(
     extra_modules: []CheckedModule,
     builtin_module_owned_by_artifact: *bool,
     pre_published_builtin: ?PrePublishedBuiltin,
+    hoisted_roots: check.CheckedArtifact.HoistedRootSelection,
     problem_reporting: ComptimeProblemReporting,
     ctfe_options: *const CompileTimeFinalization.Options,
 ) Error![]check.CheckedArtifact.CheckedModuleArtifact {
@@ -1981,7 +1984,7 @@ fn publishImportArtifacts(
                     .io = io,
                     .imports = published_keys.items,
                     .available_artifacts = available_artifacts,
-                    .hoisted_roots = .none,
+                    .hoisted_roots = hoisted_roots,
                     .compile_time_finalizer = CompileTimeFinalization.finalizerWithOptions(ctfe_options),
                     .problem_store = switch (problem_reporting) {
                         .ignore_comptime_problems => null,
