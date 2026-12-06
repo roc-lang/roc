@@ -7153,6 +7153,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.emitX86Shuffle(.dwords, dst, dst, 0xF5);
         }
 
+        const BasicSimdOp = enum(u16) {
+            simd_add_wrap = @backingInt(lir.LowLevel.simd_add_wrap),
+            simd_sub_wrap = @backingInt(lir.LowLevel.simd_sub_wrap),
+            simd_add_sat = @backingInt(lir.LowLevel.simd_add_sat),
+            simd_sub_sat = @backingInt(lir.LowLevel.simd_sub_sat),
+            simd_neg_wrap = @backingInt(lir.LowLevel.simd_neg_wrap),
+            simd_abs_wrap = @backingInt(lir.LowLevel.simd_abs_wrap),
+            simd_min = @backingInt(lir.LowLevel.simd_min),
+            simd_max = @backingInt(lir.LowLevel.simd_max),
+            simd_abs_diff = @backingInt(lir.LowLevel.simd_abs_diff),
+            simd_avg_rounded = @backingInt(lir.LowLevel.simd_avg_rounded),
+            simd_and = @backingInt(lir.LowLevel.simd_and),
+            simd_or = @backingInt(lir.LowLevel.simd_or),
+            simd_xor = @backingInt(lir.LowLevel.simd_xor),
+            simd_not = @backingInt(lir.LowLevel.simd_not),
+            simd_bit_select = @backingInt(lir.LowLevel.simd_bit_select),
+            simd_eq_lanes = @backingInt(lir.LowLevel.simd_eq_lanes),
+            simd_gt_lanes = @backingInt(lir.LowLevel.simd_gt_lanes),
+            simd_gte_lanes = @backingInt(lir.LowLevel.simd_gte_lanes),
+            simd_interleave_lo = @backingInt(lir.LowLevel.simd_interleave_lo),
+            simd_interleave_hi = @backingInt(lir.LowLevel.simd_interleave_hi),
+        };
+
         fn emitBasicSimdVector(
             self: *Self,
             op: lir.LowLevel,
@@ -7163,31 +7186,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             third: ?FloatReg,
             protected_mask: u32,
         ) Allocator.Error!void {
-            const BasicSimdOp = enum(u16) {
-                simd_add_wrap = @backingInt(lir.LowLevel.simd_add_wrap),
-                simd_sub_wrap = @backingInt(lir.LowLevel.simd_sub_wrap),
-                simd_add_sat = @backingInt(lir.LowLevel.simd_add_sat),
-                simd_sub_sat = @backingInt(lir.LowLevel.simd_sub_sat),
-                simd_neg_wrap = @backingInt(lir.LowLevel.simd_neg_wrap),
-                simd_abs_wrap = @backingInt(lir.LowLevel.simd_abs_wrap),
-                simd_min = @backingInt(lir.LowLevel.simd_min),
-                simd_max = @backingInt(lir.LowLevel.simd_max),
-                simd_abs_diff = @backingInt(lir.LowLevel.simd_abs_diff),
-                simd_avg_rounded = @backingInt(lir.LowLevel.simd_avg_rounded),
-                simd_and = @backingInt(lir.LowLevel.simd_and),
-                simd_or = @backingInt(lir.LowLevel.simd_or),
-                simd_xor = @backingInt(lir.LowLevel.simd_xor),
-                simd_not = @backingInt(lir.LowLevel.simd_not),
-                simd_bit_select = @backingInt(lir.LowLevel.simd_bit_select),
-                simd_eq_lanes = @backingInt(lir.LowLevel.simd_eq_lanes),
-                simd_gt_lanes = @backingInt(lir.LowLevel.simd_gt_lanes),
-                simd_gte_lanes = @backingInt(lir.LowLevel.simd_gte_lanes),
-                simd_interleave_lo = @backingInt(lir.LowLevel.simd_interleave_lo),
-                simd_interleave_hi = @backingInt(lir.LowLevel.simd_interleave_hi),
-            };
             const basic_op = narrowEnum(BasicSimdOp, op);
             switch (isa) {
-                .arm32 => @compileError("arm32: emitBasicSimdVector is not written yet"),
+                .arm32 => return self.emitBasicSimdVectorNeon(basic_op, kind, dst, lhs, rhs, third, protected_mask),
                 .x86_64 => {
                     const r = rhs;
                     const compare_map: @TypeOf(self.codegen.emit).VexMap = if (kind.laneBits() == 64) .map_0f38 else .map_0f;
@@ -7472,6 +7473,169 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn emitSimdSplatWide64(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
             try self.codegen.emitLoadStackF64(dst, offset);
             try self.codegen.emit.vmovF64(neonHigh(dst), dst);
+        }
+
+        /// `dst = a > b` on 64-bit lanes. Signed: `b - a` saturated keeps
+        /// its sign, which VSHR #63 spreads. Unsigned: `a - b` saturated is
+        /// non-zero exactly when `a > b`.
+        fn emitNeonGt64(self: *Self, dst: FloatReg, a: FloatReg, b: FloatReg, signed: bool, protected_mask: u32) Allocator.Error!void {
+            const e = &self.codegen.emit;
+            const t = try self.allocTempVector(protected_mask | floatRegMask(dst) | floatRegMask(a) | floatRegMask(b));
+            defer self.codegen.freeFloat(t);
+            if (signed) {
+                try e.neonThreeSameQ(.vqsub_s, .i64, neonQ(t), neonQ(b), neonQ(a));
+                try e.neonShiftRightQ(.vshr_s, .i64, neonQ(dst), neonQ(t), 63);
+                return;
+            }
+            try e.neonThreeSameQ(.vqsub_u, .i64, neonQ(t), neonQ(a), neonQ(b));
+            try self.emitNeonIsZero64(dst, t, protected_mask | floatRegMask(a) | floatRegMask(b));
+            try e.neonTwoMiscQ(.vmvn, .i8, neonQ(dst), neonQ(dst));
+        }
+
+        /// `dst = (src == 0)` on 64-bit lanes: both 32-bit halves zero.
+        /// Clobbers `src`.
+        fn emitNeonIsZero64(self: *Self, dst: FloatReg, src: FloatReg, protected_mask: u32) Allocator.Error!void {
+            const e = &self.codegen.emit;
+            try e.neonTwoMiscQ(.vceq_zero, .i32, neonQ(src), neonQ(src));
+            const swapped = try self.allocTempVector(protected_mask | floatRegMask(dst) | floatRegMask(src));
+            defer self.codegen.freeFloat(swapped);
+            try e.neonTwoMiscQ(.vrev64, .i32, neonQ(swapped), neonQ(src));
+            try e.neonLogicQ(.vand, neonQ(dst), neonQ(src), neonQ(swapped));
+        }
+
+        fn emitBasicSimdVectorNeon(
+            self: *Self,
+            op: BasicSimdOp,
+            kind: builtins.simd.Kind,
+            dst: FloatReg,
+            lhs: FloatReg,
+            rhs: ?FloatReg,
+            third: ?FloatReg,
+            protected_mask: u32,
+        ) Allocator.Error!void {
+            const e = &self.codegen.emit;
+            const size = neonSize(kind);
+            const signed = kind.isSigned();
+            const wide = kind.laneBits() == 64;
+            const d = neonQ(dst);
+            const a = neonQ(lhs);
+            const protect = protected_mask | floatRegMask(dst) | floatRegMask(lhs) |
+                (if (rhs) |r| floatRegMask(r) else 0) | (if (third) |r| floatRegMask(r) else 0);
+            switch (op) {
+                .simd_add_wrap => try e.neonThreeSameQ(.vadd, size, d, a, neonQ(rhs.?)),
+                .simd_sub_wrap => try e.neonThreeSameQ(.vsub, size, d, a, neonQ(rhs.?)),
+                .simd_add_sat => try e.neonThreeSameQ(if (signed) .vqadd_s else .vqadd_u, size, d, a, neonQ(rhs.?)),
+                .simd_sub_sat => try e.neonThreeSameQ(if (signed) .vqsub_s else .vqsub_u, size, d, a, neonQ(rhs.?)),
+                .simd_neg_wrap => if (!wide) {
+                    try e.neonTwoMiscQ(.vneg, size, d, a);
+                } else {
+                    const zero = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(zero);
+                    try e.vmovI8Q(neonQ(zero), 0);
+                    try e.neonThreeSameQ(.vsub, .i64, d, neonQ(zero), a);
+                },
+                .simd_abs_wrap => if (!wide) {
+                    try e.neonTwoMiscQ(.vabs, size, d, a);
+                } else {
+                    // (a ^ sign) - sign
+                    const sign = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(sign);
+                    try e.neonShiftRightQ(.vshr_s, .i64, neonQ(sign), a, 63);
+                    try e.neonLogicQ(.veor, d, a, neonQ(sign));
+                    try e.neonThreeSameQ(.vsub, .i64, d, d, neonQ(sign));
+                },
+                .simd_min, .simd_max => if (!wide) {
+                    const is_max = op == .simd_max;
+                    const neon_op: arm32.NeonThreeSame = if (is_max) (if (signed) .vmax_s else .vmax_u) else (if (signed) .vmin_s else .vmin_u);
+                    try e.neonThreeSameQ(neon_op, size, d, a, neonQ(rhs.?));
+                } else {
+                    // Select through a `lhs > rhs` mask.
+                    const mask = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(mask);
+                    try self.emitNeonGt64(mask, lhs, rhs.?, signed, protect);
+                    const take, const other = if (op == .simd_max) .{ lhs, rhs.? } else .{ rhs.?, lhs };
+                    try e.neonLogicQ(.vbsl, neonQ(mask), neonQ(take), neonQ(other));
+                    try self.codegen.emitMoveV128(dst, mask);
+                },
+                // Both compare the lanes' bit patterns as unsigned.
+                .simd_abs_diff => if (!wide) {
+                    try e.neonThreeSameQ(.vabd_u, size, d, a, neonQ(rhs.?));
+                } else {
+                    const up = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(up);
+                    const down = try self.allocTempVector(protect | floatRegMask(up));
+                    defer self.codegen.freeFloat(down);
+                    try e.neonThreeSameQ(.vqsub_u, .i64, neonQ(up), a, neonQ(rhs.?));
+                    try e.neonThreeSameQ(.vqsub_u, .i64, neonQ(down), neonQ(rhs.?), a);
+                    try e.neonLogicQ(.vorr, d, neonQ(up), neonQ(down));
+                },
+                .simd_avg_rounded => if (!wide) {
+                    try e.neonThreeSameQ(.vrhadd_u, size, d, a, neonQ(rhs.?));
+                } else {
+                    // (a | b) - ((a ^ b) >> 1), which cannot overflow.
+                    const diff = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(diff);
+                    const either = try self.allocTempVector(protect | floatRegMask(diff));
+                    defer self.codegen.freeFloat(either);
+                    try e.neonLogicQ(.veor, neonQ(diff), a, neonQ(rhs.?));
+                    try e.neonShiftRightQ(.vshr_u, .i64, neonQ(diff), neonQ(diff), 1);
+                    try e.neonLogicQ(.vorr, neonQ(either), a, neonQ(rhs.?));
+                    try e.neonThreeSameQ(.vsub, .i64, d, neonQ(either), neonQ(diff));
+                },
+                .simd_and => try e.neonLogicQ(.vand, d, a, neonQ(rhs.?)),
+                .simd_or => try e.neonLogicQ(.vorr, d, a, neonQ(rhs.?)),
+                .simd_xor => try e.neonLogicQ(.veor, d, a, neonQ(rhs.?)),
+                .simd_not => try e.neonTwoMiscQ(.vmvn, .i8, d, a),
+                .simd_bit_select => {
+                    // VBSL selects by the destination's bits.
+                    std.debug.assert(dst != rhs.? and dst != third.?);
+                    try self.codegen.emitMoveV128(dst, lhs);
+                    try e.neonLogicQ(.vbsl, d, neonQ(rhs.?), neonQ(third.?));
+                },
+                .simd_eq_lanes => if (!wide) {
+                    try e.neonThreeSameQ(.vceq, size, d, a, neonQ(rhs.?));
+                } else {
+                    // Both 32-bit halves equal.
+                    const halves = try self.allocTempVector(protect);
+                    defer self.codegen.freeFloat(halves);
+                    const swapped = try self.allocTempVector(protect | floatRegMask(halves));
+                    defer self.codegen.freeFloat(swapped);
+                    try e.neonThreeSameQ(.vceq, .i32, neonQ(halves), a, neonQ(rhs.?));
+                    try e.neonTwoMiscQ(.vrev64, .i32, neonQ(swapped), neonQ(halves));
+                    try e.neonLogicQ(.vand, d, neonQ(halves), neonQ(swapped));
+                },
+                .simd_gt_lanes => if (!wide) {
+                    try e.neonThreeSameQ(if (signed) .vcgt_s else .vcgt_u, size, d, a, neonQ(rhs.?));
+                } else {
+                    try self.emitNeonGt64(dst, lhs, rhs.?, signed, protect);
+                },
+                .simd_gte_lanes => if (!wide) {
+                    try e.neonThreeSameQ(if (signed) .vcge_s else .vcge_u, size, d, a, neonQ(rhs.?));
+                } else {
+                    // a >= b is not (b > a).
+                    try self.emitNeonGt64(dst, rhs.?, lhs, signed, protect);
+                    try e.neonTwoMiscQ(.vmvn, .i8, d, d);
+                },
+                .simd_interleave_lo, .simd_interleave_hi => {
+                    const high = op == .simd_interleave_hi;
+                    std.debug.assert(dst != rhs.?);
+                    if (wide) {
+                        const source_half: FloatReg = if (high) neonHigh(lhs) else lhs;
+                        const other_half: FloatReg = if (high) neonHigh(rhs.?) else rhs.?;
+                        try e.vmovF64(dst, source_half);
+                        try e.vmovF64(neonHigh(dst), other_half);
+                    } else {
+                        // VZIP rewrites both registers: the low interleave in
+                        // the first, the high one in the second.
+                        const second = try self.allocTempVector(protect);
+                        defer self.codegen.freeFloat(second);
+                        try self.codegen.emitMoveV128(dst, lhs);
+                        try self.codegen.emitMoveV128(second, rhs.?);
+                        try e.neonTwoMiscQ(.vzip, size, d, neonQ(second));
+                        if (high) try self.codegen.emitMoveV128(dst, second);
+                    }
+                },
+            }
         }
 
         fn generateSimdGetLaneNeon(self: *Self, args: anytype) Allocator.Error!ValueLocation {
