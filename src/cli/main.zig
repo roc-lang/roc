@@ -1993,6 +1993,8 @@ fn entrypointAbiDigestFromLirData(
         layout.abi.aarch64Target(target.toOsTag())
     else if (cpu_arch == .x86_64)
         if (target.toOsTag() == .windows) .x86_64_windows else .x86_64_sysv
+    else if (cpu_arch == .arm)
+        .arm32
     else if (cpu_arch == .wasm32)
         .wasm32
     else
@@ -11637,6 +11639,22 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
 }
 
+/// Refuses `roc <command> --opt=size|speed` on a host the LLVM backend
+/// compiles no Roc procedures for: at those levels `command` compiles the
+/// program's procedures with LLVM and runs them in this process.
+fn requireLlvmProcedureHost(ctx: *CliCtx, comptime command: []const u8, opt: cli_args.OptLevel) CliMainError!void {
+    switch (opt) {
+        .dev, .interpreter => return,
+        .size, .speed => {},
+    }
+    if (llvm_codegen.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth())) return;
+    try ctx.io.stderr().print(
+        "Error: roc " ++ command ++ " --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
+        .{ @tagName(opt), @tagName(builtin.target.cpu.arch), builtin.target.ptrBitWidth() },
+    );
+    return error.UnsupportedTarget;
+}
+
 fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult {
     const timer_start_ns = std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds;
 
@@ -11671,7 +11689,7 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
         return error.UnsupportedCrossCompilation;
     }
 
-    if (target.toCpuArch() != .wasm32 and target.ptrBitWidth() != 64) {
+    if (!llvm_codegen.MonoLlvmCodeGen.compilesProceduresFor(target.toCpuArch(), target.ptrBitWidth())) {
         try ctx.io.stderr().print(
             "Error: roc build --opt={s} requires a 64-bit native host target, but {s} has {d}-bit pointers.\n",
             .{ @tagName(args.opt), @tagName(target), target.ptrBitWidth() },
@@ -18196,6 +18214,8 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const trace = tracy.trace(@src());
     defer trace.end();
 
+    try requireLlvmProcedureHost(ctx, "test", args_in.opt);
+
     var args = args_in;
     const resolved_source = try resolveSourceArg(ctx, args_in.path, args_in.watch);
     args.path = resolved_source.path;
@@ -20091,6 +20111,8 @@ const REPL_CONT_PROMPT_COLOR = "\x1b[1;36m…\x1b[0m ";
 const REPL_CONT_PROMPT_PLAIN = "… ";
 
 fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
+    try requireLlvmProcedureHost(ctx, "repl", repl_args.opt);
+
     const stdout = ctx.io.stdout();
     const backend_kind = repl_args.opt.toBackend();
     const stdin = std.Io.File.stdin();
@@ -20706,6 +20728,7 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
             error.ParseFailed,
             error.PlatformPathResolution,
             error.TempDirCreation,
+            error.UnsupportedHost,
             error.WriteFailed,
             => {},
         }

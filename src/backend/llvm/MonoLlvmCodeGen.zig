@@ -226,6 +226,7 @@ fn getLlvmDataLayout(target: std.Target) []const u8 {
             .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => unsupportedLlvmDataLayout(target),
         };
     }
+    if (target.cpu.arch == .arm and target.os.tag == .linux) return "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64";
     return unsupportedLlvmDataLayout(target);
 }
 
@@ -15483,6 +15484,17 @@ pub const MonoLlvmCodeGen = struct {
         }
     }
 
+    /// Whether this backend compiles Roc procedures for a target with this
+    /// architecture and pointer width: wasm32 and 64-bit targets only. A
+    /// procedure's arguments past its registers need the target's register
+    /// budget (`layout.abi.markRegisterOverflow`), which arm32 does not have
+    /// yet, so every command that would compile procedures checks this before
+    /// it does. The run shim compiles no procedures, so it is generated for
+    /// arm32 too.
+    pub fn compilesProceduresFor(arch: std.Target.Cpu.Arch, ptr_bit_width: u16) bool {
+        return arch == .wasm32 or ptr_bit_width == 64;
+    }
+
     /// The C-ABI target this build is compiling for.
     fn abiTarget(self: *const MonoLlvmCodeGen) layout.abi.Target {
         const arch = self.target.cpu.arch;
@@ -15490,6 +15502,8 @@ pub const MonoLlvmCodeGen = struct {
             return layout.abi.aarch64Target(self.target.os.tag);
         } else if (arch == .x86_64) {
             return if (self.target.os.tag == .windows) .x86_64_windows else .x86_64_sysv;
+        } else if (arch == .arm) {
+            return .arm32;
         } else if (arch == .wasm32) {
             // WebAssembly 1.0 has no vector values, so a target without
             // simd128 passes vectors by lane, as the other backends do.
@@ -18305,5 +18319,36 @@ test "wasm C-ABI classification follows the target's SIMD support" {
         var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
         defer codegen.deinit();
         try std.testing.expectEqual(case.abi, codegen.abiTarget());
+    }
+}
+
+test "procedures compile only for wasm32 and 64-bit targets" {
+    const cases = [_]struct { target: roc_target.RocTarget, compiles: bool }{
+        .{ .target = .arm32musl, .compiles = false },
+        .{ .target = .arm32linux, .compiles = false },
+        .{ .target = .x64musl, .compiles = true },
+        .{ .target = .arm64linux, .compiles = true },
+        .{ .target = .wasm32, .compiles = true },
+    };
+    for (cases) |case| {
+        // `roc build` asks with its target; the commands that run code in
+        // this process ask with the host's `std.Target`.
+        try std.testing.expectEqual(case.compiles, MonoLlvmCodeGen.compilesProceduresFor(case.target.toCpuArch(), case.target.ptrBitWidth()));
+        const target = try std.zig.system.resolveTargetQuery(std.testing.io, case.target.llvmTargetQuery());
+        try std.testing.expectEqual(case.compiles, MonoLlvmCodeGen.compilesProceduresFor(target.cpu.arch, target.ptrBitWidth()));
+    }
+}
+
+test "arm32 targets have an LLVM data layout and the arm32 C ABI" {
+    // The run shim for an arm32 host is generated with these.
+    const allocator = std.testing.allocator;
+    for ([_]roc_target.RocTarget{ .arm32musl, .arm32linux }) |roc_tgt| {
+        var store = lir.LirStore.init(allocator);
+        defer store.deinit();
+        const target = try std.zig.system.resolveTargetQuery(std.testing.io, roc_tgt.llvmTargetQuery());
+        var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
+        defer codegen.deinit();
+        try std.testing.expectEqual(layout.abi.Target.arm32, codegen.abiTarget());
+        try std.testing.expectEqualStrings("e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64", getLlvmDataLayout(target));
     }
 }

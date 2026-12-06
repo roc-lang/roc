@@ -371,7 +371,7 @@ pub fn markRegisterOverflow(target: Target, lowered: LoweredCall, trailing_point
                 if (used + count <= wasm_max_function_params) used += count else overflows.* = true;
             }
         },
-        .arm32 => unreachable, // only the LLVM backend calls this, and its abiTarget never returns arm32
+        .arm32 => unreachable, // only LLVM-compiled procedures reach this, and MonoLlvmCodeGen.compilesProceduresFor refuses arm32: roc build checks its target, and roc test, roc repl and glue plugin builds check their host
     }
 }
 
