@@ -9088,6 +9088,79 @@ pub const Builder = struct {
                             try self.emitCallBuiltin24BOut(block, .scoped_arena_str_concat, dst_ptr, &.{ arena_ptr, aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], flags_vr });
                         } else if (extra.alloc_storage == .stack_frame) {
                             unreachable; // ArenaLower.verifyLowered rejects stack_frame on str_concat/str_append
+                        } else if (s.op == .str_append and (extra.unique_args & 1) != 0) {
+                            // Inline fast path for ARC-proved unique heap `str_append(a, b)`:
+                            // when `a` is a mutable big string (non-small, non-slice), `b` is
+                            // a small string, and `a_cap - a_len >= 24`, write `b`'s 3 inline
+                            // words directly at `a_bytes + a_len` and advance `length`.
+                            const slow_b = try self.func.newBlock(true);
+                            const chk_slice_b = try self.func.newBlock(false);
+                            const chk_bsmall_b = try self.func.newBlock(false);
+                            const chk_cap_b = try self.func.newBlock(false);
+                            const fast_b = try self.func.newBlock(false);
+                            const merge_b = try self.func.newBlock(false);
+
+                            // `!a.isSmallStr()`: bit 63 of `aw[1]` (length) is 0 (`aw[1] >=s 0`).
+                            self.func.setTerm(block, .{ .branch_cmp_imm = .{
+                                .cond = .lt_s,
+                                .lhs = aw[1],
+                                .imm = 0,
+                                .if_true = slow_b,
+                                .if_false = chk_slice_b,
+                            } });
+
+                            // `!a.isSeamlessSlice()`: bit 0 of `aw[2]` (cap) is 0.
+                            const slice_bit = self.func.newVReg();
+                            try self.func.appendInst(chk_slice_b, .{ .bit_and_imm = .{ .dst = slice_bit, .lhs = aw[2], .imm = builtins.list.SEAMLESS_SLICE_TAG } });
+                            self.func.setTerm(chk_slice_b, .{ .branch_nz = .{
+                                .cond = slice_bit,
+                                .if_nonzero = slow_b,
+                                .if_zero = chk_bsmall_b,
+                            } });
+
+                            // `b.isSmallStr()`: bit 63 of `bw[1]` (length) is 1 (`bw[1] <s 0`).
+                            self.func.setTerm(chk_bsmall_b, .{ .branch_cmp_imm = .{
+                                .cond = .lt_s,
+                                .lhs = bw[1],
+                                .imm = 0,
+                                .if_true = chk_cap_b,
+                                .if_false = slow_b,
+                            } });
+
+                            // `a_cap - a_len >= 24` (`a_cap = aw[2] >> 1`; invariant `a_len <= a_cap`).
+                            const a_cap = self.func.newVReg();
+                            const slack = self.func.newVReg();
+                            try self.func.appendInst(chk_cap_b, .{ .lsr_imm = .{ .dst = a_cap, .lhs = aw[2], .shift = RocStr.capacity_shift } });
+                            try self.func.appendInst(chk_cap_b, .{ .sub_wrap = .{ .dst = slack, .lhs = a_cap, .rhs = aw[1] } });
+                            self.func.setTerm(chk_cap_b, .{ .branch_cmp_imm = .{
+                                .cond = .lt_u,
+                                .lhs = slack,
+                                .imm = 24,
+                                .if_true = slow_b,
+                                .if_false = fast_b,
+                            } });
+
+                            // Fast path: store `b`'s 24 inline bytes at `a_bytes + a_len` and bump `length`.
+                            const write_ptr = self.func.newVReg();
+                            const b_len = self.func.newVReg();
+                            const new_len = self.func.newVReg();
+                            try self.func.appendInst(fast_b, .{ .add_wrap = .{ .dst = write_ptr, .lhs = aw[0], .rhs = aw[1] } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = write_ptr, .offset_bytes = str_bytes_offset, .value = bw[0], .kind = .u64 } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = write_ptr, .offset_bytes = str_cap_offset, .value = bw[2], .kind = .u64 } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = write_ptr, .offset_bytes = str_len_offset, .value = bw[1], .kind = .u64 } });
+                            try self.func.appendInst(fast_b, .{ .small_str_len = .{ .dst = b_len, .word2 = bw[1] } });
+                            try self.func.appendInst(fast_b, .{ .add_wrap = .{ .dst = new_len, .lhs = aw[1], .rhs = b_len } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_bytes_offset, .value = aw[0], .kind = .u64 } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_len_offset, .value = new_len, .kind = .u64 } });
+                            try self.func.appendInst(fast_b, .{ .store_mem = .{ .base = dst_ptr, .offset_bytes = str_cap_offset, .value = aw[2], .kind = .u64 } });
+                            self.func.setTerm(fast_b, .{ .jump = merge_b });
+
+                            // Cold slow path: handle small `a`, seamless slices, big `b`, or reallocation.
+                            const um = try self.emitConstI64(slow_b, updateModeImm(extra.unique_args));
+                            try self.emitCallBuiltin24BOut(slow_b, LowLevelBuiltins.strOp(.str_append), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um });
+                            self.func.setTerm(slow_b, .{ .jump = merge_b });
+
+                            block = merge_b;
                         } else {
                             const um = try self.emitConstI64(block, updateModeImm(extra.unique_args));
                             try self.emitCallBuiltin24BOut(block, LowLevelBuiltins.strOp(s.op), dst_ptr, &.{ aw[0], aw[1], aw[2], bw[0], bw[1], bw[2], um });

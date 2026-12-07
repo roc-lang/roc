@@ -303,12 +303,33 @@ pub fn roc_builtins_str_concat(out: *RocStr, a_bytes: ?[*]u8, a_len: usize, a_ca
 /// Wrapper: strConcatC(RocStr, RocStr, UpdateMode, *RocOps) -> RocStr for
 /// the `str_append` low-level: a generated rendering joining a piece onto the
 /// string it is building. Same result and ownership as
-/// `roc_builtins_str_concat`, with no small-string path of its own: the
-/// string being built stops being small after its first pieces, so at these
-/// sites that path is a copy that never pays, and this wrapper is only the
-/// call. The update mode is forwarded to the builtin's uniqueness check;
-/// `.InPlace` skips it.
+/// `roc_builtins_str_concat`, inlining the `.InPlace` big-string spare-capacity
+/// append directly and routing small `a`, seamless slices, shared `a`, and
+/// reallocation through `strConcatOutOfLine`. The update mode is forwarded to
+/// the builtin's uniqueness check; `.InPlace` skips it.
 pub fn roc_builtins_str_append(out: *RocStr, a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_bytes: ?[*]u8, b_len: usize, b_cap: usize, update_mode: utils.UpdateMode) callconv(.c) void {
+    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
+    const b = RocStr{ .bytes = b_bytes, .length = b_len, .capacity_or_alloc_ptr = b_cap };
+    // Fast path for a proven-unique big string with spare capacity: copy `b`
+    // inline and bump `length` without crossing into `strConcatOutOfLine`.
+    if (update_mode == .InPlace and !a.isSmallStr() and !a.isSeamlessSlice()) {
+        const cap = a.getCapacity();
+        const blen = b.len();
+        const slack = cap - a_len;
+        if (blen <= slack) {
+            if (b.isSmallStr() and @sizeOf(RocStr) <= slack) {
+                const dst: *align(1) str.SmallWords = @ptrCast(a_bytes.? + a_len);
+                dst.* = str.smallWords(b);
+                out.* = .{ .bytes = a_bytes, .length = a_len + blen, .capacity_or_alloc_ptr = a_cap };
+                return;
+            }
+            if (blen > 0) {
+                @memmove(a_bytes.?[a_len .. a_len + blen], b.asU8ptr()[0..blen]);
+            }
+            out.* = .{ .bytes = a_bytes, .length = a_len + blen, .capacity_or_alloc_ptr = a_cap };
+            return;
+        }
+    }
     strConcatOutOfLine(out, a_bytes, a_len, a_cap, b_bytes, b_len, b_cap, update_mode);
 }
 
