@@ -7034,6 +7034,12 @@ fn addBoxyRuntimeObject(
     // object, which supplies compiler-rt; nothing there defines the stack
     // protector's symbols.
     obj.root_module.stack_protector = false;
+    // A `roc app.roc` run links it without the extern builtins object. On
+    // 32-bit Arm the runtime calls compiler-rt for division (the CPU floor
+    // has no divide instruction), so the object carries its own copy. The
+    // copy's helpers are weak and hidden, so a link that also has the
+    // extern builtins object keeps one of each.
+    obj.bundle_compiler_rt = target.result.cpu.arch == .arm;
     // One section per function and datum, so a program's link keeps only
     // the runtime it reaches.
     obj.link_function_sections = true;
