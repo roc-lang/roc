@@ -265,7 +265,7 @@ fn strtabName(bytes: []const u8, symtab: macho.symtab_command, n_strx: u32) ?[]c
     if (start >= bytes.len) return null;
     const end = std.mem.findScalarPos(u8, bytes, @intCast(start), 0) orelse return null;
     if (end > @as(u64, symtab.stroff) + symtab.strsize) return null;
-    return bytes[start..end];
+    return bytes[@intCast(start)..end];
 }
 
 fn collectExeSymbols(

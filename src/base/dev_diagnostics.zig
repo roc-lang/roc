@@ -166,7 +166,7 @@ pub const TestWork = enum {
 var test_work: [@typeInfo(TestWork).@"enum".field_names.len]ConcurrentU64 = @splat(.init(0));
 
 /// Add `amount` to a test-work counter when test command work tracing is on.
-pub fn countTestWork(counter: TestWork, amount: usize) void {
+pub fn countTestWork(counter: TestWork, amount: u64) void {
     if (!isSet(.test_command_work)) return;
     test_work[@backingInt(counter)].add(amount);
 }

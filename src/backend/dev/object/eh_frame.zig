@@ -1313,7 +1313,7 @@ fn runInstructions(bytes: []const u8, span: Span, cie: Cie, row: *Row, location:
                 },
                 .restore_extended => {
                     const reg = try reader.uleb();
-                    setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[reg] else .same) else .same);
+                    setRule(row, reg, if (initial) |i| (if (reg < 33) i.regs[@intCast(reg)] else .same) else .same);
                 },
                 .undefined, .same_value => setRule(row, try reader.uleb(), .same),
                 .register => {
