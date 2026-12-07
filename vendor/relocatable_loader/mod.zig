@@ -16,7 +16,8 @@
 //!
 //! The loader handles what an object compiled from a self-contained module
 //! contains: code, read-only data, writable data, zero-filled data, unwind
-//! tables, and the relocations LLVM emits for those on x86-64 and aarch64.
+//! tables, and the relocations LLVM emits for those on x86-64 and aarch64,
+//! and those the Roc dev backend emits for 32-bit Arm.
 //! Thread-local storage, common symbols, and lazily bound references are not
 //! part of that and are rejected by name rather than left unpatched.
 
@@ -531,6 +532,15 @@ pub const Loader = struct {
                 std.mem.writeInt(u32, bytes[0..4], 0x58000050, .little);
                 std.mem.writeInt(u32, bytes[4..8], 0xd61f0200, .little);
                 std.mem.writeInt(u64, bytes[8..16], address, .little);
+            },
+            .arm => {
+                // ldr pc, [pc, #-4]; .word target. PC reads as the load's
+                // address + 8, so the load takes the word after it; a load
+                // into pc also switches to Thumb for an odd target.
+                std.mem.writeInt(u32, bytes[0..4], 0xe51ff004, .little);
+                std.mem.writeInt(u32, bytes[4..8], @intCast(address), .little);
+                std.mem.writeInt(u32, bytes[8..12], 0xe7f000f0, .little); // udf #0
+                std.mem.writeInt(u32, bytes[12..16], 0xe7f000f0, .little);
             },
             else => return error.UnsupportedObject,
         }

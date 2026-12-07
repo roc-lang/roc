@@ -41,6 +41,8 @@ fn padTo(list: *std.ArrayList(u8), allocator: std.mem.Allocator, alignment: usiz
 }
 
 /// A relocatable ELF object with `.text`, `.data`, and their relocations.
+/// On 32-bit Arm it is a 32-bit object with `.rel` sections: each addend is
+/// already in the field it patches, and `Rela.addend` must be 0.
 const ElfSpec = struct {
     const Symbol = struct { name: []const u8, section: u16, value: u64 };
     const Rela = struct { offset: u64, symbol: u32, kind: u32, addend: i64 };
@@ -56,6 +58,7 @@ const ElfSpec = struct {
         const machine: u16 = switch (builtin.cpu.arch) {
             .x86_64 => 62,
             .aarch64 => 183,
+            .arm => return spec.build32(allocator),
             else => return error.SkipZigTest,
         };
         var out: std.ArrayList(u8) = .empty;
@@ -136,7 +139,99 @@ const ElfSpec = struct {
         std.mem.writeInt(u16, header[62..64], 5, .little);
         return out.toOwnedSlice(allocator);
     }
+
+    /// The 32-bit Arm form of `build`: Elf32 records and `.rel` sections.
+    fn build32(spec: ElfSpec, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        // Header, filled in at the end.
+        try out.appendNTimes(allocator, 0, 52);
+
+        var strtab: std.ArrayList(u8) = .empty;
+        defer strtab.deinit(allocator);
+        try strtab.append(allocator, 0);
+        var symtab: std.ArrayList(u8) = .empty;
+        defer symtab.deinit(allocator);
+        try symtab.appendNTimes(allocator, 0, 16);
+        for (spec.symbols) |symbol| {
+            const name_offset: u32 = @intCast(strtab.items.len);
+            try strtab.appendSlice(allocator, symbol.name);
+            try strtab.append(allocator, 0);
+            try writeLe(&symtab, allocator, u32, name_offset);
+            try writeLe(&symtab, allocator, u32, @intCast(symbol.value));
+            try writeLe(&symtab, allocator, u32, 0);
+            try symtab.append(allocator, (1 << 4) | 0); // STB_GLOBAL, STT_NOTYPE
+            try symtab.append(allocator, 0);
+            try writeLe(&symtab, allocator, u16, symbol.section);
+        }
+        const shstrtab = "\x00.text\x00.data\x00.symtab\x00.strtab\x00.shstrtab\x00.rel.text\x00.rel.data\x00";
+
+        const Placed = struct { offset: usize, size: usize };
+        var placed: [8]Placed = undefined;
+        const bodies = [_][]const u8{ &.{}, spec.text, spec.data, symtab.items, strtab.items, shstrtab };
+        for (bodies, 0..) |body, i| {
+            try padTo(&out, allocator, 16);
+            placed[i] = .{ .offset = out.items.len, .size = body.len };
+            try out.appendSlice(allocator, body);
+        }
+        for ([_][]const ElfSpec.Rela{ spec.text_relocs, spec.data_relocs }, 6..) |rels, i| {
+            try padTo(&out, allocator, 4);
+            placed[i] = .{ .offset = out.items.len, .size = rels.len * 8 };
+            for (rels) |rel| {
+                std.debug.assert(rel.addend == 0);
+                try writeLe(&out, allocator, u32, @intCast(rel.offset));
+                try writeLe(&out, allocator, u32, (rel.symbol << 8) | rel.kind);
+            }
+        }
+
+        try padTo(&out, allocator, 4);
+        const shoff = out.items.len;
+        const names = [_]u32{ 0, 1, 7, 13, 21, 29, 39, 49 };
+        const types = [_]u32{ 0, 1, 1, 2, 3, 3, 9, 9 };
+        const flags = [_]u32{ 0, 0x6, 0x3, 0, 0, 0, 0, 0 };
+        const links = [_]u32{ 0, 0, 0, 4, 0, 0, 3, 3 };
+        const infos = [_]u32{ 0, 0, 0, 1, 0, 0, 1, 2 };
+        const entsizes = [_]u32{ 0, 0, 0, 16, 0, 0, 8, 8 };
+        for (0..8) |i| {
+            try writeLe(&out, allocator, u32, names[i]);
+            try writeLe(&out, allocator, u32, types[i]);
+            try writeLe(&out, allocator, u32, flags[i]);
+            try writeLe(&out, allocator, u32, 0);
+            try writeLe(&out, allocator, u32, @intCast(placed[i].offset));
+            try writeLe(&out, allocator, u32, @intCast(placed[i].size));
+            try writeLe(&out, allocator, u32, links[i]);
+            try writeLe(&out, allocator, u32, infos[i]);
+            try writeLe(&out, allocator, u32, if (i == 0) 0 else 16);
+            try writeLe(&out, allocator, u32, entsizes[i]);
+        }
+
+        const header = out.items[0..52];
+        header[0..4].* = "\x7fELF".*;
+        header[4] = 1; // ELFCLASS32
+        header[5] = 1;
+        header[6] = 1;
+        std.mem.writeInt(u16, header[16..18], 1, .little); // ET_REL
+        std.mem.writeInt(u16, header[18..20], 40, .little); // EM_ARM
+        std.mem.writeInt(u32, header[20..24], 1, .little);
+        std.mem.writeInt(u32, header[32..36], @intCast(shoff), .little);
+        std.mem.writeInt(u32, header[36..40], 0x0500_0000, .little); // EABI version 5
+        std.mem.writeInt(u16, header[40..42], 52, .little);
+        std.mem.writeInt(u16, header[46..48], 40, .little);
+        std.mem.writeInt(u16, header[48..50], 8, .little);
+        std.mem.writeInt(u16, header[50..52], 5, .little);
+        return out.toOwnedSlice(allocator);
+    }
 };
+
+/// Little-endian bytes of A32 instruction words.
+fn a32(comptime words: []const u32) []const u8 {
+    const bytes = comptime blk: {
+        var bytes: [words.len * 4]u8 = undefined;
+        for (words, 0..) |word, i| std.mem.writeInt(u32, bytes[i * 4 ..][0..4], word, .little);
+        break :blk bytes;
+    };
+    return &bytes;
+}
 
 const EntryFn = *const fn () callconv(.c) i32;
 
@@ -155,12 +250,19 @@ fn callAndAddOneSpec() ElfSpec {
             .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "host_answer", .section = 0, .value = 0 } },
             .text_relocs = &.{.{ .offset = 4, .symbol = 2, .kind = 283, .addend = 0 }}, // R_AARCH64_CALL26
         },
+        .arm => .{
+            // push {r4, lr}; bl (addend -8); add r0, r0, #1; pop {r4, pc}
+            .text = a32(&.{ 0xe92d4010, 0xebfffffe, 0xe2800001, 0xe8bd8010 }),
+            .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "host_answer", .section = 0, .value = 0 } },
+            .text_relocs = &.{.{ .offset = 4, .symbol = 2, .kind = 28, .addend = 0 }}, // R_ARM_CALL
+        },
         else => unreachable,
     };
 }
 
 test "a call to a resolved host function" {
     if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    if (comptime !elfTestArch()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const object = try callAndAddOneSpec().build(allocator);
     defer allocator.free(object);
@@ -176,14 +278,19 @@ test "a far call goes through a stub" {
     const allocator = testing.allocator;
     // Put a tiny function far away from this binary; if the address space
     // hands back something closer, the call is simply direct.
-    const far_hint = @intFromPtr(&hostAnswer) + (1 << 33);
-    var far = try memory.Mapping.map(std.heap.page_size_min, far_hint + (1 << 28));
+    const far_distance: usize = if (@sizeOf(usize) == 8) 1 << 33 else 1 << 30;
+    const far_hint = @intFromPtr(&hostAnswer) +% far_distance;
+    var far = try memory.Mapping.map(std.heap.page_size_min, far_hint +% (1 << 28));
     defer far.unmap();
     switch (builtin.cpu.arch) {
         .x86_64 => far.base[0..6].* = .{ 0xb8, 0x06, 0, 0, 0, 0xc3 }, // mov eax, 6; ret
         .aarch64 => {
             std.mem.writeInt(u32, far.base[0..4], 0x528000c0, .little); // mov w0, #6
             std.mem.writeInt(u32, far.base[4..8], 0xd65f03c0, .little); // ret
+        },
+        .arm => {
+            std.mem.writeInt(u32, far.base[0..4], 0xe3a00006, .little); // mov r0, #6
+            std.mem.writeInt(u32, far.base[4..8], 0xe12fff1e, .little); // bx lr
         },
         else => return error.SkipZigTest,
     }
@@ -254,6 +361,19 @@ test "data holds an absolute pointer to code and code reads data" {
             },
             .data_relocs = &.{.{ .offset = 0, .symbol = 1, .kind = 257, .addend = 0 }}, // R_AARCH64_ABS64
         },
+        .arm => .{
+            // movw r0, #0xfff0; movt r0, #0xfff4; add r0, pc, r0; ldr r0, [r0]; bx lr
+            // The immediates hold the addends -16 and -12: pc reads as the
+            // add's address + 8, which is the movw's address + 16.
+            .text = a32(&.{ 0xe30f0ff0, 0xe34f0ff4, 0xe08f0000, 0xe5900000, 0xe12fff1e }),
+            .data = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0 },
+            .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "value", .section = 2, .value = 8 }, .{ .name = "pointer", .section = 2, .value = 0 } },
+            .text_relocs = &.{
+                .{ .offset = 0, .symbol = 2, .kind = 45, .addend = 0 }, // R_ARM_MOVW_PREL_NC
+                .{ .offset = 4, .symbol = 2, .kind = 46, .addend = 0 }, // R_ARM_MOVT_PREL
+            },
+            .data_relocs = &.{.{ .offset = 0, .symbol = 1, .kind = 2, .addend = 0 }}, // R_ARM_ABS32
+        },
         else => return error.SkipZigTest,
     };
     const object = try spec.build(allocator);
@@ -269,6 +389,7 @@ test "data holds an absolute pointer to code and code reads data" {
 
 test "an undefined symbol nothing resolves is an error naming it" {
     if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    if (comptime !elfTestArch()) return error.SkipZigTest;
     const allocator = testing.allocator;
     var spec = callAndAddOneSpec();
     spec.symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "nobody_defines_this", .section = 0, .value = 0 } };
@@ -276,6 +397,73 @@ test "an undefined symbol nothing resolves is an error naming it" {
     defer allocator.free(object);
     var host = HostSymbols{};
     try testing.expectError(error.UndefinedSymbol, loader.Image.load(allocator, object, host.resolver()));
+}
+
+/// Whether `callAndAddOneSpec` has a form for this host.
+fn elfTestArch() bool {
+    return switch (builtin.cpu.arch) {
+        .x86_64, .aarch64, .arm => true,
+        else => false,
+    };
+}
+
+test "a 32-bit Arm call to a Thumb function goes through a stub" {
+    if (builtin.cpu.arch != .arm or builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    // A `bl` cannot switch to Thumb, so whatever the distance, the call
+    // must go through the stub, whose load into pc does.
+    var thumb = try memory.Mapping.map(std.heap.page_size_min, 0);
+    defer thumb.unmap();
+    std.mem.writeInt(u16, thumb.base[0..2], 0x2006, .little); // movs r0, #6
+    std.mem.writeInt(u16, thumb.base[2..4], 0x4770, .little); // bx lr
+    try thumb.protectCode(std.heap.page_size_min);
+
+    var spec = callAndAddOneSpec();
+    spec.symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "far_answer", .section = 0, .value = 0 } };
+    const object = try spec.build(allocator);
+    defer allocator.free(object);
+    var host = HostSymbols{ .far_answer = @intFromPtr(thumb.base) | 1 };
+    var image = try loader.Image.load(allocator, object, host.resolver());
+    defer image.deinit();
+    const entry = image.lookup(EntryFn, "entry") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i32, 7), entry());
+}
+
+test "a 32-bit Arm tail branch to a host function" {
+    if (builtin.cpu.arch != .arm or builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const spec: ElfSpec = .{
+        // b host_answer (addend -8)
+        .text = a32(&.{0xeafffffe}),
+        .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "host_answer", .section = 0, .value = 0 } },
+        .text_relocs = &.{.{ .offset = 0, .symbol = 2, .kind = 29, .addend = 0 }}, // R_ARM_JUMP24
+    };
+    const object = try spec.build(allocator);
+    defer allocator.free(object);
+    var host = HostSymbols{};
+    var image = try loader.Image.load(allocator, object, host.resolver());
+    defer image.deinit();
+    const entry = image.lookup(EntryFn, "entry") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i32, 41), entry());
+}
+
+test "a 32-bit Arm REL32 holds the distance from its field, as in .eh_frame" {
+    if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    // The word at 4 holds the addend 8, so it ends up 8 - 4 from `base`.
+    const spec: ElfSpec = .{
+        .text = a32(&.{0xe12fff1e}), // bx lr
+        .data = &.{ 0, 0, 0, 0, 8, 0, 0, 0 },
+        .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "base", .section = 2, .value = 0 } },
+        .data_relocs = &.{.{ .offset = 4, .symbol = 2, .kind = 3, .addend = 0 }}, // R_ARM_REL32
+    };
+    const object = try spec.build32(allocator);
+    defer allocator.free(object);
+    var host = HostSymbols{};
+    var image = try loader.Image.load(allocator, object, host.resolver());
+    defer image.deinit();
+    const data_base = image.lookupAddress("base") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, @as(*const [4]u8, @ptrFromInt(data_base + 4)), .little));
 }
 
 /// A minimal x64 COFF object: one `.text` section whose function calls
@@ -452,7 +640,7 @@ fn buildMachOObject(allocator: std.mem.Allocator) ![]u8 {
     // LC_SEGMENT_64 with one section
     try writeLe(&out, allocator, u32, 0x19);
     try writeLe(&out, allocator, u32, segment_size);
-    try out.appendSlice(allocator, @as([16]u8, @splat('\x00')));
+    try out.appendSlice(allocator, &@as([16]u8, @splat('\x00')));
     try writeLe(&out, allocator, u64, 0);
     try writeLe(&out, allocator, u64, text.len);
     try writeLe(&out, allocator, u64, text_offset);
