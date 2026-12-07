@@ -478,12 +478,18 @@ fn collectCodeSymbols(allocator: Allocator, codegen: *const HostLirCodeGen, out:
     }
 }
 
-/// An absolute jump to `target`: x86_64 `jmp [rip]` over the address, or
-/// AArch64 `ldr x16, #8; br x16` over it.
+/// An absolute jump to `target`: x86_64 `jmp [rip]` over the address,
+/// AArch64 `ldr x16, #8; br x16` over it, or arm32 `ldr pc, [pc, #-4]`
+/// followed by it.
 fn writeStub(stub: *[stub_size]u8, target: usize) void {
     @memset(stub, 0);
     if (host_isa) |isa| switch (isa) {
-        .arm32 => @compileError("arm32: writeStub is not written for an arm32 host yet"),
+        .arm32 => {
+            // `ldr pc, [pc, #-4]`: PC reads as this instruction + 8, so the
+            // load takes the word that follows it.
+            std.mem.writeInt(u32, stub[0..4], 0xE51FF004, .little);
+            std.mem.writeInt(u32, stub[4..8], target, .little);
+        },
         .x86_64 => {
             stub[0..6].* = .{ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
             std.mem.writeInt(u64, stub[6..14], target, .little);
@@ -493,7 +499,7 @@ fn writeStub(stub: *[stub_size]u8, target: usize) void {
             std.mem.writeInt(u32, stub[4..8], 0xD61F0200, .little);
             std.mem.writeInt(u64, stub[8..16], target, .little);
         },
-    } else @import("base").invariant("HostSplice invariant violated: in-process stubs are written only on x86_64 and aarch64 hosts, not {t}", .{builtin.cpu.arch});
+    } else @import("base").invariant("HostSplice invariant violated: in-process stubs are written only on x86_64, aarch64 and arm32 hosts, not {t}", .{builtin.cpu.arch});
 }
 
 test "compiler functions resolve and the dict seed is the evaluator's zero" {
