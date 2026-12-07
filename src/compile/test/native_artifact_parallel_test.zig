@@ -21,6 +21,7 @@ const EmissionError = std.mem.Allocator.Error || AssertionError || error{
     UnresolvedSymbol,
     InvalidRelocation,
     MappingFailed,
+    CodeTooLarge,
 };
 const InspectionError = EmissionError || backend.CompilationError ||
     eval.BuiltinModules.InitError || std.Thread.SpawnError ||

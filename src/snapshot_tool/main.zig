@@ -4530,6 +4530,7 @@ fn isTypeCheckError(err: SnapshotError) bool {
         error.BuiltinModuleLeakedInSnapshots,
         error.CacheRoundTripValidationFailed,
         error.Canceled,
+        error.CodeTooLarge,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
         error.Crash,

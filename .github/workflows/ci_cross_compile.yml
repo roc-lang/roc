@@ -140,8 +140,9 @@ jobs:
 
   # The eval corpus on a 32-bit host: the eval test runner built for
   # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a
-  # 32-bit host evaluates compile-time constants with the interpreter, which
-  # no 64-bit host runs, and runs the interpreter at its own pointer width.
+  # 32-bit host runs its compile-time code at its own pointer width, which no
+  # 64-bit host does: the dev backend's native arm32 code, loaded through
+  # the relocatable loader, and the interpreter.
   # The lane is optional, like the other arm32 lanes.
   arm32-eval-corpus:
     runs-on: ubuntu-24.04

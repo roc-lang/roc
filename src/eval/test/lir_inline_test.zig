@@ -13453,6 +13453,7 @@ test "issue 10354 undefined identifier in expression does not panic monotype low
         error.BitcodeParseError,
         error.BrokenPipe,
         error.Canceled,
+        error.CodeTooLarge,
         error.CompilationFailed,
         error.ConnectionResetByPeer,
         error.Crash,

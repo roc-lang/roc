@@ -30,12 +30,8 @@ pub fn isaOfOrNull(target: RocTarget) ?Isa {
 /// The instruction set of the machine this compiler runs on, when the
 /// compiler runs the code it generates there, or null. Read from the CPU
 /// architecture itself, not from `RocTarget.detectNative`, which maps an
-/// unknown architecture to an x64 target. An arm32 compiler runs none of
-/// its code yet.
-pub const host: ?Isa = if (isaOfCpuArch(builtin.cpu.arch)) |isa| switch (isa) {
-    .x86_64, .aarch64 => isa,
-    .arm32 => null,
-} else null;
+/// unknown architecture to an x64 target.
+pub const host: ?Isa = isaOfCpuArch(builtin.cpu.arch);
 
 fn isaOfCpuArch(arch: std.Target.Cpu.Arch) ?Isa {
     return switch (roc_target.classifyCpuArch(arch)) {
