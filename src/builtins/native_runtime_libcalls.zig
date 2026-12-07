@@ -124,6 +124,22 @@ const host_routines = struct {
     const stack_probe = if (builtin.cpu.arch == .x86_64 and builtin.abi.isGnu()) "___chkstk_ms" else "__chkstk";
 };
 
+/// The compiler-rt functions arm32 dev code calls to divide and to convert
+/// 64-bit integers to floats (`AeabiFunction` in the dev backend's
+/// `LirCodeGen.zig`). On an arm32 host they bind to this binary's own
+/// compiler-rt, which implements them for the same ABI. Like the C routines,
+/// they are resolved for a loaded object but never exported.
+pub const arm_eabi_routines = [_][]const u8{
+    "__aeabi_idivmod",
+    "__aeabi_uidivmod",
+    "__aeabi_ldivmod",
+    "__aeabi_uldivmod",
+    "__aeabi_l2f",
+    "__aeabi_ul2f",
+    "__aeabi_l2d",
+    "__aeabi_ul2d",
+};
+
 /// The C memory and math routines native codegen may emit calls to, exactly
 /// the ones the boundary contract names. A loaded object's reference to one
 /// binds to the definition this binary already carries.
@@ -138,6 +154,11 @@ pub fn resolve(name: []const u8) ?usize {
     }
     inline for (c_routines) |routine| {
         if (std.mem.eql(u8, name, routine)) return @intFromPtr(@extern(*const anyopaque, .{ .name = routine }));
+    }
+    if (builtin.cpu.arch == .arm) {
+        inline for (arm_eabi_routines) |routine| {
+            if (std.mem.eql(u8, name, routine)) return @intFromPtr(@extern(*const anyopaque, .{ .name = routine }));
+        }
     }
     if (builtin.os.tag.isDarwin()) {
         // Darwin codegen also emits the libc __bzero entry point.
@@ -218,6 +239,24 @@ test "resolved division and remainder match native i128 arithmetic" {
     try std.testing.expectEqual(@as(i128, 1), modti3(7, -2));
     // I128.div_try(I128.lowest, -1) overflows to lowest under truncating wrap.
     try std.testing.expectEqual(min, divti3(min, -1));
+}
+
+test "an arm32 host binds the __aeabi functions arm32 code divides and converts with" {
+    if (builtin.cpu.arch != .arm) {
+        try std.testing.expect(resolve("__aeabi_uidivmod") == null);
+        return;
+    }
+    for (arm_eabi_routines) |routine| try std.testing.expect(resolve(routine) != null);
+    // The quotient comes back in r0 and the remainder in r1: as a C
+    // function, one 64-bit result with the quotient in its low word.
+    const uidivmod: *const fn (u32, u32) callconv(.c) u64 = @ptrFromInt(resolve("__aeabi_uidivmod").?);
+    const result = uidivmod(47, 5);
+    try std.testing.expectEqual(@as(u32, 9), @as(u32, @truncate(result)));
+    try std.testing.expectEqual(@as(u32, 2), @as(u32, @truncate(result >> 32)));
+    // A conversion returns its F64 in r0:r1 (the base procedure call
+    // standard), not in d0: read it as the 64-bit integer C returns there.
+    const ul2d: *const fn (u64) callconv(.c) u64 = @ptrFromInt(resolve("__aeabi_ul2d").?);
+    try std.testing.expectEqual(@as(f64, 4294967296.0), @as(f64, @bitCast(ul2d(1 << 32))));
 }
 
 test "Darwin zero-fill libcalls clear exactly the requested bytes" {
