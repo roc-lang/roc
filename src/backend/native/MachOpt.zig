@@ -2241,15 +2241,21 @@ fn foldAndPropagate(
                     }
                 },
                 .select => |i| {
-                    const lc = constOf(const_val, i.lhs);
-                    const rc = constOf(const_val, i.rhs);
-                    if (lc != null and rc != null) {
-                        const taken = evalCmp(i.cond, lc.?, rc.?) != 0;
-                        inst = .{ .mov = .{ .dst = i.dst, .src = if (taken) i.true_val else i.false_val } };
+                    if (i.true_val == i.false_val) {
+                        inst = .{ .mov = .{ .dst = i.dst, .src = i.true_val } };
+                    } else {
+                        const lc = constOf(const_val, i.lhs);
+                        const rc = constOf(const_val, i.rhs);
+                        if (lc != null and rc != null) {
+                            const taken = evalCmp(i.cond, lc.?, rc.?) != 0;
+                            inst = .{ .mov = .{ .dst = i.dst, .src = if (taken) i.true_val else i.false_val } };
+                        }
                     }
                 },
                 .select_imm => |i| {
-                    if (constOf(const_val, i.lhs)) |lv| {
+                    if (i.true_val == i.false_val) {
+                        inst = .{ .mov = .{ .dst = i.dst, .src = i.true_val } };
+                    } else if (constOf(const_val, i.lhs)) |lv| {
                         const taken = evalCmp(i.cond, lv, @as(i64, i.imm)) != 0;
                         inst = .{ .mov = .{ .dst = i.dst, .src = if (taken) i.true_val else i.false_val } };
                     } else if (i.imm == 0 and (i.cond == .ne or i.cond == .eq)) {
@@ -2279,6 +2285,11 @@ fn foldAndPropagate(
                                 break;
                             }
                         }
+                    }
+                },
+                .select_bit => |i| {
+                    if (i.on_set == i.on_clear) {
+                        inst = .{ .mov = .{ .dst = i.dst, .src = i.on_set } };
                     }
                 },
                 .add_imm => |i| {
@@ -2374,7 +2385,6 @@ fn foldAndPropagate(
                 .bits_to_float,
                 .small_str_is_inline,
                 .small_str_len,
-                .select_bit,
                 .stack_addr,
                 .load_caller_arg,
                 .caller_arg_addr,
