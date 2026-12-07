@@ -4725,6 +4725,42 @@ test "ListFusion preserves exact first-crash message across interpreter, dev, wa
             ,
             .expected_substr = "keep_before_map_join",
         },
+        // M4: keep_if (idx 1 traps) |> map_try (idx 0 returns Err) — keep_if must crash before early Err!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_map_try" } else { True })
+            \\    List.map_try(kept, |x| if x == 1 { Err(Bad) } else { Ok(x) })
+            \\}
+            ,
+            .expected_substr = "keep_before_map_try",
+        },
+        // M4: keep_if (idx 1 traps) |> fold_try (idx 0 returns Err) — keep_if must crash before early Err!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_fold_try" } else { True })
+            \\    List.fold_try(kept, 0.I64, |acc, x| if x == 1 { Err(Bad) } else { Ok(acc + x) })
+            \\}
+            ,
+            .expected_substr = "keep_before_fold_try",
+        },
+        // M4: map (trapping) |> fold_try(crashing_init) — map must crash before non-local init!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_before_fold_try_init" } else { x })
+            \\    List.fold_try(mapped, if $a == 1 { crash "fold_try_init_boom" } else { 0.I64 }, |acc, x| Ok(acc + x))
+            \\}
+            ,
+            .expected_substr = "map_before_fold_try_init",
+        },
     };
 
     const expectCrashMsg = struct {

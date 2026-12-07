@@ -264,6 +264,77 @@ fn isBuiltinStrType(program: *const Ast.Program, ty: Type.TypeId) bool {
     };
 }
 
+/// Returns true for unit types (`{}` / `.zst`, or an empty `.record`).
+fn isUnitType(program: *const Ast.Program, ty: Type.TypeId) bool {
+    return switch (program.types.get(ty)) {
+        .zst => true,
+        .record => |fields| fields.len == 0,
+        .primitive, .named, .tuple, .tag_union, .list, .box, .func, .hole, .erased => false,
+    };
+}
+
+fn isTryConsumer(op: BuiltinListOp) bool {
+    return switch (op) {
+        .map_try, .keep_if_try, .fold_try, .map_try_bang, .keep_if_try_bang => true,
+        .none,
+        .keep_if,
+        .drop_if,
+        .map,
+        .fold,
+        .count_if,
+        .any,
+        .all,
+        .len,
+        .keep_oks,
+        .keep_errs,
+        .map_with_index,
+        .fold_with_index,
+        .find_first,
+        .sum,
+        .min,
+        .max,
+        .join_map,
+        .take_first,
+        .drop_first,
+        .repeat,
+        .str_join_with,
+        .for_each_bang,
+        => false,
+    };
+}
+
+fn isEffectfulConsumer(op: BuiltinListOp) bool {
+    return switch (op) {
+        .for_each_bang, .map_try_bang, .keep_if_try_bang => true,
+        .none,
+        .keep_if,
+        .drop_if,
+        .map,
+        .fold,
+        .count_if,
+        .any,
+        .all,
+        .len,
+        .keep_oks,
+        .keep_errs,
+        .map_with_index,
+        .fold_with_index,
+        .find_first,
+        .sum,
+        .min,
+        .max,
+        .join_map,
+        .take_first,
+        .drop_first,
+        .repeat,
+        .str_join_with,
+        .map_try,
+        .keep_if_try,
+        .fold_try,
+        => false,
+    };
+}
+
 fn isNonOneToOneProducer(op: BuiltinListOp) bool {
     return switch (op) {
         .keep_if, .drop_if, .keep_oks, .keep_errs, .join_map, .take_first, .drop_first => true,
@@ -538,6 +609,17 @@ const Context = struct {
         return inner;
     }
 
+    fn emitTryErr(self: *Context, info: TryTypeInfo, err_expr: Ast.ExprId) Allocator.Error!Ast.ExprId {
+        const inner = try self.program.addExpr(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = info.err_tag,
+            .payloads = try self.program.addExprSpan(&.{err_expr}),
+        } } });
+        if (info.is_named) {
+            return try self.program.addExpr(.{ .ty = info.try_ty, .data = .{ .nominal = inner } });
+        }
+        return inner;
+    }
+
     fn emitTryUnitErr(self: *Context, info: TryTypeInfo, err_inner_tag: names.TagNameId) Allocator.Error!Ast.ExprId {
         const unit_err = try self.program.addExpr(.{ .ty = info.err_payload_ty, .data = .{ .tag = .{
             .name = err_inner_tag,
@@ -577,6 +659,44 @@ const Context = struct {
         const branches = try self.program.addBranchSpan(&.{
             .{ .pat = matched_pat, .body = matched_body },
             .{ .pat = wildcard_pat, .body = unmatched_body },
+        });
+        return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .match_ = .{
+            .scrutinee = try self.addLocalExpr(scrutinee_loc),
+            .branches = branches,
+        } } });
+    }
+
+    fn emitTryMatchBoth(
+        self: *Context,
+        info: TryTypeInfo,
+        scrutinee_loc: Ast.LocalId,
+        ok_bind_loc: Ast.LocalId,
+        ok_body: Ast.ExprId,
+        err_bind_loc: Ast.LocalId,
+        err_body: Ast.ExprId,
+        res_ty: Type.TypeId,
+    ) Allocator.Error!Ast.ExprId {
+        const ok_pat_inner = try self.program.addPat(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = info.ok_tag,
+            .payloads = try self.program.addPatSpan(&.{try self.program.addPat(.{ .ty = info.ok_payload_ty, .data = .{ .bind = ok_bind_loc } })}),
+        } } });
+        const ok_pat = if (info.is_named)
+            try self.program.addPat(.{ .ty = info.try_ty, .data = .{ .nominal = ok_pat_inner } })
+        else
+            ok_pat_inner;
+
+        const err_pat_inner = try self.program.addPat(.{ .ty = info.backing_ty, .data = .{ .tag = .{
+            .name = info.err_tag,
+            .payloads = try self.program.addPatSpan(&.{try self.program.addPat(.{ .ty = info.err_payload_ty, .data = .{ .bind = err_bind_loc } })}),
+        } } });
+        const err_pat = if (info.is_named)
+            try self.program.addPat(.{ .ty = info.try_ty, .data = .{ .nominal = err_pat_inner } })
+        else
+            err_pat_inner;
+
+        const branches = try self.program.addBranchSpan(&.{
+            .{ .pat = ok_pat, .body = ok_body },
+            .{ .pat = err_pat, .body = err_body },
         });
         return try self.program.addExpr(.{ .ty = res_ty, .data = .{ .match_ = .{
             .scrutinee = try self.addLocalExpr(scrutinee_loc),
@@ -1586,6 +1706,27 @@ const Context = struct {
             .count_if, .any, .all, .find_first => cb_fn.args.len == 1 and
                 GuardedList.at(args, 0).ty == in_elem_ty and
                 cb_fn.ret == self.prim_bool_ty,
+            .map_try, .map_try_bang => blk: {
+                if (cb_fn.args.len != 1 or GuardedList.at(args, 0).ty != in_elem_ty) break :blk false;
+                const res_info = self.inspectTryType(result_ty) orelse break :blk false;
+                const cb_info = self.inspectTryType(cb_fn.ret) orelse break :blk false;
+                break :blk cb_info.ok_payload_ty == out_elem_ty and cb_info.err_payload_ty == res_info.err_payload_ty;
+            },
+            .keep_if_try, .keep_if_try_bang => blk: {
+                if (cb_fn.args.len != 1 or GuardedList.at(args, 0).ty != in_elem_ty) break :blk false;
+                const res_info = self.inspectTryType(result_ty) orelse break :blk false;
+                const cb_info = self.inspectTryType(cb_fn.ret) orelse break :blk false;
+                break :blk cb_info.ok_payload_ty == self.prim_bool_ty and cb_info.err_payload_ty == res_info.err_payload_ty;
+            },
+            .fold_try => blk: {
+                if (cb_fn.args.len != 2 or GuardedList.at(args, 0).ty != out_elem_ty or GuardedList.at(args, 1).ty != in_elem_ty) break :blk false;
+                const res_info = self.inspectTryType(result_ty) orelse break :blk false;
+                const cb_info = self.inspectTryType(cb_fn.ret) orelse break :blk false;
+                break :blk cb_info.ok_payload_ty == out_elem_ty and cb_info.err_payload_ty == res_info.err_payload_ty;
+            },
+            .for_each_bang => cb_fn.args.len == 1 and
+                GuardedList.at(args, 0).ty == in_elem_ty and
+                isUnitType(self.program, cb_fn.ret),
             .len,
             .sum,
             .min,
@@ -1594,12 +1735,6 @@ const Context = struct {
             .drop_first,
             .repeat,
             .str_join_with,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => false,
         };
@@ -1830,15 +1965,9 @@ const Context = struct {
         const cons_args = self.program.exprSpan(cons_call.args);
         const expected_cons_arity: usize = switch (cons_op) {
             .len, .sum, .min, .max => 1,
-            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first, .join_map, .take_first, .drop_first, .str_join_with => 2,
-            .fold, .fold_with_index => 3,
+            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first, .join_map, .take_first, .drop_first, .str_join_with, .map_try, .keep_if_try, .for_each_bang, .map_try_bang, .keep_if_try_bang => 2,
+            .fold, .fold_with_index, .fold_try => 3,
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => return null,
         };
@@ -1850,13 +1979,22 @@ const Context = struct {
         const cons_out_elem: Type.TypeId = switch (cons_op) {
             .map, .map_with_index, .keep_if, .drop_if, .keep_oks, .keep_errs, .join_map, .take_first, .drop_first => self.listElemType(cons_res_ty) orelse return null,
             .fold, .fold_with_index, .count_if, .any, .all, .len, .find_first, .sum, .min, .max, .str_join_with => cons_res_ty,
+            .map_try, .map_try_bang => blk_mt: {
+                const info = self.inspectTryType(cons_res_ty) orelse return null;
+                break :blk_mt self.listElemType(info.ok_payload_ty) orelse return null;
+            },
+            .keep_if_try, .keep_if_try_bang => blk_kit: {
+                const info = self.inspectTryType(cons_res_ty) orelse return null;
+                const elem = self.listElemType(info.ok_payload_ty) orelse return null;
+                if (elem != cons_in_elem) return null;
+                break :blk_kit elem;
+            },
+            .fold_try => (self.inspectTryType(cons_res_ty) orelse return null).ok_payload_ty,
+            .for_each_bang => blk_fe: {
+                if (!isUnitType(self.program, cons_res_ty)) return null;
+                break :blk_fe cons_res_ty;
+            },
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => return null,
         };
@@ -1880,10 +2018,11 @@ const Context = struct {
             if (self.inspectUnitTagUnion(info.err_payload_ty, "ListWasEmpty") == null) return null;
         }
 
-        // For `List.fold` / `List.fold_with_index`, `init_expr` is hoisted into `prefix_stmts`
-        // ahead of the loop, so non-local `init_expr` must be pure & total to preserve crash order.
-        const fold_init_expr: ?Ast.ExprId = if (cons_op == .fold or cons_op == .fold_with_index) blk_init: {
+        // For `List.fold` / `List.fold_with_index` / `List.fold_try`, `init_expr` is hoisted into
+        // `prefix_stmts` ahead of the loop, so non-local `init_expr` must be pure & total.
+        const fold_init_expr: ?Ast.ExprId = if (cons_op == .fold or cons_op == .fold_with_index or cons_op == .fold_try) blk_init: {
             const ie = GuardedList.at(cons_args, 1);
+            if (self.program.getExpr(ie).ty != cons_out_elem) return null;
             if (self.program.getExpr(ie).data != .local and !(try self.isExprPureTotal(ie))) return null;
             break :blk_init ie;
         } else null;
@@ -1919,7 +2058,7 @@ const Context = struct {
 
         const cons_cb: ?ResolvedCallback = switch (cons_op) {
             .len, .sum, .min, .max, .take_first, .drop_first, .str_join_with => null,
-            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first, .join_map => blk: {
+            .keep_if, .drop_if, .map, .keep_oks, .keep_errs, .map_with_index, .count_if, .any, .all, .find_first, .join_map, .map_try, .keep_if_try => blk: {
                 const ref = self.resolveFnRef(GuardedList.at(cons_args, 1), local_fn_refs, local_aliases) orelse return null;
                 if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
                 var budget: u32 = 0;
@@ -1928,7 +2067,7 @@ const Context = struct {
                 if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
                 break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
             },
-            .fold, .fold_with_index => blk: {
+            .fold, .fold_with_index, .fold_try => blk: {
                 const ref = self.resolveFnRef(GuardedList.at(cons_args, 2), local_fn_refs, local_aliases) orelse return null;
                 if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
                 var budget: u32 = 0;
@@ -1937,13 +2076,25 @@ const Context = struct {
                 if (tc == .may_trap_guardable and budget > MaxGuardableBodyExprs) return null;
                 break :blk .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = tc };
             },
+            .for_each_bang, .map_try_bang, .keep_if_try_bang => blk_fx: {
+                // Effectful consumer callbacks may contain hosted calls, loops, `dbg`/`expect`,
+                // or indirect calls: we never clone or restrict their bodies, and we require every
+                // preceding producer stage to be pure & `.total` (checked below).
+                const ref = self.resolveFnRef(GuardedList.at(cons_args, 1), local_fn_refs, local_aliases) orelse return null;
+                if (!self.callbackSignatureMatches(cons_op, ref.fn_id, cons_in_elem, cons_out_elem, cons_res_ty)) return null;
+                const cb_fn = self.program.getFn(ref.fn_id);
+                if (cb_fn.captures.len != ref.captures.len) return null;
+                const fn_caps = self.program.typedLocalSpan(cb_fn.captures);
+                const ref_caps = self.program.captureOperandSpan(ref.captures);
+                for (0..ref.captures.len) |ci| {
+                    const cap_param = GuardedList.at(fn_caps, ci);
+                    const cap_op = GuardedList.at(ref_caps, ci);
+                    if (cap_param.ty != self.program.getExpr(cap_op.value).ty) return null;
+                    if (self.program.getExpr(cap_op.value).data != .local and !(try self.isExprPureTotal(cap_op.value))) return null;
+                }
+                break :blk_fx .{ .fn_id = ref.fn_id, .captures = ref.captures, .trap_class = .may_trap_unguardable };
+            },
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => return null,
         };
@@ -2088,6 +2239,7 @@ const Context = struct {
 
         // Verify crash-ordering legality across the whole chain.
         const is_short_circuit = (cons_op == .any or cons_op == .all or cons_op == .find_first);
+        const must_be_total_prefix = is_short_circuit or isTryConsumer(cons_op) or isEffectfulConsumer(cons_op);
         var earlier_may_trap = false;
         var has_join_map_prod = false;
         var has_any_counter = false;
@@ -2105,8 +2257,9 @@ const Context = struct {
                 const p = builtinNumericPrim(self.program, st.in_elem_ty).?;
                 break :blk_sum if (isIntegerPrimitive(p)) TrapClass.may_trap_guardable else TrapClass.total;
             } else .total;
-            if (is_short_circuit and si + 1 < stages.len and st_tc.mayTrap()) {
-                // Short-circuiting cannot skip a preceding stage that may trap.
+            if (must_be_total_prefix and si + 1 < stages.len and st_tc.mayTrap()) {
+                // Short-circuiting (`any`/`all`/`find_first`/`*_try`) and effectful (`*!`)
+                // consumers cannot skip or reorder a preceding stage that may trap.
                 return null;
             }
             if (cons_op == .len and (st.op == .map or st.op == .map_with_index) and st_tc.mayTrap()) {
@@ -2118,8 +2271,10 @@ const Context = struct {
             }
             if (st_tc.mayTrap()) earlier_may_trap = true;
         }
-        // Short-circuit consumer inside `join_map` currently assumes zero extra loop state params.
+        // Short-circuit consumer inside `join_map` currently assumes zero extra loop state params;
+        // `*_try` consumers combine accumulator state with early `Err` exit and decline `join_map`.
         if (has_join_map_prod and is_short_circuit and has_any_counter) return null;
+        if (has_join_map_prod and isTryConsumer(cons_op)) return null;
 
         // Build fused loop + any cold-drain & guarded helpers!
         return try self.emitFusedPipeline(
@@ -2398,19 +2553,21 @@ const Context = struct {
         var acc_slot: ?usize = null;
         var has_val_slot: ?usize = null;
         var sep_local: ?Ast.LocalId = null;
+        var unit_local: ?Ast.LocalId = null;
         switch (consumer.op) {
-            .fold, .fold_with_index => {
+            .fold, .fold_with_index, .fold_try => {
+                const acc_ty = consumer.out_elem_ty;
                 const init_copy = try BodyCopy.copy(self.program, consumer.init_expr.?);
                 const init_loc: Ast.LocalId = if (self.program.getExpr(init_copy).data == .local)
                     self.program.getExpr(init_copy).data.local
                 else blk: {
-                    const l = try self.freshLocal(consumer.result_ty);
+                    const l = try self.freshLocal(acc_ty);
                     try prefix_stmts.append(self.allocator, try self.addLetLocal(l, init_copy));
                     break :blk l;
                 };
-                const ap = try self.freshLocal(consumer.result_ty);
+                const ap = try self.freshLocal(acc_ty);
                 acc_slot = loop_params.items.len - 1;
-                try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = acc_ty });
                 try loop_inits.append(self.allocator, try self.addLocalExpr(init_loc));
             },
             .count_if, .len => {
@@ -2488,14 +2645,29 @@ const Context = struct {
                 try loop_params.append(self.allocator, .{ .local = ap, .ty = consumer.result_ty });
                 try loop_inits.append(self.allocator, try self.addLocalExpr(init_str_loc));
             },
+            .map_try, .map_try_bang, .keep_if_try, .keep_if_try_bang => {
+                const res_info = self.inspectTryType(consumer.result_ty).?;
+                const out_list_ty = res_info.ok_payload_ty;
+                const len_ref = try self.addLocalExpr(len_local);
+                const out_init_expr = try self.program.addExpr(.{ .ty = out_list_ty, .data = .{ .low_level = .{
+                    .op = .list_with_capacity,
+                    .args = try self.program.addExprSpan(&.{len_ref}),
+                } } });
+                const out_init_loc = try self.freshLocal(out_list_ty);
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(out_init_loc, out_init_expr));
+                const ap = try self.freshLocal(out_list_ty);
+                acc_slot = loop_params.items.len - 1;
+                try loop_params.append(self.allocator, .{ .local = ap, .ty = out_list_ty });
+                try loop_inits.append(self.allocator, try self.addLocalExpr(out_init_loc));
+            },
+            .for_each_bang => {
+                const u_loc = try self.freshLocal(consumer.result_ty);
+                const u_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .unit });
+                try prefix_stmts.append(self.allocator, try self.addLetLocal(u_loc, u_expr));
+                unit_local = u_loc;
+            },
             .any, .all, .find_first => {},
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => unreachable, // consumer.op.isConsumer() verified
         }
@@ -2528,6 +2700,16 @@ const Context = struct {
         }
         for (stages, 0..) |st, si| {
             if (st.callback) |cb| {
+                if (isEffectfulConsumer(st.op)) {
+                    // Hoist any non-local capture operands once before the loop while keeping
+                    // raw captures intact for direct `call_proc` (never cloning effectful bodies).
+                    const op_caps = self.program.captureOperandSpan(cb.captures);
+                    for (0..cb.captures.len) |ci| {
+                        const op = GuardedList.at(op_caps, ci);
+                        _ = try self.materializeCaptureLocal(op.value, &prefix_stmts, &cap_expr_locals);
+                    }
+                    continue;
+                }
                 var cap_list: std.ArrayList(Ast.LocalId) = .empty;
                 defer cap_list.deinit(self.allocator);
                 var seen = collections.DenseMap(Ast.LocalId, void).init(self.allocator);
@@ -2675,7 +2857,7 @@ const Context = struct {
                     sum_drain_caps = try drain_caps_list.toOwnedSlice(self.allocator);
                 }
             } else if (st.callback) |cb| {
-                const has_fn_ref_capture = self.hasResolvedFnRefCapture(cb.captures, local_fn_refs, local_aliases);
+                const has_fn_ref_capture = !isEffectfulConsumer(st.op) and self.hasResolvedFnRefCapture(cb.captures, local_fn_refs, local_aliases);
                 if (has_fn_ref_capture) {
                     if (plain_clones[si] == null) {
                         plain_clones[si] = try self.buildPlainClone(
@@ -2814,13 +2996,17 @@ const Context = struct {
                     .final_else = err_brk,
                 } } });
             },
+            .map_try, .map_try_bang, .keep_if_try, .keep_if_try_bang, .fold_try => blk_try_brk: {
+                const info = self.inspectTryType(consumer.result_ty).?;
+                const ok_loc = try self.freshLocal(consumer.result_ty);
+                const ok_e = try self.emitTryOk(info, try self.addLocalExpr(init_state_vals[acc_slot.?]));
+                break :blk_try_brk try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(ok_loc, ok_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(ok_loc) } }),
+                } } });
+            },
+            .for_each_bang => try self.program.addExpr(.{ .ty = consumer.result_ty, .data = .{ .break_ = try self.addLocalExpr(unit_local.?) } }),
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => unreachable, // consumer.op.isConsumer() verified
         };
@@ -4216,13 +4402,96 @@ const Context = struct {
                     .final_else = first_cont,
                 } } });
             },
+            .map_try, .map_try_bang => {
+                const a_slot = acc_slot.?;
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const cb_info = self.inspectTryType(cb_fn.ret).?;
+                const res_info = self.inspectTryType(consumer.result_ty).?;
+                const res_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, jm_inner_list_param, jm_next_inner_idx_param, loop_target, xs_local, outer_next_idx_local, cap_expr_locals, cb_fn.ret);
+                const res_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(res_loc, res_call));
+
+                const ok_val = try self.freshLocal(cb_info.ok_payload_ty);
+                var ok_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer ok_stmts.deinit(self.allocator);
+                const next_out = try self.emitListAppend(&ok_stmts, res_info.ok_payload_ty, state_vals[a_slot], ok_val, one_local, needs_grow_append);
+                const ok_body = try self.wrapBlockIfNeeded(&ok_stmts, try self.emitContinueReplacing(loop_ret_ty, cont_idx, state_vals, a_slot, next_out, null, null));
+
+                const err_val = try self.freshLocal(cb_info.err_payload_ty);
+                const err_loc = try self.freshLocal(consumer.result_ty);
+                const err_e = try self.emitTryErr(res_info, try self.addLocalExpr(err_val));
+                const err_body = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(err_loc, err_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = try self.addLocalExpr(err_loc) } }),
+                } } });
+
+                const match_expr = try self.emitTryMatchBoth(cb_info, res_loc, ok_val, ok_body, err_val, err_body, loop_ret_ty);
+                return try self.wrapBlockIfNeeded(&stmts, match_expr);
+            },
+            .keep_if_try, .keep_if_try_bang => {
+                const a_slot = acc_slot.?;
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const cb_info = self.inspectTryType(cb_fn.ret).?;
+                const res_info = self.inspectTryType(consumer.result_ty).?;
+                const res_call = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, jm_inner_list_param, jm_next_inner_idx_param, loop_target, xs_local, outer_next_idx_local, cap_expr_locals, cb_fn.ret);
+                const res_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(res_loc, res_call));
+
+                const ok_bool = try self.freshLocal(self.prim_bool_ty);
+                var app_stmts: std.ArrayList(Ast.StmtId) = .empty;
+                defer app_stmts.deinit(self.allocator);
+                const next_out = try self.emitListAppend(&app_stmts, res_info.ok_payload_ty, state_vals[a_slot], cur_elem, one_local, needs_grow_append);
+                const keep_arm = try self.wrapBlockIfNeeded(&app_stmts, try self.emitContinueReplacing(loop_ret_ty, cont_idx, state_vals, a_slot, next_out, null, null));
+                const skip_arm = try self.emitContinueState(loop_ret_ty, cont_idx, state_vals);
+                const ok_body = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .if_ = .{
+                    .branches = try self.program.addIfBranchSpan(&.{.{
+                        .cond = try self.addLocalExpr(ok_bool),
+                        .body = keep_arm,
+                    }}),
+                    .final_else = skip_arm,
+                } } });
+
+                const err_val = try self.freshLocal(cb_info.err_payload_ty);
+                const err_loc = try self.freshLocal(consumer.result_ty);
+                const err_e = try self.emitTryErr(res_info, try self.addLocalExpr(err_val));
+                const err_body = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(err_loc, err_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = try self.addLocalExpr(err_loc) } }),
+                } } });
+
+                const match_expr = try self.emitTryMatchBoth(cb_info, res_loc, ok_bool, ok_body, err_val, err_body, loop_ret_ty);
+                return try self.wrapBlockIfNeeded(&stmts, match_expr);
+            },
+            .fold_try => {
+                const a_slot = acc_slot.?;
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const cb_info = self.inspectTryType(cb_fn.ret).?;
+                const res_info = self.inspectTryType(consumer.result_ty).?;
+                const res_call = try self.emitStageCall(call_specs[si], &.{ state_vals[a_slot], cur_elem }, state_vals, counter_param_to_slot, jm_inner_list_param, jm_next_inner_idx_param, loop_target, xs_local, outer_next_idx_local, cap_expr_locals, cb_fn.ret);
+                const res_loc = try self.freshLocal(cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetLocal(res_loc, res_call));
+
+                const ok_state = try self.freshLocal(cb_info.ok_payload_ty);
+                const ok_body = try self.emitContinueReplacing(loop_ret_ty, cont_idx, state_vals, a_slot, ok_state, null, null);
+
+                const err_val = try self.freshLocal(cb_info.err_payload_ty);
+                const err_loc = try self.freshLocal(consumer.result_ty);
+                const err_e = try self.emitTryErr(res_info, try self.addLocalExpr(err_val));
+                const err_body = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .block = .{
+                    .statements = try self.program.addStmtSpan(&.{try self.addLetLocal(err_loc, err_e)}),
+                    .final_expr = try self.program.addExpr(.{ .ty = loop_ret_ty, .data = .{ .break_ = try self.addLocalExpr(err_loc) } }),
+                } } });
+
+                const match_expr = try self.emitTryMatchBoth(cb_info, res_loc, ok_state, ok_body, err_val, err_body, loop_ret_ty);
+                return try self.wrapBlockIfNeeded(&stmts, match_expr);
+            },
+            .for_each_bang => {
+                const cb_fn = self.program.getFn(st.callback.?.fn_id);
+                const call_e = try self.emitStageCall(call_specs[si], &.{cur_elem}, state_vals, counter_param_to_slot, jm_inner_list_param, jm_next_inner_idx_param, loop_target, xs_local, outer_next_idx_local, cap_expr_locals, cb_fn.ret);
+                try stmts.append(self.allocator, try self.addLetWildcard(call_e));
+                return try self.wrapBlockIfNeeded(&stmts, try self.emitContinueState(loop_ret_ty, cont_idx, state_vals));
+            },
             .repeat,
-            .map_try,
-            .keep_if_try,
-            .fold_try,
-            .for_each_bang,
-            .map_try_bang,
-            .keep_if_try_bang,
             .none,
             => unreachable, // consumer.op.isConsumer() verified
         }

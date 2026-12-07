@@ -8971,6 +8971,25 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "(\"item-1, item-3, item-5\", \"only-4\", \"\", \"234\", \"abcdefghij::abcdefghij::abcdefghij::abcdefghij\", \"1|λ|2|λ\")" },
     },
+    .{
+        .name = "list fusion: map_try, keep_if_try, and fold_try Ok and early-Err paths",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $xs = [1.U64, 2, 3, 4, 5]
+        \\    mt_ok = List.map_try(List.keep_if($xs, |x| x % 2 == 1), |x| Ok(U64.times_wrap(x, 10)))
+        \\    mt_err = List.map_try(List.keep_if($xs, |x| x % 2 == 1), |x| if x == 3 { Err(Bad(x)) } else { Ok(x) })
+        \\    mt_empty = List.map_try(List.keep_if($xs, |x| x > 99), |x| Ok(x))
+        \\    kit_ok = List.keep_if_try(List.map($xs, |x| U64.plus_wrap(x, 1)), |x| Ok(x % 2 == 0))
+        \\    kit_err = List.keep_if_try(List.map($xs, |x| U64.plus_wrap(x, 1)), |x| if x == 4 { Err(Stop(x)) } else { Ok(x > 2) })
+        \\    ft_ok = List.fold_try(List.take_first(List.keep_if($xs, |x| x != 2), 3), 100.U64, |acc, x| Ok(U64.plus_wrap(acc, x)))
+        \\    ft_err = List.fold_try(List.map($xs, |x| U64.times_wrap(x, 2)), 0.U64, |acc, x| if x == 6 { Err(Hit(acc)) } else { Ok(U64.plus_wrap(acc, x)) })
+        \\    rep_mt = List.map_try(List.repeat(7.U64, 3), |x| Ok(U64.plus_wrap(x, 1)))
+        \\    (mt_ok, mt_err, mt_empty, kit_ok, kit_err, ft_ok, ft_err, rep_mt)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok([10, 30, 50]), Err(Bad(3)), Ok([]), Ok([2, 4, 6]), Err(Stop(4)), Ok(108), Err(Hit(6)), Ok([8, 8, 8]))" },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;

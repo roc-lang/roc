@@ -95,15 +95,15 @@ pub const BuiltinListOp = enum(u8) {
             .take_first,
             .drop_first,
             .str_join_with,
-            => true,
-            .none,
-            .repeat,
             .map_try,
             .keep_if_try,
             .fold_try,
             .for_each_bang,
             .map_try_bang,
             .keep_if_try_bang,
+            => true,
+            .none,
+            .repeat,
             => false,
         };
     }
