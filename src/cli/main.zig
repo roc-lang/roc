@@ -20718,6 +20718,7 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
                 );
             },
             error.BuildEnvInit,
+            error.CodeTooLarge,
             error.CompilationFailed,
             error.DevBackendUnavailable,
             error.FileNotFound,
@@ -22417,6 +22418,8 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.Internal => stderr.print("Internal compiler error\n", .{}) catch {},
         error.InvalidDependency => stderr.print("Invalid dependency relationship\n", .{}) catch {},
         error.InvalidPackageName => stderr.print("Invalid package name\n", .{}) catch {},
+        // Only arm32 reports it (design.md "arm32 Limits").
+        error.CodeTooLarge => stderr.print("This program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}) catch {},
 
         // Catch-all for any other errors
         error.AccessDenied,
@@ -22610,6 +22613,7 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.MissingFilesDirectory,
         error.MissingTargetFile,
         error.InvalidTargetConfiguration,
+        error.CodeTooLarge,
         error.MmapFailed,
         error.MprotectFailed,
         error.NameTooLong,

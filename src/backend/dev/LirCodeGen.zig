@@ -28124,7 +28124,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.assertImageFinished();
             const emit = &self.codegen.emit;
             emit.buf.clearAndFree(emit.allocator);
-            emit.relocs.clearAndFree(emit.allocator);
+            switch (isa) {
+                .x86_64, .aarch64 => emit.relocs.clearAndFree(emit.allocator),
+                // arm32's emitter keeps no relocation list of its own; its
+                // relocations are in `codegen.relocations`.
+                .arm32 => {},
+            }
             self.codegen.relocations.clearAndFree(self.codegen.allocator);
             self.codegen.symbols.deinit(self.codegen.allocator);
             self.codegen.symbols = .{};
@@ -28686,9 +28691,9 @@ pub const host_lir_codegen_target = RocTarget.detectNative();
 /// Asks `isa.host`, not `host_lir_codegen_target`: `detectNative` maps an
 /// unknown architecture (riscv64, powerpc64le, ...) to an x64 target and
 /// big-endian aarch64 to a little-endian one, neither of which this host can
-/// execute. 32-bit ARM builds intentionally report false for now. The long-term
-/// fix is for dev builds on those targets to route through LLVM rather than
-/// trying to instantiate a nonexistent fast native backend.
+/// execute. The long-term fix is for dev builds on those targets to route
+/// through LLVM rather than trying to instantiate a nonexistent fast native
+/// backend.
 pub const host_lir_codegen_available = host_isa != null;
 
 /// Host LirCodeGen for the target this compiler build runs on.
