@@ -20642,7 +20642,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         },
                         .scalar => {
                             const sa = ls.layoutSizeAlign(layout_val);
-                            if (sa.size == roc_str_size) {
+                            if (layout_val.getScalar().tag == .vector) {
+                                // A SIMD vector is 16 bytes but no integer:
+                                // copy its bytes wherever it lives.
+                                try self.copyStackToPtr(loc, saved_ptr_reg, sa.size);
+                            } else if (sa.size == roc_str_size) {
                                 // Str: roc_str_size-byte RocStr struct
                                 try self.copyStackToPtr(loc, saved_ptr_reg, roc_str_size);
                             } else if (sa.size == 16) {
