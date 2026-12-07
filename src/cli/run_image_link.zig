@@ -469,7 +469,9 @@ fn placedSite(view: UnitImage.View, state: unit_walk.Walk.State, slots: []const 
 
 fn findHostSymbol(context: *const anyopaque, name: []const u8) ?u64 {
     const symbols: *const []const []const u8 = @ptrCast(@alignCast(context));
-    return unit_walk.findSorted(symbols.*, name);
+    // A ?usize does not coerce to ?u64 on a 32-bit host; a usize does.
+    const index = unit_walk.findSorted(symbols.*, name) orelse return null;
+    return index;
 }
 
 /// Write the planned composition into `composed`, an image
