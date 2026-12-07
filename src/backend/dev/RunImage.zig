@@ -30,7 +30,8 @@ pub const MAGIC: u32 = 0x56454452;
 /// v11: an image composed from COFF unit images carries its function table
 /// and unwind information.
 /// v12: a data symbol lives in its image's data section or the static pool.
-pub const FORMAT_VERSION: u32 = 13;
+/// v14: arm32 call and movw/movt relocation kinds.
+pub const FORMAT_VERSION: u32 = 14;
 
 /// Maximum bytes reserved per host jump stub on the supported dev-shim hosts.
 /// The machine-code shim owns the per-arch emitted sizes and asserts at compile
@@ -171,6 +172,9 @@ pub const RelocationKind = enum(u8) {
     linked_data_page21 = 4,
     linked_data_pageoff12 = 5,
     linked_function_aarch64_call26 = 6,
+    linked_function_arm32_call = 7,
+    linked_data_arm32_movw_prel = 8,
+    linked_data_arm32_movt_prel = 9,
 };
 
 /// Serialized relocation record that names the target symbol explicitly.
@@ -358,8 +362,7 @@ pub fn writeToSharedMemory(
                     .kind = @backingInt(switch (function.kind) {
                         .x86_call_rel32 => RelocationKind.linked_function_x86_call_rel32,
                         .aarch64_call26 => RelocationKind.linked_function_aarch64_call26,
-                        // The shim applies no arm32 relocations yet.
-                        .arm32_call => return error.UnsupportedDevRunRelocation,
+                        .arm32_call => RelocationKind.linked_function_arm32_call,
                     }),
                 });
             },
@@ -912,7 +915,8 @@ fn relocationKindForData(kind: DataRelocationKind) error{UnsupportedDevRunReloca
         .rel32 => .linked_data_rel32,
         .page21 => .linked_data_page21,
         .pageoff12 => .linked_data_pageoff12,
-        .arm32_movw_prel, .arm32_movt_prel => error.UnsupportedDevRunRelocation,
+        .arm32_movw_prel => .linked_data_arm32_movw_prel,
+        .arm32_movt_prel => .linked_data_arm32_movt_prel,
         .abs32_field, .abs64_field => base.invariant("run image invariant violated: an expect-site data relocation, which only a test unit emits, and no run image holds a test unit's code", .{}),
     };
 }
@@ -1250,6 +1254,44 @@ fn poolTestSymbol(view: *const ProgramView, name: []const u8) (ImageError || err
         if (std.mem.eql(u8, try view.dataSymbolName(symbol), name)) return symbol;
     }
     return error.TestUnexpectedResult;
+}
+
+test "an arm32 image keeps its call and movw/movt relocation kinds" {
+    const page_size = @max(std.heap.page_size_min, 16 * 1024);
+    const scratch = std.testing.allocator;
+
+    // bl (addend -8); movw r0, #0xfff0; movt r0, #0xfff4; add r0, pc, r0
+    const code = [_]u8{ 0xfe, 0xff, 0xff, 0xeb, 0xf0, 0x0f, 0x0f, 0xe3, 0xf4, 0x0f, 0x4f, 0xe3, 0x00, 0x00, 0x8f, 0xe0 };
+    const entrypoint_inputs = [_]EntrypointInput{.{ .ordinal = 0, .code_offset = 0 }};
+    var symbols: @import("SymbolTable.zig").Table = .{};
+    defer symbols.deinit(scratch);
+    const alloc_symbol = try symbols.intern(scratch, @import("builtins").shim_symbols.roc_alloc, .shared);
+    const answer_symbol = try symbols.intern(scratch, "roc__answer", .shared);
+    const relocations = [_]Relocation{
+        .{ .linked_function = .{ .offset = 0, .symbol = alloc_symbol, .kind = .arm32_call } },
+        .{ .linked_data = .{ .offset = 4, .symbol = answer_symbol, .kind = .arm32_movw_prel } },
+        .{ .linked_data = .{ .offset = 8, .symbol = answer_symbol, .kind = .arm32_movt_prel } },
+    };
+    var plan = try StaticDataPool.Plan.init(scratch, &.{}, false);
+    defer plan.deinit();
+    const capacity = try requiredCapacity(scratch, page_size, &code, &entrypoint_inputs, &.{}, symbols.names.items, &relocations, &.{}, &plan);
+    const image_bytes = try scratch.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(page_size), capacity);
+    defer scratch.free(image_bytes);
+    var image_buffer = std.heap.FixedBufferAllocator.init(image_bytes);
+
+    const header = try writeToSharedMemory(scratch, image_buffer.allocator(), image_bytes.ptr, page_size, &code, &entrypoint_inputs, &.{}, symbols.names.items, &relocations, &.{}, &plan);
+    const view = try viewMappedImage(header, image_bytes.ptr, @intCast(header.image_size), image_bytes.len);
+
+    try std.testing.expectEqual(@as(usize, 3), view.relocations.len);
+    const expected = [_]struct { RelocationKind, u64 }{
+        .{ .linked_function_arm32_call, 0 },
+        .{ .linked_data_arm32_movw_prel, 4 },
+        .{ .linked_data_arm32_movt_prel, 8 },
+    };
+    for (expected, view.relocations) |want, record| {
+        try std.testing.expectEqual(want[0], try record.relocationKind());
+        try std.testing.expectEqual(want[1], record.code_offset);
+    }
 }
 
 test "hot reload images reuse static pool entries with identical content" {
