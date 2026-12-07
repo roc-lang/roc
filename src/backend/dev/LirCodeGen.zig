@@ -9944,13 +9944,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     builder.assertArgWidths(@tagName(function), function.paramWidths());
                     try self.spillAllVectorLocals();
                     switch (self.generation_mode) {
-                        // Only an arm32 host has these functions at addresses
-                        // arm32 code can call, and no arm32 host runs code
-                        // in its own process yet.
-                        .native_execution => base.invariant(
-                            "LIR/codegen invariant violated: arm32 native execution has no address for {t}",
-                            .{function},
-                        ),
+                        // Native execution runs on an arm32 host, whose own
+                        // compiler-rt has them.
+                        .native_execution => try builder.call(builtins.native_runtime_libcalls.resolve(@tagName(function)) orelse
+                            base.invariant("LIR/codegen invariant violated: this arm32 host binds no address for {t}", .{function})),
                         .shim_execution, .object_file => try builder.callRelocatable(try self.codegen.symbols.intern(self.allocator, @tagName(function), .shared), &self.codegen),
                     }
                     self.last_call_return_offset = builder.return_offset.?;
@@ -29888,6 +29885,17 @@ fn expectArm32Code(
     defer want.deinit();
     try build(&want);
     try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
+}
+
+test "the __aeabi functions arm32 code calls are the ones an arm32 host binds" {
+    const Function = LirCodeGen(.arm32_aapcs_vfp).AeabiFunction;
+    const names = builtins.native_runtime_libcalls.arm_eabi_routines;
+    try std.testing.expectEqual(names.len, @typeInfo(Function).@"enum".field_names.len);
+    inline for (@typeInfo(Function).@"enum".field_names) |field| {
+        for (names) |name| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else return error.TestUnexpectedResult;
+    }
 }
 
 test "arm32 load, store, compare, shift and address helpers emit A32 code" {
