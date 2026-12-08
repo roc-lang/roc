@@ -418,13 +418,13 @@ pub fn Emit(comptime machine_abi: Abi) type {
             /// the first. These are every caller-saved register the allocator
             /// hands out.
             pub const ROC_RET_REGS = [_]Registers.GeneralReg{ .r0, .r1, .r2, .r3 };
-            /// Register that addresses the caller's stack arguments: the frame
-            /// pointer, since the prologue pushes {fp, lr} and then sets
-            /// fp = sp, so the arguments sit at a fixed offset above it.
-            pub const CALLER_STACK_ARG_BASE_REG = Call.BASE_PTR_REG;
-            /// Offset of the first incoming stack argument from
-            /// `CALLER_STACK_ARG_BASE_REG`: past the saved fp and lr.
-            pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 8;
+            /// Offset from fp of the slot holding sp as it was at entry. The
+            /// prologue realigns sp to 16 bytes before it pushes {fp, lr}, so
+            /// the caller's stack arguments, which start at the entry sp, are
+            /// at no fixed offset from fp and are read through this slot.
+            pub const ENTRY_SP_SLOT: i32 = 8;
+            /// Offset of the first incoming stack argument from the entry sp.
+            pub const INCOMING_STACK_ARG_BASE_OFFSET: i32 = 0;
             /// Register that holds the callee's address for the frame
             /// teardown of a frame-replacing call. Like x86_64's, it is the
             /// scratch register: no argument uses it, it is not callee-saved,
@@ -1832,7 +1832,7 @@ test "no two register roles share a register while both are live" {
     }
     // The return-pointer copy and the pointer it is stored through differ.
     try std.testing.expect(CC.RET_PTR_COPY_REG != CC.SCRATCH_REG);
-    // Stack arguments sit past the saved fp and lr.
-    try std.testing.expectEqual(CC.BASE_PTR, CC.CALLER_STACK_ARG_BASE_REG);
-    try std.testing.expectEqual(@as(i32, 8), CC.INCOMING_STACK_ARG_BASE_OFFSET);
+    // Stack arguments start at the entry sp, saved just above fp and lr.
+    try std.testing.expectEqual(@as(i32, 8), CC.ENTRY_SP_SLOT);
+    try std.testing.expectEqual(@as(i32, 0), CC.INCOMING_STACK_ARG_BASE_OFFSET);
 }

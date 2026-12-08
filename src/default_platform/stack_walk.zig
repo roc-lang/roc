@@ -117,7 +117,8 @@ pub const Walk = struct {
         const row = self.index.rowAt(self.codeAddress()) orelse return false;
         const frame = self.registers;
         const cfa_base = frame.get(row.cfa_reg) orelse return false;
-        const cfa = cfa_base +% @as(usize, @bitCast(@as(isize, @intCast(row.cfa_offset))));
+        const cfa_place = cfa_base +% @as(usize, @bitCast(@as(isize, @intCast(row.cfa_offset))));
+        const cfa = if (row.cfa_stored) @as(*const usize, @ptrFromInt(cfa_place)).* else cfa_place;
 
         var caller = frame;
         for (row.regs, 0..) |rule, register| switch (rule) {
