@@ -250,21 +250,13 @@ noinline fn increfComposite(desc: *const TypeDesc, ptr: [*]u8, count: isize, ops
 
 const DecrefWork = union(enum) {
     value: Value,
+    /// The items of a list whose last reference was released, from `next`
+    /// on; each is released before the ones after it.
+    list_items: struct { next: [*]u8, remaining: usize, desc: *const TypeDesc },
     /// Free a box whose last reference was released, after its payload.
     free_box: struct { alloc: ?[*]u8, alignment: u32 },
     /// Free a list whose last reference was released, after its elements.
     free_list: struct { list: RocList, alignment: u32 },
-};
-
-const DecrefWalker = struct {
-    stack: Stack(DecrefWork, 32),
-    ops: *RocOps,
-    element_desc: *const TypeDesc,
-
-    fn pushElement(context: ?*anyopaque, element: ?[*]u8) callconv(.c) void {
-        const self: *DecrefWalker = @ptrCast(@alignCast(context.?));
-        self.stack.push(.{ .value = .at(self.element_desc, element.?) }, self.ops);
-    }
 };
 
 /// Release one reference to the value. An allocation whose count reaches zero
@@ -302,84 +294,100 @@ pub fn decref(desc: *const TypeDesc, ptr: [*]u8, ops: *RocOps) void {
 }
 
 /// Keep the traversal's work buffer out of the direct release path's frame.
+/// A released list holds one work item that steps through its items, so the
+/// buffer grows with the value's nesting, not with its lists' lengths.
 noinline fn decrefComposite(desc: *const TypeDesc, ptr: [*]u8, ops: *RocOps) void {
-    var walker: DecrefWalker = undefined;
-    walker.stack.init();
-    walker.ops = ops;
-    walker.element_desc = desc;
-    defer walker.stack.deinit(ops);
-    walker.stack.push(.{ .value = .at(desc, ptr) }, ops);
-    while (walker.stack.pop()) |work| switch (work) {
-        .free_box => |box| utils.freeDataPtrC(box.alloc, box.alignment, true, ops),
-        .free_list => |list| list.list.freeAllocation(list.alignment, true, ops),
-        .value => |pending| {
-            var value = pending;
-            // Keep cleanup sentinels and siblings pending while following a child.
-            while (true) {
-                const d = value.desc;
-                switch (d.kind) {
-                    .zst, .scalar, .bool => {},
-                    .str => value.rocStr().decref(ops),
-                    .list => {
-                        const elem = d.child.?;
-                        const list = value.rocList().*;
-                        const alignment: u32 = if (elem.size == 0) 1 else elem.alignment;
-                        if (list.releaseAllocation(.atomic, ops)) {
-                            if (elem.flags.contains_refcounted) {
-                                walker.stack.push(.{ .free_list = .{ .list = list, .alignment = alignment } }, ops);
-                                walker.element_desc = elem;
-                                const start = walker.stack.len;
-                                list.decrefElements(elem.size, @ptrCast(&walker), &DecrefWalker.pushElement, ops);
-                                walker.stack.reverseFrom(start);
-                            } else {
-                                list.freeAllocation(alignment, false, ops);
-                            }
+    var stack: Stack(DecrefWork, 32) = undefined;
+    stack.init();
+    defer stack.deinit(ops);
+    stack.push(.{ .value = .at(desc, ptr) }, ops);
+    while (stack.pop()) |work| {
+        var value = switch (work) {
+            .free_box => |box| {
+                utils.freeDataPtrC(box.alloc, box.alignment, true, ops);
+                continue;
+            },
+            .free_list => |list| {
+                list.list.freeAllocation(list.alignment, true, ops);
+                continue;
+            },
+            .list_items => |items| item: {
+                if (items.remaining > 1) stack.push(.{ .list_items = .{
+                    .next = items.next + items.desc.size,
+                    .remaining = items.remaining - 1,
+                    .desc = items.desc,
+                } }, ops);
+                break :item Value.at(items.desc, items.next);
+            },
+            .value => |pending| pending,
+        };
+        // Keep cleanup sentinels and siblings pending while following a child.
+        while (true) {
+            const d = value.desc;
+            switch (d.kind) {
+                .zst, .scalar, .bool => {},
+                .str => value.rocStr().decref(ops),
+                .list => {
+                    const elem = d.child.?;
+                    const list = value.rocList().*;
+                    const alignment: u32 = if (elem.size == 0) 1 else elem.alignment;
+                    if (list.releaseAllocation(.atomic, ops)) {
+                        if (elem.flags.contains_refcounted) {
+                            stack.push(.{ .free_list = .{ .list = list, .alignment = alignment } }, ops);
+                            const count = list.getAllocationElementCount(true, ops);
+                            if (count != 0) stack.push(.{ .list_items = .{
+                                .next = list.getAllocationDataPtr(ops).?,
+                                .remaining = count,
+                                .desc = elem,
+                            } }, ops);
+                        } else {
+                            list.freeAllocation(alignment, false, ops);
                         }
-                    },
-                    .box, .recursive_box => {
-                        const payload = d.child.?;
-                        if (payload.size == 0) break;
-                        const alloc = value.word();
-                        if (utils.releaseDataPtr(alloc, .atomic, ops)) {
-                            if (payload.flags.contains_refcounted) {
-                                walker.stack.push(.{ .free_box = .{ .alloc = alloc, .alignment = payload.alignment } }, ops);
-                                walker.stack.push(.{ .value = value.boxPayload() }, ops);
-                            } else {
-                                utils.freeDataPtrC(alloc, payload.alignment, false, ops);
-                            }
+                    }
+                },
+                .box, .recursive_box => {
+                    const payload = d.child.?;
+                    if (payload.size == 0) break;
+                    const alloc = value.word();
+                    if (utils.releaseDataPtr(alloc, .atomic, ops)) {
+                        if (payload.flags.contains_refcounted) {
+                            stack.push(.{ .free_box = .{ .alloc = alloc, .alignment = payload.alignment } }, ops);
+                            stack.push(.{ .value = value.boxPayload() }, ops);
+                        } else {
+                            utils.freeDataPtrC(alloc, payload.alignment, false, ops);
                         }
-                    },
-                    .erased_callable => erased_callable.decref(value.word(), ops),
-                    .record, .tuple => {
-                        const fields = d.fields();
-                        const slots = d.refcountedFieldSlots();
-                        if (slots.len != 0) {
-                            // Release visits fields in forward physical order.
-                            var index = slots.len;
-                            while (index > 1) {
-                                index -= 1;
-                                walker.stack.push(.{ .value = value.field(&fields[slots[index]]) }, ops);
-                            }
-                            value = value.field(&fields[slots[0]]);
-                            continue;
+                    }
+                },
+                .erased_callable => erased_callable.decref(value.word(), ops),
+                .record, .tuple => {
+                    const fields = d.fields();
+                    const slots = d.refcountedFieldSlots();
+                    if (slots.len != 0) {
+                        // Release visits fields in forward physical order.
+                        var index = slots.len;
+                        while (index > 1) {
+                            index -= 1;
+                            stack.push(.{ .value = value.field(&fields[slots[index]]) }, ops);
                         }
-                    },
-                    .tag_union => {
-                        const variant = &d.variants()[d.readDiscriminant(value.ptr)];
-                        if (variant.payload.flags.contains_refcounted) {
-                            value = .at(variant.payload, value.ptr);
-                            continue;
-                        }
-                    },
-                    .nominal => {
-                        value = .at(d.child.?, value.ptr);
+                        value = value.field(&fields[slots[0]]);
                         continue;
-                    },
-                }
-                break;
+                    }
+                },
+                .tag_union => {
+                    const variant = &d.variants()[d.readDiscriminant(value.ptr)];
+                    if (variant.payload.flags.contains_refcounted) {
+                        value = .at(variant.payload, value.ptr);
+                        continue;
+                    }
+                },
+                .nominal => {
+                    value = .at(d.child.?, value.ptr);
+                    continue;
+                },
             }
-        },
-    };
+            break;
+        }
+    }
 }
 
 /// The shared `on_drop` of an erased callable whose capture record is
