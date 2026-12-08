@@ -15,3 +15,11 @@ const _: () = assert!(core::mem::size_of::<abi::ShapesFirstScopeResult>() == 1);
 const _: () = assert!(core::mem::size_of::<abi::ShapesSecondScopeResult>() == 1);
 const _: () = assert!(core::mem::size_of::<abi::ShapesNested>() == 1);
 const _: () = assert!(core::mem::size_of::<abi::ShapesTupleZero>() == 1);
+
+// Roc lays out I128, U128 and Dec 16-aligned on every target, including 32-bit
+// Arm, where Rust aligns i128 and u128 to 8.
+const _: () = assert!(core::mem::size_of::<abi::ShapesWideRetRecord>() == 64);
+const _: () = assert!(core::mem::align_of::<abi::ShapesWideRetRecord>() == 16);
+const _: () = assert!(core::mem::offset_of!(abi::ShapesWideRetRecord, wide) == 32);
+const _: () = assert!(core::mem::size_of::<abi::ShapesWideWrapperRetRecord>() == 32);
+const _: () = assert!(core::mem::align_of::<abi::ShapesWideWrapperRetRecord>() == 16);

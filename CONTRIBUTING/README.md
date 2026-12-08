@@ -94,6 +94,13 @@ rustup target add wasm32-unknown-unknown
 Without it, the glue cases fail with `error[E0463]: can't find crate for std`
 (`the wasm32-unknown-unknown target may not be installed`).
 
+On Linux, `run-check-glue-abi` also compiles generated Rust glue for 32-bit
+Arm, so add that target too:
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+```
+
 After each run, MiniCI writes a report directory:
 
 - `zig-out/minici/index.html` is a static dashboard you can open directly in a

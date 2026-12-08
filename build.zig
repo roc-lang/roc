@@ -3425,6 +3425,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "arm64_macos", .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }) },
             .{ .name = "x64_windows", .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .msvc }) },
             .{ .name = "arm64_windows", .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .msvc }) },
+            .{ .name = "arm32_linux", .target = b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()) },
             .{ .name = "wasm32", .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding, .abi = .none }) },
         };
         for (lock_targets) |lock_target| {
@@ -3488,13 +3489,16 @@ pub fn build(b: *std.Build) void {
         generate_foreign_lock.addFileArg(rust_glue_abi_dir.path(b, "roc_platform_abi.rs"));
         const rust_with_canonical_lock = generate_foreign_lock.addOutputFileArg("roc_platform_abi_lock.rs");
 
-        const c_lock_targets = [_]struct { name: []const u8, triple: []const u8, simd128: bool }{
+        // `mcpu` pins a target's CPU floor, so the lock does not depend on
+        // the C compiler's default CPU for the target (arm32's needs NEON).
+        const c_lock_targets = [_]struct { name: []const u8, triple: []const u8, simd128: bool, mcpu: ?[]const u8 = null }{
             .{ .name = "x64_linux", .triple = "x86_64-linux-musl", .simd128 = false },
             .{ .name = "arm64_linux", .triple = "aarch64-linux-musl", .simd128 = false },
             .{ .name = "x64_macos", .triple = "x86_64-macos", .simd128 = false },
             .{ .name = "arm64_macos", .triple = "aarch64-macos", .simd128 = false },
             .{ .name = "x64_windows", .triple = "x86_64-windows-msvc", .simd128 = false },
             .{ .name = "arm64_windows", .triple = "aarch64-windows-msvc", .simd128 = false },
+            .{ .name = "arm32_linux", .triple = "arm-linux-musleabihf", .simd128 = false, .mcpu = "generic+v7a+vfp3+neon" },
             .{ .name = "wasm32", .triple = "wasm32-freestanding", .simd128 = true },
         };
         for (c_lock_targets) |lock_target| {
@@ -3510,6 +3514,7 @@ pub fn build(b: *std.Build) void {
                 "-c",
             });
             if (lock_target.simd128) compile_c_lock.addArg("-msimd128");
+            if (lock_target.mcpu) |mcpu| compile_c_lock.addArg(b.fmt("-mcpu={s}", .{mcpu}));
             compile_c_lock.addArg("-I");
             compile_c_lock.addDirectoryArg(c_glue_abi_dir);
             compile_c_lock.addArg("-I");
@@ -3538,9 +3543,26 @@ pub fn build(b: *std.Build) void {
             .windows => if (native_arch == .x86_64) "x86_64-pc-windows-msvc" else if (native_arch == .aarch64) "aarch64-pc-windows-msvc" else null,
             .freebsd, .openbsd, .netbsd, .other => null,
         };
-        const rust_lock_targets = [_]?struct { name: []const u8, triple: []const u8, simd128: bool }{
-            if (native_rust_target) |triple| .{ .name = "native", .triple = triple, .simd128 = false } else null,
-            .{ .name = "wasm32", .triple = "wasm32-unknown-unknown", .simd128 = true },
+        // Stable Rust has no NEON vector types on 32-bit Arm, so RustGlue
+        // refuses a platform that exchanges vectors there. The arm32 lock uses
+        // the fx platform, which exchanges none (layout-probe does). It runs on
+        // Linux hosts, whose CI installs the target (setup-rust).
+        const run_rust_fx_glue = b.addRunArtifact(roc_exe);
+        run_rust_fx_glue.step.dependOn(build_roc_step);
+        run_rust_fx_glue.addArgs(&.{ "glue", "--no-cache" });
+        run_rust_fx_glue.addFileArg(glue_root.path(b, "src/glue/src/RustGlue.roc"));
+        const rust_fx_glue_dir = run_rust_fx_glue.addOutputDirectoryArg("glue-rust-fx");
+        run_rust_fx_glue.addFileArg(glue_root.path(b, "test/fx/platform/main.roc"));
+        const generate_fx_foreign_lock = b.addRunArtifact(foreign_abi_generator);
+        _ = generate_fx_foreign_lock.addOutputFileArg("canonical_host_abi.h");
+        generate_fx_foreign_lock.addFileArg(rust_fx_glue_dir.path(b, "roc_platform_abi.rs"));
+        const rust_fx_with_canonical_lock = generate_fx_foreign_lock.addOutputFileArg("roc_platform_abi_lock.rs");
+
+        const RustLockTarget = struct { name: []const u8, triple: []const u8, simd128: bool, lock: std.Build.LazyPath };
+        const rust_lock_targets = [_]?RustLockTarget{
+            if (native_rust_target) |triple| .{ .name = "native", .triple = triple, .simd128 = false, .lock = rust_with_canonical_lock } else null,
+            .{ .name = "wasm32", .triple = "wasm32-unknown-unknown", .simd128 = true, .lock = rust_with_canonical_lock },
+            if (roc_target.classifyOs(target.result.os.tag) == .linux) .{ .name = "arm32", .triple = "armv7-unknown-linux-musleabihf", .simd128 = false, .lock = rust_fx_with_canonical_lock } else null,
         };
         for (rust_lock_targets) |maybe_lock_target| {
             const lock_target = maybe_lock_target orelse continue;
@@ -3557,7 +3579,7 @@ pub fn build(b: *std.Build) void {
                 lock_target.triple,
             });
             if (lock_target.simd128) compile_rust_lock.addArgs(&.{ "-C", "target-feature=+simd128" });
-            compile_rust_lock.addFileArg(rust_with_canonical_lock);
+            compile_rust_lock.addFileArg(lock_target.lock);
             compile_rust_lock.addArg("-o");
             _ = compile_rust_lock.addOutputFileArg(b.fmt("rust-abi-lock-{s}.rmeta", .{lock_target.name}));
             run_check_glue_abi_step.dependOn(&compile_rust_lock.step);
