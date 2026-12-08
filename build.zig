@@ -185,6 +185,13 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
             .link_libc = false,
         }),
     });
+    // The C memory routines' implementations, built without builtin
+    // recognition so their loops are never turned back into calls to
+    // themselves.
+    const fast_mem = b.createModule(.{
+        .root_source_file = b.path("src/fast_mem.zig"),
+        .no_builtin = true,
+    });
     const Member = struct { name: []const u8, source: std.Build.LazyPath };
     for ([_]Member{
         .{ .name = "dll_startup", .source = b.path("src/default_platform/msvc_runtime/dll_startup.zig") },
@@ -204,6 +211,7 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
                 .strip = true,
                 .stack_check = false,
                 .link_libc = false,
+                .imports = &.{.{ .name = "fast_mem", .module = fast_mem }},
             }),
         });
         lib.root_module.addObject(obj);
