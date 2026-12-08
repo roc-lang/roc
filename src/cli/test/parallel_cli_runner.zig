@@ -18,6 +18,7 @@
 //!   --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
 //!   --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
 //!   --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
+//!   --glue-target <name> Glue runtime cases: native (native and wasm32, default) or arm32 (Linux, needs qemu-arm-static)
 //!   --verbose            Print PASS results and timing details
 
 const std = @import("std");
@@ -265,6 +266,14 @@ const GlueLanguage = enum(u8) {
 
 const GlueRunnerOptions = struct {
     execution_mode: GlueExecutionMode = .default,
+    /// `.arm32` replaces the native and wasm32 glue runtime cases with arm32
+    /// ones, which need `qemu-arm-static`.
+    runtime_targets: GlueRuntimeTargets = .native_and_wasm32,
+};
+
+const GlueRuntimeTargets = enum {
+    native_and_wasm32,
+    arm32,
 };
 
 const Stream = enum {
@@ -557,11 +566,15 @@ const PlatformCase = struct {
 const GlueRuntimeTarget = enum(u8) {
     native,
     wasm32,
+    /// Built for arm32musl, the app with the dev backend, and run under qemu
+    /// on the arm32 CPU floor.
+    arm32,
 
     fn displayName(self: GlueRuntimeTarget) []const u8 {
         return switch (self) {
             .native => "native",
             .wasm32 => "wasm32",
+            .arm32 => "arm32",
         };
     }
 };
@@ -621,7 +634,7 @@ const GlueRuntimeCase = struct {
 
 fn glueRuntimeHostFileName(language: GlueLanguage, target: GlueRuntimeTarget) []const u8 {
     return switch (target) {
-        .native => language.hostFileName(),
+        .native, .arm32 => language.hostFileName(),
         .wasm32 => switch (language) {
             .zig => "host_wasm.zig",
             .rust => "host_wasm.rs",
@@ -1260,6 +1273,7 @@ fn hostOnlySkipFor(spec: CliCase, host_only: bool) ?[]const u8 {
         .glue_runtime => |runtime| switch (runtime.target) {
             .native => null,
             .wasm32 => reason,
+            .arm32 => if (RocTarget.arm32musl.matchesHostOsAndArch()) null else reason,
         },
         .command => |command| if (explicitTargetArg(command.args)) |target|
             (if (target.matchesHostOsAndArch()) null else reason)
@@ -1460,6 +1474,34 @@ fn appendGlueRuntimeCases(
     filters: []const []const u8,
     glue_options: GlueRunnerOptions,
 ) CliRunnerError!void {
+    if (glue_options.runtime_targets == .arm32) {
+        for (glue_runtime_platforms) |platform| {
+            inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |language| {
+                const target: GlueRuntimeTarget = .arm32;
+                const name = try std.fmt.allocPrint(
+                    allocator,
+                    "glue runtime: {s} {s} [{s}, glue-opt={s}]",
+                    .{ language.displayName(), platform.name, target.displayName(), glue_options.execution_mode.cliName() },
+                );
+                const case = CliCase{
+                    .id = cases.items.len,
+                    .suite = .glue,
+                    .name = name,
+                    .body = .{ .glue_runtime = .{
+                        .language = language,
+                        .platform = platform,
+                        .target = target,
+                        .execution_mode = glue_options.execution_mode,
+                    } },
+                };
+                if (matchesFilters(case, filters)) {
+                    try cases.append(allocator, case);
+                }
+            }
+        }
+        return;
+    }
+
     for (glue_runtime_platforms) |platform| {
         // The broad glue contract corpus has checked-in musl inputs. The ABI
         // probe additionally owns native macOS and Windows targets so those
@@ -9311,11 +9353,13 @@ const NativeMuslTarget = struct {
     zig_target: []const u8,
     rust_target: []const u8,
     /// Whether the C glue host must bundle compiler_rt into `libhost.a`.
-    /// Only aarch64 needs it: its `long double` is IEEE-128, so musl's
-    /// `libc.a` references f128 soft-float libcalls (`__addtf3`, ...) that the
-    /// final `-nostdlib -static` link would otherwise leave undefined. x86_64
-    /// `long double` is 80-bit x87, so those libcalls never appear and the
-    /// host object links cleanly on its own. See `compileGlueRuntimeCHost`.
+    /// aarch64 needs it: its `long double` is IEEE-128, so musl's `libc.a`
+    /// references f128 soft-float libcalls (`__addtf3`, ...) that the final
+    /// `-nostdlib -static` link would otherwise leave undefined. So does
+    /// arm32 (`arm32_glue_target`), whose `libc.a` calls the `__aeabi_*`
+    /// division routines. x86_64 `long double` is 80-bit x87, so those
+    /// libcalls never appear and the host object links cleanly on its own.
+    /// See `compileGlueRuntimeCHost`.
     c_host_needs_compiler_rt: bool,
 };
 
@@ -9328,11 +9372,35 @@ const GlueNativeKind = enum {
 const GlueNativeTarget = struct {
     roc_target: []const u8,
     zig_target: []const u8,
+    /// The `-mcpu` for the Zig and C hosts, where the target has a CPU floor
+    /// that the hosts name instead of relying on Zig's default.
+    zig_cpu: ?[]const u8 = null,
     rust_target: []const u8,
     host_library: []const u8,
     output_name: []const u8,
     kind: GlueNativeKind,
     c_host_needs_compiler_rt: bool,
+};
+
+/// `-mcpu=` for a glue host compile: the target's floor where it names one,
+/// otherwise `baseline`, Zig's default for an explicit `-target`.
+fn glueHostCpuArg(allocator: Allocator, target: GlueNativeTarget) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(allocator, "-mcpu={s}", .{target.zig_cpu orelse "baseline"});
+}
+
+/// The arm32 glue runtime target. The hosts are built for the arm32 CPU floor
+/// (ARMv7-A, VFPv3-D32, NEON), the CPU Roc's arm32 code targets.
+const arm32_glue_target = GlueNativeTarget{
+    .roc_target = "arm32musl",
+    .zig_target = "arm-linux-musleabihf",
+    .zig_cpu = "generic+v7a+vfp3+neon",
+    .rust_target = "armv7-unknown-linux-musleabihf",
+    .host_library = "libhost.a",
+    .output_name = "glue-runtime-app",
+    .kind = .musl,
+    // ARMv7-A has no divide instruction, so musl's `libc.a` calls
+    // `__aeabi_uidiv` and its relatives.
+    .c_host_needs_compiler_rt = true,
 };
 
 fn nativeMuslTarget() ?NativeMuslTarget {
@@ -22411,7 +22479,19 @@ fn runGlueRuntimeCase(
             return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "glue runtime native contracts do not support this host target" };
         },
         .wasm32 => null,
+        .arm32 => arm32_glue_target,
     };
+
+    // Stable Rust has no NEON vector types on 32-bit Arm, so RustGlue stops
+    // with a compile error for a platform that exchanges vectors there.
+    if (runtime.target == .arm32 and runtime.language == .rust and std.mem.eql(u8, runtime.platform.name, "layout-probe")) {
+        return .{
+            .status = .skip,
+            .phase = .setup,
+            .duration_ns = timer.read(),
+            .message = "RustGlue does not declare SIMD vectors on 32-bit Arm: stable Rust has no NEON vector types there",
+        };
+    }
 
     // Zig 0.17 rejects `@Vector` fields in `extern struct`/`extern union`
     // (compiler commit 6d2c8349c5), so ZigGlue cannot declare the vector
@@ -22449,7 +22529,7 @@ fn runGlueRuntimeCase(
     }
 
     const roc_target_name = switch (runtime.target) {
-        .native => native_target.?.roc_target,
+        .native, .arm32 => native_target.?.roc_target,
         .wasm32 => "wasm32",
     };
     const host_file_name = glueRuntimeHostFileName(runtime.language, runtime.target);
@@ -22477,7 +22557,7 @@ fn runGlueRuntimeCase(
     const host_wasm_path = std.fs.path.join(allocator, &.{ target_dir, "host.wasm" }) catch |err|
         return addPreservedWorkDirMessage(allocator, customInfraFailure(allocator, &timer, "failed to allocate glue runtime host wasm path: {}", .{err}), env.dirs.work_dir);
     const output_name = switch (runtime.target) {
-        .native => native_target.?.output_name,
+        .native, .arm32 => native_target.?.output_name,
         .wasm32 => "glue-runtime-app.wasm",
     };
     const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, output_name }) catch |err|
@@ -22500,7 +22580,7 @@ fn runGlueRuntimeCase(
     copyGlueRuntimeFile(io, allocator, runtime.platform, host_file_name, platform_dir) catch |err|
         return addPreservedWorkDirMessage(allocator, customInfraFailure(allocator, &timer, "failed to copy glue runtime host file: {}", .{err}), env.dirs.work_dir);
     switch (runtime.target) {
-        .native => {
+        .native, .arm32 => {
             const target = native_target.?;
             if (target.kind == .musl) {
                 const musl_target = NativeMuslTarget{
@@ -22513,6 +22593,12 @@ fn runGlueRuntimeCase(
                     return addPreservedWorkDirMessage(allocator, customInfraFailure(allocator, &timer, "failed to copy glue runtime rcrt1.o: {}", .{err}), env.dirs.work_dir);
                 copyNativeMuslTargetFile(io, allocator, musl_target, "libc.a", target_dir) catch |err|
                     return addPreservedWorkDirMessage(allocator, customInfraFailure(allocator, &timer, "failed to copy glue runtime libc.a: {}", .{err}), env.dirs.work_dir);
+                // On arm32 Zig builds the C runtime, and part of it is in
+                // `libzigc.a` (see `src/build/zig_libc_runtime.zig`).
+                if (runtime.target == .arm32) {
+                    copyNativeMuslTargetFile(io, allocator, musl_target, "libzigc.a", target_dir) catch |err|
+                        return addPreservedWorkDirMessage(allocator, customInfraFailure(allocator, &timer, "failed to copy glue runtime libzigc.a: {}", .{err}), env.dirs.work_dir);
+                }
             }
             if (target.kind == .windows) {
                 // An MSVC link uses only the inputs the platform declares, so
@@ -22532,7 +22618,7 @@ fn runGlueRuntimeCase(
     }
 
     const compile_failure = switch (runtime.target) {
-        .native => blk: {
+        .native, .arm32 => blk: {
             const target = native_target.?;
             break :blk switch (runtime.language) {
                 .zig => compileGlueRuntimeZigHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_o_path, host_lib_path),
@@ -22550,8 +22636,13 @@ fn runGlueRuntimeCase(
         return addPreservedWorkDirMessage(allocator, failure, env.dirs.work_dir);
     }
 
+    // The dev backend is the only one that builds for arm32.
+    const build_args: []const []const u8 = switch (runtime.target) {
+        .native, .wasm32 => &.{ "build", "--no-cache", target_arg, output_arg },
+        .arm32 => &.{ "build", "--no-cache", "--opt=dev", target_arg, output_arg },
+    };
     if (runRocAndCheck(io, allocator, &env, &timer, timeout_ms, .{
-        .args = &.{ "build", "--no-cache", target_arg, output_arg },
+        .args = build_args,
         .roc_file = app_path,
         .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "unreachable" } },
     })) |failure| {
@@ -22568,8 +22659,12 @@ fn runGlueRuntimeCase(
     }
 
     switch (runtime.target) {
-        .native => {
-            if (runRawAndCheck(io, allocator, &env, &timer, timeout_ms, &.{output_path}, env.dirs.work_dir, .{
+        .native, .arm32 => {
+            const run_argv: []const []const u8 = if (runtime.target == .arm32)
+                &.{ "qemu-arm-static", "-cpu", "cortex-a9", output_path }
+            else
+                &.{output_path};
+            if (runRawAndCheck(io, allocator, &env, &timer, timeout_ms, run_argv, env.dirs.work_dir, .{
                 .args = &.{},
                 .contains = &.{.{ .stream = .stderr, .text = "PASS glue-runtime" }},
                 .not_contains = &.{
@@ -22650,12 +22745,15 @@ fn compileGlueRuntimeCHost(
 ) ?TestResult {
     const include_flag = std.fmt.allocPrint(allocator, "-I{s}", .{include_dir}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue runtime C include flag: {}", .{err});
+    const cpu_arg = glueHostCpuArg(allocator, target) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate glue host CPU argument: {}", .{err});
     const cc_command = std.mem.concat(allocator, []const u8, &.{
         &.{ "zig", "cc" },
         if (target.kind == .musl) &.{"-fPIC"} else &.{},
         &.{
             "-target",
             target.zig_target,
+            cpu_arg,
             "-O2",
             "-std=c11",
             "-Wall",
@@ -22680,7 +22778,8 @@ fn compileGlueRuntimeCHost(
     // `__extenddftf2`, `__netf2`, ... and the link fails. (On x86_64 `long
     // double` is 80-bit x87, so those f128 libcalls are never referenced.)
     //
-    // So the merge is needed only on aarch64. On x86_64 the host object links
+    // So the merge is needed on aarch64, and on arm32 for the `__aeabi_*`
+    // division routines musl's `libc.a` calls. On x86_64 the host object links
     // cleanly on its own, so we archive it directly—which also matters
     // because the merge itself is broken there: `zig cc -r` (and the LLD `-r`
     // it drives) aborts when fed the `-fcompiler-rt` object on x86_64, so
@@ -22697,7 +22796,7 @@ fn compileGlueRuntimeCHost(
         return null;
     }
 
-    // aarch64: merge a compiler_rt object into the host object so `libhost.a`
+    // aarch64 and arm32: merge a compiler_rt object into the host object so `libhost.a`
     // is self-contained, exactly like the Zig host. A separate archive member
     // would not suffice: `libhost.a` is linked before `libc.a` (and lazily for
     // symbol-ABI hosts), so its compiler_rt member would never be pulled to
@@ -22721,6 +22820,7 @@ fn compileGlueRuntimeCHost(
         "build-obj",
         "-target",
         target.zig_target,
+        cpu_arg,
         "-fPIC",
         "-fcompiler-rt",
         compiler_rt_root_path,
@@ -22734,6 +22834,7 @@ fn compileGlueRuntimeCHost(
         "cc",
         "-target",
         target.zig_target,
+        cpu_arg,
         "-r",
         host_o_path,
         compiler_rt_o_path,
@@ -22810,11 +22911,14 @@ fn compileGlueRuntimeZigHost(
         return customInfraFailure(allocator, timer, "failed to allocate glue host allocator argument: {}", .{err});
     const io_module_arg = std.fmt.allocPrint(allocator, "-Mshim_io={s}/src/shim_io.zig", .{project_root_path}) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue host IO argument: {}", .{err});
+    const cpu_arg = glueHostCpuArg(allocator, target) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate glue host CPU argument: {}", .{err});
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "zig",
         "build-obj",
         "-target",
         target.zig_target,
+        cpu_arg,
         "-fPIC",
         "-fcompiler-rt",
         "-lc",
@@ -26067,7 +26171,12 @@ fn printCapturedOutput(label: []const u8, capture: ?[]const u8) void {
 }
 
 fn printRepro(tc: CliCase) void {
-    std.debug.print("        Repro: zig build run-test-cli -- --suite {s} --filter \"{s}\"\n\n", .{ tc.suite.cliName(), tc.name });
+    // The arm32 glue runtime cases exist only under `--glue-target arm32`.
+    const glue_target_arg = switch (tc.body) {
+        .glue_runtime => |runtime| if (runtime.target == .arm32) " --glue-target arm32" else "",
+        .platform, .command, .custom, .snapshot_program => "",
+    };
+    std.debug.print("        Repro: zig build run-test-cli -- --suite {s}{s} --filter \"{s}\"\n\n", .{ tc.suite.cliName(), glue_target_arg, tc.name });
 }
 
 fn statsStatus(status: TestStatus) []const u8 {
@@ -26249,6 +26358,7 @@ fn printUsage() void {
         \\  --cross-opt <opt>    Build the cross target's cases at dev, size or speed (default: speed)
         \\  --glue-roc <path>    Roc binary to use for glue generation (default: <roc_binary>)
         \\  --glue-opt <opt>     Glue execution mode: default, dev, size, or speed
+        \\  --glue-target <name> Glue runtime cases: native (native and wasm32, default) or arm32 (Linux, needs qemu-arm-static)
         \\  --scratch-root=<dir> Absolute directory for every file the cases write (required)
         \\  --verbose            Show PASS results with timing
         \\
@@ -26433,6 +26543,26 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
                 std.debug.print("unknown glue opt: {s}\n", .{value});
                 return error.InvalidArgs;
             };
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--glue-target") or std.mem.startsWith(u8, arg, "--glue-target=")) {
+            const value = if (std.mem.startsWith(u8, arg, "--glue-target=")) arg["--glue-target=".len..] else value: {
+                i += 1;
+                if (i >= raw_args.len) {
+                    std.debug.print("missing value for --glue-target\n", .{});
+                    return error.InvalidArgs;
+                }
+                break :value raw_args[i];
+            };
+            glue_options.runtime_targets = if (std.mem.eql(u8, value, "native")) .native_and_wasm32 else if (std.mem.eql(u8, value, "arm32")) .arm32 else {
+                std.debug.print("--glue-target takes native or arm32, not {s}\n", .{value});
+                return error.InvalidArgs;
+            };
+            // The arm32 cases run under qemu's Linux user-mode emulation.
+            if (glue_options.runtime_targets == .arm32 and builtin.os.tag != .linux) {
+                std.debug.print("--glue-target arm32 needs a Linux host (it runs under qemu-arm-static)\n", .{});
+                return error.InvalidArgs;
+            }
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--glue-opt=")) {

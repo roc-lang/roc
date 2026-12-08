@@ -99,6 +99,10 @@ platform ""
 			inputs: ["rcrt1.o", "libhost.a", app, "libc.a"],
 			output: Exe,
 		},
+		arm32musl: {
+			inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a"],
+			output: Exe,
+		},
 		x64mac: {
 			inputs: ["libhost.a", app],
 			output: Exe,

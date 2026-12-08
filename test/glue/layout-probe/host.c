@@ -141,8 +141,19 @@ ProbeIntegerPair roc_probe_spill_integer_pair(
     return arg7;
 }
 
-__int128 roc_probe_align_i128(int64_t arg0, __int128 arg1) { (void)arg0; return arg1; }
-__int128 roc_probe_spill_i128(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, __int128 arg5) {
+/* RocI128 is a 128-bit integer where the compiler has one and two words
+ * otherwise (32-bit Arm). */
+static RocI128 make_i128(uint64_t hi, uint64_t lo) {
+#if defined(__SIZEOF_INT128__)
+    return (RocI128)(((unsigned __int128)hi << 64) | lo);
+#else
+    RocI128 value = { .lo = lo, .hi = (int64_t)hi };
+    return value;
+#endif
+}
+
+RocI128 roc_probe_align_i128(int64_t arg0, RocI128 arg1) { (void)arg0; return arg1; }
+RocI128 roc_probe_spill_i128(int64_t arg0, int64_t arg1, int64_t arg2, int64_t arg3, int64_t arg4, RocI128 arg5) {
     (void)arg0; (void)arg1; (void)arg2; (void)arg3; (void)arg4;
     return arg5;
 }
@@ -260,12 +271,14 @@ static void check_provided_abi(void) {
     ProbeIntegerPair pair_value_back = roc_provide_spill_integer_pair(1, 2, 3, 4, 5, 6, 7, pair_value);
     if (memcmp(&pair_value_back, &pair_value, sizeof(pair_value)) != 0) record_failure("provided spilled integer pair mismatch");
 
-    const __int128 wide_i128 = ((__int128)0x0011223344556677ULL << 64) | (__int128)0x8899aabbccddeeffULL;
-    if (roc_provide_align_i128(9, wide_i128) != wide_i128) record_failure("provided aligned i128 mismatch");
-    if (roc_provide_spill_i128(1, 2, 3, 4, 5, wide_i128) != wide_i128) record_failure("provided spilled i128 mismatch");
-    RocDec wide_dec = { .num = ((__int128)0x0123456789abcdefULL << 64) | (__int128)0xfedcba9876543210ULL };
+    const RocI128 wide_i128 = make_i128(0x0011223344556677ULL, 0x8899aabbccddeeffULL);
+    const RocI128 wide_i128_aligned = roc_provide_align_i128(9, wide_i128);
+    if (memcmp(&wide_i128_aligned, &wide_i128, sizeof(wide_i128)) != 0) record_failure("provided aligned i128 mismatch");
+    const RocI128 wide_i128_spilled = roc_provide_spill_i128(1, 2, 3, 4, 5, wide_i128);
+    if (memcmp(&wide_i128_spilled, &wide_i128, sizeof(wide_i128)) != 0) record_failure("provided spilled i128 mismatch");
+    RocDec wide_dec = { .num = make_i128(0x0123456789abcdefULL, 0xfedcba9876543210ULL) };
     RocDec wide_dec_back = roc_provide_spill_dec(1, 2, 3, 4, 5, wide_dec);
-    if (wide_dec_back.num != wide_dec.num) record_failure("provided spilled Dec mismatch");
+    if (memcmp(&wide_dec_back, &wide_dec, sizeof(wide_dec)) != 0) record_failure("provided spilled Dec mismatch");
     const uint64_t compact = roc_provide_compact_stack(1, 2, 3, 4, 5, 6, 7, 8, 0x12, 0x3456, 0x789abcde);
     if (compact != 0x12ULL + 0x3456ULL + 0x789abcdeULL) record_failure("provided compact stack mismatch");
 }
