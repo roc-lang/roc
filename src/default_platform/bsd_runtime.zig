@@ -1,7 +1,8 @@
 //! Freestanding FreeBSD and NetBSD runtime for the build-only default app platform.
 //!
-//! The runtime owns process startup and reaches the kernel directly, so default
-//! apps for these targets can be cross-linked without a BSD libc or sysroot.
+//! The runtime owns process startup, relocating the static PIE itself, and
+//! reaches the kernel directly, so default apps for these targets can be
+//! cross-linked without a BSD libc or sysroot.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,6 +13,7 @@ const RocList = @import("roc_str_view").RocList;
 const raw_pages = @import("raw_pages");
 const roc_args = @import("roc_args");
 const shim_symbols = @import("shim_symbols");
+const static_pie = @import("static_pie");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
@@ -99,7 +101,16 @@ comptime {
 /// into 1, matching the other default-platform runtimes.
 var inline_expect_failed: bool = false;
 
+fn bsdRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
+    @disableInstrumentation();
+    static_pie.relocate(argc, argv);
+}
+
 fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
+    @disableInstrumentation();
+    // No program interpreter applies the executable's relative relocations,
+    // so they must be applied before anything reads a stored pointer.
+    bsdRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
         writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");

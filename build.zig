@@ -7162,8 +7162,8 @@ fn addMainExe(
             default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_runtime_options = b.addOptions();
             default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
@@ -7240,8 +7240,8 @@ fn addMainExe(
             default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_executable_options = b.addOptions();
             default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);
