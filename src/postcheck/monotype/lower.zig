@@ -31360,17 +31360,18 @@ const BodyContext = struct {
             const roots = expansion.roots;
             const request_roots = expansion.request_roots;
             const parent = expansion.parent;
-            // A component of one request is complete before it relates back to
-            // that request. A parametric request's summary is therefore taken
-            // from its expansion alone, so relating back cannot fill its holes.
-            const single_request_component = replay_state.entries.items[replay_index].lowlink == replay_index and
-                replay_state.stack.items[replay_state.stack.items.len - 1] == replay_index;
+            // A component is complete when its root finishes, before the root
+            // relates back to its request: every other member has related back
+            // to a request made inside the component. A parametric root's
+            // summary is therefore taken from the component alone, so relating
+            // back cannot fill its holes.
+            const component_root = replay_state.entries.items[replay_index].lowlink == replay_index;
             const parametric_request = for (hole_classes) |hole_class| {
                 if (hole_class != .none) break true;
             } else false;
             var component_scratch = self.graph.acquireArena();
             defer self.graph.releaseArena(component_scratch);
-            const single_request_constraints: ?InterfaceConstraints = if (single_request_component and parametric_request)
+            const root_constraints: ?InterfaceConstraints = if (component_root and parametric_request)
                 try InterfaceConstraints.capture(self.graph, component_scratch.allocator(), roots)
             else
                 null;
@@ -31387,21 +31388,23 @@ const BodyContext = struct {
                     const entry = &replay_state.entries.items[index];
                     var scratch = self.graph.acquireArena();
                     defer self.graph.releaseArena(scratch);
-                    // Members of a larger component are captured after relating
-                    // back to each other's requests, so their interfaces hold the
-                    // settled types their holes stood for; only exact requests
-                    // may reuse them. A slot holding another member's hole cell
-                    // was settled by that member's request, which this
-                    // member's request identity does not record.
+                    // The other members are captured after relating back to
+                    // requests made inside the component, so their interfaces
+                    // hold the types their holes stood for there; only exact
+                    // requests may reuse them. A slot holding another member's
+                    // hole cell was settled by that member's request, which
+                    // this member's request identity does not record.
+                    const is_root = index == replay_index;
                     const parametric = for (entry.hole_classes) |hole_class| {
                         if (hole_class != .none) break true;
                     } else false;
-                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !single_request_component)) {
+                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !is_root)) {
                         entry.status = .ready;
-                        if (index == replay_index) break;
+                        if (is_root) break;
                         continue;
                     }
-                    const constraints = single_request_constraints orelse try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
+                    const constraints = (if (is_root) root_constraints else null) orelse
+                        try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
                     const entry_input: InterfaceConstraints.Identity = .{ .bytes = entry.request.bytes[0..entry.input_len], .leaves = entry.request.leaves };
                     const summary: InterfaceSummary = if (try constraints.identityEql(self.graph, entry_input))
                         .unchanged
@@ -31415,7 +31418,7 @@ const BodyContext = struct {
                         .request = entry.request,
                         .summary = summary,
                     });
-                    if (index == replay_index) break;
+                    if (is_root) break;
                 }
             }
         }
