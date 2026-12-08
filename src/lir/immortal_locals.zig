@@ -449,14 +449,17 @@ fn loopCarriedFixture(store: *LirStore, also_copies_unwritten: bool) Allocator.E
     const carried = try store.addLocal(.{ .layout_idx = .str });
     const alias = try store.addLocal(.{ .layout_idx = .str });
     const extra = try store.addLocal(.{ .layout_idx = .str });
-    const id: LIR.JoinPointId = @fromBackingInt(0);
+    var joins = Body.JoinParamIndex.init(std.testing.allocator);
+    defer joins.deinit();
+    const id = joins.freshJoinPoint();
     var back = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
     if (also_copies_unwritten) back = try store.addCFStmt(.{ .set_local = .{ .target = carried, .value = extra, .mode = .initialize_join_param, .next = back } }, .test_fixture);
     back = try store.addCFStmt(.{ .set_local = .{ .target = carried, .value = alias, .mode = .initialize_join_param, .next = back } }, .test_fixture);
     back = try store.addCFStmt(.{ .assign_ref = .{ .target = alias, .op = LIR.RefOp.local(carried), .next = back } }, .test_fixture);
     var enter = try store.addCFStmt(.{ .jump = .{ .target = id } }, .test_fixture);
     enter = try store.addCFStmt(.{ .set_local = .{ .target = carried, .value = static, .mode = .initialize_join_param, .next = enter } }, .test_fixture);
-    enter = try store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = @fromBackingInt(0) } }, .next = enter } }, .test_fixture);
+    // Only the literal's kind decides immortality, so its slot is never read.
+    enter = try store.addCFStmt(.{ .assign_literal = .{ .target = static, .value = .{ .static_data = .{ .id = undefined } }, .next = enter } }, .test_fixture);
     _ = try store.addCFStmt(.{ .join = .{ .id = id, .params = try store.addLocalSpan(&.{carried}), .body = back, .remainder = enter } }, .test_fixture);
     return .{ .static = static, .carried = carried, .alias = alias };
 }

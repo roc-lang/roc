@@ -16625,14 +16625,17 @@ test "issue 12858: readonly-object nodes a slot reaches are visible to LLVM when
         .{ .symbol_name = "roc__inner", .bytes = &(@as([16]u8, @splat(7))), .symbol_offset = 8, .alignment = 8 },
         .{ .symbol_name = "roc__callable", .bytes = &(@as([8]u8, @splat(0))), .alignment = 8, .relocations = &callable_edges },
     };
-    exports[0].value_id = @fromBackingInt(0);
+    // The slot is this program's only static value, and static values are
+    // exported densely in root order, so its id is its export position.
+    const slot_index: u32 = 0;
+    exports[slot_index].value_id = @fromBackingInt(slot_index);
     try codegen.setStaticDataExports(&exports);
     var builder = try codegen.createBuilder("static_data_nodes");
     defer builder.deinit();
     codegen.builder = &builder;
     defer codegen.builder = null;
 
-    _ = try codegen.staticDataGlobal(exports[0].value_id.?, 24);
+    _ = try codegen.staticDataGlobal(exports[slot_index].value_id.?, 24);
     var printed = std.Io.Writer.Allocating.init(allocator);
     defer printed.deinit();
     try builder.print(&printed.writer);
