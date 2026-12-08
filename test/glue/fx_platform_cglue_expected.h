@@ -181,11 +181,13 @@ static inline uint8_t* roc_erased_callable_capture_ptr(RocErasedCallable callabl
 
 // Reflected Roc Types
 
+typedef struct AnonStruct1bb74c73afb8adcb AnonStruct1bb74c73afb8adcb;
+typedef struct AnonStruct7d29e64da239cea8 AnonStruct7d29e64da239cea8;
 typedef struct Builder Builder;
 typedef struct HostTree HostTree;
 typedef struct Host Host;
 typedef struct Iter Iter;
-typedef struct TryType20 TryType20;
+typedef struct TryType28 TryType28;
 typedef struct Stream Stream;
 typedef struct Padded Padded;
 typedef struct PaddedMixed PaddedMixed;
@@ -194,6 +196,50 @@ typedef struct PaddedSpaced PaddedSpaced;
 typedef struct PaddedHeld PaddedHeld;
 typedef struct ProcHandlePollResult ProcHandlePollResult;
 typedef struct ProcHandleCloseResult ProcHandleCloseResult;
+
+#if UINTPTR_MAX == UINT64_MAX
+struct AnonStruct1bb74c73afb8adcb {
+    int32_t a;
+    int32_t b;
+    int32_t c;
+};
+ROC_STATIC_ASSERT(sizeof(AnonStruct1bb74c73afb8adcb) == 12, "AnonStruct1bb74c73afb8adcb size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(AnonStruct1bb74c73afb8adcb) == 4, "AnonStruct1bb74c73afb8adcb alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, a) == 0, "AnonStruct1bb74c73afb8adcb.a offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, b) == 4, "AnonStruct1bb74c73afb8adcb.b offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, c) == 8, "AnonStruct1bb74c73afb8adcb.c offset mismatch");
+#else
+struct AnonStruct1bb74c73afb8adcb {
+    int32_t a;
+    int32_t b;
+    int32_t c;
+};
+ROC_STATIC_ASSERT(sizeof(AnonStruct1bb74c73afb8adcb) == 12, "AnonStruct1bb74c73afb8adcb size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(AnonStruct1bb74c73afb8adcb) == 4, "AnonStruct1bb74c73afb8adcb alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, a) == 0, "AnonStruct1bb74c73afb8adcb.a offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, b) == 4, "AnonStruct1bb74c73afb8adcb.b offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct1bb74c73afb8adcb, c) == 8, "AnonStruct1bb74c73afb8adcb.c offset mismatch");
+#endif
+
+#if UINTPTR_MAX == UINT64_MAX
+struct AnonStruct7d29e64da239cea8 {
+    RocDec value;
+    bool aligned;
+};
+ROC_STATIC_ASSERT(sizeof(AnonStruct7d29e64da239cea8) == 32, "AnonStruct7d29e64da239cea8 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(AnonStruct7d29e64da239cea8) == 16, "AnonStruct7d29e64da239cea8 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct7d29e64da239cea8, value) == 0, "AnonStruct7d29e64da239cea8.value offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct7d29e64da239cea8, aligned) == 16, "AnonStruct7d29e64da239cea8.aligned offset mismatch");
+#else
+struct AnonStruct7d29e64da239cea8 {
+    RocDec value;
+    bool aligned;
+};
+ROC_STATIC_ASSERT(sizeof(AnonStruct7d29e64da239cea8) == 32, "AnonStruct7d29e64da239cea8 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(AnonStruct7d29e64da239cea8) == 16, "AnonStruct7d29e64da239cea8 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct7d29e64da239cea8, value) == 0, "AnonStruct7d29e64da239cea8.value offset mismatch");
+ROC_STATIC_ASSERT(offsetof(AnonStruct7d29e64da239cea8, aligned) == 16, "AnonStruct7d29e64da239cea8.aligned offset mismatch");
+#endif
 
 #if UINTPTR_MAX == UINT64_MAX
 struct Builder {
@@ -319,41 +365,41 @@ ROC_STATIC_ASSERT(ROC_ALIGNOF(Host) == 4, "Host alignment mismatch");
 ROC_STATIC_ASSERT(offsetof(Host, name) == 0, "Host.name offset mismatch");
 #endif
 
-typedef uint8_t TryType20Tag;
+typedef uint8_t TryType28Tag;
 enum {
-    TryType20Tag_Err = 0,
-    TryType20Tag_Ok = 1
+    TryType28Tag_Err = 0,
+    TryType28Tag_Ok = 1
 };
 typedef union {
     uint8_t err;
     uint64_t ok;
-} TryType20TagPayloadStorage;
+} TryType28TagPayloadStorage;
 #if UINTPTR_MAX == UINT64_MAX
-struct TryType20 {
-    TryType20TagPayloadStorage payload;
-    TryType20Tag tag;
+struct TryType28 {
+    TryType28TagPayloadStorage payload;
+    TryType28Tag tag;
 };
-ROC_STATIC_ASSERT(sizeof(TryType20) == 16, "TryType20 size mismatch");
-ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType20) == 8, "TryType20 alignment mismatch");
-ROC_STATIC_ASSERT(offsetof(TryType20, tag) == 8, "TryType20.tag offset mismatch");
+ROC_STATIC_ASSERT(sizeof(TryType28) == 16, "TryType28 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType28) == 8, "TryType28 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(TryType28, tag) == 8, "TryType28.tag offset mismatch");
 #else
-struct TryType20 {
+struct TryType28 {
     ROC_ALIGNAS(8) uint8_t payload[8];
-    TryType20Tag tag;
+    TryType28Tag tag;
 };
-ROC_STATIC_ASSERT(sizeof(TryType20) == 16, "TryType20 size mismatch");
-ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType20) == 8, "TryType20 alignment mismatch");
-ROC_STATIC_ASSERT(offsetof(TryType20, tag) == 8, "TryType20.tag offset mismatch");
+ROC_STATIC_ASSERT(sizeof(TryType28) == 16, "TryType28 size mismatch");
+ROC_STATIC_ASSERT(ROC_ALIGNOF(TryType28) == 8, "TryType28 alignment mismatch");
+ROC_STATIC_ASSERT(offsetof(TryType28, tag) == 8, "TryType28.tag offset mismatch");
 #endif
-static inline TryType20 TryType20_make_err(void) {
-    TryType20 out = {0};
-    out.tag = TryType20Tag_Err;
+static inline TryType28 TryType28_make_err(void) {
+    TryType28 out = {0};
+    out.tag = TryType28Tag_Err;
     return out;
 }
 
-static inline TryType20 TryType20_make_ok(uint64_t payload) {
-    TryType20 out = {0};
-    out.tag = TryType20Tag_Ok;
+static inline TryType28 TryType28_make_ok(uint64_t payload) {
+    TryType28 out = {0};
+    out.tag = TryType28Tag_Ok;
 #if UINTPTR_MAX == UINT64_MAX
     out.payload.ok = payload;
 #else
@@ -362,7 +408,7 @@ static inline TryType20 TryType20_make_ok(uint64_t payload) {
     return out;
 }
 
-static inline uint64_t TryType20_payload_ok(const TryType20* value) {
+static inline uint64_t TryType28_payload_ok(const TryType28* value) {
 #if UINTPTR_MAX == UINT64_MAX
     return value->payload.ok;
 #else
@@ -374,7 +420,7 @@ static inline uint64_t TryType20_payload_ok(const TryType20* value) {
 
 #if UINTPTR_MAX == UINT64_MAX
 struct Iter {
-    TryType20 len_if_known;
+    TryType28 len_if_known;
     RocErasedCallable step;
 };
 ROC_STATIC_ASSERT(sizeof(Iter) == 24, "Iter size mismatch");
@@ -383,7 +429,7 @@ ROC_STATIC_ASSERT(offsetof(Iter, len_if_known) == 0, "Iter.len_if_known offset m
 ROC_STATIC_ASSERT(offsetof(Iter, step) == 16, "Iter.step offset mismatch");
 #else
 struct Iter {
-    TryType20 len_if_known;
+    TryType28 len_if_known;
     RocErasedCallable step;
 };
 ROC_STATIC_ASSERT(sizeof(Iter) == 24, "Iter size mismatch");
@@ -394,7 +440,7 @@ ROC_STATIC_ASSERT(offsetof(Iter, step) == 16, "Iter.step offset mismatch");
 
 #if UINTPTR_MAX == UINT64_MAX
 struct Stream {
-    TryType20 len_if_known;
+    TryType28 len_if_known;
     RocErasedCallable step_bang;
 };
 ROC_STATIC_ASSERT(sizeof(Stream) == 24, "Stream size mismatch");
@@ -403,7 +449,7 @@ ROC_STATIC_ASSERT(offsetof(Stream, len_if_known) == 0, "Stream.len_if_known offs
 ROC_STATIC_ASSERT(offsetof(Stream, step_bang) == 16, "Stream.step_bang offset mismatch");
 #else
 struct Stream {
-    TryType20 len_if_known;
+    TryType28 len_if_known;
     RocErasedCallable step_bang;
 };
 ROC_STATIC_ASSERT(sizeof(Stream) == 24, "Stream size mismatch");
@@ -644,12 +690,15 @@ static inline RocStr ProcHandleCloseResult_payload_err(const ProcHandleCloseResu
 
 // Platform Type Aliases
 
+typedef AnonStruct1bb74c73afb8adcb AbiTripleFrom;
+typedef AnonStruct1bb74c73afb8adcb AbiTwoI32TripleArg2;
+typedef AnonStruct7d29e64da239cea8 AbiWideSlot;
 typedef HostTree* HostTreeNode;
 typedef ProcHandlePollResult ProcHandleReadExactlyResult;
 typedef Iter* HostReleaseBoxedIterArg0;
-typedef TryType20 IterLenIfKnownResult;
+typedef TryType28 IterLenIfKnownResult;
 typedef Stream* HostReleaseBoxedStreamArg0;
-typedef TryType20 StreamLenIfKnownResult;
+typedef TryType28 StreamLenIfKnownResult;
 
 // Hosted Function Infrastructure
 
@@ -660,45 +709,151 @@ typedef void (*HostedFn)(void);
 
 // Hosted Function Count
 
-#define HOSTED_FUNCTION_COUNT 33
+#define HOSTED_FUNCTION_COUNT 42
 
 
-#define HOSTED_IDX_BUILDER_PRINT_VALUE 0
-#define HOSTED_IDX_HOST_BOXED_ADD 1
-#define HOSTED_IDX_HOST_BOXED_DROP_REPORT 2
-#define HOSTED_IDX_HOST_BOXED_NESTED_RECORD 3
-#define HOSTED_IDX_HOST_BOXED_RECURSIVE_TREE 4
-#define HOSTED_IDX_HOST_BOXED_WITH_BOXED_CAPTURE 5
-#define HOSTED_IDX_HOST_CALL_BOXED 6
-#define HOSTED_IDX_HOST_CALL_BOXED_TRANSITION 7
-#define HOSTED_IDX_HOST_GET_GREETING 8
-#define HOSTED_IDX_HOST_RELEASE_STORED_BOXED 9
-#define HOSTED_IDX_HOST_RESET_BOXED_DROP_REPORT 10
-#define HOSTED_IDX_HOST_ROUNDTRIP_BOXED 11
-#define HOSTED_IDX_HOST_BOXED_TRANSITION 12
-#define HOSTED_IDX_HOST_STORE_BOXED 13
-#define HOSTED_IDX_HOST_STORE_SEED 14
-#define HOSTED_IDX_HOST_TAKE_SEED 15
-#define HOSTED_IDX_HOST_STORED_BOXED_CALL 16
-#define HOSTED_IDX_HOST_SUM_STR_BYTES 17
-#define HOSTED_IDX_PROC_HANDLE_NEW 18
-#define HOSTED_IDX_PROC_HANDLE_POLL 19
-#define HOSTED_IDX_PROC_HANDLE_CLOSE 20
-#define HOSTED_IDX_PROC_HANDLE_READ_EXACTLY 21
-#define HOSTED_IDX_PADDED_CHECK 22
-#define HOSTED_IDX_PADDED_CHECK_HELD 23
-#define HOSTED_IDX_PADDED_CHECK_MIXED 24
-#define HOSTED_IDX_PADDED_CHECK_SLOT 25
-#define HOSTED_IDX_PADDED_CHECK_SPACED 26
-#define HOSTED_IDX_STDERR_LINE 27
-#define HOSTED_IDX_STDIN_LINE 28
-#define HOSTED_IDX_STDOUT_LINE 29
-#define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 30
-#define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 31
-#define HOSTED_IDX_HOST_UNWIND_CHECK 32
+#define HOSTED_IDX_ABI_F64_BITS 0
+#define HOSTED_IDX_ABI_F64_F32_F64 1
+#define HOSTED_IDX_ABI_F64_FROM_BITS 2
+#define HOSTED_IDX_ABI_I32_I64 3
+#define HOSTED_IDX_ABI_NINE_F64 4
+#define HOSTED_IDX_ABI_THREE_I32_I64 5
+#define HOSTED_IDX_ABI_TRIPLE_FROM 6
+#define HOSTED_IDX_ABI_TWO_I32_TRIPLE 7
+#define HOSTED_IDX_ABI_WIDE_SLOT 8
+#define HOSTED_IDX_BUILDER_PRINT_VALUE 9
+#define HOSTED_IDX_HOST_BOXED_ADD 10
+#define HOSTED_IDX_HOST_BOXED_DROP_REPORT 11
+#define HOSTED_IDX_HOST_BOXED_NESTED_RECORD 12
+#define HOSTED_IDX_HOST_BOXED_RECURSIVE_TREE 13
+#define HOSTED_IDX_HOST_BOXED_WITH_BOXED_CAPTURE 14
+#define HOSTED_IDX_HOST_CALL_BOXED 15
+#define HOSTED_IDX_HOST_CALL_BOXED_TRANSITION 16
+#define HOSTED_IDX_HOST_GET_GREETING 17
+#define HOSTED_IDX_HOST_RELEASE_STORED_BOXED 18
+#define HOSTED_IDX_HOST_RESET_BOXED_DROP_REPORT 19
+#define HOSTED_IDX_HOST_ROUNDTRIP_BOXED 20
+#define HOSTED_IDX_HOST_BOXED_TRANSITION 21
+#define HOSTED_IDX_HOST_STORE_BOXED 22
+#define HOSTED_IDX_HOST_STORE_SEED 23
+#define HOSTED_IDX_HOST_TAKE_SEED 24
+#define HOSTED_IDX_HOST_STORED_BOXED_CALL 25
+#define HOSTED_IDX_HOST_SUM_STR_BYTES 26
+#define HOSTED_IDX_PROC_HANDLE_NEW 27
+#define HOSTED_IDX_PROC_HANDLE_POLL 28
+#define HOSTED_IDX_PROC_HANDLE_CLOSE 29
+#define HOSTED_IDX_PROC_HANDLE_READ_EXACTLY 30
+#define HOSTED_IDX_PADDED_CHECK 31
+#define HOSTED_IDX_PADDED_CHECK_HELD 32
+#define HOSTED_IDX_PADDED_CHECK_MIXED 33
+#define HOSTED_IDX_PADDED_CHECK_SLOT 34
+#define HOSTED_IDX_PADDED_CHECK_SPACED 35
+#define HOSTED_IDX_STDERR_LINE 36
+#define HOSTED_IDX_STDIN_LINE 37
+#define HOSTED_IDX_STDOUT_LINE 38
+#define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 39
+#define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 40
+#define HOSTED_IDX_HOST_UNWIND_CHECK 41
 
 // Argument Structures
 
+
+/**
+ * Arguments for Abi.f64_bits!
+ * Roc signature: F64 => I64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    double arg0;
+} AbiF64BitsArgs;
+
+/**
+ * Arguments for Abi.f64_f32_f64!
+ * Roc signature: F64, F32, F64 => F64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    double arg0;
+    float arg1;
+    double arg2;
+} AbiF64F32F64Args;
+
+/**
+ * Arguments for Abi.f64_from_bits!
+ * Roc signature: I64 => F64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int64_t arg0;
+} AbiF64FromBitsArgs;
+
+/**
+ * Arguments for Abi.i32_i64!
+ * Roc signature: I32, I64 => I64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int32_t arg0;
+    int64_t arg1;
+} AbiI32I64Args;
+
+/**
+ * Arguments for Abi.nine_f64!
+ * Roc signature: F64, F64, F64, F64, F64, F64, F64, F64, F64 => F64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    double arg0;
+    double arg1;
+    double arg2;
+    double arg3;
+    double arg4;
+    double arg5;
+    double arg6;
+    double arg7;
+    double arg8;
+} AbiNineF64Args;
+
+/**
+ * Arguments for Abi.three_i32_i64!
+ * Roc signature: I32, I32, I32, I64 => I64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int32_t arg0;
+    int32_t arg1;
+    int32_t arg2;
+    int64_t arg3;
+} AbiThreeI32I64Args;
+
+/**
+ * Arguments for Abi.triple_from!
+ * Roc signature: I32 => { a : I32, b : I32, c : I32 }
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int32_t arg0;
+} AbiTripleFromArgs;
+
+/**
+ * Arguments for Abi.two_i32_triple!
+ * Roc signature: I32, I32, { a : I32, b : I32, c : I32 } => I64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int32_t arg0;
+    int32_t arg1;
+    AnonStruct1bb74c73afb8adcb arg2;
+} AbiTwoI32TripleArgs;
+
+/**
+ * Arguments for Abi.wide_slot!
+ * Roc signature: I32 => { aligned : Bool, value : Dec }
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    int32_t arg0;
+} AbiWideSlotArgs;
 
 /**
  * Arguments for Builder.print_value!
@@ -1061,6 +1216,33 @@ void roc_crashed(const uint8_t* bytes, size_t len);
 
 // Hosted Symbols
 
+/* Abi.f64_bits!: F64 => I64 */
+extern int64_t roc_abi_f64_bits(double arg0);
+
+/* Abi.f64_f32_f64!: F64, F32, F64 => F64 */
+extern double roc_abi_f64_f32_f64(double arg0, float arg1, double arg2);
+
+/* Abi.f64_from_bits!: I64 => F64 */
+extern double roc_abi_f64_from_bits(int64_t arg0);
+
+/* Abi.i32_i64!: I32, I64 => I64 */
+extern int64_t roc_abi_i32_i64(int32_t arg0, int64_t arg1);
+
+/* Abi.nine_f64!: F64, F64, F64, F64, F64, F64, F64, F64, F64 => F64 */
+extern double roc_abi_nine_f64(double arg0, double arg1, double arg2, double arg3, double arg4, double arg5, double arg6, double arg7, double arg8);
+
+/* Abi.three_i32_i64!: I32, I32, I32, I64 => I64 */
+extern int64_t roc_abi_three_i32_i64(int32_t arg0, int32_t arg1, int32_t arg2, int64_t arg3);
+
+/* Abi.triple_from!: I32 => { a : I32, b : I32, c : I32 } */
+extern AnonStruct1bb74c73afb8adcb roc_abi_triple_from(int32_t arg0);
+
+/* Abi.two_i32_triple!: I32, I32, { a : I32, b : I32, c : I32 } => I64 */
+extern int64_t roc_abi_two_i32_triple(int32_t arg0, int32_t arg1, AnonStruct1bb74c73afb8adcb arg2);
+
+/* Abi.wide_slot!: I32 => { aligned : Bool, value : Dec } */
+extern AnonStruct7d29e64da239cea8 roc_abi_wide_slot(int32_t arg0);
+
 /* Builder.print_value!: Builder => {} */
 extern void roc_builder_print_value(Builder arg0);
 
@@ -1174,39 +1356,48 @@ extern void roc_main(void);
  * Store each implementation cast to HostedFn.
  */
 typedef struct {
-    HostedFn builder_print_value_bang;  /* index 0, C name: builder_print_value */
-    HostedFn host_boxed_add_bang;  /* index 1, C name: host_boxed_add */
-    HostedFn host_boxed_drop_report_bang;  /* index 2, C name: host_boxed_drop_report */
-    HostedFn host_boxed_nested_record_bang;  /* index 3, C name: host_boxed_nested_record */
-    HostedFn host_boxed_recursive_tree_bang;  /* index 4, C name: host_boxed_recursive_tree */
-    HostedFn host_boxed_with_boxed_capture_bang;  /* index 5, C name: host_boxed_with_boxed_capture */
-    HostedFn host_call_boxed_bang;  /* index 6, C name: host_call_boxed */
-    HostedFn host_call_boxed_transition_bang;  /* index 7, C name: host_call_boxed_transition */
-    HostedFn host_get_greeting_bang;  /* index 8, C name: host_get_greeting */
-    HostedFn host_release_stored_boxed_bang;  /* index 9, C name: host_release_stored_boxed */
-    HostedFn host_reset_boxed_drop_report_bang;  /* index 10, C name: host_reset_boxed_drop_report */
-    HostedFn host_roundtrip_boxed_bang;  /* index 11, C name: host_roundtrip_boxed */
-    HostedFn host_boxed_transition_bang;  /* index 12, C name: host_boxed_transition */
-    HostedFn host_store_boxed_bang;  /* index 13, C name: host_store_boxed */
-    HostedFn host_store_seed_bang;  /* index 14, C name: host_store_seed */
-    HostedFn host_take_seed_bang;  /* index 15, C name: host_take_seed */
-    HostedFn host_stored_boxed_call_bang;  /* index 16, C name: host_stored_boxed_call */
-    HostedFn host_sum_str_bytes_bang;  /* index 17, C name: host_sum_str_bytes */
-    HostedFn proc_handle_new_bang;  /* index 18, C name: proc_handle_new */
-    HostedFn proc_handle_poll_bang;  /* index 19, C name: proc_handle_poll */
-    HostedFn proc_handle_close_bang;  /* index 20, C name: proc_handle_close */
-    HostedFn proc_handle_read_exactly_bang;  /* index 21, C name: proc_handle_read_exactly */
-    HostedFn padded_check_bang;  /* index 22, C name: padded_check */
-    HostedFn padded_check_held_bang;  /* index 23, C name: padded_check_held */
-    HostedFn padded_check_mixed_bang;  /* index 24, C name: padded_check_mixed */
-    HostedFn padded_check_slot_bang;  /* index 25, C name: padded_check_slot */
-    HostedFn padded_check_spaced_bang;  /* index 26, C name: padded_check_spaced */
-    HostedFn stderr_line_bang;  /* index 27, C name: stderr_line */
-    HostedFn stdin_line_bang;  /* index 28, C name: stdin_line */
-    HostedFn stdout_line_bang;  /* index 29, C name: stdout_line */
-    HostedFn host_release_boxed_iter_bang;  /* index 30, C name: host_release_boxed_iter */
-    HostedFn host_release_boxed_stream_bang;  /* index 31, C name: host_release_boxed_stream */
-    HostedFn host_unwind_check_bang;  /* index 32, C name: host_unwind_check */
+    HostedFn abi_f64_bits_bang;  /* index 0, C name: abi_f64_bits */
+    HostedFn abi_f64_f32_f64_bang;  /* index 1, C name: abi_f64_f32_f64 */
+    HostedFn abi_f64_from_bits_bang;  /* index 2, C name: abi_f64_from_bits */
+    HostedFn abi_i32_i64_bang;  /* index 3, C name: abi_i32_i64 */
+    HostedFn abi_nine_f64_bang;  /* index 4, C name: abi_nine_f64 */
+    HostedFn abi_three_i32_i64_bang;  /* index 5, C name: abi_three_i32_i64 */
+    HostedFn abi_triple_from_bang;  /* index 6, C name: abi_triple_from */
+    HostedFn abi_two_i32_triple_bang;  /* index 7, C name: abi_two_i32_triple */
+    HostedFn abi_wide_slot_bang;  /* index 8, C name: abi_wide_slot */
+    HostedFn builder_print_value_bang;  /* index 9, C name: builder_print_value */
+    HostedFn host_boxed_add_bang;  /* index 10, C name: host_boxed_add */
+    HostedFn host_boxed_drop_report_bang;  /* index 11, C name: host_boxed_drop_report */
+    HostedFn host_boxed_nested_record_bang;  /* index 12, C name: host_boxed_nested_record */
+    HostedFn host_boxed_recursive_tree_bang;  /* index 13, C name: host_boxed_recursive_tree */
+    HostedFn host_boxed_with_boxed_capture_bang;  /* index 14, C name: host_boxed_with_boxed_capture */
+    HostedFn host_call_boxed_bang;  /* index 15, C name: host_call_boxed */
+    HostedFn host_call_boxed_transition_bang;  /* index 16, C name: host_call_boxed_transition */
+    HostedFn host_get_greeting_bang;  /* index 17, C name: host_get_greeting */
+    HostedFn host_release_stored_boxed_bang;  /* index 18, C name: host_release_stored_boxed */
+    HostedFn host_reset_boxed_drop_report_bang;  /* index 19, C name: host_reset_boxed_drop_report */
+    HostedFn host_roundtrip_boxed_bang;  /* index 20, C name: host_roundtrip_boxed */
+    HostedFn host_boxed_transition_bang;  /* index 21, C name: host_boxed_transition */
+    HostedFn host_store_boxed_bang;  /* index 22, C name: host_store_boxed */
+    HostedFn host_store_seed_bang;  /* index 23, C name: host_store_seed */
+    HostedFn host_take_seed_bang;  /* index 24, C name: host_take_seed */
+    HostedFn host_stored_boxed_call_bang;  /* index 25, C name: host_stored_boxed_call */
+    HostedFn host_sum_str_bytes_bang;  /* index 26, C name: host_sum_str_bytes */
+    HostedFn proc_handle_new_bang;  /* index 27, C name: proc_handle_new */
+    HostedFn proc_handle_poll_bang;  /* index 28, C name: proc_handle_poll */
+    HostedFn proc_handle_close_bang;  /* index 29, C name: proc_handle_close */
+    HostedFn proc_handle_read_exactly_bang;  /* index 30, C name: proc_handle_read_exactly */
+    HostedFn padded_check_bang;  /* index 31, C name: padded_check */
+    HostedFn padded_check_held_bang;  /* index 32, C name: padded_check_held */
+    HostedFn padded_check_mixed_bang;  /* index 33, C name: padded_check_mixed */
+    HostedFn padded_check_slot_bang;  /* index 34, C name: padded_check_slot */
+    HostedFn padded_check_spaced_bang;  /* index 35, C name: padded_check_spaced */
+    HostedFn stderr_line_bang;  /* index 36, C name: stderr_line */
+    HostedFn stdin_line_bang;  /* index 37, C name: stdin_line */
+    HostedFn stdout_line_bang;  /* index 38, C name: stdout_line */
+    HostedFn host_release_boxed_iter_bang;  /* index 39, C name: host_release_boxed_iter */
+    HostedFn host_release_boxed_stream_bang;  /* index 40, C name: host_release_boxed_stream */
+    HostedFn host_unwind_check_bang;  /* index 41, C name: host_unwind_check */
 } HostedFunctions;
 
 
