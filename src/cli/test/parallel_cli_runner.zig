@@ -25312,8 +25312,8 @@ fn customGlueZigBoxPayloadAlignment(io: std.Io, allocator: Allocator, env: *cons
         return customFailure(allocator, timer, "failed to read generated Zig file: {}", .{err});
 
     for ([_][]const u8{
-        "decrefBoxWith(@ptrCast(payload._0), @alignOf(i64), false, null, roc_host);",
-        "decrefBoxWith(@ptrCast(payload._1), @alignOf(i64), false, null, roc_host);",
+        "decrefBoxWith(@ptrCast(payload._0), rocAlignOf(i64), false, null, roc_host);",
+        "decrefBoxWith(@ptrCast(payload._1), rocAlignOf(i64), false, null, roc_host);",
     }) |needle| {
         if (std.mem.find(u8, generated, needle) == null) {
             return customFailure(allocator, timer, "generated Zig file missing payload-aligned box decref {s}", .{needle});

@@ -248,6 +248,7 @@ runtime_value_names_zig = [
 	"required_space",
 	"result",
 	"retainListAllocation",
+	"rocAlignOf",
 	"rocErasedCallableAllocate",
 	"rocErasedCallableCapturePtr",
 	"rocErasedCallablePayloadPtr",
@@ -752,6 +753,22 @@ type_id_to_zig = |type_table, duplicate_names, preferred_names, type_id| {
 	type_repr_to_zig(type_table, duplicate_names, preferred_names, type_id, type_table.get(type_id))
 }
 
+## Roc lays out I128 and U128 16-aligned on every target. Zig aligns them to 8
+## on 32-bit Arm, so their fields state the alignment. A single-variant union
+## renders as its payload (`resolve_tag_union_type`), so it is looked through.
+zig_field_align : TypeTable, U64 -> Str
+zig_field_align = |type_table, type_id|
+	match type_table.get(type_id) {
+		RocI128 => " align(16)"
+		RocU128 => " align(16)"
+		RocTagUnion(tu) =>
+			match type_table.single_variant_payload(type_id, tu) {
+				SinglePayload(payload_id) => zig_field_align(type_table, payload_id)
+				_ => ""
+			}
+		_ => ""
+	}
+
 ## Render one `extern struct` field declaration for a record field. Unnamed
 ## nominal-record padding fields become fixed-size byte arrays (`[size]u8`);
 ## named fields use their resolved Zig type.
@@ -761,7 +778,7 @@ zig_record_field_decl = |type_table, duplicate_names, preferred_names, field, wi
 	zig_type = if field.is_padding {
 		"[${U64.to_str(AbiFieldLayout.size(field, width))}]u8"
 	} else {
-		type_id_to_zig(type_table, duplicate_names, preferred_names, field.type_id)
+		"${type_id_to_zig(type_table, duplicate_names, preferred_names, field.type_id)}${zig_field_align(type_table, field.type_id)}"
 	}
 	"    ${field_name}: ${zig_type},\n"
 }
@@ -990,8 +1007,8 @@ generate_roc_list_generic =
 	\\        const Self = @This();
 	\\        const ptr_width = @sizeOf(usize);
 	\\        const required_space: usize = if (elements_refcounted) (2 * ptr_width) else ptr_width;
-	\\        const header_bytes = @max(required_space, @alignOf(T));
-	\\        const alloc_align = @max(ptr_width, @alignOf(T));
+	\\        const header_bytes = @max(required_space, rocAlignOf(T));
+	\\        const alloc_align = @max(ptr_width, rocAlignOf(T));
 	\\
 	\\        /// Return the list elements as a `[]const T` slice.
 	\\        pub fn items(self: Self) []const T {
@@ -1286,7 +1303,7 @@ generate_zig_release_support =
 	\\        }
 	\\
 	\\        pub fn release(value: ValueType, roc_host: *RocHost) void {
-	\\            decrefBoxWith(@ptrCast(value), @alignOf(PayloadType), true, &releasePayload, roc_host);
+	\\            decrefBoxWith(@ptrCast(value), rocAlignOf(PayloadType), true, &releasePayload, roc_host);
 	\\        }
 	\\    };
 	\\}
@@ -1294,7 +1311,7 @@ generate_zig_release_support =
 	\\pub fn RocBoxSpineRelease(comptime ValueType: type, comptime PayloadType: type) type {
 	\\    return struct {
 	\\        pub fn release(value: ValueType, roc_host: *RocHost) void {
-	\\            decrefBoxWith(@ptrCast(value), @alignOf(PayloadType), false, null, roc_host);
+	\\            decrefBoxWith(@ptrCast(value), rocAlignOf(PayloadType), false, null, roc_host);
 	\\        }
 	\\    };
 	\\}
@@ -1606,13 +1623,14 @@ generate_single_tag_union = |type_table, duplicate_names, preferred_names, type_
 				# No-payload variant: use [0]u8 (Zig extern unions can't have void)
 				$union_fields = Str.concat($union_fields, "        ${field_ident}: [0]u8,\n")
 			} else if List.len(union_tag.payload) == 1 {
-				zig_type = match List.first(union_tag.payload) {
-					Ok(pid) => type_id_to_zig(type_table, duplicate_names, preferred_names, pid)
+				payload_id = match List.first(union_tag.payload) {
+					Ok(pid) => pid
 					Err(_) => {
 						crash "glue invariant violated: single-payload tag had no payload"
 					}
 				}
-				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${zig_type},\n")
+				zig_type = type_id_to_zig(type_table, duplicate_names, preferred_names, payload_id)
+				$union_fields = Str.concat($union_fields, "        ${field_ident}: ${zig_type}${zig_field_align(type_table, payload_id)},\n")
 				$union_accessors = Str.concat($union_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        return self.payload.${field_ident};\n    }\n")
 				$bytes_accessors = Str.concat($bytes_accessors, "    pub fn payload_${snake}(self: *const @This()) ${zig_type} {\n        const ptr: *const ${zig_type} = @ptrCast(@alignCast(&self.payload));\n        return ptr.*;\n    }\n")
 			} else {
@@ -1850,9 +1868,9 @@ decref_stmt_for_repr = |type_table, duplicate_names, preferred_names, type_id, t
 					if inner_zig == "*anyopaque" {
 						"    decrefBox(@ptrCast(${expr}), roc_host);\n"
 					} else if is_type_refcounted(type_table, inner_id) {
-						"    decrefBoxWith(@ptrCast(${expr}), @alignOf(${inner_zig}), true, &${box_payload_decref_name(inner_id)}, roc_host);\n"
+						"    decrefBoxWith(@ptrCast(${expr}), rocAlignOf(${inner_zig}), true, &${box_payload_decref_name(inner_id)}, roc_host);\n"
 					} else {
-						"    decrefBoxWith(@ptrCast(${expr}), @alignOf(${inner_zig}), false, null, roc_host);\n"
+						"    decrefBoxWith(@ptrCast(${expr}), rocAlignOf(${inner_zig}), false, null, roc_host);\n"
 					}
 				}
 			}
@@ -2535,7 +2553,7 @@ generate_host_abi_types =
 	\\///
 	\\/// `num` stores the decimal value scaled by 10^18.
 	\\pub const RocDec = extern struct {
-	\\    num: i128,
+	\\    num: i128 align(16),
 	\\};
 	\\
 	\\comptime {
@@ -2551,11 +2569,33 @@ generate_host_abi_types =
 	\\pub const RocI32x4 = @Vector(4, i32);
 	\\pub const RocU64x2 = @Vector(2, u64);
 	\\pub const RocI64x2 = @Vector(2, i64);
+	\\// Roc lays out every vector 16-aligned. Zig aligns a vector type to 8 on
+	\\// 32-bit Arm and cannot raise it; there the check is that Roc's 16-aligned
+	\\// memory meets the type's requirement, and `rocAlignOf` gives Roc's
+	\\// alignment wherever the glue computes one. Zig rejects vectors in extern
+	\\// aggregates, so no field offset depends on a vector's alignment.
 	\\comptime {
 	\\    for (.{ RocU8x16, RocI8x16, RocU16x8, RocI16x8, RocU32x4, RocI32x4, RocU64x2, RocI64x2 }) |T| {
 	\\        if (@sizeOf(T) != 16) @compileError("Roc SIMD size mismatch");
-	\\        if (@alignOf(T) != 16) @compileError("Roc SIMD alignment mismatch");
+	\\        if (builtin.cpu.arch == .arm) {
+	\\            if (@alignOf(T) != 8) @compileError("Roc SIMD alignment mismatch");
+	\\        } else {
+	\\            if (@alignOf(T) != 16) @compileError("Roc SIMD alignment mismatch");
+	\\        }
 	\\    }
+	\\}
+	\\
+	\\/// Roc's alignment for a value of type `T`, for allocation headers and
+	\\/// deallocation. It differs from `@alignOf(T)` only on 32-bit Arm, where Zig
+	\\/// aligns `i128`, `u128` and vectors to 8 and Roc aligns them to 16. Structs
+	\\/// this file declares state their 16-aligned fields, so `@alignOf` is right
+	\\/// for them.
+	\\pub fn rocAlignOf(comptime T: type) comptime_int {
+	\\    return switch (@typeInfo(T)) {
+	\\        .int => |info| if (info.bits == 128) 16 else @alignOf(T),
+	\\        .vector => 16,
+	\\        else => @alignOf(T),
+	\\    };
 	\\}
 	\\
 	\\/// Runtime representation of an opaque `Box(T)` value.
@@ -2992,7 +3032,7 @@ generate_args_struct = |func, type_table, duplicate_names, preferred_names| {
 				zig_type = type_id_to_zig(type_table, duplicate_names, preferred_names, arg_type_id)
 				$positional_fields = Str.concat(
 					$positional_fields,
-					"    arg${U64.to_str($idx)}: ${zig_type},\n",
+					"    arg${U64.to_str($idx)}: ${zig_type}${zig_field_align(type_table, arg_type_id)},\n",
 				)
 				$idx = $idx + 1
 			}
