@@ -33,11 +33,13 @@ pub const FrameMarks = struct {
 };
 
 /// The frame state of a function's body once its prologue has run: the
-/// CFA is the frame pointer plus `cfa_offset`, the caller's frame pointer
-/// and the return address sit at the frame's base, and the callee-saved
-/// registers are in their slots. On x86_64 the CFA is always 16 bytes above
-/// the frame pointer, and on arm32 8; on AArch64 the frame pointer is the
-/// frame's bottom, so it is the frame's size below the CFA.
+/// caller's frame pointer and the return address sit at the frame's base,
+/// and the callee-saved registers are in their slots. On x86_64 the CFA is
+/// always 16 bytes above the frame pointer; on AArch64 the frame pointer is
+/// the frame's bottom, so it is the frame's size below the CFA. On arm32 the
+/// prologue realigns the stack pointer, so only the copy it stores 8 bytes
+/// above the frame pointer gives the CFA, and the registers' places are
+/// counted from the frame pointer.
 pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
     return switch (isa) {
         .x86_64 => .{ .cfa_base = .fp, .cfa_offset = 16, .fp = .{ .at_cfa = -16 }, .ra = .{ .at_cfa = -8 }, .callee_saved = true },
@@ -48,7 +50,13 @@ pub fn framedState(isa: eh_frame.Isa, frame_size: u32) FrameState {
             .ra = .{ .at_cfa = 8 - @as(i32, @intCast(frame_size)) },
             .callee_saved = true,
         },
-        .arm32 => .{ .cfa_base = .fp, .cfa_offset = 8, .fp = .{ .at_cfa = -8 }, .ra = .{ .at_cfa = -4 }, .callee_saved = true },
+        .arm32 => .{
+            .cfa_base = .{ .stored = .{ .reg = isa.fp(), .offset = 8 } },
+            .cfa_offset = 0,
+            .fp = .{ .at_reg = .{ .reg = isa.fp(), .offset = 0 } },
+            .ra = .{ .at_reg = .{ .reg = isa.fp(), .offset = 4 } },
+            .callee_saved = true,
+        },
     };
 }
 
@@ -647,20 +655,27 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
         // ==================== arm32 Implementation ====================
         //
-        //   push {fp, lr}; mov fp, sp        ; incoming stack args at [fp, #8]
+        //   mov ip, sp; bic sp, ip, #15      ; AAPCS32 leaves sp 8-aligned
+        //   sub sp, sp, #8; str ip, [sp]     ; the entry sp, at [fp, #8]
+        //   push {fp, lr}; mov fp, sp        ; fp is 16-aligned
         //   sub sp, sp, #alloc               ; callee-saved area, then locals
         //   str r4-r10 (used) at [fp, #-4k]  ; fixed slots, as on x86_64
-        // and the epilogue restores them, then `mov sp, fp; pop {fp, pc}`.
-        // fp is 8-aligned at entry (AAPCS32), and `alloc` is a multiple of 8.
+        // and the epilogue restores them, then
+        // `mov sp, fp; pop {fp, lr}; ldr sp, [sp]; bx lr`.
+        // Roc lays out Dec, I128, U128 and vectors 16-aligned, and code
+        // outside Roc may rely on that for a slot Roc passes it, so every
+        // frame is 16-aligned and locals are fp-relative. The incoming stack
+        // arguments start at the entry sp, which the realignment puts at a
+        // distance from fp known only at run time, so they are read through
+        // the saved copy (`CC.ENTRY_SP_SLOT`).
 
         fn emitPrologueArm32(self: *Self, emit: *EmitType) Allocator.Error!i32 {
+            try self.emitRealignArm32(emit);
+            // fp and lr keep the caller's values through the push.
             try emit.push(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
+            try emit.movRegReg(.fp, .sp);
             var state = framedState(eh_isa, 0);
             state.callee_saved = false;
-            state.cfa_base = .sp;
-            try self.mark(emit, state);
-            try emit.movRegReg(.fp, .sp);
-            state.cfa_base = .fp;
             try self.mark(emit, state);
             self.actual_stack_alloc = CC.alignStackSize(self.stack_size + @as(u32, @intCast(CalleeSavedInfo.AREA_SIZE)));
             try emitSpDecrementArm32(emit, self.actual_stack_alloc, self.needsStackProbe(self.actual_stack_alloc));
@@ -673,17 +688,38 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
 
         fn emitEpilogueArm32(self: *Self, emit: *EmitType) Allocator.Error!void {
             try self.emitRestoreCalleeSavedArm32(emit);
-            try emit.movRegReg(.sp, .fp);
-            if (self.callee_pop == 0) {
-                try emit.pop(GeneralReg.fp.listBit() | GeneralReg.pc.listBit());
-            } else {
-                // The return address goes to lr, so the argument block above
-                // it can be removed before returning.
-                try emit.pop(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
-                try self.mark(emit, unframedState(eh_isa, 0));
-                try self.emitReturn(emit);
-            }
+            try self.emitLeaveFrameArm32(emit);
+            try self.emitReturn(emit);
             try self.mark(emit, framedState(eh_isa, 0));
+        }
+
+        /// Move sp down to a 16-byte boundary and save the entry sp just
+        /// below it, so the `{fp, lr}` pushed next leaves sp, and fp, 16-aligned.
+        /// From the realignment until fp is set, ip holds the entry sp.
+        fn emitRealignArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            try emit.movRegReg(.ip, .sp);
+            try emit.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+            var realigned = unframedState(eh_isa, 0);
+            realigned.cfa_base = .{ .reg = @backingInt(GeneralReg.ip) };
+            try self.mark(emit, realigned);
+            try emit.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+            try emit.strRegMem(.ip, .sp, 0);
+        }
+
+        /// Restore fp and lr and set sp back to its value at entry.
+        pub fn emitLeaveFrameArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {},
+                .aarch64, .x86_64 => @compileError("emitLeaveFrameArm32 leaves an arm32 frame"),
+            }
+            try emit.movRegReg(.sp, .fp);
+            try emit.pop(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
+            // The entry sp is the word sp points at.
+            var popped = unframedState(eh_isa, 0);
+            popped.cfa_base = .{ .stored = .{ .reg = eh_isa.sp(), .offset = 0 } };
+            try self.mark(emit, popped);
+            try emit.ldrRegMem(.sp, .sp, 0);
+            try self.mark(emit, unframedState(eh_isa, 0));
         }
 
         fn emitSaveCalleeSavedArm32(self: *const Self, emit: *EmitType) Allocator.Error!void {
@@ -1021,6 +1057,10 @@ test "DeferredFrameBuilder arm32 saves used callee-saved registers at fixed fp s
 
     var want = Emit.init(std.testing.allocator);
     defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
     try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
     try want.movRegReg(.fp, .sp);
     // 16 bytes of locals and the 28-byte callee-saved area, 8-aligned.
@@ -1030,7 +1070,9 @@ test "DeferredFrameBuilder arm32 saves used callee-saved registers at fixed fp s
     try want.ldrRegMem(.r4, .fp, -4);
     try want.ldrRegMem(.r9, .fp, -24);
     try want.movRegReg(.sp, .fp);
-    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.pc.listBit());
+    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
+    try want.ret();
     try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
 }
 
@@ -1047,6 +1089,10 @@ test "DeferredFrameBuilder arm32 forms a frame size that is not a modified immed
 
     var want = Emit.init(std.testing.allocator);
     defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
     try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
     try want.movRegReg(.fp, .sp);
     try std.testing.expectEqual(@as(?arm32.ModImm, null), arm32.ModImm.encode(0x408));
@@ -1069,6 +1115,10 @@ test "DeferredFrameBuilder arm32 probes every page of a frame of a page or more"
     const page = arm32.ModImm.of(0x1000);
     var want = Emit.init(std.testing.allocator);
     defer want.deinit();
+    try want.movRegReg(.ip, .sp);
+    try want.bicRegRegModImm(.sp, .ip, arm32.ModImm.of(15));
+    try want.subRegRegModImm(.sp, .sp, arm32.ModImm.of(8));
+    try want.strRegMem(.ip, .sp, 0);
     try want.push(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
     try want.movRegReg(.fp, .sp);
     try want.movRegImm32(.ip, alloc);
@@ -1097,6 +1147,7 @@ test "DeferredFrameBuilder arm32 removes its argument block before returning" {
     defer want.deinit();
     try want.movRegReg(.sp, .fp);
     try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
     try want.addRegRegModImm(.sp, .sp, arm32.ModImm.of(24));
     try want.ret();
     try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
@@ -1138,17 +1189,34 @@ test "DeferredFrameBuilder arm32 marks give the caller's registers at every inst
     const fde = (try records.next()).?.kind.fde;
 
     const sp = 13;
+    const ip = 12;
     const fp = 11;
     const lr = 14;
-    const Want = struct { cfa_reg: u64, cfa_offset: i64, fp: eh_frame.Rule, lr: eh_frame.Rule, r4: eh_frame.Rule, r9: eh_frame.Rule };
-    const entry: Want = .{ .cfa_reg = sp, .cfa_offset = 0, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
-    const pushed: Want = .{ .cfa_reg = sp, .cfa_offset = 8, .fp = .{ .at_cfa = -8 }, .lr = .{ .at_cfa = -4 }, .r4 = .same, .r9 = .same };
-    const based: Want = .{ .cfa_reg = fp, .cfa_offset = 8, .fp = .{ .at_cfa = -8 }, .lr = .{ .at_cfa = -4 }, .r4 = .same, .r9 = .same };
-    const framed: Want = .{ .cfa_reg = fp, .cfa_offset = 8, .fp = .{ .at_cfa = -8 }, .lr = .{ .at_cfa = -4 }, .r4 = .{ .at_cfa = -12 }, .r9 = .{ .at_cfa = -32 } };
-    const block_removed: Want = .{ .cfa_reg = sp, .cfa_offset = -24, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const Rule = eh_frame.Rule;
+    const Want = struct { cfa_reg: u64, cfa_offset: i64, cfa_stored: bool, fp: Rule, lr: Rule, r4: Rule, r9: Rule };
+    const entry: Want = .{ .cfa_reg = sp, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const realigned: Want = .{ .cfa_reg = ip, .cfa_offset = 0, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const saved_fp: Rule = .{ .at_reg = .{ .reg = fp, .offset = 0 } };
+    const saved_lr: Rule = .{ .at_reg = .{ .reg = fp, .offset = 4 } };
+    const based: Want = .{ .cfa_reg = fp, .cfa_offset = 8, .cfa_stored = true, .fp = saved_fp, .lr = saved_lr, .r4 = .same, .r9 = .same };
+    const framed: Want = .{
+        .cfa_reg = fp,
+        .cfa_offset = 8,
+        .cfa_stored = true,
+        .fp = saved_fp,
+        .lr = saved_lr,
+        .r4 = .{ .at_reg = .{ .reg = fp, .offset = -4 } },
+        .r9 = .{ .at_reg = .{ .reg = fp, .offset = -24 } },
+    };
+    const popped: Want = .{ .cfa_reg = sp, .cfa_offset = 0, .cfa_stored = true, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
+    const block_removed: Want = .{ .cfa_reg = sp, .cfa_offset = -24, .cfa_stored = false, .fp = .same, .lr = .same, .r4 = .same, .r9 = .same };
     const want = [_]Want{
-        entry, // push {fp, lr}
-        pushed, // mov fp, sp
+        entry, // mov ip, sp
+        entry, // bic sp, ip, #15
+        realigned, // sub sp, sp, #8
+        realigned, // str ip, [sp]
+        realigned, // push {fp, lr}
+        realigned, // mov fp, sp
         based, // sub sp, sp, #48
         based, // str r4, [fp, #-4]
         based, // str r9, [fp, #-24]
@@ -1156,6 +1224,7 @@ test "DeferredFrameBuilder arm32 marks give the caller's registers at every inst
         framed, // ldr r9, [fp, #-24]
         framed, // mov sp, fp
         framed, // pop {fp, lr}
+        popped, // ldr sp, [sp]
         entry, // add sp, sp, #24
         block_removed, // bx lr
         framed, // the block after the epilogue
@@ -1163,7 +1232,7 @@ test "DeferredFrameBuilder arm32 marks give the caller's registers at every inst
     try std.testing.expectEqual(want.len * 4, emit.buf.items.len);
     for (want, 0..) |expected, index| {
         const row = try eh_frame.rowAt(encoder.out.items, fde, index * 4);
-        const actual: Want = .{ .cfa_reg = row.cfa_reg, .cfa_offset = row.cfa_offset, .fp = row.regs[fp], .lr = row.regs[lr], .r4 = row.regs[4], .r9 = row.regs[9] };
+        const actual: Want = .{ .cfa_reg = row.cfa_reg, .cfa_offset = row.cfa_offset, .cfa_stored = row.cfa_stored, .fp = row.regs[fp], .lr = row.regs[lr], .r4 = row.regs[4], .r9 = row.regs[9] };
         try std.testing.expectEqual(expected, actual);
     }
 }

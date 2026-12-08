@@ -17570,47 +17570,50 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             // whose offset does not fit.
             try self.tail_exit_patches.append(self.allocator, self.codegen.currentOffset());
             try self.codegen.emit.bl(0);
-            const saved_pair = GeneralReg.r11.listBit() | GeneralReg.lr.listBit();
             if (own_pop == 0 and callee_pop == 0) {
-                try self.codegen.emit.movRegReg(stack_ptr, frame_ptr);
-                try self.codegen.emit.pop(saved_pair);
+                var builder = CodeGen.DeferredFrameBuilder.init();
+                builder.setMarks(&self.frame_marks, self.allocator);
+                try builder.emitLeaveFrameArm32(&self.codegen.emit);
             } else {
-                // The saved frame pointer and return address are
-                // pushed below the frame before the block moves over
-                // them. The block stays above the push: the staging
-                // slot in the frame is as large as the block.
+                // The block may move over the saved fp, lr and entry sp, so
+                // they are read first. fp and lr are pushed below the frame
+                // with r0, which then holds the entry sp, the block's base.
+                // The block stays above the push: the staging slot in the
+                // frame is as large as the block.
+                const block_base = GeneralReg.r0;
                 try self.codegen.emit.ldrRegMem(scratch_reg, frame_ptr, 0);
                 try self.codegen.emit.ldrRegMem(.lr, frame_ptr, 4);
-                try self.codegen.emit.push(scratch_reg.listBit() | GeneralReg.lr.listBit());
+                try self.codegen.emit.push(block_base.listBit() | scratch_reg.listBit() | GeneralReg.lr.listBit());
+                try self.emitArm32EntrySp(block_base);
                 // From here the caller's frame pointer and the return address
-                // are the two words at the stack pointer; the shared exit
-                // restored the callee-saved registers.
+                // are the two words above r0's at the stack pointer; the
+                // shared exit restored the callee-saved registers.
                 try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), .{
-                    .cfa_base = .fp,
+                    .cfa_base = .{ .reg = @backingInt(block_base) },
                     .cfa_offset = incoming_stack_arg_base_offset,
-                    .fp = .{ .at_reg = .{ .reg = eh_frame.Isa.arm32.sp(), .offset = 0 } },
-                    .ra = .{ .at_reg = .{ .reg = eh_frame.Isa.arm32.sp(), .offset = 4 } },
+                    .fp = .{ .at_reg = .{ .reg = eh_frame.Isa.arm32.sp(), .offset = 4 } },
+                    .ra = .{ .at_reg = .{ .reg = eh_frame.Isa.arm32.sp(), .offset = 8 } },
                     .callee_saved = false,
                 });
-                // The callee's block ends where this procedure's
-                // does. Copying from the top down is correct when it
-                // overlaps the staging slot from above.
+                // The callee's block ends where this procedure's does.
+                // Copying from the top down is correct when it overlaps the
+                // staging slot from above.
                 var remaining = callee_pop;
                 while (remaining > 0) {
                     remaining -= target_ptr_size;
                     try self.emitLoad(widths.word_width, scratch_reg, frame_ptr, staging + remaining);
-                    try self.emitStore(widths.word_width, frame_ptr, incoming_stack_arg_base_offset + delta + remaining, scratch_reg);
+                    try self.emitStore(widths.word_width, block_base, incoming_stack_arg_base_offset + delta + remaining, scratch_reg);
                 }
-                try self.codegen.emitAddImm(scratch_reg, frame_ptr, incoming_stack_arg_base_offset + delta);
-                try self.codegen.emit.pop(saved_pair);
+                try self.codegen.emitAddImm(scratch_reg, block_base, incoming_stack_arg_base_offset + delta);
+                try self.codegen.emit.pop(block_base.listBit() | GeneralReg.r11.listBit() | GeneralReg.lr.listBit());
                 var popped = FrameBuilder.unframedState(.arm32, -delta);
                 popped.cfa_base = .{ .reg = @backingInt(scratch_reg) };
                 try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), popped);
                 try self.codegen.emit.movRegReg(stack_ptr, scratch_reg);
+                try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.unframedState(.arm32, 0));
             }
             // The frame is gone: the stack is as the callee's entry expects
             // it, with the return address in LR.
-            try self.frame_marks.note(self.allocator, self.codegen.currentOffset(), FrameBuilder.unframedState(.arm32, 0));
             if (proc.code_start.get()) |code_start| {
                 try self.emitInternalCodeAddress(.{ .proc = proc.id }, code_start, tail_call_target_reg);
             } else {
@@ -17681,7 +17684,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// into it, which is negative when the callee's block is the larger.
         fn emitTailBlockAddress(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
             switch (isa) {
-                .arm32 => try self.codegen.emitAddImm(dst, frame_ptr, incoming_stack_arg_base_offset + offset),
+                .arm32 => {
+                    try self.emitArm32EntrySp(dst);
+                    try self.codegen.emitAddImm(dst, dst, incoming_stack_arg_base_offset + offset);
+                },
                 .aarch64 => {
                     const block_base = self.callerStackArgBaseReg();
                     try self.codegen.emitLoadImm(dst, offset);
@@ -24528,22 +24534,47 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.markCallerStackArgBaseUsed();
                     return caller_stack_arg_base_reg;
                 },
-                .arm32, .x86_64 => {
+                .x86_64 => {
                     return frame_ptr;
                 },
+                .arm32 => @compileError("arm32 reads incoming stack arguments through the saved entry sp (emitLoadIncomingWord)"),
             }
         }
 
+        /// Load the word at `offset` in the caller's stack arguments into
+        /// `dst`. On x86_64 they are at a fixed offset from FP. On AArch64
+        /// `caller_stack_arg_base_reg` holds their base, which the prologue
+        /// sets to the callee-entry SP. On arm32 the prologue's realignment
+        /// leaves them at no fixed offset from fp, so `dst` is first loaded
+        /// with the entry sp the prologue saved.
+        fn emitLoadIncomingWord(self: *Self, dst: GeneralReg, offset: i32) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {
+                    try self.emitArm32EntrySp(dst);
+                    try self.emitLoad(widths.word_width, dst, dst, offset);
+                },
+                .aarch64, .x86_64 => try self.emitLoad(widths.word_width, dst, self.callerStackArgBaseReg(), offset),
+            }
+        }
+
+        /// Load the entry sp the arm32 prologue saved into `dst`, which must
+        /// not be the address scratch register an access through it may need.
+        fn emitArm32EntrySp(self: *Self, dst: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .arm32 => {},
+                .aarch64, .x86_64 => @compileError("emitArm32EntrySp reads the arm32 frame"),
+            }
+            std.debug.assert(dst != GeneralReg.lr);
+            try self.codegen.emit.ldrRegMem(dst, frame_ptr, CC.ENTRY_SP_SLOT);
+        }
+
         /// Copy parameter data from caller stack-argument slots to local stack.
-        /// On x86_64 and arm32 this uses FP plus a fixed stack-arg offset. On
-        /// AArch64 it uses `caller_stack_arg_base_reg`, which the prologue
-        /// initializes to the callee-entry SP when this proc has stack args.
-        fn copyFromCallerStack(self: *Self, caller_base: GeneralReg, caller_offset: i32, local_offset: i32, num_regs: u8) Allocator.Error!void {
+        fn copyFromCallerStack(self: *Self, caller_offset: i32, local_offset: i32, num_regs: u8) Allocator.Error!void {
             const temp_reg: GeneralReg = scratch_reg;
             var ri: u8 = 0;
             while (ri < num_regs) : (ri += 1) {
                 const off: i32 = @as(i32, ri) * target_ptr_size;
-                try self.emitLoad(widths.word_width, temp_reg, caller_base, caller_offset + off);
+                try self.emitLoadIncomingWord(temp_reg, caller_offset + off);
                 try self.emitStore(widths.word_width, frame_ptr, local_offset + off, temp_reg);
             }
         }
@@ -24556,7 +24587,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.codegen.emitStoreStack(widths.word_width, local_offset, self.getArgumentRegister(arg_index));
             } else {
                 const stack_offset = incoming_stack_arg_base_offset + @as(i32, arg_index - max_arg_regs) * target_ptr_size;
-                try self.copyFromCallerStack(self.callerStackArgBaseReg(), stack_offset, local_offset, 1);
+                try self.copyFromCallerStack(stack_offset, local_offset, 1);
             }
         }
 
@@ -24773,9 +24804,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         ptr_reg = self.getArgumentRegister(reg_idx);
                         reg_idx += 1;
                     } else {
-                        const caller_base = self.callerStackArgBaseReg();
                         ptr_reg = scratch_reg;
-                        try self.emitLoad(widths.word_width, ptr_reg, caller_base, stack_arg_offset);
+                        try self.emitLoadIncomingWord(ptr_reg, stack_arg_offset);
                         stack_arg_offset += target_ptr_size;
                         reg_idx = max_arg_regs;
                     }
@@ -24812,10 +24842,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
                     reg_idx += num_regs;
                 } else {
-                    const caller_base = self.callerStackArgBaseReg();
                     const size: u32 = @as(u32, num_regs) * target_ptr_size;
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
-                    try self.copyFromCallerStack(caller_base, stack_arg_offset, stack_offset, num_regs);
+                    try self.copyFromCallerStack(stack_arg_offset, stack_offset, num_regs);
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
                     try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
                     stack_arg_offset += @as(i32, num_regs) * target_ptr_size;
@@ -27780,10 +27809,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 }
             }
 
-            // Pass 2: x86_64 and arm32 read the caller's stack slots at a fixed
-            // frame offset, so their copies happen here in the body. (On aarch64 the
-            // offset depends on the final frame size; those copies are emitted
-            // by emitEntryIncomingStackCopies right after the prologue.)
+            // Pass 2: x86_64 reads the caller's stack slots at a fixed frame
+            // offset and arm32 through the entry sp its prologue saved, so their
+            // copies happen here in the body. (On aarch64 the offset depends on
+            // the final frame size; those copies are emitted by
+            // emitEntryIncomingStackCopies right after the prologue.)
             switch (isa) {
                 .arm32 => {
                     for (incoming_stack_copies.items) |copy| {
@@ -27791,7 +27821,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         switch (copy.kind) {
                             .value => |width| {
                                 const size = ValueSize.fromByteCount(width);
-                                try self.emitSizedLoadMem(scratch_reg, frame_ptr, src_off, size);
+                                try self.emitArm32EntrySp(scratch_reg);
+                                try self.emitSizedLoadMem(scratch_reg, scratch_reg, src_off, size);
                                 try self.emitSizedStoreMem(frame_ptr, copy.dest_off, scratch_reg, size);
                             },
                             .deref => base.invariant("LIR/codegen invariant violated: AAPCS32 passes every argument by value", .{}),
@@ -29647,7 +29678,8 @@ test "the arm32 code generator can be built, with 4-byte-word layouts" {
     _ = &CG.freezeCallArg;
     _ = &CG.placeCallArguments;
     _ = &CG.markCallerStackArgBaseUsed;
-    _ = &CG.callerStackArgBaseReg;
+    _ = &CG.emitLoadIncomingWord;
+    _ = &CG.emitArm32EntrySp;
     _ = &CG.bindProcParams;
     _ = &CG.emitTailBlockAddress;
     _ = &CG.emitEntryIncomingStackCopies;
@@ -30514,11 +30546,13 @@ test "arm32 reference-count helpers get the shared arm32 frame" {
     const code = cg.codegen.getCode();
     try std.testing.expect(std.mem.startsWith(u8, code[start..], want.codegen.getCode()));
 
-    // The epilogue restores sp from fp and returns.
+    // The epilogue restores fp, lr and the entry sp, and returns.
     var epilogue = Arm32CodeGen.EmitType.init(allocator);
     defer epilogue.deinit();
     try epilogue.movRegReg(.sp, .fp);
-    try epilogue.pop(arm32.GeneralReg.fp.listBit() | arm32.GeneralReg.pc.listBit());
+    try epilogue.pop(arm32.GeneralReg.fp.listBit() | arm32.GeneralReg.lr.listBit());
+    try epilogue.ldrRegMem(.sp, .sp, 0);
+    try epilogue.ret();
     try std.testing.expect(std.mem.find(u8, code[start..], epilogue.buf.items) != null);
 }
 
@@ -30541,7 +30575,7 @@ test "arm32 places internal call arguments one word at a time, and never back in
     try std.testing.expectEqual(12, placer.stack_bytes);
 }
 
-test "arm32 tail call restores registers, pushes fp and lr, then moves the block" {
+test "arm32 tail call restores registers, pushes fp, lr and r0, then moves the block" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
     defer store.deinit();
@@ -30564,29 +30598,31 @@ test "arm32 tail call restores registers, pushes fp and lr, then moves the block
     try want.bl(0);
     try want.ldrRegMem(.r12, .fp, 0);
     try want.ldrRegMem(.lr, .fp, 4);
-    try want.push(arm32.GeneralReg.r12.listBit() | arm32.GeneralReg.lr.listBit());
-    // From the top down, into the block that starts at fp + 8 - 8.
+    try want.push(arm32.GeneralReg.r0.listBit() | arm32.GeneralReg.r12.listBit() | arm32.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.r0, .fp, 8);
+    // From the top down, into the block that starts 8 below the entry sp.
     for ([_]i32{ 12, 8, 4, 0 }) |offset| {
         try want.ldrRegMem(.r12, .fp, -40 + offset);
-        try want.strRegMem(.r12, .fp, offset);
+        try want.strRegMem(.r12, .r0, -8 + offset);
     }
-    try want.addRegRegModImm(.r12, .fp, arm32.ModImm.of(0));
-    try want.pop(fp_lr);
+    try want.subRegRegModImm(.r12, .r0, arm32.ModImm.of(8));
+    try want.pop(arm32.GeneralReg.r0.listBit() | fp_lr);
     const popped = want.buf.items.len;
     try want.movRegReg(.sp, .r12);
     _ = try want.pcRelAddress(.r12);
     try want.bxReg(.r12);
     try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
 
-    // While the block moves over them, the caller's fp and the return address
-    // are the words at sp. Once they are popped, r12 is the callee's entry
-    // sp, 8 bytes below this procedure's.
+    // While the block moves over them, r0 holds the entry sp, and the
+    // caller's fp and the return address are the words above r0's at sp. Once
+    // they are popped, r12 is the callee's entry sp, 8 bytes below this
+    // procedure's.
     try expectArm32Marks(cg.frame_marks.list.items, &.{
-        .{ .offset = 4 * 4, .state = .{
-            .cfa_base = .fp,
-            .cfa_offset = 8,
-            .fp = .{ .at_reg = .{ .reg = 13, .offset = 0 } },
-            .ra = .{ .at_reg = .{ .reg = 13, .offset = 4 } },
+        .{ .offset = 5 * 4, .state = .{
+            .cfa_base = .{ .reg = 0 },
+            .cfa_offset = 0,
+            .fp = .{ .at_reg = .{ .reg = 13, .offset = 4 } },
+            .ra = .{ .at_reg = .{ .reg = 13, .offset = 8 } },
             .callee_saved = false,
         } },
         .{ .offset = @intCast(popped), .state = .{ .cfa_base = .{ .reg = 12 }, .cfa_offset = 8, .fp = .same, .ra = .same, .callee_saved = false } },
@@ -30619,11 +30655,14 @@ test "arm32 tail call with no stack arguments leaves as an epilogue does" {
     try want.movRegReg(.sp, .fp);
     try want.pop(arm32.GeneralReg.fp.listBit() | arm32.GeneralReg.lr.listBit());
     const popped = want.buf.items.len;
+    try want.ldrRegMem(.sp, .sp, 0);
     _ = try want.pcRelAddress(.r12);
     try want.bxReg(.r12);
     try std.testing.expectEqualSlices(u8, want.buf.items, cg.codegen.getCode());
     try expectArm32Marks(cg.frame_marks.list.items, &.{
-        .{ .offset = @intCast(popped), .state = eh_frame.FrameState.entry(.arm32) },
+        // sp points at the entry sp until it is loaded.
+        .{ .offset = @intCast(popped), .state = .{ .cfa_base = .{ .stored = .{ .reg = 13, .offset = 0 } }, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false } },
+        .{ .offset = @intCast(popped + 4), .state = eh_frame.FrameState.entry(.arm32) },
         .{ .offset = @intCast(want.buf.items.len), .state = FrameBuilder.framedState(.arm32, 0) },
     });
 }
@@ -31079,11 +31118,13 @@ test "arm32 passes a 64-bit value that does not fit in the registers by pointer"
             try want.strRegMem(.r2, .fp, first - 4);
             try want.strRegMem(.r3, .fp, first - 16);
             try want.ldrRegMem(.ip, .fp, 8);
+            try want.ldrRegMem(.ip, .ip, 0);
             for ([_]i32{ 0, 4 }) |offset| {
                 try want.ldrRegMem(.r4, .ip, offset);
                 try want.strRegMem(.r4, .fp, first - 24 + offset);
             }
-            try want.ldrRegMem(.ip, .fp, 12);
+            try want.ldrRegMem(.ip, .fp, 8);
+            try want.ldrRegMem(.ip, .ip, 4);
             try want.strRegMem(.ip, .fp, first - 32);
         }
     }.build);
@@ -31150,6 +31191,7 @@ test "arm32 passes 128-bit values in four registers or by pointer" {
             try want.strRegMem(.r2, .fp, slot - 8);
             try want.strRegMem(.r3, .fp, slot - 4);
             try want.ldrRegMem(.ip, .fp, 8);
+            try want.ldrRegMem(.ip, .ip, 0);
             try want.strRegMem(.ip, .fp, slot - 16);
         }
     }.build);
@@ -31231,6 +31273,7 @@ test "arm32 passes U64 pointers in the last register and on the stack" {
                 try want.strRegMem(.r4, .fp, slot - 8 + offset);
             }
             try want.ldrRegMem(.ip, .fp, 8);
+            try want.ldrRegMem(.ip, .ip, 0);
             for ([_]i32{ 0, 4 }) |offset| {
                 try want.ldrRegMem(.r4, .ip, offset);
                 try want.strRegMem(.r4, .fp, slot - 16 + offset);
@@ -31239,19 +31282,22 @@ test "arm32 passes U64 pointers in the last register and on the stack" {
     }.build);
 }
 
-test "arm32 addresses a tail call's argument block from fp" {
+test "arm32 addresses a tail call's argument block from the entry sp" {
     try expectArm32Code(struct {
         fn run(cg: *Arm32CodeGen) Arm32TestError!void {
-            // Past the saved fp and lr, at them, and below them.
-            for ([_]i32{ 16, -8, -16 }) |offset| try cg.emitTailBlockAddress(.r1, offset);
+            // Inside the block, at its start, and below it.
+            for ([_]i32{ 16, 0, -8 }) |offset| try cg.emitTailBlockAddress(.r1, offset);
             // The body has already copied an entry point's stack arguments.
             try cg.emitEntryIncomingStackCopies(&.{}, 64);
         }
     }.run, struct {
         fn build(want: *Arm32CodeGen.EmitType) Allocator.Error!void {
-            try want.addRegRegModImm(.r1, .fp, arm32.ModImm.of(24));
-            try want.addRegRegModImm(.r1, .fp, arm32.ModImm.of(0));
-            try want.subRegRegModImm(.r1, .fp, arm32.ModImm.of(8));
+            try want.ldrRegMem(.r1, .fp, 8);
+            try want.addRegRegModImm(.r1, .r1, arm32.ModImm.of(16));
+            try want.ldrRegMem(.r1, .fp, 8);
+            try want.addRegRegModImm(.r1, .r1, arm32.ModImm.of(0));
+            try want.ldrRegMem(.r1, .fp, 8);
+            try want.subRegRegModImm(.r1, .r1, arm32.ModImm.of(8));
         }
     }.build);
 }
@@ -34888,7 +34934,7 @@ test "arm32 entry points save arguments from registers, the stack or both" {
             core: arm32.GeneralReg,
             s: arm32.SReg,
             d: arm32.FloatReg,
-            /// Bytes after the saved fp and lr, and how many to copy.
+            /// Bytes after the entry sp, and how many to copy.
             stack: struct { i32, u8 },
         },
     };
@@ -35009,18 +35055,20 @@ test "arm32 entry points save arguments from registers, the stack or both" {
                     .s => |reg| try emit.vstrF32(reg, .fp, to),
                     .d => |reg| try emit.vstrF64(reg, .fp, to),
                     .stack => |stack| {
-                        const from = 8 + stack[0];
+                        // Through the entry sp the prologue saved at fp + 8.
+                        const from = stack[0];
+                        try emit.ldrRegMem(.r12, .fp, 8);
                         switch (stack[1]) {
                             1 => {
-                                try emit.ldrbRegMem(.r12, .fp, from);
+                                try emit.ldrbRegMem(.r12, .r12, from);
                                 try emit.strbRegMem(.r12, .fp, to);
                             },
                             2 => {
-                                try emit.ldrhRegMem(.r12, .fp, from);
+                                try emit.ldrhRegMem(.r12, .r12, from);
                                 try emit.strhRegMem(.r12, .fp, to);
                             },
                             4 => {
-                                try emit.ldrRegMem(.r12, .fp, from);
+                                try emit.ldrRegMem(.r12, .r12, from);
                                 try emit.strRegMem(.r12, .fp, to);
                             },
                             else => unreachable, // the parts above copy 1, 2 or 4 bytes

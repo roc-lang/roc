@@ -38835,6 +38835,16 @@ are exact at every instruction, for every function the backend emits,
 including the reference-counting helpers it emits without names. ELF
 objects carry an `.eh_frame` section. Mach-O objects carry `__eh_frame`.
 
+An arm32 prologue rounds the stack pointer down, so in a function's body the
+CFA is at no fixed distance from the frame pointer or the stack pointer. The
+FDE gives it as the word the prologue stored 8 bytes above the frame pointer
+(`DW_CFA_def_cfa_expression`), and gives each saved register's place from the
+frame pointer (`DW_CFA_expression`). arm32 objects' tables serve debuggers and
+profilers that read DWARF. Exceptions on 32-bit Arm Linux use another format,
+the EHABI tables in `.ARM.exidx` and `.ARM.extab`, which the dev backend does
+not write, so a C++ exception or a Rust panic cannot cross an arm32 dev
+backend frame: the unwinder stops there and the program ends.
+
 A unit image carries its frames as an `eh_frame` region in one form,
 whatever object it came from (`eh_frame.normalize`):
 - one CIE shape per instruction set;

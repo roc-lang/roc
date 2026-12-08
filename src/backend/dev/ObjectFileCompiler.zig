@@ -2410,9 +2410,16 @@ test "every function in an arm32 object has call frame information" {
             try std.testing.expectEqual(@as(u64, eh_frame_mod.Isa.arm32.sp()), entry.cfa_reg);
             try std.testing.expectEqual(@as(i64, 0), entry.cfa_offset);
             try std.testing.expectEqual(eh_frame_mod.Rule.same, entry.regs[eh_frame_mod.Isa.arm32.returnAddressColumn()]);
-            // After `push {fp, lr}` the two are saved.
-            const pushed = try eh_frame_mod.rowAt(records, fde, 4);
-            try std.testing.expect(pushed.regs[eh_frame_mod.Isa.arm32.returnAddressColumn()] != .same);
+            // Once the prologue's sixth instruction has set fp, the entry sp
+            // and the return address are the words stored above it.
+            const based = try eh_frame_mod.rowAt(records, fde, 6 * 4);
+            try std.testing.expectEqual(@as(u64, eh_frame_mod.Isa.arm32.fp()), based.cfa_reg);
+            try std.testing.expectEqual(@as(i64, 8), based.cfa_offset);
+            try std.testing.expect(based.cfa_stored);
+            try std.testing.expectEqual(
+                eh_frame_mod.Rule{ .at_reg = .{ .reg = eh_frame_mod.Isa.arm32.fp(), .offset = 4 } },
+                based.regs[eh_frame_mod.Isa.arm32.returnAddressColumn()],
+            );
             fdes += 1;
         },
     };

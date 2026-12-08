@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 const magic = "RUPC";
 /// Format version; bump whenever the encoding or its contents change.
-pub const format_version: u32 = 12;
+pub const format_version: u32 = 13;
 
 /// One source file the pieces' lines name, in the order the set indexes them.
 pub const SourceFile = struct {
@@ -646,6 +646,11 @@ fn writeFrameMark(writer: *Writer, frame_mark: eh_frame.FrameMark) Allocator.Err
             try writer.byte(2);
             try writer.byte(reg);
         },
+        .stored => |place| {
+            try writer.byte(3);
+            try writer.byte(place.reg);
+            try writer.word(@bitCast(place.offset));
+        },
     }
     try writer.word(@bitCast(frame_mark.state.cfa_offset));
     try writeRule(writer, frame_mark.state.fp);
@@ -669,6 +674,7 @@ fn readFrameMark(reader: *Reader) ReadError!eh_frame.FrameMark {
         0 => .sp,
         1 => .fp,
         2 => .{ .reg = try reader.byte() },
+        3 => .{ .stored = .{ .reg = try reader.byte(), .offset = @bitCast(try reader.word()) } },
         else => if (checks) return error.MalformedPieces else unreachable, // only this compiler writes these bytes, which only Debug builds check
     };
     return .{ .offset = offset, .state = .{
@@ -727,6 +733,7 @@ test "pieces round-trip through their encoding" {
             .{ .offset = 1, .state = .{ .cfa_base = .sp, .cfa_offset = 8, .fp = .same, .ra = .{ .at_cfa = -4 }, .callee_saved = false } },
             .{ .offset = 2, .state = .{ .cfa_base = .fp, .cfa_offset = 8, .fp = .{ .reg = 12 }, .ra = .{ .at_reg = .{ .reg = 13, .offset = 4 } }, .callee_saved = true } },
             .{ .offset = 3, .state = .{ .cfa_base = .{ .reg = 12 }, .cfa_offset = -8, .fp = .same, .ra = .same, .callee_saved = false } },
+            .{ .offset = 4, .state = .{ .cfa_base = .{ .stored = .{ .reg = 11, .offset = 8 } }, .cfa_offset = 0, .fp = .same, .ra = .same, .callee_saved = false } },
         } },
         .refs = try sa.dupe(CodeExcerpt.Reference, &.{.{ .site = 0, .form = .call, .target = 1, .delta = 0, .veneer = .none }}),
         .symbolic_refs = try sa.dupe(CodeExcerpt.SymbolicReference, &.{.{ .site = 2, .form = .addr, .target = .{ .rc_helper = try sa.dupe(u8, "roc__helper") } }}),

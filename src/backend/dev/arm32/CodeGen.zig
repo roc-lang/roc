@@ -861,13 +861,20 @@ test "the prologue saves the callee-saved registers the body used" {
     try cg.emitEpilogue();
     try expectCode(&cg, struct {
         fn build(e: *TestEmit) Allocator.Error!void {
+            // sp is realigned to 16 bytes, with the entry sp saved above fp.
+            try e.movRegReg(.ip, .sp);
+            try e.bicRegRegModImm(.sp, .ip, ModImm.of(15));
+            try e.subRegRegModImm(.sp, .sp, ModImm.of(8));
+            try e.strRegMem(.ip, .sp, 0);
             try e.push(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
             try e.movRegReg(.fp, .sp);
             try e.subRegRegModImm(.sp, .sp, ModImm.of(48));
             try e.strRegMem(.r4, .fp, -4);
             try e.ldrRegMem(.r4, .fp, -4);
             try e.movRegReg(.sp, .fp);
-            try e.pop(GeneralReg.fp.listBit() | GeneralReg.pc.listBit());
+            try e.pop(GeneralReg.fp.listBit() | GeneralReg.lr.listBit());
+            try e.ldrRegMem(.sp, .sp, 0);
+            try e.ret();
         }
     }.build);
 }
