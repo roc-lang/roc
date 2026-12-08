@@ -34902,14 +34902,13 @@ set's answer in a `switch (isa)` the driver does not yet support for it may be
 `@compileError("<isa>: <function> is not written yet")`: every build that would
 reach it fails, and no build reaches it. Unit tests may still build the driver
 for that instruction set's `Abi` and use the functions that are written.
-`arm32` is in this state.
 
 The code generator family (`LirCodeGen`, the per-instruction-set `CodeGen` and
 `Emit`, `CallBuilder`, `DeferredFrameBuilder`) is parameterized by
 `isa.Abi`, never by `RocTarget`. An `Abi` names exactly what the generated
 machine code depends on: the instruction set and the calling convention
 (System V or Windows on x86-64; AAPCS64, Apple or Windows on AArch64; AAPCS32
-with VFP on 32-bit ARM, which no target selects yet). Every
+with VFP on 32-bit ARM, which `arm32linux` and `arm32musl` select). Every
 `RocTarget` with the same `Abi` shares one instantiation, which `abiOfOrNull`
 selects; what differs between those targets, such as the object format, symbol
 naming and CPU level, is runtime data the generator's callers pass in. A
@@ -34945,11 +34944,12 @@ it has one, such as
 `boxy_runtime.desc.externLayout`; never by `@offsetOf` or `@sizeOf`, which
 describe the compiler's own machine. Word sizes and register bit counts use
 `target_ptr_size`, `word_bits` or `scalar_bits`, never a literal 8 or 64. A
-64-bit value's own size stays 8. Stack argument slots stay 8 bytes until the
-32-bit calling convention. On a 4-byte-word target `wide64_width` and
+64-bit value's own size stays 8. An internal call's stack arguments take whole
+words (`ArgPlacer`). On a 4-byte-word target `wide64_width` and
 `scalar_width` are compile errors, and a 32-bit instruction set's
-`RegisterWidth` has no `w64` member, so a stray `.w64` is one too, until the
-driver routes those values through register pairs.
+`RegisterWidth` has no `w64` member, so a stray `.w64` is one too. There the
+driver holds a 64-bit value in two words (`wide64IntOnStack`) and an I128,
+U128 or Dec in four (`wide128OnStack`).
 
 Outside code for one instruction set, the driver reads every register that
 plays a fixed role from the instruction set's `Emit(target).CC`, never from a
@@ -34981,6 +34981,83 @@ the sign-extending one or `movabs`, whichever is shortest. An instruction whose
 bytes are patched after emission keeps a fixed-form encoder: `call`, `jmp` and
 `jcc` with rel32, the RIP-relative `lea`, and the seven-byte `REX.W C7`
 immediate load whose field a relocatable expect site's relocation names.
+
+### arm32 Code Generation
+
+The `arm32linux` (glibc) and `arm32musl` targets generate A32 code for one CPU
+floor: ARMv7-A with VFPv3-D32 and NEON, and no integer divide, because
+Cortex-A8 and Cortex-A9 have none (`RocTarget`'s CPU contract and its test).
+The dev backend generates no Thumb code. A Thumb function is reached only
+through the linker, which may turn a call into `blx` or route it through a
+veneer, and through the relocatable loader's stub.
+
+The calling convention is AAPCS32's VFP variant (hard-float).
+`arm32/Call.zig` names the registers and their roles; which register or stack
+slot each argument of a C call takes belongs to the call builder. The code
+generator (`arm32/CodeGen.zig`) allocates r0 to r10 as general temporaries,
+r0 to r3 first. r11 is the frame pointer and r12 the scratch register, and
+neither is ever allocated. A memory access whose offset its form cannot encode
+forms the address in LR first (`Call.ADDRESS_SCRATCH_REG`), so r12 can be the
+base or the data register of any access; LR also holds a constant or a shift
+count that does not fit an instruction. Float temporaries are d0, d2, d4 and
+d6, each also a Q register with S views, so one allocated `FloatReg` holds an
+F32, an F64 or a vector. Vectors also have q8 to q15, which have no S view, so
+only `allocVector` hands them out.
+
+The encoder (`arm32/Emit.zig`) encodes exactly what it is asked to. An
+immediate A32 cannot encode is rejected by an argument type (`ModImm`) or an
+assertion, never re-encoded behind the caller's back. A32 reads PC as the
+instruction's address + 8, so a PC-relative offset counts from there.
+
+The CPU floor has no divide instruction, so integer division, and the
+conversion of a 64-bit integer to a float, call compiler-rt's `__aeabi_*`
+routines (`AeabiFunction`). A program links them from compiler-rt; code an
+arm32 compiler runs in its own process gets them from the compiler binary's
+own compiler-rt (`native_runtime_libcalls.arm_eabi_routines`).
+
+Objects are ELF32 with REL relocations, so each addend is in the field it
+patches, and carry the hard-float attribute. The dev backend emits five
+relocation kinds: `R_ARM_CALL` for a call (the linker may turn it into `blx`
+for a Thumb target, which it may not do for `R_ARM_JUMP24`), `R_ARM_ABS32`
+for a pointer in data, the
+`R_ARM_MOVW_PREL_NC` and `R_ARM_MOVT_PREL` pair for a PC-relative address,
+and `R_ARM_REL32` for a function's address in `.eh_frame`.
+
+### arm32 Testing
+
+No arm32 test needs arm32 hardware: the programs run on a Linux host under
+`qemu-arm-static -cpu cortex-a9`, which raises SIGILL for an instruction above
+the CPU floor.
+
+- The assembler is the encoder's oracle. Each entry of
+  `ci/arm32_encoding_oracle.s` pairs A32 assembly with the `Emit` call that
+  must produce the same bytes. `zig build run-arm32-encoding-oracle` writes
+  `src/backend/dev/arm32/encoding_oracle_tests.zig` from it, so `zig build
+  test` needs no external tool, and `zig build
+  run-check-arm32-encoding-oracle` checks that the file is current.
+- `zig build run-check-arm32-link-smoke` links an object that uses each
+  relocation kind with a C `main` and checks what the linker resolved.
+- `zig build run-check-arm32-linked` compiles small Roc expressions for arm32
+  with both specialization strategies, links each with a C host, and runs it
+  under qemu (`ci/arm32_linked_tests.zig`). A case is an expression, never a
+  module: compile-time evaluation computes a module's constant `main` on the
+  host, so its object would only print a stored value.
+- The eval test runner, built for `arm32musl` and run under qemu, runs the
+  eval corpus on a 4-byte-word host, where compile-time evaluation runs native
+  arm32 code.
+- The int platform's test app, built with `roc build --target=arm32musl
+  --opt=dev` on each host, runs under qemu and must print what the x64musl app
+  prints. Its `arm32linux` build is built only, since running it needs the
+  target's dynamic loader.
+- The SIMD corpus (`test/simd/differential.roc`), built for `arm32musl` with
+  the dev backend, runs under qemu and checks every SIMD operation against its
+  scalar reference.
+- `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
+  the CLI platform tests for arm32 locally.
+
+MiniCI runs the encoding-oracle check and link smoke on every pull request.
+`ci_cross_compile.yml` runs the rest in its `arm32musl` lanes, nightly through
+`nightly_gate.yml`.
 
 ### arm32 Limits
 
