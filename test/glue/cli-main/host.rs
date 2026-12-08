@@ -412,12 +412,12 @@ pub extern "C" fn roc_cli_many(
     arg1: u16,
     arg2: u32,
     arg3: u64,
-    arg4: u128,
+    arg4: abi::RocU128,
     arg5: i8,
     arg6: i16,
     arg7: i32,
     arg8: i64,
-    arg9: i128,
+    arg9: abi::RocI128,
     arg10: f32,
     arg11: f64,
     arg12: abi::RocDec,
@@ -440,7 +440,7 @@ pub extern "C" fn roc_cli_shape(arg0: abi::CircleOrEmptyOrRect, arg1: abi::CliHo
 }
 
 #[no_mangle]
-pub extern "C" fn roc_cli_wide(arg0: abi::RocDec, arg1: i128, arg2: u128) -> abi::CliHostWideRetRecord {
+pub extern "C" fn roc_cli_wide(arg0: abi::RocDec, arg1: abi::RocI128, arg2: abi::RocU128) -> abi::CliHostWideRetRecord {
     let _ = (arg0, arg1, arg2);
     env_mut().fail(format_args!("roc_cli_wide was called"));
     unsafe { core::mem::zeroed() }

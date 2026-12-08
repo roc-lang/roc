@@ -12,6 +12,26 @@ static size_t dealloc_count = 0;
 static size_t failure_count = 0;
 static char report[512];
 
+/* RocI128 and RocU128 are 128-bit integers where the compiler has them and
+ * two words otherwise (32-bit Arm). */
+static RocI128 make_i128(uint64_t hi, uint64_t lo) {
+#if defined(__SIZEOF_INT128__)
+    return (RocI128)(((unsigned __int128)hi << 64) | lo);
+#else
+    RocI128 value = { .lo = lo, .hi = (int64_t)hi };
+    return value;
+#endif
+}
+
+static RocU128 make_u128(uint64_t hi, uint64_t lo) {
+#if defined(__SIZEOF_INT128__)
+    return ((RocU128)hi << 64) | lo;
+#else
+    RocU128 value = { .lo = lo, .hi = hi };
+    return value;
+#endif
+}
+
 static uintptr_t align_forward(uintptr_t value, size_t alignment) {
     return (value + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
 }
@@ -159,14 +179,19 @@ static void run_contract(void) {
         record_failure("B.Result message mismatch");
     }
 
-    RocDec dec = { .num = (__int128)1250000000000000000LL };
-    if (roc_dec(dec).num != dec.num) {
+    RocDec dec = { .num = make_i128(0, 1250000000000000000ULL) };
+    RocDec dec_back = roc_dec(dec);
+    if (memcmp(&dec_back, &dec, sizeof(dec)) != 0) {
         record_failure("Dec identity mismatch");
     }
-    if (roc_i128((__int128)-123456789) != (__int128)-123456789) {
+    const RocI128 i128_value = make_i128(UINT64_MAX, (uint64_t)-123456789LL);
+    const RocI128 i128_back = roc_i128(i128_value);
+    if (memcmp(&i128_back, &i128_value, sizeof(i128_value)) != 0) {
         record_failure("I128 identity mismatch");
     }
-    if (roc_u128((unsigned __int128)123456789u) != (unsigned __int128)123456789u) {
+    const RocU128 u128_value = make_u128(0, 123456789u);
+    const RocU128 u128_back = roc_u128(u128_value);
+    if (memcmp(&u128_back, &u128_value, sizeof(u128_value)) != 0) {
         record_failure("U128 identity mismatch");
     }
 

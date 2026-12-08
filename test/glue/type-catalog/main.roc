@@ -13,6 +13,9 @@ platform ""
         "roc_dec": dec_for_host,
         "roc_i128": i128_for_host,
         "roc_u128": u128_for_host,
+        "roc_wide_list": wide_list_for_host,
+        "roc_wide_box": wide_box_for_host,
+        "roc_wide_record": wide_record_for_host,
         "roc_single_payload": single_payload_for_host,
         "roc_single_no_payload": single_no_payload_for_host,
         "roc_multi_payload": multi_payload_for_host!,
@@ -32,6 +35,7 @@ platform ""
         x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
         arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
         arm64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"], output: Exe },
+        arm32musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a"], output: Exe },
         wasm32: {
             inputs: ["host.wasm", app],
             output: Shared,
@@ -63,6 +67,19 @@ catalog_union_for_host : {} -> Catalog.CatalogUnion
 catalog_union_for_host = |_| {
     Payload({ id: 9, name: "payload", flags: [True, False, True] })
 }
+
+# 128-bit values are 16-aligned on every target: a list's header and a box's
+# allocation are sized for that, and a single-variant wrapper, which the glue
+# renders as its payload, keeps the alignment as a record field. The list and
+# the box are built from the argument, so they are allocated, not constants.
+wide_list_for_host : I128 -> List(I128)
+wide_list_for_host = |first| [first, 2, -3]
+
+wide_box_for_host : I128 -> Box(I128)
+wide_box_for_host = |value| Box.box(value)
+
+wide_record_for_host : {} -> { byte : U8, wide : [Wide(I128)], count : U128 }
+wide_record_for_host = |_| { byte: 7, wide: Wide(-5), count: 9 }
 
 box_payload_for_host : {} -> Box(Catalog.PayloadAlias)
 box_payload_for_host = |_| {

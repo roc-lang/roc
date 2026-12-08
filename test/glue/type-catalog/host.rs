@@ -215,10 +215,10 @@ fn run_contract() {
     if unsafe { abi::roc_dec(dec) }.num != dec.num {
         fail("Dec identity mismatch");
     }
-    if unsafe { abi::roc_i128(-123456789) } != -123456789 {
+    if i128::from(unsafe { abi::roc_i128(abi::RocI128::from(-123456789_i128)) }) != -123456789 {
         fail("I128 identity mismatch");
     }
-    if unsafe { abi::roc_u128(123456789) } != 123456789 {
+    if u128::from(unsafe { abi::roc_u128(abi::RocU128::from(123456789_u128)) }) != 123456789 {
         fail("U128 identity mismatch");
     }
 

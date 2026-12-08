@@ -112,6 +112,17 @@ jobs:
           command: zig build update-test-fixtures -Dplatform=fx
           retry_count: 3
 
+      # Generated Zig, Rust and C glue, each with a host built for arm32musl
+      # and an app built with the dev backend, run under qemu on the CPU
+      # floor. The Rust hosts need the 32-bit Arm target (setup-rust).
+      - name: Set up Rust (arm32)
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        uses: ./.github/actions/setup-rust
+
+      - name: Run the glue runtime tests on arm32
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: zig build run-test-cli -- --suite glue --glue-target arm32 --filter "glue runtime"
+
       # The self-checking SIMD corpus, built with the dev backend and run
       # under qemu on the CPU floor. It prints its PASS line only when every
       # SIMD operation matches its scalar reference.

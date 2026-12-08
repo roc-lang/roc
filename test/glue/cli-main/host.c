@@ -243,6 +243,24 @@ static RocStr roc_str_small(const char *bytes) {
     return result;
 }
 
+/* A string of any length: small when it fits in a RocStr (23 bytes on 64-bit
+ * targets, 11 on 32-bit ones), otherwise one refcounted allocation. */
+static RocStr roc_str_from(const char *bytes) {
+    const size_t len = strlen(bytes);
+    if (len < sizeof(RocStr)) {
+        return roc_str_small(bytes);
+    }
+    uint8_t *base = roc_alloc(sizeof(size_t) + len, ROC_ALIGNOF(size_t));
+    uint8_t *data = base + sizeof(size_t);
+    ((intptr_t *)data)[-1] = 1;
+    memcpy(data, bytes, len);
+    return (RocStr){
+        .bytes = data,
+        .capacity_or_alloc_ptr = len << 1,
+        .length = len,
+    };
+}
+
 static int roc_str_is_small(RocStr str) {
     return (intptr_t)str.length < 0;
 }
@@ -345,7 +363,7 @@ static RocList make_args(void) {
 }
 
 RocStr roc_cli_read(void) {
-    return roc_str_small("contract-input");
+    return roc_str_from("contract-input");
 }
 
 void roc_cli_log(RocStr arg0) {
@@ -381,12 +399,12 @@ CliHostManyResult roc_cli_many(
     uint16_t arg1,
     uint32_t arg2,
     uint64_t arg3,
-    unsigned __int128 arg4,
+    RocU128 arg4,
     int8_t arg5,
     int16_t arg6,
     int32_t arg7,
     int64_t arg8,
-    __int128 arg9,
+    RocI128 arg9,
     float arg10,
     double arg11,
     RocDec arg12,
@@ -421,7 +439,7 @@ CliHostNamedRecord roc_cli_shape(CircleOrEmptyOrRect arg0, CliHostShapeArg1 arg1
     return result;
 }
 
-CliHostWide roc_cli_wide(RocDec arg0, __int128 arg1, unsigned __int128 arg2) {
+CliHostWide roc_cli_wide(RocDec arg0, RocI128 arg1, RocU128 arg2) {
     (void)arg0;
     (void)arg1;
     (void)arg2;
