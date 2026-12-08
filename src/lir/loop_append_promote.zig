@@ -1658,7 +1658,7 @@ const Pass = struct {
         if (rewrite_site_count == 0) return false;
 
         // Qualified: thread the slack.
-        try self.apply(scan, &chain_defs, &chain_params, argument_entries.items, threads_owned, loop_stmt, list_param, max_join_id, new_locals);
+        try self.apply(scan, &chain_defs, &chain_params, argument_entries.items, threads_owned, max_join_id, new_locals);
         return true;
     }
 
@@ -1833,8 +1833,6 @@ const Pass = struct {
         chain_params: *collections.DenseMap(LocalId, CFStmtId),
         argument_entries: []const ArgumentEntry,
         threads_owned: bool,
-        loop_stmt: CFStmtId,
-        list_param: LocalId,
         max_join_id: *u32,
         new_locals: *std.ArrayList(LocalId),
     ) ResourceError!void {
@@ -1844,6 +1842,14 @@ const Pass = struct {
         // overwrites or ownership queries also carry an owned flag (one
         // when the list uniquely owns a non-slice allocation, so a set may
         // run in place and a query answers one).
+        const isLoopJoin = struct {
+            fn check(s: *const Scan, stmt: CFStmtId) bool {
+                for (s.joins.items) |info| {
+                    if (info.stmt == stmt) return info.has_back_edge;
+                }
+                return false;
+            }
+        }.check;
         var slack_params = collections.DenseMap(LocalId, LocalId).init(allocator);
         defer slack_params.deinit();
         var owned_params = collections.DenseMap(LocalId, LocalId).init(allocator);
@@ -1854,7 +1860,8 @@ const Pass = struct {
                 const slack_param = try self.freshLocal(.u64, new_locals);
                 try slack_params.put(entry.key_ptr.*, slack_param);
                 // Extend the owning join's parameter span.
-                const join_ptr = &self.store.getCFStmtPtr(entry.value_ptr.*).join;
+                const owner_join = entry.value_ptr.*;
+                const join_ptr = &self.store.getCFStmtPtr(owner_join).join;
                 const old_params = self.store.getLocalSpan(join_ptr.params);
                 var params = std.ArrayList(LocalId).empty;
                 defer params.deinit(allocator);
@@ -1865,8 +1872,12 @@ const Pass = struct {
                     try owned_params.put(entry.key_ptr.*, owned_param);
                     try params.append(allocator, owned_param);
                     try self.owned_defs.put(owned_param, .empty);
-                    if (entry.key_ptr.* == list_param) {
-                        const version = try self.loopVersion(loop_stmt);
+                    // Register every loop join in the promoted chain (not only
+                    // the outermost `loop_stmt` that seeded `promoteParam`), so
+                    // inner leaf loops nested inside non-leaf outer loops are
+                    // eligible for unique-only versioning (Z3 #38).
+                    if (isLoopJoin(scan, owner_join)) {
+                        const version = try self.loopVersion(owner_join);
                         try version.owned_params.append(allocator, owned_param);
                     }
                 }
@@ -2221,7 +2232,8 @@ const Pass = struct {
         // incoming list.
         for (scan.edges.items) |edge| {
             if (edge.kind != .param_write) continue;
-            if (!chain_params.contains(edge.target)) continue;
+            const owner_join = chain_params.get(edge.target) orelse continue;
+            const target_loop: ?CFStmtId = if (isLoopJoin(scan, owner_join)) owner_join else null;
             const slack_param = slack_params.get(edge.target).?;
             const original = self.store.getCFStmtImmediate(edge.stmt).set_local;
             const original_origin = self.store.stmtOrigin(edge.stmt);
@@ -2235,7 +2247,7 @@ const Pass = struct {
                     const owned_param = owned_params.get(edge.target).?;
                     const owned = owned_of.get(edge.source).?;
                     try self.noteOwnedDef(owned_param, .{ .local = owned });
-                    if (edge.target == list_param) try self.noteLoopEdge(loop_stmt, original.next, owned);
+                    if (target_loop) |tl| try self.noteLoopEdge(tl, original.next, owned);
                     forward = try self.store.addCFStmt(.{ .set_local = .{
                         .target = owned_param,
                         .value = owned,
@@ -2251,7 +2263,7 @@ const Pass = struct {
                 } }, origin);
             } else {
                 std.debug.assert(edge.flow == .entry);
-                try self.wireEntryWrite(edge.stmt, edge.target, edge.source, original.next, original_origin, slack_param, if (threads_owned) owned_params.get(edge.target).? else null, loop_stmt, list_param, new_locals);
+                try self.wireEntryWrite(edge.stmt, edge.target, edge.source, original.next, original_origin, slack_param, if (threads_owned) owned_params.get(edge.target).? else null, target_loop, new_locals);
             }
         }
 
@@ -2259,9 +2271,11 @@ const Pass = struct {
         // parameter already holds, so the jump is preceded by an entry write
         // of that argument into its own parameter.
         for (argument_entries) |entry| {
+            const owner_join = chain_params.get(entry.param).?;
+            const target_loop: ?CFStmtId = if (isLoopJoin(scan, owner_join)) owner_join else null;
             const jump_origin = self.store.stmtOrigin(entry.jump);
             const jump = try self.store.addCFStmt(self.store.getCFStmt(entry.jump), jump_origin);
-            try self.wireEntryWrite(entry.jump, entry.param, entry.param, jump, jump_origin, slack_params.get(entry.param).?, if (threads_owned) owned_params.get(entry.param).? else null, loop_stmt, list_param, new_locals);
+            try self.wireEntryWrite(entry.jump, entry.param, entry.param, jump, jump_origin, slack_params.get(entry.param).?, if (threads_owned) owned_params.get(entry.param).? else null, target_loop, new_locals);
         }
 
         try self.noteSlackChains(scan, chain_params, &slack_params, threads_owned);
@@ -2280,8 +2294,7 @@ const Pass = struct {
         write_origin: LIR.StmtOrigin,
         slack_param: LocalId,
         owned_param: ?LocalId,
-        loop_stmt: CFStmtId,
-        list_param: LocalId,
+        target_loop: ?CFStmtId,
         new_locals: *std.ArrayList(LocalId),
     ) ResourceError!void {
         const origin = promoteOrigin(write_origin);
@@ -2298,7 +2311,7 @@ const Pass = struct {
             const measured_owned = try self.freshLocal(.u64, new_locals);
             owned = measured_owned;
             try self.noteOwnedDef(flag_param, .{ .local = measured_owned });
-            if (param == list_param) try self.noteLoopEdge(loop_stmt, next, measured_owned);
+            if (target_loop) |tl| try self.noteLoopEdge(tl, next, measured_owned);
             forward = try self.store.addCFStmt(.{ .set_local = .{
                 .target = flag_param,
                 .value = measured_owned,
@@ -2927,26 +2940,39 @@ const Pass = struct {
             while (try stmts.next()) |_| size += 1;
             try candidates.append(allocator, .{ .stmt = entry.key_ptr.*, .size = size });
         }
-        // Only leaf loops are versioned: promoted loops that contain neither
-        // another promoted loop nor a procedure call. Versioning exists to
-        // take the per-set flag branch out of a loop the backend could
-        // otherwise vectorize or schedule as one block; a loop that calls a
-        // procedure or nests another versioned loop is not such a loop, and
-        // cloning its body doubles the emitted code for every level of
-        // nesting while removing one predictable branch per site next to a
-        // call. Such a loop keeps its flag-dispatched sets.
+        // Only leaf loops are versioned: promoted loops whose own loop cycle
+        // contains neither another promoted loop nor a procedure call (Z3 #37).
+        // Checking only on-cycle statements (rather than all statements
+        // reachable from `join.body`) avoids rejecting a pure leaf loop merely
+        // because its post-exit continuation—which `shareLoopExits` hoists
+        // out before cloning—contains calls or sibling promoted loops.
         var leaves = std.ArrayList(Candidate).empty;
         defer leaves.deinit(allocator);
+        var cycle_stmts = std.ArrayList(CFStmtId).empty;
+        defer cycle_stmts.deinit(allocator);
+        var candidate_set = collections.DenseMap(CFStmtId, void).init(allocator);
+        defer candidate_set.deinit();
+        for (candidates.items) |candidate| try candidate_set.put(candidate.stmt, {});
+
         for (candidates.items) |candidate| {
+            const join = self.store.getCFStmtImmediate(candidate.stmt).join;
+            try body_clone.collectLoopCycleStmts(self.store, join, allocator, &cycle_stmts);
+            if (cycle_stmts.items.len == 0) continue;
             var leaf = true;
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(candidate.stmt).join.body, self.analysis);
-            defer stmts.deinit();
-            while (try stmts.next()) |stmt_id| {
-                for (candidates.items) |other| {
-                    if (other.stmt != candidate.stmt and other.stmt == stmt_id) leaf = false;
+            var has_foldable_site = false;
+            for (cycle_stmts.items) |stmt_id| {
+                if (stmt_id != candidate.stmt and candidate_set.contains(stmt_id)) {
+                    leaf = false;
+                    break;
+                }
+                if (self.set_dispatches.contains(stmt_id) or self.answered_queries.contains(stmt_id)) {
+                    has_foldable_site = true;
                 }
                 switch (self.store.getCFStmtImmediate(stmt_id).*) {
-                    .assign_call, .assign_call_erased => leaf = false,
+                    .assign_call, .assign_call_erased => {
+                        leaf = false;
+                        break;
+                    },
                     .init_uninitialized,
                     .assign_ref,
                     .assign_literal,
@@ -2978,12 +3004,11 @@ const Pass = struct {
                     .crash,
                     => {},
                 }
-                if (!leaf) break;
             }
-            if (leaf) try leaves.append(allocator, candidate);
+            if (leaf and has_foldable_site) try leaves.append(allocator, candidate);
         }
         for (leaves.items) |candidate| {
-            try self.versionLoop(proc_body, candidate.stmt, max_join_id, new_locals);
+            try self.versionLoop(proc_body, candidate.stmt, &candidate_set, max_join_id, new_locals);
         }
     }
 
@@ -3612,7 +3637,14 @@ const Pass = struct {
 
     /// Split one promoted loop into a head that dispatches on its owned
     /// flags and a nested unique-only copy of its body.
-    fn versionLoop(self: *Pass, proc_body: CFStmtId, loop_stmt: CFStmtId, max_join_id: *u32, new_locals: *std.ArrayList(LocalId)) ResourceError!void {
+    fn versionLoop(
+        self: *Pass,
+        proc_body: CFStmtId,
+        loop_stmt: CFStmtId,
+        candidate_set: *const collections.DenseMap(CFStmtId, void),
+        max_join_id: *u32,
+        new_locals: *std.ArrayList(LocalId),
+    ) ResourceError!void {
         const origin = promoteOrigin(self.store.stmtOrigin(loop_stmt));
         const allocator = self.allocator;
         const join = self.store.getCFStmtImmediate(loop_stmt).join;
@@ -3624,6 +3656,28 @@ const Pass = struct {
         var exits = std.ArrayList(body_clone.LoopExit).empty;
         defer exits.deinit(allocator);
         try body_clone.shareLoopExits(self.store, join, proc_body, max_join_id, self.analysis, allocator, &exits, new_locals, origin.kind);
+
+        // If an exit could not be shared and still leaves another promoted
+        // loop inside `join.body`, keep the shared exits already extracted and
+        // skip cloning so nested loops never duplicate code exponentially.
+        {
+            var contains_other_promoted = false;
+            var rem_stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
+            defer rem_stmts.deinit();
+            while (try rem_stmts.next()) |stmt_id| {
+                if (stmt_id != loop_stmt and candidate_set.contains(stmt_id)) {
+                    contains_other_promoted = true;
+                    break;
+                }
+            }
+            if (contains_other_promoted) {
+                if (exits.items.len != 0) {
+                    const wrapped_body = try body_clone.declareLoopExits(self.store, exits.items, join.body, origin);
+                    self.store.getCFStmtPtr(loop_stmt).join.body = wrapped_body;
+                }
+                return;
+            }
+        }
 
         // Flags that may be zero inside the copy: measurements of lists the
         // chain did not carry, and every flag fed by one, to a fixpoint. The
@@ -3697,6 +3751,67 @@ const Pass = struct {
             }
         }
 
+        // Phase R8-b1 (Z3 #43): `unique_loop` is entered only when every `flag`
+        // in `flags` is `1`. If no statement reachable in `join.body` defines
+        // `flag` via a non-`set_local` or writes a value not guaranteed to be `1`
+        // inside the unique copy, then `flag` stays `1` throughout `unique_loop`
+        // and every `set_local(flag, _)` inside the copy is a provable no-op.
+        var elide_flag_sets = collections.DenseMap(LocalId, void).init(allocator);
+        defer elide_flag_sets.deinit();
+        {
+            var flag_unsafe = collections.DenseMap(LocalId, void).init(allocator);
+            defer flag_unsafe.deinit();
+            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
+            defer stmts.deinit();
+            while (try stmts.next()) |stmt_id| {
+                const st = self.store.getCFStmtImmediate(stmt_id).*;
+                switch (st) {
+                    .set_local => |sl| {
+                        if (containsLocal(flags, sl.target)) {
+                            const val_is_one = containsLocal(flags, sl.value) or
+                                known_one.contains(sl.value) or
+                                (self.owned_defs.contains(sl.value) and !non_static.contains(sl.value));
+                            if (!val_is_one) try flag_unsafe.put(sl.target, {});
+                        }
+                    },
+                    .init_uninitialized => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_ref => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_literal => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_low_level => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_call => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_call_erased => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_packed_erased_fn => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_list => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_struct => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .assign_tag => |s| if (containsLocal(flags, s.target)) try flag_unsafe.put(s.target, {}),
+                    .store_struct => |s| if (containsLocal(flags, s.dest)) try flag_unsafe.put(s.dest, {}),
+                    .store_tag => |s| if (containsLocal(flags, s.dest)) try flag_unsafe.put(s.dest, {}),
+                    .free => |s| if (containsLocal(flags, s.value)) try flag_unsafe.put(s.value, {}),
+                    .switch_initialized_payload => |s| if (containsLocal(flags, s.payload)) try flag_unsafe.put(s.payload, {}),
+                    .dyn => |s| if (s.target) |t| if (containsLocal(flags, t)) try flag_unsafe.put(t, {}),
+                    .incref,
+                    .decref,
+                    .decref_if_initialized,
+                    .debug,
+                    .expect,
+                    .expect_err,
+                    .runtime_error,
+                    .comptime_exhaustiveness_failed,
+                    .join,
+                    .jump,
+                    .switch_stmt,
+                    .str_match,
+                    .str_match_set,
+                    .ret,
+                    .crash,
+                    => {},
+                }
+            }
+            for (flags) |flag| {
+                if (!flag_unsafe.contains(flag)) try elide_flag_sets.put(flag, {});
+            }
+        }
+
         // The copy gets fresh locals for values that live entirely inside the
         // body, so its stores and loads never share a slot with the cold
         // arm's calls; everything else, the parameters included, is shared.
@@ -3713,6 +3828,7 @@ const Pass = struct {
             .fold = &fold,
             .answered = &answered,
             .known_one = &known_one,
+            .elide_flag_sets = &elide_flag_sets,
             .renamable = &renamable,
             .join_map = collections.DenseMap(LIR.JoinPointId, LIR.JoinPointId).init(allocator),
             .max_join_id = max_join_id,
@@ -3783,6 +3899,8 @@ const VersionRewriter = struct {
     answered: *const collections.DenseMap(CFStmtId, void),
     /// Locals that hold one wherever the copy reads them.
     known_one: *const collections.DenseMap(LocalId, void),
+    /// Loop ownership flag params guaranteed to remain `1` throughout the copy.
+    elide_flag_sets: *const collections.DenseMap(LocalId, void),
     renamable: *const collections.DenseMap(LocalId, void),
     join_map: collections.DenseMap(LIR.JoinPointId, LIR.JoinPointId),
     max_join_id: *u32,
@@ -3826,6 +3944,10 @@ const VersionRewriter = struct {
                 if (!self.answered.contains(old_id)) return .none;
                 return body_clone.Intercept.one(s.next);
             },
+            .set_local => |s| {
+                if (self.elide_flag_sets.contains(s.target)) return body_clone.Intercept.one(s.next);
+                return .none;
+            },
             .init_uninitialized,
             .assign_ref,
             .assign_literal,
@@ -3837,7 +3959,6 @@ const VersionRewriter = struct {
             .assign_tag,
             .store_struct,
             .store_tag,
-            .set_local,
             .dyn,
             .debug,
             .expect,
@@ -3873,7 +3994,7 @@ const VersionRewriter = struct {
                 .remainder = cloned[1],
                 .extra = try cloner.mapJoinExtra(s.extra),
             } }, origin),
-            .switch_stmt => return cloned[0],
+            .switch_stmt, .set_local => return cloned[0],
             .assign_low_level => |s| {
                 const target = try cloner.mapLocal(s.target);
                 return try cloner.store.addCFStmt(.{ .assign_literal = .{
@@ -3882,7 +4003,7 @@ const VersionRewriter = struct {
                     .next = cloned[0],
                 } }, origin);
             },
-            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => unreachable, // interceptStmt returns children only for join, switch_stmt and an answered query
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => unreachable, // interceptStmt returns children only for join, switch_stmt, elided set_local and an answered query
         }
     }
 };
@@ -5646,6 +5767,245 @@ test "promote versions a set loop into a dispatching head and a unique-only copy
     try testing.expectEqual(BodyShape{ .unchecked_sets = 1, .jumps_to_copy = 1 }, hot);
     const cold = try shapeOf(store, alias_a, head.id, copy.id);
     try testing.expectEqual(BodyShape{ .switches = 1, .checked_sets = 1, .unchecked_sets = 1, .jumps_to_head = 1 }, cold);
+}
+
+test "promote versions a leaf set loop when a post-exit continuation contains a call" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // A helper procedure called strictly after the loop exits.
+    const helper_arg = try store.addLocal(.{ .layout_idx = f.list });
+    const helper_ret = try store.addCFStmt(.{ .ret = .{ .value = helper_arg } }, .test_fixture);
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(99),
+        .args = try store.addLocalSpan(&.{helper_arg}),
+        .body = .some(helper_ret),
+        .ret_layout = f.list,
+    }, .none);
+
+    // loop J(out):
+    //   body: switch cond {
+    //           1: a = ref out; s = list_set(a, 0, 9); b = ref s; set out := b; jump J
+    //           default: c1 = ref out; c2 = ref c1; c3 = ref c2; r = call helper(c3); ret r
+    //         }
+    //   remainder: set out := init; jump J
+    const out = try store.addLocal(.{ .layout_idx = f.list });
+    const init_list = try store.addLocal(.{ .layout_idx = f.list });
+    const cond = try store.addLocal(.{ .layout_idx = .u8 });
+    const a = try store.addLocal(.{ .layout_idx = f.list });
+    const s = try store.addLocal(.{ .layout_idx = f.list });
+    const b = try store.addLocal(.{ .layout_idx = f.list });
+    const c1 = try store.addLocal(.{ .layout_idx = f.list });
+    const c2 = try store.addLocal(.{ .layout_idx = f.list });
+    const c3 = try store.addLocal(.{ .layout_idx = f.list });
+    const res = try store.addLocal(.{ .layout_idx = f.list });
+    const join_id = f.freshJoinPointId();
+
+    const back_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const back_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out,
+        .value = b,
+        .mode = .initialize_join_param,
+        .next = back_jump,
+    } }, .test_fixture);
+    const alias_b = try store.addCFStmt(.{ .assign_ref = .{
+        .target = b,
+        .op = .local(s),
+        .next = back_set,
+    } }, .test_fixture);
+    const site = try addSetSite(&f, s, a, alias_b);
+    const alias_a = try store.addCFStmt(.{ .assign_ref = .{
+        .target = a,
+        .op = .local(out),
+        .next = site,
+    } }, .test_fixture);
+
+    const exit_ret = try store.addCFStmt(.{ .ret = .{ .value = res } }, .test_fixture);
+    const exit_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = res,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{c3}),
+        .next = exit_ret,
+    } }, .test_fixture);
+    const exit_c3 = try store.addCFStmt(.{ .assign_ref = .{ .target = c3, .op = .local(c2), .next = exit_call } }, .test_fixture);
+    const exit_c2 = try store.addCFStmt(.{ .assign_ref = .{ .target = c2, .op = .local(c1), .next = exit_c3 } }, .test_fixture);
+    const exit_c1 = try store.addCFStmt(.{ .assign_ref = .{ .target = c1, .op = .local(out), .next = exit_c2 } }, .test_fixture);
+
+    const branch = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = alias_a }}),
+        .default_branch = exit_c1,
+        .continuation = null,
+    } }, .test_fixture);
+
+    const entry_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const entry_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out,
+        .value = init_list,
+        .mode = .initialize_join_param,
+        .next = entry_jump,
+    } }, .test_fixture);
+    const loop = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{out}),
+        .body = branch,
+        .remainder = entry_set,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(100),
+        .args = try store.addLocalSpan(&.{ init_list, cond }),
+        .body = .some(loop),
+        .ret_layout = f.list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    // `shareLoopExits` hoists the post-exit call join above the dispatch, and
+    // the loop is versioned into a dispatching head + unique-only copy.
+    const head = store.getCFStmtImmediate(loop).join;
+    var cur = head.body;
+    while (store.getCFStmtImmediate(cur).* == .join) {
+        cur = store.getCFStmtImmediate(cur).join.remainder;
+    }
+    const dispatch = store.getCFStmtImmediate(cur).switch_stmt;
+    try testing.expect(dispatch.default_is_cold);
+    const copy = store.getCFStmtImmediate(GuardedList.at(store.getCFSwitchBranches(dispatch.branches), 0).body).join;
+    try testing.expect(copy.id != head.id);
+    const hot = try shapeOf(store, copy.body, head.id, copy.id);
+    try testing.expectEqual(@as(usize, 0), hot.checked_sets);
+    try testing.expectEqual(@as(usize, 1), hot.unchecked_sets);
+    try testing.expectEqual(@as(usize, 1), hot.jumps_to_copy);
+}
+
+test "promote versions an inner leaf set loop nested inside a non-leaf outer loop" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    const helper_arg = try store.addLocal(.{ .layout_idx = .u64 });
+    const helper_ret = try store.addCFStmt(.{ .ret = .{ .value = helper_arg } }, .test_fixture);
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(101),
+        .args = try store.addLocalSpan(&.{helper_arg}),
+        .body = .some(helper_ret),
+        .ret_layout = .u64,
+    }, .none);
+
+    // outer_loop(out_o):
+    //   inner_loop(out_i):
+    //     switch cond_i {
+    //       1: a = ref out_i; s = list_set(a, 0, 9); b = ref s; set out_i := b; jump inner_loop
+    //       default: _ = call helper(z); set out_o := out_i; switch cond_o { 1: jump outer_loop, default: ret out_o }
+    //     }
+    //   remainder: set out_i := out_o; jump inner_loop
+    const out_o = try store.addLocal(.{ .layout_idx = f.list });
+    const out_i = try store.addLocal(.{ .layout_idx = f.list });
+    const init_list = try store.addLocal(.{ .layout_idx = f.list });
+    const cond_o = try store.addLocal(.{ .layout_idx = .u8 });
+    const cond_i = try store.addLocal(.{ .layout_idx = .u8 });
+    const z = try store.addLocal(.{ .layout_idx = .u64 });
+    const hres = try store.addLocal(.{ .layout_idx = .u64 });
+    const a = try store.addLocal(.{ .layout_idx = f.list });
+    const s = try store.addLocal(.{ .layout_idx = f.list });
+    const b = try store.addLocal(.{ .layout_idx = f.list });
+    const outer_id = f.freshJoinPointId();
+    const inner_id = f.freshJoinPointId();
+
+    const inner_back_jump = try store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture);
+    const inner_back_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out_i,
+        .value = b,
+        .mode = .initialize_join_param,
+        .next = inner_back_jump,
+    } }, .test_fixture);
+    const alias_b = try store.addCFStmt(.{ .assign_ref = .{ .target = b, .op = .local(s), .next = inner_back_set } }, .test_fixture);
+    const site = try addSetSite(&f, s, a, alias_b);
+    const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out_i), .next = site } }, .test_fixture);
+
+    const outer_back_jump = try store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+    const outer_ret = try store.addCFStmt(.{ .ret = .{ .value = out_o } }, .test_fixture);
+    const outer_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond_o,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = outer_back_jump }}),
+        .default_branch = outer_ret,
+        .continuation = null,
+    } }, .test_fixture);
+    const outer_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out_o,
+        .value = out_i,
+        .mode = .initialize_join_param,
+        .next = outer_sw,
+    } }, .test_fixture);
+    const outer_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = hres,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{z}),
+        .next = outer_set,
+    } }, .test_fixture);
+
+    const inner_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond_i,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = alias_a }}),
+        .default_branch = outer_call,
+        .continuation = null,
+    } }, .test_fixture);
+    const inner_entry_jump = try store.addCFStmt(.{ .jump = .{ .target = inner_id } }, .test_fixture);
+    const inner_entry_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out_i,
+        .value = out_o,
+        .mode = .initialize_join_param,
+        .next = inner_entry_jump,
+    } }, .test_fixture);
+    const inner_loop = try store.addCFStmt(.{ .join = .{
+        .id = inner_id,
+        .params = try store.addLocalSpan(&.{out_i}),
+        .body = inner_sw,
+        .remainder = inner_entry_set,
+    } }, .test_fixture);
+
+    const outer_entry_jump = try store.addCFStmt(.{ .jump = .{ .target = outer_id } }, .test_fixture);
+    const outer_entry_set = try store.addCFStmt(.{ .set_local = .{
+        .target = out_o,
+        .value = init_list,
+        .mode = .initialize_join_param,
+        .next = outer_entry_jump,
+    } }, .test_fixture);
+    const outer_loop = try store.addCFStmt(.{ .join = .{
+        .id = outer_id,
+        .params = try store.addLocalSpan(&.{out_o}),
+        .body = inner_loop,
+        .remainder = outer_entry_set,
+    } }, .test_fixture);
+
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(102),
+        .args = try store.addLocalSpan(&.{ init_list, cond_o, cond_i, z }),
+        .body = .some(outer_loop),
+        .ret_layout = f.list,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    // The outer loop contains a call, so it is NOT versioned; the inner leaf
+    // loop IS versioned into a dispatching head + unique-only copy.
+    const inner_head = store.getCFStmtImmediate(inner_loop).join;
+    var cur = inner_head.body;
+    while (store.getCFStmtImmediate(cur).* == .join) {
+        cur = store.getCFStmtImmediate(cur).join.remainder;
+    }
+    const dispatch = store.getCFStmtImmediate(cur).switch_stmt;
+    try testing.expect(dispatch.default_is_cold);
+    const copy = store.getCFStmtImmediate(GuardedList.at(store.getCFSwitchBranches(dispatch.branches), 0).body).join;
+    try testing.expect(copy.id != inner_head.id);
+    const hot = try shapeOf(store, copy.body, inner_head.id, copy.id);
+    try testing.expectEqual(@as(usize, 0), hot.checked_sets);
+    try testing.expectEqual(@as(usize, 1), hot.unchecked_sets);
+    try testing.expectEqual(@as(usize, 1), hot.jumps_to_copy);
 }
 
 test "promote keeps a foreign back edge on the head inside the copy" {

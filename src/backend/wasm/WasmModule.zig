@@ -128,12 +128,23 @@ pub const Op = struct {
     pub const i32_load8_u: u8 = 0x2D;
     pub const i32_load16_s: u8 = 0x2E;
     pub const i32_load16_u: u8 = 0x2F;
+    pub const i64_load8_s: u8 = 0x30;
+    pub const i64_load8_u: u8 = 0x31;
+    pub const i64_load16_s: u8 = 0x32;
+    pub const i64_load16_u: u8 = 0x33;
+    pub const i64_load32_s: u8 = 0x34;
+    pub const i64_load32_u: u8 = 0x35;
     pub const i32_store: u8 = 0x36;
     pub const i64_store: u8 = 0x37;
     pub const f32_store: u8 = 0x38;
     pub const f64_store: u8 = 0x39;
     pub const i32_store8: u8 = 0x3A;
     pub const i32_store16: u8 = 0x3B;
+    pub const i64_store8: u8 = 0x3C;
+    pub const i64_store16: u8 = 0x3D;
+    pub const i64_store32: u8 = 0x3E;
+    pub const memory_size: u8 = 0x3F;
+    pub const memory_grow: u8 = 0x40;
     // Constants
     pub const i32_const: u8 = 0x41;
     pub const i64_const: u8 = 0x42;
@@ -168,6 +179,7 @@ pub const Op = struct {
 
     // f32 comparison
     pub const f32_eq: u8 = 0x5B;
+    pub const f32_ne: u8 = 0x5C;
     pub const f32_lt: u8 = 0x5D;
     pub const f32_gt: u8 = 0x5E;
     pub const f32_le: u8 = 0x5F;
@@ -175,6 +187,7 @@ pub const Op = struct {
 
     // f64 comparison
     pub const f64_eq: u8 = 0x61;
+    pub const f64_ne: u8 = 0x62;
     pub const f64_lt: u8 = 0x63;
     pub const f64_gt: u8 = 0x64;
     pub const f64_le: u8 = 0x65;
@@ -199,6 +212,8 @@ pub const Op = struct {
     pub const i32_shl: u8 = 0x74;
     pub const i32_shr_s: u8 = 0x75;
     pub const i32_shr_u: u8 = 0x76;
+    pub const i32_rotl: u8 = 0x77;
+    pub const i32_rotr: u8 = 0x78;
     // i64 unary
     pub const i64_clz: u8 = 0x79;
     pub const i64_ctz: u8 = 0x7A;
@@ -218,6 +233,8 @@ pub const Op = struct {
     pub const i64_shl: u8 = 0x86;
     pub const i64_shr_s: u8 = 0x87;
     pub const i64_shr_u: u8 = 0x88;
+    pub const i64_rotl: u8 = 0x89;
+    pub const i64_rotr: u8 = 0x8A;
     // f32 arithmetic
     pub const f32_abs: u8 = 0x8B;
     pub const f32_neg: u8 = 0x8C;
@@ -259,9 +276,12 @@ pub const Op = struct {
     pub const f32_reinterpret_i32: u8 = 0xBE;
     pub const f64_reinterpret_i64: u8 = 0xBF;
 
-    // i32 sign extension
+    // i32/i64 sign extension
     pub const i32_extend8_s: u8 = 0xC0;
     pub const i32_extend16_s: u8 = 0xC1;
+    pub const i64_extend8_s: u8 = 0xC2;
+    pub const i64_extend16_s: u8 = 0xC3;
+    pub const i64_extend32_s: u8 = 0xC4;
 
     // Prefix of the bulk-memory and saturating-conversion instructions, and
     // the bulk-memory sub-opcodes the backend emits. Sub-opcodes are varuint32

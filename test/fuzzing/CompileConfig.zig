@@ -63,9 +63,11 @@ pub const Build = struct {
         .{ .strategy = .boxy, .opt = .interpreter },
         .{ .strategy = .boxy, .opt = .size },
         .{ .strategy = .boxy, .opt = .speed },
+        .{ .strategy = .boxy, .opt = .native },
         .{ .strategy = .lss, .opt = .dev },
         .{ .strategy = .lss, .opt = .interpreter },
         .{ .strategy = .lss, .opt = .size },
+        .{ .strategy = .lss, .opt = .native },
     };
 
     comptime {
@@ -139,7 +141,7 @@ pub const Build = struct {
                     // `rocBuildEmbedded`: an interpreter image.
                     .interpreter => .{ .platform_entrypoints = .lir_image },
                     // `rocBuildNative` and `rocBuildLlvm`: a linked output.
-                    .dev, .size, .speed => .linked_output,
+                    .dev, .native, .size, .speed => .linked_output,
                 },
                 self.opt,
                 self.strategy,

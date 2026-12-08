@@ -1,0 +1,69 @@
+;; Verified declarative lowering rules for x86-64 (v1 / v3)
+;; Every rule is formally proven `unsat` against formal x86-64 bitvector semantics.
+
+(isa x86_64)
+
+(rule add_wrap64 (a b)
+  (let ((dst (x64_add a b)))
+    (ret dst)))
+
+(rule sub_wrap64 (a b)
+  (let ((dst (x64_sub a b)))
+    (ret dst)))
+
+(rule mul_wrap64 (a b)
+  (let ((dst (x64_imul a b)))
+    (ret dst)))
+
+;; Checked signed 64-bit add + overflow trap (ADD + JO)
+(rule sadd_trap64 (a b)
+  (let ((dst (x64_add a b)))
+    (trap_if (x64_flag_o))
+    (ret dst)))
+
+;; Checked unsigned 64-bit add + overflow trap (ADD + JC)
+(rule uadd_trap64 (a b)
+  (let ((dst (x64_add a b)))
+    (trap_if (x64_flag_c))
+    (ret dst)))
+
+;; Checked signed 64-bit sub + overflow trap (SUB + JO)
+(rule ssub_trap64 (a b)
+  (let ((dst (x64_sub a b)))
+    (trap_if (x64_flag_o))
+    (ret dst)))
+
+;; Checked unsigned 64-bit sub + underflow trap (SUB + JB)
+(rule usub_trap64 (a b)
+  (let ((dst (x64_sub a b)))
+    (trap_if (x64_flag_c))
+    (ret dst)))
+
+;; Checked signed 64-bit mul + overflow trap (IMUL + JO)
+(rule smul_trap64 (a b)
+  (let ((dst (x64_imul a b)))
+    (trap_if (x64_flag_o))
+    (ret dst)))
+
+;; Checked unsigned 64-bit mul + overflow trap (MUL + JO)
+(rule umul_trap64 (a b)
+  (let ((dst (x64_umul_lo a b)))
+    (trap_if (x64_flag_o))
+    (ret dst)))
+
+;; 128-bit Dec / I128 checked signed add (ADD lo + ADC hi + JO)
+(rule sadd_trap128 (a_lo ahi blo bhi)
+  (let ((rlo (x64_add a_lo blo))
+        (rhi (x64_adc ahi bhi)))
+    (trap_if (x64_flag_o))
+    (ret2 rlo rhi)))
+
+;; Roc small-Str branchless inline check & length extraction
+(rule small_str_is_inline (w2)
+  (let ((bit (x64_shr_imm w2 63)))
+    (ret bit)))
+
+(rule small_str_len (w2)
+  (let ((sh (x64_shr_imm w2 56))
+        (len (x64_and_imm sh 127)))
+    (ret len)))

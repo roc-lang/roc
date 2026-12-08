@@ -3040,7 +3040,7 @@ test "the valid options of --opt are the levels the command accepts" {
     const gpa = testing.allocator;
     {
         const result = try parse(gpa, testing.io, &.{ "build", "--opt=fast" });
-        try expectChoiceNames(&.{ "dev", "interpreter", "speed", "size" }, result.problem.invalid_flag_value.expected);
+        try expectChoiceNames(&.{ "dev", "native", "interpreter", "speed", "size" }, result.problem.invalid_flag_value.expected);
     }
     {
         const result = try parse(gpa, testing.io, &.{ "glue", "--opt=fast", "Glue.roc", "out" });
@@ -3167,7 +3167,7 @@ test "golden help: roc --help" {
         \\                     e.g. `roc app.roc arg1 --flag2`
         \\
         \\Options:
-        \\      --opt=<opt>                    Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --opt=<opt>                    Execution mode: dev (native dev backend, fast compilation), native (optimized native backend, full LIR opts + register allocation (no LLVM)), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
@@ -3210,7 +3210,7 @@ test "golden help: roc run --help" {
         \\Every argument after SOURCE is passed to the app exactly as written.
         \\
         \\Options:
-        \\      --opt=<opt>                Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --opt=<opt>                Execution mode: dev (native dev backend, fast compilation), native (optimized native backend, full LIR opts + register allocation (no LLVM)), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>      Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>          Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                   x64musl, arm64musl, arm32musl                           - Linux (static, portable)
@@ -3276,7 +3276,7 @@ test "golden help: roc build --help" {
         \\
         \\Options:
         \\      --output=<output>              The full path to the output binary, including filename. To specify directory only, specify a path that ends in a directory separator (e.g. a slash)
-        \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed]
+        \\      --opt=<opt>                    Build mode: dev (native dev backend, fast compilation), native (optimized native backend, full LIR opts + register allocation (no LLVM)), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: speed]
         \\      --specialize=<yes|no>          Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --target=<target>              Target to compile for. A v1 in the name (x64v1musl) targets the oldest CPUs of that architecture. Defaults to native target with musl for static linking. One of:
         \\                                       x64musl, arm64musl, arm32musl                           - Linux (static, portable)
@@ -3356,7 +3356,7 @@ test "golden help: roc test --help" {
         \\  [ROC_FILE] The .roc file to test [default: main.roc]
         \\
         \\Options:
-        \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --opt=<opt>                     Execution mode: dev (native dev backend, fast compilation), native (optimized native backend, full LIR opts + register allocation (no LLVM)), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>           Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\      --main=<main>                   The .roc file of the main app/package module to resolve dependencies from
         \\      --verbose                       Enable verbose output showing individual test results
@@ -3383,7 +3383,7 @@ test "golden help: roc repl --help" {
         \\Usage: roc repl [OPTIONS]
         \\
         \\Options:
-        \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
+        \\      --opt=<opt>            Execution mode: dev (native dev backend, fast compilation), native (optimized native backend, full LIR opts + register allocation (no LLVM)), interpreter (interpreted, no code generation), speed (LLVM, optimized for execution speed), or size (LLVM, optimized for binary size) [default: dev]
         \\      --specialize=<yes|no>  Select compile-time and runtime lowering: lambda-set specialization (yes, the --opt=speed default) or boxy (no); check defaults to no
         \\  -h, --help                 Print help
         \\

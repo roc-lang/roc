@@ -143,6 +143,9 @@ pub const CompilationError = error{
 pub const ObjectFileCompiler = struct {
     allocator: Allocator,
     enable_default_platform_runtime: bool = false,
+    /// Enables `--opt=native` optimizing native code generation (scalar
+    /// register pinning and Z3-verified peepholes).
+    optimize_native: bool = false,
     /// Bytes the program's erased callables reserve before their captures
     /// (`LirProgram.Result.erased_capture_prefix`); nonzero when its code
     /// supports a hot-reload session.
@@ -322,7 +325,7 @@ pub const ObjectFileCompiler = struct {
         proc_specs: []const LirProcSpec,
         target: RocTarget,
     ) CompilationError!CompilationResult {
-        return crossCompileDispatch(self.allocator, lir_store, layout_store, entrypoints, static_data_exports, proc_specs, target, self.enable_default_platform_runtime, self.erased_capture_prefix, self.timing, self.capture_all_procedures, self.link_unit, self.capture_excerpts, self.capture_code_locations, self.emit_object, self.post_check_executor, self.reuse_same_program);
+        return crossCompileDispatch(self.allocator, lir_store, layout_store, entrypoints, static_data_exports, proc_specs, target, self.enable_default_platform_runtime, self.optimize_native, self.erased_capture_prefix, self.timing, self.capture_all_procedures, self.link_unit, self.capture_excerpts, self.capture_code_locations, self.emit_object, self.post_check_executor, self.reuse_same_program);
     }
 
     /// Compile to an object file and write it to a path.
@@ -358,6 +361,7 @@ pub const ObjectFileCompiler = struct {
                 proc_specs,
                 target,
                 self.enable_default_platform_runtime,
+                self.optimize_native,
                 self.erased_capture_prefix,
                 self.timing,
                 self.post_check_executor,
@@ -377,7 +381,7 @@ pub const ObjectFileCompiler = struct {
         options: ComposeOptions,
     ) CompilationError!CompilationResult {
         switch (abiOfOrNull(target) orelse return CompilationError.UnsupportedTarget) {
-            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.timing, self.post_check_executor),
+            inline .x86_64_sysv, .x86_64_windows, .aarch64_aapcs, .aarch64_apple, .aarch64_windows => |abi| return composeWithCodeGen(LirCodeGenMod.LirCodeGen(abi), self.allocator, inputs, target, options, self.optimize_native, self.timing, self.post_check_executor),
         }
     }
 
@@ -528,6 +532,7 @@ fn compileWithCodeGen(
     proc_specs: []const LirProcSpec,
     target: RocTarget,
     enable_default_platform_runtime: bool,
+    optimize_native: bool,
     erased_capture_prefix: u32,
     timing: ?*ObjectFileCompiler.Timing,
     capture_all_procedures: bool,
@@ -564,6 +569,7 @@ fn compileWithCodeGen(
 
     // Set object file mode to generate relocatable symbol references instead of direct pointers
     codegen.generation_mode = .object_file;
+    codegen.optimize_native = optimize_native;
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
 
@@ -707,6 +713,7 @@ fn compileWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = enable_default_platform_runtime;
+    final.optimize_native = optimize_native;
 
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
@@ -928,6 +935,7 @@ fn compileWithCodeGen(
         fresh.generation_mode = .object_file;
         fresh.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
         fresh.enable_default_platform_runtime = enable_default_platform_runtime;
+        fresh.optimize_native = optimize_native;
         CodeExcerpt.verifyRoundTrip(CodeGen, allocator, &final, &fresh, proc_specs, layout_store, static_strings.exports) catch |err| switch (err) {
             error.OutOfMemory => return CompilationError.OutOfMemory,
             error.NestedCodeRegion,
@@ -1440,6 +1448,7 @@ fn compilePiecesWithCodeGen(
     proc_specs: []const LirProcSpec,
     target: RocTarget,
     enable_default_platform_runtime: bool,
+    optimize_native: bool,
     erased_capture_prefix: u32,
     timing: ?*ObjectFileCompiler.Timing,
     executor: ?Executor,
@@ -1463,6 +1472,7 @@ fn compilePiecesWithCodeGen(
     codegen.generation_mode = .object_file;
     codegen.setStaticDataSymbols(static_data_exports) catch return CompilationError.OutOfMemory;
     codegen.enable_default_platform_runtime = enable_default_platform_runtime;
+    codegen.optimize_native = optimize_native;
     codegen.relocatable_expect_sites = relocatable_expect_sites;
     const static_rc_helpers = static_data_export.collectRequiredRcHelpers(allocator, static_data_exports) catch return CompilationError.OutOfMemory;
     defer allocator.free(static_rc_helpers);
@@ -1579,6 +1589,7 @@ fn composeWithCodeGen(
     inputs: []const *const UnitPieces.Pieces,
     target: RocTarget,
     options: ComposeOptions,
+    optimize_native: bool,
     timing: ?*ObjectFileCompiler.Timing,
     executor: ?Executor,
 ) CompilationError!CompilationResult {
@@ -1676,6 +1687,7 @@ fn composeWithCodeGen(
     defer final.deinit();
     final.generation_mode = .object_file;
     final.enable_default_platform_runtime = options.enable_default_platform_runtime;
+    final.optimize_native = optimize_native;
     var procs_by_identity = std.AutoHashMap(lir.ProcIdentity, lir.LIR.LirProcSpecId).init(allocator);
     defer procs_by_identity.deinit();
     var helper_keys = CodeExcerpt.HelperKeys.init(allocator);
@@ -1896,6 +1908,7 @@ fn crossCompileDispatch(
     proc_specs: []const LirProcSpec,
     target: RocTarget,
     enable_default_platform_runtime: bool,
+    optimize_native: bool,
     erased_capture_prefix: u32,
     timing: ?*ObjectFileCompiler.Timing,
     capture_all_procedures: bool,
@@ -1917,6 +1930,7 @@ fn crossCompileDispatch(
             proc_specs,
             target,
             enable_default_platform_runtime,
+            optimize_native,
             erased_capture_prefix,
             timing,
             capture_all_procedures,

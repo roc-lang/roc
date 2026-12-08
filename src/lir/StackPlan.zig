@@ -1199,6 +1199,13 @@ pub fn nodePosition(self: *const Self, at: u32) u32 {
     return self.nodes.items[at].position;
 }
 
+/// Whether two solved nodes belong to the same straight-line basic block.
+pub fn sameBlock(self: *const Self, a: u32, b: u32) bool {
+    const ba = self.nodes.items[a].block.get() orelse return false;
+    const bb = self.nodes.items[b].block.get() orelse return false;
+    return ba == bb;
+}
+
 /// A node's runtime successors.
 pub fn nodeSuccessors(self: *const Self, at: u32) SuccessorIterator {
     return .{ .plan = self, .edge = self.nodes.items[at].succ };
@@ -1213,6 +1220,23 @@ pub const SuccessorIterator = struct {
         const e = self.plan.edges.items[self.edge.get() orelse return null];
         self.edge = e.next_succ;
         return e.to;
+    }
+};
+
+/// A node's runtime predecessors.
+pub fn nodePredecessors(self: *const Self, at: u32) PredecessorIterator {
+    return .{ .plan = self, .edge = self.nodes.items[at].pred };
+}
+
+/// Walks one node's runtime predecessors.
+pub const PredecessorIterator = struct {
+    plan: *const Self,
+    edge: OptionalU32,
+
+    pub fn next(self: *PredecessorIterator) ?u32 {
+        const e = self.plan.edges.items[self.edge.get() orelse return null];
+        self.edge = e.next_pred;
+        return e.from;
     }
 };
 const Busy = struct { end: u32, slot: u32 };

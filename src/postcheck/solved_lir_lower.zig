@@ -1087,19 +1087,25 @@ const Lowerer = struct {
         fn acquireBindings(self: *LaneScratch) Allocator.Error!*InlineBindings {
             if (self.spare_bindings.pop()) |bindings| return bindings;
             const bindings = try self.allocator.create(InlineBindings);
-            bindings.* = .{ .locals = .init(self.allocator), .typed = .init(self.allocator) };
+            bindings.* = .{
+                .locals = .init(self.allocator),
+                .typed = .init(self.allocator),
+                .captures = .init(self.allocator),
+            };
             return bindings;
         }
 
         fn releaseBindings(self: *LaneScratch, bindings: *InlineBindings) void {
             bindings.locals.clearRetainingCapacity();
             bindings.typed.clearRetainingCapacity();
+            bindings.captures.clearRetainingCapacity();
             self.spare_bindings.append(self.allocator, bindings) catch self.destroyBindings(bindings);
         }
 
         fn destroyBindings(self: *LaneScratch, bindings: *InlineBindings) void {
             bindings.locals.deinit();
             bindings.typed.deinit();
+            bindings.captures.deinit();
             self.allocator.destroy(bindings);
         }
 
@@ -2573,7 +2579,7 @@ const Lowerer = struct {
                     const callee = Lifted.directCallee(call).local;
                     const callee_env = Instances.referenceEnv(l.solved, id, callee, l.type_env);
                     const target = try l.ensureOwnFnSpec(callee, callee_env, .finite);
-                    try self.prepareCall(target, call.is_cold, .direct);
+                    try self.prepareCall(target, call.is_cold);
                     try self.addExprs(call.args);
                     for (view.captureOperandSpan(call.captures)) |capture| try self.add(.{ .expr = capture.value });
                     // A call can be lowered at an inherited destination type,
@@ -2598,7 +2604,7 @@ const Lowerer = struct {
                     if (content == .callable) {
                         const variants = l.types.fnVariantSpan(content.callable);
                         for (0..variants.len) |index| {
-                            try self.prepareCall(GuardedList.at(variants, index).target, false, .callable_variant);
+                            try self.prepareCall(GuardedList.at(variants, index).target, false);
                         }
                     }
                 },
@@ -2698,16 +2704,10 @@ const Lowerer = struct {
             }
         }
 
-        /// How a prepared call reaches its target. Lowering inlines a
-        /// capturing target only at a direct call, which supplies each
-        /// capture value; a callable variant passes its capture payload.
-        const PreparedCallKind = enum { direct, callable_variant };
-
-        fn prepareCall(self: *WorkerPreparation, target: Type.FnId, is_cold: bool, kind: PreparedCallKind) Common.LowerError!void {
+        fn prepareCall(self: *WorkerPreparation, target: Type.FnId, is_cold: bool) Common.LowerError!void {
             try self.add(.{ .proc = target });
             const spec = self.lowerer.fn_specs.items[@backingInt(target)];
-            const captures_allowed = kind == .direct or spec.capture_ty == .none;
-            if (spec.abi == .finite and captures_allowed and !is_cold and !spec.return_reuse.enabled()) {
+            if (spec.abi == .finite and !is_cold and !spec.return_reuse.enabled()) {
                 if (try self.lowerer.inlineBodyForKnownCall(target, null)) |body| try self.addAt(.{ .expr = body }, spec.env);
             }
         }
@@ -6412,11 +6412,19 @@ const Lowerer = struct {
         };
         const source_slot = try self.comptimeValueSlot(root, ty, layout_idx);
         const id = if (destination_layout == layout_idx) source_slot else try self.comptimeRepresentationSlot(source_slot, ty, destination_layout, .recursive_box);
+        const known_list_len: ?u64 = if (destination_layout == layout_idx)
+            if (runtime_values) |values| values.listLenFor(root.module, root.root) else null
+        else
+            null;
+        const copies: LIR.StmtRowId(LIR.LiteralExtra) = if (known_list_len) |len|
+            try self.result.store.addOptionalStmtRow(LIR.LiteralExtra, .{ .list_len = len })
+        else
+            .none;
         return try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
             .value = .{ .static_data = .{
                 .id = id,
-                .copies = .none,
+                .copies = copies,
             } },
             .next = next,
         } }, where.source());
@@ -6643,8 +6651,12 @@ const Lowerer = struct {
         /// outlive this task.
         arg_locals: []const LIR.LocalId,
         /// Borrowed like `arg_locals`. One local per callee capture, in
-        /// capture order.
+        /// capture order (empty when `capture_record_local` carries the packed
+        /// capture record from a callable variant).
         capture_locals: []const LIR.LocalId,
+        /// When inlining a capturing callable variant, the local holding the
+        /// unpacked capture record bound via `bindCaptureRecord`.
+        capture_record_local: ?LIR.LocalId = null,
         body_expr: Lifted.ExprId,
         next: LIR.CFStmtId,
         /// Each emitted copy has its own bindings, including locals
@@ -6663,10 +6675,12 @@ const Lowerer = struct {
     const InlineBindings = struct {
         locals: collections.DenseMap(Lifted.LocalId, LIR.LocalId),
         typed: TypedLocalMap,
+        captures: collections.DenseMap(Lifted.LocalId, CaptureBinding),
 
         fn swap(self: *InlineBindings, lowerer: *Lowerer) void {
             std.mem.swap(@TypeOf(self.locals), &self.locals, &lowerer.local_map);
             std.mem.swap(TypedLocalMap, &self.typed, &lowerer.typed_local_map);
+            std.mem.swap(@TypeOf(self.captures), &self.captures, &lowerer.captures);
         }
     };
 
@@ -7739,11 +7753,61 @@ const Lowerer = struct {
             .runtime => |runtime| return .{ .tail = exprTask(where, target, runtime, ty, next) },
             .stored => {},
         };
+        const known_list_len: ?u64 = blk_len: {
+            const tag = self.result.layouts.getLayout(layout_idx).tag;
+            if (tag != .list and tag != .list_of_zst) break :blk_len null;
+            break :blk_len switch (candidate.value) {
+                .runtime => |runtime| blk_rt: {
+                    var cur = runtime;
+                    var steps: u32 = 0;
+                    while (steps < 32) : (steps += 1) {
+                        const ed = self.solved.lifted.getExpr(cur).data;
+                        if (ed == .list) break :blk_rt @as(u64, @intCast(self.solved.lifted.exprSpan(ed.list).len));
+                        if (ed == .let_) {
+                            cur = ed.let_.rest;
+                            continue;
+                        }
+                        if (ed == .block) {
+                            cur = ed.block.final_expr;
+                            continue;
+                        }
+                        if (ed == .nominal) {
+                            cur = ed.nominal;
+                            continue;
+                        }
+                        if (ed == .typed_boundary) {
+                            cur = ed.typed_boundary.value;
+                            continue;
+                        }
+                        if (ed == .row_widen) {
+                            cur = ed.row_widen.value;
+                            continue;
+                        }
+                        if (ed == .static_data_candidate) {
+                            switch (ed.static_data_candidate.value) {
+                                .runtime => |r| {
+                                    cur = r;
+                                    continue;
+                                },
+                                .stored => |s| break :blk_rt @as(u64, s.item_count),
+                            }
+                        }
+                        break :blk_rt null;
+                    }
+                    break :blk_rt null;
+                },
+                .stored => |s| @as(u64, s.item_count),
+            };
+        };
+        const copies: LIR.StmtRowId(LIR.LiteralExtra) = if (known_list_len) |len|
+            try self.result.store.addOptionalStmtRow(LIR.LiteralExtra, .{ .list_len = len })
+        else
+            .none;
         return .{ .ret = try self.result.store.addCFStmt(.{ .assign_literal = .{
             .target = target,
             .value = .{ .static_data = .{
                 .id = try self.lirStaticDataFor(candidate, ty, layout_idx),
-                .copies = .none,
+                .copies = copies,
             } },
             .next = next,
         } }, where.source()) };
@@ -8710,7 +8774,7 @@ const Lowerer = struct {
         // input. The ordinary inline path has no representation for that
         // input, so preserve the specialized call boundary until inlining can
         // model destination demand directly.
-        if (task.capture_arg == null and !task.is_cold and !has_return_reuse) {
+        if (task.capture_record == null and !task.is_cold and !has_return_reuse) {
             if (try self.inlineBodyForKnownCall(callee, task.where.owner)) |body_expr| {
                 // An argument that reads a caller local at the parameter's
                 // exact type binds the inlined parameter to that local
@@ -8739,6 +8803,7 @@ const Lowerer = struct {
                     .callee = callee,
                     .arg_locals = arg_locals,
                     .capture_locals = capture_locals,
+                    .capture_record_local = task.capture_arg,
                     .body_expr = body_expr,
                     .next = after_call,
                 } } };
@@ -8818,7 +8883,9 @@ const Lowerer = struct {
         if (solved_args.len != lifted_args.len) Common.invariant("direct Lambda Mono function arity changed after Lambda Solved");
         if (task.arg_locals.len != lifted_args.len) Common.invariant("inline call argument count differed from function arity");
         const captures = self.captureSpan(spec.captures);
-        if (task.capture_locals.len != captures.len) Common.invariant("inline call capture count differed from function captures");
+        if (task.capture_record_local == null and task.capture_locals.len != captures.len) {
+            Common.invariant("inline call capture count differed from function captures");
+        }
 
         const saved = try self.lane_scratch.acquireBindings();
         saved.swap(self);
@@ -8826,8 +8893,14 @@ const Lowerer = struct {
         for (0..lifted_args.len) |i| {
             try self.local_map.put(GuardedList.at(lifted_args, i).local, task.arg_locals[i]);
         }
-        for (0..captures.len) |i| {
-            try self.local_map.put(GuardedList.at(captures, i).local, task.capture_locals[i]);
+        if (task.capture_record_local) |capture_record_local| {
+            const capture_ty = spec.capture_ty.get() orelse
+                Common.invariant("inline call capture record had no capture type");
+            try self.bindCaptureRecord(spec.captures, capture_ty, .{ .record = capture_record_local });
+        } else {
+            for (0..captures.len) |i| {
+                try self.local_map.put(GuardedList.at(captures, i).local, task.capture_locals[i]);
+            }
         }
 
         // The callee body's lifted inline scopes are rebased under the known

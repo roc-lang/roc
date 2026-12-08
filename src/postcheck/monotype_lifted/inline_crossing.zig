@@ -1261,6 +1261,12 @@ const Walk = struct {
     below_set: std.AutoHashMapUnmanaged([2]u32, void) = .empty,
     escaped: std.AutoHashMapUnmanaged(u32, void) = .empty,
     watched: std.AutoHashMapUnmanaged(WatchKey, void) = .empty,
+    descend_queries: std.ArrayList(DescendQuery) = .empty,
+    descend_map: std.AutoHashMapUnmanaged(DescendKey, collections.OptionalU32) = .empty,
+    descend_consumer_set: std.AutoHashMapUnmanaged(DescendConsumerKey, void) = .empty,
+    descend_parent_set: std.AutoHashMapUnmanaged([2]u32, void) = .empty,
+    descend_result_set: std.AutoHashMapUnmanaged(DescendResultKey, void) = .empty,
+    descend_prop: std.ArrayList(DescendResultKey) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     entry_map: std.AutoHashMapUnmanaged(EntryKey, u32) = .empty,
     exit_set: std.AutoHashMapUnmanaged(ExitKey, void) = .empty,
@@ -1303,12 +1309,33 @@ const Walk = struct {
 
     const Config = struct { entry: u32, item: Item, path: PathId, node: u32 };
 
+    /// A shared resolution of reading `step` from a non-empty stack node.
+    /// Reading a part from `node != 0` depends only on `(node, step)`, not on
+    /// the caller's `(entry, target)`, so update chains are traversed once per
+    /// `(node, step)` and their resolved `(path, beneath)` outcomes fan out to
+    /// all consumers and parent queries.
+    const DescendQuery = struct {
+        step: Step,
+        consumers: std.ArrayList(DescendConsumer) = .empty,
+        parents: std.ArrayList(u32) = .empty,
+        results: std.ArrayList(Exit) = .empty,
+    };
+
+    const DescendKey = struct { node: u32, step: Step };
+
+    const DescendConsumer = struct { entry: u32, target: Item };
+
+    const DescendConsumerKey = struct { query: u32, entry: u32, target: Item };
+
+    const DescendResultKey = struct { query: u32, path: PathId, node: u32 };
+
     const Watcher = union(enum) {
-        /// The node's frame was popped: resume beneath it at `target`.
-        pop: struct { entry: u32, target: Item },
-        /// A field read passes through the node's record update frame: read
-        /// the field of what lies beneath.
-        descend: struct { entry: u32, target: Item, step: Step },
+        /// The node's constructor frame was popped for `DescendQuery` id:
+        /// emit `(node.path, beneath)` to that query.
+        resolve_pop: u32,
+        /// A part read passes through the node's record update frame for
+        /// `DescendQuery` id: resolve the part from what lies beneath.
+        resolve_update: u32,
         /// The node's capture frame is called: enter the capture slot with
         /// what lies beneath, returning to `caller`.
         call_capture: struct { caller: ?Caller, target: Ast.FnId, slot: u32 },
@@ -1337,6 +1364,12 @@ const Walk = struct {
         self.below_set = .empty;
         self.escaped = .empty;
         self.watched = .empty;
+        self.descend_queries = .empty;
+        self.descend_map = .empty;
+        self.descend_consumer_set = .empty;
+        self.descend_parent_set = .empty;
+        self.descend_result_set = .empty;
+        self.descend_prop = .empty;
         self.entries = .empty;
         self.entry_map = .empty;
         self.exit_set = .empty;
@@ -1473,17 +1506,76 @@ const Walk = struct {
             try self.addConfig(entry, target, next, 0);
             return;
         }
+        const query = (try self.getOrCreateDescendQuery(node, part)) orelse return;
+        try self.addDescendConsumer(query, .{ .entry = entry, .target = target });
+    }
+
+    fn getOrCreateDescendQuery(self: *Walk, node: u32, part: Step) Allocator.Error!?u32 {
+        std.debug.assert(node != 0);
+        const gop = try self.descend_map.getOrPut(self.alloc(), .{ .node = node, .step = part });
+        if (gop.found_existing) return gop.value_ptr.get();
         switch (self.nodes.items[node].frame) {
-            .step => |top| if (top.eql(part)) try self.watch(node, .{ .pop = .{ .entry = entry, .target = target } }),
+            .step => |top| {
+                if (!top.eql(part)) {
+                    gop.value_ptr.* = .none;
+                    return null;
+                }
+                const q_id: u32 = @intCast(self.descend_queries.items.len);
+                gop.value_ptr.* = .some(q_id);
+                try self.descend_queries.append(self.alloc(), .{ .step = part });
+                try self.watch(node, .{ .resolve_pop = q_id });
+                return q_id;
+            },
             .update => |update| {
                 if (part.kind == .field) {
                     const fs = self.session.program.fieldExprSpan(self.session.program.getExpr(update).data.record_update.fields);
                     for (0..fs.len) |i| {
-                        if (part.label == @backingInt(GuardedList.at(fs, i).name)) return;
+                        if (part.label == @backingInt(GuardedList.at(fs, i).name)) {
+                            gop.value_ptr.* = .none;
+                            return null;
+                        }
                     }
                 }
-                try self.watch(node, .{ .descend = .{ .entry = entry, .target = target, .step = part } });
+                const q_id: u32 = @intCast(self.descend_queries.items.len);
+                gop.value_ptr.* = .some(q_id);
+                try self.descend_queries.append(self.alloc(), .{ .step = part });
+                try self.watch(node, .{ .resolve_update = q_id });
+                return q_id;
             },
+        }
+    }
+
+    fn addDescendConsumer(self: *Walk, query: u32, consumer: DescendConsumer) Allocator.Error!void {
+        const key: DescendConsumerKey = .{ .query = query, .entry = consumer.entry, .target = consumer.target };
+        if ((try self.descend_consumer_set.getOrPut(self.alloc(), key)).found_existing) return;
+        try self.descend_queries.items[query].consumers.append(self.alloc(), consumer);
+        for (self.descend_queries.items[query].results.items) |res| {
+            try self.addConfig(consumer.entry, consumer.target, res.path, res.node);
+        }
+    }
+
+    fn linkDescendParent(self: *Walk, child_query: u32, parent_query: u32) Allocator.Error!void {
+        if (child_query == parent_query) return;
+        if ((try self.descend_parent_set.getOrPut(self.alloc(), .{ child_query, parent_query })).found_existing) return;
+        try self.descend_queries.items[child_query].parents.append(self.alloc(), parent_query);
+        for (self.descend_queries.items[child_query].results.items) |res| {
+            try self.enqueueDescendResult(parent_query, res.path, res.node);
+        }
+    }
+
+    fn enqueueDescendResult(self: *Walk, query: u32, path: PathId, node: u32) Allocator.Error!void {
+        const key: DescendResultKey = .{ .query = query, .path = path, .node = node };
+        if ((try self.descend_result_set.getOrPut(self.alloc(), key)).found_existing) return;
+        try self.descend_queries.items[query].results.append(self.alloc(), .{ .path = path, .node = node });
+        try self.descend_prop.append(self.alloc(), key);
+    }
+
+    fn propagateDescendResult(self: *Walk, r: DescendResultKey) Allocator.Error!void {
+        for (self.descend_queries.items[r.query].consumers.items) |consumer| {
+            try self.addConfig(consumer.entry, consumer.target, r.path, r.node);
+        }
+        for (self.descend_queries.items[r.query].parents.items) |parent_query| {
+            try self.enqueueDescendResult(parent_query, r.path, r.node);
         }
     }
 
@@ -1502,8 +1594,18 @@ const Walk = struct {
     fn apply(self: *Walk, a: Apply) Allocator.Error!void {
         const path = self.nodes.items[a.node].path;
         switch (a.watcher) {
-            .pop => |w| try self.addConfig(w.entry, w.target, path, a.beneath),
-            .descend => |w| try self.descend(w.entry, w.target, path, a.beneath, w.step),
+            .resolve_pop => |q_id| try self.enqueueDescendResult(q_id, path, a.beneath),
+            .resolve_update => |q_id| {
+                const part = self.descend_queries.items[q_id].step;
+                if (a.beneath == 0) {
+                    const next = try self.session.paths.push(self.session.gpa, path, part);
+                    if (!try self.known(next, known_parts)) return;
+                    try self.enqueueDescendResult(q_id, next, 0);
+                } else {
+                    const child_q = (try self.getOrCreateDescendQuery(a.beneath, part)) orelse return;
+                    try self.linkDescendParent(child_q, q_id);
+                }
+            },
             .call_capture => |w| try self.enterCall(w.caller, w.target, .{ .kind = .capture, .index = w.slot }, path, a.beneath),
             .escape => try self.escape(a.beneath),
         }
@@ -1511,6 +1613,10 @@ const Walk = struct {
 
     fn run(self: *Walk) Allocator.Error!bool {
         while (!self.hit) {
+            if (self.descend_prop.pop()) |r| {
+                try self.propagateDescendResult(r);
+                continue;
+            }
             if (self.applies.pop()) |a| {
                 try self.apply(a);
                 continue;
@@ -2146,4 +2252,89 @@ test "builtAt follows field reads when a constructor copies fields from a config
 
     const built_rec = try session.builtAt(rec, .root);
     try std.testing.expectEqual(@as(usize, 0), built_rec.kinds.count());
+}
+
+test "deep record_update chain shares descend queries across callers and readers" {
+    const gpa = std.testing.allocator;
+    var t = try TestProgram.init(gpa);
+    defer t.deinit();
+
+    // Build 32 callees that each read `overwritten` (does not cross) and
+    // `kept` (crosses) from their argument.
+    const num_readers = 32;
+    const chain_len = 64;
+    var overwrite_readers: [num_readers]Ast.FnId = undefined;
+    var kept_readers: [num_readers]Ast.FnId = undefined;
+    for (0..num_readers) |i| {
+        const r1 = try t.local();
+        overwrite_readers[i] = try t.function(&.{r1}, &.{}, try t.matchOne(
+            try t.access(try t.ref(r1), "overwritten"),
+            try t.tagPat("A", &.{}),
+            try t.unit(),
+        ));
+        const r2 = try t.local();
+        kept_readers[i] = try t.function(&.{r2}, &.{}, try t.matchOne(
+            try t.access(try t.ref(r2), "kept"),
+            try t.tagPat("A", &.{}),
+            try t.unit(),
+        ));
+    }
+
+    // f_over(x): chain 64 updates (one overwrites `overwritten`), then call all 32 readers.
+    const x_over = try t.local();
+    var cur_over = try t.ref(x_over);
+    for (0..chain_len) |i| {
+        const field = if (i == chain_len / 2) "overwritten" else "other";
+        cur_over = try t.update(cur_over, field, try t.unit());
+    }
+    const s_over = try t.local();
+    var over_calls: [num_readers]Ast.ExprId = undefined;
+    for (0..num_readers) |i| {
+        over_calls[i] = try t.call(overwrite_readers[i], &.{try t.ref(s_over)});
+    }
+    const f_over = try t.function(&.{x_over}, &.{}, try t.let(
+        s_over,
+        cur_over,
+        try t.expr(.{ .tuple = try t.program.addExprSpan(&over_calls) }),
+    ));
+
+    // f_kept(x): wrap x in `{ kept: x }`, chain 64 updates on `other`, then call all 32 readers.
+    const x_kept = try t.local();
+    var cur_kept = try t.record("kept", try t.ref(x_kept));
+    for (0..chain_len) |_| {
+        cur_kept = try t.update(cur_kept, "other", try t.unit());
+    }
+    const s_kept = try t.local();
+    var kept_calls: [num_readers]Ast.ExprId = undefined;
+    for (0..num_readers) |i| {
+        kept_calls[i] = try t.call(kept_readers[i], &.{try t.ref(s_kept)});
+    }
+    const f_kept = try t.function(&.{x_kept}, &.{}, try t.let(
+        s_kept,
+        cur_kept,
+        try t.expr(.{ .tuple = try t.program.addExprSpan(&kept_calls) }),
+    ));
+
+    const bodies = try t.bodies(gpa);
+    defer gpa.free(bodies);
+    const index = try Index.build(gpa, &t.program, bodies);
+    defer index.deinit();
+    var session = try Session.init(gpa, index, &t.program);
+    defer session.deinit();
+
+    const overwritten = Step.field(try t.fieldName("overwritten"));
+    var over_seed: TestSeed = .{ .known_paths = &.{
+        .{ .steps = &.{}, .kinds = record_kinds },
+        .{ .steps = &.{overwritten}, .kinds = tag_kinds },
+    } };
+    try std.testing.expect(!try session.calleeConsumes(over_seed.oracle(), f_over, .{ .kind = .arg, .index = 0 }));
+    // Factored queries attach at most one watcher per (node, step), not per (reader, node).
+    // Without factorization this would exceed num_readers * (chain_len / 2) = 1024 watchers.
+    try std.testing.expect(session.walk.watched.count() <= chain_len);
+
+    var kept_seed: TestSeed = .{ .known_paths = &.{
+        .{ .steps = &.{}, .kinds = tag_kinds },
+    } };
+    try std.testing.expect(try session.calleeConsumes(kept_seed.oracle(), f_kept, .{ .kind = .arg, .index = 0 }));
+    try std.testing.expect(session.walk.watched.count() <= chain_len + 2);
 }
