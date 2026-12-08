@@ -38,7 +38,7 @@ NO CHANGE
 		(args
 			(p-assign (ident "x")))
 		(e-call (constraint-fn-var 220)
-			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19773") (target-def "19773"))
+			(e-lookup-associated-resolved (source "Bool.not") (builtin) (target-node "19428") (target-def "19428"))
 			(e-lookup-local
 				(p-assign (ident "x")))))
 	(e-tag (name "True")))

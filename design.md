@@ -20005,14 +20005,15 @@ overwrite the captures that later reads still view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
-direct calls reach (`Worker.direct`), or a promoted local procedure, whose
-template worker the declaring body's module defines; the call is in result
+direct calls reach (`Worker.direct`), or a top-level procedure, including a
+local procedure checking promoted to one, whose template worker this
+lowering defines rather than imports; the call is in result
 position, which is the body's root, a block's final expression, an `if` or
 `match` branch, or a part of a record, tuple, tag or nominal value in result
 position; and the call's result holds exactly one erased-callable slot
 (`erasedResultSlots`, the test `result_reuse` uses). The call then targets the
 callee's reuse variant for the allocation's kind (`WorkerKey.lambda.reuse`, or
-`WorkerKey.template.reuse` for a promoted procedure: a dynamic capture record,
+`WorkerKey.template.reuse` for a top-level procedure: a dynamic capture record,
 or a closed capture layout), which takes the allocation as its last argument,
 named by `LirProcSpec.erased_reuse_arg`, and consumes it as an erased worker
 consumes its own: its first packing of that kind repacks it, and otherwise ARC
@@ -20023,15 +20024,12 @@ original's (`Program.reuseOriginal`), since the variant's body is the
 original's body with one more argument. `List.iter`'s step thunk builds the
 next step by calling its local `make` in result position, so each step repacks
 the allocation of the step before it, and a `for` loop over a list allocates
-one step closure, not one per item. Every builtin `Iter` and `Stream` source
-and adapter builds its next step the same way, so a loop over a uniquely owned
-chain of them allocates a constant number of step closures. Promotion only
-spares a local procedure the values it would capture, so a helper such as
-`drop_first`'s `make`, which uses nothing of its declaring body, receives the
-allocation as an unpromoted one does. A top-level procedure is not handed an
-allocation: it can belong to another module, whose object defines its workers
-without seeing this caller, so a step builds its successor through a local
-procedure.
+one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
+such as `Iter.map`, build their next step by calling themselves in result
+position, a call of a top-level procedure of their own module, so a loop over
+a uniquely owned chain of them allocates a constant number of step closures.
+An imported procedure is not handed an allocation: another module's object
+defines its workers without seeing this caller.
 
 The reuse argument is unconsumed or consumed per control-flow path, as
 lowering emits the body. Every branch of an `if` or `match` starts from the

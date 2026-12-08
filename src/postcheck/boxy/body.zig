@@ -788,11 +788,11 @@ pub const Builder = struct {
     /// slot: `callee.*` becomes the callee's variant that receives an
     /// allocation of this body's reuse kind as its last argument, which is
     /// returned. Only a local procedure only direct calls reach, or a
-    /// promoted local procedure's template (`promoted`), has such variants
-    /// (`Program.takesReuse`).
-    pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId, promoted: bool) Allocator.Error!?LocalId {
+    /// top-level procedure's template this lowering defines, has such
+    /// variants (`Program.takesReuse`).
+    pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId) Allocator.Error!?LocalId {
         if (!hand_on or !self.reuse_available or self.emitting_entry or self.reuse_kind == .none) return null;
-        if (!self.program.takesReuse(callee.*, promoted)) return null;
+        if (!self.program.takesReuse(callee.*)) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
         callee.* = try self.program.reuseVariant(callee.*, self.reuse_kind);
         self.reuse_available = false;
@@ -7003,7 +7003,7 @@ pub const Builder = struct {
         var target_worker = callee;
         const hand_on = self.hand_on_armed;
         self.hand_on_armed = false;
-        const reuse = try self.handOnReuse(hand_on, &target_worker, ret, false);
+        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
         const table: ?LocalId = if (self.isOwnTable(target_worker, inputs)) self.table_local else try self.tableLocal(target_worker, inputs);
         const all = try self.allocator.alloc(LocalId, captures.len + args.len + @intFromBool(table != null) + @intFromBool(reuse != null));
         defer self.allocator.free(all);
@@ -7716,11 +7716,14 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a called value's type is not a function type"),
         };
         if (arg_types.len != call.args.len) invariant("a call's argument count differs from its callable type");
-        // A promoted local procedure is a local procedure only direct calls
-        // reach whose body needs nothing of its declaring body, so a call of
-        // it in result position may hand on the reuse allocation as a call
-        // of an unpromoted one does.
-        const promoted = if (resolved) |id| self.resolvedRef(id).ref == .promoted_top_level_proc else false;
+        // A call of a top-level procedure in result position, including a
+        // local procedure checking promoted to one, may hand on the reuse
+        // allocation as a call of a local procedure does.
+        const top_level = if (resolved) |id| switch (self.resolvedRef(id).ref) {
+            .top_level_proc, .promoted_top_level_proc => true,
+            .imported_proc, .hosted_proc, .platform_required_proc => false,
+            .local_proc, .local_param, .local_value, .pattern_binder, .local_mutable_version, .platform_required_const, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_checked_error, .platform_required_declaration => invariant("a direct call's target is no procedure"),
+        } else false;
         try self.push(.{ .finish_call = .{
             .callee = callee.target(),
             .hidden = instance.hidden,
@@ -7728,7 +7731,7 @@ pub const Builder = struct {
             .arg_types = arg_types,
             .ret = instance.ret,
             .result = try self.exprType(expr_id),
-            .hand_on = promoted and self.result_exprs.contains(expr_id),
+            .hand_on = top_level and self.result_exprs.contains(expr_id),
         } });
         try self.pushExprsReversed(call.args);
     }
@@ -9407,11 +9410,11 @@ pub const Builder = struct {
         // words.
         const call_args = try self.callArgs(explicit, direct, hidden_words);
         defer self.allocator.free(call_args);
-        // A promoted local procedure's call in result position hands this
-        // body's unconsumed reuse allocation to the variant receiving it,
-        // whose table is the procedure's.
+        // A top-level procedure's call in result position hands this body's
+        // unconsumed reuse allocation to the variant receiving it, whose
+        // table is the procedure's.
         var target_worker = direct;
-        const reuse = try self.handOnReuse(hand_on, &target_worker, ret, true);
+        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
         const args = if (reuse) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
         defer self.allocator.free(args);
         const target = try self.localOf(ret, .frame);

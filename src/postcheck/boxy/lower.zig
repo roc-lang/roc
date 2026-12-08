@@ -2547,12 +2547,12 @@ pub const Program = struct {
     /// Whether a direct call of worker `callee` in result position may hand
     /// it an erased worker's reuse allocation (design.md "Function Values"):
     /// `callee` is a local procedure only direct calls reach, or the
-    /// template of a promoted local procedure this lowering defines.
-    pub fn takesReuse(self: *Program, callee: WorkerId, promoted: bool) bool {
+    /// template of a top-level procedure this lowering defines.
+    pub fn takesReuse(self: *Program, callee: WorkerId) bool {
         const callee_worker = self.worker(callee);
         return switch (callee_worker.key) {
             .lambda => callee_worker.direct,
-            .template => promoted and !callee_worker.imported,
+            .template => !callee_worker.imported,
             .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
         };
     }
@@ -2563,9 +2563,8 @@ pub const Program = struct {
     /// "Destination-Passing Results and Allocation Reuse").
     pub fn reuseVariant(self: *Program, callee: WorkerId, reuse: ReuseKind) Allocator.Error!WorkerId {
         const original = self.worker(callee).*;
-        // The caller is lowered here, and the callee is declared in a body
-        // of the caller's scope chain or promoted from one, whose workers
-        // are never imported.
+        // The caller is lowered here, and `takesReuse` accepts only workers
+        // this lowering defines.
         if (original.imported) invariant("a reuse variant was asked of an imported worker");
         var key = original.key;
         switch (key) {
