@@ -1,6 +1,6 @@
 //! Run small Roc programs that the arm32 dev backend compiled, under qemu.
 //!
-//! Each case is a Roc expression or module. The tool checks it and lowers it
+//! Each case is a Roc expression. The tool checks it and lowers it
 //! for a 4-byte word with the eval helpers, once with each specialization
 //! strategy (lambda-set specialization, and Boxy, which `roc build --opt=dev`
 //! uses), inspect-wrapped so its main procedure returns a `Str`. It compiles
@@ -10,6 +10,10 @@
 //! through `zig cc -target arm-linux-musleabihf`, runs the executable under
 //! `qemu-arm-static -cpu cortex-a9`, on the arm32 CPU floor, and compares
 //! what it prints with the case's expected text.
+//!
+//! Never a module: compile-time evaluation computes a module's constant
+//! `main` on the host, so its arm32 object would only print a stored value.
+//! An expression's procedures are compiled for arm32 and run there.
 //!
 //! The cases cover what a 4-byte word changes: list and string fields,
 //! lengths and copies, small and big strings, three-word arguments and
@@ -33,7 +37,6 @@ const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object
 
 const Case = struct {
     name: []const u8,
-    kind: eval.Inspected.SourceKind = .expr,
     source: []const u8,
     /// What `Str.inspect` of the result prints.
     expected: []const u8,
@@ -61,15 +64,15 @@ const cases = [_]Case{
     // A switch on a condition wider than the word compares both words.
     .{
         .name = "a switch on a U64 compares both words",
-        .kind = .module,
         .source =
-        \\pick : U64 -> Str
-        \\pick = |n| match n {
-        \\    5_000_000_000 => "big"
-        \\    705_032_704 => "low word only"
-        \\    _ => "other"
+        \\{
+        \\    pick = |n| match n {
+        \\        5_000_000_000.U64 => "big"
+        \\        705_032_704 => "low word only"
+        \\        _ => "other"
+        \\    }
+        \\    (pick(5_000_000_000), pick(705_032_704), pick(5))
         \\}
-        \\main = (pick(5_000_000_000), pick(705_032_704), pick(5))
         ,
         .expected = "(\"big\", \"low word only\", \"other\")",
     },
@@ -131,17 +134,13 @@ const cases = [_]Case{
     // constant stack.
     .{
         .name = "tail calls run in constant stack",
-        .kind = .module,
         .source =
-        \\count_down : U64, U64 -> U64
-        \\count_down = |n, acc| if n == 0 acc else count_down(n - 1, acc + n)
-        \\is_even : U64 -> Bool
-        \\is_even = |n| if n == 0 True else is_odd(n - 1)
-        \\is_odd : U64 -> Bool
-        \\is_odd = |n| if n == 0 False else is_even(n - 1)
-        \\main = (count_down(1_000_000, 0), is_even(100_001))
+        \\{
+        \\    count_down = |n, acc| if n == 0 acc else count_down(n - 1, acc + n)
+        \\    count_down(1_000_000.U64, 0)
+        \\}
         ,
-        .expected = "(500000500000, False)",
+        .expected = "500000500000",
     },
 };
 
@@ -334,7 +333,7 @@ fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strat
 /// The case as an arm32 object whose global `roc_linked_case` returns the
 /// inspected result through the C ABI.
 fn compileCase(gpa: Allocator, io: Io, case: Case, strategy: base.SpecializationStrategy) ![]const u8 {
-    var program = try eval.Inspected.compileInspectedProgramForTargetWithBuiltin(gpa, io, case.kind, case.source, &.{}, .u32, null, null, strategy);
+    var program = try eval.Inspected.compileInspectedProgramForTargetWithBuiltin(gpa, io, .expr, case.source, &.{}, .u32, null, null, strategy);
     defer program.deinit(gpa);
     const view = &program.lowered.view;
     const main_proc = program.lowered.mainProc();
