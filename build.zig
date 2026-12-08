@@ -4548,6 +4548,54 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    // The C-runtime default platform object (macOS and Windows) built for the
+    // host with the shipped object's settings, linked into a test that counts
+    // the instructions `roc_realloc` executes by single-stepping it with
+    // ptrace. Only a Linux host can run that count, so elsewhere the test is
+    // built without the object and skips.
+    {
+        const realloc_test = b.addTest(.{
+            .name = "default_platform_realloc_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-realloc/realloc_copy_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(realloc_test, target);
+        if (target.result.os.tag == .linux) {
+            const realloc_runtime_obj = b.addObject(.{
+                .name = "roc_default_c_runtime_realloc_test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/default_platform/c_runtime.zig"),
+                    .target = target,
+                    .optimize = .fast,
+                    .strip = program_object_strip,
+                    .omit_frame_pointer = false,
+                    .pic = true,
+                    .single_threaded = true,
+                }),
+            });
+            realloc_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
+            realloc_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
+            realloc_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
+            realloc_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            const realloc_runtime_options = b.addOptions();
+            realloc_runtime_options.addOption(bool, "include_process_entrypoint", false);
+            realloc_runtime_obj.root_module.addOptions("default_platform_options", realloc_runtime_options);
+            realloc_runtime_obj.root_module.stack_check = false;
+            realloc_runtime_obj.root_module.link_libc = false;
+            realloc_runtime_obj.bundle_compiler_rt = false;
+            configureBackend(realloc_runtime_obj, target);
+            realloc_test.root_module.addObject(realloc_runtime_obj);
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-realloc",
+            .description = "Count the instructions the C-runtime default platform's roc_realloc executes per copied byte",
+            .compile = realloc_test,
+        });
+    }
+
     if (main_exe_result.machine_code_shim_archive_check) |machine_code_shim_archive_check| {
         run_check_machine_code_shim_archive_step.dependOn(machine_code_shim_archive_check);
     }
