@@ -10,8 +10,6 @@ jobs:
   # Cross-compile all fx platform tests from all host platforms
   roc-cross-compile:
     runs-on: ${{ matrix.host }}
-    # The arm32 lane is optional: its failures do not fail the workflow.
-    continue-on-error: ${{ matrix.target == 'arm32musl' }}
     strategy:
       fail-fast: false
       matrix:
@@ -143,10 +141,8 @@ jobs:
   # 32-bit host runs its compile-time code at its own pointer width, which no
   # 64-bit host does: the dev backend's native arm32 code, loaded through
   # the relocatable loader, and the interpreter.
-  # The lane is optional, like the other arm32 lanes.
   arm32-eval-corpus:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -189,7 +185,6 @@ jobs:
   test-int-on-target:
     needs: [roc-cross-compile]
     runs-on: ${{ matrix.target_os }}
-    continue-on-error: ${{ matrix.target == 'arm32musl' }}
     strategy:
       fail-fast: false
       matrix:
