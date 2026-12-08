@@ -848,6 +848,24 @@ fn hostedAbiTripleFrom(n: i32) callconv(.c) AbiTriple {
     return .{ .a = n, .b = n * 2, .c = n * 3 };
 }
 
+/// Roc lays out a record holding a Dec 16-aligned on every target.
+const AbiWideSlot = extern struct { value: i128 align(16), aligned: bool };
+const dec_one: i128 = 1_000_000_000_000_000_000;
+
+/// AAPCS32 passes the hidden result pointer in r0, as a first argument, so
+/// on arm32 the host takes it as one to see where Roc's result slot is. It
+/// writes through an 8-aligned pointer, so a misaligned slot is reported
+/// instead of faulting.
+const hostedAbiWideSlot = if (builtin.cpu.arch == .arm) hostedAbiWideSlotArm32 else hostedAbiWideSlotByValue;
+
+fn hostedAbiWideSlotArm32(result: *align(8) AbiWideSlot, n: i32) callconv(.c) void {
+    result.* = .{ .value = @as(i128, n) * dec_one, .aligned = @intFromPtr(result) % 16 == 0 };
+}
+
+fn hostedAbiWideSlotByValue(n: i32) callconv(.c) AbiWideSlot {
+    return .{ .value = @as(i128, n) * dec_one, .aligned = true };
+}
+
 fn hostedAbiF64Bits(x: f64) callconv(.c) i64 {
     return @bitCast(x);
 }
@@ -1542,6 +1560,7 @@ comptime {
     @export(&hostedAbiThreeI32I64, .{ .name = "roc_abi_three_i32_i64", .visibility = .hidden });
     @export(&hostedAbiTripleFrom, .{ .name = "roc_abi_triple_from", .visibility = .hidden });
     @export(&hostedAbiTwoI32Triple, .{ .name = "roc_abi_two_i32_triple", .visibility = .hidden });
+    @export(&hostedAbiWideSlot, .{ .name = "roc_abi_wide_slot", .visibility = .hidden });
     @export(&hostedHostCallBoxed, .{ .name = "roc_host_call_boxed", .visibility = .hidden });
     @export(&hostedHostCallBoxedTransition, .{ .name = "roc_host_call_boxed_transition", .visibility = .hidden });
     @export(&hostedHostGreeting, .{ .name = "roc_fx_host_greeting", .visibility = .hidden });

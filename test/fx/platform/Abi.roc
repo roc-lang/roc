@@ -1,6 +1,10 @@
 ## Three I32s in declared order; the host reads it as `extern struct { a, b, c: i32 }`.
 Triple : { a : I32, b : I32, c : I32 }
 
+## A Dec and a Bool. Roc lays out a record holding a Dec 16-aligned; the host
+## reads it as `extern struct { value: i128 align(16), aligned: bool }`.
+WideSlot : { value : Dec, aligned : Bool }
+
 ## Hosted functions whose C signatures are the argument and result shapes a
 ## native backend's call lowering must place exactly. The comments name where
 ## AAPCS32 puts each argument on arm32. Each host function folds its arguments
@@ -30,4 +34,9 @@ Abi := [].{
     ## trip across the boundary.
     f64_bits! : F64 => I64
     f64_from_bits! : I64 => F64
+
+    ## A 32-byte, 16-aligned record result, returned through a hidden result
+    ## pointer to a slot in Roc's frame. On arm32 the host reports whether that
+    ## slot is 16-aligned, as code built for the record's alignment assumes.
+    wide_slot! : I32 => WideSlot
 }

@@ -412,6 +412,12 @@ pub const io_spec_tests = [_]TestSpec{
         .description = "Hosted calls whose C signatures are the call shapes a native backend must place exactly (register pairs, stack spill, split records, float back-fill, hidden result pointer)",
     },
 
+    .{
+        .roc_file = "test/fx/stack_alignment.roc",
+        .io_spec = "1>1.0 True|1>2.0 True.|1>3.0 True..|1>4.0 True...|1>5.0 True 1!|1>6.0 True 2!!",
+        .description = "A 16-aligned record result names a 16-aligned slot at every call depth (arm32 realigns each frame)",
+    },
+
     // Host-interop layout: a nominal record with an unnamed padding field and a
     // non-alphabetical declared order must reach the host with the matching C /
     // extern-struct byte layout (z@0, padding@4, a@8). The host reads the fields
