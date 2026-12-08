@@ -1119,8 +1119,8 @@ pub const Builder = struct {
     /// tag that every one of its branches constructs. Such a construct joins
     /// its branches and returns the join's value parameter, so the procedure
     /// returns one local whose definition on each path is that path's tag
-    /// construction (design.md "Outcome-Conditioned Argument Restitution"). No branch ends in a call, so no tail call is
-    /// given up.
+    /// construction (design.md "Outcome-Conditioned Argument Restitution").
+    /// No branch ends in a call, so no tail call is given up.
     fn returnsConstructedTag(self: *Builder, construct: ExprId) Allocator.Error!bool {
         if (self.result_local != null) return false;
         switch (self.bodies().exprDataKind(construct)) {
