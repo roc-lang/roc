@@ -176,12 +176,12 @@ type_repr_to_rust = |type_table, duplicate_names, preferred_names, type_id, type
 		RocU16 => "u16"
 		RocU32 => "u32"
 		RocU64 => "u64"
-		RocU128 => "u128"
+		RocU128 => "RocU128"
 		RocI8 => "i8"
 		RocI16 => "i16"
 		RocI32 => "i32"
 		RocI64 => "i64"
-		RocI128 => "i128"
+		RocI128 => "RocI128"
 		RocF32 => "f32"
 		RocF64 => "f64"
 		RocDec => "RocDec"
@@ -447,6 +447,7 @@ runtime_type_names_rust = [
 	"RocErasedCallableRelease",
 	"RocHeldList",
 	"RocHost",
+	"RocI128",
 	"RocI16x8",
 	"RocI16x8Native",
 	"RocI32x4",
@@ -465,6 +466,7 @@ runtime_type_names_rust = [
 	"RocRelease",
 	"RocStr",
 	"RocStrRelease",
+	"RocU128",
 	"RocU16x8",
 	"RocU16x8Native",
 	"RocU32x4",
@@ -495,6 +497,7 @@ runtime_value_names_rust = [
 	"RocBoxRelease",
 	"RocBoxSpineRelease",
 	"RocErasedCallableRelease",
+	"RocI128",
 	"RocI16x8",
 	"RocI32x4",
 	"RocI64x2",
@@ -503,6 +506,7 @@ runtime_value_names_rust = [
 	"RocListSpineRelease",
 	"RocNoopRelease",
 	"RocStrRelease",
+	"RocU128",
 	"RocU16x8",
 	"RocU32x4",
 	"RocU64x2",
@@ -1381,6 +1385,7 @@ generate_rust_file = |hosted_functions, type_table, provides_list, duplicate_nam
 		.concat(generate_rust_imports)
 		.concat("\n")
 		.concat(generate_host_abi_types_rust)
+		.concat(generate_arm32_vector_refusal_rust(type_table))
 		.concat("\n")
 		.concat(generate_roc_box_helpers_rust)
 		.concat("\n")
@@ -1469,13 +1474,45 @@ generate_rust_imports =
 	\\use std::alloc::Layout;
 	\\
 
+## A platform that exchanges vectors with Roc cannot have Rust glue on 32-bit
+## Arm: stable Rust has no NEON vector types there, and a byte-array stand-in
+## would pass in core registers instead of q registers. Its glue stops with a
+## message at compile time there.
+generate_arm32_vector_refusal_rust : TypeTable -> Str
+generate_arm32_vector_refusal_rust = |type_table| {
+	uses_vectors = List.any(
+		type_table_entries(type_table),
+		|type_info|
+			match type_info.repr {
+				RocU8x16 => Bool.True
+				RocI8x16 => Bool.True
+				RocU16x8 => Bool.True
+				RocI16x8 => Bool.True
+				RocU32x4 => Bool.True
+				RocI32x4 => Bool.True
+				RocU64x2 => Bool.True
+				RocI64x2 => Bool.True
+				_ => Bool.False
+			},
+	)
+	if uses_vectors {
+		block =
+			\\#[cfg(target_arch = "arm")]
+			\\compile_error!("this platform exchanges SIMD vectors with Roc, and stable Rust has no NEON vector types on 32-bit Arm (core::arch::arm is unstable)");
+		"${block}\n\n"
+	} else {
+		""
+	}
+}
+
 ## Generate self-contained host ABI type definitions (matching roc_ops.rs)
 generate_host_abi_types_rust : Str
 generate_host_abi_types_rust =
 	\\/// Runtime representation of Roc's fixed-point `Dec` value.
 	\\///
-	\\/// `num` stores the decimal value scaled by 10^18.
-	\\#[repr(C)]
+	\\/// `num` stores the decimal value scaled by 10^18. Roc lays out Dec 16-aligned
+	\\/// on every target, and `i128` is 8-aligned on 32-bit Arm.
+	\\#[repr(C, align(16))]
 	\\#[derive(Clone, Copy)]
 	\\pub struct RocDec {
 	\\    pub num: i128,
@@ -1483,6 +1520,51 @@ generate_host_abi_types_rust =
 	\\
 	\\const _: [(); 16] = [(); core::mem::size_of::<RocDec>()];
 	\\const _: [(); 16] = [(); core::mem::align_of::<RocDec>()];
+	\\
+	\\/// Roc's `I128` and `U128`. Roc lays them out 16-aligned on every target. On
+	\\/// 32-bit Arm, where `i128` and `u128` are 8-aligned, they are 16-aligned
+	\\/// wrappers.
+	\\#[cfg(not(target_arch = "arm"))]
+	\\pub type RocI128 = i128;
+	\\#[cfg(not(target_arch = "arm"))]
+	\\pub type RocU128 = u128;
+	\\#[cfg(target_arch = "arm")]
+	\\#[repr(C, align(16))]
+	\\#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+	\\pub struct RocI128(pub i128);
+	\\#[cfg(target_arch = "arm")]
+	\\#[repr(C, align(16))]
+	\\#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+	\\pub struct RocU128(pub u128);
+	\\#[cfg(target_arch = "arm")]
+	\\impl From<i128> for RocI128 {
+	\\    fn from(value: i128) -> Self {
+	\\        RocI128(value)
+	\\    }
+	\\}
+	\\#[cfg(target_arch = "arm")]
+	\\impl From<RocI128> for i128 {
+	\\    fn from(value: RocI128) -> Self {
+	\\        value.0
+	\\    }
+	\\}
+	\\#[cfg(target_arch = "arm")]
+	\\impl From<u128> for RocU128 {
+	\\    fn from(value: u128) -> Self {
+	\\        RocU128(value)
+	\\    }
+	\\}
+	\\#[cfg(target_arch = "arm")]
+	\\impl From<RocU128> for u128 {
+	\\    fn from(value: RocU128) -> Self {
+	\\        value.0
+	\\    }
+	\\}
+	\\
+	\\const _: [(); 16] = [(); core::mem::size_of::<RocI128>()];
+	\\const _: [(); 16] = [(); core::mem::align_of::<RocI128>()];
+	\\const _: [(); 16] = [(); core::mem::size_of::<RocU128>()];
+	\\const _: [(); 16] = [(); core::mem::align_of::<RocU128>()];
 	\\
 	\\#[cfg(target_arch = "x86_64")]
 	\\type RocU8x16Native = core::arch::x86_64::__m128i;
@@ -1533,12 +1615,17 @@ generate_host_abi_types_rust =
 	\\#[cfg(target_arch = "wasm32")]
 	\\type RocI64x2Native = core::arch::wasm32::v128;
 	\\
+	\\// Stable Rust has no NEON vector types on 32-bit Arm (`core::arch::arm`'s
+	\\// are unstable), so the vector types are not declared there.
 	\\macro_rules! roc_simd_type {
 	\\    ($name:ident, $native:ident) => {
+	\\        #[cfg(not(target_arch = "arm"))]
 	\\        #[repr(transparent)]
 	\\        #[derive(Clone, Copy)]
 	\\        pub struct $name(pub $native);
+	\\        #[cfg(not(target_arch = "arm"))]
 	\\        const _: [(); 16] = [(); core::mem::size_of::<$name>()];
+	\\        #[cfg(not(target_arch = "arm"))]
 	\\        const _: [(); 16] = [(); core::mem::align_of::<$name>()];
 	\\    };
 	\\}
