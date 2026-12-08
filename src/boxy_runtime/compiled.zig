@@ -406,6 +406,7 @@ pub const ListOp = enum(u32) {
     map_cast_unsafe,
     map_extract_unsafe,
     map_write_unsafe,
+    set_len_unsafe,
     sublist,
     sublist_borrowed,
     drop_at,
@@ -562,6 +563,11 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
                 walk.copyBytes(at, req.element.?, e.width);
             }
             writeList(req.out, a);
+        },
+        .set_len_unsafe => {
+            var out = a;
+            out.length = @intCast(req.n[0]);
+            writeList(req.out, out);
         },
         .clear => writeList(req.out, if (e.width == 0)
             a.zeroSizedKeeping(0)

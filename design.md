@@ -25234,11 +25234,12 @@ be what it compares: the reference the reuse test holds is an instance of its
 own that is never called, so it lacks the callables that reach the returned
 items from elsewhere, and an item laid out without their captures can be
 smaller than the one written. `list_map_can_reuse` keeps the transform as an
-operand, which relates the transform's parameter to the input's items. The
-binding is a value no runtime operation reads: `.lss` lowering emits nothing
-for it, while `.boxy`, which lowers every statement and compares the
-transform's result type (every closure there has one layout), builds and drops
-the empty list on each call.
+operand, which relates the transform's parameter to the input's items; its
+result type is never compared, so `List.keep_oks` and `List.keep_errs` pass a
+transform whose result only wraps the written item. The binding is a value no
+runtime operation reads: `.lss` lowering emits nothing for it, while `.boxy`,
+which lowers every statement, builds and drops the empty list on each call and
+compares the same output list's items.
 
 Every lifted function's type is registered before any body is solved.
 Definitions are output in `FnId` order because consumers reach functions only
@@ -30909,6 +30910,16 @@ result is born unique: uniqueness inference deletes the test of each later
 update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
+
+`List.keep_if` compacts a unique list with the same two moves: an item the
+predicate rejects is moved out and released at once, and each kept item moves
+down into the lowest emptied slot. That leaves the slots past the kept ones
+holding only moved-from bytes, so `list_set_len_unsafe` cuts the length
+without releasing anything, keeping the capacity. `List.keep_oks` and
+`List.keep_errs` do the same through `List.map`'s retyping protocol when the
+input and kept items' layouts are interchangeable. `List.keep_if_try` swaps
+kept items down instead: it can stop at an `Err`, and a swap leaves every slot
+holding a live item, so the list is released like any other on that path.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
