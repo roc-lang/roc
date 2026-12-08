@@ -3408,6 +3408,7 @@ Builtin :: [].{
 		## ```
 		with_index : Iter(a) -> Iter((U64, a))
 		with_index = |iterator| {
+			make : Iter(a), U64 -> Iter((U64, a))
 			make = |src, index|
 				iter_from_step(
 					src.len_if_known,
@@ -3856,6 +3857,7 @@ Builtin :: [].{
 		## only advances for items that are actually yielded.
 		with_index : Stream(a) -> Stream((U64, a))
 		with_index = |source| {
+			make : Stream(a), U64 -> Stream((U64, a))
 			make = |src, index|
 				stream_from_step(
 					src.len_if_known,
