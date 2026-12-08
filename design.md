@@ -20021,11 +20021,24 @@ original's (`Program.reuseOriginal`), since the variant's body is the
 original's body with one more argument. `List.iter`'s step thunk builds the
 next step by calling its local `make` in result position, so each step
 repacks the allocation of the step before it, and a `for` loop over a list
-allocates one step closure, not one per item. A template worker is not
-handed an allocation: the captures of the step that calls it, such as the
-iterator an adapter's step wraps, stay shared with the allocation until the
-template's packing repacks it, so the wrapped iterator is not unique when it
-is stepped and allocates anyway.
+allocates one step closure, not one per item. Every builtin `Iter` and
+`Stream` source and adapter builds its next step the same way, so a loop over
+a uniquely owned chain of them allocates a constant number of step closures.
+A template worker is not handed an allocation: the captures of the step that
+calls it, such as the iterator an adapter's step wraps, stay shared with the
+allocation until the template's packing repacks it, so the wrapped iterator
+is not unique when it is stepped and allocates anyway.
+
+The reuse argument is unconsumed or consumed per control-flow path, as
+lowering emits the body. Every branch of an `if` or `match` starts from the
+availability where its construct's branches start: after the condition or
+scrutinee, which run before every branch. What follows the construct's join
+finds the argument unconsumed only when every branch reaching the join left
+it so, and what follows a loop only when the loop body's end and every
+`break` left it so. A `match` guard consumes nothing, since a guard that
+fails continues to other branches. So an adapter whose step builds the next
+step in several branches, such as `keep_if`'s `One` and `Skip`, hands the
+allocation on in each of them.
 
 An erased call passes its arguments as one record in the uniform ABI. When the
 call's argument types are closed, that record has a static layout; when they

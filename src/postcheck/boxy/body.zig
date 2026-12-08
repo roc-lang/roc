@@ -153,6 +153,13 @@ pub const Task = union(enum) {
     bind_guard_versions: []const GuardVersion,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
+    /// Set whether the reuse allocation is unconsumed where the branch
+    /// lowered next starts (`Builder.reuse_available`).
+    set_reuse_available: bool,
+    /// Continue after an `if` or `match` join: the reuse allocation is
+    /// unconsumed there only if every branch reaching it left it so
+    /// (`Builder.reuse_at_joins`).
+    reuse_after_join: LIR.JoinPointId,
     /// Pop a loop condition: enter the body or leave the loop.
     loop_test: struct { body: ExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId },
     end_loop,
@@ -327,9 +334,10 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(JoinInfo) == 8);
 }
 
-/// A loop being lowered: its exit join, and whether anything leaves through
-/// it (a failed condition, or a break).
-pub const LoopExit = struct { join: LIR.JoinPointId, reached: bool };
+/// A loop being lowered: its exit join, whether anything leaves through it
+/// (a failed condition, or a break), and whether every break so far left
+/// the reuse allocation unconsumed (`Builder.reuse_available`).
+pub const LoopExit = struct { join: LIR.JoinPointId, reached: bool, breaks_leave_reuse: bool = true };
 
 /// A value a pattern tests, with the value's type.
 pub const PatternItem = struct { pattern: PatternId, value: LocalId, ty: TypeId };
@@ -746,6 +754,12 @@ pub const Builder = struct {
     /// it; `reuse_available` says none has yet.
     reuse_arg: ?LocalId = null,
     reuse_available: bool = false,
+    /// For the join of each `if` and `match` whose value the body reads,
+    /// whether every branch that has jumped to it so far left the reuse
+    /// allocation unconsumed. Each branch starts from the availability its
+    /// construct's branches start with, so a branch that consumes the
+    /// allocation takes it from no other path.
+    reuse_at_joins: collections.DenseMapUnmanaged(LIR.JoinPointId, bool) = .empty,
     /// What the transferred allocation holds, which is what this worker's
     /// own function value holds: a dynamic capture record with its
     /// capacity, which a dynamic packing repacks, or the closed capture
@@ -887,6 +901,7 @@ pub const Builder = struct {
         self.value_destinations.deinit(self.allocator);
         self.tail_exprs.deinit(self.allocator);
         self.result_exprs.deinit(self.allocator);
+        self.reuse_at_joins.deinit(self.allocator);
         self.tail_calls.deinit();
         self.merges.deinit(self.allocator);
         self.loops.deinit(self.allocator);
@@ -3589,11 +3604,16 @@ pub const Builder = struct {
                     try self.emitTerminal(.{ .ret = .{ .value = value } });
                 }
             },
-            .jump => |join| try self.emitJump(join, self.popValue()),
+            .jump => |join| {
+                if (self.reuse_at_joins.getPtr(join)) |left| left.* = left.* and self.reuse_available;
+                try self.emitJump(join, self.popValue());
+            },
             .jump_without_value => |join| try self.emitJump(join, null),
             .restore_merge => |merge| try self.restoreMerge(merge),
             .bind_guard_versions => |versions| for (versions) |version| try self.binders.put(self.allocator, version.binder, version.local),
             .enter_merge => |merge| try self.enterMerge(merge),
+            .set_reuse_available => |available| self.reuse_available = available,
+            .reuse_after_join => |join| self.reuse_available = self.reuse_at_joins.get(join) orelse invariant("an if or match join has no recorded reuse availability"),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
             .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
             .rejected_for => |plan_id| {
@@ -3639,6 +3659,9 @@ pub const Builder = struct {
                 // A loop nothing leaves never reaches what follows it.
                 const loop = self.loops.pop().?;
                 if (!loop.reached) try self.emitTerminal(.runtime_error);
+                // What follows is reached from the loop's head, whose
+                // availability the body's end bounds, and from its breaks.
+                self.reuse_available = self.reuse_available and loop.breaks_leave_reuse;
             },
             .for_start => |for_| try self.forStart(for_.loop, for_.pattern, for_.body, for_.plan),
             .numeral_arg => |arg| try self.pushValue(try self.numeralArgument(arg.literal, arg.ty)),
@@ -4266,8 +4289,10 @@ pub const Builder = struct {
                 const after = try self.declareMergeJoin(join, result, merge);
                 for (if_.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().ifBranch(branch).body, result);
                 try self.value_destinations.put(self.allocator, if_.final_else, result);
+                try self.reuse_at_joins.put(self.allocator, join, true);
                 try self.push(.{ .push_value = result });
                 if (merge) |m| try self.push(.{ .enter_merge = m });
+                try self.push(.{ .reuse_after_join = join });
                 try self.push(.{ .resume_at = after });
                 try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = join, .merge = merge } });
                 try self.push(.{ .expr = first_cond });
@@ -4344,6 +4369,7 @@ pub const Builder = struct {
                 if (self.loops.items.len == 0) invariant("a break outside every loop reached Boxy lowering");
                 const loop = &self.loops.items[self.loops.items.len - 1];
                 loop.reached = true;
+                loop.breaks_leave_reuse = loop.breaks_leave_reuse and self.reuse_available;
                 try self.emitJump(loop.join, null);
                 try self.push(.{ .unreachable_value = try self.exprType(expr_id) });
             },
@@ -10528,8 +10554,10 @@ pub const Builder = struct {
         const cond = self.popValue();
         const holes = try self.emitBoolSwitch(cond);
         // The condition runs before either side, so each side starts from the
-        // binder values it leaves, not those the construct started with.
+        // binder values and the reuse availability it leaves, not those the
+        // construct started with.
         if (merge) |m| self.markMergeStart(m);
+        const reuse_start = self.reuse_available;
         // Pushed in reverse execution order: the then-branch runs first, then
         // the else side continues at its own hole.
         if (index + 1 < if_.branches.len) {
@@ -10540,6 +10568,7 @@ pub const Builder = struct {
             try self.push(.{ .expr = if_.final_else });
         }
         if (merge) |m| try self.push(.{ .restore_merge = m });
+        try self.push(.{ .set_reuse_available = reuse_start });
         try self.push(.{ .resume_at = holes.otherwise });
         try self.pushBranchEnd(join);
         try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index]).body });
@@ -10572,6 +10601,7 @@ pub const Builder = struct {
             .merge = null,
             .remainder = undefined,
             .comptime_failure = try self.comptimeMatchFailure(expr_id, match),
+            .reuse_start = self.reuse_available,
         };
         if (tail) {
             // Each branch returns; nothing reads the construct's own value,
@@ -10585,8 +10615,10 @@ pub const Builder = struct {
             state.merge = try self.beginMerge(merge_binders, .joined);
             const after = try self.declareMergeJoin(state.done, result, state.merge);
             for (match.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().matchBranch(branch).value, result);
+            try self.reuse_at_joins.put(self.allocator, state.done, true);
             try self.push(.{ .push_value = result });
             if (state.merge) |m| try self.push(.{ .enter_merge = m });
+            try self.push(.{ .reuse_after_join = state.done });
             try self.push(.{ .resume_at = after });
         }
         if (state.merge) |m| try self.reserveGuardVersions(state, match, m);
@@ -10659,6 +10691,7 @@ pub const Builder = struct {
                     // A guarded body starts from the versions its guard leaves.
                     if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
+                    try self.push(.{ .set_reuse_available = state.reuse_start });
                     try self.push(.{ .resume_at = body_hole });
                 },
                 .guard => |guard| {
@@ -10667,6 +10700,10 @@ pub const Builder = struct {
                     try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = state.guard_versions.get(guard.guard) orelse &.{} } });
                     try self.push(.{ .expr = guard.guard });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
+                    // A guard that fails continues to other branches, which
+                    // start from the availability the match starts with, so
+                    // a guard never consumes the reuse allocation.
+                    try self.push(.{ .set_reuse_available = false });
                     try self.push(.{ .resume_at = guard_hole });
                 },
                 .literal_guard => |guard| {
@@ -11323,6 +11360,7 @@ pub const Builder = struct {
                 if (self.loops.items.len == 0) invariant("a break outside every loop reached Boxy lowering");
                 const loop = &self.loops.items[self.loops.items.len - 1];
                 loop.reached = true;
+                loop.breaks_leave_reuse = loop.breaks_leave_reuse and self.reuse_available;
                 try self.emitJump(loop.join, null);
             },
             .expr => |expr| {

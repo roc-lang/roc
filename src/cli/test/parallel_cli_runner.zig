@@ -774,6 +774,7 @@ const CustomCase = enum {
     optimized_transcript_deterministic_before_summary,
     optimized_failure_transcript_deterministic_before_summary,
     optimized_multi_module_compiles_once,
+    issue_12886_boxy_iter_step_allocations,
     verbose_and_non_verbose_failure_format_match,
     build_warning,
     issue_9392_deterministic_no_cache,
@@ -868,6 +869,7 @@ const dev_diagnostics_cases = [_]CustomCase{
     .issue_12569_specialized_callables,
     .native_build_excerpt_round_trip,
     .optimized_multi_module_compiles_once,
+    .issue_12886_boxy_iter_step_allocations,
 };
 
 fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
@@ -5848,6 +5850,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized transcript is deterministic before summary", .backend = .speed, .body = .{ .custom = .optimized_transcript_deterministic_before_summary } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized failure transcript is deterministic before summary", .backend = .speed, .body = .{ .custom = .optimized_failure_transcript_deterministic_before_summary } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized multi-module execution compiles one object", .backend = .speed, .body = .{ .custom = .optimized_multi_module_compiles_once } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12886: iterator loops make the same allocations for 62 items as for 31 (dev, specialize=no)", .backend = .dev, .body = .{ .custom = .issue_12886_boxy_iter_step_allocations } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test with nested list chunks does not panic on layout upgrade (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter" }, .roc_file = "test/cli/issue8699.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "fail" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "overflow" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test with nested list chunks does not panic on layout upgrade (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev" }, .roc_file = "test/cli/issue8699.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "fail" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "overflow" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test failure output contains source snippet (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter" }, .roc_file = "test/cli/SomeFailTests.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "add(1, 1) == 3" }} } } },
@@ -7603,6 +7606,7 @@ fn runCustomCase(
         .optimized_transcript_deterministic_before_summary => customOptimizedTranscriptDeterministicBeforeSummary(io, allocator, &env, &timer, timeout_ms),
         .optimized_failure_transcript_deterministic_before_summary => customOptimizedFailureTranscriptDeterministicBeforeSummary(io, allocator, &env, &timer, timeout_ms),
         .optimized_multi_module_compiles_once => customOptimizedMultiModuleCompilesOnce(io, allocator, &env, &timer, timeout_ms),
+        .issue_12886_boxy_iter_step_allocations => customIssue12886BoxyIterStepAllocations(io, allocator, &env, &timer, timeout_ms),
         .verbose_and_non_verbose_failure_format_match => customVerboseAndNonVerboseFailureFormatMatch(io, allocator, &timer, timeout_ms, spec.backend orelse .interpreter),
         .build_warning => customBuildWarning(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .interpreter),
         .issue_9392_deterministic_no_cache => customIssue9392Deterministic(io, allocator, &env, &timer, timeout_ms),
@@ -18588,6 +18592,63 @@ fn customOptimizedMultiModuleCompilesOnce(io: std.Io, allocator: Allocator, env:
         return customFailure(allocator, timer, "expected optimized multi-module roc test to compile exactly one plugin object, observed {d}", .{compile_count});
     }
 
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/12886: under
+/// `--specialize=no`, stepping a uniquely owned iterator reuses the dying step
+/// closure's block, so each loop shape in the fixture makes the same number of
+/// allocations at 62 items (odd roots) as at 31 items (the even root before it).
+fn customIssue12886BoxyIterStepAllocations(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    var work_env = CaseEnv{
+        .dirs = env.dirs,
+        .env_map = env.env_map.clone(allocator) catch |err|
+            return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}),
+    };
+    defer work_env.env_map.deinit();
+    work_env.env_map.put("ROC_TEST_COMMAND_WORK", "1") catch |err|
+        return customInfraFailure(allocator, timer, "failed to set ROC_TEST_COMMAND_WORK: {}", .{err});
+
+    const shapes = [_][]const u8{
+        "list.iter().map(f).fold(0, g)",
+        "for i in 0.U64..<limit",
+        "for byte in Str.iter_utf8(s)",
+        "a hand-written `$iter.next()` loop",
+        "a chain of the other `Iter` adapters",
+    };
+    const roc_file = "test/cli/Issue12886IterRecycle.roc";
+    const result = runRocInEnv(io, allocator, &work_env, &.{ "test", "--jobs=1", "--opt=dev", "--specialize=no", "--no-cache" }, roc_file, .absolute, &.{}, null, timeout_ms) catch |err|
+        return customInfraFailure(allocator, timer, "failed to run roc test on {s}: {}", .{ roc_file, err });
+    if (std.mem.find(u8, result.stdout, "All (10) tests passed") == null) {
+        return customFailure(allocator, timer, "roc test {s} did not pass all 10 tests\nstdout:\n{s}\nstderr:\n{s}", .{ roc_file, result.stdout, result.stderr });
+    }
+
+    var calls: [shapes.len * 2]?u64 = @splat(null);
+    var lines = std.mem.splitScalar(u8, result.stderr, '\n');
+    while (lines.next()) |line| {
+        const prefix = "test-alloc root=";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        var fields = std.mem.tokenizeScalar(u8, line[prefix.len..], ' ');
+        const root = std.fmt.parseInt(usize, fields.next() orelse continue, 10) catch continue;
+        const calls_field = fields.next() orelse continue;
+        if (root >= calls.len or !std.mem.startsWith(u8, calls_field, "calls=")) continue;
+        calls[root] = std.fmt.parseInt(u64, calls_field["calls=".len..], 10) catch continue;
+    }
+
+    var mismatches: std.ArrayList(u8) = .empty;
+    for (shapes, 0..) |shape, index| {
+        const small = calls[2 * index] orelse
+            return customFailure(allocator, timer, "no test-alloc line for root {d}\nstderr:\n{s}", .{ 2 * index, result.stderr });
+        const large = calls[2 * index + 1] orelse
+            return customFailure(allocator, timer, "no test-alloc line for root {d}\nstderr:\n{s}", .{ 2 * index + 1, result.stderr });
+        if (small != large) {
+            mismatches.print(allocator, "`{s}` made {d} allocations for 31 items but {d} for 62 items. ", .{ shape, small, large }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to format mismatch: {}", .{err});
+        }
+    }
+    if (mismatches.items.len != 0) {
+        return customFailure(allocator, timer, "{s}A uniquely owned iterator's steps should reuse the dying step closure's block", .{mismatches.items});
+    }
     return null;
 }
 
