@@ -11678,7 +11678,8 @@ is a source-single-use candidate, whether or not it captures or holds a
 records which inline bodies hold one (`Plan.bodyReturns`), and lowering such
 a body places one value join in front of the call's continuation, which the
 body's own result and each of its `return`s jump to after writing the call's
-result local. No inlined `return` leaves the caller. Every call to it in any program is that one site, lowered in some
+result local. When that continuation returns the call's result, the body's
+result and each `return` return it directly instead. No inlined `return` leaves the caller. Every call to it in any program is that one site, lowered in some
 specialization of the function containing it, so lowering inlines the call
 wherever the function it is lowering is not a wrapper: a wrapper body can be
 lowered more than once into one procedure, which a body with its own locals
@@ -25034,7 +25035,13 @@ temporary copied into the parameter; the parameters are in scope only in the
 body, so that argument cannot read them. The join a `match` or `if` declares for its own result is a consumer in the
 same sense while its branches are lowered, so a `match` or `if` that ends one
 of those branches jumps to it directly; a branch that is itself a branch never
-adds a join that only forwards the result outward. A loop's `break`s all continue at the statement after the loop, so a join
+adds a join that only forwards the result outward. A `match`, `if`, initialized-payload
+switch, callable dispatch, value-position join, or inlined body holding a
+`return` whose continuation is the `ret` of its result local declares no join
+either: each branch writes the result local and returns it, exactly as an early
+`return` does, so a by-memory result is never built in a join parameter and
+copied out again. Every such branch returns the same local, so the procedure's
+returns still name one local, as outcome restitution requires. A loop's `break`s all continue at the statement after the loop, so a join
 declared for one `break`'s value and another `break` may enter one LIR
 statement: LIR consumers treat such a statement as a merge of every edge into
 it, not as a body entered only through one join's jumps. These forms express

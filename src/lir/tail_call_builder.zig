@@ -49,7 +49,7 @@ loop_entry: ?LIR.CFStmtId = null,
 /// Start recording one exact procedure identity.
 pub fn init(allocator: std.mem.Allocator, proc: LIR.LirProcSpecId) Self {
     var self = initScratch(allocator);
-    self.reset(proc);
+    self.reset(proc, 0);
     return self;
 }
 
@@ -72,13 +72,17 @@ pub fn deinit(self: *Self) void {
 }
 
 /// Reuse the same worker-local buffers for the next procedure.
-pub fn reset(self: *Self, proc: LIR.LirProcSpecId) void {
+/// `first_join` is the first join id the producer mints for the procedure,
+/// so the loop join id a self-tail loop takes is past every join the
+/// producer declares in it and is numbered from the same base as they are,
+/// whether or not the procedure declares any.
+pub fn reset(self: *Self, proc: LIR.LirProcSpecId, first_join: u32) void {
     self.proc = proc;
     self.joins.clearRetainingCapacity();
     self.calls.clearRetainingCapacity();
     self.proofs.clearRetainingCapacity();
     self.path.clearRetainingCapacity();
-    self.next_join = 0;
+    self.next_join = first_join;
     self.published = false;
     self.self_calls = .loop;
     self.loop_params = &.{};

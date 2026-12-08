@@ -1117,10 +1117,9 @@ pub const Builder = struct {
 
     /// Whether tail `if` or `match` expression `construct` returns a closed
     /// tag that every one of its branches constructs. Such a construct joins
-    /// its branches and returns the join's value parameter, as `.lss` lowers
-    /// it, so the procedure returns one local whose definition on each path
-    /// is that path's tag construction (design.md "Outcome-Conditioned
-    /// Argument Restitution"). No branch ends in a call, so no tail call is
+    /// its branches and returns the join's value parameter, so the procedure
+    /// returns one local whose definition on each path is that path's tag
+    /// construction (design.md "Outcome-Conditioned Argument Restitution"). No branch ends in a call, so no tail call is
     /// given up.
     fn returnsConstructedTag(self: *Builder, construct: ExprId) Allocator.Error!bool {
         if (self.result_local != null) return false;
