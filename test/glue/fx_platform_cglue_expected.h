@@ -54,8 +54,32 @@ extern "C" {
 
 // Core Roc Types
 
+/* Roc lays out I128, U128 and Dec 16-aligned on every target. On 32-bit
+ * Arm, where C has no 128-bit integer, each is two little-endian words,
+ * 16-aligned, which AAPCS32 passes as Roc does. Elsewhere Roc passes them as
+ * the target's 128-bit integer, which a struct would not match. */
+#if defined(__SIZEOF_INT128__)
+typedef __int128 RocI128;
+typedef unsigned __int128 RocU128;
+#elif defined(__arm__)
 typedef struct {
-    __int128 num;
+    ROC_ALIGNAS(16) uint64_t lo;
+    int64_t hi;
+} RocI128;
+
+typedef struct {
+    ROC_ALIGNAS(16) uint64_t lo;
+    uint64_t hi;
+} RocU128;
+#else
+#error "Roc's I128 and U128 need the compiler's __int128 on this target"
+#endif
+
+ROC_STATIC_ASSERT(sizeof(RocI128) == 16 && ROC_ALIGNOF(RocI128) == 16, "RocI128 must be sixteen bytes, 16-byte aligned");
+ROC_STATIC_ASSERT(sizeof(RocU128) == 16 && ROC_ALIGNOF(RocU128) == 16, "RocU128 must be sixteen bytes, 16-byte aligned");
+
+typedef struct {
+    RocI128 num;
 } RocDec;
 
 ROC_STATIC_ASSERT(sizeof(RocDec) == 16, "RocDec must be sixteen bytes");
@@ -91,6 +115,19 @@ typedef uint32x4_t RocU32x4;
 typedef int32x4_t RocI32x4;
 typedef uint64x2_t RocU64x2;
 typedef int64x2_t RocI64x2;
+#elif defined(__arm__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+/* NEON types are 8-aligned on 32-bit Arm; Roc lays out vectors 16-aligned. */
+typedef uint8x16_t RocU8x16 __attribute__((aligned(16)));
+typedef int8x16_t RocI8x16 __attribute__((aligned(16)));
+typedef uint16x8_t RocU16x8 __attribute__((aligned(16)));
+typedef int16x8_t RocI16x8 __attribute__((aligned(16)));
+typedef uint32x4_t RocU32x4 __attribute__((aligned(16)));
+typedef int32x4_t RocI32x4 __attribute__((aligned(16)));
+typedef uint64x2_t RocU64x2 __attribute__((aligned(16)));
+typedef int64x2_t RocI64x2 __attribute__((aligned(16)));
+#elif defined(__arm__)
+#error "Roc on 32-bit Arm needs NEON for its vector types"
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
 typedef v128_t RocU8x16;
