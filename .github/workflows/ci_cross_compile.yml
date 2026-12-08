@@ -121,6 +121,16 @@ jobs:
           ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=simd-differential-arm32 test/simd/differential.roc
           echo | qemu-arm-static -cpu cortex-a9 ./simd-differential-arm32 | grep -Fx "PASS simd differential"
 
+      # Every arm32 frame is 16-aligned: the host reports whether the result
+      # slot of a 16-aligned record is, at several call depths.
+      - name: Run the stack alignment test on arm32
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: |
+          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=stack-alignment-arm32 test/fx/stack_alignment.roc
+          qemu-arm-static -cpu cortex-a9 ./stack-alignment-arm32 > stack-alignment.txt
+          printf '%s\n' "1.0 True" "2.0 True." "3.0 True.." "4.0 True..." "5.0 True 1!" "6.0 True 2!!" > stack-alignment-expected.txt
+          diff stack-alignment-expected.txt stack-alignment.txt
+
       - name: Cross-compile int platform test app (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

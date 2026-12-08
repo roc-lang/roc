@@ -14,6 +14,7 @@ platform ""
         "roc_abi_three_i32_i64": Abi.three_i32_i64!,
         "roc_abi_triple_from": Abi.triple_from!,
         "roc_abi_two_i32_triple": Abi.two_i32_triple!,
+        "roc_abi_wide_slot": Abi.wide_slot!,
         "roc_builder_print_value": Builder.print_value!,
         "roc_host_boxed_add": Host.boxed_add!,
         "roc_host_boxed_drop_report": Host.boxed_drop_report!,
