@@ -2746,17 +2746,18 @@ fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow
     };
 }
 
-/// One write of a pure same-value alias into a join parameter, as dense
-/// indices: the parameter and the value the write names.
-const JoinParamWrite = struct { target: u32, source: u32 };
+/// One write of a pure same-value alias into a local bound more than once (a
+/// join parameter, or a result local each branch writes before returning
+/// it), as dense indices: the local and the value the write names.
+const MultiDefWrite = struct { target: u32, source: u32 };
 
-fn joinParamWrite(solver: *const Solver, fact: BindingFact) ?JoinParamWrite {
+fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
     const edge = switch (fact) {
         .alias => |edge| edge,
         .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection => return null,
     };
     const target = solver.domain.indexOf(edge.target) orelse return null;
-    if (!solver.join_param.isSet(target)) return null;
+    if (solver.defs[target] != .multi) return null;
     const source = solver.domain.indexOf(edge.source) orelse return null;
     return .{ .target = target, .source = source };
 }
@@ -2816,25 +2817,27 @@ fn solveParameterModes(solver: *Solver) SolveError!void {
     // A returned truncation must transfer ownership too: lending its input
     // and retaining at the return would discard a unique buffer's capacity.
     // The returned value reaches the truncation through pure same-value
-    // aliases and through the join parameters a value join writes them
-    // into, each write naming one alias source of the parameter. Ordinary
-    // payload reads and same-value returns retain their borrow rules.
-    const join_offsets = try solver.allocator.alloc(u32, local_count + 1);
-    defer solver.allocator.free(join_offsets);
-    @memset(join_offsets, 0);
+    // aliases and through the locals bound more than once that they are
+    // written into (a value join's parameters, and a result local each
+    // branch writes before returning it), each write naming one alias
+    // source of the local. Ordinary payload reads and same-value returns
+    // retain their borrow rules.
+    const def_offsets = try solver.allocator.alloc(u32, local_count + 1);
+    defer solver.allocator.free(def_offsets);
+    @memset(def_offsets, 0);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_offsets[edge.target + 1] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_offsets[edge.target + 1] += 1;
     }
-    for (1..join_offsets.len) |index| join_offsets[index] += join_offsets[index - 1];
-    const join_sources = try solver.allocator.alloc(u32, join_offsets[local_count]);
-    defer solver.allocator.free(join_sources);
-    const join_fill = try solver.allocator.dupe(u32, join_offsets[0..local_count]);
-    defer solver.allocator.free(join_fill);
+    for (1..def_offsets.len) |index| def_offsets[index] += def_offsets[index - 1];
+    const def_sources = try solver.allocator.alloc(u32, def_offsets[local_count]);
+    defer solver.allocator.free(def_sources);
+    const def_fill = try solver.allocator.dupe(u32, def_offsets[0..local_count]);
+    defer solver.allocator.free(def_fill);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_sources[join_fill[edge.target]] = edge.source;
-        join_fill[edge.target] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_sources[def_fill[edge.target]] = edge.source;
+        def_fill[edge.target] += 1;
     }
     var returned_aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
     defer returned_aliases.deinit(solver.allocator);
@@ -2853,7 +2856,7 @@ fn solveParameterModes(solver: *Solver) SolveError!void {
                 break;
             }
             if (solver.defs[cursor] == .multi) {
-                try returned_work.appendSlice(solver.allocator, join_sources[join_offsets[cursor]..join_offsets[cursor + 1]]);
+                try returned_work.appendSlice(solver.allocator, def_sources[def_offsets[cursor]..def_offsets[cursor + 1]]);
                 break;
             }
             cursor = solver.alias_source[cursor].get() orelse break;
