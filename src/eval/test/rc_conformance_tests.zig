@@ -826,6 +826,29 @@ const cases = [_]Case{
         ,
     },
     .{
+        // Repeated keys are counted in place: tally keeps the first equal
+        // string as the key and releases each later one.
+        .name = "list tally keeps the first equal heap string and releases the rest",
+        .source =
+        \\{
+        \\    first = Str.concat("a tallied string long enough to need the heap", "!")
+        \\    other = Str.concat("another tallied string long enough to need the heap", "!")
+        \\    shared = [first, other, Str.concat("a tallied string long enough to need the heap", "!"), first]
+        \\    holder = [shared, shared]
+        \\    unique_counts = List.tally([
+        \\        Str.concat("a unique tallied string long enough to need the heap", "!"),
+        \\        Str.concat("another unique tallied string long enough for the heap", "!"),
+        \\        Str.concat("a unique tallied string long enough to need the heap", "!"),
+        \\    ])
+        \\    shared_counts = List.tally(shared)
+        \\    unique_counts.len()
+        \\        + shared_counts.len()
+        \\        + (shared_counts.get(first) ?? 0)
+        \\        + List.len(holder)
+        \\}
+        ,
+    },
+    .{
         .name = "boxed values are allocated, read, and updated",
         .source =
         \\{
@@ -1345,6 +1368,9 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
     var runtime_env = RuntimeHostEnv.init(allocator);
     defer runtime_env.deinit();
 
+    // Some programs read frozen constants from static data; Dict code does.
+    var static_data = try eval.InterpreterStaticData.init(allocator, lowered.view.static_data, lowered.view.static_data_value_count);
+    defer static_data.deinit();
     var static_strings = try Interpreter.buildStaticStrings(allocator, &lowered.view.store);
     defer static_strings.deinit();
     var interp = try Interpreter.init(
@@ -1355,6 +1381,8 @@ fn runCase(allocator: Allocator, case: Case) SweepError!void {
         runtime_env.get_ops(),
     );
     defer interp.deinit();
+    static_data.install(&interp);
+    static_data.ownByInterpreter(&interp);
 
     const arg_layouts = try helpers.mainProcArgLayouts(allocator, lowered);
     defer allocator.free(arg_layouts);

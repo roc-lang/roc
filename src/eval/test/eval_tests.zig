@@ -1902,6 +1902,82 @@ const core_tests = [_]TestCase{
         .source = "List.len(List.keep_while([{}, {}, {}], |_| True)).to_str()",
         .expected = .{ .inspect_str = "\"3\"" },
     },
+    // List.tally's entries are in order of each item's first appearance.
+    .{
+        .name = "inspect: List.tally counts each distinct item in order of first appearance",
+        .source = "List.tally([3.U64, 1, 3, 2, 3, 1])",
+        .expected = .{ .inspect_str = "Dict.from_list([(3, 3), (1, 2), (2, 1)])" },
+    },
+    .{
+        .name = "inspect: List.tally of an empty list",
+        .source =
+        \\{
+        \\    empty : List(Str)
+        \\    empty = []
+        \\    List.tally(empty)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "Dict.from_list([])" },
+    },
+    .{
+        .name = "inspect: List.tally over tags",
+        .source = "List.tally([Red, Green, Red, Blue, Red]).to_list()",
+        .expected = .{ .inspect_str = "[(Red, 3), (Green, 1), (Blue, 1)]" },
+    },
+    .{
+        .name = "inspect: List.tally over zero-sized items",
+        .source = "List.tally([{}, {}, {}]).to_list()",
+        .expected = .{ .inspect_str = "[({}, 3)]" },
+    },
+    .{
+        .name = "inspect: List.tally over a unique list of heap strings",
+        .source = "List.tally(List.concat([Str.repeat(\"x\", 30), Str.repeat(\"y\", 30)], [Str.repeat(\"x\", 30)])).to_list()",
+        .expected = .{ .inspect_str = "[(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", 2), (\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", 1)]" },
+    },
+    .{
+        .name = "inspect: List.tally leaves a shared string list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("x", 30)])
+        \\    counts = List.tally(a)
+        \\    (a, counts.to_list())
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"], [(\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", 2), (\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\", 1)])" },
+    },
+    .{
+        .name = "inspect: List.tally grows its Dict past the initial capacity",
+        .source =
+        \\{
+        \\    counts = List.tally(List.from_iter((0.U64..<200).iter()).map(|n| n % 20))
+        \\    (counts.len(), counts.get(0), counts.get(19), counts.get(20), List.sum(counts.values()))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(20, Ok(10), Ok(10), Err(KeyNotFound), 200)" },
+    },
+    .{
+        .name = "inspect: List.tally keeps the first of several equal items as the key",
+        .source_kind = .module,
+        .source =
+        \\Key := { key : U64, label : Str }.{
+        \\    is_eq : Key, Key -> Bool
+        \\    is_eq = |a, b| a.key == b.key
+        \\    to_hash : Key, Hasher -> Hasher
+        \\    to_hash = |_, hasher| Hasher.write_u64(hasher, 0)
+        \\}
+        \\main = {
+        \\    items = [
+        \\        Key.{ key: 1, label: "first representative with refcounted storage" },
+        \\        Key.{ key: 2, label: "other key with refcounted storage" },
+        \\        Key.{ key: 1, label: "second representative with refcounted storage" },
+        \\        Key.{ key: 3, label: "third key with refcounted storage" },
+        \\        Key.{ key: 2, label: "another representative with refcounted storage" },
+        \\    ]
+        \\    List.tally(items).to_list().map(|(item, count)| (item.label, count))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "[(\"first representative with refcounted storage\", 2), (\"other key with refcounted storage\", 2), (\"third key with refcounted storage\", 1)]" },
+    },
     .{
         .name = "inspect: List.keep_oks and List.keep_errs with nothing to keep",
         .source =

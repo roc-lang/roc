@@ -4992,6 +4992,37 @@ Builtin :: [].{
 					},
 			)
 
+		## Count how many times each distinct item occurs in a list. Returns a
+		## [Dict] from each item to its count (its frequency in the list).
+		##
+		## The entries are in the order each item first appears in the list. When
+		## several items are equal, the first of them becomes the key.
+		##
+		## To count only the items for which a function returns `Bool.True`,
+		## use [List.count_if].
+		## ```roc
+		## expect ["a", "b", "a", "c", "a"].tally() == Dict.from_list([("a", 3), ("b", 1), ("c", 1)])
+		## expect [3, 1, 3, 2].tally().to_list() == [(3, 2), (1, 1), (2, 1)]
+		## ```
+		tally : List(a) -> Dict(a, U64)
+			where [a.is_eq : a, a -> Bool, a.to_hash : a, Hasher -> Hasher]
+		tally = |list|
+			List.fold(
+				list,
+				Dict.empty(),
+				|counts, item| match counts {
+					HashMap(data) => match dict_find(data, item) {
+						Found(found) => {
+							# Keep the first key, like Set.insert, rather than Dict.update's latest one.
+							(key, _) = list_get_unsafe(data.entries, found.entry_index)
+							entries = list_set_unsafe(data.entries, found.entry_index, (key, found.value + 1))
+							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+						}
+						Missing(missing) => HashMap(dict_insert_absent_data(data, missing, item, 1))
+					}
+				},
+			)
+
 		## Like [List.map], but the transform can fail. Runs a `Try`-returning
 		## function on each item and collects the `Ok` values. Stops at the first
 		## `Err` and returns it, so the result is either all the transformed values
