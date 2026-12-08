@@ -97,9 +97,8 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
     defer pass.deinit(allocator);
     for (0..store.cfStmtCount()) |index| try pass.writers(allocator, @fromBackingInt(@intCast(@as(u32, @intCast(index)))));
 
-    // Each copy's targets, grouped by source.
-    const copies = pass.copies.items;
-    std.mem.sort(Copy, copies, {}, Copy.sourceLessThan);
+    var copies = try CopyTargets.init(allocator, count, pass.copies.items);
+    defer copies.deinit(allocator);
     var work: std.ArrayList(u32) = .empty;
     defer work.deinit(allocator);
 
@@ -113,10 +112,10 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
     var ruled_out_it = ruled_out.iterator(.{});
     while (ruled_out_it.next()) |index| try work.append(allocator, @intCast(index));
     while (work.pop()) |source| {
-        for (Copy.from(copies, source)) |copy| {
-            if (ruled_out.isSet(copy.target)) continue;
-            ruled_out.set(copy.target);
-            try work.append(allocator, copy.target);
+        for (copies.of(source)) |target| {
+            if (ruled_out.isSet(target)) continue;
+            ruled_out.set(target);
+            try work.append(allocator, target);
         }
     }
 
@@ -129,10 +128,10 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
         try work.append(allocator, @intCast(index));
     }
     while (work.pop()) |source| {
-        for (Copy.from(copies, source)) |copy| {
-            if (ruled_out.isSet(copy.target) or immortal.isSet(copy.target)) continue;
-            immortal.set(copy.target);
-            try work.append(allocator, copy.target);
+        for (copies.of(source)) |target| {
+            if (ruled_out.isSet(target) or immortal.isSet(target)) continue;
+            immortal.set(target);
+            try work.append(allocator, target);
         }
     }
     return .{ .immortal = immortal };
@@ -142,19 +141,42 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
 const Copy = struct {
     source: u32,
     target: u32,
+};
 
-    fn sourceLessThan(_: void, a: Copy, b: Copy) bool {
-        return a.source < b.source;
+/// The targets of every copy, grouped by source local in one counting pass.
+const CopyTargets = struct {
+    /// `targets[starts[s]..starts[s + 1]]` are the locals copying local `s`.
+    starts: []u32,
+    targets: []u32,
+
+    fn init(allocator: Allocator, local_count: usize, copies: []const Copy) Allocator.Error!CopyTargets {
+        const starts = try allocator.alloc(u32, local_count + 1);
+        errdefer allocator.free(starts);
+        const targets = try allocator.alloc(u32, copies.len);
+        errdefer allocator.free(targets);
+        @memset(starts, 0);
+        for (copies) |copy| starts[copy.source + 1] += 1;
+        for (1..starts.len) |index| starts[index] += starts[index - 1];
+        // Fill each group from its end. Slot `s + 1` ends at the start of
+        // group `s`, so shifting the slots down one leaves every start in
+        // place, and the last group ends at the last copy.
+        for (copies) |copy| {
+            const next = &starts[copy.source + 1];
+            next.* -= 1;
+            targets[next.*] = copy.target;
+        }
+        std.mem.copyForwards(u32, starts[0..local_count], starts[1..]);
+        starts[local_count] = @intCast(copies.len);
+        return .{ .starts = starts, .targets = targets };
     }
 
-    fn orderSource(source: u32, copy: Copy) std.math.Order {
-        return std.math.order(source, copy.source);
+    fn deinit(self: *CopyTargets, allocator: Allocator) void {
+        allocator.free(self.starts);
+        allocator.free(self.targets);
     }
 
-    /// The copies reading `source`, from copies sorted by source.
-    fn from(sorted: []const Copy, source: u32) []const Copy {
-        const range = std.sort.equalRange(Copy, sorted, source, orderSource);
-        return sorted[range[0]..range[1]];
+    fn of(self: *const CopyTargets, source: u32) []const u32 {
+        return self.targets[self.starts[source]..self.starts[source + 1]];
     }
 };
 
@@ -461,6 +483,24 @@ test "a join parameter that also copies an unwritten local does not hold image d
     // The alias copies the parameter around the back edge, so it is ruled
     // out with it.
     try std.testing.expect(!immortal.contains(fixture.alias));
+}
+
+test "copy targets are grouped by source" {
+    const copies = [_]Copy{
+        .{ .source = 3, .target = 0 },
+        .{ .source = 1, .target = 2 },
+        .{ .source = 3, .target = 4 },
+        .{ .source = 0, .target = 1 },
+        .{ .source = 3, .target = 1 },
+    };
+    var grouped = try CopyTargets.init(std.testing.allocator, 5, &copies);
+    defer grouped.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u32, &.{1}, grouped.of(0));
+    try std.testing.expectEqualSlices(u32, &.{2}, grouped.of(1));
+    try std.testing.expectEqualSlices(u32, &.{}, grouped.of(2));
+    try std.testing.expectEqual(@as(usize, 3), grouped.of(3).len);
+    for ([_]u32{ 0, 4, 1 }) |target| try std.testing.expect(std.mem.findScalar(u32, grouped.of(3), target) != null);
+    try std.testing.expectEqualSlices(u32, &.{}, grouped.of(4));
 }
 
 test "locals that only copy each other hold no image data" {
