@@ -8685,6 +8685,311 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "Ok({})" },
     },
+    .{
+        .name = "list fusion: keep_if |> map |> fold with capturing higher-order pipeline",
+        .source_kind = .module,
+        .source =
+        \\apply_pipe = |xs, pred, transform, combine| {
+        \\    filtered = List.keep_if(xs, pred)
+        \\    mapped = List.map(filtered, transform)
+        \\    List.fold(mapped, 0.I64, combine)
+        \\}
+        \\
+        \\main = {
+        \\    var $bias = 5.I64
+        \\    var $scale = 3.I64
+        \\    var $mod_d = 2.U64
+        \\    weight_fn = |r| r.val * $scale + r.tag.to_i64() * 7
+        \\    xs = [
+        \\        { id: 0.U64, val: 10.I64, tag: 1.U8 },
+        \\        { id: 1.U64, val: -5.I64, tag: 2.U8 },
+        \\        { id: 2.U64, val: 20.I64, tag: 3.U8 },
+        \\        { id: 3.U64, val: 100.I64, tag: 4.U8 },
+        \\    ]
+        \\    r1 = apply_pipe(xs, |r| r.id % $mod_d == 0 or r.val > 50, |r| weight_fn(r) + $bias, |acc, x| acc + x)
+        \\    r2 = apply_pipe([], |r| r.id % $mod_d == 0, |r| weight_fn(r) + $bias, |acc, x| acc + x)
+        \\    r3 = apply_pipe(xs, |_| False, |r| weight_fn(r), |acc, x| acc + x)
+        \\    (r1, r2, r3)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(461, 0, 0)" },
+    },
+    .{
+        .name = "list fusion: drop_if |> count_if, keep_if |> len, map |> len, any, all, list-returning",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $n = 6.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, $n]
+        \\    c1 = xs |> List.drop_if(|x| x % 2 == 0) |> List.count_if(|x| x >= 3)
+        \\    l1 = xs |> List.keep_if(|x| x > 2) |> List.len()
+        \\    l2 = xs |> List.map(|x| x % 3) |> List.len()
+        \\    a1 = xs |> List.keep_if(|x| x > 3) |> List.any(|x| x == 5)
+        \\    a2 = xs |> List.keep_if(|x| x > 3) |> List.all(|x| x >= 4)
+        \\    m1 = xs |> List.keep_if(|x| x % 2 == 1) |> List.map(|x| x * 10)
+        \\    m2 = xs |> List.map(|x| x + 1) |> List.map(|x| x * 2)
+        \\    k1 = xs |> List.keep_if(|x| x >= 2) |> List.keep_if(|x| x <= 4)
+        \\    (c1, l1, l2, a1, a2, m1, m2, k1)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(2, 4, 6, True, True, [10, 30, 50], [4, 6, 8, 10, 12, 14], [2, 3, 4])" },
+    },
+    .{
+        .name = "list fusion: shared intermediate list is preserved intact",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.U64
+        \\    xs = [1.U64, 2, 3, 4]
+        \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+        \\    sum = List.fold(kept, $k, |acc, x| acc + x)
+        \\    (kept, sum)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([2, 4], 16)" },
+    },
+    .{
+        .name = "list fusion: short-circuit any/all with trapping prefix does not skip earlier trap",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $z = 0.U64
+        \\    xs = [1.U64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { 10 // $z } else { x })
+        \\    List.any(mapped, |x| x == 1)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: map |> len with trapping map does not drop map crash",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $z = 0.U64
+        \\    xs = [1.U64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { 10 // $z } else { x })
+        \\    List.len(mapped)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: exact first-crash ordering map crashes at idx 1 before fold crashes at idx 0",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $hi = 9_000_000_000_000_000_000.I64
+        \\    xs = [1.I64, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { crash "map_boom" } else { x + $hi })
+        \\    List.fold(mapped, $hi, |acc, x| acc + x)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: exact 3-stage crash ordering keep_if idx 2 before map idx 1 before fold idx 0",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $lim = 2.I64
+        \\    xs = [0.I64, 1, $lim]
+        \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_if_boom" } else { True })
+        \\    mapped = List.map(kept, |x| if x == 1 { crash "map_boom" } else { x })
+        \\    List.fold(mapped, 0.I64, |acc, x| if x == 0 { crash "fold_boom" } else { acc + x })
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: returning captured closure or passing to nested helper does not dangle",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.I64
+        \\    f = |y| y + $k
+        \\    xs = [1.I64, 2, 3]
+        \\    fns = xs |> List.keep_if(|x| x > 0) |> List.map(|_| f)
+        \\    ys = xs |> List.keep_if(|x| x > 0) |> List.map(|x| {
+        \\        helper = |z| f(z) + 1
+        \\        helper(x)
+        \\    })
+        \\    (List.len(fns), ys)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(3, [12, 13, 14])" },
+    },
+    .{
+        .name = "list fusion: fold with non-local crashing init preserves producer crash first",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 1.I64
+        \\    xs = [$k, 2]
+        \\    mapped = List.map(xs, |x| if x > 0 { crash "map_first" } else { x })
+        \\    List.fold(mapped, if $k > 0 { crash "init_second" } else { 0.I64 }, |acc, x| acc + x)
+        \\}
+        ,
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "list fusion: keep_oks and keep_errs producers and consumers",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $bias = 1.I64
+        \\    xs = [1.I64, 2, 3, 4, 5, 6]
+        \\    oks = List.keep_oks(xs, |x| if x % 2 == 0 { Ok(x * 10 + $bias) } else { Err(x) })
+        \\    s1 = List.fold(List.map(oks, |y| y + 1), 0.I64, |acc, v| acc + v)
+        \\    errs = List.keep_errs(xs, |x| if x % 2 == 0 { Ok(x) } else { Err(x * 3) })
+        \\    s2 = List.fold(errs, 0.I64, |acc, v| acc + v)
+        \\    kept = List.keep_if(xs, |x| x > 2)
+        \\    out_oks = List.keep_oks(kept, |x| if x % 2 == 1 { Ok(x * 2) } else { Err({}) })
+        \\    empty_oks = List.keep_oks(List.keep_if(xs, |x| x > 100), |x| Ok(x))
+        \\    (s1, s2, out_oks, empty_oks)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(126, 27, [6, 10], [])" },
+    },
+    .{
+        .name = "list fusion: map_with_index and fold_with_index after filtering",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 10.I64
+        \\    xs = [1.I64, 2, 3, 4, 5, 6]
+        \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+        \\    indexed = List.map_with_index(kept, |x, i| x * $k + U64.to_i64_wrap(i))
+        \\    s1 = List.fold_with_index(indexed, 0.I64, |acc, v, j| acc + v * (U64.to_i64_wrap(j) + 1))
+        \\    kept2 = List.keep_if(xs, |x| x > 3)
+        \\    out2 = List.map_with_index(kept2, |x, i| x + U64.to_i64_wrap(i) * 100)
+        \\    len3 = List.len(List.map_with_index(List.keep_if(xs, |x| x % 2 == 1), |x, i| U64.plus_wrap(I64.to_u64_wrap(x), i)))
+        \\    (s1, out2, len3)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(288, [4, 105, 206], 3)" },
+    },
+    .{
+        .name = "list fusion: find_first found and not found",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $lim = 10.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, 6]
+        \\    f1 = List.find_first(List.map(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), |x| U64.times_wrap(x, 3)), |y| y > $lim)
+        \\    f2 = List.find_first(List.map(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), |x| U64.times_wrap(x, 3)), |y| y > 100)
+        \\    (f1, f2)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(12), Err(NotFound))" },
+    },
+    .{
+        .name = "list fusion: sum, min, and max on integers and floats including empty",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $d = 2.I64
+        \\    xs = [3.I64, 1, 4, 1, 5, 9]
+        \\    s_int = List.sum(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    s_empty = List.sum(List.keep_if(xs, |x| x > 100))
+        \\    mn_int = List.min(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    mx_int = List.max(List.map(List.keep_if(xs, |x| x > 1), |x| x * $d))
+        \\    mn_empty = List.min(List.keep_if(xs, |x| x > 100))
+        \\    mx_empty = List.max(List.keep_if(xs, |x| x > 100))
+        \\    fs = [1.5.F64, -2.5, 4.0]
+        \\    s_f64 = List.sum(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    mn_f64 = List.min(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    mx_f64 = List.max(List.map(List.keep_if(fs, |x| x > -10.0), |x| x * 2.0))
+        \\    (s_int, s_empty, mn_int, mx_int, mn_empty, mx_empty, s_f64, mn_f64, mx_f64)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(42, 0, Ok(6), Ok(18), Err(ListWasEmpty), Err(ListWasEmpty), 6, Ok(-5), Ok(8))" },
+    },
+    .{
+        .name = "list fusion: join_map producer, growing list consumer, and short-circuiting",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $k = 1.I64
+        \\    gs = [[1.I64, 2], [], [3, 4, 5]]
+        \\    s1 = List.fold(List.map(List.keep_if(List.join_map(gs, |g| g), |x| x % 2 == 1), |x| x * 10 + $k), 0.I64, |acc, v| acc + v)
+        \\    out_grow = List.map(List.join_map(gs, |g| g), |x| x + $k)
+        \\    cons_jm = List.join_map(List.keep_if([1.I64, 2, 3], |x| x != 2), |x| [x, x * 10])
+        \\    any_hit = List.any(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x == 3)
+        \\    ff_hit = List.find_first(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x > 2)
+        \\    ff_miss = List.find_first(List.join_map([[1.U64, 2], [3, 4]], |g| g), |x| x > 9)
+        \\    (s1, out_grow, cons_jm, any_hit, ff_hit, ff_miss)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(93, [2, 3, 4, 5, 6], [1, 10, 3, 30], True, Ok(3), Err(NotFound))" },
+    },
+    .{
+        .name = "list fusion: drop_first and take_first root, mid-pipeline, and edge limits",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $bias = 1.U64
+        \\    xs = [1.U64, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        \\    s1 = List.fold(List.map(List.take_first(List.drop_first(List.keep_if(xs, |x| U64.bitwise_and(x, 1) == 0), 1), 2), |x| U64.plus_wrap(x, $bias)), 0.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    s_zero = List.fold(List.take_first(List.keep_if(xs, |x| x > 0), 0), 99.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    s_root_drop = List.fold(List.map(List.drop_first(xs, 7), |x| x), 0.U64, |acc, v| U64.plus_wrap(acc, v))
+        \\    out_take = List.take_first(List.keep_if(xs, |x| x > 3), 3)
+        \\    out_drop = List.drop_first(List.keep_if(xs, |x| x > 6), 2)
+        \\    (s1, s_zero, s_root_drop, out_take, out_drop)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(12, 99, 27, [4, 5, 6], [9, 10])" },
+    },
+    .{
+        .name = "list fusion: List.repeat root producer pipelines",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $v = 5.I64
+        \\    s1 = List.fold(List.keep_if(List.map_with_index(List.repeat($v, 6), |x, i| x + U64.to_i64_wrap(i)), |x| x % 2 == 1), 0.I64, |acc, y| acc + y)
+        \\    s0 = List.fold(List.map(List.repeat($v, 0), |x| x + 1), 42.I64, |acc, y| acc + y)
+        \\    out1 = List.map(List.drop_first(List.repeat($v, 4), 2), |x| x * 2)
+        \\    (s1, s0, out1)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(21, 42, [10, 10])" },
+    },
+    .{
+        .name = "list fusion: Str.join_with over filtered, mapped, flattened, sliced, and repeated pipelines",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $xs = [1.U64, 2, 3, 4, 5]
+        \\    s_multi = Str.join_with(List.map(List.keep_if($xs, |x| x % 2 == 1), |x| "item-${x.to_str()}"), ", ")
+        \\    s_one = Str.join_with(List.map(List.keep_if($xs, |x| x == 4), |x| "only-${x.to_str()}"), ", ")
+        \\    s_empty = Str.join_with(List.map(List.keep_if($xs, |x| x > 99), |x| x.to_str()), ", ")
+        \\    s_nosep = Str.join_with(List.map(List.take_first(List.drop_first($xs, 1), 3), |x| x.to_str()), "")
+        \\    s_big = Str.join_with(List.map(List.repeat("abcdefghij", 4), |s| s), "::")
+        \\    s_jm = Str.join_with(List.join_map([1.U64, 2], |x| [x.to_str(), "λ"]), "|")
+        \\    (s_multi, s_one, s_empty, s_nosep, s_big, s_jm)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(\"item-1, item-3, item-5\", \"only-4\", \"\", \"234\", \"abcdefghij::abcdefghij::abcdefghij::abcdefghij\", \"1|λ|2|λ\")" },
+    },
+    .{
+        .name = "list fusion: map_try, keep_if_try, and fold_try Ok and early-Err paths",
+        .source_kind = .module,
+        .source =
+        \\main = {
+        \\    var $xs = [1.U64, 2, 3, 4, 5]
+        \\    mt_ok = List.map_try(List.keep_if($xs, |x| x % 2 == 1), |x| Ok(U64.times_wrap(x, 10)))
+        \\    mt_err = List.map_try(List.keep_if($xs, |x| x % 2 == 1), |x| if x == 3 { Err(Bad(x)) } else { Ok(x) })
+        \\    mt_empty = List.map_try(List.keep_if($xs, |x| x > 99), |x| Ok(x))
+        \\    kit_ok = List.keep_if_try(List.map($xs, |x| U64.plus_wrap(x, 1)), |x| Ok(x % 2 == 0))
+        \\    kit_err = List.keep_if_try(List.map($xs, |x| U64.plus_wrap(x, 1)), |x| if x == 4 { Err(Stop(x)) } else { Ok(x > 2) })
+        \\    ft_ok = List.fold_try(List.take_first(List.keep_if($xs, |x| x != 2), 3), 100.U64, |acc, x| Ok(U64.plus_wrap(acc, x)))
+        \\    ft_err = List.fold_try(List.map($xs, |x| U64.times_wrap(x, 2)), 0.U64, |acc, x| if x == 6 { Err(Hit(acc)) } else { Ok(U64.plus_wrap(acc, x)) })
+        \\    rep_mt = List.map_try(List.repeat(7.U64, 3), |x| Ok(U64.plus_wrap(x, 1)))
+        \\    (mt_ok, mt_err, mt_empty, kit_ok, kit_err, ft_ok, ft_err, rep_mt)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok([10, 30, 50]), Err(Bad(3)), Ok([]), Ok([2, 4, 6]), Err(Stop(4)), Ok(108), Err(Hit(6)), Ok([8, 8, 8]))" },
+    },
 };
 
 pub const tests = @import("eval_set_tests.zig").tests ++ core_tests ++ comptime_finalization_tests.tests ++ crypto_tests.tests ++ deep_nesting_tests.tests ++ closure_recursion_tests.tests ++ recursive_data_tests.tests ++ low_level_tests.tests ++ match_tests.tests ++ highest_lowest_tests.tests ++ polymorphism_tests.tests ++ issue_tests.tests ++ interpreter_style_tests.tests ++ regression_repros.tests ++ trmc_tests.tests ++ iter_alloc_tests.tests ++ simd_tests.tests ++ value_representation_tests.tests;

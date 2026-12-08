@@ -79,6 +79,8 @@ pub const ImmortalLocals = struct {
     }
 };
 
+const CopyEdge = struct { src: u32, dst: u32 };
+
 /// Classify every local the store's statements write.
 pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals) Allocator.Error!ImmortalLocals {
     const count = store.localCount();
@@ -88,8 +90,81 @@ pub fn compute(allocator: Allocator, store: *const LirStore, literals: Literals)
     };
     errdefer result.deinit(allocator);
 
-    var pass: Pass = .{ .store = store, .result = &result, .literals = literals };
-    for (0..store.cfStmtCount()) |index| pass.writers(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+    var copy_edges = std.ArrayList(CopyEdge).empty;
+    defer copy_edges.deinit(allocator);
+
+    var pass: Pass = .{
+        .store = store,
+        .result = &result,
+        .literals = literals,
+        .allocator = allocator,
+        .copy_edges = &copy_edges,
+    };
+    for (0..store.cfStmtCount()) |index| try pass.writers(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+
+    // Propagate immortality through pure `assign_ref(.local)` chains via Kahn's
+    // algorithm: a non-`other_written` local whose every copy-write source is
+    // proven immortal is itself immortal (and cycles with no static root never fire).
+    if (copy_edges.items.len > 0) {
+        const pending_in = try allocator.alloc(u32, count);
+        defer allocator.free(pending_in);
+        @memset(pending_in, 0);
+
+        const out_counts = try allocator.alloc(u32, count);
+        defer allocator.free(out_counts);
+        @memset(out_counts, 0);
+
+        for (copy_edges.items) |edge| {
+            pending_in[edge.dst] += 1;
+            out_counts[edge.src] += 1;
+        }
+
+        const out_offsets = try allocator.alloc(u32, count + 1);
+        defer allocator.free(out_offsets);
+        var total_out: u32 = 0;
+        for (0..count) |i| {
+            out_offsets[i] = total_out;
+            total_out += out_counts[i];
+        }
+        out_offsets[count] = total_out;
+
+        const out_dsts = try allocator.alloc(u32, total_out);
+        defer allocator.free(out_dsts);
+        const cursor = try allocator.alloc(u32, count);
+        defer allocator.free(cursor);
+        @memcpy(cursor, out_offsets[0..count]);
+        for (copy_edges.items) |edge| {
+            out_dsts[cursor[edge.src]] = edge.dst;
+            cursor[edge.src] += 1;
+        }
+
+        // Any local with a copy write is only proven immortal once all of its copy
+        // sources are proven immortal; temporarily clear `static_written` for such
+        // locals so `result.contains` reflects only verified roots during the wave.
+        var work = std.ArrayList(u32).empty;
+        defer work.deinit(allocator);
+        for (0..count) |i| {
+            if (pending_in[i] > 0) {
+                result.static_written.unset(i);
+            } else if (result.static_written.isSet(i) and !result.other_written.isSet(i)) {
+                try work.append(allocator, @intCast(i));
+            }
+        }
+
+        var head: usize = 0;
+        while (head < work.items.len) : (head += 1) {
+            const src = work.items[head];
+            for (out_dsts[out_offsets[src]..out_offsets[src + 1]]) |dst| {
+                if (result.other_written.isSet(dst)) continue;
+                pending_in[dst] -= 1;
+                if (pending_in[dst] == 0 and !result.static_written.isSet(dst)) {
+                    result.static_written.set(dst);
+                    try work.append(allocator, dst);
+                }
+            }
+        }
+    }
+
     return result;
 }
 
@@ -97,6 +172,8 @@ const Pass = struct {
     store: *const LirStore,
     result: *ImmortalLocals,
     literals: Literals,
+    allocator: Allocator,
+    copy_edges: *std.ArrayList(CopyEdge),
 
     fn markStatic(self: *Pass, local: LocalId) void {
         const index = @backingInt(local);
@@ -111,10 +188,9 @@ const Pass = struct {
     }
 
     /// Record every local this statement writes: a static-backed literal as a
-    /// static write, everything else as another write. The shared binder
-    /// walk covers every statement that binds a local; the arms here are the
-    /// writes it does not count as binders, and the literal classification.
-    fn writers(self: *Pass, stmt_id: LIR.CFStmtId) void {
+    /// static write, pure `assign_ref(.local)` as a copy edge, everything else
+    /// as another write.
+    fn writers(self: *Pass, stmt_id: LIR.CFStmtId) Allocator.Error!void {
         switch (self.store.getCFStmt(stmt_id)) {
             .assign_literal => |s| switch (s.value) {
                 // Image data, refcount word zero.
@@ -132,6 +208,20 @@ const Pass = struct {
                 .proc_ref,
                 => self.markOther(s.target),
             },
+            .assign_ref => |s| {
+                if (s.op.kind == .local and s.extra == .none and
+                    self.store.getLocal(s.target).dyn == null and
+                    self.store.getLocal(s.op.source).dyn == null)
+                {
+                    const dst = @backingInt(s.target);
+                    const src = @backingInt(s.op.source);
+                    if (dst < self.result.static_written.bit_length and src < self.result.static_written.bit_length) {
+                        try self.copy_edges.append(self.allocator, .{ .src = src, .dst = dst });
+                        return;
+                    }
+                }
+                self.markOther(s.target);
+            },
             // A type table word is image data, as a static-data literal is.
             .dyn => |s| if (self.store.stmtRow(s.data) == .table_entry)
                 self.markStatic(s.target.?)
@@ -140,7 +230,6 @@ const Pass = struct {
             .set_local => |s| self.markOther(s.target),
             inline .store_struct, .store_tag => |s| self.markOther(s.dest),
             .init_uninitialized,
-            .assign_ref,
             .assign_call,
             .assign_call_erased,
             .assign_packed_erased_fn,
@@ -157,6 +246,8 @@ const Pass = struct {
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -289,6 +380,8 @@ fn referenceCount(stmt: LIR.CFStmt) ?struct { LocalId, LIR.CFStmtId } {
         .debug,
         .expect,
         .free,
+        .arena_enter,
+        .arena_exit,
         .jump,
         .ret,
         .crash,

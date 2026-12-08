@@ -1741,7 +1741,7 @@ pub const Program = struct {
     pub fn fnLayoutKeyedSourceDigest(self: *Program, fn_id: FnId) ?[TypeDigestHasher.digest_length]u8 {
         const fn_ = self.getFn(fn_id);
         const template = fn_.source orelse return null;
-        if (!template.procedure_keyed_by_layout or fn_.spec_constr_pattern != null) return null;
+        if (!template.flags.procedure_keyed_by_layout or fn_.spec_constr_pattern != null) return null;
         var hasher = TypeDigestHasher.init();
         writeIdentityBytes(&hasher, "roc.lifted.fn-layout-keyed-source.v1");
         writeFnDefDigest(&hasher, &self.names, template.fn_def, template.site_identity);

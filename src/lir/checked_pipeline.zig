@@ -12,6 +12,9 @@ const check = @import("check");
 const core = @import("lir_core");
 
 const Arc = @import("arc.zig");
+const ArenaLower = @import("arena_lower.zig");
+const LoopInterchange = @import("loop_interchange.zig");
+const LoopVectorize = @import("loop_vectorize.zig");
 const ImmortalLocals = @import("immortal_locals.zig");
 const TailDrive = @import("tail_drive.zig");
 const FrameCallables = @import("frame_callables.zig");
@@ -260,6 +263,10 @@ pub const TargetConfig = struct {
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
     consume_dead_boxes: bool = false,
+    /// Lower non-escaping allocations to stack slots and LIFO scoped bump arenas
+    /// after ARC, specializing pure returning callees and eliding RC on promoted
+    /// components. Kept false until backend lowering lands in Stage 1B.2.
+    enable_scoped_arenas: bool = false,
     /// Lower `Dict`'s pseudo-random seed to zero. The seed decides only bucket
     /// placement, never anything a program observes, so it changes only
     /// hash-flooding resistance; dev builds and compile-time evaluation lower
@@ -332,6 +339,12 @@ pub const TargetConfig = struct {
     /// is enabled for optimized builds and kept off for dev and compile-time
     /// evaluation.
     prove_ranges: bool = false,
+    /// Interchange profitable 2-3 level perfect counted loop nests after
+    /// post-ARC scalar specialization and before `ArenaLower`.
+    enable_loop_interchange: bool = false,
+    /// Vectorize proven in-bounds contiguous counted loops into 128-bit SIMD
+    /// after post-ARC scalar specialization and before `ArenaLower`.
+    enable_loop_vectorize: bool = false,
     /// Optional deterministic task counts for solved-LIR body-shard lowering.
     solved_lir_parallel_metrics_out: ?*SolvedLirParallelMetrics = null,
     /// Per-run staged specialization counters; SpecConstr owns resetting them.
@@ -932,6 +945,8 @@ pub const stmt_kind_count = @typeInfo(std.meta.Tag(LIR.CFStmt)).@"enum".field_na
 pub const PassStep = enum {
     /// Resolving `.boxy` erased calls' ownership sources.
     erased_owner,
+    loop_interchange,
+    loop_vectorize,
     return_slot,
     str_append,
     tag_reachability,
@@ -949,6 +964,8 @@ pub const PassStep = enum {
     reachable_procs_after_arc,
     immortal_locals,
     comptime_value_guards,
+    /// Post-ARC scoped-arena lowering, callee specialization, and RC elision.
+    arena_lower,
     /// LIR dumps and censuses, which developer diagnostics enable.
     lir_diagnostics,
 };
@@ -1556,6 +1573,9 @@ pub const LirPolicy = struct {
     sink_pure: bool,
     reads_branch_expectations: bool,
     prove_ranges: bool,
+    enable_loop_interchange: bool,
+    enable_loop_vectorize: bool,
+    enable_scoped_arenas: bool,
 
     pub fn fromTarget(target: TargetConfig) LirPolicy {
         var policy: LirPolicy = undefined;
@@ -2005,7 +2025,21 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var procedure_usage = if (target.inline_mode != .none and target.inline_mode != .procedures) blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
+        const usage = if (postcheck.MonotypeLifted.ListFusion.hasCandidateCombinators(&lifted)) fuse_blk: {
+            var pass1_metrics: SpecConstrParallelMetrics = .{};
+            var pass1_options = spec_constr_options;
+            pass1_options.hold_builtin_list_ops = true;
+            pass1_options.metrics_out = if (spec_constr_metrics != null) &pass1_metrics else null;
+            var pass1_usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, pass1_options);
+            pass1_usage.deinit();
+            const fn_count_after_pass1: u32 = @intCast(lifted.fnCount());
+            _ = try postcheck.MonotypeLifted.ListFusion.run(allocator, &lifted);
+            var pass2_options = spec_constr_options;
+            pass2_options.freeze_existing_workers_below = fn_count_after_pass1;
+            const pass2_usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, pass2_options);
+            if (spec_constr_metrics) |metrics| metrics.add(pass1_metrics);
+            break :fuse_blk pass2_usage;
+        } else try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
@@ -2257,7 +2291,18 @@ fn runProcedurePass(
     phase: ProcPasses.Phase,
     timing: ?*ProcPasses.Timing,
 ) Allocator.Error!void {
-    try runProcedureSegment(allocator, result, target, &.{phase}, timing, null);
+    try runProcedureSegmentFiltered(allocator, result, target, &.{phase}, timing, null, null);
+}
+
+fn runProcedurePassFiltered(
+    allocator: Allocator,
+    result: *LirProgram.Result,
+    target: TargetConfig,
+    phase: ProcPasses.Phase,
+    timing: ?*ProcPasses.Timing,
+    only_procs: []const LIR.LirProcSpecId,
+) Allocator.Error!void {
+    try runProcedureSegmentFiltered(allocator, result, target, &.{phase}, timing, null, only_procs);
 }
 
 fn runProcedureSegment(
@@ -2268,8 +2313,20 @@ fn runProcedureSegment(
     timing: ?*ProcPasses.Timing,
     guarded_reads: ?*const std.DynamicBitSetUnmanaged,
 ) Allocator.Error!void {
+    try runProcedureSegmentFiltered(allocator, result, target, phases, timing, guarded_reads, null);
+}
+
+fn runProcedureSegmentFiltered(
+    allocator: Allocator,
+    result: *LirProgram.Result,
+    target: TargetConfig,
+    phases: []const ProcPasses.Phase,
+    timing: ?*ProcPasses.Timing,
+    guarded_reads: ?*const std.DynamicBitSetUnmanaged,
+    only_procs: ?[]const LIR.LirProcSpecId,
+) Allocator.Error!void {
     if (phases.len == 0) return;
-    try ProcPasses.runSegmentTimed(
+    try ProcPasses.runSegmentTimedFiltered(
         allocator,
         &result.store,
         &result.layouts,
@@ -2279,6 +2336,7 @@ fn runProcedureSegment(
         timing,
         if (target.work_metrics) |metrics| &metrics.range_prove else null,
         guarded_reads,
+        only_procs,
     );
 }
 
@@ -2376,6 +2434,35 @@ fn finishLoweredOutput(
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
     if (target.prove_ranges) {
+        if (target.inline_mode == .wrappers_and_small) {
+            const PureGvnLicm = @import("pure_gvn_licm.zig");
+            // Fold constant integer expressions (e.g. `(32 - 15).to_u8_wrap() -> 17`)
+            // in place without allocating new CFStmts so body chunks stay valid.
+            _ = try PureGvnLicm.foldConstantsInPlace(&lowered.lir_result.store, allocator);
+            // Under `--opt=native`, inline small leaf helpers BEFORE the single parallel
+            // `RangeProve` pass (recording body chunks & merging shapes per modified caller),
+            // then run parallel tag-fusion/scalarize/prune ONLY on those modified callers so
+            // `RangeProve` and `computeProcSummaries` each run exactly once in parallel!
+            var inlined_callers = std.ArrayList(LIR.LirProcSpecId).empty;
+            defer inlined_callers.deinit(allocator);
+            const inlined_count = try PureGvnLicm.inlineLeafProcs(&lowered.lir_result.store, allocator, &inlined_callers);
+            if (inlined_count > 0) {
+                if (target.fuse_tag_cases) {
+                    try runProcedurePassFiltered(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing, inlined_callers.items);
+                }
+                var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+                defer if (guarded_reads) |*set| set.deinit(allocator);
+                try runProcedureSegmentFiltered(
+                    allocator,
+                    &lowered.lir_result,
+                    pass_target,
+                    &.{ .scalarize, .prune_join_params },
+                    pass_timing,
+                    if (guarded_reads) |*set| set else null,
+                    inlined_callers.items,
+                );
+            }
+        }
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
         PassDump.program(&lowered.lir_result, "after_range");
     }
@@ -2383,7 +2470,11 @@ fn finishLoweredOutput(
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
         PassDump.program(&lowered.lir_result, "after_box_reuse");
     }
-    // No procedure-local rewrite runs after this, and the steps below append
+    if (target.prove_ranges and target.inline_mode == .wrappers_and_small) {
+        const PureGvnLicm = @import("pure_gvn_licm.zig");
+        try PureGvnLicm.runAllProcsParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
+    }
+    // No pre-ARC procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
     var return_slot_scope = PassStepScope.begin(target.timing, .return_slot);
@@ -2541,9 +2632,123 @@ fn finishLoweredOutput(
     _ = try ImmortalLocals.elide(allocator, &lowered.lir_result.store, if (target.immortal_string_literals) .static_data_and_strings else .static_data);
     immortal_scope.end();
 
+    // Unified post-ARC scalar optimization pipeline: folds ARC-proven
+    // `list_owned_unique(unique=0x1)` -> `1`, specializes remaining non-unique
+    // non-RC scalar `list_set` sites (Z3 #121), scalarizes pure struct joins,
+    // normalizes tiny tail joins, hoists `list_get_unsafe` field extracts, and
+    // cleans up dead pure scalars in one per-procedure pass. Never touches any
+    // RC statement or refcounted local.
+    if (target.prove_ranges and target.prove_uniqueness and target.inline_mode == .wrappers_and_small) {
+        const PureGvnLicm = @import("pure_gvn_licm.zig");
+        _ = try PureGvnLicm.runPostArcScalarPipelineParallel(&lowered.lir_result.store, &lowered.lir_result.layouts, allocator, target.post_check_executor);
+    }
+
+    // Loop interchange and SIMD auto-vectorization run after post-ARC scalar
+    // specialization so unique-unswitched `list_set_in_place_unsafe` loops and
+    // scalarized pure loops are exposed directly. Both passes only touch pure
+    // primitive-element loops with zero RC statements and preserve linear list
+    // ownership verbatim.
+    if (target.enable_loop_interchange) {
+        var interchange_scope = PassStepScope.begin(target.timing, .loop_interchange);
+        var plan = try LoopInterchange.analyzeProgram(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        defer plan.deinit(allocator);
+        if (plan.candidates.len > 0) {
+            if (builtin.mode == .debug) {
+                LoopInterchange.verifyPlan(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, &plan) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.AliasingOrHazardViolation,
+                    error.DuplicateOrOverlappingCandidate,
+                    error.FloatReductionForbidden,
+                    error.InvalidBodyStatement,
+                    error.InvalidConditionStmt,
+                    error.InvalidHeaderSwitch,
+                    error.InvalidInductionStep,
+                    error.InvalidIvParam,
+                    error.InvalidJoinStmt,
+                    error.InvalidProcBody,
+                    error.InvalidReductionOp,
+                    error.LiveOutLoopLocal,
+                    error.NonAffineOrNonInjectiveAccess,
+                    error.NonRectangularBounds,
+                    error.NonSingleEntryOrBackedge,
+                    error.NotPerfectNest,
+                    error.PlanMetadataMismatch,
+                    error.UnprofitableInterchange,
+                    => checkedPipelineInvariant("loop interchange certifier rejected plan"),
+                };
+            }
+            _ = try LoopInterchange.rewritePlan(allocator, &lowered.lir_result.store, &plan);
+        }
+        interchange_scope.end();
+    }
+    if (target.enable_loop_vectorize) {
+        var vectorize_scope = PassStepScope.begin(target.timing, .loop_vectorize);
+        var plan = try LoopVectorize.analyzeProgram(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        defer plan.deinit(allocator);
+        if (plan.candidates.len > 0) {
+            if (builtin.mode == .debug) {
+                LoopVectorize.verifyPlan(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts, &plan) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DuplicateCandidate,
+                    error.InvalidProcBody,
+                    error.InvalidJoinStmt,
+                    error.InvalidIvParam,
+                    error.InvalidConditionStmt,
+                    error.InvalidHeaderSwitch,
+                    error.NonSingleEntryOrBackedge,
+                    error.InvalidInductionStep,
+                    error.InvalidBodyStatement,
+                    error.NonContiguousAccess,
+                    error.AliasingOrHazardViolation,
+                    error.InvalidReductionOp,
+                    error.FloatReductionForbidden,
+                    error.SignedCheckedReductionForbidden,
+                    error.LiveOutBodyLocal,
+                    error.UnprovenBounds,
+                    error.ElemKindOrLaneMismatch,
+                    error.InvalidRewriteEligibility,
+                    error.PlanMetadataMismatch,
+                    => checkedPipelineInvariant("loop vectorize certifier rejected plan"),
+                };
+            }
+            _ = try LoopVectorize.rewritePlan(allocator, &lowered.lir_result.store, &plan);
+        }
+        vectorize_scope.end();
+    }
+
     var guards_scope = PassStepScope.begin(target.timing, .comptime_value_guards);
     try @import("comptime_value_guards.zig").insert(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
     guards_scope.end();
+
+    if (target.enable_scoped_arenas) {
+        var arena_scope = PassStepScope.begin(target.timing, .arena_lower);
+        _ = try ArenaLower.run(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts);
+        if (builtin.mode == .debug) {
+            ArenaLower.verifyLowered(allocator, &lowered.lir_result.store, &lowered.lir_result.layouts) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidArenaMetadata,
+                error.UnbalancedArenaStack,
+                error.MergeArenaStackMismatch,
+                error.UnclosedArenaAtTerminal,
+                error.InvalidArenaDepth,
+                error.InvalidDeinitInCallerArenaProc,
+                error.InvalidResetAtDepthZero,
+                error.DuplicateActiveMarkSlot,
+                error.MarkSlotOutOfBounds,
+                error.ScopedArenaAllocWithoutActiveArena,
+                error.InvalidStackFrameAlloc,
+                error.PassArenaAbiMismatch,
+                error.CallerArenaProcEscapedAsValue,
+                error.PromotedComponentHasRemainingRc,
+                error.PromotedComponentHeapTainted,
+                error.PromotedComponentEscapes,
+                error.PromotedValueLiveAcrossArenaReset,
+                error.NonAnalyzableProcMutated,
+                => checkedPipelineInvariant("post-ARC scoped arena certifier rejected lowered LIR"),
+            };
+        }
+        arena_scope.end();
+    }
 
     var diagnostics_scope = PassStepScope.begin(target.timing, .lir_diagnostics);
     try LirDump.run(&lowered.lir_result);

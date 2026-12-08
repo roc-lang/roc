@@ -223,6 +223,13 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .simd_sum_lanes_wrap,
         .simd_clmul_lo,
         .simd_clmul_hi,
+        .simd_fadd,
+        .simd_fsub,
+        .simd_fmul,
+        .simd_fdiv,
+        .simd_fneg,
+        .simd_fabs,
+        .simd_fsqrt,
         => .all_values,
         // (list, index): the element loads from the list's bytes.
         .list_get_unsafe => OpAccess.args(0b10, true),
@@ -238,7 +245,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .list_append_unsafe => OpAccess.args(0b10, false),
         .list_len, .list_capacity => OpAccess.args(0, true),
         // (vector, list, index)
-        .simd_store_16_unchecked => OpAccess.args(0b101, false),
+        .simd_store_16_unchecked, .simd_store_16_in_place_unchecked => OpAccess.args(0b101, false),
         // (vector, list)
         .simd_append_16 => OpAccess.args(0b01, false),
         .str_is_eq,
@@ -637,6 +644,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .box_unbox,
         .box_unbox_borrowed,
         .box_prepare_update,
+        .box_prepare_overwrite,
         .erased_capture_load,
         .erased_capture_load_borrowed,
         .erased_capture_take,
@@ -986,6 +994,8 @@ pub fn plan(
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .join,
@@ -1436,7 +1446,7 @@ fn noteAddressedOperands(self: *Self, store: *const LirStore, stmt: lir.LIR.CFSt
         .switch_initialized_payload => |sw| self.markAddressed(sw.payload),
         .decref_if_initialized => |dec| self.markAddressed(dec.value),
         .ret => |ret| self.noteAccess(ret.value, ops.returnAccess()),
-        .join, .jump, .runtime_error, .comptime_exhaustiveness_failed => {},
+        .join, .jump, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit => {},
         .assign_call_erased,
         .assign_packed_erased_fn,
         .dyn,
@@ -1462,7 +1472,7 @@ const TestOps = struct {
     pub fn isCandidate(self: TestOps, local: LocalId) bool {
         return switch (self.store.getLocal(local).layout_idx) {
             .bool, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .f32, .f64 => true,
-            .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+            .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
         };
     }
 

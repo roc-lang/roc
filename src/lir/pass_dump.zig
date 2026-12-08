@@ -497,6 +497,14 @@ fn writeStmt(
             try w.print("rc free {d}", .{@backingInt(s.value)});
             try next(stmts, s.next, w);
         },
+        .arena_enter => |s| {
+            try w.print("arena_enter {d} {d}", .{ s.mark_slot, s.depth });
+            try next(stmts, s.next, w);
+        },
+        .arena_exit => |s| {
+            try w.print("arena_exit {d} {d} {s}", .{ s.mark_slot, s.depth, @tagName(s.mode) });
+            try next(stmts, s.next, w);
+        },
         .switch_stmt => |s| {
             try useLocal(used, s.cond);
             try w.print("switch {d}", .{@backingInt(s.cond)});

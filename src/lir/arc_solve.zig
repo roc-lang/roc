@@ -1583,6 +1583,7 @@ pub fn findOutcomeRefinement(
                 .absent => return null,
                 .skipped => cursor = rc.next,
             },
+            inline .arena_enter, .arena_exit => |a| cursor = a.next,
             .init_uninitialized,
             .assign_literal,
             .assign_call,
@@ -1931,7 +1932,7 @@ fn computeOutcomeRestitution(
                             break;
                         }
                     },
-                    .incref, .decref, .decref_if_initialized, .free => {
+                    .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => {
                         valid = false;
                         break;
                     },
@@ -2578,6 +2579,8 @@ fn liftProcStmtFacts(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_initialized_payload,
         .str_match,
         .str_match_set,
@@ -3587,7 +3590,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
             try solver.unique_facts.append(allocator, .{ .consume = .{ .local = message, .stmt = current } });
         },
         .jump => {},
-        .runtime_error, .comptime_exhaustiveness_failed => {},
+        .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit => {},
         .dyn => |dyn_stmt| try liftDynStmtFacts(solver, current, dyn_stmt.target, store.stmtRow(dyn_stmt.data)),
     }
 }
@@ -3948,6 +3951,8 @@ fn computeVisibilityFromLift(
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .switch_stmt,
                     .switch_initialized_payload,
                     .str_match,
@@ -4201,6 +4206,8 @@ fn computeVisibilityFromLift(
             .jump,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => {},
         }
     }
@@ -6742,7 +6749,7 @@ fn computeUniquenessDetailed(
             .switch_stmt => {},
             .switch_initialized_payload => {},
             .decref_if_initialized => {},
-            .decref, .free, .jump, .runtime_error, .comptime_exhaustiveness_failed => {},
+            .decref, .free, .jump, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit => {},
         }
     }
 

@@ -1,0 +1,10 @@
+name = "rocarena"
+version = "0.1.0"
+defaultTargets = ["rocarena"]
+
+[[lean_lib]]
+name = "RocArena"
+
+[[lean_exe]]
+name = "rocarena"
+root = "Main"

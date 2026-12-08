@@ -2031,7 +2031,7 @@ fn rocRun(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8) CliMainError!v
 
     return switch (args.opt) {
         .interpreter, .dev => rocRunSharedMemoryShim(ctx, args, arg0),
-        .size, .speed => rocRunBuildAndExec(ctx, args, arg0),
+        .size, .speed, .native => rocRunBuildAndExec(ctx, args, arg0),
     };
 }
 
@@ -2833,7 +2833,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
                 checked_host_identity = shm_result.checked_host_identity;
                 diagnostics = shm_result.diagnostics;
             },
-            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+            .size, .speed, .native => unreachable, // rocRun sends .size, .speed, and .native to rocRunBuildAndExec
         }
 
         break :blk try RunPlatformLink.init(ctx.arena, platform, selected.link_spec, build_env.getPlatformBundleHash());
@@ -2851,7 +2851,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         const shim_kind: ShimLibraryKind = switch (args.opt) {
             .dev => .machine_code,
             .interpreter => .lir,
-            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+            .size, .speed, .native => unreachable, // rocRun sends .size, .speed, and .native to rocRunBuildAndExec
         };
         const shim_host = try RunShimHost.init(ctx, shim_kind, platform_link, if (args.no_cache) null else &cache_manager, temp_dir_path, exe_path, entrypoint_names, checked_host_identity);
         if (shim_host.restore(ctx)) {
@@ -2873,7 +2873,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
                     const shm_image_bytes = @as([*]const u8, @ptrCast(shm_handle.ptr))[0..shm_handle.size];
                     try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir_image = shm_image_bytes }, referenced_hosted_symbols, run_package_objects);
                 },
-                .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+                .size, .speed, .native => unreachable, // rocRun sends .size, .speed, and .native to rocRunBuildAndExec
             }
             shim_host.publish();
         }
@@ -8383,7 +8383,7 @@ fn rocBuildOnce(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 
     // Select build path based on optimization level
     switch (args.opt) {
-        .dev => return rocBuildNative(ctx, args),
+        .dev, .native => return rocBuildNative(ctx, args),
         .interpreter => return rocBuildEmbedded(ctx, args),
         .size, .speed => return rocBuildLlvm(ctx, args),
     }
@@ -8460,7 +8460,7 @@ fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_a
     try setDefaultAppOutputBasename(ctx, &synthetic_args, args.path);
 
     switch (synthetic_args.opt) {
-        .dev => return rocBuildNative(ctx, synthetic_args),
+        .dev, .native => return rocBuildNative(ctx, synthetic_args),
         .interpreter => return rocBuildEmbedded(ctx, synthetic_args),
         .size, .speed => return rocBuildLlvm(ctx, synthetic_args),
     }
@@ -9138,7 +9138,7 @@ fn configuredWasmZeroFilledMemory(wasm: ?roc_target.WasmTargetConfig) bool {
 fn wasmOptimizeMode(opt: cli_args.OptLevel) linker.WasmOptimizeMode {
     return switch (opt) {
         .size => .size,
-        .speed => .speed,
+        .speed, .native => .speed,
         .dev, .interpreter => .none,
     };
 }
@@ -9179,6 +9179,7 @@ fn writeDevWasmObject(
     target: RocTarget,
     executor: ?base.post_check_task_executor.Executor,
     stack_checks: bool,
+    optimize_wasm: bool,
     timing: *WasmBuildTiming,
 ) CliMainError![]const u8 {
     if (entrypoints.len == 0) {
@@ -9205,6 +9206,7 @@ fn writeDevWasmObject(
     wasm_module_owned_here = false;
     defer codegen.deinit();
     codegen.executor = executor;
+    codegen.configureOptimizeWasm(optimize_wasm);
     codegen.configureStackPointerReloc(stack_pointer_symbol);
     codegen.configureTableReloc(table_symbol);
     codegen.configureRelocatableObject();
@@ -9492,10 +9494,12 @@ fn rocBuildWasm(
     };
     defer if (!args.keep_temp) releaseScratchDir(ctx, scratch_dir);
 
+    const optimize_wasm = args.opt == .native;
+
     if (link_type == .archive) {
         // Archives package whatever inputs the platform declared (possibly
         // just the app); no platform wasm file is required.
-        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, target, executor, stack_checks, timing);
+        const obj_path = try writeDevWasmObject(ctx, scratch_dir, lowered, entrypoints, static_data_exports, target, executor, stack_checks, optimize_wasm, timing);
         try writeArchiveOutput(ctx, .wasm32, final_output_path, link_inputs, &.{obj_path});
         return;
     }
@@ -9517,6 +9521,7 @@ fn rocBuildWasm(
         target,
         executor,
         stack_checks,
+        optimize_wasm,
         timing,
     );
 
@@ -9798,7 +9803,7 @@ fn llvmOptimizationLevel(opt: cli_args.OptLevel) builder.OptimizationLevel {
     return switch (opt) {
         .size => .size,
         .speed => .speed,
-        .dev, .interpreter => {
+        .dev, .native, .interpreter => {
             base.invariant("LLVM build invariant violated: non-LLVM opt level {s}", .{@tagName(opt)});
         },
     };
@@ -9837,12 +9842,13 @@ fn devBackendBreakdown(timing: backend.ObjectFileCompiler.TimingSnapshot) [8]pro
     };
 }
 
-fn nativeEmissionCounters(metrics: backend.dev.NativeProcCompiler.Metrics) [12]progress.Counter {
+fn nativeEmissionCounters(metrics: backend.dev.NativeProcCompiler.Metrics) [13]progress.Counter {
     return .{
         .{ .name = "Tasks submitted", .count = metrics.tasks_submitted },
         .{ .name = "Tasks committed", .count = metrics.tasks_committed },
         .{ .name = "Procedures emitted", .count = metrics.procedures_emitted },
         .{ .name = "Procedures reused", .count = metrics.procedures_reused },
+        .{ .name = "MachIR procedures", .count = metrics.mach_ir_procedures },
         .{ .name = "Helpers emitted", .count = metrics.helpers_emitted },
         .{ .name = "Helpers reused", .count = metrics.helpers_reused },
         .{ .name = "Code bytes emitted", .count = metrics.code_bytes_emitted },
@@ -12662,6 +12668,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     var object_compiler = backend.ObjectFileCompiler.init(ctx.gpa);
     var backend_timing = backend.ObjectFileCompiler.Timing.init(ctx.io.std_io);
     object_compiler.timing = &backend_timing;
+    object_compiler.optimize_native = args.opt == .native;
     object_compiler.post_check_executor = build_env.postCheckExecutor();
     object_compiler.erased_capture_prefix = lowered.lir_result.erased_capture_prefix;
 
@@ -14134,6 +14141,7 @@ fn buildExpectFailureDetail(
 const CliTestExecutionMode = enum {
     interpreter,
     dev,
+    native,
     llvm_size,
     llvm_speed,
 
@@ -14141,6 +14149,7 @@ const CliTestExecutionMode = enum {
         return switch (self) {
             .interpreter => "interpreter",
             .dev => "dev",
+            .native => "native",
             .llvm_size => "LLVM size",
             .llvm_speed => "LLVM speed",
         };
@@ -14151,9 +14160,26 @@ fn cliTestExecutionMode(opt: cli_args.OptLevel) CliTestExecutionMode {
     return switch (opt) {
         .interpreter => .interpreter,
         .dev => .dev,
+        .native => .native,
         .size => .llvm_size,
         .speed => .llvm_speed,
     };
+}
+
+fn rocTestNativeOptions(
+    opt: cli_args.OptLevel,
+    strategy: base.SpecializationStrategy,
+    executor: ?base.post_check_task_executor.Executor,
+) ?eval.Inspected.DevTestOptions {
+    if (opt == .native) return .{
+        .executor = executor,
+        .optimize_native = true,
+    };
+    if (opt == .dev and strategy == .lss) return .{
+        .executor = executor,
+        .optimize_native = false,
+    };
+    return null;
 }
 
 /// The strategy a command's runtime program lowers under: the explicit
@@ -14163,7 +14189,7 @@ fn currentRuntimeSpecializationStrategy(
     opt: cli_args.OptLevel,
 ) base.SpecializationStrategy {
     return explicit orelse switch (opt) {
-        .speed => .lss,
+        .speed, .native => .lss,
         .dev, .interpreter, .size => .boxy,
     };
 }
@@ -14186,6 +14212,23 @@ test "runtime specialization strategy helpers" {
     }
     try std.testing.expectEqualStrings("Specializing", loweringProgressLabel(.lss));
     try std.testing.expectEqualStrings("Lowering", loweringProgressLabel(.boxy));
+}
+
+test "cliTestExecutionMode and rocTestNativeOptions keep --opt=native distinct from --opt=dev" {
+    try std.testing.expectEqual(CliTestExecutionMode.interpreter, cliTestExecutionMode(.interpreter));
+    try std.testing.expectEqual(CliTestExecutionMode.dev, cliTestExecutionMode(.dev));
+    try std.testing.expectEqual(CliTestExecutionMode.native, cliTestExecutionMode(.native));
+    try std.testing.expectEqual(CliTestExecutionMode.llvm_size, cliTestExecutionMode(.size));
+    try std.testing.expectEqual(CliTestExecutionMode.llvm_speed, cliTestExecutionMode(.speed));
+
+    const native_lss = rocTestNativeOptions(.native, .lss, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(native_lss.optimize_native);
+    const native_boxy = rocTestNativeOptions(.native, .boxy, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(native_boxy.optimize_native);
+
+    const dev_lss = rocTestNativeOptions(.dev, .lss, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!dev_lss.optimize_native);
+    try std.testing.expectEqual(@as(?eval.Inspected.DevTestOptions, null), rocTestNativeOptions(.dev, .boxy, null));
 }
 
 test "post-check optimization scope per opt level" {
@@ -14234,7 +14277,7 @@ fn optimizedDbgWarningsForBuild(
     opt: cli_args.OptLevel,
 ) Allocator.Error!usize {
     return switch (opt) {
-        .size, .speed => try build_env.renderOptimizedDbgWarnings(
+        .size, .speed, .native => try build_env.renderOptimizedDbgWarnings(
             ctx.io.stderr(),
             @tagName(opt),
             @tagName(cli_args.default_dev_opt),
@@ -15091,6 +15134,23 @@ fn runCompiledTestRoots(
             dev_timing,
             max_workers,
         ),
+        .native => eval.Inspected.devEvalSharedBoolRootModulesWithOptions(
+            ctx.gpa,
+            &.{.{
+                .store = &lowered.lir_result.store,
+                .layouts = &lowered.lir_result.layouts,
+                .erased_capture_prefix = lowered.lir_result.erased_capture_prefix,
+                .roots = bool_roots,
+                .expect_site_count = lowered.lir_result.expect_sites.items.len,
+                .static_data = .{
+                    .exports = if (lowered.frozen_static_data) |frozen| frozen.exports else &.{},
+                    .value_count = lowered.lir_result.static_data_values.items.len,
+                },
+            }},
+            dev_timing,
+            max_workers,
+            .{ .optimize_native = true },
+        ),
         .llvm_size => eval.Inspected.llvmEvalBoolRootsWithExpectSites(
             ctx.gpa,
             &lowered.lir_result.store,
@@ -15165,7 +15225,7 @@ fn runCheckedArtifactTests(
     const mode = cliTestExecutionMode(opt);
     switch (mode) {
         .interpreter => try runInterpreterTestRoots(ctx, lowered_module.lowered, lowered_module.root_runs, &results, &summary, source_modules),
-        .dev => try runCompiledTestRoots(ctx, mode, lowered_module.lowered, lowered_module.root_runs, &results, &summary, dev_timing, max_workers, source_modules),
+        .dev, .native => try runCompiledTestRoots(ctx, mode, lowered_module.lowered, lowered_module.root_runs, &results, &summary, dev_timing, max_workers, source_modules),
         .llvm_size, .llvm_speed => unreachable, // rocTest sends LLVM modes to runCompiledTestPlan
     }
     summary.modules_with_tests = 1;
@@ -15264,6 +15324,10 @@ fn runCompiledLoweredTestModulesOnce(
 
     var eval_batch = (switch (mode) {
         .dev => eval.Inspected.devEvalSharedBoolRootModulesWithOptions(ctx.gpa, bool_modules.items, dev_timing, max_workers, native_options),
+        .native => blk: {
+            std.debug.assert(native_options != null and native_options.?.optimize_native);
+            break :blk eval.Inspected.devEvalSharedBoolRootModulesWithOptions(ctx.gpa, bool_modules.items, dev_timing, max_workers, native_options);
+        },
         .llvm_size, .llvm_speed => eval.Inspected.llvmEvalSharedBoolRootModules(
             ctx.gpa,
             bool_modules.items,
@@ -15703,7 +15767,7 @@ fn runCompiledTestPlan(
 ) (ReportRenderError || lir.CheckedPipeline.HostedBindingError || error{NoHomeDirectory})!void {
     const mode = cliTestExecutionMode(opt);
     switch (mode) {
-        .llvm_size, .llvm_speed, .dev => {},
+        .llvm_size, .llvm_speed, .dev, .native => {},
         .interpreter => unreachable, // rocTest sends interpreter mode to runCheckedArtifactTests
     }
 
@@ -17740,13 +17804,11 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         shared_test_program.?.frozen_static_data = .{ .allocator = ctx.gpa, .exports = test_static_data };
     }
 
-    const native_options: ?eval.Inspected.DevTestOptions = if (args.opt == .dev and specialization_strategy == .lss) .{
-        .executor = build_env.postCheckExecutor(),
-    } else null;
+    const native_options = rocTestNativeOptions(args.opt, specialization_strategy, build_env.postCheckExecutor());
     const test_mode = cliTestExecutionMode(args.opt);
     const use_live_optimized_output = test_plan.entries.len != 0 and switch (test_mode) {
         .llvm_size, .llvm_speed => true,
-        .interpreter, .dev => false,
+        .interpreter, .dev, .native => false,
     };
 
     var live_coordinator: ?CliTestTranscriptCoordinator = null;
@@ -17824,7 +17886,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
             outcome_store,
         );
     } else if (shared_test_program) |*program| switch (test_mode) {
-        .llvm_size, .llvm_speed, .dev => try runCompiledTestPlan(
+        .llvm_size, .llvm_speed, .dev, .native => try runCompiledTestPlan(
             ctx,
             program,
             &test_plan,
@@ -17877,7 +17939,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     total.diagnostic_errors = diag.errors;
     reporter.end();
     recordPostCheckLowering(&reporter, &spec_timing, specialization_strategy);
-    if (test_mode == .dev) recordDevTestExecution(&reporter, &dev_timing);
+    if (test_mode == .dev or test_mode == .native) recordDevTestExecution(&reporter, &dev_timing);
     reporter.finish();
 
     // Calculate elapsed time
@@ -19235,7 +19297,7 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
             .dev => .dev,
             .size => .size,
             .speed => .speed,
-            .interpreter => unreachable, // the glue command's --opt accepts only dev, size, and speed
+            .interpreter, .native => unreachable, // the glue command's --opt accepts only dev, size, and speed
         },
     }, ctx.io.std_io) catch |err| {
         if (comptime unit_image_tests_supported) {
@@ -19688,6 +19750,8 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
 fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
     return switch (step) {
         .erased_owner => "Erased Owner",
+        .loop_interchange => "Loop Interchange",
+        .loop_vectorize => "Loop Vectorize",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
         .tag_reachability => "Tag Reachability",
@@ -19698,6 +19762,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .tail_drive => "Tail Drive",
         .reachable_procs_after_arc => "Reachable Procs After ARC",
         .immortal_locals => "Immortal Locals",
+        .arena_lower => "Scoped Arena Lowering",
         .comptime_value_guards => "Compile-Time Value Guards",
         .lir_diagnostics => "LIR Dumps + Censuses",
     };
@@ -19761,7 +19826,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
         const step = @field(Pipeline.PassStep, name);
         const ns = snapshot.pass_steps_ns[index];
         if (ns != 0) switch (step) {
-            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .comptime_value_guards, .lir_diagnostics => {
+            .frame_callables, .tail_drive, .reachable_procs_after_arc, .immortal_locals, .loop_interchange, .loop_vectorize, .arena_lower, .comptime_value_guards, .lir_diagnostics => {
                 after[after_len] = .{ .name = passStepLabel(step), .ns = ns };
                 after_len += 1;
                 after_total +|= ns;
@@ -19911,6 +19976,7 @@ fn recordDevTestExecution(reporter: *progress.Reporter, timing: *const eval.test
         snapshot.root_execution_ns;
     reporter.recordCounters("Native test procedures", &.{
         .{ .name = "Emitted", .count = snapshot.procedures_emitted },
+        .{ .name = "MachIR optimized", .count = snapshot.mach_ir_procedures },
     });
     reporter.recordCompletedWithBreakdown(
         "Dev Codegen + Execution",

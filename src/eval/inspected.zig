@@ -406,6 +406,8 @@ pub const BoolRootModule = struct {
 /// Options for compiling native test procedures with the shared executor.
 pub const DevTestOptions = struct {
     executor: ?base.post_check_task_executor.Executor = null,
+    /// Enable the optimizing `MachIR` native codegen pipeline (`--opt=native`).
+    optimize_native: bool = false,
 };
 
 /// Timings for JIT-compiling and running boolean test roots with the dev backend.
@@ -421,6 +423,7 @@ pub const DevBoolRootTimingSnapshot = struct {
     executable_memory_ns: u64 = 0,
     root_execution_ns: u64 = 0,
     procedures_emitted: u64 = 0,
+    mach_ir_procedures: u64 = 0,
     root_codegen_count: u64 = 0,
     root_execution_count: u64 = 0,
 };
@@ -931,6 +934,21 @@ pub const InspectedCompileOptions = struct {
     /// The strategy the program is published and lowered under.
     specialization_strategy: base.SpecializationStrategy = .lss,
     wasm: WasmLowering = .lower,
+    /// Whether to run scoped-arena lowering (`lir/arena_lower.zig`) on the lowered LIR.
+    enable_scoped_arenas: bool = false,
+    /// Whether to run value-range analysis (`lir/range_prove.zig`).
+    prove_ranges: bool = false,
+    /// Post-check LIR inlining mode (`.wrappers_and_small` matches `--opt=native`).
+    inline_mode: lir.CheckedPipeline.InlineMode = .none,
+    /// Whether to run loop interchange (`lir/loop_interchange.zig`).
+    enable_loop_interchange: bool = false,
+    /// Whether to run 128-bit SIMD loop vectorization (`lir/loop_vectorize.zig`).
+    enable_loop_vectorize: bool = false,
+    /// Whether to run `SinkPure` before ARC (matches `--opt=native`/`--opt=speed`).
+    sink_pure: bool = false,
+    /// Enable the remaining `--opt=native` LIR flags (`tag_reachability`, `thread_confined_rc`,
+    /// `immortal_string_literals`, `spec_constr_clone_inlining = .all_calls`, `inline_expects = .omit`).
+    native_opt_flags: bool = false,
 };
 
 /// Compile a program with inspect wrapping so the main proc returns a Str.
@@ -979,7 +997,20 @@ pub fn compileInspectedProgramWithOptions(
         .strategy = options.specialization_strategy,
         .roc_ctx = options.roc_ctx,
     });
-    return lowerInspected(allocator, io, resources, options.specialization_strategy, options.wasm);
+    return lowerInspected(
+        allocator,
+        io,
+        resources,
+        options.specialization_strategy,
+        options.wasm,
+        options.enable_scoped_arenas,
+        options.prove_ranges,
+        options.inline_mode,
+        options.enable_loop_interchange,
+        options.enable_loop_vectorize,
+        options.sink_pure,
+        options.native_opt_flags,
+    );
 }
 
 /// Parse, check, and publish an inspect-wrapped program without lowering it.
@@ -1021,7 +1052,7 @@ pub fn lowerInspectedProgram(
     io: std.Io,
     resources: ParsedResources,
 ) Error!CompiledProgram {
-    return lowerInspected(allocator, io, resources, .lss, .lower);
+    return lowerInspected(allocator, io, resources, .lss, .lower, false, false, .none, false, false, false, false);
 }
 
 fn lowerInspected(
@@ -1030,12 +1061,26 @@ fn lowerInspected(
     resources: ParsedResources,
     specialization_strategy: base.SpecializationStrategy,
     wasm: WasmLowering,
+    enable_scoped_arenas: bool,
+    prove_ranges: bool,
+    inline_mode: lir.CheckedPipeline.InlineMode,
+    enable_loop_interchange: bool,
+    enable_loop_vectorize: bool,
+    sink_pure: bool,
+    native_opt_flags: bool,
 ) Error!CompiledProgram {
     var owned_resources = resources;
     errdefer cleanupParseAndCanonical(allocator, owned_resources);
 
     const lowered = try lowerParsedProgramToLirWithOptions(allocator, io, &owned_resources, .native, .{
         .specialization_strategy = specialization_strategy,
+        .enable_scoped_arenas = enable_scoped_arenas,
+        .prove_ranges = prove_ranges,
+        .inline_mode = inline_mode,
+        .enable_loop_interchange = enable_loop_interchange,
+        .enable_loop_vectorize = enable_loop_vectorize,
+        .sink_pure = sink_pure,
+        .native_opt_flags = native_opt_flags,
     });
     errdefer {
         var owned = lowered;
@@ -1045,6 +1090,13 @@ fn lowerInspected(
     const wasm_lowered: ?LoweredProgram = switch (wasm) {
         .lower => try lowerParsedProgramToLirWithOptions(allocator, io, &owned_resources, .u32, .{
             .specialization_strategy = specialization_strategy,
+            .enable_scoped_arenas = enable_scoped_arenas,
+            .prove_ranges = prove_ranges,
+            .inline_mode = inline_mode,
+            .enable_loop_interchange = enable_loop_interchange,
+            .enable_loop_vectorize = enable_loop_vectorize,
+            .sink_pure = sink_pure,
+            .native_opt_flags = native_opt_flags,
         }),
         .skip => null,
     };
@@ -1627,6 +1679,11 @@ pub const LowerToLirOptions = struct {
     inline_mode: lir.CheckedPipeline.InlineMode = .none,
     tag_reachability: bool = false,
     prove_ranges: bool = false,
+    enable_loop_interchange: bool = false,
+    enable_loop_vectorize: bool = false,
+    enable_scoped_arenas: bool = false,
+    sink_pure: bool = false,
+    native_opt_flags: bool = false,
     /// Match optimized builds so every backend exercises the in-place
     /// List.map and List.update paths; the copy paths are still covered by
     /// shared-list, slice, and layout-mismatch cases.
@@ -1667,9 +1724,18 @@ fn lowerToLirTarget(target_usize: base.target.TargetUsize, options: LowerToLirOp
         .specialization_strategy = options.specialization_strategy,
         .inline_mode = options.inline_mode,
         .list_in_place_map = options.list_in_place_map,
-        .inline_expects = options.inline_expects,
-        .tag_reachability = options.tag_reachability,
+        .inline_expects = if (options.native_opt_flags) .omit else options.inline_expects,
+        .tag_reachability = options.tag_reachability or options.native_opt_flags,
         .prove_ranges = options.prove_ranges,
+        .prove_uniqueness = options.native_opt_flags,
+        .enable_loop_interchange = options.enable_loop_interchange,
+        .enable_loop_vectorize = options.enable_loop_vectorize,
+        .enable_scoped_arenas = options.enable_scoped_arenas,
+        .sink_pure = options.sink_pure or options.native_opt_flags,
+        .specialize_arc_modes = options.native_opt_flags,
+        .spec_constr_clone_inlining = if (options.native_opt_flags) .all_calls else lir.CheckedPipeline.dev_spec_constr_clone_inlining,
+        .thread_confined_rc = options.native_opt_flags,
+        .immortal_string_literals = options.native_opt_flags,
     };
 }
 
@@ -2426,8 +2492,9 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
             roc_target.host_cpu.level(),
         );
         defer codegen.deinit();
-        if (artifacts != null) {
+        if (artifacts) |options| {
             codegen.generation_mode = .object_file;
+            codegen.optimize_native = options.optimize_native;
             try codegen.setStaticDataSymbols(module.static_data.exports);
         } else codegen.setNativeStaticData(static_addresses.?);
         var splice = backend.dev.HostSplice.init(allocator);
@@ -2463,6 +2530,7 @@ pub fn devEvalSharedBoolRootModulesWithOptions(allocator: Allocator, modules: []
             try splice.addDataItems(carried);
             if (timing) |timings| {
                 timings.snapshot_value.procedures_emitted += metrics.procedures_emitted;
+                timings.snapshot_value.mach_ir_procedures += metrics.mach_ir_procedures;
             }
         } else {
             base.dev_diagnostics.countTestWork(.native_test_procedures, demand.items.len);
@@ -3420,4 +3488,1323 @@ pub fn wasmRunAt(allocator: Allocator, lowered: *const LoweredProgram, cpu_level
             return error.Crash;
         },
     };
+}
+
+test "devEvalSharedBoolRootModulesWithOptions engages MachIR iff optimize_native is set" {
+    if (comptime !backend.host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try LayoutStore.init(allocator, .u64);
+    defer layouts.deinit();
+
+    // Build a minimal `.roc` procedure returning `Bool` (`true`).
+    const result_local = try store.addLocal(.{ .layout_idx = .bool });
+    const ret_stmt = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .bool } },
+        .next = ret_stmt,
+    } }, .test_fixture);
+    const empty_args = try store.addLocalSpan(&.{});
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = empty_args,
+        .body = .some(body_stmt),
+        .ret_layout = .bool,
+        .abi = .roc,
+    }, .none);
+
+    const roots = [_]BoolRoot{.{
+        .symbol_name = "roc_test_opt_native_root",
+        .proc = proc_id,
+        .arg_layouts = &.{},
+        .ret_layout = .bool,
+    }};
+    const module = BoolRootModule{
+        .store = &store,
+        .layouts = &layouts,
+        .erased_capture_prefix = 0,
+        .roots = &roots,
+    };
+
+    var dev_timing = DevBoolRootTiming.init(std.testing.io);
+    var dev_batch = try devEvalSharedBoolRootModulesWithOptions(allocator, &.{module}, &dev_timing, 1, .{ .optimize_native = false });
+    defer dev_batch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), dev_batch.results.len);
+    try std.testing.expectEqual(BoolRootEvalOutcome{ .passed = true }, dev_batch.results[0].outcome);
+    try std.testing.expectEqual(@as(u64, 0), dev_timing.snapshot().mach_ir_procedures);
+
+    var native_timing = DevBoolRootTiming.init(std.testing.io);
+    var native_batch = try devEvalSharedBoolRootModulesWithOptions(allocator, &.{module}, &native_timing, 1, .{ .optimize_native = true });
+    defer native_batch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), native_batch.results.len);
+    try std.testing.expectEqual(BoolRootEvalOutcome{ .passed = true }, native_batch.results[0].outcome);
+    try std.testing.expect(native_timing.snapshot().mach_ir_procedures > 0);
+}
+
+test "Stage 1B.2: real Roc scoped-arena program matches across interpreter, dev, wasm, and llvm with zero leaks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    Tree := [Leaf, Node(Tree, Tree)]
+        \\
+        \\    make_tree : U64 -> Tree
+        \\    make_tree = |depth| {
+        \\        if depth == 0 {
+        \\            Tree.Leaf
+        \\        } else {
+        \\            Tree.Node(make_tree(depth - 1), make_tree(depth - 1))
+        \\        }
+        \\    }
+        \\
+        \\    check_tree : Tree -> U64
+        \\    check_tree = |tree| match tree {
+        \\        Leaf => 1
+        \\        Node(l, r) => 1 + check_tree(l) + check_tree(r)
+        \\    }
+        \\
+        \\    run_trees : U64, U64 -> U64
+        \\    run_trees = |iters, depth| {
+        \\        var $acc = 0.U64
+        \\        var $i = 0.U64
+        \\        while $i < iters {
+        \\            t = make_tree(depth)
+        \\            $acc = $acc + check_tree(t)
+        \\            $i = $i + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    local_scratch : U64 -> U64
+        \\    local_scratch = |n| {
+        \\        b = Box.box(n + 5)
+        \\        xs = [1.U64, 2.U64, 3.U64, n]
+        \\        buf : List(U64)
+        \\        buf = List.with_capacity(64)
+        \\        s = Str.with_capacity(64)
+        \\        Box.unbox(b) + List.len(xs) + List.len(buf) + Str.count_utf8_bytes(s)
+        \\    }
+        \\
+        \\    iters = {
+        \\        dbg 8.U64
+        \\        8.U64
+        \\    }
+        \\    depth = {
+        \\        dbg 5.U64
+        \\        5.U64
+        \\    }
+        \\    n = {
+        \\        dbg 10.U64
+        \\        10.U64
+        \\    }
+        \\    run_trees(iters, depth) + local_scratch(n)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = false,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var arena_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = true,
+        .wasm = .lower,
+    });
+    defer arena_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &arena_prog.resources));
+
+    var saw_arena_stmt = false;
+    var saw_non_heap_alloc = false;
+    const arena_store = &arena_prog.lowered.view.store;
+    for (0..arena_store.cfStmtCount()) |idx| {
+        const stmt = arena_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .arena_enter or stmt == .arena_exit) {
+            saw_arena_stmt = true;
+        } else if (stmt == .assign_low_level) {
+            if (arena_store.stmtRowOrDefault(stmt.assign_low_level.extra).alloc_storage != .heap) {
+                saw_non_heap_alloc = true;
+            }
+        } else if (stmt == .assign_list) {
+            if (stmt.assign_list.storage != .heap) saw_non_heap_alloc = true;
+        }
+    }
+    try std.testing.expect(saw_arena_stmt);
+    try std.testing.expect(saw_non_heap_alloc);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings("523", expected);
+
+    // Interpreter
+    {
+        const actual = try runProgram(allocator, .interpreter, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Dev
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Wasm (live Bytebox execution with real wasm32_builtins!)
+    {
+        const actual = try runProgram(allocator, .wasm, &arena_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // LLVM (live compiled dylib linked with real LLVM bitcode!)
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "Stage 1B.4: TRMC binary_trees promotes make_tree and read-only check_tree across all backends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Pure recursive ADT benchmark shape (no scratch containers): tests TRMC pointer ops,
+    // immortal `.static_data` Leaf, long-lived proc-scoped tree + inner loop-reset trees,
+    // and read-only RC-elided `check_tree` specialization end-to-end.
+    const expr_source =
+        \\{
+        \\    Tree := [Leaf, Node(Tree, U64, Tree)]
+        \\
+        \\    make_tree : U64, U64 -> Tree
+        \\    make_tree = |depth, item| {
+        \\        if depth == 0 {
+        \\            Tree.Leaf
+        \\        } else {
+        \\            Tree.Node(make_tree(depth - 1, item), item, make_tree(depth - 1, item + 1))
+        \\        }
+        \\    }
+        \\
+        \\    check_tree : Tree -> U64
+        \\    check_tree = |tree| match tree {
+        \\        Leaf => 1
+        \\        Node(l, item, r) => item + check_tree(l) + check_tree(r)
+        \\    }
+        \\
+        \\    run_bench : U64, U64 -> U64
+        \\    run_bench = |iters, depth| {
+        \\        long_lived = make_tree(depth, 1)
+        \\        var $acc = 0.U64
+        \\        var $i = 0.U64
+        \\        while $i < iters {
+        \\            t = make_tree(depth, $i + 1)
+        \\            $acc = $acc + check_tree(t)
+        \\            $i = $i + 1
+        \\        }
+        \\        $acc + check_tree(long_lived)
+        \\    }
+        \\
+        \\    iters = {
+        \\        dbg 6.U64
+        \\        6.U64
+        \\    }
+        \\    depth = {
+        \\        dbg 5.U64
+        \\        5.U64
+        \\    }
+        \\    run_bench(iters, depth)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = false,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var arena_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .enable_scoped_arenas = true,
+        .wasm = .lower,
+    });
+    defer arena_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &arena_prog.resources));
+
+    const arena_store = &arena_prog.lowered.view.store;
+    var saw_caller_arena_proc = false;
+    var saw_pass_arena_call = false;
+    var saw_loop_reset = false;
+    var saw_readonly_clone = false;
+    for (0..arena_store.procSpecCount()) |pi| {
+        const pid: lir.LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(pi)));
+        const spec = arena_store.getProcSpec(pid);
+        const info = arena_store.procArenaInfo(pid);
+        if (info.takes_caller_arena) saw_caller_arena_proc = true;
+        if (!info.takes_caller_arena and info.mark_count == 0 and spec.body.get() != null) {
+            var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(arena_store, spec.body.get().?, allocator);
+            defer walk.deinit();
+            var has_rc = false;
+            var has_unbox = false;
+            while (try walk.next()) |sid| {
+                switch (arena_store.getCFStmt(sid)) {
+                    .incref, .decref, .decref_if_initialized, .free => has_rc = true,
+                    .assign_low_level => |ll| {
+                        if (ll.op == .box_unbox_borrowed) has_unbox = true;
+                    },
+                    .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .dyn => {},
+                }
+            }
+            if (has_unbox and !has_rc) saw_readonly_clone = true;
+        }
+    }
+    for (0..arena_store.cfStmtCount()) |idx| {
+        const stmt = arena_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        switch (stmt) {
+            .assign_call => |ac| {
+                if (arena_store.stmtRowOrDefault(ac.extra).pass_arena) saw_pass_arena_call = true;
+            },
+            .arena_exit => |ax| {
+                if (ax.mode == .reset_retaining_first_slab) saw_loop_reset = true;
+            },
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash, .dyn => {},
+        }
+    }
+    try std.testing.expect(saw_caller_arena_proc);
+    try std.testing.expect(saw_pass_arena_call);
+    try std.testing.expect(saw_loop_reset);
+    try std.testing.expect(saw_readonly_clone);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    // Interpreter
+    {
+        const actual = try runProgram(allocator, .interpreter, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Dev
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Wasm
+    {
+        const actual = try runProgram(allocator, .wasm, &arena_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // LLVM
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &arena_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "Stage 2B.1a: real Roc U64 checked_add sum and U32 in-place map auto-vectorize and match across all backends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    sum_u64 : List(U64) -> U64
+        \\    sum_u64 = |xs| {
+        \\        var $total = 0.U64
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len(xs)
+        \\            while $j < len {
+        \\                v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
+        \\        }
+        \\        $total
+        \\    }
+        \\
+        \\    map_u32 : List(U32) -> U32
+        \\    map_u32 = |xs| {
+        \\        var $ys = xs
+        \\        var $j = 0.U64
+        \\        len = List.len($ys)
+        \\        while $j < len {
+        \\            v = match List.get($ys, $j) { Ok(x) => x, Err(_) => 0.U32 }
+        \\            $ys = match List.set($ys, $j, v.times_wrap(3.U32).plus_wrap(7.U32)) { Ok(nx) => nx, Err(_) => $ys }
+        \\            $j = $j + 1
+        \\        }
+        \\        var $acc = 0.U32
+        \\        var $k = 0.U64
+        \\        len2 = List.len($ys)
+        \\        while $k < len2 {
+        \\            v = match List.get($ys, $k) { Ok(x) => x, Err(_) => 0.U32 }
+        \\            $acc = $acc.plus_wrap(v)
+        \\            $k = $k + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    n = {
+        \\        dbg 35.U64
+        \\        35.U64
+        \\    }
+        \\    var $xs64 = List.with_capacity(n)
+        \\    var $xs32 = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        $xs64 = List.append($xs64, ($i * 7 + 3) % 1024)
+        \\        $xs32 = List.append($xs32, (($i * 11 + 5) % 997).to_u32_wrap())
+        \\        $i = $i + 1
+        \\    }
+        \\    sum_u64($xs64) + map_u32($xs32).to_u64()
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = false,
+        .enable_loop_vectorize = false,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var vec_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer vec_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &vec_prog.resources));
+
+    const vec_store = &vec_prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_gt = false;
+    var saw_simd_bitmask = false;
+    var saw_simd_store_in_place = false;
+    for (0..vec_store.cfStmtCount()) |idx| {
+        const stmt = vec_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            const op = stmt.assign_low_level.op;
+            if (op == .simd_load_16_unchecked) {
+                saw_simd_load = true;
+            } else if (op == .simd_gt_lanes) {
+                saw_simd_gt = true;
+            } else if (op == .simd_bitmask) {
+                saw_simd_bitmask = true;
+            } else if (op == .simd_store_16_in_place_unchecked) {
+                saw_simd_store_in_place = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_gt);
+    try std.testing.expect(saw_simd_bitmask);
+    try std.testing.expect(saw_simd_store_in_place);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    // Interpreter
+    {
+        const actual = try runProgram(allocator, .interpreter, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Dev
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // Wasm (live Bytebox)
+    {
+        const actual = try runProgram(allocator, .wasm, &vec_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    // LLVM (live compiled dylib)
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    // Also verify guarded unsigned U64 checked_add overflow triggers exact crash replay
+    // on all live backends when the vectorized loop detects a lane wrap.
+    const ovf_source =
+        \\{
+        \\    sum_u64 : List(U64) -> U64
+        \\    sum_u64 = |xs| {
+        \\        var $total = 0.U64
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len(xs)
+        \\            while $j < len {
+        \\                v = match List.get(xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
+        \\        }
+        \\        $total
+        \\    }
+        \\    n = {
+        \\        dbg 8.U64
+        \\        8.U64
+        \\    }
+        \\    var $xs = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        $xs = List.append($xs, 10000000000000000000.U64)
+        \\        $i = $i + 1
+        \\    }
+        \\    sum_u64($xs)
+        \\}
+    ;
+    var ovf_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, ovf_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer ovf_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &ovf_prog.resources));
+    {
+        const ovf_store = &ovf_prog.lowered.view.store;
+        var ovf_saw_simd_load = false;
+        var ovf_saw_simd_gt = false;
+        for (0..ovf_store.cfStmtCount()) |idx| {
+            const stmt = ovf_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+            if (stmt == .assign_low_level) {
+                if (stmt.assign_low_level.op == .simd_load_16_unchecked) ovf_saw_simd_load = true;
+                if (stmt.assign_low_level.op == .simd_gt_lanes) ovf_saw_simd_gt = true;
+            }
+        }
+        try std.testing.expect(ovf_saw_simd_load);
+        try std.testing.expect(ovf_saw_simd_gt);
+    }
+
+    const expectCrash = struct {
+        fn check(alloc: Allocator, comptime backend_kind: InspectedRun.Backend, lowered: *const LoweredProgram) (Error || error{TestUnexpectedResult})!void {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            try std.testing.expect(res.outcome == .crashed);
+        }
+    }.check;
+
+    try expectCrash(allocator, .interpreter, &ovf_prog.lowered);
+    if (backend.host_lir_codegen_available) {
+        try expectCrash(allocator, .dev, &ovf_prog.lowered);
+    }
+    try expectCrash(allocator, .wasm, &ovf_prog.wasm_lowered.?);
+    if (builtin.target.os.tag != .freestanding) {
+        try expectCrash(allocator, .llvm, &ovf_prog.lowered);
+    }
+}
+
+test "Stage 2B.1a: list_sum_200m exact --opt=native pipeline auto-vectorizes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    run = |input| {
+        \\        n = 35.U64 + Str.count_utf8_bytes(input)
+        \\        var $xs = List.with_capacity(n)
+        \\        var $i = 0.U64
+        \\        while $i < n {
+        \\            $xs = List.append($xs, ($i * 7 + 3) % 1024)
+        \\            $i = $i + 1
+        \\        }
+        \\        var $total = 0.U64
+        \\        var $rep = 0.U64
+        \\        while $rep < 3 {
+        \\            var $j = 0.U64
+        \\            len = List.len($xs)
+        \\            while $j < len {
+        \\                v = match List.get($xs, $j) { Ok(x) => x, Err(_) => 0 }
+        \\                $total = $total + v
+        \\                $j = $j + 1
+        \\            }
+        \\            $rep = $rep + 1
+        \\        }
+        \\        $total
+        \\    }
+        \\    s = {
+        \\        dbg "ab"
+        \\        "ab"
+        \\    }
+        \\    run(s)
+        \\}
+    ;
+    var prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &prog.resources));
+
+    const store = &prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_gt = false;
+    for (0..store.cfStmtCount()) |idx| {
+        const stmt = store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            if (stmt.assign_low_level.op == .simd_load_16_unchecked) saw_simd_load = true;
+            if (stmt.assign_low_level.op == .simd_gt_lanes) saw_simd_gt = true;
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_gt);
+}
+
+test "Stage 2B.1b: real Roc F64 and F32 elementwise maps auto-vectorize and float reductions stay scalar" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    map_f64 : List(F64) -> F64
+        \\    map_f64 = |xs| {
+        \\        var $ys = xs
+        \\        var $j = 0.U64
+        \\        len = List.len($ys)
+        \\        while $j < len {
+        \\            v = match List.get($ys, $j) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            out = F64.abs(F64.negate(v * 2.5.F64 + 1.25.F64) - 0.5.F64) / 2.0.F64
+        \\            $ys = match List.set($ys, $j, out) { Ok(nx) => nx, Err(_) => $ys }
+        \\            $j = $j + 1
+        \\        }
+        \\        var $acc = 0.0.F64
+        \\        var $k = 0.U64
+        \\        len2 = List.len($ys)
+        \\        while $k < len2 {
+        \\            v = match List.get($ys, $k) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            $acc = $acc + v
+        \\            $k = $k + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    map_f32 : List(F32) -> F32
+        \\    map_f32 = |xs| {
+        \\        var $ys = xs
+        \\        var $j = 0.U64
+        \\        len = List.len($ys)
+        \\        while $j < len {
+        \\            v = match List.get($ys, $j) { Ok(x) => x, Err(_) => 0.0.F32 }
+        \\            out = F32.abs(F32.negate(v * 1.5.F32 - 0.75.F32) + 2.0.F32) / 4.0.F32
+        \\            $ys = match List.set($ys, $j, out) { Ok(nx) => nx, Err(_) => $ys }
+        \\            $j = $j + 1
+        \\        }
+        \\        var $acc = 0.0.F32
+        \\        var $k = 0.U64
+        \\        len2 = List.len($ys)
+        \\        while $k < len2 {
+        \\            v = match List.get($ys, $k) { Ok(x) => x, Err(_) => 0.0.F32 }
+        \\            $acc = $acc + v
+        \\            $k = $k + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    n = {
+        \\        dbg 19.U64
+        \\        19.U64
+        \\    }
+        \\    var $xs64 = List.with_capacity(n)
+        \\    var $xs32 = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        s = $i.to_f64() - 9.0.F64
+        \\        $xs64 = List.append($xs64, s * 0.5.F64)
+        \\        $xs32 = List.append($xs32, ($i.to_f32() - 7.0.F32) * 0.25.F32)
+        \\        $i = $i + 1
+        \\    }
+        \\    map_f64($xs64) + map_f32($xs32).to_f64()
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = false,
+        .enable_loop_vectorize = false,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var vec_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer vec_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &vec_prog.resources));
+
+    const vec_store = &vec_prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_store = false;
+    var saw_fadd = false;
+    var saw_fsub = false;
+    var saw_fmul = false;
+    var saw_fdiv = false;
+    var saw_fneg = false;
+    var saw_fabs = false;
+    for (0..vec_store.cfStmtCount()) |idx| {
+        const stmt = vec_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            const op = stmt.assign_low_level.op;
+            if (op == .simd_load_16_unchecked) {
+                saw_simd_load = true;
+            } else if (op == .simd_store_16_in_place_unchecked) {
+                saw_simd_store = true;
+            } else if (op == .simd_fadd) {
+                saw_fadd = true;
+            } else if (op == .simd_fsub) {
+                saw_fsub = true;
+            } else if (op == .simd_fmul) {
+                saw_fmul = true;
+            } else if (op == .simd_fdiv) {
+                saw_fdiv = true;
+            } else if (op == .simd_fneg) {
+                saw_fneg = true;
+            } else if (op == .simd_fabs) {
+                saw_fabs = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_store);
+    try std.testing.expect(saw_fadd);
+    try std.testing.expect(saw_fsub);
+    try std.testing.expect(saw_fmul);
+    try std.testing.expect(saw_fdiv);
+    try std.testing.expect(saw_fneg);
+    try std.testing.expect(saw_fabs);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    {
+        const actual = try runProgram(allocator, .interpreter, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    {
+        const actual = try runProgram(allocator, .wasm, &vec_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    // Float reduction alone must NOT auto-vectorize (IEEE-754 non-associativity).
+    const red_source =
+        \\{
+        \\    n = {
+        \\        dbg 19.U64
+        \\        19.U64
+        \\    }
+        \\    var $xs = List.with_capacity(n)
+        \\    var $i = 0.U64
+        \\    while $i < n {
+        \\        $xs = List.append($xs, $i.to_f64() * 0.125.F64)
+        \\        $i = $i + 1
+        \\    }
+        \\    var $acc = 0.0.F64
+        \\    var $j = 0.U64
+        \\    len = List.len($xs)
+        \\    while $j < len {
+        \\        v = match List.get($xs, $j) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\        $acc = $acc + v
+        \\        $j = $j + 1
+        \\    }
+        \\    $acc
+        \\}
+    ;
+    var red_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, red_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer red_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &red_prog.resources));
+    const red_store = &red_prog.lowered.view.store;
+    for (0..red_store.cfStmtCount()) |idx| {
+        const stmt = red_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            try std.testing.expect(stmt.assign_low_level.op != .simd_load_16_unchecked);
+            try std.testing.expect(stmt.assign_low_level.op != .simd_fadd);
+        }
+    }
+}
+
+test "Stage 2B.1c: real Roc 2D affine F64 i-k-j matmul auto-vectorizes and matches across all backends" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const expr_source =
+        \\{
+        \\    matmul_ikj : List(F64), List(F64), U64 -> F64
+        \\    matmul_ikj = |a, b, n| {
+        \\        nn = n * n
+        \\        var $c = List.repeat(0.0.F64, nn)
+        \\        var $i = 0.U64
+        \\        while $i < n {
+        \\            row_c = $i * n
+        \\            var $k = 0.U64
+        \\            while $k < n {
+        \\                a_ik = match List.get(a, row_c + $k) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                row_b = $k * n
+        \\                if row_c + n <= List.len($c) and row_b + n <= List.len(b) {
+        \\                    var $j = 0.U64
+        \\                    while $j < n {
+        \\                        cv = match List.get($c, row_c + $j) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                        bv = match List.get(b, row_b + $j) { Ok(v) => v, Err(_) => 0.0.F64 }
+        \\                        $c = match List.set($c, row_c + $j, cv + a_ik * bv) { Ok(nc) => nc, Err(_) => $c }
+        \\                        $j = $j + 1
+        \\                    }
+        \\                }
+        \\                $k = $k + 1
+        \\            }
+        \\            $i = $i + 1
+        \\        }
+        \\        var $acc = 0.0.F64
+        \\        var $m = 0.U64
+        \\        len_c = List.len($c)
+        \\        while $m < len_c {
+        \\            v = match List.get($c, $m) { Ok(x) => x, Err(_) => 0.0.F64 }
+        \\            $acc = $acc + v
+        \\            $m = $m + 1
+        \\        }
+        \\        $acc
+        \\    }
+        \\
+        \\    n = {
+        \\        dbg 7.U64
+        \\        7.U64
+        \\    }
+        \\    nn = n * n
+        \\    var $a = List.with_capacity(nn)
+        \\    var $b = List.with_capacity(nn)
+        \\    var $t = 0.U64
+        \\    while $t < nn {
+        \\        $a = List.append($a, ($t.to_f64() - 11.0.F64) * 0.25.F64)
+        \\        $b = List.append($b, ($t.to_f64() - 17.0.F64) * 0.125.F64)
+        \\        $t = $t + 1
+        \\    }
+        \\    matmul_ikj($a, $b, n)
+        \\}
+    ;
+
+    var baseline = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = false,
+        .enable_loop_vectorize = false,
+        .native_opt_flags = true,
+        .wasm = .skip,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &baseline.resources));
+
+    var vec_prog = try compileInspectedProgramWithOptions(allocator, io, .expr, expr_source, &.{}, .{
+        .prove_ranges = true,
+        .inline_mode = .wrappers_and_small,
+        .enable_loop_interchange = true,
+        .enable_loop_vectorize = true,
+        .enable_scoped_arenas = true,
+        .sink_pure = true,
+        .native_opt_flags = true,
+        .wasm = .lower,
+    });
+    defer vec_prog.deinit(allocator);
+    try std.testing.expect(!try parsedResourcesHaveErrorDiagnostics(allocator, &vec_prog.resources));
+
+    const vec_store = &vec_prog.lowered.view.store;
+    var saw_simd_load = false;
+    var saw_simd_store = false;
+    var saw_fmul = false;
+    var saw_fadd = false;
+    for (0..vec_store.cfStmtCount()) |idx| {
+        const stmt = vec_store.getCFStmt(@fromBackingInt(@as(u32, @intCast(idx))));
+        if (stmt == .assign_low_level) {
+            const op = stmt.assign_low_level.op;
+            if (op == .simd_load_16_unchecked) {
+                saw_simd_load = true;
+            } else if (op == .simd_store_16_in_place_unchecked) {
+                saw_simd_store = true;
+            } else if (op == .simd_fmul) {
+                saw_fmul = true;
+            } else if (op == .simd_fadd) {
+                saw_fadd = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_simd_load);
+    try std.testing.expect(saw_simd_store);
+    try std.testing.expect(saw_fmul);
+    try std.testing.expect(saw_fadd);
+
+    const runProgram = struct {
+        fn exec(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+        ) (Error || error{TestUnexpectedResult})![]u8 {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            return switch (res.outcome) {
+                .returned => |bytes| try alloc.dupe(u8, bytes),
+                .crashed => return error.TestUnexpectedResult,
+            };
+        }
+    }.exec;
+
+    const expected = try runProgram(allocator, .interpreter, &baseline.lowered);
+    defer allocator.free(expected);
+
+    {
+        const actual = try runProgram(allocator, .interpreter, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (backend.host_lir_codegen_available) {
+        const actual = try runProgram(allocator, .dev, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    {
+        const actual = try runProgram(allocator, .wasm, &vec_prog.wasm_lowered.?);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+    if (builtin.target.os.tag != .freestanding) {
+        const actual = try runProgram(allocator, .llvm, &vec_prog.lowered);
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "ListFusion preserves exact first-crash message across interpreter, dev, wasm, and llvm" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct {
+        source: []const u8,
+        expected_substr: []const u8,
+    };
+
+    const cases = [_]Case{
+        // Stage 1 (map) crashes at index 1 while Stage 2 (fold) overflows at index 0 ->
+        // MUST report Stage 1's "map_boom", NOT Stage 2's integer overflow!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [1.I64, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_boom" } else { x + $hi })
+            \\    List.fold(mapped, $hi, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "map_boom",
+        },
+        // 3-stage pipeline: Stage 0 (keep_if) crashes at index 2, Stage 1 (map) crashes at index 1,
+        // Stage 2 (fold) crashes at index 0 -> MUST report Stage 0's "keep_if_boom"!
+        .{
+            .source =
+            \\main = {
+            \\    var $lim = 2.I64
+            \\    xs = [0.I64, 1, $lim]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_if_boom" } else { True })
+            \\    mapped = List.map(kept, |x| if x == 1 { crash "map_boom" } else { x })
+            \\    List.fold(mapped, 0.I64, |acc, x| if x == 0 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "keep_if_boom",
+        },
+        // Non-local fold init crash MUST NOT preempt earlier producer crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 1.I64
+            \\    xs = [$k, 2]
+            \\    mapped = List.map(xs, |x| if x > 0 { crash "map_first" } else { x })
+            \\    List.fold(mapped, if $k > 0 { crash "init_second" } else { 0.I64 }, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "map_first",
+        },
+        // Arithmetic overflow ordering: Stage 1 (map) multiplies and overflows at idx 1,
+        // while Stage 2 (fold) adds and overflows at idx 0 -> MUST report multiplication overflow!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [1.I64, $hi]
+            \\    mapped = List.map(xs, |x| x * 2)
+            \\    List.fold(mapped, $hi, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "multiplication",
+        },
+        // M1: keep_oks crashes at idx 1 while fold crashes at idx 0 -> MUST report keep_oks crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 1.I64
+            \\    xs = [$k, 2]
+            \\    oks = List.keep_oks(xs, |x| if x == 2 { crash "keep_oks_boom" } else { Ok(x) })
+            \\    List.fold(oks, 0.I64, |acc, x| if x == 1 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "keep_oks_boom",
+        },
+        // M1: keep_if |> map_with_index |> fold — cold_drain must thread the exact filtered index!
+        // Elements kept are [2 (idx=0), 4 (idx=1), 6 (idx=2)]; map_with_index crashes iff idx == 2!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 2.I64
+            \\    xs = [1.I64, $k, 3, 4, 5, 6]
+            \\    kept = List.keep_if(xs, |x| x % 2 == 0)
+            \\    indexed = List.map_with_index(kept, |x, i| if i == 2 { crash "mwi_idx2_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 2 { crash "fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "mwi_idx2_boom",
+        },
+        // M1: integer List.sum overflow after trapping map -> MUST report earlier map crash first!
+        .{
+            .source =
+            \\main = {
+            \\    var $hi = 9_000_000_000_000_000_000.I64
+            \\    xs = [$hi, $hi, 3]
+            \\    mapped = List.map(xs, |x| if x == 3 { crash "map_before_sum" } else { x })
+            \\    List.sum(mapped)
+            \\}
+            ,
+            .expected_substr = "map_before_sum",
+        },
+        // M1: short-circuit find_first after trapping keep_if MUST NOT skip later keep_if crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $k = 2.I64
+            \\    xs = [$k, 99]
+            \\    kept = List.keep_if(xs, |x| if x == 99 { crash "keep_before_find" } else { True })
+            \\    List.find_first(kept, |x| x == 2)
+            \\}
+            ,
+            .expected_substr = "keep_before_find",
+        },
+        // M2: join_map |> map |> fold — Drain loop A must finish current inner list before fold crashes!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    gs = [[$a, 2], [3, 4]]
+            \\    flat = List.join_map(gs, |g| g)
+            \\    mapped = List.map(flat, |x| if x == 2 { crash "jm_inner_drain_boom" } else { x })
+            \\    List.fold(mapped, 0.I64, |acc, x| if x == 1 { crash "jm_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "jm_inner_drain_boom",
+        },
+        // M2: join_map |> map_with_index |> fold — Drain loop A updates counter for Drain loop B across outer boundary!
+        // Flattened items: [10 (idx=0), 20 (idx=1)] then [30 (idx=2), 40 (idx=3)] -> crashes iff idx == 3!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 10.I64
+            \\    gs = [[$a, 20], [30, 40]]
+            \\    flat = List.join_map(gs, |g| g)
+            \\    indexed = List.map_with_index(flat, |x, i| if i == 3 { crash "jm_mwi_idx3_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 10 { crash "jm_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "jm_mwi_idx3_boom",
+        },
+        // M2: keep_if (may trap) |> take_first(1) |> fold — MUST NOT early-break and skip later keep_if crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2, 99]
+            \\    kept = List.keep_if(xs, |x| if x == 99 { crash "keep_before_take" } else { True })
+            \\    taken = List.take_first(kept, 1)
+            \\    List.fold(taken, 0.I64, |acc, x| acc + x)
+            \\}
+            ,
+            .expected_substr = "keep_before_take",
+        },
+        // M2: List.repeat root |> map_with_index |> fold — cold_drain over repeat root preserves earlier stage crash!
+        .{
+            .source =
+            \\main = {
+            \\    var $v = 7.I64
+            \\    rep = List.repeat($v, 4)
+            \\    indexed = List.map_with_index(rep, |x, i| if i == 2 { crash "repeat_mwi_boom" } else { x })
+            \\    List.fold(indexed, 0.I64, |acc, x| if x == 7 { crash "repeat_fold_boom" } else { acc + x })
+            \\}
+            ,
+            .expected_substr = "repeat_mwi_boom",
+        },
+        // M3: map (trapping) |> Str.join_with(crashing_sep) — map must crash before non-local separator!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_before_join_sep" } else { "ok" })
+            \\    Str.join_with(mapped, if $a == 1 { crash "join_sep_boom" } else { "," })
+            \\}
+            ,
+            .expected_substr = "map_before_join_sep",
+        },
+        // M3: keep_if (idx 1 traps) |> map (idx 0 traps) |> Str.join_with — keep_if idx 1 must crash before map idx 0!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_map_join" } else { True })
+            \\    mapped = List.map(kept, |x| if x == 1 { crash "map_before_join" } else { "x" })
+            \\    Str.join_with(mapped, ",")
+            \\}
+            ,
+            .expected_substr = "keep_before_map_join",
+        },
+        // M4: keep_if (idx 1 traps) |> map_try (idx 0 returns Err) — keep_if must crash before early Err!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_map_try" } else { True })
+            \\    List.map_try(kept, |x| if x == 1 { Err(Bad) } else { Ok(x) })
+            \\}
+            ,
+            .expected_substr = "keep_before_map_try",
+        },
+        // M4: keep_if (idx 1 traps) |> fold_try (idx 0 returns Err) — keep_if must crash before early Err!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    kept = List.keep_if(xs, |x| if x == 2 { crash "keep_before_fold_try" } else { True })
+            \\    List.fold_try(kept, 0.I64, |acc, x| if x == 1 { Err(Bad) } else { Ok(acc + x) })
+            \\}
+            ,
+            .expected_substr = "keep_before_fold_try",
+        },
+        // M4: map (trapping) |> fold_try(crashing_init) — map must crash before non-local init!
+        .{
+            .source =
+            \\main = {
+            \\    var $a = 1.I64
+            \\    xs = [$a, 2]
+            \\    mapped = List.map(xs, |x| if x == 2 { crash "map_before_fold_try_init" } else { x })
+            \\    List.fold_try(mapped, if $a == 1 { crash "fold_try_init_boom" } else { 0.I64 }, |acc, x| Ok(acc + x))
+            \\}
+            ,
+            .expected_substr = "map_before_fold_try_init",
+        },
+    };
+
+    const expectCrashMsg = struct {
+        fn check(
+            alloc: Allocator,
+            comptime backend_kind: InspectedRun.Backend,
+            lowered: *const LoweredProgram,
+            expected_substr: []const u8,
+        ) (Error || error{TestUnexpectedResult})!void {
+            const program: InspectedRun.Program = .{
+                .store = &lowered.view.store,
+                .layouts = &lowered.view.layouts,
+                .erased_capture_prefix = 0,
+                .main_proc = lowered.mainProc(),
+                .static_data = lowered.view.static_data,
+                .static_data_value_count = lowered.view.static_data_value_count,
+            };
+            var res = try InspectedRun.run(alloc, backend_kind, program, if (backend_kind == .interpreter) .reject else {});
+            defer res.deinit(alloc);
+            switch (res.outcome) {
+                .crashed => |msg| {
+                    if (std.mem.find(u8, msg, expected_substr) == null) {
+                        std.debug.print("expected crash containing '{s}', got '{s}'\n", .{ expected_substr, msg });
+                        return error.TestUnexpectedResult;
+                    }
+                },
+                .returned => return error.TestUnexpectedResult,
+            }
+        }
+    }.check;
+
+    for (cases) |c| {
+        var compiled = try compileInspectedProgram(allocator, io, .module, c.source, &.{});
+        defer compiled.deinit(allocator);
+        try expectCrashMsg(allocator, .interpreter, &compiled.lowered, c.expected_substr);
+        if (backend.host_lir_codegen_available) {
+            try expectCrashMsg(allocator, .dev, &compiled.lowered, c.expected_substr);
+        }
+        try expectCrashMsg(allocator, .wasm, &compiled.wasm_lowered.?, c.expected_substr);
+        if (builtin.target.os.tag != .freestanding) {
+            try expectCrashMsg(allocator, .llvm, &compiled.lowered, c.expected_substr);
+        }
+    }
 }

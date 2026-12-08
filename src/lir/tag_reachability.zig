@@ -283,6 +283,8 @@ const Pass = struct {
             .join,
             .jump,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => return false,
         }
     }

@@ -1,0 +1,4 @@
+!lean-toolchain
+.lake/
+lake-manifest.json
+out/

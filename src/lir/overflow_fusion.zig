@@ -29,13 +29,26 @@ pub fn findResultConsumer(store: *const LirStore, predicate_stmt: LIR.CFStmtId) 
     const predicate_cf_stmt = store.getCFStmtImmediate(predicate_stmt);
     if (std.meta.activeTag(predicate_cf_stmt.*) != .assign_low_level) return null;
     const predicate = predicate_cf_stmt.assign_low_level;
+    return findResultConsumerInSwitch(store, predicate_stmt, predicate.next);
+}
+
+/// Same as `findResultConsumer`, but inspects `switch_stmt` explicitly so callers
+/// may step across a single intermediate `join` whose `remainder` is the Bool switch.
+pub fn findResultConsumerInSwitch(
+    store: *const LirStore,
+    predicate_stmt: LIR.CFStmtId,
+    switch_stmt: LIR.CFStmtId,
+) ?Match {
+    const predicate_cf_stmt = store.getCFStmtImmediate(predicate_stmt);
+    if (std.meta.activeTag(predicate_cf_stmt.*) != .assign_low_level) return null;
+    const predicate = predicate_cf_stmt.assign_low_level;
     const predicate_entry = CheckedArithmetic.classify(predicate.op) orelse return null;
     if (predicate_entry.mode != .overflows) return null;
 
     const predicate_args = store.getLocalSpan(predicate.args);
     if (GuardedList.borrowLen(predicate_args) != 2) return null;
 
-    const next_cf_stmt = store.getCFStmtImmediate(predicate.next);
+    const next_cf_stmt = store.getCFStmtImmediate(switch_stmt);
     if (std.meta.activeTag(next_cf_stmt.*) != .switch_stmt) return null;
     const bool_switch = next_cf_stmt.switch_stmt;
     if (bool_switch.cond != predicate.target) return null;

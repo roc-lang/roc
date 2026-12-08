@@ -801,6 +801,8 @@ fn countDebugEffectStmts(lowered: *const lir.CheckedPipeline.LoweredProgram) Deb
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -1439,6 +1441,7 @@ fn collectAssignCallProcs(
             .decref => |stmt| try work.append(allocator, stmt.next),
             .decref_if_initialized => |stmt| try work.append(allocator, stmt.next),
             .free => |stmt| try work.append(allocator, stmt.next),
+            inline .arena_enter, .arena_exit => |stmt| try work.append(allocator, stmt.next),
             .switch_stmt => |stmt| {
                 if (stmt.continuation) |continuation| try work.append(allocator, continuation);
                 try work.append(allocator, stmt.default_branch);
@@ -1500,6 +1503,7 @@ const ProcShape = struct {
     box_box_count: usize = 0,
     box_unbox_count: usize = 0,
     box_prepare_update_count: usize = 0,
+    box_prepare_overwrite_count: usize = 0,
     ptr_cast_count: usize = 0,
     ptr_load_count: usize = 0,
     ptr_store_count: usize = 0,
@@ -5055,6 +5059,8 @@ test "LIR statements and procs carry resolved source locations" {
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             => false,
 
             .init_uninitialized,
@@ -5690,6 +5696,7 @@ fn collectLirResultProcShape(
                 if (stmt.op == .box_box) shape.box_box_count += 1;
                 if (stmt.op == .box_unbox or stmt.op == .box_unbox_borrowed) shape.box_unbox_count += 1;
                 if (stmt.op == .box_prepare_update) shape.box_prepare_update_count += 1;
+                if (stmt.op == .box_prepare_overwrite) shape.box_prepare_overwrite_count += 1;
                 if (stmt.op == .ptr_cast) shape.ptr_cast_count += 1;
                 if (stmt.op == .ptr_load) shape.ptr_load_count += 1;
                 if (stmt.op == .ptr_store) shape.ptr_store_count += 1;
@@ -5727,6 +5734,7 @@ fn collectLirResultProcShape(
                 shape.decref_if_initialized_count += 1;
                 try work.append(allocator, stmt.next);
             },
+            inline .arena_enter, .arena_exit => |stmt| try work.append(allocator, stmt.next),
             .free => |stmt| {
                 shape.free_count += 1;
                 try work.append(allocator, stmt.next);
@@ -7555,11 +7563,12 @@ test "destination baseline: boxed record update reboxes a list and string payloa
 
     try std.testing.expectEqual(@as(usize, 1), shape.box_unbox_count);
     try std.testing.expectEqual(@as(usize, 1), shape.box_box_count);
+    try std.testing.expectEqual(@as(usize, 0), shape.box_prepare_overwrite_count);
     try std.testing.expect(shape.struct_assign_count >= 2);
     try std.testing.expect(shape.tag_assign_count >= 2);
 }
 
-test "destination phase 3: direct boxed update wrapper keeps aggregate ownership explicit" {
+test "destination phase 3: direct boxed update wrapper reuses box via overwrite when no uniqueness-checked op intervenes" {
     const allocator = std.testing.allocator;
     var lowered_source = try lowerModule(allocator,
         \\Model : {
@@ -7584,17 +7593,18 @@ test "destination phase 3: direct boxed update wrapper keeps aggregate ownership
     const root_shape = try collectProcShape(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
 
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_unbox_count"));
-    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_update_count"));
-    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_cast_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_overwrite_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_cast_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_load_count"));
-    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_store_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "ptr_store_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "store_struct_count"));
-    try std.testing.expectEqual(@as(usize, 0), root_shape.ptr_store_count);
+    try std.testing.expectEqual(@as(usize, 1), root_shape.ptr_store_count);
     try std.testing.expectEqual(@as(usize, 0), try reachableReturnSlotProcCount(allocator, &lowered_source.lowered));
 }
 
-test "destination phase 3: effectful boxed update wrapper keeps aggregate ownership explicit" {
+test "destination phase 3: effectful boxed update wrapper reuses box via overwrite when no uniqueness-checked op intervenes" {
     const allocator = std.testing.allocator;
     var lowered_source = try lowerModule(allocator,
         \\Model : {
@@ -7614,8 +7624,9 @@ test "destination phase 3: effectful boxed update wrapper keeps aggregate owners
     defer lowered_source.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_unbox_count"));
-    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
+    try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_box_count"));
     try std.testing.expectEqual(@as(usize, 0), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_update_count"));
+    try std.testing.expectEqual(@as(usize, 1), try reachableProcShapeFieldTotal(allocator, &lowered_source.lowered, "box_prepare_overwrite_count"));
 }
 
 test "destination baseline: boxed lambda is packed then boxed" {
@@ -11828,7 +11839,7 @@ fn recordFieldReadCounts(
                 seen_call = true;
                 cursor = stmt.next;
             },
-            inline .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
+            inline .assign_literal, .init_uninitialized, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |stmt| {
                 cursor = stmt.next;
             },
             .expect_err,
@@ -11948,7 +11959,7 @@ fn fieldReadRetainCount(
                     }
                     try stack.append(allocator, stmt.next);
                 },
-                inline .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .decref, .decref_if_initialized, .free => |stmt| {
+                inline .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |stmt| {
                     try stack.append(allocator, stmt.next);
                 },
                 .switch_stmt => |stmt| {
@@ -12995,7 +13006,7 @@ fn listSetCounts(store: *const lir.LirStore, proc_id: LIR.LirProcSpecId) ListSet
                     top += 1;
                 }
             },
-            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free => |stmt| {
+            inline .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit => |stmt| {
                 if (top < cursor_stack.len) {
                     cursor_stack[top] = stmt.next;
                     top += 1;
@@ -15097,7 +15108,7 @@ test "provenance: ARC RC statements state their subject, reason, and deciding lo
                     try std.testing.expect(store.stmtLoc(stmt_id).hasLocation());
                     decrefs += 1;
                 },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => try std.testing.expect(!kind.isArcInserted()),
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .dyn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => try std.testing.expect(!kind.isArcInserted()),
             }
         }
     }

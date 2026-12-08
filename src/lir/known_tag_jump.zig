@@ -554,6 +554,8 @@ const ExitProbe = struct {
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,

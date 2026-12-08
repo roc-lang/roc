@@ -453,7 +453,9 @@ pub const Constants = struct {
     /// sealed store keeps only the descriptors and pool entries its classes
     /// reach.
     /// 213: whole-file literal nodes name their file dependency.
-    pub const CACHE_VERSION = 213;
+    /// 214: `ModuleEnv` records explicit `Builtin.List` combinator identities for fusion.
+    /// 215: widen `BuiltinListOp` metadata to cover Try-filtering, indexed, slicing, flattening, Str.join_with, and effectful combinators.
+    pub const CACHE_VERSION = 215;
 };
 
 /// Configuration for the Roc cache system.

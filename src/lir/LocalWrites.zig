@@ -92,6 +92,8 @@ pub fn reusesStorage(stmt: LIR.CFStmt) bool {
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .jump,
         .runtime_error,
         .comptime_exhaustiveness_failed,

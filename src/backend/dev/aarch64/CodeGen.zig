@@ -500,13 +500,13 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // Images shorter than the reach keep their direct BLs: a linker can
         // thunk those at the blob's end, which every site reaches.
 
-        pub const BranchSiteKind = enum(u8) { jump, cond_jump, call, extern_call };
+        pub const BranchSiteKind = enum(u8) { jump, cond_jump, call, extern_call, extern_tail_call };
 
         pub const BranchSite = struct {
             loc: usize,
             kind: BranchSiteKind,
             cond: Emit.Condition = .eq,
-            /// Index of the site's `linked_function` relocation (`extern_call`).
+            /// Index of the site's `linked_function` relocation (`extern_call` / `extern_tail_call`).
             reloc_index: u32 = 0,
             veneer: ?usize = null,
             target: ?usize = null,
@@ -519,13 +519,13 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             fn directWordLoc(self: BranchSite) usize {
                 return switch (self.kind) {
                     .cond_jump => self.loc + 4,
-                    .jump, .call, .extern_call => self.loc,
+                    .jump, .call, .extern_call, .extern_tail_call => self.loc,
                 };
             }
 
             fn veneerBytes(self: BranchSite) usize {
                 return switch (self.kind) {
-                    .extern_call => extern_stub_bytes,
+                    .extern_call, .extern_tail_call => extern_stub_bytes,
                     .jump, .cond_jump, .call => pcrel_veneer_bytes,
                 };
             }
@@ -737,6 +737,25 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
         }
 
+        /// Register a `BL` or `B` placeholder site emitted externally (e.g. by
+        /// `src/backend/native/EmitPipeline.zig`) so `patchCall` and `patchJump`
+        /// can patch or veneer it through the standard branch-site table.
+        pub fn registerExternalBranchSite(self: *Self, loc: usize, kind: enum { call, jump }) Allocator.Error!void {
+            try self.registerBranchSite(.{
+                .loc = loc,
+                .kind = switch (kind) {
+                    .call => .call,
+                    .jump => .jump,
+                },
+            });
+        }
+
+        /// Register an external-symbol `BL` placeholder emitted outside `CodeGen`
+        /// (e.g. by `src/backend/native/EmitPipeline.zig`) with its relocation index.
+        pub fn registerExternalExternCallSite(self: *Self, loc: usize, reloc_index: u32) Allocator.Error!void {
+            try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
+        }
+
         /// Emit a BL whose target is not known yet (returns the patch location
         /// for `patchCall`).
         pub fn emitCallPlaceholder(self: *Self) Allocator.Error!usize {
@@ -754,6 +773,15 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             const reloc_index: u32 = @intCast(self.relocations.items.len);
             try self.relocations.append(self.allocator, .{ .linked_function = .{ .offset = @intCast(loc), .symbol = symbol, .kind = .aarch64_call26 } });
             try self.registerBranchSite(.{ .loc = loc, .kind = .extern_call, .reloc_index = reloc_index });
+        }
+
+        /// Emit a zero-frame tail-call `B` to an external symbol (Z3 #290).
+        pub fn emitExternTailCall(self: *Self, symbol: SymbolTable.Id) Allocator.Error!void {
+            const loc = self.currentOffset();
+            try self.emit.b(0);
+            const reloc_index: u32 = @intCast(self.relocations.items.len);
+            try self.relocations.append(self.allocator, .{ .linked_function = .{ .offset = @intCast(loc), .symbol = symbol, .kind = .aarch64_call26 } });
+            try self.registerBranchSite(.{ .loc = loc, .kind = .extern_tail_call, .reloc_index = reloc_index });
         }
 
         /// Call a target whose code offset is already known: a direct BL when
@@ -833,7 +861,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                         }
                     }
                 },
-                .extern_call => unreachable, // only patchJump and patchCall reach here, and they require jump or call sites; extern calls resolve through emitExternStub
+                .extern_call, .extern_tail_call => unreachable, // only patchJump and patchCall reach here, and they require jump or call sites; extern calls resolve through emitExternStub
             }
             try self.markBranchSiteResolved(index, target_loc);
         }
@@ -869,7 +897,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// relocation retires and its BL branches to the stub instead.
         fn emitExternStub(self: *Self, index: u32) Allocator.Error!void {
             const site = self.branch_sites.items[index];
-            std.debug.assert(site.kind == .extern_call and site.veneer == null);
+            std.debug.assert((site.kind == .extern_call or site.kind == .extern_tail_call) and site.veneer == null);
             const symbol = self.relocations.items[site.reloc_index].linked_function.symbol;
             const stub = self.currentOffset();
             try self.emit.adrp(.IP0);
@@ -885,12 +913,14 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = @intCast(stub), .symbol = symbol, .kind = .page21 } });
             try self.relocations.append(self.allocator, .{ .linked_data = .{ .offset = @intCast(stub + 4), .symbol = symbol, .kind = .pageoff12 } });
             try self.attachVeneer(index, stub);
-            self.writeInst(site.loc, encodeBl(@divExact(branchByteOffset(site.loc, stub), 4)));
+            const words = @divExact(branchByteOffset(site.loc, stub), 4);
+            self.writeInst(site.loc, if (site.kind == .extern_tail_call) encodeB(words) else encodeBl(words));
             try self.markBranchSiteResolved(index, stub);
         }
 
         fn placeVeneer(self: *Self, index: u32) Allocator.Error!void {
-            if (self.branch_sites.items[index].kind == .extern_call) return self.emitExternStub(index);
+            const k = self.branch_sites.items[index].kind;
+            if (k == .extern_call or k == .extern_tail_call) return self.emitExternStub(index);
             const veneer = self.currentOffset();
             try self.emitVeneerPlaceholder();
             try self.attachVeneer(index, veneer);
@@ -970,7 +1000,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         pub fn finishImage(self: *Self) Allocator.Error!void {
             if (builtin.mode == .debug) {
                 for (self.branch_sites.items) |site| {
-                    if (site.kind != .extern_call and site.target == null) {
+                    if (site.kind != .extern_call and site.kind != .extern_tail_call and site.target == null) {
                         invariant("AArch64 branch site at 0x{x} was never patched", .{site.loc});
                     }
                 }
@@ -978,14 +1008,14 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             if (self.currentOffset() < self.branch_reach_limit) return;
             var island_bytes: usize = 0;
             for (self.branch_sites.items) |site| {
-                if (site.kind == .extern_call and site.needsVeneer()) island_bytes += extern_stub_bytes;
+                if ((site.kind == .extern_call or site.kind == .extern_tail_call) and site.needsVeneer()) island_bytes += extern_stub_bytes;
             }
             if (island_bytes == 0) return;
             try self.emit.b(@intCast(4 + island_bytes));
             var index: u32 = 0;
             while (index < self.branch_sites.items.len) : (index += 1) {
                 const site = self.branch_sites.items[index];
-                if (site.kind == .extern_call and site.needsVeneer()) try self.emitExternStub(index);
+                if ((site.kind == .extern_call or site.kind == .extern_tail_call) and site.needsVeneer()) try self.emitExternStub(index);
             }
         }
 
@@ -1065,7 +1095,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                         const word_loc = site.directWordLoc();
                         const words = @divExact(branchByteOffset(word_loc, veneer), 4);
                         const kind: BranchSiteKind = switch (site.kind) {
-                            .cond_jump => .jump,
+                            .cond_jump, .extern_tail_call => .jump,
                             .extern_call => .call,
                             .jump, .call => site.kind,
                         };
@@ -1074,6 +1104,88 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
                     if (veneer_moved != target_moved) self.writePcRelSequence(veneer, target_loc, .IP0, .IP1);
                 } else if (loc_moved != target_moved) {
                     invariant("AArch64 resolved branch at 0x{x} straddles the shifted body [0x{x}, 0x{x})", .{ site.loc, body_start, body_end });
+                }
+            }
+        }
+
+        /// Remap recorded branch sites, branch-site log entries, and extern-stub
+        /// call offsets after post-emission NOP compaction shrinks `[body_start, body_end)`
+        /// according to the monotone word map `old_to_new_word[0..word_count + 1]`.
+        pub fn remapCompactedBody(
+            self: *Self,
+            body_start: usize,
+            body_end: usize,
+            old_to_new_word: []const u32,
+        ) Allocator.Error!void {
+            const word_count = (body_end - body_start) / 4;
+            std.debug.assert(old_to_new_word.len == word_count + 1);
+
+            const remap = struct {
+                fn at(start: usize, map: []const u32, off: usize) usize {
+                    const w = (off - start) / 4;
+                    return start + @as(usize, map[w]) * 4;
+                }
+            }.at;
+
+            for (self.extern_stubs.items[self.firstExternStubAtOrAfter(body_start)..]) |*stub| {
+                if (stub.call >= body_start and stub.call < body_end) {
+                    stub.call = remap(body_start, old_to_new_word, stub.call);
+                }
+            }
+
+            const log = self.branch_site_log.items;
+            var low: usize = 0;
+            var high: usize = log.len;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                if (log[mid].emitted < body_start) low = mid + 1 else high = mid;
+            }
+            const visited = &self.branch_shift_sites;
+            visited.clearRetainingCapacity();
+            const new_body_len = @as(usize, old_to_new_word[(body_end - body_start) / 4]) * 4;
+            const body_shrink = (body_end - body_start) - new_body_len;
+            for (log[low..]) |*entry| {
+                if (entry.emitted >= body_start and entry.emitted <= body_end) {
+                    entry.emitted = remap(body_start, old_to_new_word, entry.emitted);
+                } else if (entry.emitted > body_end) {
+                    entry.emitted -= body_shrink;
+                }
+                try visited.append(self.allocator, entry.index);
+            }
+            std.mem.sort(u32, visited.items, {}, std.sort.asc(u32));
+            var distinct: usize = 0;
+            for (visited.items) |index| {
+                if (distinct > 0 and visited.items[distinct - 1] == index) continue;
+                visited.items[distinct] = index;
+                distinct += 1;
+            }
+            visited.shrinkRetainingCapacity(distinct);
+
+            const items = self.branch_sites.items;
+            for (visited.items) |index| {
+                const site = items[index];
+                if (site.loc >= body_start and site.loc < body_end) {
+                    _ = self.branch_site_index.remove(instructionWord(site.loc).?);
+                }
+            }
+            for (visited.items) |index| {
+                const site = &items[index];
+                if (site.loc >= body_start and site.loc < body_end) {
+                    const w = (site.loc - body_start) / 4;
+                    const kept = old_to_new_word[w] != old_to_new_word[w + 1];
+                    if (kept) {
+                        site.loc = body_start + @as(usize, old_to_new_word[w]) * 4;
+                        try self.branch_site_index.put(self.allocator, try recordedInstructionWord(site.loc), index);
+                        if (site.target) |t| {
+                            if (t >= body_start and t <= body_end) {
+                                site.target = remap(body_start, old_to_new_word, t);
+                            }
+                        }
+                    } else {
+                        // Dead branch was compacted away; retire its tracking record.
+                        site.loc = std.math.maxInt(usize);
+                        site.target = null;
+                    }
                 }
             }
         }
@@ -1129,7 +1241,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return switch (kind) {
                 .jump => encodeB(offset_words),
                 .call => encodeBl(offset_words),
-                .cond_jump, .extern_call => unreachable, // callers pass only jump or call kinds, mapping cond_jump and extern_call to those first
+                .cond_jump, .extern_call, .extern_tail_call => unreachable, // callers pass only jump or call kinds, mapping cond_jump and extern_call to those first
             };
         }
 

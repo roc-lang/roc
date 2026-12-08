@@ -14,7 +14,9 @@ const layout = @import("layout");
 const roc_target = @import("roc_target");
 const Emitter = @import("LirCodeGen.zig");
 const Excerpt = @import("CodeExcerpt.zig");
+const NativeRegAlloc = @import("../native/RegAlloc.zig");
 const StackPlan = lir.StackPlan;
+const GuardedList = lir.LirStore.GuardedList;
 const tasks = base.post_check_task_executor;
 const Allocator = std.mem.Allocator;
 const ProcId = lir.LIR.LirProcSpecId;
@@ -25,6 +27,7 @@ pub const Metrics = struct {
     tasks_committed: u64 = 0,
     procedures_emitted: u64 = 0,
     procedures_reused: u64 = 0,
+    mach_ir_procedures: u64 = 0,
     helpers_emitted: u64 = 0,
     helpers_reused: u64 = 0,
     code_bytes_emitted: u64 = 0,
@@ -129,6 +132,7 @@ pub const Procedure = struct {
     identity: lir.ProcIdentity,
     revision: u64,
     fragment: Excerpt.Fragment,
+    clobbers: ?NativeRegAlloc.ClobberMasks = null,
 };
 
 /// An owned explicit LIR reference-count helper fragment.
@@ -202,6 +206,9 @@ fn Shared(comptime CG: type) type {
         source: *const CG,
         data: *const Excerpt.PreparedData,
         timing: ?*Timing,
+        /// Read-only bottom-up IPRA clobber snapshot from completed waves,
+        /// indexed by `@backingInt(ProcId)`. Updated strictly between waves.
+        ipra_clobbers: []const ?NativeRegAlloc.ClobberMasks = &.{},
         /// One slot per executor lane, written only by its lane: the lane's
         /// generator, built on its first job and reset before each later one
         /// (`resetFragmentLane`), so a lane keeps its generator's capacity
@@ -214,6 +221,7 @@ fn Shared(comptime CG: type) type {
             const slot = &self.lanes[worker.id];
             if (slot.cg) |*cg| {
                 cg.resetFragmentLane();
+                cg.external_ipra_clobbers = self.ipra_clobbers;
                 return cg;
             }
             const source = self.source;
@@ -228,6 +236,8 @@ fn Shared(comptime CG: type) type {
             errdefer cg.deinit();
             cg.borrowStackPlanIndexes(try laneStackPlanIndexes(worker));
             cg.generation_mode = source.generation_mode;
+            cg.optimize_native = source.optimize_native;
+            cg.external_ipra_clobbers = self.ipra_clobbers;
             cg.enable_default_platform_runtime = source.enable_default_platform_runtime;
             cg.relocatable_expect_sites = source.relocatable_expect_sites;
             cg.borrowStaticDataSymbolsFrom(source);
@@ -251,6 +261,7 @@ fn Job(comptime CG: type) type {
         proc: ?ProcId = null,
         helper: u64 = 0,
         fragment: ?Excerpt.Fragment = null,
+        clobbers: ?NativeRegAlloc.ClobberMasks = null,
         reused: bool = false,
 
         fn compile(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker) Excerpt.ExtractError!void {
@@ -261,6 +272,7 @@ fn Job(comptime CG: type) type {
                 try Excerpt.compileProcFragmentPrepared(CG, worker.allocator, cg, id, source.store.getProcSpecs(), source.layout_store, shared.data)
             else
                 try Excerpt.compileRcHelperFragmentPrepared(CG, worker.allocator, cg, self.helper, source.store.getProcSpecs(), source.layout_store, shared.data);
+            self.clobbers = cg.last_compiled_clobbers;
         }
 
         /// `compile`, attributing its time to setup, emission, and
@@ -272,6 +284,7 @@ fn Job(comptime CG: type) type {
             lane.setup_ns +|= timing.since(started);
             started = timing.now();
             if (self.proc) |id| try cg.emitProcFragment(id) else try cg.emitRcHelperFragment(self.helper);
+            self.clobbers = cg.last_compiled_clobbers;
             lane.emit_ns +|= timing.since(started);
             started = timing.now();
             self.fragment = try Excerpt.captureFragmentPrepared(CG, worker.allocator, cg, source.store.getProcSpecs(), source.layout_store, shared.data);
@@ -352,7 +365,8 @@ fn Committer(comptime CG: type) type {
             if (job.proc) |id| {
                 Excerpt.appendPrepared(CG, allocator, self.destination, &fragment.set, self.identities, self.helper_keys) catch |err| return invariant(err);
                 const spec = self.destination.store.getProcSpecs()[@backingInt(id)];
-                try self.retained.procedures.append(allocator, .{ .id = id, .identity = spec.identity, .revision = spec.native_code_revision, .fragment = fragment.* });
+                try self.retained.procedures.append(allocator, .{ .id = id, .identity = spec.identity, .revision = spec.native_code_revision, .fragment = fragment.*, .clobbers = job.clobbers });
+                if (job.clobbers != null) self.metrics.mach_ir_procedures +|= 1;
                 account(self.metrics, fragment, job.reused, false);
             } else {
                 const name = try Emitter.compiledRcHelperSymbolName(allocator, self.destination.layout_store, job.helper);
@@ -488,7 +502,11 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
         for (lanes) |*lane| if (lane.cg) |*cg| cg.deinit();
         allocator.free(lanes);
     }
-    const shared: Shared(CG) = .{ .source = destination, .data = &data, .timing = timing, .lanes = lanes };
+    const ipra_clobbers = try allocator.alloc(?NativeRegAlloc.ClobberMasks, if (destination.optimize_native) specs.len else 0);
+    defer allocator.free(ipra_clobbers);
+    @memset(ipra_clobbers, null);
+
+    var shared: Shared(CG) = .{ .source = destination, .data = &data, .timing = timing, .ipra_clobbers = ipra_clobbers, .lanes = lanes };
     var committer: Committer(CG) = .{
         .allocator = allocator,
         .destination = destination,
@@ -519,11 +537,40 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
                     metrics.rejected_revision +|= 1;
                 } else if (reusable(options.reuse_same_program.?.contract, contract, cached.fragment.context_dependencies, &metrics)) {
                     job.fragment = try cached.fragment.clone(allocator);
+                    job.clobbers = cached.clobbers;
                     job.reused = true;
                 }
             }
         }
-        try runBatch(CG, allocator, &shared, jobs.items, &committer, options.executor, &sequential_lane);
+        if (destination.optimize_native and jobs.items.len > 1) {
+            var waves = try computeBottomUpWaves(CG, allocator, destination.store, jobs.items);
+            defer waves.deinit(allocator);
+            const ordered_jobs = try allocator.alloc(Job(CG), jobs.items.len);
+            defer {
+                for (ordered_jobs) |*job| if (job.fragment) |*fragment| fragment.deinit();
+                allocator.free(ordered_jobs);
+            }
+            for (waves.order, 0..) |orig_idx, pos| {
+                ordered_jobs[pos] = jobs.items[orig_idx];
+                jobs.items[orig_idx].fragment = null;
+            }
+            for (0..waves.wave_starts.len - 1) |w| {
+                const start = waves.wave_starts[w];
+                const end = waves.wave_starts[w + 1];
+                const wave_slice = ordered_jobs[start..end];
+                shared.ipra_clobbers = ipra_clobbers;
+                try runBatch(CG, allocator, &shared, wave_slice, &committer, options.executor, &sequential_lane);
+                // Publish completed wave's exact GPR/FPR clobber masks strictly between
+                // wave barriers so subsequent waves observe deterministic bottom-up IPRA.
+                for (wave_slice) |job| {
+                    if (job.proc) |pid| {
+                        ipra_clobbers[@backingInt(pid)] = job.clobbers;
+                    }
+                }
+            }
+        } else {
+            try runBatch(CG, allocator, &shared, jobs.items, &committer, options.executor, &sequential_lane);
+        }
     }
     // Each helper run takes only keys already queued when it starts, and
     // commits in queue order, so every helper's requirements land in the queue
@@ -554,6 +601,216 @@ pub fn run(comptime CG: type, allocator: Allocator, destination: *CG, demand: []
     destination.resolveAssembledSymbolicRefs() catch |err| return invariant(err);
     if (timing) |active| active.resolve_ns +|= active.since(step_started);
     return retained;
+}
+
+const BottomUpWaves = struct {
+    order: []u32,
+    wave_starts: []usize,
+
+    fn deinit(self: *BottomUpWaves, allocator: Allocator) void {
+        allocator.free(self.order);
+        allocator.free(self.wave_starts);
+    }
+};
+
+/// Partition demanded procedures into deterministic bottom-up call-graph waves
+/// (Kahn topological peeling): wave 0 holds leaf procedures with zero internal
+/// callees in `jobs`, wave `k` holds procedures whose non-cycle callees finished
+/// in waves `< k`, and any mutual-recursion cycle members run in a final wave in
+/// original `jobs` order.
+fn computeBottomUpWaves(
+    comptime CG: type,
+    allocator: Allocator,
+    store: *const lir.LirStore,
+    jobs: []const Job(CG),
+) Allocator.Error!BottomUpWaves {
+    const n_jobs = jobs.len;
+    const specs = store.getProcSpecs();
+    const no_job: u32 = std.math.maxInt(u32);
+
+    const job_of_proc = try allocator.alloc(u32, specs.len);
+    defer allocator.free(job_of_proc);
+    @memset(job_of_proc, no_job);
+    for (jobs, 0..) |job, ji| {
+        if (job.proc) |pid| {
+            job_of_proc[@backingInt(pid)] = @intCast(ji);
+        }
+    }
+
+    // Build reverse call edges (`callee -> callers`) and out-degree (`uncompiled callees`).
+    const out_deg = try allocator.alloc(u32, n_jobs);
+    defer allocator.free(out_deg);
+    @memset(out_deg, 0);
+
+    const Edge = struct { callee: u32, caller: u32 };
+    var raw_edges: std.ArrayList(Edge) = .empty;
+    defer raw_edges.deinit(allocator);
+
+    const stmt_stamp = try allocator.alloc(u32, store.cfStmtCount());
+    defer allocator.free(stmt_stamp);
+    @memset(stmt_stamp, 0);
+    const callee_stamp = try allocator.alloc(u32, n_jobs);
+    defer allocator.free(callee_stamp);
+    @memset(callee_stamp, 0);
+
+    var stmt_stack: std.ArrayList(lir.LIR.CFStmtId) = .empty;
+    defer stmt_stack.deinit(allocator);
+
+    for (jobs, 0..) |job, ji| {
+        const pid = job.proc orelse continue;
+        const spec = specs[@backingInt(pid)];
+        const body = spec.body.get() orelse continue;
+        const stamp: u32 = @intCast(ji + 1);
+        stmt_stack.clearRetainingCapacity();
+        try stmt_stack.append(allocator, body);
+
+        while (stmt_stack.pop()) |sid| {
+            const sk = @backingInt(sid);
+            if (sk >= stmt_stamp.len or stmt_stamp[sk] == stamp) continue;
+            stmt_stamp[sk] = stamp;
+            switch (store.getCFStmt(sid)) {
+                .assign_call => |c| {
+                    const callee_proc = @backingInt(c.proc);
+                    if (callee_proc < job_of_proc.len) {
+                        const cj = job_of_proc[callee_proc];
+                        if (cj != no_job and cj != ji and callee_stamp[cj] != stamp) {
+                            callee_stamp[cj] = stamp;
+                            out_deg[ji] += 1;
+                            try raw_edges.append(allocator, .{ .callee = cj, .caller = @intCast(ji) });
+                        }
+                    }
+                    try stmt_stack.append(allocator, c.next);
+                },
+                .init_uninitialized => |s| try stmt_stack.append(allocator, s.next),
+                .assign_literal => |s| try stmt_stack.append(allocator, s.next),
+                .assign_low_level => |s| try stmt_stack.append(allocator, s.next),
+                .assign_ref => |s| try stmt_stack.append(allocator, s.next),
+                .assign_list => |s| try stmt_stack.append(allocator, s.next),
+                .assign_struct => |s| try stmt_stack.append(allocator, s.next),
+                .assign_tag => |s| try stmt_stack.append(allocator, s.next),
+                .store_struct => |s| try stmt_stack.append(allocator, s.next),
+                .store_tag => |s| try stmt_stack.append(allocator, s.next),
+                .set_local => |s| try stmt_stack.append(allocator, s.next),
+                .incref => |s| try stmt_stack.append(allocator, s.next),
+                .decref => |s| try stmt_stack.append(allocator, s.next),
+                .decref_if_initialized => |s| try stmt_stack.append(allocator, s.next),
+                .free => |s| try stmt_stack.append(allocator, s.next),
+                inline .arena_enter, .arena_exit => |s| try stmt_stack.append(allocator, s.next),
+                .debug => |s| try stmt_stack.append(allocator, s.next),
+                .expect => |s| try stmt_stack.append(allocator, s.next),
+                .assign_call_erased => |s| try stmt_stack.append(allocator, s.next),
+                .assign_packed_erased_fn => |s| try stmt_stack.append(allocator, s.next),
+                .dyn => |s| try stmt_stack.append(allocator, s.next),
+                .join => |s| {
+                    try stmt_stack.append(allocator, s.body);
+                    try stmt_stack.append(allocator, s.remainder);
+                },
+                .switch_stmt => |s| {
+                    const brs = store.getCFSwitchBranches(s.branches);
+                    for (0..GuardedList.borrowLen(brs)) |bi| {
+                        try stmt_stack.append(allocator, GuardedList.at(brs, bi).body);
+                    }
+                    try stmt_stack.append(allocator, s.default_branch);
+                },
+                .switch_initialized_payload => |s| {
+                    try stmt_stack.append(allocator, s.initialized_branch);
+                    try stmt_stack.append(allocator, s.uninitialized_branch);
+                },
+                .str_match => |s| {
+                    try stmt_stack.append(allocator, s.on_match);
+                    try stmt_stack.append(allocator, s.on_miss);
+                },
+                .str_match_set => |s| {
+                    const arms = store.getStrMatchArms(s.arms);
+                    for (0..arms.len) |ai| {
+                        try stmt_stack.append(allocator, GuardedList.at(arms, ai).on_match);
+                    }
+                    try stmt_stack.append(allocator, s.on_miss);
+                },
+                .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
+            }
+        }
+    }
+
+    // Build CSR reverse adjacency `callers_of[callee]`.
+    const caller_offs = try allocator.alloc(u32, n_jobs + 1);
+    defer allocator.free(caller_offs);
+    @memset(caller_offs, 0);
+    for (raw_edges.items) |e| caller_offs[e.callee + 1] += 1;
+    for (0..n_jobs) |i| caller_offs[i + 1] += caller_offs[i];
+    const caller_fill = try allocator.alloc(u32, n_jobs);
+    defer allocator.free(caller_fill);
+    @memcpy(caller_fill, caller_offs[0..n_jobs]);
+    const callers = try allocator.alloc(u32, raw_edges.items.len);
+    defer allocator.free(callers);
+    for (raw_edges.items) |e| {
+        callers[caller_fill[e.callee]] = e.caller;
+        caller_fill[e.callee] += 1;
+    }
+
+    // Kahn topological wave peeling in deterministic ascending job-index order.
+    const order = try allocator.alloc(u32, n_jobs);
+    errdefer allocator.free(order);
+    var wave_starts: std.ArrayList(usize) = .empty;
+    errdefer wave_starts.deinit(allocator);
+    try wave_starts.append(allocator, 0);
+
+    const placed = try allocator.alloc(bool, n_jobs);
+    defer allocator.free(placed);
+    @memset(placed, false);
+    const ready_next = try allocator.alloc(bool, n_jobs);
+    defer allocator.free(ready_next);
+    @memset(ready_next, false);
+
+    var cur_wave: std.ArrayList(u32) = .empty;
+    defer cur_wave.deinit(allocator);
+    for (0..n_jobs) |ji| {
+        if (out_deg[ji] == 0) try cur_wave.append(allocator, @intCast(ji));
+    }
+
+    var cursor: usize = 0;
+    while (cur_wave.items.len > 0) {
+        @memset(ready_next, false);
+        var any_next = false;
+        for (cur_wave.items) |cj| {
+            placed[cj] = true;
+            order[cursor] = cj;
+            cursor += 1;
+            for (callers[caller_offs[cj]..caller_offs[cj + 1]]) |caller| {
+                if (out_deg[caller] > 0) {
+                    out_deg[caller] -= 1;
+                    if (out_deg[caller] == 0) {
+                        ready_next[caller] = true;
+                        any_next = true;
+                    }
+                }
+            }
+        }
+        try wave_starts.append(allocator, cursor);
+        cur_wave.clearRetainingCapacity();
+        if (any_next) {
+            for (0..n_jobs) |ji| {
+                if (ready_next[ji]) try cur_wave.append(allocator, @intCast(ji));
+            }
+        }
+    }
+
+    // Any remaining nodes belong to mutual-recursion SCCs; place in deterministic job order.
+    if (cursor < n_jobs) {
+        for (0..n_jobs) |ji| {
+            if (!placed[ji]) {
+                order[cursor] = @intCast(ji);
+                cursor += 1;
+            }
+        }
+        try wave_starts.append(allocator, cursor);
+    }
+    std.debug.assert(cursor == n_jobs);
+
+    return .{
+        .order = order,
+        .wave_starts = try wave_starts.toOwnedSlice(allocator),
+    };
 }
 
 const TestExecutor = struct {
@@ -1055,5 +1312,127 @@ test "native driver lane generators emit what fresh generators emit" {
         const actual = reused.procedures.items[index].fragment.set.excerpts;
         try std.testing.expectEqual(expected.len, actual.len);
         for (expected, actual) |left, right| try std.testing.expectEqualSlices(u8, left.code, right.code);
+    }
+}
+
+test "Stage 4: optimize_native bottom-up IPRA waves are byte-identical across real worker counts" {
+    if (comptime !Emitter.host_lir_codegen_available) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var store = lir.LirStore.init(a);
+    defer store.deinit();
+    var layouts = try layout.Store.init(a, .u64);
+    defer layouts.deinit();
+
+    // Build a 3-level call graph (`caller -> mid -> leaf`) plus 12 independent leaves.
+    const leaf_arg = try store.addLocal(.{ .layout_idx = .u64 });
+    const leaf_ret = try store.addCFStmt(.{ .ret = .{ .value = leaf_arg } }, .test_fixture);
+    const leaf_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.ProcIdentity.forTest(9001),
+        .args = try store.addLocalSpan(&.{leaf_arg}),
+        .body = .some(leaf_ret),
+        .ret_layout = .u64,
+    }, .none);
+
+    const mid_arg = try store.addLocal(.{ .layout_idx = .u64 });
+    const mid_res = try store.addLocal(.{ .layout_idx = .u64 });
+    const mid_sum = try store.addLocal(.{ .layout_idx = .u64 });
+    const mid_ret = try store.addCFStmt(.{ .ret = .{ .value = mid_sum } }, .test_fixture);
+    const mid_add = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = mid_sum,
+        .op = .num_int_add_wrap,
+        .args = try store.addLocalSpan(&.{ mid_arg, mid_res }),
+        .rc_effect = .none,
+        .next = mid_ret,
+    } }, .test_fixture);
+    const mid_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = mid_res,
+        .proc = leaf_id,
+        .args = try store.addLocalSpan(&.{mid_arg}),
+        .next = mid_add,
+    } }, .test_fixture);
+    const mid_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.ProcIdentity.forTest(9002),
+        .args = try store.addLocalSpan(&.{mid_arg}),
+        .body = .some(mid_call),
+        .ret_layout = .u64,
+    }, .none);
+
+    const top_arg = try store.addLocal(.{ .layout_idx = .u64 });
+    const top_res = try store.addLocal(.{ .layout_idx = .u64 });
+    const top_sum = try store.addLocal(.{ .layout_idx = .u64 });
+    const top_ret = try store.addCFStmt(.{ .ret = .{ .value = top_sum } }, .test_fixture);
+    const top_add = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = top_sum,
+        .op = .num_int_add_wrap,
+        .args = try store.addLocalSpan(&.{ top_arg, top_res }),
+        .rc_effect = .none,
+        .next = top_ret,
+    } }, .test_fixture);
+    const top_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = top_res,
+        .proc = mid_id,
+        .args = try store.addLocalSpan(&.{top_arg}),
+        .next = top_add,
+    } }, .test_fixture);
+    const top_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.ProcIdentity.forTest(9003),
+        .args = try store.addLocalSpan(&.{top_arg}),
+        .body = .some(top_call),
+        .ret_layout = .u64,
+    }, .none);
+
+    // Put `top_id` and `mid_id` BEFORE `leaf_id` in `demand` so bottom-up wave ordering is exercised.
+    var demand: [15]ProcId = undefined;
+    demand[0] = top_id;
+    demand[1] = mid_id;
+    demand[2] = leaf_id;
+    for (3..demand.len) |i| demand[i] = try testProc(&store, @intCast(i * 131));
+
+    const CG = Emitter.HostLirCodeGen;
+    var baseline: ?[]u8 = null;
+    defer if (baseline) |code| a.free(code);
+
+    for ([_]?usize{ null, 1, 4 }) |maybe_threads| {
+        var pool = tasks.ThreadedTestExecutor{};
+        if (maybe_threads) |threads| try pool.start(threads);
+        defer if (maybe_threads != null) pool.stop();
+
+        var cg = try CG.init(a, &store, &layouts, .{}, .default);
+        defer cg.deinit();
+        cg.optimize_native = true;
+
+        var retained = try run(CG, a, &cg, &demand, .{
+            .target = Emitter.host_lir_codegen_target,
+            .executor = if (maybe_threads != null) pool.executor() else null,
+        });
+        defer retained.deinit();
+
+        // Verify bottom-up wave ordering: `leaf_id` before `mid_id` before `top_id`,
+        // and every proc recorded exact non-null IPRA clobber masks.
+        var pos_leaf: usize = 0;
+        var pos_mid: usize = 0;
+        var pos_top: usize = 0;
+        for (retained.procedures.items, 0..) |proc, idx| {
+            try std.testing.expect(proc.clobbers != null);
+            if (proc.id == leaf_id) pos_leaf = idx;
+            if (proc.id == mid_id) pos_mid = idx;
+            if (proc.id == top_id) pos_top = idx;
+        }
+        try std.testing.expect(pos_leaf < pos_mid);
+        try std.testing.expect(pos_mid < pos_top);
+
+        var record: std.ArrayList(u8) = .empty;
+        defer record.deinit(a);
+        for (retained.procedures.items) |proc| {
+            for (proc.fragment.set.excerpts) |excerpt| try record.appendSlice(a, excerpt.code);
+        }
+        if (baseline) |expected| {
+            try std.testing.expectEqualSlices(u8, expected, record.items);
+        } else {
+            baseline = try record.toOwnedSlice(a);
+        }
     }
 }

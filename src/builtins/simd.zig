@@ -64,10 +64,18 @@ pub const Op = enum(u8) {
     sum_lanes_wrap,
     clmul_lo,
     clmul_hi,
+    store_16_in_place_unchecked,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fneg,
+    fabs,
+    fsqrt,
 };
 
-/// One of Roc's eight signed or unsigned 128-bit integer vector shapes.
-pub const Kind = enum(u3) {
+/// One of Roc's ten 128-bit integer or IEEE-754 floating-point vector shapes.
+pub const Kind = enum(u4) {
     u8x16,
     i8x16,
     u16x8,
@@ -76,13 +84,15 @@ pub const Kind = enum(u3) {
     i32x4,
     u64x2,
     i64x2,
+    f32x4,
+    f64x2,
 
     pub fn laneBits(self: Kind) u7 {
         return switch (self) {
             .u8x16, .i8x16 => 8,
             .u16x8, .i16x8 => 16,
-            .u32x4, .i32x4 => 32,
-            .u64x2, .i64x2 => 64,
+            .u32x4, .i32x4, .f32x4 => 32,
+            .u64x2, .i64x2, .f64x2 => 64,
         };
     }
 
@@ -90,10 +100,17 @@ pub const Kind = enum(u3) {
         return @intCast(@as(u16, 128) / self.laneBits());
     }
 
+    pub fn isFloat(self: Kind) bool {
+        return switch (self) {
+            .f32x4, .f64x2 => true,
+            .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => false,
+        };
+    }
+
     pub fn isSigned(self: Kind) bool {
         return switch (self) {
             .i8x16, .i16x8, .i32x4, .i64x2 => true,
-            .u8x16, .u16x8, .u32x4, .u64x2 => false,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => false,
         };
     }
 };
@@ -473,6 +490,7 @@ fn vectorLaneOp(op: Op) ?VectorLaneOp {
         .shr_zf_wrap => .shr_zf_wrap,
         .load_16_unchecked,
         .store_16_unchecked,
+        .store_16_in_place_unchecked,
         .append_16,
         .splat,
         .get_lane_unchecked,
@@ -509,6 +527,13 @@ fn vectorLaneOp(op: Op) ?VectorLaneOp {
         .sum_lanes_wrap,
         .clmul_lo,
         .clmul_hi,
+        .fadd,
+        .fsub,
+        .fmul,
+        .fdiv,
+        .fneg,
+        .fabs,
+        .fsqrt,
         => null,
     };
 }
@@ -559,7 +584,72 @@ fn evalVectorLaneOp(op: VectorLaneOp, kind: Kind, a: u128, b: u128) u128 {
             };
             return @bitCast(result);
         },
+        .f32x4, .f64x2 => unreachable, // integer VectorLaneOp is never invoked on float SIMD kinds
     }
+}
+
+fn evalFloatUnary(kind: Kind, a: u128, comptime op: enum { fneg, fabs, fsqrt }) u128 {
+    var out: u128 = 0;
+    switch (kind) {
+        .f32x4 => {
+            for (0..4) |i| {
+                const raw: u32 = @truncate(getLane(a, .f32x4, @intCast(i)));
+                const res: u32 = switch (op) {
+                    .fneg => raw ^ 0x8000_0000,
+                    .fabs => raw & 0x7fff_ffff,
+                    .fsqrt => @bitCast(@sqrt(@as(f32, @bitCast(raw)))),
+                };
+                out = withLane(out, .f32x4, @intCast(i), res);
+            }
+        },
+        .f64x2 => {
+            for (0..2) |i| {
+                const raw: u64 = getLane(a, .f64x2, @intCast(i));
+                const res: u64 = switch (op) {
+                    .fneg => raw ^ 0x8000_0000_0000_0000,
+                    .fabs => raw & 0x7fff_ffff_ffff_ffff,
+                    .fsqrt => @bitCast(@sqrt(@as(f64, @bitCast(raw)))),
+                };
+                out = withLane(out, .f64x2, @intCast(i), res);
+            }
+        },
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float SIMD ops require f32x4 or f64x2
+    }
+    return out;
+}
+
+fn evalFloatBinary(kind: Kind, a: u128, b: u128, comptime op: enum { fadd, fsub, fmul, fdiv }) u128 {
+    var out: u128 = 0;
+    switch (kind) {
+        .f32x4 => {
+            for (0..4) |i| {
+                const fa: f32 = @bitCast(@as(u32, @truncate(getLane(a, .f32x4, @intCast(i)))));
+                const fb: f32 = @bitCast(@as(u32, @truncate(getLane(b, .f32x4, @intCast(i)))));
+                const fr: f32 = switch (op) {
+                    .fadd => fa + fb,
+                    .fsub => fa - fb,
+                    .fmul => fa * fb,
+                    .fdiv => fa / fb,
+                };
+                out = withLane(out, .f32x4, @intCast(i), @as(u32, @bitCast(fr)));
+            }
+        },
+        .f64x2 => {
+            for (0..2) |i| {
+                const fa: f64 = @bitCast(getLane(a, .f64x2, @intCast(i)));
+                const fb: f64 = @bitCast(getLane(b, .f64x2, @intCast(i)));
+                const fr: f64 = switch (op) {
+                    .fadd => fa + fb,
+                    .fsub => fa - fb,
+                    .fmul => fa * fb,
+                    .fdiv => fa / fb,
+                };
+                out = withLane(out, .f64x2, @intCast(i), @as(u64, @bitCast(fr)));
+            }
+        },
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float SIMD ops require f32x4 or f64x2
+    }
+    return out;
 }
 
 /// Evaluate a non-memory SIMD low-level operation. Scalar arguments occupy the
@@ -638,7 +728,14 @@ fn evalLanewise(op: Op, arg_kind: Kind, ret_kind: Kind, a: u128, b: u128, c: u12
         .sum_lanes, .sum_lanes_wrap => sumLanes(arg_kind, a),
         .clmul_lo => carryless(getLane(a, .u64x2, 0), getLane(b, .u64x2, 0)),
         .clmul_hi => carryless(getLane(a, .u64x2, 1), getLane(b, .u64x2, 1)),
-        .load_16_unchecked, .store_16_unchecked, .append_16 => unreachable, // every backend and the interpreter lower the memory SIMD ops separately and never pass them to eval
+        .fadd => evalFloatBinary(arg_kind, a, b, .fadd),
+        .fsub => evalFloatBinary(arg_kind, a, b, .fsub),
+        .fmul => evalFloatBinary(arg_kind, a, b, .fmul),
+        .fdiv => evalFloatBinary(arg_kind, a, b, .fdiv),
+        .fneg => evalFloatUnary(arg_kind, a, .fneg),
+        .fabs => evalFloatUnary(arg_kind, a, .fabs),
+        .fsqrt => evalFloatUnary(arg_kind, a, .fsqrt),
+        .load_16_unchecked, .store_16_unchecked, .store_16_in_place_unchecked, .append_16 => unreachable, // every backend and the interpreter lower the memory SIMD ops separately and never pass them to eval
     };
 }
 
@@ -655,6 +752,91 @@ test "SIMD pinned edge cases" {
     try std.testing.expectEqual(@as(u128, 65535), eval(.bitmask, .u8x16, .u8x16, eval(.eq_lanes, .u8x16, .u8x16, narrowed, bytes, 0), 0, 0));
 }
 
+test "float SIMD f32x4 and f64x2 ops and IEEE-754 edge cases" {
+    const f32Bits = struct {
+        fn of(v: f32) u64 {
+            return @as(u32, @bitCast(v));
+        }
+    }.of;
+    const f64Bits = struct {
+        fn of(v: f64) u64 {
+            return @bitCast(v);
+        }
+    }.of;
+
+    // f32x4 lanes: [1.5, -2.25, -0.0, 9.0] and [2.5, 4.0, 0.0, 3.0]
+    var a32: u128 = 0;
+    a32 = withLane(a32, .f32x4, 0, f32Bits(1.5));
+    a32 = withLane(a32, .f32x4, 1, f32Bits(-2.25));
+    a32 = withLane(a32, .f32x4, 2, f32Bits(-0.0));
+    a32 = withLane(a32, .f32x4, 3, f32Bits(9.0));
+
+    var b32: u128 = 0;
+    b32 = withLane(b32, .f32x4, 0, f32Bits(2.5));
+    b32 = withLane(b32, .f32x4, 1, f32Bits(4.0));
+    b32 = withLane(b32, .f32x4, 2, f32Bits(0.0));
+    b32 = withLane(b32, .f32x4, 3, f32Bits(3.0));
+
+    const add32 = eval(.fadd, .f32x4, .f32x4, a32, b32, 0);
+    try std.testing.expectEqual(f32Bits(4.0), getLane(add32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(1.75), getLane(add32, .f32x4, 1));
+    try std.testing.expectEqual(f32Bits(0.0), getLane(add32, .f32x4, 2)); // -0.0 + +0.0 == +0.0
+    try std.testing.expectEqual(f32Bits(12.0), getLane(add32, .f32x4, 3));
+
+    const sub32 = eval(.fsub, .f32x4, .f32x4, a32, b32, 0);
+    try std.testing.expectEqual(f32Bits(-1.0), getLane(sub32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(-6.25), getLane(sub32, .f32x4, 1));
+    try std.testing.expectEqual(f32Bits(-0.0), getLane(sub32, .f32x4, 2)); // -0.0 - +0.0 == -0.0
+    try std.testing.expectEqual(f32Bits(6.0), getLane(sub32, .f32x4, 3));
+
+    const mul32 = eval(.fmul, .f32x4, .f32x4, a32, b32, 0);
+    try std.testing.expectEqual(f32Bits(3.75), getLane(mul32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(-9.0), getLane(mul32, .f32x4, 1));
+    try std.testing.expectEqual(f32Bits(-0.0), getLane(mul32, .f32x4, 2));
+    try std.testing.expectEqual(f32Bits(27.0), getLane(mul32, .f32x4, 3));
+
+    const div32 = eval(.fdiv, .f32x4, .f32x4, a32, b32, 0);
+    try std.testing.expectEqual(f32Bits(0.6), getLane(div32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(-0.5625), getLane(div32, .f32x4, 1));
+    try std.testing.expect(std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(getLane(div32, .f32x4, 2)))))));
+    try std.testing.expectEqual(f32Bits(3.0), getLane(div32, .f32x4, 3));
+
+    const neg32 = eval(.fneg, .f32x4, .f32x4, a32, 0, 0);
+    try std.testing.expectEqual(f32Bits(-1.5), getLane(neg32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(2.25), getLane(neg32, .f32x4, 1));
+    try std.testing.expectEqual(f32Bits(0.0), getLane(neg32, .f32x4, 2)); // fneg(-0.0) == +0.0
+    try std.testing.expectEqual(f32Bits(-9.0), getLane(neg32, .f32x4, 3));
+
+    const abs32 = eval(.fabs, .f32x4, .f32x4, a32, 0, 0);
+    try std.testing.expectEqual(f32Bits(1.5), getLane(abs32, .f32x4, 0));
+    try std.testing.expectEqual(f32Bits(2.25), getLane(abs32, .f32x4, 1));
+    try std.testing.expectEqual(f32Bits(0.0), getLane(abs32, .f32x4, 2)); // fabs(-0.0) == +0.0
+    try std.testing.expectEqual(f32Bits(9.0), getLane(abs32, .f32x4, 3));
+
+    const sqrt32 = eval(.fsqrt, .f32x4, .f32x4, a32, 0, 0);
+    try std.testing.expectEqual(f32Bits(@sqrt(@as(f32, 1.5))), getLane(sqrt32, .f32x4, 0));
+    try std.testing.expect(std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(getLane(sqrt32, .f32x4, 1)))))));
+    try std.testing.expectEqual(f32Bits(-0.0), getLane(sqrt32, .f32x4, 2)); // sqrt(-0.0) == -0.0
+    try std.testing.expectEqual(f32Bits(3.0), getLane(sqrt32, .f32x4, 3));
+
+    // f64x2: splat, +/-inf, -0.0, fneg/fabs/fsqrt/fdiv
+    const sp64 = splat(.f64x2, f64Bits(-0.0));
+    try std.testing.expectEqual(f64Bits(-0.0), getLane(sp64, .f64x2, 0));
+    try std.testing.expectEqual(f64Bits(-0.0), getLane(sp64, .f64x2, 1));
+
+    var a64: u128 = 0;
+    a64 = withLane(a64, .f64x2, 0, f64Bits(1.0));
+    a64 = withLane(a64, .f64x2, 1, f64Bits(-16.0));
+    const div64 = eval(.fdiv, .f64x2, .f64x2, a64, sp64, 0);
+    try std.testing.expectEqual(f64Bits(-std.math.inf(f64)), getLane(div64, .f64x2, 0));
+    try std.testing.expectEqual(f64Bits(std.math.inf(f64)), getLane(div64, .f64x2, 1));
+
+    const abs64 = eval(.fabs, .f64x2, .f64x2, a64, 0, 0);
+    const sqrt64 = eval(.fsqrt, .f64x2, .f64x2, abs64, 0, 0);
+    try std.testing.expectEqual(f64Bits(1.0), getLane(sqrt64, .f64x2, 0));
+    try std.testing.expectEqual(f64Bits(4.0), getLane(sqrt64, .f64x2, 1));
+}
+
 test "vector lane evaluation matches the lane-at-a-time definition" {
     var prng = std.Random.DefaultPrng.init(0x51_3d_0c_a1);
     const random = prng.random();
@@ -662,6 +844,7 @@ test "vector lane evaluation matches the lane-at-a-time definition" {
     inline for (comptime std.enums.values(VectorLaneOp)) |lane_op| {
         const op = @field(Op, @tagName(lane_op));
         for (std.enums.values(Kind)) |kind| {
+            if (kind.isFloat()) continue;
             var iteration: usize = 0;
             while (iteration < 400) : (iteration += 1) {
                 var a = random.int(u128);

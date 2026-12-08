@@ -318,6 +318,17 @@ pub const LowLevel = enum(u16) {
     simd_sum_lanes_wrap,
     simd_clmul_lo,
     simd_clmul_hi,
+    // Store 16 bytes directly into a proven-unique list at `index * elem_size`
+    // (no runtime uniqueness check or COW clone).
+    simd_store_16_in_place_unchecked,
+    // 128-bit IEEE-754 floating-point SIMD operations (`f32x4` and `f64x2`).
+    simd_fadd,
+    simd_fsub,
+    simd_fmul,
+    simd_fdiv,
+    simd_fneg,
+    simd_fabs,
+    simd_fsqrt,
     // Numeric parsing operations
     u8_from_str,
     i8_from_str,
@@ -644,6 +655,11 @@ pub const LowLevel = enum(u16) {
     /// runtime check succeeds; otherwise copies the payload into a fresh box,
     /// retains nested payload children, and releases the consumed input.
     box_prepare_update,
+    /// Box(T) -> Box(T): consume a box and return a unique uninitialized box
+    /// of the same layout for complete overwrite. Reuses the allocation when
+    /// unique (dropping existing refcounted payload children first); otherwise
+    /// releases the consumed input and allocates fresh storage.
+    box_prepare_overwrite,
     /// (capture pointer, owner) -> captures: read an erased frame's capture
     /// record from the capture pointer. The owner is the frame's reuse
     /// argument, the erased-callable allocation holding the capture bytes
@@ -690,7 +706,7 @@ pub const LowLevel = enum(u16) {
     pub fn simdOpIndex(self: LowLevel) ?u8 {
         const raw = @backingInt(self);
         const first = @backingInt(LowLevel.simd_load_16_unchecked);
-        const last = @backingInt(LowLevel.simd_clmul_hi);
+        const last = @backingInt(LowLevel.simd_fsqrt);
         if (raw < first or raw > last) return null;
         return @intCast(raw - first);
     }
@@ -1225,6 +1241,9 @@ pub const LowLevel = enum(u16) {
         // SIMD byte stores and appends consume/update their List(U8),
         // which is argument 1 in both primitive signatures.
         .simd_store_16_unchecked = byType(.runtimeUniqueness(arg_1)).mutatesMemory(),
+        // Unconditional in-place 16-byte SIMD store into a proven-unique list
+        // of non-refcounted scalar elements (`vector, list, index -> list`).
+        .simd_store_16_in_place_unchecked = byType(.consumesArgsReturningConsumedArgs(arg_1)).mutatesMemory(),
         .simd_append_16 = byType(.runtimeUniqueness(arg_1)).total(),
 
         .list_prepend = byLayout(.runtimeUniquenessRetainingArgs(arg_0, arg_1)).elements(&.{ .layout, .layout }).total(),
@@ -1348,6 +1367,7 @@ pub const LowLevel = enum(u16) {
         .box_unbox_borrowed = byType(.retainsResultBorrowingArgs(arg_0)).elements(&.{.layout}),
 
         .box_prepare_update = byType(.runtimeUniqueness(arg_0)).mutatesMemory(),
+        .box_prepare_overwrite = byType(.runtimeUniqueness(arg_0)).mutatesMemory(),
 
         .erased_capture_load = byType(.{ .may_retain_or_release = true, .consume_args = arg_1, .result_shares_args = arg_1 }),
         .erased_capture_load_borrowed = byType(.retainsResultBorrowingArgs(arg_1)),
@@ -1516,6 +1536,13 @@ pub const LowLevel = enum(u16) {
         .simd_sum_lanes_wrap = byType(.none()).total(),
         .simd_clmul_lo = byType(.none()).total(),
         .simd_clmul_hi = byType(.none()).total(),
+        .simd_fadd = byType(.none()).total(),
+        .simd_fsub = byType(.none()).total(),
+        .simd_fmul = byType(.none()).total(),
+        .simd_fdiv = byType(.none()).total(),
+        .simd_fneg = byType(.none()).total(),
+        .simd_fabs = byType(.none()).total(),
+        .simd_fsqrt = byType(.none()).total(),
         .u8_from_str = byType(.none()).total(),
         .i8_from_str = byType(.none()).total(),
         .u16_from_str = byType(.none()).total(),

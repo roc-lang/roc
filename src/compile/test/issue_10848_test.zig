@@ -117,6 +117,8 @@ fn expectCallBuiltRecordListSetHasNoRetain(
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 => |stmt| try stack.append(allocator, .{ .stmt = stmt.next }),
                 .ret,
                 .jump,

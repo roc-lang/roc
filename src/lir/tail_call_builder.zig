@@ -123,6 +123,8 @@ pub fn record(self: *Self, id: LIR.CFStmtId, stmt: LIR.CFStmt) std.mem.Allocator
         .jump,
         .ret,
         .crash,
+        .arena_enter,
+        .arena_exit,
         => {},
     }
 }
@@ -275,6 +277,8 @@ fn successor(self: *const Self, stmt: LIR.CFStmt) ?LIR.CFStmtId {
         .str_match_set,
         .ret,
         .crash,
+        .arena_enter,
+        .arena_exit,
         => null,
     };
 }
@@ -340,6 +344,8 @@ fn returnedLocal(self: *Self, store: anytype, start: LIR.CFStmtId) std.mem.Alloc
                 .str_match_set,
                 .ret,
                 .crash,
+                .arena_enter,
+                .arena_exit,
                 => unreachable, // the path holds only statements successor forwards through
             }
         }

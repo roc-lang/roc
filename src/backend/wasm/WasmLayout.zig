@@ -41,7 +41,7 @@ fn namedScalarRepr(layout_idx: layout.Idx, ls: *const layout.Store, simd_enabled
     if (layout_idx == .u64 or layout_idx == .i64) return .{ .primitive = .i64 };
     if (layout_idx == .f32) return .{ .primitive = .f32 };
     if (layout_idx == .f64) return .{ .primitive = .f64 };
-    if (layout_idx == .u8x16 or layout_idx == .i8x16 or layout_idx == .u16x8 or layout_idx == .i16x8 or layout_idx == .u32x4 or layout_idx == .i32x4 or layout_idx == .u64x2 or layout_idx == .i64x2) {
+    if (layout_idx == .u8x16 or layout_idx == .i8x16 or layout_idx == .u16x8 or layout_idx == .i16x8 or layout_idx == .u32x4 or layout_idx == .i32x4 or layout_idx == .u64x2 or layout_idx == .i64x2 or layout_idx == .f32x4 or layout_idx == .f64x2) {
         if (simd_enabled) return .{ .primitive = .v128 };
         return .{ .stack_memory = ls.sizeAt(ls.getLayout(layout_idx), wasm_target) };
     }

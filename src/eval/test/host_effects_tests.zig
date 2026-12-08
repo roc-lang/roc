@@ -1747,4 +1747,92 @@ pub const tests = [_]TestCase{
         .returned,
         0,
     ),
+    moduleTestWithLiveAllocations(
+        "list fusion: for_each!, map_try!, and keep_if_try! preserve exact effect order",
+        \\main : () => {}
+        \\main = || {
+        \\    var $xs = [1.U64, 2, 3, 4]
+        \\    List.for_each!(List.map(List.keep_if($xs, |x| x % 2 == 1), |x| U64.times_wrap(x, 10)), |v| {
+        \\        dbg v
+        \\        {}
+        \\    })
+        \\    List.for_each!(List.join_map([1.U64, 2], |x| [x, U64.plus_wrap(x, 100)]), |v| {
+        \\        dbg v
+        \\        {}
+        \\    })
+        \\    mt_res = List.map_try!(List.keep_if($xs, |x| x >= 2), |x| {
+        \\        dbg x
+        \\        if x == 3 { Err(HitThree) } else { Ok(U64.times_wrap(x, 2)) }
+        \\    })
+        \\    expect mt_res == Err(HitThree)
+        \\    kit_res = List.keep_if_try!(List.map($xs, |x| U64.plus_wrap(x, 10)), |x| {
+        \\        dbg x
+        \\        if x == 12 { Err(HitTwelve) } else { Ok(x > 10) }
+        \\    })
+        \\    expect kit_res == Err(HitTwelve)
+        \\    kit_ok = List.keep_if_try!(List.keep_if($xs, |x| x <= 3), |x| {
+        \\        dbg x
+        \\        Ok(x != 2)
+        \\    })
+        \\    expect kit_ok == Ok([1, 3])
+        \\    {}
+        \\}
+    ,
+        &.{
+            dbg("10"),
+            dbg("30"),
+            dbg("1"),
+            dbg("101"),
+            dbg("2"),
+            dbg("102"),
+            dbg("2"),
+            dbg("3"),
+            dbg("11"),
+            dbg("12"),
+            dbg("1"),
+            dbg("2"),
+            dbg("3"),
+        },
+        .returned,
+        0,
+    ),
+    .{
+        .name = "list fusion: trapping producer before for_each! runs zero consumer effects",
+        .source =
+        \\main : () => {}
+        \\main = || {
+        \\    var $a = 1.I64
+        \\    xs = [$a, 2]
+        \\    mapped = List.map(xs, |x| if x == 2 { crash "prod_before_fx" } else { x })
+        \\    List.for_each!(mapped, |v| {
+        \\        dbg v
+        \\        {}
+        \\    })
+        \\}
+        ,
+        .source_kind = .module,
+        .expected_events = &.{crashed("prod_before_fx")},
+        .expected_termination = .crashed,
+    },
+    moduleTestWithLiveAllocations(
+        "list fusion: map_try! early Err with heap Str elements and Err payload leaks nothing",
+        \\main : () => {}
+        \\main = || {
+        \\    var $xs = [1.U64, 2, 3]
+        \\    res = List.map_try!(List.keep_if($xs, |x| x >= 1), |x| {
+        \\        dbg x
+        \\        if x == 3 {
+        \\            Err(Msg("a heap error message definitely long enough for heap allocation"))
+        \\        } else {
+        \\            Ok("a heap element string definitely long enough for heap allocation ${x.to_str()}")
+        \\        }
+        \\    })
+        \\    expect res == Err(Msg("a heap error message definitely long enough for heap allocation"))
+        \\    {}
+        \\}
+    ,
+        &.{ dbg("1"), dbg("2"), dbg("3") },
+        .returned,
+        0,
+    ),
 };

@@ -322,6 +322,8 @@ pub fn forEachSuccessor(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .dyn,
         => |s| visit(ctx, s.next),
 
@@ -402,6 +404,8 @@ pub fn redirectSuccessors(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .dyn,
         => |*s| s.next = resolve(ctx, s.next),
         .str_match => |*s| {
@@ -559,6 +563,8 @@ pub fn forEachStmtRead(
         },
         .init_uninitialized,
         .assign_literal,
+        .arena_enter,
+        .arena_exit,
         .join,
         .jump,
         .runtime_error,
@@ -639,6 +645,8 @@ pub fn forEachStmtDef(
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .jump,
         .runtime_error,
         .comptime_exhaustiveness_failed,
@@ -751,6 +759,8 @@ pub fn definedTarget(stmt: LIR.CFStmt) ?LocalId {
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_stmt,
         .switch_initialized_payload,
         .str_match,
@@ -787,6 +797,8 @@ pub fn writtenLocal(stmt: LIR.CFStmt) ?LocalId {
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_stmt,
         .switch_initialized_payload,
         .str_match,
@@ -1044,6 +1056,8 @@ pub const LoopCopyRewriter = struct {
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .str_match,
@@ -1064,7 +1078,7 @@ pub const LoopCopyRewriter = struct {
     ) Allocator.Error!CFStmtId {
         const s = switch (stmt) {
             .join => |join| join,
-            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => unreachable, // interceptStmt returns children only for join
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => unreachable, // interceptStmt returns children only for join
         };
         return try cloner.store.addCFStmt(.{ .join = .{
             .id = self.join_map.get(s.id).?,
@@ -1131,6 +1145,97 @@ pub const LoopExit = struct {
 /// its statements once more, so sharing an exit of at most this many
 /// statements would not leave the procedure any smaller.
 const shared_exit_cost: usize = 3;
+
+/// Collect every statement of `join.body` that lies on a control-flow cycle
+/// returning to `join.id` (i.e. can reach a back-edge `jump join.id` along
+/// straight-line successors, branch arms, nested `join` remainders, and jumps
+/// to joins declared inside `join.body`). Statements reachable only after the
+/// loop exits are excluded, matching the `on_cycle` classification used by
+/// `shareLoopExits`.
+pub fn collectLoopCycleStmts(
+    store: *const LirStore,
+    join: @FieldType(LIR.CFStmt, "join"),
+    allocator: Allocator,
+    out: *std.ArrayList(CFStmtId),
+) Allocator.Error!void {
+    out.clearRetainingCapacity();
+    const Edge = struct { from: u32, to: u32 };
+    var stmts = std.ArrayList(CFStmtId).empty;
+    defer stmts.deinit(allocator);
+    var index_of = collections.DenseMap(CFStmtId, u32).init(allocator);
+    defer index_of.deinit();
+    var join_bodies = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(allocator);
+    defer join_bodies.deinit();
+    var successors = std.ArrayList(CFStmtId).empty;
+    defer successors.deinit(allocator);
+
+    try stmts.append(allocator, join.body);
+    try index_of.put(join.body, 0);
+    var cursor: usize = 0;
+    while (cursor < stmts.items.len) : (cursor += 1) {
+        const stmt = store.getCFStmt(stmts.items[cursor]);
+        if (stmt == .join) try join_bodies.put(stmt.join.id, stmt.join.body);
+        successors.clearRetainingCapacity();
+        try appendSuccessors(store, &successors, stmts.items[cursor], allocator);
+        for (successors.items) |next| {
+            const entry = try index_of.getOrPut(next);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = @intCast(stmts.items.len);
+            try stmts.append(allocator, next);
+        }
+    }
+    const count = stmts.items.len;
+
+    var edges = std.ArrayList(Edge).empty;
+    defer edges.deinit(allocator);
+    var pending = std.ArrayList(u32).empty;
+    defer pending.deinit(allocator);
+    const on_cycle = try allocator.alloc(bool, count);
+    defer allocator.free(on_cycle);
+    @memset(on_cycle, false);
+    for (stmts.items, 0..) |stmt_id, from| {
+        const stmt = store.getCFStmt(stmt_id);
+        if (stmt == .jump) {
+            if (stmt.jump.target == join.id) {
+                on_cycle[from] = true;
+                try pending.append(allocator, @intCast(from));
+            } else if (join_bodies.get(stmt.jump.target)) |target_body| {
+                try edges.append(allocator, .{ .from = @intCast(from), .to = index_of.get(target_body).? });
+            }
+            continue;
+        }
+        successors.clearRetainingCapacity();
+        try appendSuccessorsInOrder(store, &successors, stmt_id, allocator, .{ .join_body = false });
+        for (successors.items) |next| try edges.append(allocator, .{ .from = @intCast(from), .to = index_of.get(next).? });
+    }
+    if (pending.items.len == 0) return;
+
+    const pred_start = try allocator.alloc(u32, count + 1);
+    defer allocator.free(pred_start);
+    @memset(pred_start, 0);
+    for (edges.items) |edge| pred_start[edge.to + 1] += 1;
+    for (1..pred_start.len) |i| pred_start[i] += pred_start[i - 1];
+    const preds = try allocator.alloc(u32, edges.items.len);
+    defer allocator.free(preds);
+    const fill = try allocator.alloc(u32, count);
+    defer allocator.free(fill);
+    @memcpy(fill, pred_start[0..count]);
+    for (edges.items) |edge| {
+        preds[fill[edge.to]] = edge.from;
+        fill[edge.to] += 1;
+    }
+    while (pending.pop()) |current| {
+        for (preds[pred_start[current]..pred_start[current + 1]]) |pred| {
+            if (on_cycle[pred]) continue;
+            on_cycle[pred] = true;
+            try pending.append(allocator, pred);
+        }
+    }
+    if (!on_cycle[0]) return;
+    for (stmts.items, 0..) |stmt_id, idx| {
+        if (on_cycle[idx]) try out.append(allocator, stmt_id);
+    }
+}
 
 /// Move the statements a loop runs only after it has exited out of the
 /// loop's body, so that a second version of the loop continues into the
@@ -1591,7 +1696,7 @@ fn readsBeforeDefining(
             },
             // A join's parameters are written by the jumps to it.
             .join => {},
-            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .ret, .crash => {
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .ret, .crash => {
                 if (stmtReadsLocal(store, stmt, local)) return true;
                 var defines = Defines{ .local = local };
                 forEachStmtDef(store, stmt, &defines, Defines.note);
@@ -1707,6 +1812,8 @@ pub fn visitStmtDefinitions(store: *const LirStore, defined: anytype, stmt_id: C
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .switch_stmt,
         .switch_initialized_payload,
         .jump,
@@ -2434,7 +2541,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                         if (frame.owns_run) switch (frame.source) {
                             .switch_stmt => self.branches.shrinkRetainingCapacity(frame.run_start),
                             .str_match_set => self.arms.shrinkRetainingCapacity(frame.run_start),
-                            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .join, .jump, .ret, .crash => {},
+                            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_initialized_payload, .str_match, .join, .jump, .ret, .crash => {},
                         };
                         frames.items.len -= 1;
                         returned = cloned;
@@ -2504,7 +2611,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                     },
                     .extra = s.extra,
                 } }, origin),
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join => null,
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join => null,
             };
         }
 
@@ -2545,6 +2652,8 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                             .reuse_closure = s.reuse_closure,
                             .reuse_source = .of(try self.mapMaybeLocal(s.reuse_source.get())),
                             .result_reuse = s.result_reuse,
+                            .deferred = s.deferred,
+                            .drive = s.drive,
                         }),
                         .next = inline_stmt.next,
                     } };
@@ -2578,6 +2687,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                 .assign_list => |s| .{ .assign_list = .{
                     .target = try self.mapLocal(s.target),
                     .elems = try self.mapLocalSpan(s.elems),
+                    .storage = s.storage,
                     .next = s.next,
                 } },
                 .assign_struct => |s| .{ .assign_struct = .{
@@ -2651,6 +2761,17 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                     .value = try self.mapLocal(s.value),
                     .rc = s.rc,
                     .atomicity = s.atomicity,
+                    .next = s.next,
+                } },
+                .arena_enter => |s| .{ .arena_enter = .{
+                    .mark_slot = s.mark_slot,
+                    .depth = s.depth,
+                    .next = s.next,
+                } },
+                .arena_exit => |s| .{ .arena_exit = .{
+                    .mark_slot = s.mark_slot,
+                    .depth = s.depth,
+                    .mode = s.mode,
                     .next = s.next,
                 } },
                 .dyn => |s| .{ .dyn = .{
@@ -2761,7 +2882,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                         },
                     };
                 },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .jump, .ret, .crash => {
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .jump, .ret, .crash => {
                     if (step == 0) return .{ .clone = linearNext(frame.source) };
                     setLinearNext(&frame.built, returned.?);
                     return .{ .finished = try self.store.addCFStmt(frame.built, frame.origin) };
@@ -2952,6 +3073,8 @@ pub fn BodyCloner(comptime Rewriter: type) type {
             const extra = self.store.stmtRowOrDefault(id);
             return self.store.addOptionalStmtRow(LIR.CallExtra, .{
                 .is_cold = extra.is_cold,
+                .frame_call = extra.frame_call,
+                .drive = extra.drive,
             });
         }
 
@@ -3123,6 +3246,8 @@ pub fn linearNextPtr(stmt: *LIR.CFStmt) ?*CFStmtId {
         .decref,
         .decref_if_initialized,
         .free,
+        .arena_enter,
+        .arena_exit,
         .dyn,
         => |*s| &s.next,
         .expect_err,

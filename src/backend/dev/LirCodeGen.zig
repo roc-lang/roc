@@ -39,6 +39,8 @@ const GuardedList = lir.LirStore.GuardedList;
 
 const x86_64 = @import("x86_64/mod.zig");
 const aarch64 = @import("aarch64/mod.zig");
+const NativeRegAlloc = @import("../native/RegAlloc.zig");
+const NativeDevBridgeMod = @import("../native/DevBridge.zig");
 const CallingConventionMod = @import("CallingConvention.zig");
 const roc_target_mod = @import("roc_target");
 const RocTarget = roc_target_mod.RocTarget;
@@ -146,8 +148,16 @@ const RcHelperVariant = struct {
     /// Pack the variant into a stable integer for the helper caches.
     /// `RcHelperKey.encode` occupies its low `encoded_bits` bits, so the atomicity bit is
     /// placed above it.
-    fn encode(self: RcHelperVariant) u64 {
+    pub fn encode(self: RcHelperVariant) u64 {
         return (@as(u64, @backingInt(self.atomicity)) << RcHelperKey.encoded_bits) | self.key.encode();
+    }
+
+    /// Unpack a helper-cache key back into its `(RcHelperKey, RcAtomicity)` variant.
+    pub fn decode(cache_key: u64) RcHelperVariant {
+        return .{
+            .key = RcHelperKey.decode(cache_key),
+            .atomicity = @fromBackingInt(@as(u1, @intCast((cache_key >> RcHelperKey.encoded_bits) & 1))),
+        };
     }
 };
 
@@ -434,6 +444,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
     return struct {
         const Self = @This();
+        const NativeBridge = NativeDevBridgeMod.Bridge(Self);
         const call_stack_alignment: u32 = switch (isa) {
             .aarch64 => aarch64.Call.STACK_ALIGNMENT,
             .x86_64 => if (machine_abi.isWindows())
@@ -519,6 +530,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// the procedure's prescan: statement scratch slots are reused by
         /// later statements, and these cells outlive their statement.
         stack_alloca_slots: collections.DenseMap(LocalId, i32),
+        /// Permanent frame slots of `.stack_frame`-promoted box statements,
+        /// keyed by `@backingInt(CFStmtId)` so distinct allocation sites never
+        /// alias even when targeting the same local.
+        stack_box_slots: collections.DenseMap(u32, i32),
         /// Indexes `ensureStableLocationsForStmtLocals` plans through: borrowed
         /// from the worker running this generator when it lends them (see
         /// `borrowStackPlanIndexes`), otherwise this generator's own.
@@ -689,6 +704,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// The stack slot holding the address of the current procedure's
         /// pending cell (`LirProcSpec.uses_pending_cell`).
         pending_cell_slot: ?i32 = null,
+        arena_ptr_slot: ?i32 = null,
+        arena_marks_slot: ?i32 = null,
 
         /// Stack slot where early return value is stored during deferred-prologue proc compilation.
         early_return_result_slot: ?i32 = null,
@@ -754,6 +771,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// - native_execution: Code runs in-process (dev evaluator), direct function pointers work
         /// - object_file: Generating relocatable object files, use symbol references for builtins
         generation_mode: GenerationMode = .native_execution,
+        /// Enables `--opt=native` optimizing native code generation (`MachIR`).
+        optimize_native: bool = false,
+        /// Optional read-only bottom-up IPRA clobber masks from completed parallel
+        /// waves (indexed by `@backingInt(LirProcSpecId)`), borrowed from `NativeProcCompiler`.
+        external_ipra_clobbers: []const ?NativeRegAlloc.ClobberMasks = &.{},
+        /// Exact caller-visible GPR/FPR clobber masks produced by the most recent
+        /// `MachIR` procedure emission (`null` when emitted by the dev backend).
+        last_compiled_clobbers: ?NativeRegAlloc.ClobberMasks = null,
         /// Set by `finishImage`; the code and relocations are complete only after it.
         image_finished: bool = false,
 
@@ -835,6 +860,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             epilogue_offset: u32 = 0,
             /// Whether this procedure uses the platform frame pointer.
             uses_frame_pointer: bool = true,
+            /// Exact caller-visible clobbered physical GPR bitmask when compiled
+            /// by `src/backend/native/` (used for bottom-up IPRA).
+            clobbered_gpr_mask: ?u32 = null,
+            /// Exact caller-visible clobbered physical FPR bitmask when compiled
+            /// by `src/backend/native/` (used for bottom-up IPRA).
+            clobbered_fpr_mask: ?u32 = null,
         };
 
         /// Object-file symbol metadata for one compiled LIR procedure.
@@ -987,6 +1018,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         const ProcScope = struct {
             local_locations: collections.DenseMap(u32, ValueLocation),
             stack_alloca_slots: collections.DenseMap(LocalId, i32),
+            stack_box_slots: collections.DenseMap(u32, i32),
             local_location_undo: std.ArrayList(LocalLocationUndo) = .empty,
             stmt_locations: collections.DenseMap(u32, usize),
             join_point_jumps: collections.DenseMap(u32, JumpChain),
@@ -997,6 +1029,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 return .{
                     .local_locations = .init(allocator),
                     .stack_alloca_slots = .init(allocator),
+                    .stack_box_slots = .init(allocator),
                     .stmt_locations = .init(allocator),
                     .join_point_jumps = .init(allocator),
                     .join_point_params = .init(allocator),
@@ -1006,6 +1039,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             fn deinit(scope: *ProcScope, allocator: Allocator) void {
                 scope.local_locations.deinit();
                 scope.stack_alloca_slots.deinit();
+                scope.stack_box_slots.deinit();
                 scope.local_location_undo.deinit(allocator);
                 scope.stmt_locations.deinit();
                 scope.join_point_jumps.deinit();
@@ -1016,6 +1050,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             fn clearRetainingCapacity(scope: *ProcScope) void {
                 scope.local_locations.clearRetainingCapacity();
                 scope.stack_alloca_slots.clearRetainingCapacity();
+                scope.stack_box_slots.clearRetainingCapacity();
                 scope.local_location_undo.clearRetainingCapacity();
                 scope.stmt_locations.clearRetainingCapacity();
                 scope.join_point_jumps.clearRetainingCapacity();
@@ -1059,7 +1094,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 return switch (layout_idx) {
                     .f32 => .f32,
                     .f64 => .f64,
-                    .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant(
+                    .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => base.invariant(
                         "LIR/codegen invariant violated: expected float layout, got {s}",
                         .{@tagName(layout_idx)},
                     ),
@@ -1067,7 +1102,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         };
 
-        const StaticDataSymbol = struct { name: []const u8, symbol: ?SymbolTable.Id = null };
+        const StaticDataSymbol = struct {
+            name: []const u8,
+            symbol: ?SymbolTable.Id = null,
+            is_all_zero: bool = false,
+            word1_const: ?u64 = null,
+            word2_const: ?u64 = null,
+        };
 
         const FloatLocation = struct {
             reg: FloatReg,
@@ -1241,6 +1282,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .erased_capture_prefix = erased_capture_prefix,
                 .local_locations = collections.DenseMap(u32, ValueLocation).init(allocator),
                 .stack_alloca_slots = collections.DenseMap(LocalId, i32).init(allocator),
+                .stack_box_slots = collections.DenseMap(u32, i32).init(allocator),
                 .local_location_undo = .empty,
                 .vector_local_by_reg = .initFill(null),
                 .vector_local_mask = 0,
@@ -1295,7 +1337,52 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             std.debug.assert(self.codegen.symbols.names.items.len == 0);
             self.static_data_symbols.clearRetainingCapacity();
             for (exports) |data_export| {
-                if (data_export.value_id) |id| try self.static_data_symbols.putNoClobber(id, .{ .name = data_export.symbol_name });
+                if (data_export.value_id) |id| {
+                    var all_zero = data_export.relocations.len == 0 and data_export.symbol_offset <= data_export.bytes.len;
+                    if (all_zero) {
+                        for (data_export.bytes[data_export.symbol_offset..]) |b| {
+                            if (b != 0) {
+                                all_zero = false;
+                                break;
+                            }
+                        }
+                    }
+                    var w1_const: ?u64 = null;
+                    var w2_const: ?u64 = null;
+                    if (comptime (isa == .aarch64 or isa == .x86_64)) {
+                        const base_off = data_export.symbol_offset;
+                        if (base_off + 16 <= data_export.bytes.len) {
+                            var reloc_w1 = false;
+                            for (data_export.relocations) |r| {
+                                if (r.offset + 8 > base_off + 8 and r.offset < base_off + 16) {
+                                    reloc_w1 = true;
+                                    break;
+                                }
+                            }
+                            if (!reloc_w1) {
+                                w1_const = std.mem.readInt(u64, data_export.bytes[base_off + 8 ..][0..8], .little);
+                            }
+                        }
+                        if (base_off + 24 <= data_export.bytes.len) {
+                            var reloc_w2 = false;
+                            for (data_export.relocations) |r| {
+                                if (r.offset + 8 > base_off + 16 and r.offset < base_off + 24) {
+                                    reloc_w2 = true;
+                                    break;
+                                }
+                            }
+                            if (!reloc_w2) {
+                                w2_const = std.mem.readInt(u64, data_export.bytes[base_off + 16 ..][0..8], .little);
+                            }
+                        }
+                    }
+                    try self.static_data_symbols.putNoClobber(id, .{
+                        .name = data_export.symbol_name,
+                        .is_all_zero = all_zero,
+                        .word1_const = w1_const,
+                        .word2_const = w2_const,
+                    });
+                }
             }
         }
 
@@ -1316,6 +1403,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.hosted_symbols.deinit();
             self.local_locations.deinit();
             self.stack_alloca_slots.deinit();
+            self.stack_box_slots.deinit();
             if (self.owns_stack_plan_indexes) {
                 self.stack_plan_indexes.?.deinit();
                 self.allocator.destroy(self.stack_plan_indexes.?);
@@ -1428,31 +1516,33 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             "allocator",                "cpu_level",              "store",                        "layout_store",
             "static_strings",           "native_static_data",     "stack_plan_indexes",           "owns_stack_plan_indexes",
             "stmt_histogram",           "generation_mode",        "erased_capture_prefix",        "enable_default_platform_runtime",
-            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols",
+            "relocatable_expect_sites", "hosted_symbol_resolver", "borrowed_static_data_symbols", "optimize_native",
+            "external_ipra_clobbers",
         };
 
         /// The fields `resetFragmentLane` returns to their initial state.
         const fragment_lane_reset_fields = [_][]const u8{
-            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
-            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
-            "vector_local_by_reg",          "vector_local_mask",         "current_proc_args",          "stmt_locations",
-            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
-            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
-            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
-            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
-            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
-            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
-            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
-            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
-            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
-            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
-            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
-            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
-            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
-            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
-            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
-            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+            "codegen",                   "static_data_symbols",        "literal_symbols",                "builtin_symbols",
+            "hosted_symbols",            "local_locations",            "stack_alloca_slots",             "stack_box_slots",
+            "local_location_undo",       "vector_local_by_reg",        "vector_local_mask",              "current_proc_args",
+            "stmt_locations",            "line_entries",               "failure_sites",                  "last_call_return_offset",
+            "proc_registry",             "compiled_rc_helpers",        "compiled_rc_helper_log",         "shifted_rc_helpers",
+            "unwind_functions",          "rc_helper_worklist",         "rc_helper_scheduled",            "pending_rc_addrs",
+            "pending_rc_calls",          "compiling_rc_helpers",       "pending_calls",                  "pending_proc_addrs",
+            "code_regions",              "code_refs",                  "spliced_helper_offsets",         "spliced_proc_starts",
+            "assembled_proc_sources",    "join_point_jumps",           "join_jump_records",              "join_point_params",
+            "spare_proc_scope",          "in_proc_scope",              "internal_call_patches",          "internal_addr_patches",
+            "early_return_patches",      "tail_exit_patches",          "stmt_states",                    "cf_patches",
+            "interchangeable_layouts",   "interchange_seen",           "interchange_pending",            "prologue_scratch",
+            "abi_arena",                 "current_proc_arg_pop",       "caller_drives_slot",             "current_dyn_result",
+            "proc_has_dyn_region",       "carry_slot",                 "pending_cell_slot",              "arena_ptr_slot",
+            "arena_marks_slot",          "early_return_result_slot",   "early_return_ret_layout",        "current_proc_name",
+            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target", "precomputed_overflow_results",
+            "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",                   "rc_queue_slot",
+            "message_pool_index",        "message_pool_runs",          "pending_message_addrs",          "message_pool_placed_len",
+            "image_finished",            "fragment_mode",              "fragment_source_mode",           "fragment_context",
+            "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",               "scratch_arg_infos",
+            "scratch_pass_by_ptr",       "scratch_param_num_regs",     "last_compiled_clobbers",
         };
 
         comptime {
@@ -1490,6 +1580,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.freeAssembledProcNames();
             self.assembled_proc_sources.clearRetainingCapacity();
             self.stack_alloca_slots.clearRetainingCapacity();
+            self.stack_box_slots.clearRetainingCapacity();
             self.vector_local_by_reg = .initFill(null);
             self.vector_local_mask = 0;
             self.current_proc_args = null;
@@ -1507,6 +1598,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = false;
             self.carry_slot = null;
             self.pending_cell_slot = null;
+            self.arena_ptr_slot = null;
+            self.arena_marks_slot = null;
             self.early_return_result_slot = null;
             self.early_return_ret_layout = null;
             self.current_proc_name = null;
@@ -1515,6 +1608,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.ret_ptr_slot = null;
             self.rc_queue_slot = null;
             self.uses_caller_stack_arg_base = false;
+            self.last_compiled_clobbers = null;
         }
 
         fn clearSymbolCaches(self: *Self) void {
@@ -1530,6 +1624,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const spare = &self.spare_proc_scope;
             std.mem.swap(@TypeOf(self.local_locations), &self.local_locations, &spare.local_locations);
             std.mem.swap(@TypeOf(self.stack_alloca_slots), &self.stack_alloca_slots, &spare.stack_alloca_slots);
+            std.mem.swap(@TypeOf(self.stack_box_slots), &self.stack_box_slots, &spare.stack_box_slots);
             std.mem.swap(@TypeOf(self.local_location_undo), &self.local_location_undo, &spare.local_location_undo);
             std.mem.swap(@TypeOf(self.stmt_locations), &self.stmt_locations, &spare.stmt_locations);
             std.mem.swap(@TypeOf(self.join_point_jumps), &self.join_point_jumps, &spare.join_point_jumps);
@@ -2058,16 +2153,33 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                     const cap_reg = try self.ensureInGeneralReg(capacity_loc);
 
-                    // roc_builtins_list_with_capacity(out, capacity, alignment, element_width, elements_refcounted, roc_ops)
-                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                    defer builder.deinit();
-                    try builder.addLeaArg(frame_ptr, result_offset);
-                    try builder.addRegArgWide64(cap_reg);
-                    self.codegen.freeGeneral(cap_reg);
-                    try builder.addImmArg(@intCast(list_abi.alignment_bytes));
-                    try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
-                    try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
-                    try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_with_capacity));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            // roc_builtins_list_with_capacity(out, capacity, alignment, element_width, elements_refcounted)
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, LowLevelBuiltins.listOp(.list_with_capacity));
+                        },
+                        .scoped_arena => {
+                            // roc_builtins_scoped_arena_list_with_capacity(out, arena, capacity, alignment, element_width)
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try self.callBuiltin(&builder, .scoped_arena_list_with_capacity);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_with_capacity
+                    }
                     return listStackAt(result_offset);
                 },
                 .list_append_unsafe => {
@@ -2535,12 +2647,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
 
                     const result_offset = self.codegen.allocStackSlot(roc_list_size);
-                    // Concat passes both lists' update modes.
-                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
-                    try self.callListBuiltin(list_abi, rc, &.{
-                        .{ .lea = result_offset }, .{ .list = list_a_off }, .{ .list = list_b_off },
-                        .elem_abi,                 .elem_rc,                .{ .imm_wide64 = @intCast(ll.unique_args & 0b11) },
-                    }, LowLevelBuiltins.listOp(.list_concat));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            // Concat passes both lists' update modes.
+                            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
+                            try self.callListBuiltin(list_abi, rc, &.{
+                                .{ .lea = result_offset }, .{ .list = list_a_off }, .{ .list = list_b_off },
+                                .elem_abi,                 .elem_rc,                .{ .imm_wide64 = @intCast(ll.unique_args & 0b11) },
+                            }, LowLevelBuiltins.listOp(.list_concat));
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addListBytesLenCapMemArgs(frame_ptr, list_a_off);
+                            try builder.addListBytesLenCapMemArgs(frame_ptr, list_b_off);
+                            try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                            try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                            try builder.addImmArgWide64(@intCast(ll.unique_args & 0b11));
+                            try self.callBuiltin(&builder, .scoped_arena_list_concat);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_concat
+                    }
                     return listStackAt(result_offset);
                 },
                 .list_append_range_within => {
@@ -3398,7 +3527,23 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     }
                     const a_off = try self.ensureOnStack(a_loc, roc_str_size);
                     const b_off = try self.ensureOnStack(b_loc, roc_str_size);
-                    return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(ll.op), updateModeImmForArg0(ll.unique_args));
+                    switch (ll.alloc_storage) {
+                        .heap => return try self.callStr2RocOpsToStr(a_off, b_off, LowLevelBuiltins.strOp(ll.op), updateModeImmForArg0(ll.unique_args)),
+                        .scoped_arena => {
+                            const result_offset = self.codegen.allocStackSlot(roc_str_size);
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, a_off);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, b_off);
+                            const flags: i64 = @intCast((ll.unique_args & 1) | (if (ll.op == .str_append) @as(u64, 2) else 0));
+                            try builder.addImmArgWide64(flags);
+                            try self.callBuiltin(&builder, .scoped_arena_str_concat);
+                            return .{ .stack_str = result_offset };
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_concat/str_append
+                    }
                 },
                 .str_contains => {
                     expectArgCount(ll.op, args, 2);
@@ -3620,7 +3765,22 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const str_loc, const spare_loc = try self.emitValueLocals(2, args);
                     const str_off = try self.ensureOnStack(str_loc, roc_str_size);
                     const spare_off = try self.ensureOnStack(spare_loc, 8);
-                    return try self.callStr1U64RocOpsToStr(str_off, spare_off, LowLevelBuiltins.strOp(.str_reserve), updateModeImmForArg0(ll.unique_args));
+                    switch (ll.alloc_storage) {
+                        .heap => return try self.callStr1U64RocOpsToStr(str_off, spare_off, LowLevelBuiltins.strOp(.str_reserve), updateModeImmForArg0(ll.unique_args)),
+                        .scoped_arena => {
+                            const result_offset = self.codegen.allocStackSlot(roc_str_size);
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addStrBytesLenCapMemArgs(frame_ptr, str_off);
+                            try builder.addMemArgWide64(frame_ptr, spare_off);
+                            try builder.addImmArgWide64(@intCast(ll.unique_args & 1));
+                            try self.callBuiltin(&builder, .scoped_arena_str_reserve);
+                            return .{ .stack_str = result_offset };
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_reserve
+                    }
                 },
                 .str_release_excess_capacity => {
                     expectArgCount(ll.op, args, 1);
@@ -3635,13 +3795,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const result_offset = self.codegen.allocStackSlot(roc_str_size);
                     const cap_reg = try self.ensureInGeneralReg(cap_loc);
 
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addLeaArg(frame_ptr, result_offset);
-                        try builder.addRegArgWide64(cap_reg);
-                        self.codegen.freeGeneral(cap_reg);
-                        try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_with_capacity));
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try self.callBuiltin(&builder, LowLevelBuiltins.strOp(.str_with_capacity));
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addLeaArg(frame_ptr, result_offset);
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addRegArgWide64(cap_reg);
+                            self.codegen.freeGeneral(cap_reg);
+                            try self.callBuiltin(&builder, .scoped_arena_str_with_capacity);
+                        },
+                        .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on str_with_capacity
                     }
                     return .{ .stack_str = result_offset };
                 },
@@ -4448,7 +4620,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 },
                             }
                         },
-                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant(
+                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => base.invariant(
                             "LirCodeGen invariant violated: num_sqrt received non-float return layout {s}",
                             .{@tagName(ll.ret_layout)},
                         ),
@@ -4607,18 +4779,35 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .general_reg = reg };
                     }
 
-                    // Allocate heap memory via allocateWithRefcountC
+                    // Allocate storage mechanically according to `ll.alloc_storage`.
                     const heap_ptr_slot: i32 = self.codegen.allocStackSlot(8);
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addImmArg(@intCast(elem_size));
-                        try builder.addImmArg(@intCast(elem_alignment));
-                        try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
-                        try self.callBuiltin(&builder, .allocate_with_refcount);
+                    switch (ll.alloc_storage) {
+                        .heap => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(elem_alignment));
+                            try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, .allocate_with_refcount);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
+                        },
+                        .stack_frame => {
+                            const slot = self.stack_box_slots.get(@backingInt(ll.stmt_id)) orelse unreachable; // proc prescan reserves a per-statement slot for every stack_frame box
+                            const tmp = try self.allocTempGeneral();
+                            try self.emitLeaStack(tmp, slot);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, tmp);
+                            self.codegen.freeGeneral(tmp);
+                        },
+                        .scoped_arena => {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(@max(elem_alignment, 1)));
+                            try self.callBuiltin(&builder, .scoped_arena_alloc);
+                            try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
+                        },
                     }
-                    // Save heap pointer to stack (generating the value expression may clobber registers)
-                    try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
 
                     // Generate the value expression
                     const value_loc = try self.emitValueLocal(GuardedList.at(args, 0));
@@ -4687,9 +4876,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .stack = .{ .offset = result_offset, .size = ValueSize.fromByteCount(elem_size) } };
                     }
                 },
-                .box_prepare_update => {
-                    // box_prepare_update(box) -> Box(value): consume one box
-                    // reference and return a unique box payload for mutation.
+                .box_prepare_update, .box_prepare_overwrite => {
+                    // box_prepare_update / box_prepare_overwrite(box) -> Box(value):
+                    // consume one box reference and return a unique box payload.
                     const ls = self.layout_store;
                     const ret_layout_data = ls.getLayout(ll.ret_layout);
 
@@ -4713,7 +4902,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const box_reg = try self.ensureInGeneralReg(box_loc);
                     defer self.codegen.freeGeneral(box_reg);
 
-                    const elem_incref_reg = if (box_abi.contains_refcounted)
+                    const elem_incref_reg = if (ll.op == .box_prepare_update and box_abi.contains_refcounted)
                         try self.emitBuiltinInternalRcHelperAddress(.incref, box_abi.elem_layout_idx.?)
                     else
                         null;
@@ -4731,14 +4920,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try builder.addImmArg(@intCast(elem_size));
                     try builder.addImmArg(@intCast(box_abi.elem_alignment));
                     try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
-                    if (elem_incref_reg) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
+                    if (ll.op == .box_prepare_update) {
+                        if (elem_incref_reg) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
+                    }
                     if (elem_decref_reg) |reg| try builder.addRegArg(reg) else try builder.addImmArg(0);
                     try builder.addImmArg(updateModeImmForArg0(ll.unique_args));
-                    try self.callBuiltin(&builder, .box_prepare_update);
+                    try self.callBuiltin(&builder, if (ll.op == .box_prepare_update) .box_prepare_update else .box_prepare_overwrite);
                     return try self.scalarRetReg();
                 },
                 .simd_load_16_unchecked => return self.generateSimdLoad(ll, args),
                 .simd_store_16_unchecked => return self.generateSimdStore(ll, args),
+                .simd_store_16_in_place_unchecked => return self.generateSimdStoreInPlace(args),
                 .simd_append_16 => return self.generateSimdAppend(ll, args),
                 .simd_add_wrap,
                 .simd_sub_wrap,
@@ -4760,6 +4952,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .simd_gte_lanes,
                 .simd_interleave_lo,
                 .simd_interleave_hi,
+                .simd_fadd,
+                .simd_fsub,
+                .simd_fmul,
+                .simd_fdiv,
+                .simd_fneg,
+                .simd_fabs,
+                .simd_fsqrt,
                 => return self.generateBasicSimdVector(ll, args),
                 .simd_splat => return self.generateSimdSplat(ll, args),
                 .simd_get_lane_unchecked => return self.generateSimdGetLane(args),
@@ -4877,19 +5076,32 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         return .{ .general_reg = reg };
                     }
 
-                    const heap_ptr_slot: i32 = self.codegen.allocStackSlot(8);
-                    {
-                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                        defer builder.deinit();
-                        try builder.addImmArg(@intCast(elem_size));
-                        try builder.addImmArg(@intCast(box_abi.elem_alignment));
-                        try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
-                        try self.callBuiltin(&builder, .allocate_with_refcount);
-                    }
-                    try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
-
-                    const heap_ptr = try self.allocTempGeneral();
-                    try self.emitLoad(widths.word_width, heap_ptr, frame_ptr, heap_ptr_slot);
+                    const heap_ptr: GeneralReg = switch (ll.alloc_storage) {
+                        .heap => blk_h: {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(box_abi.elem_alignment));
+                            try builder.addImmArg(if (box_abi.contains_refcounted) 1 else 0);
+                            try self.callBuiltin(&builder, .allocate_with_refcount);
+                            break :blk_h (try self.scalarRetReg()).general_reg;
+                        },
+                        .stack_frame => blk_s: {
+                            const slot = self.stack_box_slots.get(@backingInt(ll.stmt_id)) orelse unreachable; // proc prescan reserves a per-statement slot for every stack_frame box
+                            const reg = try self.allocTempGeneral();
+                            try self.emitLeaStack(reg, slot);
+                            break :blk_s reg;
+                        },
+                        .scoped_arena => blk_a: {
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            try builder.addImmArg(@intCast(elem_size));
+                            try builder.addImmArg(@intCast(@max(box_abi.elem_alignment, 1)));
+                            try self.callBuiltin(&builder, .scoped_arena_alloc);
+                            break :blk_a (try self.scalarRetReg()).general_reg;
+                        },
+                    };
                     try self.zeroMemAt(heap_ptr, elem_size);
                     return .{ .general_reg = heap_ptr };
                 },
@@ -5062,6 +5274,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i32x4 => .i32x4,
                 .u64x2 => .u64x2,
                 .i64x2 => .i64x2,
+                .f32x4 => .f32x4,
+                .f64x2 => .f64x2,
             };
         }
 
@@ -5282,9 +5496,54 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
         }
 
+        fn emitSimdSplatFromFloat(
+            self: *Self,
+            dst: FloatReg,
+            src: FloatReg,
+            kind: builtins.simd.Kind,
+        ) Allocator.Error!void {
+            switch (isa) {
+                .x86_64 => {
+                    if (self.cpu_level == .v1) {
+                        if (dst != src) try self.codegen.emit.movdqaRegReg(dst, src);
+                        switch (kind) {
+                            // SHUFPS xmm, xmm, 0x00
+                            .f32x4 => try self.codegen.emit.sseRegRegImm8(.map_0f, .none, 0xC6, dst, dst, 0x00),
+                            // UNPCKLPD xmm, xmm
+                            .f64x2 => try self.codegen.emit.sseRegReg(.map_0f, .p66, 0x14, dst, dst),
+                            .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat is only emitted for float SIMD kinds
+                        }
+                        return;
+                    }
+                    switch (kind) {
+                        // VBROADCASTSS xmm, xmm
+                        .f32x4 => try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, 0x18, dst, src),
+                        // VMOVDDUP xmm, xmm
+                        .f64x2 => try self.codegen.emit.vexRegReg(.map_0f, .pf2, false, 0x12, dst, src),
+                        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat is only emitted for float SIMD kinds
+                    }
+                },
+                .aarch64 => {
+                    switch (kind) {
+                        // DUP Vd.4S, Vn.S[0]
+                        .f32x4 => try self.codegen.emit.simdTwoReg(0x4E040400, dst, src),
+                        // DUP Vd.2D, Vn.D[0]
+                        .f64x2 => try self.codegen.emit.simdTwoReg(0x4E080400, dst, src),
+                        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float splat is only emitted for float SIMD kinds
+                    }
+                },
+            }
+        }
+
         fn generateSimdSplat(self: *Self, ll: anytype, args: anytype) Allocator.Error!ValueLocation {
             const kind = self.requireSimdKind(ll.ret_layout);
             const scalar_loc = try self.emitValueLocal(GuardedList.at(args, 0));
+            if (kind.isFloat()) {
+                const width: FloatWidth = if (kind == .f64x2) .f64 else .f32;
+                const result = try self.ensureInFloatRegWithProtected(scalar_loc, width, 0);
+                try self.emitSimdSplatFromFloat(result, result, kind);
+                return .{ .vector_reg = .{ .reg = result, .kind = kind } };
+            }
             const scalar = try self.ensureInGeneralReg(scalar_loc);
             defer self.codegen.freeGeneral(scalar);
             const result = try self.allocTempVector(0);
@@ -5360,6 +5619,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             64 => try self.emitLoad(.w64, result, index, slot),
                             else => unreachable, // SIMD lanes are 8, 16, 32, or 64 bits wide
                         }
+                        if (kind.isFloat()) {
+                            defer self.codegen.freeGeneral(result);
+                            const f_result = try self.allocTempVector(protected);
+                            try self.codegen.emit.movVectorFromGeneral(f_result, result, kind.laneBits() == 64);
+                            return .{ .float_reg = .{ .reg = f_result, .width = if (kind == .f64x2) .f64 else .f32 } };
+                        }
                         return .{ .general_reg = result };
                     }
                 },
@@ -5382,7 +5647,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
             }
             const shuffled = try self.allocTempVector(protected);
-            defer self.codegen.freeFloat(shuffled);
             switch (isa) {
                 .x86_64 => {
                     try self.codegen.emit.vexRegRegReg(.map_0f38, .p66, false, 0x00, shuffled, vector.reg, indices);
@@ -5391,6 +5655,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.codegen.emit.simdThreeReg(0x4E000000, shuffled, vector.reg, indices);
                 },
             }
+            if (kind.isFloat()) {
+                return .{ .float_reg = .{ .reg = shuffled, .width = if (kind == .f64x2) .f64 else .f32 } };
+            }
+            defer self.codegen.freeFloat(shuffled);
             const result = try self.allocTempGeneral();
             switch (isa) {
                 .x86_64 => {
@@ -5414,8 +5682,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const index = try self.ensureInGeneralReg(index_loc);
             defer self.codegen.freeGeneral(index);
             const scalar_loc = try self.emitValueLocal(GuardedList.at(args, 2));
-            const scalar = try self.ensureInGeneralReg(scalar_loc);
-            defer self.codegen.freeGeneral(scalar);
 
             // The index vectors are only needed to construct the mask. Releasing
             // them here keeps the remaining instruction sequence within the six
@@ -5444,10 +5710,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer self.codegen.freeFloat(mask);
             protected |= floatRegMask(mask);
 
-            const splat = try self.allocTempVector(protected);
+            const splat = splat: {
+                if (kind.isFloat()) {
+                    const width: FloatWidth = if (kind == .f64x2) .f64 else .f32;
+                    const v = try self.ensureInFloatRegWithProtected(scalar_loc, width, protected);
+                    try self.emitSimdSplatFromFloat(v, v, kind);
+                    break :splat v;
+                }
+                const scalar = try self.ensureInGeneralReg(scalar_loc);
+                defer self.codegen.freeGeneral(scalar);
+                const v = try self.allocTempVector(protected);
+                try self.emitSimdSplatFromGeneral(v, scalar, kind);
+                break :splat v;
+            };
             defer self.codegen.freeFloat(splat);
             protected |= floatRegMask(splat);
-            try self.emitSimdSplatFromGeneral(splat, scalar, kind);
             const result = try self.allocTempVector(protected);
             protected |= floatRegMask(result);
             try self.emitBasicSimdVector(.simd_bit_select, kind, result, mask, splat, vector.reg, protected);
@@ -5723,7 +6000,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .i16x8 => 0x23,
                         .u32x4 => 0x35,
                         .i32x4 => 0x25,
-                        .u64x2, .i64x2 => unreachable, // Builtin widen ops produce at most 64-bit lanes, so sources have at most 32-bit lanes
+                        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin widen ops produce at most 64-bit integer lanes, so sources have at most 32-bit integer lanes
                     };
                     try self.codegen.emit.vexRegReg(.map_0f38, .p66, false, opcode, dst, widened_source);
                 },
@@ -6649,7 +6926,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     defer self.releaseAcquiredVector(ones);
                     try self.emitX86PackedBinary(.map_0f, 0xF5, sums, vector, ones.reg);
                 },
-                .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // generateSimdSum calls this only for lanes of at most 16 bits
+                .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // generateSimdSum calls this only for integer lanes of at most 16 bits
             }
             try self.emitX86Shuffle(.dwords, other, sums, 0x4E);
             try self.emitX86PackedBinary(.map_0f, 0xFE, sums, sums, other);
@@ -6698,7 +6975,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .i8x16 => .i16x8,
                     .u16x8 => .u32x4,
                     .i16x8 => .i32x4,
-                    .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // the enclosing branch requires laneBits() <= 16
+                    .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // the enclosing branch requires integer laneBits() <= 16
                 };
                 const pairs = try self.allocTempVector(floatRegMask(vector.reg));
                 defer self.codegen.freeFloat(pairs);
@@ -6849,8 +7126,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return switch (kind) {
                 .u8x16, .i8x16 => 0,
                 .u16x8, .i16x8 => 1 << 22,
-                .u32x4, .i32x4 => 2 << 22,
-                .u64x2, .i64x2 => 3 << 22,
+                .u32x4, .i32x4, .f32x4 => 2 << 22,
+                .u64x2, .i64x2, .f64x2 => 3 << 22,
+            };
+        }
+
+        fn neonFloatSizeBit(kind: builtins.simd.Kind) u32 {
+            return switch (kind) {
+                .f32x4 => 0,
+                .f64x2 => 1 << 22,
+                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // NEON float size bit is only queried for float SIMD kinds
             };
         }
 
@@ -6858,14 +7143,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return switch (kind) {
                 .u8x16, .i8x16 => b,
                 .u16x8, .i16x8 => h,
-                .u32x4, .i32x4 => s,
-                .u64x2, .i64x2 => d,
+                .u32x4, .i32x4, .f32x4 => s,
+                .u64x2, .i64x2, .f64x2 => d,
             };
         }
 
-        fn emitX86PackedBinary(
+        fn emitX86PackedBinaryPrefix(
             self: *Self,
             map: anytype,
+            prefix: anytype,
             opcode: u8,
             dst: FloatReg,
             lhs: FloatReg,
@@ -6892,14 +7178,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     defer self.codegen.freeFloat(staged);
                     try self.codegen.emit.movdqaRegReg(staged, rhs);
                     try self.codegen.emit.movdqaRegReg(dst, lhs);
-                    try self.codegen.emit.sseRegReg(map, .p66, opcode, dst, staged);
+                    try self.codegen.emit.sseRegReg(map, prefix, opcode, dst, staged);
                     return;
                 }
                 if (dst != lhs) try self.codegen.emit.movdqaRegReg(dst, lhs);
-                try self.codegen.emit.sseRegReg(map, .p66, opcode, dst, rhs);
+                try self.codegen.emit.sseRegReg(map, prefix, opcode, dst, rhs);
                 return;
             }
-            try self.codegen.emit.vexRegRegReg(map, .p66, false, opcode, dst, lhs, rhs);
+            try self.codegen.emit.vexRegRegReg(map, prefix, false, opcode, dst, lhs, rhs);
+        }
+
+        fn emitX86PackedBinary(
+            self: *Self,
+            map: anytype,
+            opcode: u8,
+            dst: FloatReg,
+            lhs: FloatReg,
+            rhs: FloatReg,
+        ) Allocator.Error!void {
+            return self.emitX86PackedBinaryPrefix(map, .p66, opcode, dst, lhs, rhs);
         }
 
         /// `pshufd`, `pshuflw`, or `pshufhw`: permute the lanes of `src` into
@@ -7094,6 +7391,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     );
                 },
                 .u8x16, .i16x8 => unreachable, // their PMIN/PMAX forms are SSE2, so the caller emits them directly
+                .f32x4, .f64x2 => unreachable, // integer min/max baseline helper is never called for float SIMD kinds
             }
         }
 
@@ -7166,6 +7464,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 simd_gte_lanes = @backingInt(lir.LowLevel.simd_gte_lanes),
                 simd_interleave_lo = @backingInt(lir.LowLevel.simd_interleave_lo),
                 simd_interleave_hi = @backingInt(lir.LowLevel.simd_interleave_hi),
+                simd_fadd = @backingInt(lir.LowLevel.simd_fadd),
+                simd_fsub = @backingInt(lir.LowLevel.simd_fsub),
+                simd_fmul = @backingInt(lir.LowLevel.simd_fmul),
+                simd_fdiv = @backingInt(lir.LowLevel.simd_fdiv),
+                simd_fneg = @backingInt(lir.LowLevel.simd_fneg),
+                simd_fabs = @backingInt(lir.LowLevel.simd_fabs),
+                simd_fsqrt = @backingInt(lir.LowLevel.simd_fsqrt),
             };
             const basic_op = narrowEnum(BasicSimdOp, op);
             switch (isa) {
@@ -7211,7 +7516,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             const is_max = op == .simd_max;
                             const map: @TypeOf(self.codegen.emit).VexMap = switch (kind) {
                                 .u8x16, .i16x8 => .map_0f,
-                                .i8x16, .u16x8, .u32x4, .i32x4, .u64x2, .i64x2 => .map_0f38,
+                                .i8x16, .u16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => .map_0f38,
                             };
                             const opcode: u8 = switch (kind) {
                                 .u8x16 => if (is_max) 0xDE else 0xDA,
@@ -7220,7 +7525,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .i16x8 => if (is_max) 0xEE else 0xEA,
                                 .u32x4 => if (is_max) 0x3F else 0x3B,
                                 .i32x4 => if (is_max) 0x3D else 0x39,
-                                .u64x2, .i64x2 => base.invariant("LIR/codegen invariant violated: x86 packed min/max has no 64-bit lane form", .{}),
+                                .u64x2, .i64x2, .f32x4, .f64x2 => base.invariant("LIR/codegen invariant violated: x86 integer packed min/max does not support this SIMD kind", .{}),
                             };
                             try self.emitX86PackedBinary(map, opcode, dst, lhs, r.?);
                         },
@@ -7318,6 +7623,56 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         },
                         .simd_interleave_lo => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x60, 0x61, 0x62, 0x6C), dst, lhs, r.?),
                         .simd_interleave_hi => try self.emitX86PackedBinary(.map_0f, x86PackedOpcode(kind, 0x68, 0x69, 0x6A, 0x6D), dst, lhs, r.?),
+                        .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv => {
+                            const prefix: @TypeOf(self.codegen.emit).VexPrefix = switch (kind) {
+                                .f32x4 => .none,
+                                .f64x2 => .p66,
+                                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // float binary op requires a float SIMD kind
+                            };
+                            const opcode: u8 = if (basic_op == .simd_fadd)
+                                0x58
+                            else if (basic_op == .simd_fsub)
+                                0x5C
+                            else if (basic_op == .simd_fmul)
+                                0x59
+                            else if (basic_op == .simd_fdiv)
+                                0x5E
+                            else
+                                unreachable; // enclosing prong matches only fadd/fsub/fmul/fdiv
+                            try self.emitX86PackedBinaryPrefix(.map_0f, prefix, opcode, dst, lhs, r.?);
+                        },
+                        .simd_fneg => {
+                            const mask_bits: u128 = switch (kind) {
+                                .f32x4 => 0x8000_0000_8000_0000_8000_0000_8000_0000,
+                                .f64x2 => 0x8000_0000_0000_0000_8000_0000_0000_0000,
+                                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // simd_fneg requires a float SIMD kind
+                            };
+                            const mask = try self.materializeVectorConstant(mask_bits, protected_mask);
+                            defer self.releaseAcquiredVector(mask);
+                            try self.emitX86PackedBinary(.map_0f, 0xEF, dst, lhs, mask.reg);
+                        },
+                        .simd_fabs => {
+                            const mask_bits: u128 = switch (kind) {
+                                .f32x4 => 0x7FFF_FFFF_7FFF_FFFF_7FFF_FFFF_7FFF_FFFF,
+                                .f64x2 => 0x7FFF_FFFF_FFFF_FFFF_7FFF_FFFF_FFFF_FFFF,
+                                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // simd_fabs requires a float SIMD kind
+                            };
+                            const mask = try self.materializeVectorConstant(mask_bits, protected_mask);
+                            defer self.releaseAcquiredVector(mask);
+                            try self.emitX86PackedBinary(.map_0f, 0xDB, dst, lhs, mask.reg);
+                        },
+                        .simd_fsqrt => {
+                            const prefix: @TypeOf(self.codegen.emit).VexPrefix = switch (kind) {
+                                .f32x4 => .none,
+                                .f64x2 => .p66,
+                                .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // simd_fsqrt requires a float SIMD kind
+                            };
+                            if (self.cpu_level == .v1) {
+                                try self.codegen.emit.sseRegReg(.map_0f, prefix, 0x51, dst, lhs);
+                            } else {
+                                try self.codegen.emit.vexRegReg(.map_0f, prefix, false, 0x51, dst, lhs);
+                            }
+                        },
                     }
                     return;
                 },
@@ -7338,7 +7693,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const opcode: u32 = switch (kind) {
                         .u8x16, .u16x8, .u32x4 => if (is_max) 0x6E206400 else 0x6E206C00,
                         .i8x16, .i16x8, .i32x4 => if (is_max) 0x4E206400 else 0x4E206C00,
-                        .u64x2, .i64x2 => unreachable, // NEON has no 64-bit lane min/max; the compare-and-select branch above handles them
+                        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // NEON integer min/max handles only 8/16/32-bit integer lanes
                     };
                     try self.codegen.emit.simdThreeReg(opcode | size, dst, lhs, r.?);
                 },
@@ -7357,6 +7712,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .simd_gte_lanes => try self.codegen.emit.simdThreeReg((if (kind.isSigned()) @as(u32, 0x4E203C00) else 0x6E203C00) | size, dst, lhs, r.?),
                 .simd_interleave_lo => try self.codegen.emit.simdThreeReg(0x4E003800 | size, dst, lhs, r.?),
                 .simd_interleave_hi => try self.codegen.emit.simdThreeReg(0x4E007800 | size, dst, lhs, r.?),
+                .simd_fadd => try self.codegen.emit.simdThreeReg(0x4E20D400 | neonFloatSizeBit(kind), dst, lhs, r.?),
+                .simd_fsub => try self.codegen.emit.simdThreeReg(0x4EA0D400 | neonFloatSizeBit(kind), dst, lhs, r.?),
+                .simd_fmul => try self.codegen.emit.simdThreeReg(0x6E20DC00 | neonFloatSizeBit(kind), dst, lhs, r.?),
+                .simd_fdiv => try self.codegen.emit.simdThreeReg(0x6E20FC00 | neonFloatSizeBit(kind), dst, lhs, r.?),
+                .simd_fneg => try self.codegen.emit.simdTwoReg(0x6EA0F800 | neonFloatSizeBit(kind), dst, lhs),
+                .simd_fabs => try self.codegen.emit.simdTwoReg(0x4EA0F800 | neonFloatSizeBit(kind), dst, lhs),
+                .simd_fsqrt => try self.codegen.emit.simdTwoReg(0x6EA1F800 | neonFloatSizeBit(kind), dst, lhs),
             }
         }
 
@@ -7410,7 +7772,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const index_reg = try self.ensureInGeneralReg(index_loc);
             defer self.codegen.freeGeneral(index_reg);
             const abi = self.layout_store.builtinListAbi(self.localLayout(GuardedList.at(args, 0)));
-            std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4);
+            std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4 or abi.elem_size == 8);
             if (abi.elem_size > 1) try self.emitShiftImm(.shl, widths.word_width, index_reg, index_reg, @intCast(@ctz(abi.elem_size)));
             const bytes_reg = try self.allocTempGeneral();
             defer self.codegen.freeGeneral(bytes_reg);
@@ -7459,6 +7821,27 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try builder.addImmArg(@backingInt(builtins.utils.UpdateMode.Immutable));
             try self.callBuiltin(&builder, .simd_store_16);
             return .{ .list_stack = .{ .struct_offset = result_offset, .data_offset = 0, .num_elements = 0 } };
+        }
+
+        fn generateSimdStoreInPlace(self: *Self, args: anytype) Allocator.Error!ValueLocation {
+            const vector_local = GuardedList.at(args, 0);
+            const list_local = GuardedList.at(args, 1);
+            const kind = self.requireSimdKind(self.localLayout(vector_local));
+            const vector = try self.acquireVectorLocal(vector_local, kind, 0);
+            defer self.releaseAcquiredVector(vector);
+            const list_offset = try self.simdListOffset(list_local);
+            const index_loc = try self.emitValueLocal(GuardedList.at(args, 2));
+            const index_reg = try self.ensureInGeneralReg(index_loc);
+            defer self.codegen.freeGeneral(index_reg);
+            const abi = self.layout_store.builtinListAbi(self.localLayout(list_local));
+            std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4 or abi.elem_size == 8);
+            if (abi.elem_size > 1) try self.emitShiftImm(.shl, widths.word_width, index_reg, index_reg, @intCast(@ctz(abi.elem_size)));
+            const bytes_reg = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(bytes_reg);
+            try self.emitLoad(widths.word_width, bytes_reg, frame_ptr, list_offset);
+            try self.codegen.emitAdd(widths.word_width, bytes_reg, bytes_reg, index_reg);
+            try self.codegen.emitStoreV128(bytes_reg, 0, vector.reg);
+            return try self.emitValueLocal(list_local);
         }
 
         fn generateSimdAppend(self: *Self, ll: anytype, args: anytype) Allocator.Error!ValueLocation {
@@ -8152,11 +8535,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
 
             const result_offset = self.codegen.allocStackSlot(roc_list_size);
-            const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
-            try self.callListBuiltin(list_abi, rc, &.{
-                .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .mem = spare_off },
-                .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
-            }, builtin_fn);
+            switch (ll.alloc_storage) {
+                .heap => {
+                    const rc = try self.listElemCallbacks(list_abi, .incref_and_decref);
+                    try self.callListBuiltin(list_abi, rc, &.{
+                        .{ .lea = result_offset },                           .{ .list = list_off }, .{ .imm = @intCast(list_abi.alignment_bytes) },   .{ .mem = spare_off },
+                        .{ .imm = @intCast(list_abi.elem_size_align.size) }, .elem_rc,              .{ .imm = updateModeImmForArg0(ll.unique_args) },
+                    }, builtin_fn);
+                },
+                .scoped_arena => {
+                    var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                    defer builder.deinit();
+                    try builder.addLeaArg(frame_ptr, result_offset);
+                    try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                    try builder.addListBytesLenCapMemArgs(frame_ptr, list_off);
+                    try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                    try builder.addImmArg(@intCast(list_abi.elem_size_align.size));
+                    try builder.addMemArgWide64(frame_ptr, spare_off);
+                    const for_append: u64 = if (builtin_fn == LowLevelBuiltins.listOp(.list_reserve_for_append)) 2 else 0;
+                    try builder.addImmArgWide64(@intCast((ll.unique_args & 1) | for_append));
+                    try self.callBuiltin(&builder, .scoped_arena_list_reserve);
+                },
+                .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on list_reserve
+            }
             return listStackAt(result_offset);
         }
 
@@ -8358,7 +8759,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         switch (runtime_layout_idx) {
                             .u128 => .unsigned,
                             .i128, .dec => .signed,
-                            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .opaque_ptr, .zst, .f32, .f64, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant(
+                            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .opaque_ptr, .zst, .f32, .f64, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => base.invariant(
                                 "LirCodeGen invariant violated: stack_i128 stable location used for non-wide layout {d}",
                                 .{@backingInt(runtime_layout_idx)},
                             ),
@@ -8576,6 +8977,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .decref,
                     .decref_if_initialized,
                     .free,
+                    .arena_enter,
+                    .arena_exit,
                     .ret,
                     .switch_stmt,
                     .switch_initialized_payload,
@@ -8604,6 +9007,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const stmt = self.store.getCFStmt(id);
                 const at = indexes.nodeOf(id).?;
                 if (stmt == .assign_low_level) {
+                    const s = stmt.assign_low_level;
+                    if ((s.op == .box_box or s.op == .box_alloc_zeroed) and self.store.stmtRowOrDefault(s.extra).alloc_storage == .stack_frame) {
+                        const box_abi = self.layout_store.builtinBoxAbi(self.localLayout(s.target));
+                        if (box_abi.elem_size > 0) {
+                            try self.stack_box_slots.put(@backingInt(id), self.codegen.allocStackSlot(box_abi.elem_size));
+                        }
+                    }
                     if (OverflowFusion.findResultConsumer(self.store, id)) |fusion| {
                         // The producer emits the consumer's result early. Keep
                         // those bytes live through its nominal definition site.
@@ -8775,12 +9185,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i8 => widths.scalar_bits - 8,
                 .i16 => widths.scalar_bits - 16,
                 .i32 => widths.scalar_bits - 32,
-                .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => 0,
+                .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => 0,
             };
             // Determine if this is an unsigned type (for division/modulo/comparisons)
             const is_unsigned = switch (operand_layout) {
                 layout.Idx.u8, layout.Idx.u16, layout.Idx.u32, layout.Idx.u64, layout.Idx.u128 => true,
-                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
             const family_entry = CheckedArithmetic.classify(op);
             const checked_op = crashingBinaryOp(op);
@@ -8801,7 +9211,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .u8, .i8 => widths.scalar_bits - 3,
                 .u16, .i16 => widths.scalar_bits - 4,
                 .u32, .i32 => widths.scalar_bits - 5,
-                .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => widths.scalar_bits - 6,
+                .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => widths.scalar_bits - 6,
             };
 
             if (narrow_signed_shift > 0 and !is_unsigned) {
@@ -9003,7 +9413,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .u8, .u16, .u32, .i8, .i16, .i32 => try self.emitNarrowIntRangeFlag(flag_reg, result_reg, operand_layout),
                 .u64 => try self.emitSetCond(widths.word_width, flag_reg, if (operation == .add) condCode(.unsigned_add_overflow) else condCode(.unsigned_sub_overflow)),
                 .i64 => try self.emitSetCond(widths.word_width, flag_reg, condCode(.overflow)),
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {
                     if (builtin.mode == .debug) std.debug.assert(!is_unsigned or operand_layout == .u128);
                     base.invariant("LIR/codegen invariant violated: add/sub overflow flag requested for layout {d}", .{@backingInt(operand_layout)});
                 },
@@ -9020,7 +9430,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i8 => .{ .min = std.math.minInt(i8), .max = std.math.maxInt(i8) },
                 .i16 => .{ .min = std.math.minInt(i16), .max = std.math.maxInt(i16) },
                 .i32 => .{ .min = std.math.minInt(i32), .max = std.math.maxInt(i32) },
-                .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // callers reach this only from .u8/.u16/.u32/.i8/.i16/.i32 prongs
+                .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // callers reach this only from .u8/.u16/.u32/.i8/.i16/.i32 prongs
             };
         }
 
@@ -9098,7 +9508,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         if (rhs_temp) |temp| self.codegen.freeGeneral(temp);
                     },
                 },
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {
                     base.invariant("LIR/codegen invariant violated: multiply overflow flag requested for layout {d}", .{@backingInt(operand_layout)});
                 },
             }
@@ -9117,7 +9527,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .u8, .u16, .u32, .i8, .i16, .i32 => try self.emitNarrowIntRangeCheck(result_reg, operand_layout, message),
                 .u64 => try self.emitCrashOnCond(unsignedAddSubOverflowCond(op), message),
                 .i64 => try self.emitCrashOnCond(condCode(.overflow), message),
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {
                     if (builtin.mode == .debug) {
                         std.debug.assert(!is_unsigned or operand_layout == .u128);
                     }
@@ -9229,7 +9639,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 },
                 .i64 => try self.emitCheckedI64Mul(result_reg, lhs_reg, rhs_reg, message),
                 .u64 => try self.emitCheckedU64Mul(result_reg, lhs_reg, rhs_reg, message),
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => base.invariant("LIR/codegen invariant violated: checked multiply requested for layout {d}", .{@backingInt(operand_layout)}),
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => base.invariant("LIR/codegen invariant violated: checked multiply requested for layout {d}", .{@backingInt(operand_layout)}),
             }
         }
 
@@ -9293,7 +9703,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (operand_layout) {
                 .u128 => try self.emitCrashOnCond(unsignedAddSubOverflowCond(op), message),
                 .i128 => try self.emitCrashOnCond(condCode(.overflow), message),
-                .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+                .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
             }
         }
 
@@ -10545,7 +10955,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .u16, .i16 => 16,
                 .u32, .i32 => 32,
                 .u64, .i64 => 64,
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel maps bit counts only onto integer types; the caller routes 128-bit operands to generateBitCount128
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // BuiltinLowLevel maps bit counts only onto integer types; the caller routes 128-bit operands to generateBitCount128
             };
             const src_reg = try self.ensureInGeneralReg(inner_loc);
             const work = try self.allocTempGeneral();
@@ -11118,7 +11528,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i8, .i16, .i32, .i64, .i128, .dec => true,
                 .u8, .u16, .u32, .u64, .u128 => false,
                 .f32, .f64 => return self.generateFloatAbs(val_loc, operand_layout),
-                .bool, .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
+                .bool, .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {
                     base.invariant(
                         "LIR/codegen invariant violated: num_abs unsupported operand layout {s}",
                         .{@tagName(operand_layout)},
@@ -11241,7 +11651,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const is_signed = switch (operand_layout) {
                 .i8, .i16, .i32, .i64 => true,
                 .u8, .u16, .u32, .u64 => false,
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
 
             const a_reg = try self.ensureInGeneralReg(a_loc);
@@ -11256,7 +11666,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .i8 => widths.scalar_bits - 8,
                     .i16 => widths.scalar_bits - 16,
                     .i32 => widths.scalar_bits - 32,
-                    .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => 0,
+                    .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => 0,
                 };
                 if (shift_amount > 0) {
                     try self.emitShiftImm(.shl, widths.scalar_width, a_reg, a_reg, shift_amount);
@@ -11885,7 +12295,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .i8 => widths.scalar_bits - 8,
                 .i16 => widths.scalar_bits - 16,
                 .i32 => widths.scalar_bits - 32,
-                .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => return,
+                .bool, .str, .u8, .u16, .u32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => return,
             };
 
             try self.emitShiftImm(.shl, widths.scalar_width, reg, reg, shift_amount);
@@ -13042,6 +13452,34 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
             }
 
+            if (try NativeBridge.tryEmitAArch64ShrinkwrapRcHelper(self, payload, helper_plan)) |sw| {
+                try self.recordUnwindFunction(
+                    body_start,
+                    self.codegen.currentOffset(),
+                    0,
+                    0,
+                    0,
+                    sw.sw_callee_mask,
+                    @intCast(sw.ret_off - body_start),
+                    false,
+                );
+                self.codegen.stack_offset = saved_stack_offset;
+                self.codegen.callee_saved_used = saved_callee_saved_used;
+                self.codegen.callee_saved_available = saved_callee_saved_available;
+                self.codegen.free_general = saved_free_general;
+                self.codegen.free_float = saved_free_float;
+                self.ret_ptr_slot = saved_ret_ptr_slot;
+                self.uses_caller_stack_arg_base = saved_uses_caller_stack_arg_base;
+                try self.codegen.patchJump(skip_jump, self.codegen.currentOffset());
+                try self.code_regions.append(self.allocator, .{
+                    .start = helper_region_start,
+                    .end = self.codegen.currentOffset(),
+                    .entry = body_start - helper_region_start,
+                    .kind = .{ .rc_helper = cache_key },
+                });
+                return body_start;
+            }
+
             const ptr_slot = self.codegen.allocStackSlot(8);
             const ptr_arg_reg = self.getArgumentRegister(0);
             try self.codegen.emitStoreStack(widths.word_width, ptr_slot, ptr_arg_reg);
@@ -13166,7 +13604,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn fieldLocationFromLayout(self: *Self, field_base: i32, _: u32, field_layout_idx: layout.Idx) ValueLocation {
             return switch (field_layout_idx) {
                 .zst => .{ .immediate_i64 = 0 },
-                .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => self.stackLocationForLayout(field_layout_idx, field_base),
+                .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => self.stackLocationForLayout(field_layout_idx, field_base),
             };
         }
 
@@ -13529,12 +13967,25 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, null_reg);
                 self.codegen.freeGeneral(null_reg);
             } else {
-                var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-                defer builder.deinit();
-                try builder.addImmArg(@intCast(total_data_bytes));
-                try builder.addImmArg(@intCast(list_abi.alignment_bytes));
-                try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
-                try self.callBuiltin(&builder, .allocate_with_refcount);
+                switch (list.storage) {
+                    .heap => {
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addImmArg(@intCast(total_data_bytes));
+                        try builder.addImmArg(@intCast(list_abi.alignment_bytes));
+                        try builder.addImmArg(if (list_abi.elements_refcounted) 1 else 0);
+                        try self.callBuiltin(&builder, .allocate_with_refcount);
+                    },
+                    .scoped_arena => {
+                        var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                        defer builder.deinit();
+                        try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                        try builder.addImmArg(@intCast(total_data_bytes));
+                        try builder.addImmArg(@intCast(@max(list_abi.alignment_bytes, 8)));
+                        try self.callBuiltin(&builder, .scoped_arena_alloc);
+                    },
+                    .stack_frame => unreachable, // ArenaLower.verifyLowered rejects stack_frame on assign_list
+                }
 
                 try self.emitStore(widths.word_width, frame_ptr, heap_ptr_slot, ret_reg_0);
             }
@@ -13894,7 +14345,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// has a dynamic parameter or result, or the target is dynamic.
         fn callIsDynamic(self: *Self, proc_id: lir.LIR.LirProcSpecId, target_local: LocalId) bool {
             const callee = self.store.getProcSpec(proc_id);
-            if (callee.dyn_result != .none or callee.takesPendingCell() or self.localDyn(target_local) != null) return true;
+            if (callee.dyn_result != .none or callee.takesPendingCell() or self.store.procArenaInfo(proc_id).takes_caller_arena or self.localDyn(target_local) != null) return true;
             const params = self.store.getLocalSpan(callee.args);
             for (0..params.len) |i| {
                 if (self.localDyn(GuardedList.at(params, i)) != null) return true;
@@ -13919,7 +14370,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             );
             const carries = callee.takesTailCarry();
             const takes_pending = callee.takesPendingCell();
-            const count = arg_refs.len + @intFromBool(callee.dyn_result != .none) + @intFromBool(carries) + @intFromBool(takes_pending);
+            const takes_arena = self.store.procArenaInfo(proc_id).takes_caller_arena;
+            const count = arg_refs.len + @intFromBool(callee.dyn_result != .none) + @intFromBool(carries) + @intFromBool(takes_pending) + @intFromBool(takes_arena);
             const arg_locs = try self.allocator.alloc(ValueLocation, count);
             defer self.allocator.free(arg_locs);
             const arg_layouts = try self.allocator.alloc(layout.Idx, count);
@@ -13965,13 +14417,18 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             if (carries) {
                 // An ordinary call's arguments stay in this frame: no carry.
-                const index = count - 1 - @intFromBool(takes_pending);
+                const index = count - 1 - @intFromBool(takes_pending) - @intFromBool(takes_arena);
                 arg_layouts[index] = .opaque_ptr;
                 arg_locs[index] = .{ .immediate_i64 = 0 };
             }
             if (takes_pending) {
+                const index = count - 1 - @intFromBool(takes_arena);
+                arg_layouts[index] = .opaque_ptr;
+                arg_locs[index] = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot());
+            }
+            if (takes_arena) {
                 arg_layouts[count - 1] = .opaque_ptr;
-                arg_locs[count - 1] = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot());
+                arg_locs[count - 1] = self.stackLocationForLayout(.opaque_ptr, self.arena_ptr_slot.?);
             }
 
             const value_loc = if (callee.linked)
@@ -14069,6 +14526,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // The callee leaves its pending call where this procedure's
                 // caller waits for this procedure's.
                 try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, self.pendingCellSlot()), .layout_idx = .opaque_ptr, .num_regs = 1 });
+            }
+            if (self.store.procArenaInfo(call.proc).takes_caller_arena) {
+                try self.scratch_arg_infos.append(.{ .loc = self.stackLocationForLayout(.opaque_ptr, self.arena_ptr_slot.?), .layout_idx = .opaque_ptr, .num_regs = 1 });
             }
             const arg_infos = self.scratch_arg_infos.sliceFromStart(arg_infos_start);
 
@@ -15814,12 +16274,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             );
         }
 
-        /// Allocate a short-lived floating-point register used only during instruction selection.
+        /// Allocate a short-lived floating-point register used only during instruction selection,
+        /// spilling a resident vector local if the shared FP/vector register pool is full.
         fn allocTempFloat(self: *Self) Allocator.Error!FloatReg {
-            return self.codegen.allocFloat() orelse base.invariant(
-                "LirCodeGen invariant violated: bounded instruction selection exhausted the float-register pool",
-                .{},
-            );
+            return self.allocTempVector(0);
         }
 
         fn floatRegMask(reg: FloatReg) u32 {
@@ -16281,7 +16739,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .noreturn,
                     => loc,
                 },
-                .bool, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => loc,
+                .bool, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => loc,
             };
         }
 
@@ -16323,6 +16781,17 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Ensure a value is in a floating-point register at exactly `width`.
         /// This never widens F32 values to F64.
         fn ensureInFloatReg(self: *Self, loc_in: ValueLocation, width: FloatWidth) Allocator.Error!FloatReg {
+            return self.ensureInFloatRegWithProtected(loc_in, width, 0);
+        }
+
+        /// Like `ensureInFloatReg`, spilling a non-protected resident vector local if
+        /// the shared FP/vector register pool is full.
+        fn ensureInFloatRegWithProtected(
+            self: *Self,
+            loc_in: ValueLocation,
+            width: FloatWidth,
+            protected_mask: u32,
+        ) Allocator.Error!FloatReg {
             var loc = loc_in;
             while (true) switch (loc) {
                 .float_reg => |float| {
@@ -16335,7 +16804,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     return float.reg;
                 },
                 .immediate_f32 => |val| {
-                    const reg = try self.allocTempFloat();
+                    const reg = try self.allocTempVector(protected_mask);
                     if (width != .f32) {
                         base.invariant("LIR/codegen invariant violated: requested F64 register from F32 immediate", .{});
                     }
@@ -16355,7 +16824,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     return reg;
                 },
                 .immediate_f64 => |val| {
-                    const reg = try self.allocTempFloat();
+                    const reg = try self.allocTempVector(protected_mask);
                     if (width != .f64) {
                         base.invariant("LIR/codegen invariant violated: requested F32 register from F64 immediate", .{});
                     }
@@ -16386,7 +16855,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     return reg;
                 },
                 .stack => |s| {
-                    const reg = try self.allocTempFloat();
+                    const reg = try self.allocTempVector(protected_mask);
                     if (width == .f32) {
                         if (s.size != .dword) {
                             base.invariant(
@@ -16566,7 +17035,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         },
                     }
                 },
-                .bool, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {
+                .bool, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {
                     // Check if this is a composite type (record/tuple/list) via layout store
                     const ls = self.layout_store;
                     const layout_val = ls.getLayout(self.runtimeRepresentationLayoutIdx(result_layout));
@@ -18513,7 +18982,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .list_clear => .clear,
                 .list_release_excess_capacity => .release_excess_capacity,
                 .list_reverse => .reverse,
-                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .box_prepare_overwrite, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
             };
         }
 
@@ -18551,7 +19020,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.freeGenerals(.{ temp, to, from });
                     return self.finishTarget(dst_local, dst);
                 },
-                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+                .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .box_prepare_overwrite, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
             }
             const list_op = boxyListOp(assign.op) orelse base.invariant(
                 "LIR/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -18974,25 +19443,51 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 });
             }
 
-            for (proc_specs, 0..) |proc, i| {
-                if (proc.is_static_initializer) continue;
-                if (self.proc_registry.get(@intCast(i))) |registered| {
-                    if (registered.code_start != .none) continue;
+            if (self.optimize_native and proc_specs.len > 1) {
+                const order = try NativeBridge.computeBottomUpProcOrder(self, proc_specs);
+                defer self.allocator.free(order);
+                for (order) |idx| {
+                    const proc = proc_specs[idx];
+                    if (proc.is_static_initializer) continue;
+                    if (self.proc_registry.get(idx)) |registered| {
+                        if (registered.code_start != .none) continue;
+                    }
+                    if (proc.linked) {
+                        base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{idx});
+                    }
+                    if (proc.external) {
+                        base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{idx});
+                    }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.emitBranchIslandIfNeeded();
+                            try self.codegen.compactBranchSites();
+                        },
+                        .x86_64 => {},
+                    }
+                    try self.compileProcSpec(@fromBackingInt(idx), proc);
                 }
-                if (proc.linked) {
-                    base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{i});
+            } else {
+                for (proc_specs, 0..) |proc, i| {
+                    if (proc.is_static_initializer) continue;
+                    if (self.proc_registry.get(@intCast(i))) |registered| {
+                        if (registered.code_start != .none) continue;
+                    }
+                    if (proc.linked) {
+                        base.invariant("Dev/codegen invariant violated: an image compiles procedure {d}, which another object of a link defines", .{i});
+                    }
+                    if (proc.external) {
+                        base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
+                    }
+                    switch (isa) {
+                        .aarch64 => {
+                            try self.emitBranchIslandIfNeeded();
+                            try self.codegen.compactBranchSites();
+                        },
+                        .x86_64 => {},
+                    }
+                    try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
                 }
-                if (proc.external) {
-                    base.invariant("Dev/codegen invariant violated: external proc {d} had no object-cache entry spliced before compilation", .{i});
-                }
-                switch (isa) {
-                    .aarch64 => {
-                        try self.emitBranchIslandIfNeeded();
-                        try self.codegen.compactBranchSites();
-                    },
-                    .x86_64 => {},
-                }
-                try self.compileProcSpec(@fromBackingInt(@intCast(i)), proc);
             }
 
             try self.patchPendingCalls();
@@ -19090,6 +19585,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const ice = base.ice_context.enter(.{ .phase = .codegen, .stage = "dev backend", .proc = self.store.iceContextProc(proc_id) });
             defer ice.leave();
             const key: u32 = @backingInt(proc_id);
+            if (self.optimize_native and try NativeBridge.isPureScalarNativePipelineEligible(self, proc)) {
+                return NativeBridge.compileProcWithNativeMachPipeline(self, proc_id, proc);
+            }
             const stack_probe_required = proc.stack_probe == .required;
             // Save current state - procedure has its own scope that shouldn't pollute caller
             const saved_stack_offset = self.codegen.stack_offset;
@@ -19105,6 +19603,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const saved_proc_has_dyn_region = self.proc_has_dyn_region;
             const saved_carry_slot = self.carry_slot;
             const saved_pending_cell_slot = self.pending_cell_slot;
+            const saved_arena_ptr_slot = self.arena_ptr_slot;
+            const saved_arena_marks_slot = self.arena_marks_slot;
             const saved_tail_exit_patches_len = self.tail_exit_patches.items.len;
             const saved_current_proc_name = self.current_proc_name;
             const saved_current_proc_frame_locals = self.current_proc_frame_locals;
@@ -19130,6 +19630,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = false;
             self.carry_slot = null;
             self.pending_cell_slot = null;
+            self.arena_ptr_slot = null;
+            self.arena_marks_slot = null;
             self.current_proc_name = proc.name;
             self.current_proc_frame_locals = proc.frame_locals;
             self.current_proc_args = proc.args;
@@ -19198,7 +19700,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.proc_has_dyn_region = saved_proc_has_dyn_region;
                 self.carry_slot = saved_carry_slot;
                 self.pending_cell_slot = saved_pending_cell_slot;
-                self.pending_cell_slot = saved_pending_cell_slot;
+                self.arena_ptr_slot = saved_arena_ptr_slot;
+                self.arena_marks_slot = saved_arena_marks_slot;
                 self.tail_exit_patches.shrinkRetainingCapacity(saved_tail_exit_patches_len);
                 self.current_proc_name = saved_current_proc_name;
                 self.current_proc_frame_locals = saved_current_proc_frame_locals;
@@ -19244,7 +19747,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // Bind parameters to argument registers. Large returns use a hidden
                 // first argument register for the return buffer.
                 const initial_param_reg_idx: u8 = if (needs_ret_ptr) 1 else 0;
-                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell());
+                const proc_arena = self.store.procArenaInfo(proc_id);
+                try self.bindProcParams(proc.args, initial_param_reg_idx, proc.dyn_result.get(), proc.takesTailCarry(), proc.takesPendingCell(), proc_arena.takes_caller_arena);
+            }
+            {
+                const proc_arena = self.store.procArenaInfo(proc_id);
+                if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+                    const arena_struct_slot = self.codegen.allocStackSlot(32);
+                    try self.zeroStackArea(arena_struct_slot, 32);
+                    const ptr_slot = self.codegen.allocStackSlot(target_ptr_size);
+                    const tmp = try self.allocTempGeneral();
+                    try self.emitLeaStack(tmp, arena_struct_slot);
+                    try self.emitStore(widths.word_width, frame_ptr, ptr_slot, tmp);
+                    self.codegen.freeGeneral(tmp);
+                    self.arena_ptr_slot = ptr_slot;
+                }
+                if (proc_arena.mark_count > 0) {
+                    self.arena_marks_slot = self.codegen.allocStackSlot(@as(u32, proc_arena.mark_count) * 24);
+                }
             }
             if (proc.uses_pending_cell and !proc.takesPendingCell()) try self.emitOwnPendingCell(invocation_slot);
 
@@ -19423,6 +19943,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.proc_has_dyn_region = saved_proc_has_dyn_region;
             self.carry_slot = saved_carry_slot;
             self.pending_cell_slot = saved_pending_cell_slot;
+            self.arena_ptr_slot = saved_arena_ptr_slot;
+            self.arena_marks_slot = saved_arena_marks_slot;
             self.ret_ptr_slot = saved_ret_ptr_slot;
             self.current_proc_name = saved_current_proc_name;
             self.current_proc_frame_locals = saved_current_proc_frame_locals;
@@ -19512,7 +20034,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const ls = self.layout_store;
             const runtime_layout_idx = self.runtimeRepresentationLayoutIdx(ret_layout);
             const runtime_layout = ls.getLayout(runtime_layout_idx);
-            return ls.layoutSizeAlign(runtime_layout).size > max_internal_return_size;
+            const limit: u32 = if (comptime isa == .aarch64)
+                (if (self.optimize_native) 24 else max_internal_return_size)
+            else
+                max_internal_return_size;
+            return ls.layoutSizeAlign(runtime_layout).size > limit;
         }
 
         /// Save the return value from a call into a stack-based ValueLocation.
@@ -20265,9 +20791,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             /// procedure that receives frame-replacing calls with dynamic
             /// arguments (`LirProcSpec.takesTailCarry`).
             carry: bool,
-            /// Whether a last hidden parameter follows: the caller's pending
+            /// Whether a hidden parameter follows: the caller's pending
             /// cell (`LirProcSpec.takesPendingCell`).
             pending: bool,
+            /// Whether a last hidden parameter follows: the caller's active
+            /// scoped arena (`ProcArenaInfo.takes_caller_arena`).
+            arena: bool,
         ) Allocator.Error!void {
             // Incoming arguments remain live until every parameter has been
             // captured. Copy-loop temporaries must not overwrite later args.
@@ -20276,7 +20805,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             for (0..max_arg_regs) |index| self.codegen.markRegisterInUse(self.getArgumentRegister(@intCast(index)));
 
             const locals = self.store.getLocalSpan(params);
-            const param_count = locals.len + @intFromBool(trailing != null) + @intFromBool(carry) + @intFromBool(pending);
+            const param_count = locals.len + @intFromBool(trailing != null) + @intFromBool(carry) + @intFromBool(pending) + @intFromBool(arena);
             // Null names a hidden parameter no local holds.
             const ParamAt = struct {
                 locals: @TypeOf(locals),
@@ -20396,6 +20925,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     continue;
                 }
 
+                const hidden_kind: HiddenParamKind = if (arena and param_idx == param_count - 1)
+                    .caller_arena
+                else if (pending and param_idx == param_count - 1 - @intFromBool(arena))
+                    .pending_cell
+                else
+                    .carry;
+
                 if (param_pass_by_ptr[param_idx]) {
                     pointee_bytes += self.pointeeBlockBytes(self.paramLayout(local));
                     var ptr_reg: GeneralReg = undefined;
@@ -20416,7 +20952,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyChunked(temp_reg, ptr_reg, 0, frame_ptr, stack_offset, size);
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     continue;
                 }
 
@@ -20439,7 +20975,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.codegen.emitStoreStack(widths.word_width, stack_offset + @as(i32, ri) * target_ptr_size, arg_reg);
                     }
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     reg_idx += num_regs;
                 } else {
                     const caller_base = self.callerStackArgBaseReg();
@@ -20447,23 +20983,29 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const stack_offset = self.codegen.allocStackSlot(@intCast(size));
                     try self.copyFromCallerStack(caller_base, stack_arg_offset, stack_offset, num_regs);
                     const stable_loc = self.stackLocationForLayout(self.paramLayout(local), stack_offset);
-                    try self.bindParamLocation(local, stable_loc, pending and param_idx == param_count - 1);
+                    try self.bindParamLocation(local, stable_loc, hidden_kind);
                     stack_arg_offset += @as(i32, num_regs) * target_ptr_size;
                     reg_idx = max_arg_regs;
                 }
             }
         }
 
+        const HiddenParamKind = enum {
+            carry,
+            pending_cell,
+            caller_arena,
+        };
+
         fn paramLayout(self: *Self, local: ?LocalId) layout.Idx {
             return if (local) |l| self.localLayout(l) else .opaque_ptr;
         }
 
-        fn bindParamLocation(self: *Self, local: ?LocalId, loc: ValueLocation, is_pending_cell: bool) Allocator.Error!void {
+        fn bindParamLocation(self: *Self, local: ?LocalId, loc: ValueLocation, hidden_kind: HiddenParamKind) Allocator.Error!void {
             if (local) |l| return self.setLocalLocation(localKey(l), loc);
-            if (is_pending_cell) {
-                self.pending_cell_slot = stableLocationStackOffset(loc);
-            } else {
-                self.carry_slot = stableLocationStackOffset(loc);
+            switch (hidden_kind) {
+                .carry => self.carry_slot = stableLocationStackOffset(loc),
+                .pending_cell => self.pending_cell_slot = stableLocationStackOffset(loc),
+                .caller_arena => self.arena_ptr_slot = stableLocationStackOffset(loc),
             }
         }
 
@@ -21201,13 +21743,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 if (fusion) |matched| {
                                     self.pending_overflow_result_target = matched.result_target;
                                 }
+                                const ll_extra = self.store.stmtRowOrDefault(assign.extra);
                                 const value_loc = self.generateLowLevel(.{
+                                    .stmt_id = stmt_id,
                                     .op = assign.op,
                                     .args = assign.args,
                                     .target = assign.target,
                                     .ret_layout = self.localLayout(assign.target),
-                                    .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
-                                    .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                                    .unique_args = ll_extra.unique_args,
+                                    .interchangeable = ll_extra.interchangeable,
+                                    .alloc_storage = ll_extra.alloc_storage,
                                 }) catch |err| {
                                     self.pending_overflow_result_target = null;
                                     return err;
@@ -21225,6 +21770,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             const value_loc = try self.generateList(.{
                                 .elems = assign.elems,
                                 .target_layout = self.localLayout(assign.target),
+                                .storage = assign.storage,
                             });
                             try self.bindAssignedLocal(assign.target, value_loc);
                             try work.append(wa, .{ .node = assign.next });
@@ -21591,6 +22137,35 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                 .atomicity = free_stmt.atomicity,
                             });
                             try work.append(wa, .{ .node = free_stmt.next });
+                        },
+                        .arena_enter => |ae| {
+                            const arena_reg = try self.allocTempGeneral();
+                            const tmp = try self.allocTempGeneral();
+                            try self.emitLoad(widths.word_width, arena_reg, frame_ptr, self.arena_ptr_slot.?);
+                            const mark_off: i32 = self.arena_marks_slot.? + @as(i32, ae.mark_slot) * 24;
+                            try self.copyChunked(tmp, arena_reg, 0, frame_ptr, mark_off, 24);
+                            self.freeGenerals(.{ tmp, arena_reg });
+                            try work.append(wa, .{ .node = ae.next });
+                        },
+                        .arena_exit => |ax| {
+                            const mark_off: i32 = self.arena_marks_slot.? + @as(i32, ax.mark_slot) * 24;
+                            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+                            defer builder.deinit();
+                            try builder.addMemArg(frame_ptr, self.arena_ptr_slot.?);
+                            switch (ax.mode) {
+                                .reset => {
+                                    try builder.addLeaArg(frame_ptr, mark_off);
+                                    try self.callBuiltin(&builder, .scoped_arena_reset);
+                                },
+                                .reset_retaining_first_slab => {
+                                    try builder.addLeaArg(frame_ptr, mark_off);
+                                    try self.callBuiltin(&builder, .scoped_arena_reset_retaining_first_slab);
+                                },
+                                .deinit => {
+                                    try self.callBuiltin(&builder, .scoped_arena_deinit);
+                                },
+                            }
+                            try work.append(wa, .{ .node = ax.next });
                         },
 
                         .crash => |crash| {
@@ -24000,6 +24575,128 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 base.invariant("code was emitted after finishImage", .{});
             }
         }
+
+        /// Minimal lexical-scope bridge exposing private `LirCodeGen` helpers to
+        /// `src/backend/native/DevBridge.zig` without altering visibility across the driver.
+        pub const NativeBridgeHooks = struct {
+            /// Target-specific machine code generator type.
+            pub const TargetCodeGen = CodeGen;
+            /// Target-specific general-purpose register enum.
+            pub const TargetGeneralReg = GeneralReg;
+            /// Compiled procedure registry entry type.
+            pub const TargetCompiledProc = Self.CompiledProc;
+            /// Static data symbol cache entry type.
+            pub const TargetStaticDataSymbol = Self.StaticDataSymbol;
+            /// RC helper cache-key variant type.
+            pub const TargetRcHelperVariant = RcHelperVariant;
+
+            /// Forward `builtinInternalListAbi`.
+            pub fn getBuiltinInternalListAbi(ls: *const LayoutStore, comptime name: []const u8, list_layout_idx: layout.Idx) BuiltinListAbi {
+                return builtinInternalListAbi(ls, name, list_layout_idx);
+            }
+            /// Forward `verifyStaticStringBytes`.
+            pub fn verifyStaticStringBytes(str_bytes: []const u8) void {
+                Self.verifyStaticStringBytes(str_bytes);
+            }
+            /// Forward `emitPendingRcCall`.
+            pub fn emitPendingRcCall(self: *Self, helper: TargetRcHelperVariant) Allocator.Error!void {
+                return self.emitPendingRcCall(helper);
+            }
+            /// Forward `assertImageOpen`.
+            pub fn assertImageOpen(self: *const Self) void {
+                self.assertImageOpen();
+            }
+            /// Forward `builtinSymbol`.
+            pub fn builtinSymbol(self: *Self, function: BuiltinFn) Allocator.Error!SymbolTable.Id {
+                return self.builtinSymbol(function);
+            }
+            /// Forward `compiledProcForId`.
+            pub fn compiledProcForId(self: *Self, proc_id: lir.LIR.LirProcSpecId) Allocator.Error!TargetCompiledProc {
+                return self.compiledProcForId(proc_id);
+            }
+            /// Forward `compiledStaticDataRcHelperOffset`.
+            pub fn compiledStaticDataRcHelperOffset(self: *const Self, helper_key: RcHelperKey) ?usize {
+                return self.compiledStaticDataRcHelperOffset(helper_key);
+            }
+            /// Forward `emitCheckedErrorCrash`.
+            pub fn emitCheckedErrorCrash(self: *Self, msg: []const u8) Allocator.Error!void {
+                return self.emitCheckedErrorCrash(msg);
+            }
+            /// Forward `emitLoad`.
+            pub fn emitLoad(self: *Self, comptime width: anytype, dst: GeneralReg, base_reg: GeneralReg, offset: i32) Allocator.Error!void {
+                return self.emitLoad(width, dst, base_reg, offset);
+            }
+            /// Forward `emitRocCrash`.
+            pub fn emitRocCrash(self: *Self, msg: []const u8) Allocator.Error!void {
+                return self.emitRocCrash(msg);
+            }
+            /// Forward `emitTrap`.
+            pub fn emitTrap(self: *Self) Allocator.Error!void {
+                return self.emitTrap();
+            }
+            /// Forward `internMessage`.
+            pub fn internMessage(self: *Self, msg: []const u8) Allocator.Error!u32 {
+                return self.internMessage(msg);
+            }
+            /// Forward `linkedProcSymbol`.
+            pub fn linkedProcSymbol(self: *Self, identity: lir.ProcIdentity) Allocator.Error!SymbolTable.Id {
+                return self.linkedProcSymbol(identity);
+            }
+            /// Forward `localDyn`.
+            pub fn localDyn(self: *Self, local: LocalId) ?LIR.DynLocal {
+                return self.localDyn(local);
+            }
+            /// Forward `localLayout`.
+            pub fn localLayout(self: *Self, local: LocalId) layout.Idx {
+                return self.localLayout(local);
+            }
+            /// Forward `maybeDrainRcHelpers`.
+            pub fn maybeDrainRcHelpers(self: *Self) Allocator.Error!void {
+                return self.maybeDrainRcHelpers();
+            }
+            /// Forward `nativeStaticDataAddress`.
+            pub fn nativeStaticDataAddress(self: *const Self, id: lir.LIR.StaticDataId) usize {
+                return self.nativeStaticDataAddress(id);
+            }
+            /// Forward `patchCallTarget`.
+            pub fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
+                return self.patchCallTarget(call_site, target_offset);
+            }
+            /// Forward `recordUnwindFunction`.
+            pub fn recordUnwindFunction(
+                self: *Self,
+                start_offset: usize,
+                end_offset: usize,
+                prologue_size: u32,
+                stack_alloc: u32,
+                frame_size: u32,
+                callee_saved_mask: u32,
+                epilogue_offset: u32,
+                uses_frame_pointer: bool,
+            ) Allocator.Error!void {
+                return self.recordUnwindFunction(start_offset, end_offset, prologue_size, stack_alloc, frame_size, callee_saved_mask, epilogue_offset, uses_frame_pointer);
+            }
+            /// Forward `registerAssembledProc`.
+            pub fn registerAssembledProc(self: *Self, identity: lir.ProcIdentity, entry: usize) Allocator.Error!void {
+                return self.registerAssembledProc(identity, entry);
+            }
+            /// Forward `runtimeRepresentationLayoutIdx`.
+            pub fn runtimeRepresentationLayoutIdx(self: *Self, layout_idx: layout.Idx) layout.Idx {
+                return self.runtimeRepresentationLayoutIdx(layout_idx);
+            }
+            /// Forward `scheduleRcHelper`.
+            pub fn scheduleRcHelper(self: *Self, helper: TargetRcHelperVariant) Allocator.Error!void {
+                return self.scheduleRcHelper(helper);
+            }
+            /// Forward `staticStringEntry`.
+            pub fn staticStringEntry(self: *Self, str_idx: base.StringLiteral.Idx) StaticStringData.Entry {
+                return self.staticStringEntry(str_idx);
+            }
+            /// Forward `staticStringSymbol`.
+            pub fn staticStringSymbol(self: *Self, str_idx: base.StringLiteral.Idx) Allocator.Error!SymbolTable.Id {
+                return self.staticStringSymbol(str_idx);
+            }
+        };
     };
 }
 
@@ -25119,7 +25816,7 @@ test "proc params and mutable list cells use distinct stack slots" {
         },
     }
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
     try codegen.ensureStableLocationsForStmtLocals(answer_stmt);
 
     const end_slot = try stackOffsetOfTestLocation(codegen.local_locations.get(@backingInt(end)).?);
@@ -25261,7 +25958,7 @@ test "Windows internal proc ABI reads stack arguments after shadow space" {
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = -InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
 
     _ = codegen.local_locations.get(@backingInt(list)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(codegen.codegen.getCode().len > 0);
@@ -25329,7 +26026,7 @@ test "AArch64 internal proc ABI uses caller stack arg base for stack arguments" 
     const InnerCodeGen = @TypeOf(codegen.codegen);
     codegen.codegen.stack_offset = 16 + InnerCodeGen.CALLEE_SAVED_AREA_SIZE;
 
-    try codegen.bindProcParams(args, 0, null, false, false);
+    try codegen.bindProcParams(args, 0, null, false, false, false);
 
     const x28_bit = @as(u32, 1) << @backingInt(aarch64.GeneralReg.X28);
     try std.testing.expect(codegen.uses_caller_stack_arg_base);
@@ -26808,5 +27505,620 @@ test "dev stores an I8 result as its own byte" {
         const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = value, .layout_idx = .i8 } }, .i8);
         const expected: u8 = @bitCast(@as(i8, @intCast(value)));
         try std.testing.expectEqual(expected, try runRootU8(&store, &test_state.layout_store, proc, .i8));
+    }
+}
+
+test "Stage 1B.2: dev and native-opt execute scoped arenas, loop slab retention, and stack-frame boxes with zero leaks" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const list_u64 = try test_state.layout_store.insertList(.u64);
+
+    // helper(n) [takes_caller_arena = true]:
+    //   if n == 0 return 0
+    //   b_stack = box_box(.stack_frame, n)
+    //   b_arena = box_box(.scoped_arena, n)
+    //   l_arena = [n, n] (.scoped_arena)
+    //   l_cap   = list_with_capacity(.scoped_arena, 256)
+    //   s_cap   = str_with_capacity(.scoped_arena, 64)
+    //   return unbox(b_stack) + unbox(b_arena) + list_len(l_arena) + helper(n - 1) [pass_arena]
+    const h_n = try addLocal(&store, .u64);
+    const h_zero = try addLocal(&store, .u64);
+    const h_one = try addLocal(&store, .u64);
+    const h_cap_l = try addLocal(&store, .u64);
+    const h_cap_s = try addLocal(&store, .u64);
+    const h_b_stack = try addLocal(&store, box_u64);
+    const h_b_arena = try addLocal(&store, box_u64);
+    const h_u_stack = try addLocal(&store, .u64);
+    const h_u_arena = try addLocal(&store, .u64);
+    const h_l_lit = try addLocal(&store, list_u64);
+    const h_l_len = try addLocal(&store, .u64);
+    const h_l_cap = try addLocal(&store, list_u64);
+    const h_s_cap = try addLocal(&store, .str);
+    const h_n_minus_1 = try addLocal(&store, .u64);
+    const h_rec = try addLocal(&store, .u64);
+    const h_t1 = try addLocal(&store, .u64);
+    const h_t2 = try addLocal(&store, .u64);
+    const h_total = try addLocal(&store, .u64);
+
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(950),
+        .args = try store.addLocalSpan(&.{h_n}),
+        .frame_locals = try store.addLocalSpan(&.{
+            h_n,       h_zero,    h_one,   h_cap_l, h_cap_s, h_b_stack, h_b_arena,
+            h_u_stack, h_u_arena, h_l_lit, h_l_len, h_l_cap, h_s_cap,   h_n_minus_1,
+            h_rec,     h_t1,      h_t2,    h_total,
+        }),
+        .body = .none,
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(helper_proc, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+    const h_ret0 = try store.addCFStmt(.{ .ret = .{ .value = h_zero } }, .test_fixture);
+    const h_lit0 = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = h_ret0,
+    } }, .test_fixture);
+
+    const h_ret = try store.addCFStmt(.{ .ret = .{ .value = h_total } }, .test_fixture);
+    const h_add3 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_total,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_t2, h_rec }),
+        .next = h_ret,
+    } }, .test_fixture);
+    const h_add2 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_t2,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_t1, h_l_len }),
+        .next = h_add3,
+    } }, .test_fixture);
+    const h_add1 = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_t1,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_u_stack, h_u_arena }),
+        .next = h_add2,
+    } }, .test_fixture);
+    const h_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = h_rec,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{h_n_minus_1}),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = h_add1,
+    } }, .test_fixture);
+    const h_sub = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_n_minus_1,
+        .op = .num_int_sub_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ h_n, h_one }),
+        .next = h_call,
+    } }, .test_fixture);
+    const h_lit1 = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = h_sub,
+    } }, .test_fixture);
+    const h_sc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_s_cap,
+        .op = .str_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_cap_s}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_lit1,
+    } }, .test_fixture);
+    const h_lc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_l_cap,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_cap_l}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_sc,
+    } }, .test_fixture);
+    const h_lit_cs = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_cap_s,
+        .value = .{ .i64_literal = .{ .value = 64, .layout_idx = .u64 } },
+        .next = h_lc,
+    } }, .test_fixture);
+    const h_lit_cl = try store.addCFStmt(.{ .assign_literal = .{
+        .target = h_cap_l,
+        .value = .{ .i64_literal = .{ .value = 256, .layout_idx = .u64 } },
+        .next = h_lit_cs,
+    } }, .test_fixture);
+    const h_len = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_l_len,
+        .op = .list_len,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_l_lit}),
+        .next = h_lit_cl,
+    } }, .test_fixture);
+    const h_ll = try store.addCFStmt(.{ .assign_list = .{
+        .target = h_l_lit,
+        .elems = try store.addLocalSpan(&.{ h_n, h_n }),
+        .storage = .scoped_arena,
+        .next = h_len,
+    } }, .test_fixture);
+    const h_ua = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_u_arena,
+        .op = .box_unbox_borrowed,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_b_arena}),
+        .next = h_ll,
+    } }, .test_fixture);
+    const h_us = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_u_stack,
+        .op = .box_unbox_borrowed,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_b_stack}),
+        .next = h_ua,
+    } }, .test_fixture);
+    const h_ba = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b_arena,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_n}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_us,
+    } }, .test_fixture);
+    const h_bs = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b_stack,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_n}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_ba,
+    } }, .test_fixture);
+    const h_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = h_n,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = h_lit0 }}),
+        .default_branch = h_bs,
+    } }, .test_fixture);
+    store.setProcSpecBody(helper_proc, h_sw);
+
+    // root() [owns arena, mark_count = 2]:
+    //   arena_enter(0)
+    //   loop i from 20 down to 1:
+    //     arena_enter(1)
+    //     acc += helper(10) [pass_arena]  (each call allocates > 20 KiB, crossing 16 KiB slab!)
+    //     arena_exit(1, .reset_retaining_first_slab)
+    //   arena_exit(0, .deinit)
+    //   return acc
+    const r_acc = try addLocal(&store, .u64);
+    const r_iter = try addLocal(&store, .u64);
+    const r_one = try addLocal(&store, .u64);
+    const r_depth = try addLocal(&store, .u64);
+    const r_part = try addLocal(&store, .u64);
+    const r_next_acc = try addLocal(&store, .u64);
+    const r_next_iter = try addLocal(&store, .u64);
+    const jp_loop: LIR.JoinPointId = @fromBackingInt(1);
+
+    const r_ret = try store.addCFStmt(.{ .ret = .{ .value = r_acc } }, .test_fixture);
+    const r_deinit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_ret } }, .test_fixture);
+    const r_jump = try store.addCFStmt(.{ .jump = .{ .target = jp_loop } }, .test_fixture);
+    const r_reset = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = r_jump } }, .test_fixture);
+    const r_set_iter = try store.addCFStmt(.{ .set_local = .{ .target = r_iter, .value = r_next_iter, .mode = .replace_existing, .next = r_reset } }, .test_fixture);
+    const r_sub_iter = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_next_iter,
+        .op = .num_int_sub_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ r_iter, r_one }),
+        .next = r_set_iter,
+    } }, .test_fixture);
+    const r_set_acc = try store.addCFStmt(.{ .set_local = .{ .target = r_acc, .value = r_next_acc, .mode = .replace_existing, .next = r_sub_iter } }, .test_fixture);
+    const r_add_acc = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_next_acc,
+        .op = .num_int_add_wrap,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{ r_acc, r_part }),
+        .next = r_set_acc,
+    } }, .test_fixture);
+    const r_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_part,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&.{r_depth}),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_add_acc,
+    } }, .test_fixture);
+    const r_enter1 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_call } }, .test_fixture);
+    const r_sw = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = r_iter,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = r_deinit }}),
+        .default_branch = r_enter1,
+    } }, .test_fixture);
+    const r_enter_loop = try store.addCFStmt(.{ .jump = .{ .target = jp_loop } }, .test_fixture);
+    const r_join = try store.addCFStmt(.{ .join = .{
+        .id = jp_loop,
+        .params = LocalSpan.empty(),
+        .body = r_sw,
+        .remainder = r_enter_loop,
+    } }, .test_fixture);
+    const r_enter0 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_join } }, .test_fixture);
+    const r_lit_depth = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_depth,
+        .value = .{ .i64_literal = .{ .value = 10, .layout_idx = .u64 } },
+        .next = r_enter0,
+    } }, .test_fixture);
+    const r_lit_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = r_lit_depth,
+    } }, .test_fixture);
+    const r_lit_iter = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_iter,
+        .value = .{ .i64_literal = .{ .value = 20, .layout_idx = .u64 } },
+        .next = r_lit_one,
+    } }, .test_fixture);
+    const r_lit_acc = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_acc,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = r_lit_iter,
+    } }, .test_fixture);
+
+    const root_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(951),
+        .args = LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(&.{ r_acc, r_iter, r_one, r_depth, r_part, r_next_acc, r_next_iter }),
+        .body = .some(r_lit_acc),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(root_proc, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+    // Expected: helper(10) = sum_{k=1..10}(k + k + 2) = 2*55 + 20 = 130; 20 * 130 = 2600.
+    const expected: u64 = 2600;
+
+    for ([_]bool{ false, true }) |optimize_native| {
+        var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        codegen.optimize_native = optimize_native;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = 0;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
+    }
+}
+
+test "Stage 1B.2: dev and native-opt handle per-stmt stack boxes, arena_exit(.reset), and stack-spilled caller arena" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+
+    const box_u64 = try test_state.layout_store.insertBox(.u64);
+    const list_u64 = try test_state.layout_store.insertList(.u64);
+
+    // 9-arg caller-arena helper so hidden `arena_ptr` (10th param) spills onto the caller
+    // stack on both AArch64 (max_reg_args = 8) and SysV x86-64 (max_reg_args = 6).
+    var h_args: [9]LIR.LocalId = undefined;
+    for (0..9) |i| h_args[i] = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_b = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_alias = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_u1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_u2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const h_arena_b = try store.addLocal(.{ .layout_idx = box_u64 });
+    const h_arena_u = try store.addLocal(.{ .layout_idx = .u64 });
+    var h_sums: [11]LIR.LocalId = undefined;
+    for (0..11) |i| h_sums[i] = try store.addLocal(.{ .layout_idx = .u64 });
+
+    // Sum all 9 args + unbox(alias) + unbox(b) + unbox(arena_box).
+    var h_stmt = try store.addCFStmt(.{ .ret = .{ .value = h_sums[10] } }, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[10], .num_int_add_wrap, &.{ h_sums[9], h_arena_u }, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[9], .num_int_add_wrap, &.{ h_sums[8], h_u2 }, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_sums[8], .num_int_add_wrap, &.{ h_sums[7], h_u1 }, h_stmt, .test_fixture);
+    var idx: usize = 8;
+    while (idx > 0) : (idx -= 1) {
+        const prev = if (idx == 1) h_args[0] else h_sums[idx - 2];
+        h_stmt = try store.addLowLevelStmt(h_sums[idx - 1], .num_int_add_wrap, &.{ prev, h_args[idx] }, h_stmt, .test_fixture);
+    }
+    h_stmt = try store.addLowLevelStmt(h_arena_u, .box_unbox_borrowed, &.{h_arena_b}, h_stmt, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_arena_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[8]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_u2, .box_unbox_borrowed, &.{h_b}, h_stmt, .test_fixture);
+    h_stmt = try store.addLowLevelStmt(h_u1, .box_unbox_borrowed, &.{h_alias}, h_stmt, .test_fixture);
+    // Second `.stack_frame` box targeting the SAME `LocalId` (`h_b`) while `h_alias`
+    // holds the first box: must occupy a distinct frame slot so `h_alias` keeps `h_args[0]`.
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[1]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_ref = .{
+        .target = h_alias,
+        .op = .{ .kind = .local, .source = h_b },
+        .next = h_stmt,
+    } }, .test_fixture);
+    h_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = h_b,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{h_args[0]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+        .next = h_stmt,
+    } }, .test_fixture);
+
+    var h_frame = std.ArrayList(LIR.LocalId).empty;
+    defer h_frame.deinit(allocator);
+    try h_frame.appendSlice(allocator, &h_args);
+    try h_frame.appendSlice(allocator, &.{ h_b, h_alias, h_u1, h_u2, h_arena_b, h_arena_u });
+    try h_frame.appendSlice(allocator, &h_sums);
+    const helper_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(952),
+        .args = try store.addLocalSpan(&h_args),
+        .frame_locals = try store.addLocalSpan(h_frame.items),
+        .body = .some(h_stmt),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(helper_proc, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+    // Root owns arena (mark_count = 2):
+    //   mark 0: outer lifetime (.deinit at return)
+    //   mark 1: inner `.reset` exercised first on same-slab fast path, then on overflow-slab slow path.
+    var r_vals: [9]LIR.LocalId = undefined;
+    for (0..9) |i| r_vals[i] = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_cap = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_seed_box = try store.addLocal(.{ .layout_idx = box_u64 });
+    const r_big1 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const r_big2 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const r_res1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_res2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const r_total = try store.addLocal(.{ .layout_idx = .u64 });
+
+    var r_stmt = try store.addCFStmt(.{ .ret = .{ .value = r_total } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addLowLevelStmt(r_total, .num_int_add_wrap, &.{ r_res1, r_res2 }, r_stmt, .test_fixture);
+    // Slow-path `.reset`: crosses 16 KiB slab boundary (2 x 24 KiB lists) before `.reset`.
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_res2,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&r_vals),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_big2,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_big1,
+        .op = .list_with_capacity,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_cap}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_stmt } }, .test_fixture);
+    // Fast-path `.reset`: stays within the same slab before `.reset`.
+    r_stmt = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_call = .{
+        .target = r_res1,
+        .proc = helper_proc,
+        .args = try store.addLocalSpan(&r_vals),
+        .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_stmt } }, .test_fixture);
+    // Prime the arena's first slab BEFORE `arena_enter(1)` so `mark[1].slab == S1 != null`.
+    // Then `helper_proc`'s 8-byte allocation stays inside `S1` and the first `arena_exit(1, .reset)`
+    // hits `LirToMach`'s inline `cur_slab == mark_slab` fast path, while the second overflows into
+    // new slabs and hits `cold_blk` (`scoped_arena_reset`).
+    r_stmt = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = r_seed_box,
+        .op = .box_box,
+        .rc_effect = .none,
+        .args = try store.addLocalSpan(&.{r_vals[0]}),
+        .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+        .next = r_stmt,
+    } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_stmt } }, .test_fixture);
+    r_stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = r_cap,
+        .value = .{ .i64_literal = .{ .value = 3072, .layout_idx = .u64 } },
+        .next = r_stmt,
+    } }, .test_fixture);
+    var v_idx: usize = 9;
+    while (v_idx > 0) : (v_idx -= 1) {
+        r_stmt = try store.addCFStmt(.{ .assign_literal = .{
+            .target = r_vals[v_idx - 1],
+            .value = .{ .i64_literal = .{ .value = @intCast(v_idx * 10), .layout_idx = .u64 } },
+            .next = r_stmt,
+        } }, .test_fixture);
+    }
+
+    var r_frame = std.ArrayList(LIR.LocalId).empty;
+    defer r_frame.deinit(allocator);
+    try r_frame.appendSlice(allocator, &r_vals);
+    try r_frame.appendSlice(allocator, &.{ r_cap, r_seed_box, r_big1, r_big2, r_res1, r_res2, r_total });
+    const root_proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(953),
+        .args = LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(r_frame.items),
+        .body = .some(r_stmt),
+        .ret_layout = .u64,
+    }, .none);
+    store.setProcArenaInfo(root_proc, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+    // Args are 10..90 (sum = 450); h_u1 = 10, h_u2 = 20, h_arena_u = 90 => each call = 570; total = 1140.
+    const expected: u64 = 1140;
+    for ([_]bool{ false, true }) |optimize_native| {
+        var codegen = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+        defer codegen.deinit();
+        codegen.optimize_native = optimize_native;
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        const result = try codegen.generateCode(root_proc, .u64);
+        defer allocator.free(result.code);
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(result.code, result.entry_offset, codegen.getUnwindFunctions());
+        defer executable.deinit();
+
+        var test_ops = TestRocOps.init(allocator);
+        const saved_host = builtins.in_process_host.enter(test_ops.getOps(), null);
+        defer builtins.in_process_host.leave(saved_host);
+        var out: u64 = 0;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(expected, out);
+    }
+}
+
+test "Stage 2B.1b: float SIMD splat, with_lane, and get_lane spill under Windows x64 6-XMM pressure" {
+    const allocator = std.testing.allocator;
+    var test_state = try TestLayoutState.init(allocator);
+    defer test_state.deinit();
+
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+
+    // Build a single basic block with 8 live f64x2 locals simultaneously so
+    // Windows x64 (6 volatile XMM0..XMM5) must spill resident vector locals
+    // during `simd_splat`, `simd_with_lane_unchecked`, and `simd_get_lane_unchecked`.
+    var scalars: [8]LIR.LocalId = undefined;
+    var vecs: [8]LIR.LocalId = undefined;
+    for (0..8) |i| {
+        scalars[i] = try store.addLocal(.{ .layout_idx = .f64 });
+        vecs[i] = try store.addLocal(.{ .layout_idx = .f64x2 });
+    }
+    const idx1 = try store.addLocal(.{ .layout_idx = .u8 });
+    const lane_val = try store.addLocal(.{ .layout_idx = .f64 });
+    const v_with = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_sum1 = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_sum2 = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_sub = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_mul = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_div = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_neg = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_abs = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const v_sqrt = try store.addLocal(.{ .layout_idx = .f64x2 });
+    const l0 = try store.addLocal(.{ .layout_idx = .f64 });
+    const l1 = try store.addLocal(.{ .layout_idx = .f64 });
+    const idx0 = try store.addLocal(.{ .layout_idx = .u8 });
+    const out_f64 = try store.addLocal(.{ .layout_idx = .f64 });
+
+    var stmt = try store.addCFStmt(.{ .ret = .{ .value = out_f64 } }, .test_fixture);
+    stmt = try store.addLowLevelStmt(out_f64, .num_float_add, &.{ l0, l1 }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(l1, .simd_get_lane_unchecked, &.{ v_sqrt, idx1 }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(l0, .simd_get_lane_unchecked, &.{ v_sqrt, idx0 }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_sqrt, .simd_fsqrt, &.{v_abs}, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_abs, .simd_fabs, &.{v_neg}, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_neg, .simd_fneg, &.{v_div}, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_div, .simd_fdiv, &.{ v_mul, vecs[1] }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_mul, .simd_fmul, &.{ v_sub, vecs[3] }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_sub, .simd_fsub, &.{ v_sum2, vecs[0] }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_sum2, .simd_fadd, &.{ v_sum1, v_with }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_sum1, .simd_fadd, &.{ vecs[2], vecs[4] }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_with, .simd_with_lane_unchecked, &.{ vecs[7], idx1, lane_val }, stmt, .test_fixture);
+    // Keep vecs[5] and vecs[6] live across the splats too by folding them into vecs[7] via fadd.
+    const v_tmp = try store.addLocal(.{ .layout_idx = .f64x2 });
+    stmt = try store.addLowLevelStmt(vecs[7], .simd_fadd, &.{ v_tmp, vecs[6] }, stmt, .test_fixture);
+    stmt = try store.addLowLevelStmt(v_tmp, .simd_splat, &.{scalars[7]}, stmt, .test_fixture);
+    var i: usize = 7;
+    while (i > 0) : (i -= 1) {
+        stmt = try store.addLowLevelStmt(vecs[i - 1], .simd_splat, &.{scalars[i - 1]}, stmt, .test_fixture);
+    }
+    stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = lane_val,
+        .value = .{ .f64_literal = 16.0 },
+        .next = stmt,
+    } }, .test_fixture);
+    stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = idx1,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u8 } },
+        .next = stmt,
+    } }, .test_fixture);
+    stmt = try store.addCFStmt(.{ .assign_literal = .{
+        .target = idx0,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } },
+        .next = stmt,
+    } }, .test_fixture);
+    i = 8;
+    while (i > 0) : (i -= 1) {
+        stmt = try store.addCFStmt(.{ .assign_literal = .{
+            .target = scalars[i - 1],
+            .value = .{ .f64_literal = @as(f64, @floatFromInt(i)) },
+            .next = stmt,
+        } }, .test_fixture);
+    }
+
+    var frame = std.ArrayList(LIR.LocalId).empty;
+    defer frame.deinit(allocator);
+    try frame.appendSlice(allocator, &scalars);
+    try frame.appendSlice(allocator, &vecs);
+    try frame.appendSlice(allocator, &.{ idx0, idx1, lane_val, v_tmp, v_with, v_sum1, v_sum2, v_sub, v_mul, v_div, v_neg, v_abs, v_sqrt, l0, l1, out_f64 });
+    const proc_id = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(954),
+        .args = LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(frame.items),
+        .body = .some(stmt),
+        .ret_layout = .f64,
+    }, .none);
+
+    // Cross-compile with Windows x64 Dev backend (6 volatile XMM regs) for both `.default` and `.v1`.
+    const WinLirCodeGen = LirCodeGen(.x86_64_windows);
+    for ([_]roc_target_mod.CpuLevel{ .default, .v1 }) |cpu_level| {
+        var win_cg = try WinLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, cpu_level);
+        defer win_cg.deinit();
+        try win_cg.compileAllProcSpecs(store.getProcSpecs());
+        const win_res = try win_cg.generateCode(proc_id, .f64);
+        defer allocator.free(win_res.code);
+        try std.testing.expect(win_res.code.len > 0);
+    }
+
+    // Live execute on host Dev backend and verify exact IEEE-754 result.
+    // scalars = [1, 2, 3, 4, 5, 6, 7, 8]
+    // vecs[7] = splat(8) + splat(7) = [15, 15], v_with = [15, 16]
+    // v_sum1 = vecs[2](3) + vecs[4](5) = [8, 8]
+    // v_sum2 = [23, 24], v_sub = [23, 24] - [1, 1] = [22, 23]
+    // v_mul = [22, 23] * [4, 4] = [88, 92], v_div = [88, 92] / [2, 2] = [44, 46]
+    // v_neg = [-44, -46], v_abs = [44, 46], v_sqrt = [sqrt(44), sqrt(46)]
+    const expected: f64 = @sqrt(@as(f64, 44.0)) + @sqrt(@as(f64, 46.0));
+    if (comptime host_lir_codegen_available) {
+        var host_cg = try HostLirCodeGen.init(allocator, &store, &test_state.layout_store, .{}, roc_target_mod.host_cpu.level());
+        defer host_cg.deinit();
+        try host_cg.compileAllProcSpecs(store.getProcSpecs());
+        const host_res = try host_cg.generateCode(proc_id, .f64);
+        defer allocator.free(host_res.code);
+        var executable = try ExecutableMemory.initWithEntryOffsetAndUnwindInfo(host_res.code, host_res.entry_offset, host_cg.getUnwindFunctions());
+        defer executable.deinit();
+        var out: f64 = 0;
+        const func: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(executable.entryPtr()));
+        func(@ptrCast(&out));
+        try std.testing.expectEqual(@as(u64, @bitCast(expected)), @as(u64, @bitCast(out)));
     }
 }

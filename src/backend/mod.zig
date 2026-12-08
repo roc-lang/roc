@@ -11,6 +11,7 @@ const roc_target = @import("roc_target");
 
 pub const dev = @import("dev/mod.zig");
 const abiOf = dev.isa.abiOf;
+pub const native = @import("native/mod.zig");
 pub const wasm = @import("wasm/mod.zig");
 
 comptime {
@@ -57,6 +58,7 @@ test "backend tests" {
     const std = @import("std");
     std.testing.refAllDecls(StructuralTest);
     std.testing.refAllDecls(dev);
+    std.testing.refAllDecls(native);
     std.testing.refAllDecls(NativeProcCompiler);
     std.testing.refAllDecls(wasm);
 }

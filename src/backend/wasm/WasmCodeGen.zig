@@ -81,6 +81,11 @@ const ProcLocalSpan = LIR.LocalSpan;
 const RefOp = LIR.RefOp;
 const CpuLevel = @import("roc_target").CpuLevel;
 const WasmModule = @import("WasmModule.zig");
+const WasmIR = @import("WasmIR.zig");
+const WasmCertify = @import("WasmCertify.zig");
+const WasmOpt = @import("WasmOpt.zig");
+const WasmEmit = @import("WasmEmit.zig");
+const WasmControlFlow = @import("WasmControlFlow.zig");
 const WasmLinking = @import("WasmLinking.zig");
 const WasmLayout = @import("WasmLayout.zig");
 const Storage = @import("Storage.zig");
@@ -405,6 +410,8 @@ slot_bindings: std.ArrayList(?Storage.LocalInfo) = .empty,
 /// Aggregate backing bytes are planned separately from address-holding locals,
 /// using the same CFG and the alias-extended solved lifetimes.
 backing_offsets: collections.DenseMap(ProcLocalId, u32),
+/// Stable frame offsets for composite locals (owners and their immutable aliases).
+fixed_composite_offsets: collections.DenseMap(ProcLocalId, u32),
 backing_aliases: collections.DenseMap(ProcLocalId, void),
 /// Closed values whose addresses escape through dynamic views keep dedicated
 /// storage: those views' runtime accesses are outside the static local plan.
@@ -435,8 +442,14 @@ struct_field_values: std.ArrayList(StructFieldValue) = .empty,
 /// Scratch for the C-ABI lowering of one hosted function's import
 /// declaration or wrapper, reset for each.
 hosted_abi_arena: base.SingleThreadArena,
-/// Map from JoinPointId → state local selecting remainder or join body.
-join_point_state_locals: collections.DenseMap(u32, Storage.LocalInfo),
+/// Map from JoinPointId → state local selecting remainder or join body (`null` for zero-flag joins).
+join_point_state_locals: collections.DenseMap(u32, ?Storage.LocalInfo),
+/// Single-definition integer literal constants for the procedure being compiled.
+const_int_locals: std.AutoHashMapUnmanaged(u32, WasmControlFlow.ConstLocalState) = .empty,
+/// Exact disjoint persistent shadow-stack frame slots allocated for the active function body.
+proc_frame_slots: std.ArrayList(WasmIR.FrameSlot) = .empty,
+/// Whether the optimized WebAssembly IR pipeline (`WasmIR` + `WasmOpt`, zero-flag joins, `br_table`) is enabled.
+optimize_wasm: bool = false,
 /// Debug-only guard for recursive statement generation.
 active_stmt_generations: collections.DenseMap(u32, void),
 /// Debug-only count of how many times a statement has been generated.
@@ -461,6 +474,12 @@ carry: ?Storage.LocalInfo = null,
 /// The address of the pending cell of the procedure being compiled
 /// (`LirProcSpec.uses_pending_cell`).
 pending_cell: ?Storage.LocalInfo = null,
+/// Pointer to the active `ScopedArena` for this procedure (either passed as a
+/// hidden parameter when `takes_caller_arena` or pointing to the proc's own
+/// 16-byte persistent shadow-stack `ScopedArena`).
+arena_ptr: ?Storage.LocalInfo = null,
+/// Frame-pointer-relative offset of `Mark[mark_count]` (12 bytes each on wasm32).
+arena_marks_offset: ?u32 = null,
 /// Undefined `__stack_pointer` symbol used only while emitting relocatable app objects.
 stack_pointer_symbol: ?SymbolIndex = null,
 /// Undefined `__indirect_function_table` symbol used only while emitting relocatable app objects.
@@ -531,7 +550,9 @@ pub fn init(
         .func_type_cache = std.StringHashMap(u32).init(allocator),
         .func_type_key_scratch = .empty,
         .join_point_depths = collections.DenseMap(u32, u32).init(allocator),
-        .join_point_state_locals = collections.DenseMap(u32, Storage.LocalInfo).init(allocator),
+        .join_point_state_locals = collections.DenseMap(u32, ?Storage.LocalInfo).init(allocator),
+        .const_int_locals = .empty,
+        .proc_frame_slots = .empty,
         .hosted_abi_arena = base.SingleThreadArena.init(allocator),
         .active_stmt_generations = collections.DenseMap(u32, void).init(allocator),
         .stmt_generation_counts = collections.DenseMap(u32, u32).init(allocator),
@@ -541,6 +562,7 @@ pub fn init(
         .helper_artifacts = std.AutoHashMap(u64, BodyArtifact.Artifact).init(allocator),
         .stack_plan_indexes = lir.StackPlan.Indexes.init(allocator),
         .local_slots = collections.DenseMap(ProcLocalId, u32).init(allocator),
+        .fixed_composite_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_offsets = collections.DenseMap(ProcLocalId, u32).init(allocator),
         .backing_aliases = collections.DenseMap(ProcLocalId, void).init(allocator),
         .pinned_backing = collections.DenseMap(ProcLocalId, void).init(allocator),
@@ -612,6 +634,11 @@ pub fn configureRelocatableObject(self: *Self) void {
     self.relocatable_object = true;
 }
 
+/// Enable or disable the optimized `WasmIR` + `WasmOpt` + structured control-flow pipeline (`--opt=native`).
+pub fn configureOptimizeWasm(self: *Self, enabled: bool) void {
+    self.optimize_wasm = enabled;
+}
+
 /// Configure final in-memory codegen to keep explicit relocation edges from
 /// instructions to static data. `resolveRelocations()` still patches the known
 /// final address before encode; the relocation entry exists for DCE liveness.
@@ -656,6 +683,8 @@ pub fn deinit(self: *Self) void {
     self.func_type_key_scratch.deinit(self.allocator);
     self.join_point_depths.deinit();
     self.join_point_state_locals.deinit();
+    self.const_int_locals.deinit(self.allocator);
+    self.proc_frame_slots.deinit(self.allocator);
     self.struct_field_values.deinit(self.allocator);
     self.hosted_abi_arena.deinit();
     self.active_stmt_generations.deinit();
@@ -671,6 +700,7 @@ pub fn deinit(self: *Self) void {
     self.stack_plan_indexes.deinit();
     self.local_slots.deinit();
     self.slot_bindings.deinit(self.allocator);
+    self.fixed_composite_offsets.deinit();
     self.backing_offsets.deinit();
     self.backing_aliases.deinit();
     self.pinned_backing.deinit();
@@ -935,17 +965,32 @@ fn emitStrDropLowLevel(self: *Self, args: anytype, kind: BuiltinKind) Allocator.
 
 /// `op` is `str_concat` or `str_append`: the same two-string join through the
 /// builtin wrapper of that name.
-fn emitStrJoinLowLevel(self: *Self, comptime op: lir.LowLevel, args: anytype, unique_args: u64) Allocator.Error!void {
+fn emitStrJoinLowLevel(self: *Self, comptime op: lir.LowLevel, args: anytype, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const lhs = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
     const rhs = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
     const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
-    try self.emitStrBinaryResultCall(
-        lhs,
-        rhs,
-        result_offset,
-        BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(op)),
-        updateModeImmForArg(unique_args, 0),
-    );
+    switch (alloc_storage) {
+        .heap => try self.emitStrBinaryResultCall(
+            lhs,
+            rhs,
+            result_offset,
+            BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(op)),
+            updateModeImmForArg(unique_args, 0),
+        ),
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_concat without active arena", .{});
+            const lhs_fields = try self.loadRocStrFields(lhs);
+            const rhs_fields = try self.loadRocStrFields(rhs);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocStrFields(lhs_fields);
+            try self.emitRocStrFields(rhs_fields);
+            const flags: i64 = @intCast((unique_args & 1) | (if (op == .str_append) @as(u64, 2) else 0));
+            try self.emitI64Const(flags);
+            try self.emitBuiltinCall(.scoped_arena_str_concat);
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_concat/str_append
+    }
     try self.emitFpOffset(result_offset);
 }
 
@@ -1049,15 +1094,102 @@ fn emitHasherState(self: *Self, hasher: ProcLocalId) Allocator.Error!void {
     try self.emitLoadOp(.i64, 0);
 }
 
-fn emitHasherRecordFromI64(self: *Self) Allocator.Error!void {
-    const state_local = try self.emitSetNewLocal(.i64);
+/// Return a local holding the destination pointer for a composite low-level result:
+/// writes directly into `target`'s positive frame backing slot when `optimize_wasm`
+/// is active and `target` has one (so `WasmSroa` promotes every word without
+/// bouncing through shared negative scratch), falling back to `allocStackMemory`.
+fn allocResultPtrForTarget(self: *Self, target: ?ProcLocalId, size: u32, alignment: u32) Allocator.Error!u32 {
+    if (self.optimize_wasm) {
+        if (target) |t| {
+            if (self.backing_offsets.contains(t)) {
+                return try self.backingAddress(t);
+            }
+        }
+    }
+    const result_offset = try self.allocStackMemory(size, alignment);
+    return try self.emitFpOffsetToNewLocal(result_offset);
+}
 
-    const result_offset = try self.allocStackMemory(8, 8);
-    const result_ptr = try self.emitFpOffsetToNewLocal(result_offset);
+fn emitHasherRecordFromI64(self: *Self, target: ?ProcLocalId) Allocator.Error!void {
+    const state_local = try self.emitSetNewLocal(.i64);
+    const result_ptr = try self.allocResultPtrForTarget(target, 8, 8);
 
     try self.emitLocalGets(.{ result_ptr, state_local });
     try self.emitStoreOp(.i64, 0);
     try self.emitLocalGet(result_ptr);
+}
+
+/// Emit Wyhash's 64x64 -> 128-bit `mum(a, b) = lo(a * b) ^ hi(a * b)` in pure
+/// 64-bit Wasm arithmetic (4x 32-bit `i64.mul`, zero calls, zero stack frames).
+/// Pushes the 64-bit result onto the Wasm stack.
+fn emitWyhashMum(self: *Self, a_loc: u32, b_loc: u32) Allocator.Error!void {
+    const al, const ah, const bl, const bh = try self.allocAnonymousLocals(.i64, 4);
+    const p00, const p01, const p10, const p11 = try self.allocAnonymousLocals(.i64, 4);
+    const mid1, const mid2, const lo, const hi = try self.allocAnonymousLocals(.i64, 4);
+
+    try self.emitLocalGet(a_loc);
+    try self.emitI64Const(0xFFFF_FFFF);
+    try self.emitOps(.{Op.i64_and});
+    try self.emitLocalSet(al);
+    try self.emitLocalGet(a_loc);
+    try self.emitI64Const(32);
+    try self.emitOps(.{Op.i64_shr_u});
+    try self.emitLocalSet(ah);
+
+    try self.emitLocalGet(b_loc);
+    try self.emitI64Const(0xFFFF_FFFF);
+    try self.emitOps(.{Op.i64_and});
+    try self.emitLocalSet(bl);
+    try self.emitLocalGet(b_loc);
+    try self.emitI64Const(32);
+    try self.emitOps(.{Op.i64_shr_u});
+    try self.emitLocalSet(bh);
+
+    try self.emitLocalGets(.{ al, bl });
+    try self.emitOps(.{Op.i64_mul});
+    try self.emitLocalSet(p00);
+    try self.emitLocalGets(.{ al, bh });
+    try self.emitOps(.{Op.i64_mul});
+    try self.emitLocalSet(p01);
+    try self.emitLocalGets(.{ ah, bl });
+    try self.emitOps(.{Op.i64_mul});
+    try self.emitLocalSet(p10);
+    try self.emitLocalGets(.{ ah, bh });
+    try self.emitOps(.{Op.i64_mul});
+    try self.emitLocalSet(p11);
+
+    // mid1 = p01 + (p00 >> 32)
+    try self.emitLocalGet(p01);
+    try self.emitLocalGet(p00);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalSet(mid1);
+    // mid2 = p10 + (mid1 & 0xFFFFFFFF)
+    try self.emitLocalGet(p10);
+    try self.emitLocalGet(mid1);
+    try self.emitI64Const(0xFFFF_FFFF);
+    try self.emitOps(.{ Op.i64_and, Op.i64_add });
+    try self.emitLocalSet(mid2);
+    // lo = (p00 & 0xFFFFFFFF) | (mid2 << 32)
+    try self.emitLocalGet(p00);
+    try self.emitI64Const(0xFFFF_FFFF);
+    try self.emitOps(.{Op.i64_and});
+    try self.emitLocalGet(mid2);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shl, Op.i64_or });
+    try self.emitLocalSet(lo);
+    // hi = p11 + (mid1 >> 32) + (mid2 >> 32)
+    try self.emitLocalGet(p11);
+    try self.emitLocalGet(mid1);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalGet(mid2);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalSet(hi);
+
+    try self.emitLocalGets(.{ lo, hi });
+    try self.emitOps(.{Op.i64_xor});
 }
 
 fn emitHasherScalarAsI64(self: *Self, value: ProcLocalId) Allocator.Error!void {
@@ -1133,43 +1265,154 @@ const HasherLowLevel = enum {
     }
 };
 
-fn emitHasherLowLevel(self: *Self, op: HasherLowLevel, args: anytype) Allocator.Error!void {
+fn emitHasherLowLevel(self: *Self, op: HasherLowLevel, args: anytype, target: ProcLocalId) Allocator.Error!void {
+    const wy_p0_u64: u64 = 0xa0761d6478bd642f;
+    const wy_p1: i64 = @bitCast(@as(u64, 0xe7037ed1a0b428db));
+    const wy_p2: i64 = @bitCast(@as(u64, 0x8ebc6af09c88c6e3));
+    const wy_p3_u64: u64 = 0x589965cc75374cc3;
+    const wy_p4_u64: u64 = 0x1d8e4e27c47d124f;
+    const wy_p4: i64 = @bitCast(wy_p4_u64);
+
     switch (op) {
         .dict_pseudo_seed => {
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.dict_pseudo_seed)));
         },
         .hasher_finish => {
+            if (self.optimize_wasm) {
+                // Z3 W22: Inline Wyhash `hasher_finish(seed)` (9-byte framed domain 0xff,
+                // zero calls, zero stack frame).
+                try self.emitHasherState(GuardedList.at(args, 0));
+                const seed = try self.emitSetNewLocal(.i64);
+                const m0a, const m0b, const s_loc, const p4_loc = try self.allocAnonymousLocals(.i64, 4);
+
+                // m0a = (0xFF << 32) ^ seed ^ p0
+                try self.emitLocalGet(seed);
+                try self.emitI64Const(@bitCast(@as(u64, 0x0000_00FF_0000_0000) ^ wy_p0_u64));
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m0a);
+                // m0b = seed ^ p1
+                try self.emitLocalGet(seed);
+                try self.emitI64Const(wy_p1);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m0b);
+
+                try self.emitWyhashMum(m0a, m0b);
+                try self.emitI64Const(9);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(s_loc);
+
+                try self.emitI64Const(wy_p4);
+                try self.emitLocalSet(p4_loc);
+                try self.emitWyhashMum(s_loc, p4_loc);
+                return;
+            }
             try self.emitHasherState(GuardedList.at(args, 0));
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_finish)));
+        },
+        .hasher_write_u64,
+        .hasher_write_i64,
+        => {
+            if (self.optimize_wasm) {
+                // Z3 W22: Inline Wyhash 17-byte framing for 8-byte integer writes
+                // (`domain = 0x05` / `0x0a`), zero calls, zero stack frame.
+                const domain: u64 = @intCast(@backingInt(lir.hasherDomain(op.lowLevel())));
+                const w0_const: u64 = (domain | 0x0800) << 32;
+
+                try self.emitHasherState(GuardedList.at(args, 0));
+                const seed = try self.emitSetNewLocal(.i64);
+                try self.emitHasherScalarAsI64(GuardedList.at(args, 1));
+                const val = try self.emitSetNewLocal(.i64);
+
+                const m0a, const m0b, const m1a, const m1b = try self.allocAnonymousLocals(.i64, 4);
+                const s_loc, const p4_loc = try self.allocAnonymousLocals(.i64, 2);
+
+                // m0a = (w0 ^ p0) ^ seed
+                try self.emitLocalGet(seed);
+                try self.emitI64Const(@bitCast(w0_const ^ wy_p0_u64));
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m0a);
+
+                // w1 = ((val & 0x00FFFFFF) << 40) | ((val >> 24) & 0xFFFFFFFF)
+                // m0b = w1 ^ seed ^ p1
+                try self.emitLocalGet(val);
+                try self.emitI64Const(0x00FF_FFFF);
+                try self.emitOps(.{Op.i64_and});
+                try self.emitI64Const(40);
+                try self.emitOps(.{Op.i64_shl});
+                try self.emitLocalGet(val);
+                try self.emitI64Const(24);
+                try self.emitOps(.{Op.i64_shr_u});
+                try self.emitI64Const(0xFFFF_FFFF);
+                try self.emitOps(.{ Op.i64_and, Op.i64_or });
+                try self.emitLocalGet(seed);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitI64Const(wy_p1);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m0b);
+
+                // w2 = val >> 56; m1a = w2 ^ seed ^ p2
+                try self.emitLocalGet(val);
+                try self.emitI64Const(56);
+                try self.emitOps(.{Op.i64_shr_u});
+                try self.emitLocalGet(seed);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitI64Const(wy_p2);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m1a);
+
+                // m1b = (p4 ^ p3) ^ seed
+                try self.emitLocalGet(seed);
+                try self.emitI64Const(@bitCast(wy_p4_u64 ^ wy_p3_u64));
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(m1b);
+
+                // s = mum(m0a, m0b) ^ mum(m1a, m1b) ^ 17
+                try self.emitWyhashMum(m0a, m0b);
+                try self.emitWyhashMum(m1a, m1b);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitI64Const(17);
+                try self.emitOps(.{Op.i64_xor});
+                try self.emitLocalSet(s_loc);
+
+                try self.emitI64Const(wy_p4);
+                try self.emitLocalSet(p4_loc);
+                try self.emitWyhashMum(s_loc, p4_loc);
+                try self.emitHasherRecordFromI64(target);
+                return;
+            }
+            try self.emitHasherState(GuardedList.at(args, 0));
+            try self.emitI32Const(@intCast(@backingInt(lir.hasherDomain(op.lowLevel()))));
+            try self.emitHasherScalarAsI64(GuardedList.at(args, 1));
+            try self.emitI32Const(@intCast(lir.hasherU64Width(op.lowLevel())));
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_u64)));
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_bool,
         .hasher_write_u8,
         .hasher_write_u16,
         .hasher_write_u32,
-        .hasher_write_u64,
         .hasher_write_i8,
         .hasher_write_i16,
         .hasher_write_i32,
-        .hasher_write_i64,
         => {
             try self.emitHasherState(GuardedList.at(args, 0));
             try self.emitI32Const(@intCast(@backingInt(lir.hasherDomain(op.lowLevel()))));
             try self.emitHasherScalarAsI64(GuardedList.at(args, 1));
             try self.emitI32Const(@intCast(lir.hasherU64Width(op.lowLevel())));
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_u64)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_f32 => {
             try self.emitHasherState(GuardedList.at(args, 0));
             try self.emitHasherFloatBits(GuardedList.at(args, 1), true);
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_f32)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_f64 => {
             try self.emitHasherState(GuardedList.at(args, 0));
             try self.emitHasherFloatBits(GuardedList.at(args, 1), false);
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_f64)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_u128,
         .hasher_write_i128,
@@ -1179,7 +1422,7 @@ fn emitHasherLowLevel(self: *Self, op: HasherLowLevel, args: anytype) Allocator.
             try self.emitI32Const(@intCast(@backingInt(lir.hasherDomain(op.lowLevel()))));
             try self.emitHasherU128Parts(GuardedList.at(args, 1));
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_u128)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_bytes => {
             const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
@@ -1189,7 +1432,7 @@ fn emitHasherLowLevel(self: *Self, op: HasherLowLevel, args: anytype) Allocator.
             try self.emitI32Const(@intCast(@backingInt(lir.hasherDomain(op.lowLevel()))));
             try self.emitLocalGets(.{ fields.bytes, fields.len });
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_bytes)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
         .hasher_write_str => {
             const str_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
@@ -1207,7 +1450,7 @@ fn emitHasherLowLevel(self: *Self, op: HasherLowLevel, args: anytype) Allocator.
             // so the call shape stays (hasher, ptr, len, cap).
             try self.emitLocalGet(str_len_local);
             try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.hasherOp(.hasher_write_str)));
-            try self.emitHasherRecordFromI64();
+            try self.emitHasherRecordFromI64(target);
         },
     }
 }
@@ -1971,7 +2214,7 @@ pub fn generateEntrypointWrapper(
 
     const entry_spec = self.store.getProcSpec(entry_proc);
     const entry_params = self.store.getLocalSpan(entry_spec.args);
-    const stored = try self.beginStoredArgs(entry_spec);
+    const stored = try self.beginStoredArgs(entry_proc, entry_spec);
     for (arg_values, 0..) |value, i| {
         const in_memory = if (stored) |s| s.holds(i) else false;
         if (in_memory) try self.emitLocalGet(stored.?.base_local);
@@ -2293,11 +2536,61 @@ fn encodeLocalsDecl(self: *Self, func_body: *std.ArrayList(u8), skip_count: u32)
 
 /// Generate wasm instructions for a local value.
 fn emitProcLocal(self: *Self, value: ProcLocalId) Allocator.Error!void {
+    if (self.optimize_wasm and !self.split_mode) {
+        if (self.fixed_composite_offsets.get(value)) |off| {
+            _ = try self.allocPersistentStackMemory(0, 1);
+            try self.emitFpOffset(off);
+            return;
+        }
+    }
+    const layout_idx = self.procLocalLayoutIdx(value);
+    if (self.optimize_wasm) {
+        if (self.constIntLocal(value)) |const_val| {
+            const raw_u128: u128 = @bitCast(const_val);
+            switch (layout_idx) {
+                .bool => {
+                    try self.emitI32Const(@truncate(const_val));
+                    return;
+                },
+                .u8 => {
+                    try self.emitI32Const(@intCast(@as(u8, @truncate(raw_u128))));
+                    return;
+                },
+                .i8 => {
+                    try self.emitI32Const(@as(i8, @truncate(const_val)));
+                    return;
+                },
+                .u16 => {
+                    try self.emitI32Const(@intCast(@as(u16, @truncate(raw_u128))));
+                    return;
+                },
+                .i16 => {
+                    try self.emitI32Const(@as(i16, @truncate(const_val)));
+                    return;
+                },
+                .u32, .i32 => {
+                    try self.emitI32Const(@truncate(const_val));
+                    return;
+                },
+                .u64, .i64 => {
+                    const v: i64 = @truncate(const_val);
+                    const u: u64 = @bitCast(v);
+                    const is_pow2 = u != 0 and (u & (u - 1)) == 0;
+                    const is_pow2_m1 = u != std.math.maxInt(u64) and ((u + 1) & u) == 0;
+                    if ((v >= -8192 and v <= 8191) or is_pow2 or is_pow2_m1) {
+                        try self.emitI64Const(v);
+                        return;
+                    }
+                },
+                .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
+            }
+        }
+    }
     // `procLocalBinding` guarantees the slot holds the value type this local's
     // layout requires, so reading it needs no representation conversion.
     const local_info = try self.procLocalBinding(value);
     try self.emitBindingGet(local_info);
-    try self.emitCanonicalizeScalarForLayout(self.procLocalLayoutIdx(value));
+    try self.emitCanonicalizeScalarForLayout(layout_idx);
 }
 
 fn emitExplicitRcForValueLocal(
@@ -2326,6 +2619,92 @@ fn emitExplicitRcForValueLocal(
     if (try self.isCompositeLayout(helper_key.layout_idx)) {
         try self.emitExplicitRcHelperCallForValuePtr(helper_key, atomicity, value_local, inc_count);
         return;
+    }
+
+    // In optimized mode, emit non-composite `box` incref / fast-path `rc != 1` decref
+    // directly on `value_local`, avoiding shadow-stack spills and helper calls on the
+    // shared (`rc > 1`) path while still dumbly executing every explicit LIR RC statement.
+    if (self.optimize_wasm) {
+        switch (ls.rcHelperPlan(helper_key)) {
+            .box_incref => {
+                try self.emitDataPtrIncref(value_local, inc_count);
+                return;
+            },
+            inline .box_decref, .box_decref_queued => |box_plan| {
+                if (@typeInfo(@TypeOf(box_plan.child)) == .optional) {
+                    if (box_plan.child == null) {
+                        try self.emitDataPtrDecref(value_local, box_plan.elem_alignment, false);
+                        return;
+                    }
+                }
+                const masked_ptr, const rc_ptr, const rc_val = try self.allocAnonymousLocals(.i32, 3);
+                try self.emitVoidBlock();
+                try self.emitLocalGet(value_local);
+                self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                try self.emitBrIf(0);
+
+                try self.emitLocalGet(value_local);
+                try self.emitI32Const(data_ptr_untag_mask);
+                self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
+                try self.emitLocalTee(masked_ptr);
+                self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                try self.emitBrIf(0);
+
+                try self.emitLocalGet(masked_ptr);
+                try self.emitI32Const(refcount_offset);
+                self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+                try self.emitLocalSet(rc_ptr);
+
+                try self.emitLoadI32AtPtrOffset(rc_ptr, 0, rc_val);
+                try self.emitLocalGet(rc_val);
+                try self.emitIsStaticRefcount();
+                try self.emitBrIf(0);
+
+                try self.emitLocalGet(rc_val);
+                try self.emitI32Const(1);
+                self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+                try self.emitVoidIf();
+                {
+                    const size_align = ls.layoutSizeAlign(l);
+                    const slot = try self.allocStackMemory(@intCast(size_align.size), @intCast(size_align.alignment.toByteUnits()));
+                    const ptr_local = try self.emitFpOffsetToNewLocal(slot);
+                    try self.emitLocalGets(.{ ptr_local, value_local });
+                    try self.emitStoreOpSized(.i32, @intCast(size_align.size), 0);
+                    const helper_func_idx = try self.compileBuiltinInternalRcHelper(helper_key, atomicity);
+                    try self.emitLocalGet(ptr_local);
+                    if (helper_key.op == .decref_queued) try self.emitI32Const(0);
+                    try self.emitCall(helper_func_idx);
+                }
+                self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                {
+                    try self.emitLocalGets(.{ rc_ptr, rc_val });
+                    try self.emitI32Const(1);
+                    self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+                    try self.emitStoreOp(.i32, 0);
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                return;
+            },
+            .noop,
+            .str_incref,
+            .str_decref,
+            .str_free,
+            .list_incref,
+            .list_decref,
+            .list_free,
+            .box_free,
+            .erased_callable_incref,
+            .erased_callable_decref,
+            .erased_callable_free,
+            .list_decref_queued,
+            .list_free_queued,
+            .box_free_queued,
+            .struct_,
+            .tag_union,
+            .closure,
+            => {},
+        }
     }
 
     const size_align = ls.layoutSizeAlign(l);
@@ -2478,6 +2857,122 @@ fn emitExplicitRcHelperCallForValuePtr(
         );
     }
     if (try self.emitRawDirectRcPlan(helper_key, helper_plan, value_ptr_local, null)) return;
+
+    // Fast path for deep `box_decref` / `box_decref_queued` (`rc != 1`): decrement
+    // refcount inline and only call the deep/queued teardown helper when `rc == 1`.
+    if (self.optimize_wasm and (helper_plan == .box_decref or helper_plan == .box_decref_queued)) {
+        const box_ptr = try self.emitLoadAtToNewLocal(value_ptr_local, .i32, 0);
+        const masked_ptr, const rc_ptr, const rc_val = try self.allocAnonymousLocals(.i32, 3);
+        try self.emitVoidBlock();
+        try self.emitLocalGet(box_ptr);
+        self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+        try self.emitBrIf(0);
+
+        try self.emitLocalGet(box_ptr);
+        try self.emitI32Const(data_ptr_untag_mask);
+        self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
+        try self.emitLocalTee(masked_ptr);
+        self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+        try self.emitBrIf(0);
+
+        try self.emitLocalGet(masked_ptr);
+        try self.emitI32Const(refcount_offset);
+        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+        try self.emitLocalSet(rc_ptr);
+
+        try self.emitLoadI32AtPtrOffset(rc_ptr, 0, rc_val);
+        try self.emitLocalGet(rc_val);
+        try self.emitIsStaticRefcount();
+        try self.emitBrIf(0);
+
+        try self.emitLocalGet(rc_val);
+        try self.emitI32Const(1);
+        self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+        try self.emitVoidIf();
+        {
+            const helper_func_idx = try self.compileBuiltinInternalRcHelper(helper_key, atomicity);
+            try self.emitLocalGet(value_ptr_local);
+            if (helper_key.op == .decref_queued) try self.emitI32Const(0);
+            try self.emitCall(helper_func_idx);
+        }
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        {
+            try self.emitLocalGets(.{ rc_ptr, rc_val });
+            try self.emitI32Const(1);
+            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        return;
+    }
+
+    // Inline fast path for `tag_union` `.decref` when exactly one variant carries RC
+    // and that variant is a small struct of `<= 4` boxed fields (e.g. recursive trees):
+    // skips helper calls completely for non-RC variants and shared (`rc > 1`) children.
+    if (self.optimize_wasm and helper_key.op == .decref and helper_plan == .tag_union) {
+        const tag_plan = helper_plan.tag_union;
+        const ls = self.getLayoutStore();
+        const variant_count = ls.rcHelperTagUnionVariantCount(tag_plan);
+        var rc_variant_idx: ?u32 = null;
+        var rc_variant_key: ?RcHelperKey = null;
+        var rc_variant_count: u32 = 0;
+        var vi: u32 = 0;
+        while (vi < variant_count) : (vi += 1) {
+            if (ls.rcHelperTagUnionVariantPlan(tag_plan, vi)) |ck| {
+                rc_variant_count += 1;
+                rc_variant_idx = vi;
+                rc_variant_key = ck;
+            }
+        }
+        if (rc_variant_count == 1) {
+            const v_key = rc_variant_key.?;
+            const v_plan = ls.rcHelperPlan(v_key);
+            if (v_plan == .struct_) {
+                const sp = v_plan.struct_;
+                const fc = ls.rcHelperStructFieldCount(sp);
+                var rc_fields: u32 = 0;
+                var all_box = true;
+                var fi: u32 = 0;
+                while (fi < fc) : (fi += 1) {
+                    const fp = ls.rcHelperStructFieldPlan(sp, fi) orelse continue;
+                    const fp_plan = ls.rcHelperPlan(fp.child);
+                    if (fp_plan == .box_decref or fp_plan == .box_decref_queued) {
+                        rc_fields += 1;
+                    } else {
+                        all_box = false;
+                        break;
+                    }
+                }
+                if (all_box and rc_fields > 0 and rc_fields <= 4) {
+                    const tu_layout = try WasmLayout.tagUnionLayoutWithStore(tag_plan.tag_union_idx, ls);
+                    const disc_size = tu_layout.discriminant_size;
+                    try self.emitVoidBlock();
+                    if (disc_size > 0) {
+                        try self.emitLocalGet(value_ptr_local);
+                        try self.emitLoadBySize(disc_size, @intCast(tu_layout.discriminant_offset));
+                        try self.emitI32Const(@intCast(rc_variant_idx.?));
+                        self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+                        try self.emitBrIf(0);
+                    }
+                    var j: u32 = 0;
+                    while (j < fc) : (j += 1) {
+                        const fp = ls.rcHelperStructFieldPlan(sp, j) orelse continue;
+                        const field_ptr_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+                        try self.emitLocalGet(value_ptr_local);
+                        if (fp.offset > 0) {
+                            try self.emitI32Const(@intCast(fp.offset));
+                            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+                        }
+                        try self.emitLocalSet(field_ptr_local);
+                        try self.emitExplicitRcHelperCallForValuePtr(fp.child, atomicity, field_ptr_local, inc_count);
+                    }
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    return;
+                }
+            }
+        }
+    }
 
     const helper_func_idx = try self.compileBuiltinInternalRcHelper(helper_key, atomicity);
     try self.emitLocalGet(value_ptr_local);
@@ -3514,7 +4009,7 @@ fn emitRcHelperBody(self: *Self, helper_key: RcHelperKey, atomicity: RcAtomicity
 fn isUnsignedLayout(layout_idx: layout.Idx) bool {
     return switch (layout_idx) {
         .u8, .u16, .u32, .u64, .u128 => true,
-        .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+        .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
     };
 }
 
@@ -3696,6 +4191,8 @@ fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allo
             .decref,
             .decref_if_initialized,
             .free,
+            .arena_enter,
+            .arena_exit,
             .switch_stmt,
             .switch_initialized_payload,
             .join,
@@ -3770,15 +4267,45 @@ fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allo
         const repr = self.runtimeRepresentationLayoutIdx(self.procLocalLayoutIdx(value.local));
         if (!try self.isCompositeLayout(repr)) continue;
         std.debug.assert(try self.layoutStorageByteAlign(repr) <= 16);
-        value.size = std.mem.alignForward(u32, try self.layoutStorageByteSize(repr), 16);
+        const byte_size = std.mem.alignForward(u32, try self.layoutStorageByteSize(repr), 16);
+        // When optimizing, key slot reuse by exact runtime layout so `WasmSroa`
+        // never sees conflicting field widths (e.g., `RocList` i32s vs `f64`/`i64` tuples)
+        // sharing the same frame offset.
+        value.size = if (self.optimize_wasm and byte_size > 0)
+            @backingInt(repr) +% 1
+        else
+            byte_size;
     }
     plan.resetSlots();
     try plan.assignSlots();
+    const slot_sizes = try self.allocator.alloc(u32, plan.slots.items.len);
+    defer self.allocator.free(slot_sizes);
+    if (self.optimize_wasm) {
+        @memset(slot_sizes, 0);
+        for (plan.values.items, 0..) |value, i| {
+            if (value.representative != i) continue;
+            const slot = value.slotIndex() orelse continue;
+            if (slot_sizes[slot] == 0) {
+                const repr = self.runtimeRepresentationLayoutIdx(self.procLocalLayoutIdx(value.local));
+                slot_sizes[slot] = std.mem.alignForward(u32, try self.layoutStorageByteSize(repr), 16);
+            }
+        }
+    } else {
+        for (plan.slots.items, slot_sizes) |slot, *sz| {
+            sz.* = slot.size;
+        }
+    }
     const offsets = try self.allocator.alloc(u32, plan.slots.items.len);
     defer self.allocator.free(offsets);
-    for (plan.slots.items, offsets) |slot, *offset| {
+    for (slot_sizes, offsets) |slot_size, *offset| {
         offset.* = self.backing_frame_bytes;
-        self.backing_frame_bytes = std.math.add(u32, self.backing_frame_bytes, slot.size) catch return error.OutOfMemory;
+        if (slot_size > 0) {
+            try self.proc_frame_slots.append(self.allocator, .{
+                .start = @intCast(self.backing_frame_bytes),
+                .size = slot_size,
+            });
+        }
+        self.backing_frame_bytes = std.math.add(u32, self.backing_frame_bytes, slot_size) catch return error.OutOfMemory;
     }
     for (plan.values.items, 0..) |value, i| {
         if (value.representative != i) continue;
@@ -3790,7 +4317,24 @@ fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allo
             if (value.definitions == 0 and try self.isCompositeLayout(repr)) continue;
             const size = std.mem.alignForward(u32, try self.layoutStorageByteSize(repr), 16);
             try self.backing_offsets.put(value.local, self.backing_frame_bytes);
+            if (size > 0) {
+                try self.proc_frame_slots.append(self.allocator, .{
+                    .start = @intCast(self.backing_frame_bytes),
+                    .size = size,
+                });
+            }
             self.backing_frame_bytes = std.math.add(u32, self.backing_frame_bytes, size) catch return error.OutOfMemory;
+        }
+    }
+    if (self.optimize_wasm) {
+        for (plan.values.items, 0..) |value, i| {
+            if (self.localDyn(value.local) != null) continue;
+            const repr = self.runtimeRepresentationLayoutIdx(self.procLocalLayoutIdx(value.local));
+            if (!try self.isCompositeLayout(repr) or try self.layoutStorageByteSize(repr) == 0) continue;
+            const owner_local = plan.values.items[plan.representative(@intCast(i))].local;
+            if (self.backing_offsets.get(owner_local)) |off| {
+                try self.fixed_composite_offsets.put(value.local, off);
+            }
         }
     }
 }
@@ -3944,7 +4488,7 @@ fn emitCanonicalizeScalarForLayout(self: *Self, layout_idx: layout.Idx) Allocato
             try self.emitI32Const(0xFFFF);
             self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
         },
-        .bool, .str, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+        .bool, .str, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
     }
 }
 
@@ -3982,14 +4526,14 @@ fn shiftBitWidth(layout_idx: layout.Idx) u32 {
         .i16, .u16 => 16,
         .i32, .u32 => 32,
         .i64, .u64 => 64,
-        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => 32,
+        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => 32,
     };
 }
 
 fn shiftNeedsZeroFillMask(layout_idx: layout.Idx) bool {
     return switch (layout_idx) {
         .i8, .i16 => true,
-        .bool, .str, .u8, .u16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+        .bool, .str, .u8, .u16, .u32, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
     };
 }
 
@@ -4037,7 +4581,7 @@ fn stabilizeCompositeResult(self: *Self, size: u32) Allocator.Error!u32 {
 
 /// Generate composite (i128/Dec) numeric operations via LowLevel ops.
 /// Both operands are i32 pointers to 16-byte values in linear memory.
-fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout: layout.Idx, operand_layout: layout.Idx) Allocator.Error!void {
+fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout: layout.Idx, operand_layout: layout.Idx, target: ?ProcLocalId) Allocator.Error!void {
     if (op == .num_is_eq) {
         // Lowering decomposes structural equality, so `num_is_eq` only ever
         // compares numbers.
@@ -4056,27 +4600,44 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
         return;
     }
 
-    // Generate operand pointers and stabilize them
-    try self.emitProcLocal(GuardedList.at(args, 0));
-    const lhs_local = try self.stabilizeCompositeResult(16);
+    // Generate operand pointers (in optimized mode, composite locals already sit
+    // in stable backing storage so reading them needs no extra scratch copy).
+    const lhs_local = if (self.optimize_wasm)
+        try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32)
+    else blk: {
+        try self.emitProcLocal(GuardedList.at(args, 0));
+        break :blk try self.stabilizeCompositeResult(16);
+    };
 
     if (args.len > 1) {
-        try self.emitProcLocal(GuardedList.at(args, 1));
-        const rhs_local = try self.stabilizeCompositeResult(16);
+        const rhs_local = if (self.optimize_wasm)
+            try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32)
+        else blk: {
+            try self.emitProcLocal(GuardedList.at(args, 1));
+            break :blk try self.stabilizeCompositeResult(16);
+        };
 
         switch (op) {
-            .num_plus => try self.emitI128Add(lhs_local, rhs_local),
-            .num_minus => try self.emitI128Sub(lhs_local, rhs_local),
+            .num_plus => try self.emitI128Add(lhs_local, rhs_local, target),
+            .num_minus => try self.emitI128Sub(lhs_local, rhs_local, target),
             .num_times => {
                 if (operand_layout == .dec) {
-                    try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.dec_mul)));
+                    if (self.optimize_wasm) {
+                        try self.emitDecMulFastPath(lhs_local, rhs_local, target);
+                    } else {
+                        try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.dec_mul)));
+                    }
                     return;
                 }
                 try self.emitI128Mul(lhs_local, rhs_local);
             },
             .num_div_by => {
                 if (operand_layout == .dec) {
-                    try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.num_div_by)));
+                    if (self.optimize_wasm) {
+                        try self.emitDecDivFastPath(lhs_local, rhs_local, target);
+                    } else {
+                        try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.num_div_by)));
+                    }
                 } else if (operand_layout == .i128) {
                     try self.emitI128BuiltinBinOp(lhs_local, rhs_local, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.i128DivRem(false, false)));
                 } else {
@@ -4128,9 +4689,9 @@ fn emitCompositeNumericOp(self: *Self, op: NumericOp, args: anytype, ret_layout:
                 try self.emitI128CompareWithSignedness(lhs_local, rhs_local, .gte, is_signed);
                 self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
                 self.currentCode().append(self.allocator, @backingInt(WasmModule.BlockType.i32)) catch return error.OutOfMemory;
-                try self.emitI128Sub(lhs_local, rhs_local);
+                try self.emitI128Sub(lhs_local, rhs_local, null);
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
-                try self.emitI128Sub(rhs_local, lhs_local);
+                try self.emitI128Sub(rhs_local, lhs_local, null);
                 self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
             },
             .num_bitwise_and => try self.emitI128Bitwise(lhs_local, rhs_local, Op.i64_and),
@@ -4216,6 +4777,407 @@ fn emitI128BuiltinBinOp(self: *Self, lhs_local: u32, rhs_local: u32, kind: Built
     try self.emitBuiltinCall(kind);
 
     // Push result pointer
+    try self.emitLocalGet(result_local);
+}
+
+/// Z3 W13 + W23: Inline fast path for `Dec.mul` when `b_hi == 0` and `a_hi <u (1 << 18)`
+/// (non-negative `a < 2^82` and `b < 2^64`). Computes exact `floor((a * b) / 10^18)`
+/// in pure 64-bit Wasm arithmetic using one `i64.div_u` for `res_hi` and a single
+/// 106-bit reciprocal multiply by `floor(2^105 / 5^18)` for `res_lo`; falls back to
+/// `roc_builtins_dec_mul` outside this range.
+fn emitDecMulFastPath(self: *Self, lhs_local: u32, rhs_local: u32, target: ?ProcLocalId) Allocator.Error!void {
+    const dec_5_18: i64 = 3814697265625; // 5^18 < 2^42
+    const recip_m_lo: i64 = 0x921d5d07; // low 32 bits of floor(2^105 / 5^18)
+    const recip_m_hi: i64 = 0x9392ee8e; // high 32 bits of floor(2^105 / 5^18)
+    const result_local = try self.allocResultPtrForTarget(target, 16, 8);
+
+    const a_lo, const a_hi, const b_lo, const b_hi = try self.allocAnonymousLocals(.i64, 4);
+    try self.emitLoadAt(lhs_local, .i64, 0);
+    try self.emitLocalSet(a_lo);
+    try self.emitLoadAt(lhs_local, .i64, 8);
+    try self.emitLocalSet(a_hi);
+    try self.emitLoadAt(rhs_local, .i64, 0);
+    try self.emitLocalSet(b_lo);
+    try self.emitLoadAt(rhs_local, .i64, 8);
+    try self.emitLocalSet(b_hi);
+
+    // Fast-path guard: b_hi == 0 && a_hi <u (1 << 18)
+    try self.emitLocalGet(b_hi);
+    self.currentCode().append(self.allocator, Op.i64_eqz) catch return error.OutOfMemory;
+    try self.emitLocalGet(a_hi);
+    try self.emitI64Const(1 << 18);
+    try self.emitOps(.{ Op.i64_lt_u, Op.i32_and });
+    try self.emitVoidIf();
+    {
+        // Step 1: 192-bit product (p2, p1, p0) = (a_hi * 2^64 + a_lo) * b_lo
+        const al_lo, const al_hi, const bl_lo, const bl_hi = try self.allocAnonymousLocals(.i64, 4);
+        const p00, const p01, const p10, const p11 = try self.allocAnonymousLocals(.i64, 4);
+        const p0, const p1, const p2, const tmp = try self.allocAnonymousLocals(.i64, 4);
+
+        try self.emitLocalGet(a_lo);
+        try self.emitI64Const(0xFFFFFFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalSet(al_lo);
+        try self.emitLocalGet(a_lo);
+        try self.emitI64Const(32);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalSet(al_hi);
+
+        try self.emitLocalGet(b_lo);
+        try self.emitI64Const(0xFFFFFFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalSet(bl_lo);
+        try self.emitLocalGet(b_lo);
+        try self.emitI64Const(32);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalSet(bl_hi);
+
+        // (p1a, p0) = a_lo * b_lo
+        try self.emitLocalGets(.{ al_lo, bl_lo });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p00);
+        try self.emitLocalGets(.{ al_lo, bl_hi });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p01);
+        try self.emitLocalGets(.{ al_hi, bl_lo });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p10);
+        try self.emitLocalGets(.{ al_hi, bl_hi });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p11);
+
+        // mid1 = p01 + (p00 >> 32)
+        try self.emitLocalGet(p01);
+        try self.emitLocalGet(p00);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(tmp);
+        // mid2 = p10 + (mid1 & 0xFFFFFFFF)
+        try self.emitLocalGet(p10);
+        try self.emitLocalGet(tmp);
+        try self.emitI64Const(0xFFFFFFFF);
+        try self.emitOps(.{ Op.i64_and, Op.i64_add });
+        try self.emitLocalSet(p10);
+        // p0 = (p00 & 0xFFFFFFFF) | (mid2 << 32)
+        try self.emitLocalGet(p00);
+        try self.emitI64Const(0xFFFFFFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalGet(p10);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shl, Op.i64_or });
+        try self.emitLocalSet(p0);
+        // p1 = p11 + (mid1 >> 32) + (mid2 >> 32)
+        try self.emitLocalGet(p11);
+        try self.emitLocalGet(tmp);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalGet(p10);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(p1);
+
+        // (p2, p1b) = a_hi * b_lo (a_hi < 2^18 fits in 32 bits!)
+        // p00 = a_hi * bl_lo, p01 = a_hi * bl_hi
+        try self.emitLocalGets(.{ a_hi, bl_lo });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p00);
+        try self.emitLocalGets(.{ a_hi, bl_hi });
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p01);
+        // tmp = p00 + (p01 << 32) (p1b)
+        try self.emitLocalGet(p00);
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shl, Op.i64_add });
+        try self.emitLocalSet(tmp);
+        // p2 = (p01 >> 32) + (tmp <u p00)
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(32);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalGets(.{ tmp, p00 });
+        try self.emitOps(.{ Op.i64_lt_u, Op.i64_extend_i32_u, Op.i64_add });
+        try self.emitLocalSet(p2);
+        // p1 = p1 + tmp; p2 += (p1 <u tmp)
+        try self.emitLocalGets(.{ p1, tmp });
+        try self.emitOps(.{Op.i64_add});
+        try self.emitLocalSet(p1);
+        try self.emitLocalGet(p2);
+        try self.emitLocalGets(.{ p1, tmp });
+        try self.emitOps(.{ Op.i64_lt_u, Op.i64_extend_i32_u, Op.i64_add });
+        try self.emitLocalSet(p2);
+
+        // Step 2: q = (p2, p1, p0) >> 18 -> (q1, q0)
+        const q1 = p2;
+        const q0 = p0;
+        // q1 = (p2 << 46) | (p1 >> 18)
+        try self.emitLocalGet(p2);
+        try self.emitI64Const(46);
+        try self.emitOps(.{Op.i64_shl});
+        try self.emitLocalGet(p1);
+        try self.emitI64Const(18);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_or });
+        try self.emitLocalSet(q1);
+        // q0 = (p1 << 46) | (p0 >> 18)
+        try self.emitLocalGet(p1);
+        try self.emitI64Const(46);
+        try self.emitOps(.{Op.i64_shl});
+        try self.emitLocalGet(p0);
+        try self.emitI64Const(18);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_or });
+        try self.emitLocalSet(q0);
+
+        // Step 3 (Z3 W23): Exact 128-bit division of `(q1, q0)` by `D = 5^18` via:
+        //   1) `res_hi = q1 /u D; rem1 = q1 - res_hi * D` (single const-div)
+        //   2) 106-bit reciprocal multiply `Q0 = (rem1 * M + mulhi(q0, M)) >> 41`
+        //      where `M = floor(2^105 / 5^18) = 0x9392ee8e921d5d07`
+        //   3) Exact 2-step branchless adjustment on `diff = q0 - Q0 * D` (mod 2^64)
+        const res_hi = p1;
+        const rem1 = tmp;
+        try self.emitLocalGet(q1);
+        try self.emitI64Const(dec_5_18);
+        try self.emitOps(.{Op.i64_div_u});
+        try self.emitLocalTee(res_hi);
+        try self.emitI64Const(dec_5_18);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p00);
+        try self.emitLocalGets(.{ q1, p00 });
+        try self.emitOps(.{Op.i64_sub});
+        try self.emitLocalSet(rem1);
+
+        // p_lo_hi = mulhi_u64(q0, M)
+        const ql = al_lo;
+        const qh = al_hi;
+        const p_lo_hi = bl_lo;
+        try self.emitLocalGet(q0);
+        try self.emitI64Const(0xFFFF_FFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalSet(ql);
+        try self.emitLocalGet(q0);
+        try self.emitI64Const(32);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalSet(qh);
+
+        // m1 = ql * M_hi + ((ql * M_lo) >> 32)
+        try self.emitLocalGet(ql);
+        try self.emitI64Const(recip_m_hi);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(ql);
+        try self.emitI64Const(recip_m_lo);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(p01);
+
+        // m2 = qh * M_lo + (m1 & 0xFFFFFFFF)
+        try self.emitLocalGet(qh);
+        try self.emitI64Const(recip_m_lo);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(0xFFFF_FFFF);
+        try self.emitOps(.{ Op.i64_and, Op.i64_add });
+        try self.emitLocalSet(p10);
+
+        // p_lo_hi = qh * M_hi + (m1 >> 32) + (m2 >> 32)
+        try self.emitLocalGet(qh);
+        try self.emitI64Const(recip_m_hi);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalGet(p10);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(p_lo_hi);
+
+        // (p_hi_hi, p_hi_lo) = rem1 * M
+        const rl = ql;
+        const rh = qh;
+        const p_hi_lo = bl_hi;
+        const p_hi_hi = p11;
+        try self.emitLocalGet(rem1);
+        try self.emitI64Const(0xFFFF_FFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalSet(rl);
+        try self.emitLocalGet(rem1);
+        try self.emitI64Const(32);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalSet(rh);
+
+        try self.emitLocalGet(rl);
+        try self.emitI64Const(recip_m_lo);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalSet(p00);
+
+        // u1 = rl * M_hi + (p00 >> 32)
+        try self.emitLocalGet(rl);
+        try self.emitI64Const(recip_m_hi);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(p00);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(p01);
+
+        // u2 = rh * M_lo + (u1 & 0xFFFFFFFF)
+        try self.emitLocalGet(rh);
+        try self.emitI64Const(recip_m_lo);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(0xFFFF_FFFF);
+        try self.emitOps(.{ Op.i64_and, Op.i64_add });
+        try self.emitLocalSet(p10);
+
+        // p_hi_lo = (p00 & 0xFFFFFFFF) | (u2 << 32)
+        try self.emitLocalGet(p00);
+        try self.emitI64Const(0xFFFF_FFFF);
+        try self.emitOps(.{Op.i64_and});
+        try self.emitLocalGet(p10);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shl, Op.i64_or });
+        try self.emitLocalSet(p_hi_lo);
+
+        // p_hi_hi = rh * M_hi + (u1 >> 32) + (u2 >> 32)
+        try self.emitLocalGet(rh);
+        try self.emitI64Const(recip_m_hi);
+        try self.emitOps(.{Op.i64_mul});
+        try self.emitLocalGet(p01);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalGet(p10);
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+        try self.emitLocalSet(p_hi_hi);
+
+        // s_lo = p_hi_lo + p_lo_hi; s_hi = p_hi_hi + (s_lo <u p_hi_lo)
+        const s_lo = p00;
+        const s_hi = p01;
+        const q_est = p10;
+        const diff_loc = rem1;
+        const adj1_loc = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+
+        try self.emitLocalGets(.{ p_hi_lo, p_lo_hi });
+        try self.emitOps(.{Op.i64_add});
+        try self.emitLocalTee(s_lo);
+        try self.emitLocalGet(p_hi_lo);
+        try self.emitOps(.{ Op.i64_lt_u, Op.i64_extend_i32_u });
+        try self.emitLocalGet(p_hi_hi);
+        try self.emitOps(.{Op.i64_add});
+        try self.emitLocalSet(s_hi);
+
+        // q_est = (s_hi << 23) | (s_lo >> 41)
+        try self.emitLocalGet(s_hi);
+        try self.emitI64Const(23);
+        try self.emitOps(.{Op.i64_shl});
+        try self.emitLocalGet(s_lo);
+        try self.emitI64Const(41);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_or });
+        try self.emitLocalSet(q_est);
+
+        // diff = q0 - q_est * 5^18 (mod 2^64, exact in [0, 3 * 5^18))
+        try self.emitLocalGet(q0);
+        try self.emitLocalGet(q_est);
+        try self.emitI64Const(dec_5_18);
+        try self.emitOps(.{ Op.i64_mul, Op.i64_sub });
+        try self.emitLocalTee(diff_loc);
+
+        // adj1 = (diff >=u 5^18); diff1 = diff - select(5^18, 0, adj1); adj2 = (diff1 >=u 5^18)
+        // res_lo = q_est + zext64(adj1) + zext64(adj2)
+        try self.emitI64Const(dec_5_18);
+        try self.emitOps(.{Op.i64_ge_u});
+        try self.emitLocalSet(adj1_loc);
+
+        try self.emitLocalGet(result_local);
+        try self.emitLocalGet(q_est);
+        try self.emitLocalGet(adj1_loc);
+        try self.emitOps(.{ Op.i64_extend_i32_u, Op.i64_add });
+        try self.emitLocalGet(diff_loc);
+        try self.emitI64Const(dec_5_18);
+        try self.emitI64Const(0);
+        try self.emitLocalGet(adj1_loc);
+        try self.emitOps(.{ Op.select, Op.i64_sub });
+        try self.emitI64Const(dec_5_18);
+        try self.emitOps(.{ Op.i64_ge_u, Op.i64_extend_i32_u, Op.i64_add });
+        try self.emitStoreOp(.i64, 0);
+
+        try self.emitLocalGets(.{ result_local, res_hi });
+        try self.emitStoreOp(.i64, 8);
+    }
+    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+    {
+        try self.emitLocalGets(.{ result_local, result_local });
+        try self.emitI32Const(8);
+        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ a_lo, a_hi, b_lo, b_hi });
+        try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.dec_mul)));
+    }
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+    try self.emitLocalGet(result_local);
+}
+
+/// Z3 W14: Inline fast path for `Dec.div` by exact `2.0.Dec` (`2 * 10^18`):
+/// computes `trunc(a / 2)` = `(a + (a < 0 ? 1 : 0)) >>s 1` in 64-bit `(lo, hi)`
+/// arithmetic with zero calls and zero overflow; falls back to `roc_builtins_dec_div`.
+fn emitDecDivFastPath(self: *Self, lhs_local: u32, rhs_local: u32, target: ?ProcLocalId) Allocator.Error!void {
+    const dec_two: i64 = 2_000_000_000_000_000_000;
+    const result_local = try self.allocResultPtrForTarget(target, 16, 8);
+
+    const a_lo, const a_hi, const b_lo, const b_hi = try self.allocAnonymousLocals(.i64, 4);
+    try self.emitLoadAt(lhs_local, .i64, 0);
+    try self.emitLocalSet(a_lo);
+    try self.emitLoadAt(lhs_local, .i64, 8);
+    try self.emitLocalSet(a_hi);
+    try self.emitLoadAt(rhs_local, .i64, 0);
+    try self.emitLocalSet(b_lo);
+    try self.emitLoadAt(rhs_local, .i64, 8);
+    try self.emitLocalSet(b_hi);
+
+    // Fast-path guard: b_hi == 0 && b_lo == 2_000_000_000_000_000_000
+    try self.emitLocalGet(b_hi);
+    self.currentCode().append(self.allocator, Op.i64_eqz) catch return error.OutOfMemory;
+    try self.emitLocalGet(b_lo);
+    try self.emitI64Const(dec_two);
+    try self.emitOps(.{ Op.i64_eq, Op.i32_and });
+    try self.emitVoidIf();
+    {
+        const bias, const adj_lo, const adj_hi = try self.allocAnonymousLocals(.i64, 3);
+        // bias = a_hi >>u 63 (1 if negative, 0 otherwise)
+        try self.emitLocalGet(a_hi);
+        try self.emitI64Const(63);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalSet(bias);
+        // adj_lo = a_lo + bias
+        try self.emitLocalGets(.{ a_lo, bias });
+        try self.emitOps(.{Op.i64_add});
+        try self.emitLocalSet(adj_lo);
+        // adj_hi = a_hi + (adj_lo <u bias)
+        try self.emitLocalGet(a_hi);
+        try self.emitLocalGets(.{ adj_lo, bias });
+        try self.emitOps(.{ Op.i64_lt_u, Op.i64_extend_i32_u, Op.i64_add });
+        try self.emitLocalSet(adj_hi);
+        // res_lo = (adj_lo >>u 1) | (adj_hi << 63)
+        try self.emitLocalGet(result_local);
+        try self.emitLocalGet(adj_lo);
+        try self.emitI64Const(1);
+        try self.emitOps(.{Op.i64_shr_u});
+        try self.emitLocalGet(adj_hi);
+        try self.emitI64Const(63);
+        try self.emitOps(.{ Op.i64_shl, Op.i64_or });
+        try self.emitStoreOp(.i64, 0);
+        // res_hi = adj_hi >>s 1
+        try self.emitLocalGet(result_local);
+        try self.emitLocalGet(adj_hi);
+        try self.emitI64Const(1);
+        try self.emitOps(.{Op.i64_shr_s});
+        try self.emitStoreOp(.i64, 8);
+    }
+    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+    {
+        try self.emitLocalGets(.{ result_local, result_local });
+        try self.emitI32Const(8);
+        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ a_lo, a_hi, b_lo, b_hi });
+        try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.decBinaryArith(.num_div_by)));
+    }
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
     try self.emitLocalGet(result_local);
 }
 
@@ -4317,8 +5279,8 @@ fn emitI128SignedAddSubOverflowCondition(self: *Self, plain_op: NumericOp, lhs_l
 
 fn emitCheckedI128AddSub(self: *Self, checked_op: LIR.LowLevel, plain_op: NumericOp, lhs_local: u32, rhs_local: u32, operand_layout: layout.Idx) Allocator.Error!void {
     switch (plain_op) {
-        .num_plus => try self.emitI128Add(lhs_local, rhs_local),
-        .num_minus => try self.emitI128Sub(lhs_local, rhs_local),
+        .num_plus => try self.emitI128Add(lhs_local, rhs_local, null),
+        .num_minus => try self.emitI128Sub(lhs_local, rhs_local, null),
         .num_times, .num_div_by, .num_div_trunc_by, .num_rem_by, .num_mod_by, .num_negate, .num_abs, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_abs_diff, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits => unreachable, // the only caller dispatches num_plus and num_minus here
     }
     const result_local = try self.stabilizeCompositeResult(16);
@@ -4369,9 +5331,9 @@ fn emitCompositeOverflowPredicate(
     switch (entry.operation) {
         .add, .sub => {
             if (plain_op == .num_plus) {
-                try self.emitI128Add(lhs_local, rhs_local);
+                try self.emitI128Add(lhs_local, rhs_local, null);
             } else if (plain_op == .num_minus) {
-                try self.emitI128Sub(lhs_local, rhs_local);
+                try self.emitI128Sub(lhs_local, rhs_local, null);
             } else unreachable; // plainNumericLowLevel maps the add and sub families to num_plus and num_minus
             const result_local = try self.stabilizeCompositeResult(16);
             if (operand_layout == .u128) {
@@ -4522,7 +5484,7 @@ fn signedMaxForScalar(layout_idx: layout.Idx) i64 {
         .i16 => std.math.maxInt(i16),
         .i32 => std.math.maxInt(i32),
         .i64 => std.math.maxInt(i64),
-        .bool, .str, .u8, .u16, .u32, .u64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // callers pass only signed integer layouts that wasm holds in i32 or i64
+        .bool, .str, .u8, .u16, .u32, .u64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // callers pass only signed integer layouts that wasm holds in i32 or i64
     };
 }
 
@@ -4531,7 +5493,7 @@ fn unsignedMaxForI32Scalar(layout_idx: layout.Idx) i64 {
         .u8 => std.math.maxInt(u8),
         .u16 => std.math.maxInt(u16),
         .u32 => std.math.maxInt(u32),
-        .bool, .str, .i8, .i16, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // callers pass only unsigned integer layouts that wasm holds in an i32
+        .bool, .str, .i8, .i16, .i32, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // callers pass only unsigned integer layouts that wasm holds in an i32
     };
 }
 
@@ -4592,7 +5554,7 @@ fn emitCheckedI32AddSubOverflowCondition(self: *Self, plain_op: NumericOp, lhs: 
         .i8, .i16 => try self.emitI32RangeOverflowCondition(result, signedMinForScalar(layout_idx), signedMaxForScalar(layout_idx)),
         .u32 => try self.emitCheckedUnsignedAddSubOverflowCondition(.i32, plain_op, lhs, rhs, result),
         .i32 => try self.emitCheckedSignedAddSubOverflowCondition(.i32, plain_op, lhs, rhs, result),
-        .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i32 are the 8-, 16-, and 32-bit ones handled above
+        .bool, .str, .u64, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i32 are the 8-, 16-, and 32-bit ones handled above
     }
 }
 
@@ -4600,7 +5562,7 @@ fn emitCheckedI64AddSubOverflowCondition(self: *Self, plain_op: NumericOp, lhs: 
     switch (layout_idx) {
         .u64 => try self.emitCheckedUnsignedAddSubOverflowCondition(.i64, plain_op, lhs, rhs, result),
         .i64 => try self.emitCheckedSignedAddSubOverflowCondition(.i64, plain_op, lhs, rhs, result),
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
     }
 }
 
@@ -4661,9 +5623,122 @@ fn emitCheckedI32Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype, layou
     self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
 }
 
+fn constIntLocal(self: *const Self, local_id: ProcLocalId) ?i128 {
+    if (!self.optimize_wasm) return null;
+    const st = self.const_int_locals.get(@backingInt(local_id)) orelse return null;
+    return switch (st) {
+        .constant => |v| v,
+        .unset, .non_constant => null,
+    };
+}
+
+/// Compute `high64(a * b)` for unsigned 64-bit `a, b` purely in Wasm `i64`
+/// locals without touching the shadow stack (Z3 W10). Leaves `hi` on the stack.
+fn emitU64MulHiInLocals(self: *Self, lhs: u32, rhs: u32) Allocator.Error!void {
+    const a_lo, const a_hi, const b_lo, const b_hi = try self.allocAnonymousLocals(.i64, 4);
+    const mid = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+
+    try self.emitLocalGet(lhs);
+    try self.emitI64Const(0xFFFF_FFFF);
+    self.currentCode().append(self.allocator, Op.i64_and) catch return error.OutOfMemory;
+    try self.emitLocalSet(a_lo);
+
+    try self.emitLocalGet(lhs);
+    try self.emitI64Const(32);
+    self.currentCode().append(self.allocator, Op.i64_shr_u) catch return error.OutOfMemory;
+    try self.emitLocalSet(a_hi);
+
+    try self.emitLocalGet(rhs);
+    try self.emitI64Const(0xFFFF_FFFF);
+    self.currentCode().append(self.allocator, Op.i64_and) catch return error.OutOfMemory;
+    try self.emitLocalSet(b_lo);
+
+    try self.emitLocalGet(rhs);
+    try self.emitI64Const(32);
+    self.currentCode().append(self.allocator, Op.i64_shr_u) catch return error.OutOfMemory;
+    try self.emitLocalSet(b_hi);
+
+    // mid = a_lo * b_hi + ((a_lo * b_lo) >>u 32)
+    try self.emitLocalGets(.{ a_lo, b_hi });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitLocalGets(.{ a_lo, b_lo });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalSet(mid);
+
+    // hi = a_hi * b_hi + (mid >>u 32) + ((a_hi * b_lo + (mid & 0xFFFF_FFFF)) >>u 32)
+    try self.emitLocalGets(.{ a_hi, b_hi });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitLocalGet(mid);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalGets(.{ a_hi, b_lo });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitLocalGet(mid);
+    try self.emitI64Const(0xFFFF_FFFF);
+    try self.emitOps(.{ Op.i64_and, Op.i64_add });
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+}
+
 fn emitCheckedU64Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype) Allocator.Error!void {
-    const lhs = try self.emitScalarArgLocal(GuardedList.at(args, 0), .i64);
-    const rhs = try self.emitScalarArgLocal(GuardedList.at(args, 1), .i64);
+    const arg0 = GuardedList.at(args, 0);
+    const arg1 = GuardedList.at(args, 1);
+    if (self.optimize_wasm) {
+        const const_pair: ?struct { other: ProcLocalId, k: u64 } = blk: {
+            if (self.constIntLocal(arg0)) |v| {
+                if (v >= 0 and v <= std.math.maxInt(u64)) break :blk .{ .other = arg1, .k = @intCast(v) };
+            }
+            if (self.constIntLocal(arg1)) |v| {
+                if (v >= 0 and v <= std.math.maxInt(u64)) break :blk .{ .other = arg0, .k = @intCast(v) };
+            }
+            break :blk null;
+        };
+        if (const_pair) |cp| {
+            // Z3 W6: constant-multiplier u64 overflow check without 128-bit widening.
+            if (cp.k == 0) {
+                try self.emitI64Const(0);
+                return;
+            }
+            if (cp.k == 1) {
+                try self.emitProcLocal(cp.other);
+                return;
+            }
+            const x = try self.emitScalarArgLocal(cp.other, .i64);
+            const max_safe: u64 = std.math.maxInt(u64) / cp.k;
+            try self.emitLocalGet(x);
+            try self.emitI64Const(@bitCast(max_safe));
+            self.currentCode().append(self.allocator, Op.i64_gt_u) catch return error.OutOfMemory;
+            try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+            try self.emitLocalGet(x);
+            try self.emitI64Const(@bitCast(cp.k));
+            self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+            return;
+        }
+        // Z3 W10 + W24: fast 32-bit range guard `((lhs | rhs) >> 32) != 0` skips
+        // 128-bit widening when both operands fit in u32.
+        const lhs = try self.emitScalarArgLocal(arg0, .i64);
+        const rhs = try self.emitScalarArgLocal(arg1, .i64);
+        try self.emitLocalGets(.{ lhs, rhs });
+        try self.emitOps(.{Op.i64_or});
+        try self.emitI64Const(32);
+        try self.emitOps(.{ Op.i64_shr_u, Op.i64_eqz, Op.i32_eqz });
+        try self.emitVoidIf();
+        {
+            try self.emitU64MulHiInLocals(lhs, rhs);
+            try self.emitI64Const(0);
+            self.currentCode().append(self.allocator, Op.i64_ne) catch return error.OutOfMemory;
+            try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ lhs, rhs });
+        self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+        return;
+    }
+
+    const lhs = try self.emitScalarArgLocal(arg0, .i64);
+    const rhs = try self.emitScalarArgLocal(arg1, .i64);
 
     try self.emitI64MulToI128(lhs, rhs);
     const result_ptr = try self.emitSetNewLocal(.i32);
@@ -4685,8 +5760,80 @@ fn emitI64CorrectionIfNegative(self: *Self, value_local: u32, condition_local: u
 }
 
 fn emitCheckedI64Mul(self: *Self, checked_op: LIR.LowLevel, args: anytype) Allocator.Error!void {
-    const lhs = try self.emitScalarArgLocal(GuardedList.at(args, 0), .i64);
-    const rhs = try self.emitScalarArgLocal(GuardedList.at(args, 1), .i64);
+    const arg0 = GuardedList.at(args, 0);
+    const arg1 = GuardedList.at(args, 1);
+    if (self.optimize_wasm) {
+        const const_pair: ?struct { other: ProcLocalId, k: i64 } = blk: {
+            if (self.constIntLocal(arg0)) |v| {
+                if (v >= 0 and v <= std.math.maxInt(i64)) break :blk .{ .other = arg1, .k = @intCast(v) };
+            }
+            if (self.constIntLocal(arg1)) |v| {
+                if (v >= 0 and v <= std.math.maxInt(i64)) break :blk .{ .other = arg0, .k = @intCast(v) };
+            }
+            break :blk null;
+        };
+        if (const_pair) |cp| {
+            // Z3 W9: constant positive-multiplier i64 overflow range check.
+            if (cp.k == 0) {
+                try self.emitI64Const(0);
+                return;
+            }
+            if (cp.k == 1) {
+                try self.emitProcLocal(cp.other);
+                return;
+            }
+            const x = try self.emitScalarArgLocal(cp.other, .i64);
+            const hi_lim: i64 = @divTrunc(std.math.maxInt(i64), cp.k);
+            const lo_lim: i64 = @divTrunc(std.math.minInt(i64), cp.k);
+            try self.emitLocalGet(x);
+            try self.emitI64Const(hi_lim);
+            self.currentCode().append(self.allocator, Op.i64_gt_s) catch return error.OutOfMemory;
+            try self.emitLocalGet(x);
+            try self.emitI64Const(lo_lim);
+            self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+            try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+            try self.emitLocalGet(x);
+            try self.emitI64Const(cp.k);
+            self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+            return;
+        }
+        // Z3 W10 + W24: fast 32-bit range guard `((lhs + 2^31) | (rhs + 2^31)) >=u 2^32`
+        // skips 128-bit widening whenever both operands fit in signed i32.
+        const lhs = try self.emitScalarArgLocal(arg0, .i64);
+        const rhs = try self.emitScalarArgLocal(arg1, .i64);
+        const low = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ lhs, rhs });
+        self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+        try self.emitLocalSet(low);
+
+        try self.emitLocalGet(lhs);
+        try self.emitI64Const(0x8000_0000);
+        try self.emitOps(.{Op.i64_add});
+        try self.emitLocalGet(rhs);
+        try self.emitI64Const(0x8000_0000);
+        try self.emitOps(.{ Op.i64_add, Op.i64_or });
+        try self.emitI64Const(0x1_0000_0000);
+        try self.emitOps(.{Op.i64_ge_u});
+        try self.emitVoidIf();
+        {
+            try self.emitU64MulHiInLocals(lhs, rhs);
+            try self.emitI64CorrectionIfNegative(rhs, lhs);
+            self.currentCode().append(self.allocator, Op.i64_sub) catch return error.OutOfMemory;
+            try self.emitI64CorrectionIfNegative(lhs, rhs);
+            self.currentCode().append(self.allocator, Op.i64_sub) catch return error.OutOfMemory;
+            try self.emitLocalGet(low);
+            try self.emitI64Const(63);
+            try self.emitOps(.{ Op.i64_shr_s, Op.i64_ne });
+            try self.emitCrashIfStackBool(checkedOverflowMessage(checked_op));
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGet(low);
+        return;
+    }
+
+    const lhs = try self.emitScalarArgLocal(arg0, .i64);
+    const rhs = try self.emitScalarArgLocal(arg1, .i64);
 
     try self.emitI64MulToI128(lhs, rhs);
     const result_ptr = try self.emitSetNewLocal(.i32);
@@ -4717,7 +5864,7 @@ fn emitCheckedScalarMul(self: *Self, checked_op: LIR.LowLevel, args: anytype, la
         .i64 => switch (layout_idx) {
             .u64 => try self.emitCheckedU64Mul(checked_op, args),
             .i64 => try self.emitCheckedI64Mul(checked_op, args),
-            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
+            .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // integer layouts held in an i64 are u64 and i64; 128-bit ones take the composite path
         },
         .f32, .f64, .v128 => unreachable, // checked scalar arithmetic covers only integer layouts, which wasm holds in i32 or i64
     }
@@ -4757,7 +5904,7 @@ fn emitCheckedScalarModuloBuiltin(self: *Self, lhs: u32, rhs: u32, layout_idx: l
         .u32 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(32, false))),
         .i64 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, true))),
         .u64 => try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, false))),
-        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // checked mod applies only to integer layouts, and 128-bit ones take the composite path
+        .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // checked mod applies only to integer layouts, and 128-bit ones take the composite path
     }
 }
 
@@ -4927,8 +6074,139 @@ fn emitScalarOverflowPredicate(self: *Self, plain_op: NumericOp, args: anytype, 
             }
         },
         .i64 => {
-            const lhs = try self.emitScalarArgLocal(GuardedList.at(args, 0), .i64);
-            const rhs = try self.emitScalarArgLocal(GuardedList.at(args, 1), .i64);
+            const arg0 = GuardedList.at(args, 0);
+            const arg1 = GuardedList.at(args, 1);
+            if (self.optimize_wasm) {
+                if (layout_idx == .u64) {
+                    const const_pair: ?struct { other: ProcLocalId, k: u64 } = blk: {
+                        if (self.constIntLocal(arg0)) |v| {
+                            if (v >= 0 and v <= std.math.maxInt(u64)) break :blk .{ .other = arg1, .k = @intCast(v) };
+                        }
+                        if (self.constIntLocal(arg1)) |v| {
+                            if (v >= 0 and v <= std.math.maxInt(u64)) break :blk .{ .other = arg0, .k = @intCast(v) };
+                        }
+                        break :blk null;
+                    };
+                    if (const_pair) |cp| {
+                        // Z3 W6: constant-multiplier u64 overflow predicate without 128-bit widening.
+                        const x = try self.emitScalarArgLocal(cp.other, .i64);
+                        if (cp.k <= 1) {
+                            try self.emitI32Const(0);
+                        } else {
+                            try self.emitLocalGet(x);
+                            try self.emitI64Const(@bitCast(std.math.maxInt(u64) / cp.k));
+                            self.currentCode().append(self.allocator, Op.i64_gt_u) catch return error.OutOfMemory;
+                        }
+                        if (self.pending_overflow_result_target) |target| {
+                            if (cp.k == 0) {
+                                try self.emitI64Const(0);
+                            } else if (cp.k == 1) {
+                                try self.emitLocalGet(x);
+                            } else {
+                                try self.emitLocalGet(x);
+                                try self.emitI64Const(@bitCast(cp.k));
+                                self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+                            }
+                            try self.bindAssignedLocal(target);
+                        }
+                        return;
+                    }
+                    const lhs = try self.emitScalarArgLocal(arg0, .i64);
+                    const rhs = try self.emitScalarArgLocal(arg1, .i64);
+                    // Z3 W24: fast 32-bit range guard for u64 overflow predicate.
+                    try self.emitLocalGets(.{ lhs, rhs });
+                    try self.emitOps(.{Op.i64_or});
+                    try self.emitI64Const(32);
+                    try self.emitOps(.{ Op.i64_shr_u, Op.i64_eqz });
+                    self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+                    self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+                    try self.emitI32Const(0);
+                    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                    try self.emitU64MulHiInLocals(lhs, rhs);
+                    try self.emitI64Const(0);
+                    self.currentCode().append(self.allocator, Op.i64_ne) catch return error.OutOfMemory;
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    if (self.pending_overflow_result_target) |target| {
+                        try self.emitLocalGets(.{ lhs, rhs });
+                        self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+                        try self.bindAssignedLocal(target);
+                    }
+                    return;
+                } else {
+                    const const_pair: ?struct { other: ProcLocalId, k: i64 } = blk: {
+                        if (self.constIntLocal(arg0)) |v| {
+                            if (v >= 0 and v <= std.math.maxInt(i64)) break :blk .{ .other = arg1, .k = @intCast(v) };
+                        }
+                        if (self.constIntLocal(arg1)) |v| {
+                            if (v >= 0 and v <= std.math.maxInt(i64)) break :blk .{ .other = arg0, .k = @intCast(v) };
+                        }
+                        break :blk null;
+                    };
+                    if (const_pair) |cp| {
+                        // Z3 W9: constant positive-multiplier i64 overflow predicate.
+                        const x = try self.emitScalarArgLocal(cp.other, .i64);
+                        if (cp.k <= 1) {
+                            try self.emitI32Const(0);
+                        } else {
+                            try self.emitLocalGet(x);
+                            try self.emitI64Const(@divTrunc(std.math.maxInt(i64), cp.k));
+                            self.currentCode().append(self.allocator, Op.i64_gt_s) catch return error.OutOfMemory;
+                            try self.emitLocalGet(x);
+                            try self.emitI64Const(@divTrunc(std.math.minInt(i64), cp.k));
+                            self.currentCode().append(self.allocator, Op.i64_lt_s) catch return error.OutOfMemory;
+                            self.currentCode().append(self.allocator, Op.i32_or) catch return error.OutOfMemory;
+                        }
+                        if (self.pending_overflow_result_target) |target| {
+                            if (cp.k == 0) {
+                                try self.emitI64Const(0);
+                            } else if (cp.k == 1) {
+                                try self.emitLocalGet(x);
+                            } else {
+                                try self.emitLocalGet(x);
+                                try self.emitI64Const(cp.k);
+                                self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+                            }
+                            try self.bindAssignedLocal(target);
+                        }
+                        return;
+                    }
+                    const lhs = try self.emitScalarArgLocal(arg0, .i64);
+                    const rhs = try self.emitScalarArgLocal(arg1, .i64);
+                    const low = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+                    try self.emitLocalGets(.{ lhs, rhs });
+                    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+                    try self.emitLocalSet(low);
+                    // Z3 W24: fast 32-bit range guard for signed i64 overflow predicate.
+                    try self.emitLocalGet(lhs);
+                    try self.emitI64Const(0x8000_0000);
+                    try self.emitOps(.{Op.i64_add});
+                    try self.emitLocalGet(rhs);
+                    try self.emitI64Const(0x8000_0000);
+                    try self.emitOps(.{ Op.i64_add, Op.i64_or });
+                    try self.emitI64Const(0x1_0000_0000);
+                    try self.emitOps(.{Op.i64_lt_u});
+                    self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+                    self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+                    try self.emitI32Const(0);
+                    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                    try self.emitU64MulHiInLocals(lhs, rhs);
+                    try self.emitI64CorrectionIfNegative(rhs, lhs);
+                    self.currentCode().append(self.allocator, Op.i64_sub) catch return error.OutOfMemory;
+                    try self.emitI64CorrectionIfNegative(lhs, rhs);
+                    self.currentCode().append(self.allocator, Op.i64_sub) catch return error.OutOfMemory;
+                    try self.emitLocalGet(low);
+                    try self.emitI64Const(63);
+                    try self.emitOps(.{ Op.i64_shr_s, Op.i64_ne });
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    if (self.pending_overflow_result_target) |target| {
+                        try self.emitLocalGet(low);
+                        try self.bindAssignedLocal(target);
+                    }
+                    return;
+                }
+            }
+            const lhs = try self.emitScalarArgLocal(arg0, .i64);
+            const rhs = try self.emitScalarArgLocal(arg1, .i64);
             try self.emitI64MulToI128(lhs, rhs);
             const result_ptr = try self.emitSetNewLocal(.i32);
             if (layout_idx == .u64) {
@@ -4988,9 +6266,8 @@ fn emitDecUnaryMath(self: *Self, arg: ProcLocalId, kind: BuiltinKind) Allocator.
 /// Pushes an i32 pointer to the 16-byte result on the wasm stack.
 /// Pre-loads all operand words into locals to avoid aliasing issues
 /// when result memory overlaps with lhs/rhs (e.g., in loops).
-fn emitI128Add(self: *Self, lhs_local: u32, rhs_local: u32) Allocator.Error!void {
-    const result_offset = try self.allocStackMemory(16, 8);
-    const result_local = try self.emitFpOffsetToNewLocal(result_offset);
+fn emitI128Add(self: *Self, lhs_local: u32, rhs_local: u32, target: ?ProcLocalId) Allocator.Error!void {
+    const result_local = try self.allocResultPtrForTarget(target, 16, 8);
 
     // Pre-load all operand words into locals (prevents aliasing with result memory)
     const a_low = try self.emitLoadAtToNewLocal(lhs_local, .i64, 0);
@@ -5034,9 +6311,8 @@ fn emitI128Add(self: *Self, lhs_local: u32, rhs_local: u32) Allocator.Error!void
 /// Pushes an i32 pointer to the 16-byte result on the wasm stack.
 /// Pre-loads all operand words into locals to avoid aliasing issues
 /// when result memory overlaps with lhs/rhs (e.g., in loops).
-fn emitI128Sub(self: *Self, lhs_local: u32, rhs_local: u32) Allocator.Error!void {
-    const result_offset = try self.allocStackMemory(16, 8);
-    const result_local = try self.emitFpOffsetToNewLocal(result_offset);
+fn emitI128Sub(self: *Self, lhs_local: u32, rhs_local: u32, target: ?ProcLocalId) Allocator.Error!void {
+    const result_local = try self.allocResultPtrForTarget(target, 16, 8);
 
     // Pre-load all operand words into locals (prevents aliasing with result memory)
     const a_low = try self.emitLoadAtToNewLocal(lhs_local, .i64, 0);
@@ -6292,6 +7568,12 @@ fn allocPersistentStackMemory(self: *Self, size: u32, alignment: u32) Allocator.
     // Align up
     const aligned_offset = (self.stack_frame_size + alignment - 1) & ~(alignment - 1);
     self.stack_frame_size = aligned_offset + size;
+    if (size > 0) {
+        try self.proc_frame_slots.append(self.allocator, .{
+            .start = @intCast(aligned_offset),
+            .size = size,
+        });
+    }
     return aligned_offset;
 }
 
@@ -6614,19 +7896,136 @@ fn generateBody(self: *const Self, unit: BodyUnit, worker: tasks.Worker) Allocat
         std.mem.swap(Storage, &body_worker.storage, storage);
         body_worker.deinit();
     }
+    var rc_param_buf: [builtins.rc_callback_abi.max_params]ValType = undefined;
+    var res_buf: [1]ValType = undefined;
+    var param_types: []const ValType = &.{};
+    var result_types: []const ValType = &.{};
     const local = switch (unit) {
         .proc => |proc_id| local: {
             try body_worker.compileProcSpecBody(proc_id, self.store.getProcSpec(proc_id));
-            break :local self.localFunctionIndexFromGlobal(self.registered_procs.get(@backingInt(proc_id)) orelse unreachable); // pass 1 of compileAllProcSpecs registered every proc that pass 2 compiles
+            const global_idx = self.registered_procs.get(@backingInt(proc_id)) orelse unreachable; // pass 1 of compileAllProcSpecs registered every proc that pass 2 compiles
+            const type_idx = self.module.functionType(FunctionIndex.fromRaw(global_idx));
+            param_types = self.module.func_types.items[type_idx].params;
+            if (self.module.func_type_results.items[type_idx]) |r| {
+                res_buf[0] = r;
+                result_types = res_buf[0..1];
+            }
+            break :local self.localFunctionIndexFromGlobal(global_idx);
         },
         .rc_helper => |cache_key| local: {
             const helper = decodeRcHelperCacheKey(cache_key);
             const local = LocalFunctionIndex.fromRaw(0);
             try body_worker.emitRcHelperBody(helper.key, helper.atomicity, local);
+            param_types = rcHelperParamTypes(helper.key.op, &rc_param_buf);
             break :local local;
         },
     };
-    return BodyArtifact.Artifact.capture(worker.allocator, body_worker.pending_bodies.getPtr(local).?, body_worker.fragments.items, &recorder);
+    const body_cb = body_worker.pending_bodies.getPtr(local).?;
+    if (self.optimize_wasm and body_worker.fragments.items.len == 0) {
+        try self.optimizeBodyViaWasmIR(worker.scratch, body_cb, param_types, result_types, &recorder, body_worker.proc_frame_slots.items);
+    }
+    return BodyArtifact.Artifact.capture(worker.allocator, body_cb, body_worker.fragments.items, &recorder);
+}
+
+const CertifyResolverCtx = struct {
+    cg: *const Self,
+    recorder: *const BodyArtifact.Recorder,
+};
+
+const rc_params_1: []const ValType = &.{.i32};
+const rc_params_2: []const ValType = &.{ .i32, .i32 };
+const rc_results_0: []const ValType = &.{};
+
+fn wasmCertifySigResolver(ctx: *const CertifyResolverCtx) WasmCertify.SigResolver {
+    return .{
+        .ctx = @ptrCast(ctx),
+        .funcSigFn = struct {
+            fn resolve(raw_ctx: *const anyopaque, op: WasmIR.CallOp) ?WasmCertify.FuncSig {
+                const c: *const CertifyResolverCtx = @ptrCast(@alignCast(raw_ctx));
+                if (op.deferred) |d| {
+                    if (d.ref >= c.recorder.entities.items.len) return null;
+                    return switch (c.recorder.entities.items[d.ref]) {
+                        .rc_helper, .reserved_rc_helper => |cache_key| blk: {
+                            const helper = decodeRcHelperCacheKey(cache_key);
+                            const params = switch (helper.key.op) {
+                                .decref, .free => rc_params_1,
+                                .incref, .host_drop, .decref_queued => rc_params_2,
+                            };
+                            break :blk .{ .params = params, .results = rc_results_0 };
+                        },
+                        .fragment => .{ .params = rc_params_1, .results = rc_params_1 },
+                        .rc_helper_table, .static_str, .static_data, .message, .pic_base => null,
+                    };
+                }
+                const mod = &c.cg.tables().module;
+                const type_idx = mod.functionType(FunctionIndex.fromRaw(op.func_idx));
+                return moduleTypeSig(mod, type_idx);
+            }
+        }.resolve,
+        .typeSigFn = struct {
+            fn resolve(raw_ctx: *const anyopaque, type_idx: u32) ?WasmCertify.FuncSig {
+                const c: *const CertifyResolverCtx = @ptrCast(@alignCast(raw_ctx));
+                return moduleTypeSig(&c.cg.tables().module, type_idx);
+            }
+        }.resolve,
+        .globalTypeFn = struct {
+            fn resolve(_: *const anyopaque, _: WasmIR.GlobalOp) ?ValType {
+                // Every wasm global emitted by `WasmCodeGen` (`__stack_pointer`) is `i32`.
+                return .i32;
+            }
+        }.resolve,
+    };
+}
+
+fn moduleTypeSig(mod: *const WasmModule, type_idx: u32) ?WasmCertify.FuncSig {
+    if (type_idx >= mod.func_types.items.len) return null;
+    const params = mod.func_types.items[type_idx].params;
+    const results: []const ValType = if (mod.func_type_results.items[type_idx]) |r| switch (r) {
+        .i32 => &.{.i32},
+        .i64 => &.{.i64},
+        .f32 => &.{.f32},
+        .f64 => &.{.f64},
+        .v128 => &.{.v128},
+    } else &.{};
+    return .{ .params = params, .results = results };
+}
+
+fn optimizeBodyViaWasmIR(
+    self: *const Self,
+    allocator: Allocator,
+    cb: *CodeBuilder,
+    param_types: []const ValType,
+    result_types: []const ValType,
+    recorder: *const BodyArtifact.Recorder,
+    frame_slots: []const WasmIR.FrameSlot,
+) Allocator.Error!void {
+    var ir = WasmIR.fromCodeBuilder(allocator, cb, param_types, result_types) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidWasmBytecode => wasmInvariantFmt("WasmIR decode invariant violated on emitted function body", .{}),
+    };
+    defer ir.deinit();
+    ir.frame_slots = frame_slots;
+
+    const resolver_ctx: CertifyResolverCtx = .{ .cg = self, .recorder = recorder };
+    const resolver = wasmCertifySigResolver(&resolver_ctx);
+
+    if (builtin.mode == .debug) {
+        WasmCertify.verify(allocator, &ir, resolver) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => wasmInvariantFmt("WasmCertify pre-opt invariant violated: {s}", .{@errorName(err)}),
+        };
+    }
+
+    try WasmOpt.optimizeWithConfig(allocator, &ir, resolver, self.cpu_level != .v1);
+
+    if (builtin.mode == .debug) {
+        WasmCertify.verify(allocator, &ir, resolver) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => wasmInvariantFmt("WasmCertify post-opt invariant violated: {s}", .{@errorName(err)}),
+        };
+    }
+
+    try WasmEmit.emitToCodeBuilder(allocator, &ir, cb);
 }
 
 const LaneStorageKey = struct {
@@ -6673,6 +8072,7 @@ fn bodyWorker(self: *const Self, allocator: Allocator, recorder: *BodyArtifact.R
     worker.indirect_table_symbol = self.indirect_table_symbol;
     worker.relocatable_object = self.relocatable_object;
     worker.track_static_data_addresses = self.track_static_data_addresses;
+    worker.optimize_wasm = self.optimize_wasm;
     return worker;
 }
 
@@ -6831,7 +8231,7 @@ fn tailDriverIndex(self: *const Self, proc: LirProcSpec) Allocator.Error!?usize 
 /// Offset of each argument, then of each hidden parameter
 /// (`hiddenParams`), in the tail area's argument region, and the region's
 /// total size, for one callee signature.
-fn tailArgOffsets(self: *Self, proc: LirProcSpec, offsets: ?[]u32) Allocator.Error!u32 {
+fn tailArgOffsets(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec, offsets: ?[]u32) Allocator.Error!u32 {
     const args = self.store.getLocalSpan(proc.args);
     var offset: u32 = 0;
     for (0..args.len) |i| {
@@ -6843,7 +8243,7 @@ fn tailArgOffsets(self: *Self, proc: LirProcSpec, offsets: ?[]u32) Allocator.Err
         if (offsets) |out| out[i] = offset;
         offset += std.mem.alignForward(u32, size, 16);
     }
-    const hidden_count = hiddenParams(proc).count();
+    const hidden_count = self.hiddenParams(proc_id, proc).count();
     for (0..hidden_count) |i| {
         if (offsets) |out| out[args.len + i] = offset;
         offset += 16;
@@ -6856,8 +8256,9 @@ fn registerTailDrivers(self: *Self, proc_specs: []const LirProcSpec) Allocator.E
     var stored_size: u32 = 0;
     for (proc_specs, 0..) |proc, i| {
         if (!isTailGroupMember(proc)) continue;
-        area_size = @max(area_size, try self.tailArgOffsets(proc, null));
-        stored_size = @max(stored_size, @as(u32, @intCast(self.store.getLocalSpan(proc.args).len - self.directArgCount(proc))) * stored_arg_slot_size);
+        const member: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
+        area_size = @max(area_size, try self.tailArgOffsets(member, proc, null));
+        stored_size = @max(stored_size, @as(u32, @intCast(self.store.getLocalSpan(proc.args).len - self.directArgCount(member, proc))) * stored_arg_slot_size);
         const driver = if (try self.tailDriverIndex(proc)) |index| &self.tail_drivers.items[index] else blk: {
             const result = try self.resolveValType(proc.ret_layout);
             const type_idx = try self.internFuncType(&.{result}, &.{result});
@@ -6866,10 +8267,9 @@ fn registerTailDrivers(self: *Self, proc_specs: []const LirProcSpec) Allocator.E
             try self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .result = result, .defined = defined });
             break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
         };
-        const member: LIR.LirProcSpecId = @fromBackingInt(@as(u32, @intCast(i)));
         try driver.members.append(self.allocator, member);
         if (proc.exported) {
-            const entry = self.module.addDefinedFunction(try self.procFuncType(proc)) catch return error.OutOfMemory;
+            const entry = self.module.addDefinedFunction(try self.procFuncType(member, proc)) catch return error.OutOfMemory;
             _ = try self.addLirProcFunctionSymbol(entry, proc.identity, true);
             try driver.entries.append(self.allocator, .{ .member = member, .defined = entry });
         }
@@ -6955,11 +8355,11 @@ fn compileTailDrivers(self: *Self) Allocator.Error!void {
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
             const proc = self.store.getProcSpec(member);
             const args = self.store.getLocalSpan(proc.args);
-            const hidden_count = hiddenParams(proc).count();
+            const hidden_count = self.hiddenParams(member, proc).count();
             const offsets = try self.allocator.alloc(u32, args.len + hidden_count);
             defer self.allocator.free(offsets);
-            _ = try self.tailArgOffsets(proc, offsets);
-            const direct_count = self.directArgCount(proc);
+            _ = try self.tailArgOffsets(member, proc, offsets);
+            const direct_count = self.directArgCount(member, proc);
             for (0..args.len) |i| {
                 const arg_layout = self.procLocalLayoutIdx(GuardedList.at(args, i));
                 const in_memory = i >= direct_count;
@@ -7008,7 +8408,7 @@ fn compileTailEntry(self: *Self, driver: *const TailDriver, entry: TailEntry) Al
     self.current_proc_id = null;
 
     const proc = self.store.getProcSpec(entry.member);
-    const param_count = self.rocParamCount(proc);
+    const param_count = self.rocParamCount(entry.member, proc);
     var param: u32 = 0;
     while (param < param_count) : (param += 1) try self.emitLocalGet(param);
     try self.emitCall(self.registered_procs.get(@backingInt(entry.member)) orelse unreachable); // pass 1 registered every tail-group member
@@ -7047,13 +8447,13 @@ fn generateFrameReplacingCall(self: *Self, proc_id: LIR.LirProcSpecId, call_args
     const args = self.store.getLocalSpan(call_args);
     const params = self.store.getLocalSpan(proc.args);
     if (args.len != params.len) wasmInvariantFmt("WASM/codegen invariant violated: frame-replacing call arity mismatch", .{});
-    const hidden = hiddenParams(proc);
+    const hidden = self.hiddenParams(proc_id, proc);
     var offsets_buffer: [16 * @sizeOf(u32)]u8 align(@alignOf(u32)) = undefined;
     var offsets_sfa = std.heap.BufferFirstAllocator.init(&offsets_buffer, self.allocator);
     const offsets_alloc = offsets_sfa.allocator();
     const offsets = try offsets_alloc.alloc(u32, params.len + hidden.count());
     defer offsets_alloc.free(offsets);
-    _ = try self.tailArgOffsets(proc, offsets);
+    _ = try self.tailArgOffsets(proc_id, proc, offsets);
 
     const moved = try offsets_alloc.alloc(u32, if (plan == .relocate) params.len else 0);
     defer offsets_alloc.free(moved);
@@ -7106,6 +8506,12 @@ fn generateFrameReplacingCall(self: *Self, proc_id: LIR.LirProcSpecId, call_args
         // waits for this procedure's.
         try self.emitDataAddressConst(area, @intCast(tail_area_args_offset + offsets[hidden_index]));
         try self.emitPendingCell();
+        try self.emitStoreOp(.i32, 0);
+        hidden_index += 1;
+    }
+    if (hidden.arena) {
+        try self.emitDataAddressConst(area, @intCast(tail_area_args_offset + offsets[hidden_index]));
+        try self.emitBindingGet(self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: frame-replacing call to caller-arena proc {d} without active arena", .{@backingInt(proc_id)}));
         try self.emitStoreOp(.i32, 0);
     }
     try self.emitDataAddressConst(area, 0);
@@ -7178,7 +8584,7 @@ fn buildProcArgCountsTable(self: *Self, proc_specs: []const LirProcSpec) Allocat
 /// Does NOT compile the body—that's done by compileProcSpecBody.
 fn registerProcSpec(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!void {
     const key: u32 = @backingInt(proc_id);
-    const type_idx = try self.procFuncType(proc);
+    const type_idx = try self.procFuncType(proc_id, proc);
     const defined = self.module.addDefinedFunction(type_idx) catch return error.OutOfMemory;
     const func_idx = defined.function.raw();
     if (proc.exported and isTailGroupMember(proc)) {
@@ -7196,7 +8602,7 @@ fn registerProcSpec(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) 
 
 /// The wasm type of a procedure under its ABI: the erased ABI's, or the Roc
 /// convention's for its arguments, hidden parameters and result.
-fn procFuncType(self: *Self, proc: LirProcSpec) Allocator.Error!u32 {
+fn procFuncType(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!u32 {
     if (proc.abi == .erased_callable or proc.abi == .erased_record) {
         // Matches `builtins.erased_callable.ErasedCallableFn`: pointers for
         // ops, ret, args, capture, reuse, and out_desc.
@@ -7207,19 +8613,20 @@ fn procFuncType(self: *Self, proc: LirProcSpec) Allocator.Error!u32 {
     var param_types: std.ArrayList(ValType) = .empty;
     defer param_types.deinit(self.allocator);
 
-    const direct_count = self.directArgCount(proc);
+    const direct_count = self.directArgCount(proc_id, proc);
     for (0..direct_count) |i| {
         const arg = GuardedList.at(args, i);
         const vt = try self.resolveValType(self.store.getLocal(arg).layout_idx);
         param_types.append(self.allocator, vt) catch return error.OutOfMemory;
     }
     if (direct_count < args.len) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
-    // The hidden result pointer, tail carry, and pending cell follow the
-    // explicit arguments.
-    const hidden = hiddenParams(proc);
+    // The hidden result pointer, tail carry, pending cell, and caller arena
+    // follow the explicit arguments.
+    const hidden = self.hiddenParams(proc_id, proc);
     if (hidden.result) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     if (hidden.carry) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     if (hidden.pending) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
+    if (hidden.arena) param_types.append(self.allocator, .i32) catch return error.OutOfMemory;
     const ret_vt = try self.resolveValType(proc.ret_layout);
     return try self.internFuncType(param_types.items, &.{ret_vt});
 }
@@ -7241,13 +8648,22 @@ fn compileProcSpecBody(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpe
     const entities_mark: u32 = if (self.recorder) |recorder| recorder.mark() else 0;
     self.local_slots.clearRetainingCapacity();
     self.slot_bindings.clearRetainingCapacity();
+    self.fixed_composite_offsets.clearRetainingCapacity();
     self.backing_offsets.clearRetainingCapacity();
     self.backing_aliases.clearRetainingCapacity();
     self.pinned_backing.clearRetainingCapacity();
+    self.proc_frame_slots.clearRetainingCapacity();
     self.backing_frame_bytes = 0;
     defer self.local_slots.clearRetainingCapacity();
     if (proc.body.get()) |body| {
         try self.planProcLocals(proc.frame_locals, body);
+        if (self.optimize_wasm) {
+            try WasmControlFlow.collectConstIntLocals(self.allocator, self.store, proc, &self.const_int_locals);
+        } else {
+            self.const_int_locals.clearRetainingCapacity();
+        }
+    } else {
+        self.const_int_locals.clearRetainingCapacity();
     }
 
     var saved = self.saveState() catch return error.OutOfMemory;
@@ -7328,6 +8744,12 @@ fn emitProcSpecBody(
     const saved_pending_cell = self.pending_cell;
     defer self.pending_cell = saved_pending_cell;
     self.pending_cell = null;
+    const saved_arena_ptr = self.arena_ptr;
+    defer self.arena_ptr = saved_arena_ptr;
+    self.arena_ptr = null;
+    const saved_arena_marks_offset = self.arena_marks_offset;
+    defer self.arena_marks_offset = saved_arena_marks_offset;
+    self.arena_marks_offset = null;
     // The erased ABI's last argument, once it is bound.
     var erased_invocation: ?u32 = null;
 
@@ -7357,16 +8779,17 @@ fn emitProcSpecBody(
         break :blk ret_ptr;
     } else blk: {
         // Bind parameters to locals.
-        const direct_count = self.directArgCount(proc);
+        const direct_count = self.directArgCount(proc_id, proc);
         for (0..direct_count) |i| {
             const arg = GuardedList.at(args, i);
             _ = try self.bindProcParamLocal(arg);
         }
         const stored_args: ?u32 = if (direct_count < args.len) self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory else null;
-        const hidden = hiddenParams(proc);
+        const hidden = self.hiddenParams(proc_id, proc);
         if (hidden.result) _ = try self.bindProcParamLocal(proc.dyn_result.get().?);
         if (hidden.carry) self.carry = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
         if (hidden.pending) self.pending_cell = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
+        if (hidden.arena) self.arena_ptr = .{ .idx = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory, .val_type = .i32 };
         if (stored_args) |base_local| {
             for (direct_count..args.len) |i| {
                 const binding = try self.bindProcParamLocal(GuardedList.at(args, i));
@@ -7377,6 +8800,21 @@ fn emitProcSpecBody(
         }
         break :blk null;
     };
+
+    {
+        const proc_arena = self.store.procArenaInfo(proc_id);
+        if (!proc_arena.takes_caller_arena and proc_arena.mark_count > 0) {
+            const arena_off = try self.allocPersistentStackMemory(16, 4);
+            const arena_local = self.storage.allocPersistentLocal(.i32) catch return error.OutOfMemory;
+            try self.emitFpOffset(arena_off);
+            try self.emitLocalSet(arena_local);
+            try self.emitZeroInit(arena_local, 16);
+            self.arena_ptr = .{ .idx = arena_local, .val_type = .i32 };
+        }
+        if (proc_arena.mark_count > 0) {
+            self.arena_marks_offset = try self.allocPersistentStackMemory(@as(u32, proc_arena.mark_count) * 12, 4);
+        }
+    }
 
     if (proc.uses_pending_cell and self.pending_cell == null) {
         const cell_offset = try self.allocStackMemory(builtins.native_callable.pendingByteSize(wasm_word_size), builtins.native_callable.pendingAlignment(wasm_word_size));
@@ -7431,6 +8869,37 @@ fn emitProcSpecBody(
             try self.emitLocalGet(own);
             try self.emitLocalSet(param_local);
         }
+    } else if (self.optimize_wasm and !self.split_mode and !erased_abi and proc.hosted.get() == null) {
+        // For non-recursive optimized procedures, copy incoming 12-byte `RocList`
+        // parameter headers into persistent positive frame slots once in the prologue
+        // so `WasmSroa` promotes `(bytes, len, cap)` to 3 scalar locals across loops
+        // without slowing down recursive base-case calls.
+        var has_list_param = false;
+        for (0..args.len) |i| {
+            const arg = GuardedList.at(args, i);
+            const rep_layout = self.runtimeRepresentationLayoutIdx(self.procLocalLayoutIdx(arg));
+            if (self.getLayoutStore().getLayout(rep_layout).tag == .list) {
+                has_list_param = true;
+                break;
+            }
+        }
+        if (has_list_param) {
+            const body = requireProcBody(proc_id, proc);
+            if (!try WasmControlFlow.procIsSelfRecursive(self.allocator, self.store, proc_id, body)) {
+                for (0..args.len) |i| {
+                    const arg = GuardedList.at(args, i);
+                    const rep_layout = self.runtimeRepresentationLayoutIdx(self.procLocalLayoutIdx(arg));
+                    if (self.getLayoutStore().getLayout(rep_layout).tag != .list) continue;
+                    const param_info = self.storage.getLocalInfo(arg) orelse continue;
+                    const param_local = param_info.idx;
+                    const own_offset = try self.allocPersistentStackMemory(roc_list_size, wasm_word_size);
+                    const own_ptr = try self.emitFpOffsetToNewLocal(own_offset);
+                    try self.emitMemCopy(own_ptr, 0, param_local, roc_list_size);
+                    try self.emitLocalGet(own_ptr);
+                    try self.emitLocalSet(param_local);
+                }
+            }
+        }
     }
 
     // Everything the body reads across statements moves into the frame, which
@@ -7462,7 +8931,7 @@ fn emitProcSpecBody(
     }
 
     // Locals declaration (beyond function parameters).
-    const param_count: u32 = if (erased_abi) 6 else self.rocParamCount(proc);
+    const param_count: u32 = if (erased_abi) 6 else self.rocParamCount(proc_id, proc);
     try self.encodeLocalsDecl(&self.currentBody().preamble, param_count);
 
     // Prologue (if stack memory used)
@@ -7532,6 +9001,7 @@ fn spillProcStateToFrame(self: *Self, scope: Storage.Scope) Allocator.Error!void
     if (self.carry) |carry| self.carry = try self.spillBindingToFrame(carry);
     if (self.caller_drives) |flag| self.caller_drives = try self.spillBindingToFrame(flag);
     if (self.pending_cell) |cell| self.pending_cell = try self.spillBindingToFrame(cell);
+    if (self.arena_ptr) |ap| self.arena_ptr = try self.spillBindingToFrame(ap);
 }
 
 fn requireProcBody(proc_id: LIR.LirProcSpecId, proc: LirProcSpec) LIR.CFStmtId {
@@ -7705,7 +9175,7 @@ pub fn registerUnitImports(self: *Self, proc_specs: []const LIR.LirProcSpec, wit
             errdefer self.allocator.free(name);
             try self.function_symbol_names.append(self.allocator, name);
         }
-        const imported = try self.module.addFunctionImportWithSymbol("env", name, try self.procFuncType(proc));
+        const imported = try self.module.addFunctionImportWithSymbol("env", name, try self.procFuncType(@fromBackingInt(@as(u32, @intCast(i))), proc));
         const func_idx = imported.function.raw();
         try self.recordFunctionSymbol(func_idx, imported.symbol);
         const table_idx = self.module.addTableElement(func_idx) catch return error.OutOfMemory;
@@ -8130,6 +9600,14 @@ const StmtWork = union(enum) {
     /// Join glue: emit the three closing `end`s of a join (cf_depth bookkeeping)
     /// and retire the join's bookkeeping now that its lexical scope has ended.
     join_close: u32,
+    /// Zero-flag join glue: exit `$j_exit` on fallthrough, close `$j_enter`,
+    /// and open `(loop $j_loop)` when `is_loop` is true (Z3 W1).
+    join_zero_flag_mid: struct { jp_key: u32, is_loop: bool },
+    /// Zero-flag join glue: close `(loop $j_loop)` if present and `(block $j_exit)`.
+    join_zero_flag_close: struct { jp_key: u32, is_loop: bool },
+    /// Dense `br_table` arm separator: optionally `br exit_depth` to `$sw_exit`,
+    /// then close one dispatch block (`end`, `cf_depth -= 1`) (Z3 W3).
+    br_table_arm_end: ?u32,
 };
 
 /// Heap-allocated state shared across a switch node's branch continuations.
@@ -8217,12 +9695,51 @@ fn generateCFStmtUntil(self: *Self, stmt_id: CFStmtId, stop: ?CFStmtId) Allocato
                 // and so the locals/depths (which index only this proc) cannot be
                 // read by an unrelated proc.
                 _ = self.join_point_depths.remove(jp_key);
-                const state = self.join_point_state_locals.get(jp_key) orelse wasmInvariantFmt(
+                const state_opt = self.join_point_state_locals.get(jp_key) orelse wasmInvariantFmt(
                     "WASM/codegen invariant violated: join {d} closed without an active state",
                     .{jp_key},
                 );
                 _ = self.join_point_state_locals.remove(jp_key);
-                if (state.home == .wasm_local) try self.storage.releaseScratchLocal(state);
+                if (state_opt) |state| {
+                    if (state.home == .wasm_local) try self.storage.releaseScratchLocal(state);
+                }
+            },
+            .join_zero_flag_mid => |mid| {
+                // If `<remainder>` fell through without jumping to `jp_key`,
+                // skip `<body>` by branching to `$j_exit` (depth 1 outside `$j_enter`).
+                try self.emitBr(1);
+                // Close `$j_enter`.
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                self.cf_depth -= 1;
+                if (mid.is_loop) {
+                    // Open `(loop $j_loop)` and retarget `jp_key` directly to it.
+                    self.currentCode().append(self.allocator, Op.loop_) catch return error.OutOfMemory;
+                    self.currentCode().append(self.allocator, 0x40) catch return error.OutOfMemory;
+                    self.cf_depth += 1;
+                    self.join_point_depths.put(mid.jp_key, self.cf_depth) catch return error.OutOfMemory;
+                } else {
+                    // Acyclic join: `body` never jumps to `jp_key`, so retire it now.
+                    _ = self.join_point_depths.remove(mid.jp_key);
+                    _ = self.join_point_state_locals.remove(mid.jp_key);
+                }
+            },
+            .join_zero_flag_close => |cl| {
+                if (cl.is_loop) {
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    self.cf_depth -= 1;
+                    _ = self.join_point_depths.remove(cl.jp_key);
+                    _ = self.join_point_state_locals.remove(cl.jp_key);
+                }
+                // Close `$j_exit`.
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                self.cf_depth -= 1;
+            },
+            .br_table_arm_end => |exit_depth| {
+                if (exit_depth) |d| {
+                    try self.emitBr(d);
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                self.cf_depth -= 1;
             },
             .node => |n| {
                 if (self.split_mode and !n.outlined and self.fragmentBudgetReached()) {
@@ -8240,7 +9757,7 @@ fn generateCFStmtUntil(self: *Self, stmt_id: CFStmtId, stop: ?CFStmtId) Allocato
                     self.body_over_budget = true;
                     for (work.items) |pending| switch (pending) {
                         .switch_close => |state| self.allocator.destroy(state),
-                        .node, .deactivate, .switch_test, .switch_else, .str_match_else, .str_match_close, .join_else, .join_close, .fragment_end => {},
+                        .node, .deactivate, .switch_test, .switch_else, .str_match_else, .str_match_close, .join_else, .join_close, .join_zero_flag_mid, .join_zero_flag_close, .br_table_arm_end, .fragment_end => {},
                     };
                     return;
                 }
@@ -8484,13 +10001,15 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 if (fusion) |matched| {
                     self.pending_overflow_result_target = matched.result_target;
                 }
+                const extra = self.store.stmtRowOrDefault(assign.extra);
                 self.generateLowLevel(.{
                     .op = assign.op,
                     .args = assign.args,
                     .target = assign.target,
                     .ret_layout = self.procLocalLayoutIdx(assign.target),
-                    .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
-                    .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                    .unique_args = extra.unique_args,
+                    .interchangeable = extra.interchangeable,
+                    .alloc_storage = extra.alloc_storage,
                 }) catch |err| {
                     self.pending_overflow_result_target = null;
                     return err;
@@ -8508,6 +10027,7 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 .elems = assign.elems,
                 .list_layout = self.procLocalLayoutIdx(assign.target),
                 .elem_layout = self.listElemLayout(self.procLocalLayoutIdx(assign.target)),
+                .storage = assign.storage,
             });
             try self.bindAssignedLocal(assign.target);
             try work.append(wa, .{ .node = .{ .stmt_id = assign.next, .stop = stop } });
@@ -8598,11 +10118,35 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         },
         .switch_stmt => |sw| {
             const cond_vt = try self.procLocalValType(sw.cond);
+            const cond_layout_idx = self.procLocalLayoutIdx(sw.cond);
+            const branches = self.store.getCFSwitchBranches(sw.branches);
+            const branch_stop: ?CFStmtId = if (sw.continuation) |continuation| continuation else stop;
+
+            // Direct zero-mask `if` for boolean 1-branch switches when `optimize_wasm` is enabled.
+            if (self.optimize_wasm and !self.split_mode and cond_vt == .i32 and cond_layout_idx == .bool and branches.len == 1) {
+                const branch = GuardedList.at(branches, 0);
+                if (branch.value == 1 or branch.value == 0) {
+                    try self.emitProcLocal(sw.cond);
+                    if (branch.value == 0) {
+                        self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                    }
+                    try self.emitVoidIf();
+                    self.cf_depth += 1;
+                    if (sw.continuation) |continuation| {
+                        try work.append(wa, .{ .node = .{ .stmt_id = continuation, .stop = stop } });
+                    }
+                    try work.append(wa, .str_match_close);
+                    try work.append(wa, .{ .node = .{ .stmt_id = sw.default_branch, .stop = branch_stop } });
+                    try work.append(wa, .switch_else);
+                    try work.append(wa, .{ .node = .{ .stmt_id = branch.body, .stop = branch_stop } });
+                    return;
+                }
+            }
+
             const cond_local = self.storage.allocScratchLocal(cond_vt) catch return error.OutOfMemory;
             try self.emitProcLocal(sw.cond);
             try self.emitLocalSet(cond_local);
-            if (cond_vt == .i32) {
-                const cond_layout_idx = self.procLocalLayoutIdx(sw.cond);
+            if (cond_vt == .i32 and !(self.optimize_wasm and cond_layout_idx == .bool)) {
                 const cond_size = try self.layoutStorageByteSize(cond_layout_idx);
                 if (cond_size > 0 and cond_size < 4) {
                     const mask: i32 = (@as(i32, 1) << @intCast(cond_size * 8)) - 1;
@@ -8613,9 +10157,70 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                 }
             }
 
-            const branches = self.store.getCFSwitchBranches(sw.branches);
+            // Z3 W3: dense `br_table` jump-table lowering when `optimize_wasm` is enabled.
+            if (self.optimize_wasm and !self.split_mode) {
+                if (WasmControlFlow.analyzeBrTableSwitch(self.store, sw.branches, cond_vt)) |plan| {
+                    const n_branches: u32 = @intCast(branches.len);
+                    // Open `$sw_exit`, `$b_{N-1}`, ..., `$b_0`, `$b_def` (`N + 2` void blocks).
+                    for (0..n_branches + 2) |_| {
+                        self.currentCode().append(self.allocator, Op.block) catch return error.OutOfMemory;
+                        self.currentCode().append(self.allocator, 0x40) catch return error.OutOfMemory;
+                        self.cf_depth += 1;
+                    }
+                    // Compute normalized unsigned table index `cond - min_val`.
+                    if (cond_vt == .i32) {
+                        try self.emitLocalGet(cond_local);
+                        const min_i32: i32 = @bitCast(@as(u32, @truncate(plan.min_val)));
+                        if (min_i32 != 0) {
+                            try self.emitI32Const(min_i32);
+                            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+                        }
+                    } else {
+                        // i64: guard `u64(cond - min_val) >= table_len` -> `br_if 0` ($b_def).
+                        const diff_local = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+                        try self.emitLocalGet(cond_local);
+                        if (plan.min_val != 0) {
+                            try self.emitI64Const(@bitCast(plan.min_val));
+                            self.currentCode().append(self.allocator, Op.i64_sub) catch return error.OutOfMemory;
+                        }
+                        try self.emitLocalTee(diff_local);
+                        try self.emitI64Const(@intCast(plan.table_len));
+                        self.currentCode().append(self.allocator, Op.i64_ge_u) catch return error.OutOfMemory;
+                        try self.emitBrIf(0);
+                        try self.emitLocalGet(diff_local);
+                        self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+                    }
+                    // Emit `br_table` (entries + default target 0 = `$b_def`).
+                    self.currentCode().append(self.allocator, Op.br_table) catch return error.OutOfMemory;
+                    WasmModule.leb128WriteU32(self.allocator, self.currentCode(), plan.table_len) catch return error.OutOfMemory;
+                    for (0..plan.table_len) |slot| {
+                        WasmModule.leb128WriteU32(self.allocator, self.currentCode(), plan.entries[slot]) catch return error.OutOfMemory;
+                    }
+                    WasmModule.leb128WriteU32(self.allocator, self.currentCode(), 0) catch return error.OutOfMemory;
+                    // Close `$b_def` so execution falls into `<default_branch>`.
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    self.cf_depth -= 1;
+                    try self.storage.releaseScratchLocal(.{ .idx = cond_local, .val_type = cond_vt });
 
-            const branch_stop: ?CFStmtId = if (sw.continuation) |continuation| continuation else stop;
+                    // Push continuation and arms in reverse execution order.
+                    if (sw.continuation) |continuation| {
+                        try work.append(wa, .{ .node = .{ .stmt_id = continuation, .stop = stop } });
+                    }
+                    try work.append(wa, .{ .br_table_arm_end = null });
+                    var bi: usize = branches.len;
+                    while (bi > 0) {
+                        bi -= 1;
+                        const branch = GuardedList.at(branches, bi);
+                        try work.append(wa, .{ .node = .{ .stmt_id = branch.body, .stop = branch_stop } });
+                        if (bi > 0) {
+                            try work.append(wa, .{ .br_table_arm_end = @intCast(branches.len - bi) });
+                        }
+                    }
+                    try work.append(wa, .{ .br_table_arm_end = n_branches });
+                    try work.append(wa, .{ .node = .{ .stmt_id = sw.default_branch, .stop = branch_stop } });
+                    return;
+                }
+            }
 
             const state = try self.allocator.create(SwitchEqState);
             state.* = .{ .cond_local = cond_local, .cond_vt = cond_vt, .branch_count = branches.len };
@@ -8704,6 +10309,32 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
             for (0..jp_params.len) |i| {
                 _ = try self.procLocalBinding(GuardedList.at(jp_params, i));
             }
+
+            // Z3 W1: zero-flag structured join lowering when `optimize_wasm` is enabled
+            // and we are not splitting into outline fragments.
+            if (self.optimize_wasm and !self.split_mode) {
+                const is_loop = try WasmControlFlow.stmtCanJumpTo(self.allocator, self.store, j.body, j.id, stop);
+
+                // Open `(block $j_exit (block $j_enter ...))`.
+                self.currentCode().append(self.allocator, Op.block) catch return error.OutOfMemory;
+                self.currentCode().append(self.allocator, 0x40) catch return error.OutOfMemory;
+                self.cf_depth += 1;
+
+                self.currentCode().append(self.allocator, Op.block) catch return error.OutOfMemory;
+                self.currentCode().append(self.allocator, 0x40) catch return error.OutOfMemory;
+                self.cf_depth += 1;
+
+                self.join_point_depths.put(jp_key, self.cf_depth) catch return error.OutOfMemory;
+                self.join_point_state_locals.put(jp_key, null) catch return error.OutOfMemory;
+
+                // Source emission order: [<remainder>] [mid glue] [<body>] [close glue].
+                try work.append(wa, .{ .join_zero_flag_close = .{ .jp_key = jp_key, .is_loop = is_loop } });
+                try work.append(wa, .{ .node = .{ .stmt_id = j.body, .stop = stop } });
+                try work.append(wa, .{ .join_zero_flag_mid = .{ .jp_key = jp_key, .is_loop = is_loop } });
+                try work.append(wa, .{ .node = .{ .stmt_id = j.remainder, .stop = stop } });
+                return;
+            }
+
             // A jump from a fragment of a split procedure sets the state from
             // another function, so there it is a frame slot.
             const state: Storage.LocalInfo = if (self.split_mode)
@@ -8740,12 +10371,14 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .jump => |jmp| {
             const jp_key = @backingInt(jmp.target);
 
-            const state = self.join_point_state_locals.get(jp_key) orelse wasmInvariantFmt(
+            const state_opt = self.join_point_state_locals.get(jp_key) orelse wasmInvariantFmt(
                 "WASM/codegen invariant violated: jump target {d} has no active join-point state",
                 .{jp_key},
             );
-            try self.emitI32Const(1);
-            try self.emitBindingSet(state);
+            if (state_opt) |state| {
+                try self.emitI32Const(1);
+                try self.emitBindingSet(state);
+            }
 
             const loop_depth = self.join_point_depths.get(jp_key) orelse wasmInvariantFmt(
                 "WASM/codegen invariant violated: jump target {d} has no active join-point depth",
@@ -8796,6 +10429,35 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
         .free => |free_stmt| {
             try self.generateRcStmt(free_stmt.value, self.store.rcHelper(free_stmt.rc), free_stmt.atomicity, 1);
             try work.append(wa, .{ .node = .{ .stmt_id = free_stmt.next, .stop = stop } });
+        },
+        .arena_enter => |ae| {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_enter without active arena", .{});
+            const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_enter without marks slot", .{});
+            try self.emitBindingGet(arena_ptr);
+            const src_local = try self.emitSetNewLocal(.i32);
+            const dst_local = try self.emitFpOffsetToNewLocal(marks_off + @as(u32, ae.mark_slot) * 12);
+            try self.emitMemCopy(dst_local, 0, src_local, 12);
+            try work.append(wa, .{ .node = .{ .stmt_id = ae.next, .stop = stop } });
+        },
+        .arena_exit => |ax| {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit without active arena", .{});
+            try self.emitBindingGet(arena_ptr);
+            switch (ax.mode) {
+                .reset => {
+                    const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit reset without marks slot", .{});
+                    try self.emitFpOffset(marks_off + @as(u32, ax.mark_slot) * 12);
+                    try self.emitBuiltinCall(.scoped_arena_reset);
+                },
+                .reset_retaining_first_slab => {
+                    const marks_off = self.arena_marks_offset orelse wasmInvariantFmt("WASM/codegen invariant violated: arena_exit reset_retaining_first_slab without marks slot", .{});
+                    try self.emitFpOffset(marks_off + @as(u32, ax.mark_slot) * 12);
+                    try self.emitBuiltinCall(.scoped_arena_reset_retaining_first_slab);
+                },
+                .deinit => {
+                    try self.emitBuiltinCall(.scoped_arena_deinit);
+                },
+            }
+            try work.append(wa, .{ .node = .{ .stmt_id = ax.next, .stop = stop } });
         },
         .runtime_error => {
             var msg_buf: [64]u8 = undefined;
@@ -8860,7 +10522,7 @@ fn generateLiteral(self: *Self, target: ProcLocalId, value: LIR.LiteralValue) Al
         },
         .dec_literal => |lit| try self.generateI128Literal(lit),
         .str_literal => |str_idx| try self.generateStrLiteral(str_idx),
-        .static_data => |read| try self.generateStaticDataLiteral(read.id, self.procLocalLayoutIdx(target)),
+        .static_data => |read| try self.generateStaticDataLiteral(read.id, self.procLocalLayoutIdx(target), target),
         .bytes_literal => |bytes_idx| try self.generateBytesLiteral(bytes_idx),
         .proc_ref => |proc_id| {
             const key: u32 = @backingInt(proc_id);
@@ -8896,7 +10558,7 @@ fn generateIntLiteralForLayout(self: *Self, value: i128, layout_idx: layout.Idx)
     }
 }
 
-fn generateStaticDataLiteral(self: *Self, id: LIR.StaticDataId, target_layout: layout.Idx) Allocator.Error!void {
+fn generateStaticDataLiteral(self: *Self, id: LIR.StaticDataId, target_layout: layout.Idx, target: ?ProcLocalId) Allocator.Error!void {
     const runtime_layout = self.runtimeRepresentationLayoutIdx(target_layout);
     const size = try self.layoutStorageByteSize(runtime_layout);
     if (size == 0) {
@@ -8911,8 +10573,7 @@ fn generateStaticDataLiteral(self: *Self, id: LIR.StaticDataId, target_layout: l
             try self.emitLoadOpSized(vt, size, 0);
         },
         .stack_memory => {
-            const slot = try self.allocStackMemory(size, try self.layoutStorageByteAlign(runtime_layout));
-            const dst = try self.emitFpOffsetToNewLocal(slot);
+            const dst = try self.allocResultPtrForTarget(target, size, try self.layoutStorageByteAlign(runtime_layout));
 
             const src = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
             try self.emitStaticDataAddressConst(id, 0);
@@ -8924,35 +10585,22 @@ fn generateStaticDataLiteral(self: *Self, id: LIR.StaticDataId, target_layout: l
     }
 }
 
-/// Call a diagnostic runtime symbol as `(bytes_ptr, len)`, sourcing both from
-/// the two i32 fields packed at `args_slot` (field 0 = bytes_ptr, field 4 = len).
-fn emitRuntimeDiagnosticCall(self: *Self, args_slot: u32, diagnostic: RuntimeDiagnostic) Allocator.Error!void {
+/// Call a diagnostic runtime symbol with `(bytes_ptr, len)` already on the stack.
+fn emitRuntimeDiagnosticCallDirect(self: *Self, diagnostic: RuntimeDiagnostic) Allocator.Error!void {
     const targets = self.runtimeSymbolTargets();
     const target = switch (diagnostic) {
         .dbg => targets.dbg,
         .expect_failed => targets.expect_failed,
         .crashed => targets.crashed,
     };
-    try self.emitFpOffset(args_slot);
-    try self.emitLoadOp(.i32, 0);
-    try self.emitFpOffset(args_slot);
-    try self.emitLoadOp(.i32, 4);
     try self.currentBody().emitRelocatableCall(self.allocator, target.symbol, target.func_idx);
 }
 
 fn emitRocStaticStringCall(self: *Self, diagnostic: RuntimeDiagnostic, msg: []const u8) Allocator.Error!void {
     const msg_address = try self.messageDataAddress(msg);
-    const args_slot = try self.allocStackMemory(8, 4);
-
-    try self.emitFpOffset(args_slot);
     try self.emitDataAddressConst(msg_address, 0);
-    try self.emitStoreOp(.i32, 0);
-
-    try self.emitFpOffset(args_slot);
     try self.emitI32Const(@intCast(msg.len));
-    try self.emitStoreOp(.i32, 4);
-
-    try self.emitRuntimeDiagnosticCall(args_slot, diagnostic);
+    try self.emitRuntimeDiagnosticCallDirect(diagnostic);
 }
 
 fn emitRocDbg(self: *Self, message: ProcLocalId) Allocator.Error!void {
@@ -8973,16 +10621,8 @@ fn emitRocStrCall(self: *Self, message: ProcLocalId, diagnostic: RuntimeDiagnost
     const ptr_local, const len_local = try self.allocAnonymousLocals(.i32, 2);
     try self.emitExtractStrPtrLen(str_local, ptr_local, len_local);
 
-    const args_slot = try self.allocStackMemory(8, 4);
-    try self.emitFpOffset(args_slot);
-    try self.emitLocalGet(ptr_local);
-    try self.emitStoreOp(.i32, 0);
-
-    try self.emitFpOffset(args_slot);
-    try self.emitLocalGet(len_local);
-    try self.emitStoreOp(.i32, 4);
-
-    try self.emitRuntimeDiagnosticCall(args_slot, diagnostic);
+    try self.emitLocalGets(.{ ptr_local, len_local });
+    try self.emitRuntimeDiagnosticCallDirect(diagnostic);
 }
 
 fn generateI128Literal(self: *Self, value: i128) Allocator.Error!void {
@@ -9268,9 +10908,9 @@ const stored_arg_slot_size: u32 = 16;
 /// How many of `proc`'s explicit arguments are wasm parameters. A signature
 /// past `layout.abi.wasm_max_function_params` passes the rest in memory (see
 /// "Wasm Calling Convention" in design.md).
-fn directArgCount(self: *const Self, proc: LirProcSpec) usize {
+fn directArgCount(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) usize {
     const arg_count = self.store.getLocalSpan(proc.args).len;
-    const hidden_count = hiddenParams(proc).count();
+    const hidden_count = self.hiddenParams(proc_id, proc).count();
     if (arg_count + hidden_count <= layout.abi.wasm_max_function_params) return arg_count;
     return layout.abi.wasm_max_function_params - 1 - hidden_count;
 }
@@ -9278,9 +10918,9 @@ fn directArgCount(self: *const Self, proc: LirProcSpec) usize {
 /// How many wasm parameters a Roc-convention procedure takes: its direct
 /// arguments, the address of the ones passed in memory when there are any,
 /// and its hidden parameters.
-fn rocParamCount(self: *const Self, proc: LirProcSpec) u32 {
-    const direct_count = self.directArgCount(proc);
-    return @intCast(direct_count + @intFromBool(direct_count < self.store.getLocalSpan(proc.args).len) + hiddenParams(proc).count());
+fn rocParamCount(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) u32 {
+    const direct_count = self.directArgCount(proc_id, proc);
+    return @intCast(direct_count + @intFromBool(direct_count < self.store.getLocalSpan(proc.args).len) + self.hiddenParams(proc_id, proc).count());
 }
 
 const StoredArgs = struct {
@@ -9297,8 +10937,8 @@ const StoredArgs = struct {
 };
 
 /// Reserve this frame's slots for the arguments a call passes in memory.
-fn beginStoredArgs(self: *Self, proc: LirProcSpec) Allocator.Error!?StoredArgs {
-    const start = self.directArgCount(proc);
+fn beginStoredArgs(self: *Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) Allocator.Error!?StoredArgs {
+    const start = self.directArgCount(proc_id, proc);
     const arg_count = self.store.getLocalSpan(proc.args).len;
     if (start == arg_count) return null;
     const offset = try self.allocStackMemory(@intCast((arg_count - start) * stored_arg_slot_size), stored_arg_slot_size);
@@ -9307,22 +10947,25 @@ fn beginStoredArgs(self: *Self, proc: LirProcSpec) Allocator.Error!?StoredArgs {
 
 /// The hidden trailing parameters of a `.roc` procedure's wasm signature,
 /// after its explicit arguments: the address of its dynamic result's
-/// storage, then its tail carry, then its caller's pending cell.
+/// storage, then its tail carry, then its caller's pending cell, then its
+/// caller's scoped arena pointer.
 const HiddenParams = struct {
     result: bool,
     carry: bool,
     pending: bool,
+    arena: bool,
 
     fn count(self: HiddenParams) usize {
-        return @as(usize, @intFromBool(self.result)) + @intFromBool(self.carry) + @intFromBool(self.pending);
+        return @as(usize, @intFromBool(self.result)) + @intFromBool(self.carry) + @intFromBool(self.pending) + @intFromBool(self.arena);
     }
 };
 
-fn hiddenParams(proc: LirProcSpec) HiddenParams {
+fn hiddenParams(self: *const Self, proc_id: LIR.LirProcSpecId, proc: LirProcSpec) HiddenParams {
     return .{
         .result = proc.abi == .roc and proc.dyn_result != .none,
         .carry = proc.takesTailCarry(),
         .pending = proc.takesPendingCell(),
+        .arena = proc.abi == .roc and self.store.procArenaInfo(proc_id).takes_caller_arena,
     };
 }
 
@@ -9608,7 +11251,7 @@ fn bindErasedRecordParams(self: *Self, proc: LirProcSpec, ret_ptr: u32, args_ptr
 /// dynamic parameter or result, or the target is dynamic.
 fn callIsDynamic(self: *const Self, proc_id: LIR.LirProcSpecId, target: ProcLocalId) bool {
     const callee = self.store.getProcSpec(proc_id);
-    if (callee.dyn_result != .none or callee.takesPendingCell() or self.localDyn(target) != null) return true;
+    if (callee.dyn_result != .none or callee.takesPendingCell() or self.store.procArenaInfo(proc_id).takes_caller_arena or self.localDyn(target) != null) return true;
     const params = self.store.getLocalSpan(callee.args);
     for (0..params.len) |i| {
         if (self.localDyn(GuardedList.at(params, i)) != null) return true;
@@ -9632,7 +11275,7 @@ fn generateDynCall(self: *Self, proc_id: LIR.LirProcSpecId, args: ProcLocalSpan,
     const func_idx = self.tables().registered_procs.get(@backingInt(proc_id)) orelse
         wasmInvariantFmt("WASM/codegen invariant violated: unresolved proc call target {d}", .{@backingInt(proc_id)});
 
-    const stored = try self.beginStoredArgs(callee);
+    const stored = try self.beginStoredArgs(proc_id, callee);
     for (0..arg_refs.len) |i| {
         const arg = GuardedList.at(arg_refs, i);
         const in_memory = if (stored) |s| s.holds(i) else false;
@@ -9659,6 +11302,10 @@ fn generateDynCall(self: *Self, proc_id: LIR.LirProcSpecId, args: ProcLocalSpan,
     // An ordinary call's arguments stay in this frame: no carry.
     if (callee.takesTailCarry()) try self.emitI32Const(0);
     if (callee.takesPendingCell()) try self.emitPendingCell();
+    if (self.store.procArenaInfo(proc_id).takes_caller_arena) {
+        const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: pass_arena call to proc {d} without active arena", .{@backingInt(proc_id)});
+        try self.emitBindingGet(arena_ptr);
+    }
     try self.emitCall(func_idx);
     try self.emitTailDrive(callee);
 
@@ -10103,7 +11750,7 @@ fn boxyListOp(op: base.LowLevel) ?BoxyListOp {
         .list_clear => .clear,
         .list_release_excess_capacity => .release_excess_capacity,
         .list_reverse => .reverse,
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .box_prepare_overwrite, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
     };
 }
 
@@ -10152,7 +11799,7 @@ fn generateDynElemLowLevel(self: *Self, assign: anytype) Allocator.Error!void {
             try self.emitMemCopy(to, 0, source, roc_list_size);
             return self.finishTarget(dst, t);
         },
-        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+        .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_store_16_in_place_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv, .simd_fneg, .simd_fabs, .simd_fsqrt, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .box_prepare_overwrite, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
     }
     const list_op = boxyListOp(assign.op) orelse wasmInvariantFmt(
         "WASM/codegen invariant violated: low-level {s} has no element-descriptor form",
@@ -10319,7 +11966,7 @@ fn generateCall(self: *Self, c: anytype) Allocator.Error!void {
         base.invariant("generateCall: unresolved proc call target {d}", .{@backingInt(c.proc)});
     };
 
-    const stored = try self.beginStoredArgs(proc);
+    const stored = try self.beginStoredArgs(c.proc, proc);
     try self.emitCallArgs(c.args, stored);
     try self.emitCall(func_idx);
     try self.emitTailDrive(proc);
@@ -10947,11 +12594,13 @@ fn emitStoreToMemSized(self: *Self, base_local: u32, field_offset: u32, vt: ValT
 /// straight-line tail, so the code one copy emits is bounded whatever the
 /// aggregate's size (see design.md, "Wasm Function Limits").
 const straight_line_copy_bytes: u32 = 32;
+const optimized_straight_line_copy_bytes: u32 = 64;
 
 /// Copy `byte_count` bytes from the address in `src_local` to `dst_offset`
 /// past the address in `dst_local`. Both locals keep their values.
 fn emitMemCopy(self: *Self, dst_local: u32, dst_offset: u32, src_local: u32, byte_count: u32) Allocator.Error!void {
-    if (byte_count <= straight_line_copy_bytes) {
+    const limit = if (self.optimize_wasm) optimized_straight_line_copy_bytes else straight_line_copy_bytes;
+    if (byte_count <= limit) {
         return self.emitStraightLineCopy(dst_local, dst_offset, src_local, 0, byte_count);
     }
     switch (self.cpu_level) {
@@ -10995,6 +12644,17 @@ fn emitMemCopy(self: *Self, dst_local: u32, dst_offset: u32, src_local: u32, byt
 /// stores of the widest words that fit.
 fn emitStraightLineCopy(self: *Self, dst_local: u32, dst_offset: u32, src_local: u32, start: u32, end: u32) Allocator.Error!void {
     var offset = start;
+    // Use 3 uniform 4-byte `i32` copies for 12-byte `RocList`/`RocStr` values
+    // under `--opt=native`, avoiding 64->32 partial store-forwarding hazards
+    // and exposing exact 4-byte fields to `WasmSroa`.
+    if (self.optimize_wasm and (end - start) == 12) {
+        while (offset + 4 <= end) : (offset += 4) {
+            try self.emitLocalGets(.{ dst_local, src_local });
+            try self.emitMemOp(Op.i32_load, 0, offset);
+            try self.emitMemOp(Op.i32_store, 0, dst_offset + offset);
+        }
+        return;
+    }
     while (offset + 8 <= end) : (offset += 8) {
         try self.emitLocalGets(.{ dst_local, src_local });
         try self.emitMemOp(Op.i64_load, 0, offset);
@@ -11475,7 +13135,17 @@ fn generateList(self: *Self, l: anytype) Allocator.Error!void {
     const elements_refcounted = ls.layoutContainsRefcounted(ls.getLayout(l.elem_layout));
     const data_base = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
     if (total_data_size > 0) {
-        try self.emitHeapAllocWithRefcountConst(total_data_size, elem_align, elements_refcounted);
+        switch (l.storage) {
+            .heap => try self.emitHeapAllocWithRefcountConst(total_data_size, elem_align, elements_refcounted),
+            .scoped_arena => {
+                const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list without active arena", .{});
+                try self.emitBindingGet(arena_ptr);
+                try self.emitI32Const(@intCast(total_data_size));
+                try self.emitI32Const(@intCast(@max(elem_align, wasm_word_size)));
+                try self.emitBuiltinCall(.scoped_arena_alloc);
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to assign_list
+        }
         try self.emitLocalSet(data_base);
 
         // Zero-initialize element data for consistent padding
@@ -11532,6 +13202,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .num_from_le_bytes_unchecked => try self.emitNumFromLeBytes(ll, args),
         .simd_load_16_unchecked => return self.emitSimdLowLevel(.simd_load_16_unchecked, ll, args),
         .simd_store_16_unchecked => return self.emitSimdLowLevel(.simd_store_16_unchecked, ll, args),
+        .simd_store_16_in_place_unchecked => return self.emitSimdLowLevel(.simd_store_16_in_place_unchecked, ll, args),
         .simd_append_16 => return self.emitSimdLowLevel(.simd_append_16, ll, args),
         .simd_splat => return self.emitSimdLowLevel(.simd_splat, ll, args),
         .simd_get_lane_unchecked => return self.emitSimdLowLevel(.simd_get_lane_unchecked, ll, args),
@@ -11585,6 +13256,13 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .simd_sum_lanes_wrap => return self.emitSimdLowLevel(.simd_sum_lanes_wrap, ll, args),
         .simd_clmul_lo => return self.emitSimdLowLevel(.simd_clmul_lo, ll, args),
         .simd_clmul_hi => return self.emitSimdLowLevel(.simd_clmul_hi, ll, args),
+        .simd_fadd => return self.emitSimdLowLevel(.simd_fadd, ll, args),
+        .simd_fsub => return self.emitSimdLowLevel(.simd_fsub, ll, args),
+        .simd_fmul => return self.emitSimdLowLevel(.simd_fmul, ll, args),
+        .simd_fdiv => return self.emitSimdLowLevel(.simd_fdiv, ll, args),
+        .simd_fneg => return self.emitSimdLowLevel(.simd_fneg, ll, args),
+        .simd_fabs => return self.emitSimdLowLevel(.simd_fabs, ll, args),
+        .simd_fsqrt => return self.emitSimdLowLevel(.simd_fsqrt, ll, args),
 
         .num_plus, .num_minus, .num_times => unreachable, // lowering commits source-policy arithmetic to a concrete family member (verifyArithmeticBoundary)
         .list_prefetched => unreachable, // LIR lowering splits this into an alias and `list_prefetch`
@@ -11627,7 +13305,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .num_is_lt,
         .num_is_lte,
         => {
-            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout);
+            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout, ll.target);
         },
 
         .bool_not => {
@@ -11636,24 +13314,24 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         .bool_likely => try self.emitProcLocal(GuardedList.at(args, 0)),
 
-        .dict_pseudo_seed => return self.emitHasherLowLevel(.dict_pseudo_seed, args),
-        .hasher_finish => return self.emitHasherLowLevel(.hasher_finish, args),
-        .hasher_write_bool => return self.emitHasherLowLevel(.hasher_write_bool, args),
-        .hasher_write_u8 => return self.emitHasherLowLevel(.hasher_write_u8, args),
-        .hasher_write_u16 => return self.emitHasherLowLevel(.hasher_write_u16, args),
-        .hasher_write_u32 => return self.emitHasherLowLevel(.hasher_write_u32, args),
-        .hasher_write_u64 => return self.emitHasherLowLevel(.hasher_write_u64, args),
-        .hasher_write_u128 => return self.emitHasherLowLevel(.hasher_write_u128, args),
-        .hasher_write_i8 => return self.emitHasherLowLevel(.hasher_write_i8, args),
-        .hasher_write_i16 => return self.emitHasherLowLevel(.hasher_write_i16, args),
-        .hasher_write_i32 => return self.emitHasherLowLevel(.hasher_write_i32, args),
-        .hasher_write_i64 => return self.emitHasherLowLevel(.hasher_write_i64, args),
-        .hasher_write_i128 => return self.emitHasherLowLevel(.hasher_write_i128, args),
-        .hasher_write_f32 => return self.emitHasherLowLevel(.hasher_write_f32, args),
-        .hasher_write_f64 => return self.emitHasherLowLevel(.hasher_write_f64, args),
-        .hasher_write_dec => return self.emitHasherLowLevel(.hasher_write_dec, args),
-        .hasher_write_bytes => return self.emitHasherLowLevel(.hasher_write_bytes, args),
-        .hasher_write_str => return self.emitHasherLowLevel(.hasher_write_str, args),
+        .dict_pseudo_seed => return self.emitHasherLowLevel(.dict_pseudo_seed, args, ll.target),
+        .hasher_finish => return self.emitHasherLowLevel(.hasher_finish, args, ll.target),
+        .hasher_write_bool => return self.emitHasherLowLevel(.hasher_write_bool, args, ll.target),
+        .hasher_write_u8 => return self.emitHasherLowLevel(.hasher_write_u8, args, ll.target),
+        .hasher_write_u16 => return self.emitHasherLowLevel(.hasher_write_u16, args, ll.target),
+        .hasher_write_u32 => return self.emitHasherLowLevel(.hasher_write_u32, args, ll.target),
+        .hasher_write_u64 => return self.emitHasherLowLevel(.hasher_write_u64, args, ll.target),
+        .hasher_write_u128 => return self.emitHasherLowLevel(.hasher_write_u128, args, ll.target),
+        .hasher_write_i8 => return self.emitHasherLowLevel(.hasher_write_i8, args, ll.target),
+        .hasher_write_i16 => return self.emitHasherLowLevel(.hasher_write_i16, args, ll.target),
+        .hasher_write_i32 => return self.emitHasherLowLevel(.hasher_write_i32, args, ll.target),
+        .hasher_write_i64 => return self.emitHasherLowLevel(.hasher_write_i64, args, ll.target),
+        .hasher_write_i128 => return self.emitHasherLowLevel(.hasher_write_i128, args, ll.target),
+        .hasher_write_f32 => return self.emitHasherLowLevel(.hasher_write_f32, args, ll.target),
+        .hasher_write_f64 => return self.emitHasherLowLevel(.hasher_write_f64, args, ll.target),
+        .hasher_write_dec => return self.emitHasherLowLevel(.hasher_write_dec, args, ll.target),
+        .hasher_write_bytes => return self.emitHasherLowLevel(.hasher_write_bytes, args, ll.target),
+        .hasher_write_str => return self.emitHasherLowLevel(.hasher_write_str, args, ll.target),
 
         .crypto_sha256_hash_bytes => return self.emitCryptoLowLevel(.crypto_sha256_hash_bytes, args),
         .crypto_sha256_hasher_empty => return self.emitCryptoLowLevel(.crypto_sha256_hasher_empty, args),
@@ -12073,25 +13751,25 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             // Generate list expression and save pointer
             const list_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
-            // Generate index as i32
-            const index_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
-            try self.emitLocalSet(index_local);
-
             try self.emitLoadAt(list_local, .i32, list_bytes_offset);
-            try self.emitLocalGet(index_local);
-            try self.emitI32Const(@intCast(elem_size));
-            try self.emitOps(.{ Op.i32_mul, Op.i32_add });
+            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
+            if (elem_size != 1) {
+                try self.emitI32Const(@intCast(elem_size));
+                try self.emitOps(.{Op.i32_mul});
+            }
+            try self.emitOps(.{Op.i32_add});
 
             if (elem_is_composite) {
-                const src_local = try self.emitSetNewLocal(.i32);
+                if (!self.optimize_wasm) {
+                    const src_local = try self.emitSetNewLocal(.i32);
 
-                const elem_align: u32 = @intCast(@max(ls.layoutSizeAlign(ls.getLayout(elem_layout_idx)).alignment.toByteUnits(), 1));
-                const dst_offset = try self.allocStackMemory(elem_size, elem_align);
-                const dst_local = try self.emitFpOffsetToNewLocal(dst_offset);
+                    const elem_align: u32 = @intCast(@max(ls.layoutSizeAlign(ls.getLayout(elem_layout_idx)).alignment.toByteUnits(), 1));
+                    const dst_offset = try self.allocStackMemory(elem_size, elem_align);
+                    const dst_local = try self.emitFpOffsetToNewLocal(dst_offset);
 
-                try self.emitMemCopy(dst_local, 0, src_local, elem_size);
-                try self.emitLocalGet(dst_local);
+                    try self.emitMemCopy(dst_local, 0, src_local, elem_size);
+                    try self.emitLocalGet(dst_local);
+                }
             } else {
                 try self.emitLoadOpForLayout(elem_layout_idx, 0);
             }
@@ -12178,24 +13856,25 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
 
             const list_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
-            const index_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
-            try self.emitLocalSet(index_local);
-
             try self.emitLoadAt(list_local, .i32, list_bytes_offset);
-            try self.emitLocalGet(index_local);
-            try self.emitI32Const(@intCast(elem_size));
-            try self.emitOps(.{ Op.i32_mul, Op.i32_add });
+            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
+            if (elem_size != 1) {
+                try self.emitI32Const(@intCast(elem_size));
+                try self.emitOps(.{Op.i32_mul});
+            }
+            try self.emitOps(.{Op.i32_add});
 
             if (elem_is_composite) {
-                const src_local = try self.emitSetNewLocal(.i32);
+                if (!self.optimize_wasm) {
+                    const src_local = try self.emitSetNewLocal(.i32);
 
-                const elem_align: u32 = @intCast(@max(ls.layoutSizeAlign(ls.getLayout(elem_layout_idx)).alignment.toByteUnits(), 1));
-                const dst_offset = try self.allocStackMemory(elem_size, elem_align);
-                const dst_local = try self.emitFpOffsetToNewLocal(dst_offset);
+                    const elem_align: u32 = @intCast(@max(ls.layoutSizeAlign(ls.getLayout(elem_layout_idx)).alignment.toByteUnits(), 1));
+                    const dst_offset = try self.allocStackMemory(elem_size, elem_align);
+                    const dst_local = try self.emitFpOffsetToNewLocal(dst_offset);
 
-                try self.emitMemCopy(dst_local, 0, src_local, elem_size);
-                try self.emitLocalGet(dst_local);
+                    try self.emitMemCopy(dst_local, 0, src_local, elem_size);
+                    try self.emitLocalGet(dst_local);
+                }
             } else {
                 try self.emitLoadOpForLayout(elem_layout_idx, 0);
             }
@@ -12219,15 +13898,14 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 return;
             }
 
-            const index_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
-            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
-            try self.emitLocalSet(index_local);
-
             const dst_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
             try self.emitLoadAt(list_local, .i32, list_bytes_offset);
-            try self.emitLocalGet(index_local);
-            try self.emitI32Const(@intCast(elem_size));
-            try self.emitOps(.{ Op.i32_mul, Op.i32_add });
+            try self.emitProcLocalAsI32(GuardedList.at(args, 1));
+            if (elem_size != 1) {
+                try self.emitI32Const(@intCast(elem_size));
+                try self.emitOps(.{Op.i32_mul});
+            }
+            try self.emitOps(.{Op.i32_add});
             try self.emitLocalSet(dst_local);
 
             if (elem_is_composite) {
@@ -12249,17 +13927,17 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
 
         .num_abs_diff => {
             // abs_diff(a, b) -> |a - b|
-            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout);
+            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout, ll.target);
         },
 
         .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by => {
             // Shift operations: shift(value, amount)
-            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout);
+            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout, ll.target);
         },
 
         .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits => {
             // Bit-counting operations: count_x(value) -> U8
-            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout);
+            return self.emitNumericLowLevel(ll.op, args, ll.ret_layout, ll.target);
         },
 
         .list_drop_at => {
@@ -12271,12 +13949,12 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
 
         .list_swap => {
-            try self.generateLLListSwap(args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListSwap(args, ll.ret_layout, ll.unique_args, ll.target);
         },
 
         .list_append_unsafe => {
             // list_append(list, elem) -> new list with elem appended
-            try self.generateLLListAppend(args, ll.ret_layout);
+            try self.generateLLListAppend(args, ll.ret_layout, ll.target);
         },
         .list_prepend => {
             // list_prepend(list, elem) -> new list with elem prepended
@@ -12284,7 +13962,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         .list_concat => {
             // list_concat(list_a, list_b) -> concatenated list
-            try self.generateLLListConcat(args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListConcat(args, ll.ret_layout, ll.unique_args, ll.alloc_storage);
         },
         .list_append_range_within_unsafe => {
             // list_append_range_within_unsafe(list, start, count) -> extended list
@@ -12326,24 +14004,24 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         },
         // list_with_capacity(capacity) -> empty list with given capacity
         .list_with_capacity => {
-            try self.generateLLListWithCapacity(args, ll.ret_layout);
+            try self.generateLLListWithCapacity(args, ll.ret_layout, ll.alloc_storage);
         },
         // list_set(list, index, value) -> list with value at index
         .list_set => {
-            try self.generateLLListSet(args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListSet(args, ll.ret_layout, ll.unique_args, ll.target);
         },
         // The promotion pass proved arg0 uniquely owned: force the in-place
         // update mode instead of consulting ARC's per-site bit.
         .list_set_in_place_unsafe => {
-            try self.generateLLListSet(args, ll.ret_layout, ll.unique_args | 1);
+            try self.generateLLListSet(args, ll.ret_layout, ll.unique_args | 1, ll.target);
         },
         // list_reserve(list, spare) -> list with room for exactly spare more
         .list_reserve => {
-            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve)), args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve)), args, ll.ret_layout, ll.unique_args, ll.target, ll.alloc_storage);
         },
         // list_reserve_for_append(list, spare) -> the same, growing geometrically
         .list_reserve_for_append => {
-            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append)), args, ll.ret_layout, ll.unique_args);
+            try self.generateLLListReserve(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append)), args, ll.ret_layout, ll.unique_args, ll.target, ll.alloc_storage);
         },
         // list_release_excess_capacity(list) -> list with capacity = length
         .list_release_excess_capacity => {
@@ -12568,8 +14246,8 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_static_small_word_caseless_eq => {
             try self.generateLLStrStaticSmallWordCaselessEq(args);
         },
-        .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args),
-        .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args),
+        .str_concat => try self.emitStrJoinLowLevel(.str_concat, args, ll.unique_args, ll.alloc_storage),
+        .str_append => try self.emitStrJoinLowLevel(.str_append, args, ll.unique_args, ll.alloc_storage),
         .str_contains => {
             // Check if string a contains substring b
             try self.generateLLStrSearch(args, .contains);
@@ -12602,14 +14280,244 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         .str_split_on => {
             const a = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
             const b = try self.emitProcLocalToNewLocal(GuardedList.at(args, 1), .i32);
-            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
-            const a_fields = try self.loadRocStrFields(a);
-            const b_fields = try self.loadRocStrFields(b);
-            try self.emitFpOffset(result_offset);
-            try self.emitRocStrFields(a_fields);
-            try self.emitRocStrFields(b_fields);
-            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_split_on)));
-            try self.emitFpOffset(result_offset);
+            const result_ptr = try self.allocResultPtrForTarget(ll.target, roc_list_size, wasm_word_size);
+            if (self.optimize_wasm) {
+                // Inline 1-byte delimiter + all-small-segment (`< 12` bytes) fast path:
+                // bypasses `std.mem.splitSequence`'s 1KB two-way finder frame AND materializes
+                // inline small `RocStr` elements directly (zero reference to `a`). Falls back to
+                // `roc_builtins_str_split_on` for empty/multi-byte delimiters or any segment >= 12 bytes.
+                const delim_ptr, const delim_len, const a_ptr, const a_len = try self.allocAnonymousLocals(.i32, 4);
+                const delim_byte, const pos, const seg_count, const cur_len = try self.allocAnonymousLocals(.i32, 4);
+                const max_seg_len, const did_fast, const out_bytes, const dst_slot = try self.allocAnonymousLocals(.i32, 4);
+                const seg_start, const seg_len, const k, const alloc_bytes = try self.allocAnonymousLocals(.i32, 4);
+
+                try self.emitI32Const(0);
+                try self.emitLocalSet(did_fast);
+                try self.emitExtractStrPtrLen(b, delim_ptr, delim_len);
+
+                try self.emitLocalGet(delim_len);
+                try self.emitI32Const(1);
+                try self.emitOps(.{Op.i32_eq});
+                try self.emitVoidIf();
+                {
+                    try self.emitLocalGet(delim_ptr);
+                    try self.emitLoadOpSized(.i32, 1, 0);
+                    try self.emitLocalSet(delim_byte);
+                    try self.emitExtractStrPtrLen(a, a_ptr, a_len);
+
+                    // Pass 1: count segments and max segment length
+                    try self.emitI32Const(1);
+                    try self.emitLocalSet(seg_count);
+                    try self.emitI32Const(0);
+                    try self.emitLocalSet(cur_len);
+                    try self.emitI32Const(0);
+                    try self.emitLocalSet(max_seg_len);
+                    try self.emitI32Const(0);
+                    try self.emitLocalSet(pos);
+
+                    try self.emitVoidBlock(); // $p1_done
+                    try self.emitVoidLoop(); // $p1
+                    {
+                        try self.emitLocalGets(.{ pos, a_len });
+                        try self.emitOps(.{Op.i32_ge_u});
+                        try self.emitBrIf(1);
+
+                        try self.emitLocalGets(.{ a_ptr, pos });
+                        try self.emitOps(.{Op.i32_add});
+                        try self.emitLoadOpSized(.i32, 1, 0);
+                        try self.emitLocalGet(delim_byte);
+                        try self.emitOps(.{Op.i32_eq});
+                        try self.emitVoidIf();
+                        {
+                            try self.emitLocalGets(.{ cur_len, max_seg_len, cur_len, max_seg_len });
+                            try self.emitOps(.{ Op.i32_gt_u, Op.select });
+                            try self.emitLocalSet(max_seg_len);
+                            try self.emitI32Const(0);
+                            try self.emitLocalSet(cur_len);
+                            try self.emitLocalGet(seg_count);
+                            try self.emitI32Const(1);
+                            try self.emitOps(.{Op.i32_add});
+                            try self.emitLocalSet(seg_count);
+                        }
+                        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                        {
+                            try self.emitLocalGet(cur_len);
+                            try self.emitI32Const(1);
+                            try self.emitOps(.{Op.i32_add});
+                            try self.emitLocalSet(cur_len);
+                        }
+                        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                        try self.emitLocalGet(pos);
+                        try self.emitI32Const(1);
+                        try self.emitOps(.{Op.i32_add});
+                        try self.emitLocalSet(pos);
+                        try self.emitBr(0);
+                    }
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                    // Final segment length
+                    try self.emitLocalGets(.{ cur_len, max_seg_len, cur_len, max_seg_len });
+                    try self.emitOps(.{ Op.i32_gt_u, Op.select });
+                    try self.emitLocalSet(max_seg_len);
+
+                    // Fast path valid when every segment fits in a small RocStr (< 12 bytes)
+                    // and `seg_count` fits in wasm32 allocation capacity.
+                    const max_str_list_cap: i32 = @intCast((std.math.maxInt(u32) - rcAllocationLayout(wasm_word_size, true).data_offset) / roc_str_size);
+                    try self.emitLocalGet(max_seg_len);
+                    try self.emitI32Const(roc_str_size);
+                    try self.emitOps(.{Op.i32_lt_u});
+                    try self.emitLocalGet(seg_count);
+                    try self.emitI32Const(max_str_list_cap);
+                    try self.emitOps(.{ Op.i32_le_u, Op.i32_and });
+                    try self.emitVoidIf();
+                    {
+                        try self.emitLocalGet(seg_count);
+                        try self.emitI32Const(roc_str_size);
+                        try self.emitOps(.{Op.i32_mul});
+                        try self.emitLocalSet(alloc_bytes);
+                        try self.emitHeapAllocWithRefcount(alloc_bytes, wasm_word_size, true);
+                        try self.emitLocalTee(out_bytes);
+                        try self.emitLocalSet(dst_slot);
+
+                        // Pass 2: materialize each segment as a canonical inline small RocStr
+                        try self.emitI32Const(0);
+                        try self.emitLocalSet(seg_start);
+                        try self.emitI32Const(0);
+                        try self.emitLocalSet(pos);
+
+                        try self.emitVoidLoop(); // $emit_segs
+                        {
+                            try self.emitVoidBlock(); // $scan_done
+                            try self.emitVoidLoop(); // $scan
+                            {
+                                try self.emitLocalGets(.{ pos, a_len });
+                                try self.emitOps(.{Op.i32_ge_u});
+                                try self.emitBrIf(1);
+                                try self.emitLocalGets(.{ a_ptr, pos });
+                                try self.emitOps(.{Op.i32_add});
+                                try self.emitLoadOpSized(.i32, 1, 0);
+                                try self.emitLocalGet(delim_byte);
+                                try self.emitOps(.{Op.i32_eq});
+                                try self.emitBrIf(1);
+                                try self.emitLocalGet(pos);
+                                try self.emitI32Const(1);
+                                try self.emitOps(.{Op.i32_add});
+                                try self.emitLocalSet(pos);
+                                try self.emitBr(0);
+                            }
+                            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                            try self.emitLocalGets(.{ pos, seg_start });
+                            try self.emitOps(.{Op.i32_sub});
+                            try self.emitLocalSet(seg_len);
+
+                            // Zero 12-byte small-string slot
+                            try self.emitLocalGet(dst_slot);
+                            try self.emitI64Const(0);
+                            try self.emitStoreOp(.i64, 0);
+                            try self.emitLocalGet(dst_slot);
+                            try self.emitI32Const(0);
+                            try self.emitStoreOp(.i32, 8);
+
+                            // Copy seg_len bytes (0..11)
+                            try self.emitLocalGet(seg_len);
+                            try self.emitVoidIf();
+                            {
+                                try self.emitI32Const(0);
+                                try self.emitLocalSet(k);
+                                try self.emitVoidLoop();
+                                {
+                                    try self.emitLocalGets(.{ dst_slot, k });
+                                    try self.emitOps(.{Op.i32_add});
+                                    try self.emitLocalGets(.{ a_ptr, seg_start });
+                                    try self.emitOps(.{Op.i32_add});
+                                    try self.emitLocalGet(k);
+                                    try self.emitOps(.{Op.i32_add});
+                                    try self.emitLoadOpSized(.i32, 1, 0);
+                                    try self.emitStoreOpSized(.i32, 1, 0);
+
+                                    try self.emitLocalGet(k);
+                                    try self.emitI32Const(1);
+                                    try self.emitOps(.{Op.i32_add});
+                                    try self.emitLocalTee(k);
+                                    try self.emitLocalGet(seg_len);
+                                    try self.emitOps(.{Op.i32_lt_u});
+                                    try self.emitBrIf(0);
+                                }
+                                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                            }
+                            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                            // Small-string tag + length in byte 11
+                            try self.emitLocalGet(dst_slot);
+                            try self.emitLocalGet(seg_len);
+                            try self.emitI32Const(0x80);
+                            try self.emitOps(.{Op.i32_or});
+                            try self.emitStoreOpSized(.i32, 1, roc_str_size - 1);
+
+                            try self.emitLocalGet(dst_slot);
+                            try self.emitI32Const(roc_str_size);
+                            try self.emitOps(.{Op.i32_add});
+                            try self.emitLocalSet(dst_slot);
+
+                            try self.emitLocalGets(.{ pos, a_len });
+                            try self.emitOps(.{Op.i32_lt_u});
+                            try self.emitVoidIf();
+                            {
+                                try self.emitLocalGet(pos);
+                                try self.emitI32Const(1);
+                                try self.emitOps(.{Op.i32_add});
+                                try self.emitLocalTee(pos);
+                                try self.emitLocalSet(seg_start);
+                                try self.emitBr(1);
+                            }
+                            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                        }
+                        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                        // Store RocList(Str) header into result_ptr
+                        try self.emitLocalGets(.{ result_ptr, out_bytes });
+                        try self.emitStoreOp(.i32, list_bytes_offset);
+                        try self.emitLocalGets(.{ result_ptr, seg_count });
+                        try self.emitStoreOp(.i32, list_len_offset);
+                        try self.emitLocalGet(result_ptr);
+                        try self.emitLocalGet(seg_count);
+                        try self.emitI32Const(capacity_shift);
+                        try self.emitOps(.{Op.i32_shl});
+                        try self.emitStoreOp(.i32, list_capacity_offset);
+
+                        try self.emitI32Const(1);
+                        try self.emitLocalSet(did_fast);
+                    }
+                    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                try self.emitLocalGet(did_fast);
+                self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                try self.emitVoidIf();
+                {
+                    const a_fields = try self.loadRocStrFields(a);
+                    const b_fields = try self.loadRocStrFields(b);
+                    try self.emitLocalGet(result_ptr);
+                    try self.emitRocStrFields(a_fields);
+                    try self.emitRocStrFields(b_fields);
+                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_split_on)));
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+                try self.emitLocalGet(result_ptr);
+            } else {
+                const a_fields = try self.loadRocStrFields(a);
+                const b_fields = try self.loadRocStrFields(b);
+                try self.emitLocalGet(result_ptr);
+                try self.emitRocStrFields(a_fields);
+                try self.emitRocStrFields(b_fields);
+                try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_split_on)));
+                try self.emitLocalGet(result_ptr);
+            }
         },
         .str_from_parts => {
             // str_from_parts(parts...) -> Str: the parts copied into one
@@ -12642,13 +14550,42 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             try self.emitFpOffset(result_offset);
         },
         .str_repeat => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_repeat)), null),
-        .str_reserve => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_reserve)), updateModeImmForArg(ll.unique_args, 0)),
+        .str_reserve => switch (ll.alloc_storage) {
+            .heap => try self.emitStrCountedLowLevel(args, BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_reserve)), updateModeImmForArg(ll.unique_args, 0)),
+            .scoped_arena => {
+                const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_reserve without active arena", .{});
+                const str_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+                const spare = try self.emitU64ArgToNewLocal(GuardedList.at(args, 1));
+                const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
+                const fields = try self.loadRocStrFields(str_ptr);
+                try self.emitFpOffset(result_offset);
+                try self.emitBindingGet(arena_ptr);
+                try self.emitRocStrFields(fields);
+                try self.emitLocalGet(spare);
+                try self.emitI64Const(@intCast(ll.unique_args & 1));
+                try self.emitBuiltinCall(.scoped_arena_str_reserve);
+                try self.emitFpOffset(result_offset);
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_reserve
+        },
         .str_with_capacity => {
             const int_local = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
             const result_offset = try self.allocStackMemory(roc_str_size, wasm_word_size);
-            try self.emitFpOffset(result_offset);
-            try self.emitLocalGet(int_local);
-            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_with_capacity)));
+            switch (ll.alloc_storage) {
+                .heap => {
+                    try self.emitFpOffset(result_offset);
+                    try self.emitLocalGet(int_local);
+                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.strOp(.str_with_capacity)));
+                },
+                .scoped_arena => {
+                    const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena str_with_capacity without active arena", .{});
+                    try self.emitFpOffset(result_offset);
+                    try self.emitBindingGet(arena_ptr);
+                    try self.emitLocalGet(int_local);
+                    try self.emitBuiltinCall(.scoped_arena_str_with_capacity);
+                },
+                .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_with_capacity
+            }
             try self.emitFpOffset(result_offset);
         },
         .str_caseless_ascii_equals => {
@@ -12724,7 +14661,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             if (ret_layout_val.tag != .tag_union) wasmInvariantFmt("WASM/codegen invariant violated: {s} result layout is {s}, not a tag union", .{ @tagName(ll.op), @tagName(ret_layout_val.tag) });
             const tu_layout = try WasmLayout.tagUnionLayoutWithStore(ret_layout_val.getTagUnion().idx, ls);
             const disc_offset: u32 = tu_layout.discriminant_offset;
-            const result_offset = try self.allocStackMemory(tu_layout.size, 4);
+            const result_ptr = try self.allocResultPtrForTarget(ll.target, tu_layout.size, 4);
             const parse_spec = numeric_conversion.getNumericParseSpec(ll.op) orelse unreachable; // numeric_conversion has a from_str spec for every op this prong matches
 
             const input = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
@@ -12732,31 +14669,35 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             switch (parse_spec) {
                 .dec => {
                     const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
+                    try self.emitLocalGet(result_ptr);
                     try self.emitRocStrFields(input_fields);
                     try self.emitI32Const(@intCast(disc_offset));
                     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.dec)));
                 },
                 .float => |float| {
                     const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
+                    try self.emitLocalGet(result_ptr);
                     try self.emitRocStrFields(input_fields);
                     try self.emitI32Const(float.width_bytes);
                     try self.emitI32Const(@intCast(disc_offset));
                     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.float)));
                 },
                 .int => |int| {
-                    const input_fields = try self.loadRocStrFields(input);
-                    try self.emitFpOffset(result_offset);
-                    try self.emitRocStrFields(input_fields);
-                    try self.emitI32Const(int.width_bytes);
-                    try self.emitI32Const(if (int.signed) 1 else 0);
-                    try self.emitI32Const(@intCast(disc_offset));
-                    try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.int)));
+                    if (self.optimize_wasm and (int.width_bytes == 8 or int.width_bytes == 4)) {
+                        try self.emitSmallStrDecimalFromStrFastPath(input, result_ptr, disc_offset, int.width_bytes, int.signed);
+                    } else {
+                        const input_fields = try self.loadRocStrFields(input);
+                        try self.emitLocalGet(result_ptr);
+                        try self.emitRocStrFields(input_fields);
+                        try self.emitI32Const(int.width_bytes);
+                        try self.emitI32Const(if (int.signed) 1 else 0);
+                        try self.emitI32Const(@intCast(disc_offset));
+                        try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.int)));
+                    }
                 },
             }
 
-            try self.emitFpOffset(result_offset);
+            try self.emitLocalGet(result_ptr);
         },
 
         .u8_from_str_prefix,
@@ -12883,7 +14824,20 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                     };
                     const alignment: u32 = box_abi.elem_alignment;
 
-                    try self.emitHeapAllocWithRefcountConst(value_size, alignment, box_abi.contains_refcounted);
+                    switch (ll.alloc_storage) {
+                        .heap => try self.emitHeapAllocWithRefcountConst(value_size, alignment, box_abi.contains_refcounted),
+                        .stack_frame => {
+                            const slot_offset = try self.allocPersistentStackMemory(@max(value_size, 1), @max(alignment, 4));
+                            try self.emitFpOffset(slot_offset);
+                        },
+                        .scoped_arena => {
+                            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena box_box without active arena", .{});
+                            try self.emitBindingGet(arena_ptr);
+                            try self.emitI32Const(@intCast(value_size));
+                            try self.emitI32Const(@intCast(@max(alignment, 1)));
+                            try self.emitBuiltinCall(.scoped_arena_alloc);
+                        },
+                    }
                     const box_ptr = try self.emitSetNewLocal(.i32);
 
                     try self.emitProcLocal(value_expr);
@@ -12891,7 +14845,9 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                     if (value_is_composite) {
                         const src_ptr = try self.emitSetNewLocal(.i32);
 
-                        if (value_size <= 16) {
+                        if (self.optimize_wasm) {
+                            try self.emitMemCopy(box_ptr, 0, src_ptr, value_size);
+                        } else if (value_size <= 16) {
                             var offset: u32 = 0;
                             while (offset + 4 <= value_size) : (offset += 4) {
                                 try self.emitLocalGet(box_ptr);
@@ -13055,6 +15011,85 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 }
             }
         },
+        .box_prepare_overwrite => {
+            // box_prepare_overwrite(box_ptr) -> box_ptr
+            // Return a unique uninitialized payload allocation of the same
+            // layout, dropping old refcounted children when reusing in place.
+            const box_expr = GuardedList.at(args, 0);
+            const ls = self.getLayoutStore();
+            const ret_layout = ls.getLayout(ll.ret_layout);
+
+            if (ret_layout.tag == .box_of_zst) {
+                try self.emitI32Const(0);
+            } else {
+                const box_abi = ls.builtinBoxAbi(ll.ret_layout);
+                const elem_size = box_abi.elem_size;
+                if (elem_size == 0) {
+                    try self.emitI32Const(0);
+                } else {
+                    const box_ptr = try self.emitProcLocalToNewLocal(box_expr, .i32);
+
+                    if ((ll.unique_args & 1) != 0) {
+                        if (box_abi.contains_refcounted) {
+                            if (box_abi.elem_layout_idx) |elem_layout_idx| {
+                                const helper_key = RcHelperKey{ .op = .decref, .layout_idx = elem_layout_idx };
+                                if (ls.rcHelperPlan(helper_key) != .noop) {
+                                    try self.emitLocalGet(box_ptr);
+                                    self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                                    try self.emitVoidIf();
+                                    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                                    try self.emitExplicitRcHelperCallForValuePtr(helper_key, .atomic, box_ptr, 1);
+                                    try self.emitOps(.{Op.end});
+                                }
+                            }
+                        }
+                        try self.emitLocalGet(box_ptr);
+                    } else {
+                        const result_ptr = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+
+                        try self.emitLocalGet(box_ptr);
+                        self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+                        try self.emitVoidIf();
+                        try self.emitSetI32Local(result_ptr, 0);
+                        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+
+                        const masked_ptr, const rc_ptr, const rc_val = try self.allocAnonymousLocals(.i32, 3);
+                        try self.emitLocalGet(box_ptr);
+                        try self.emitI32Const(data_ptr_untag_mask);
+                        self.currentCode().append(self.allocator, Op.i32_and) catch return error.OutOfMemory;
+                        try self.emitLocalSet(masked_ptr);
+                        try self.emitLocalGet(masked_ptr);
+                        try self.emitI32Const(refcount_offset);
+                        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+                        try self.emitLocalSet(rc_ptr);
+                        try self.emitLoadI32AtPtrOffset(rc_ptr, 0, rc_val);
+
+                        try self.emitLocalGet(rc_val);
+                        try self.emitI32Const(1);
+                        self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+                        try self.emitVoidIf();
+                        if (box_abi.contains_refcounted) {
+                            if (box_abi.elem_layout_idx) |elem_layout_idx| {
+                                const helper_key = RcHelperKey{ .op = .decref, .layout_idx = elem_layout_idx };
+                                if (ls.rcHelperPlan(helper_key) != .noop) {
+                                    try self.emitExplicitRcHelperCallForValuePtr(helper_key, .atomic, box_ptr, 1);
+                                }
+                            }
+                        }
+                        try self.emitLocalGet(box_ptr);
+                        try self.emitLocalSet(result_ptr);
+                        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+
+                        try self.emitDataPtrDecref(box_ptr, box_abi.elem_alignment, box_abi.contains_refcounted);
+                        try self.emitHeapAllocWithRefcountConst(elem_size, box_abi.elem_alignment, box_abi.contains_refcounted);
+                        try self.emitLocalSet(result_ptr);
+
+                        try self.emitOps(.{ Op.end, Op.end });
+                        try self.emitLocalGet(result_ptr);
+                    }
+                }
+            }
+        },
         .erased_capture_load => unreachable, // ARC normalizes a consuming capture load into the borrowed load plus explicit RC statements
         .erased_capture_load_borrowed, .erased_capture_take => {
             const capture_ptr_expr = GuardedList.at(args, 0);
@@ -13117,7 +15152,20 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 if (elem_size == 0) {
                     try self.emitI32Const(0);
                 } else {
-                    try self.emitHeapAllocWithRefcountConst(elem_size, box_abi.elem_alignment, box_abi.contains_refcounted);
+                    switch (ll.alloc_storage) {
+                        .heap => try self.emitHeapAllocWithRefcountConst(elem_size, box_abi.elem_alignment, box_abi.contains_refcounted),
+                        .stack_frame => {
+                            const slot_offset = try self.allocPersistentStackMemory(@max(elem_size, 1), @max(box_abi.elem_alignment, 4));
+                            try self.emitFpOffset(slot_offset);
+                        },
+                        .scoped_arena => {
+                            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena box_alloc_zeroed without active arena", .{});
+                            try self.emitBindingGet(arena_ptr);
+                            try self.emitI32Const(@intCast(elem_size));
+                            try self.emitI32Const(@intCast(@max(box_abi.elem_alignment, 1)));
+                            try self.emitBuiltinCall(.scoped_arena_alloc);
+                        },
+                    }
                     const box_ptr = try self.emitSetNewLocal(.i32);
                     try self.emitZeroInit(box_ptr, elem_size);
                     try self.emitLocalGet(box_ptr);
@@ -13201,7 +15249,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
             // Determine if unsigned from layout
             const is_unsigned = switch (arg_layout) {
                 .u8, .u16, .u32, .u64, .u128 => true,
-                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .i8, .i16, .i32, .i64, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
 
             switch (arg_vt) {
@@ -13219,7 +15267,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                             try self.emitOps(.{ Op.i32_mul, Op.i32_add });
                             return;
                         },
-                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => {},
+                        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .f32, .f64, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => {},
                     }
 
                     // before_flag = (a < b) ? 1 : 0
@@ -13899,7 +15947,7 @@ fn plainNumericLowLevel(op: LIR.LowLevel) LIR.LowLevel {
 
 /// Generate numeric low-level operations (num_plus, num_minus, etc.)
 /// Handles both scalar and composite (i128/Dec) types.
-fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout: layout.Idx) Allocator.Error!void {
+fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout: layout.Idx, target: ProcLocalId) Allocator.Error!void {
     const operand_layout = self.procLocalLayoutIdx(GuardedList.at(args, 0));
     const family_entry = CheckedArithmetic.classify(op);
     const checked_op: ?LIR.LowLevel = if (family_entry) |entry|
@@ -13961,7 +16009,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
         if (checked_op) |checked| {
             return self.emitCheckedCompositeNumericOp(checked, plain_op, args, operand_layout);
         }
-        return self.emitCompositeNumericOp(plain_op, args, ret_layout, operand_layout);
+        return self.emitCompositeNumericOp(plain_op, args, ret_layout, operand_layout, target);
     }
     // I128/U128 shifts: LHS is composite but RHS is U8—needs dedicated handling.
     if (is_shift and (try self.isCompositeLocal(GuardedList.at(args, 0)) or try self.isCompositeLayout(operand_layout))) {
@@ -14191,7 +16239,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
                     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.scalarModBy(64, false)));
                 },
                 .f32, .f64 => try self.emitFloatRemainder(vt),
-                .bool, .str, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel binds num_mod_by only to scalar Num types, and 128-bit operands took the composite path above
+                .bool, .str, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // BuiltinLowLevel binds num_mod_by only to scalar Num types, and 128-bit operands took the composite path above
             }
         },
         .num_abs_diff => {
@@ -14249,7 +16297,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
         .num_shift_right_by => {
             const is_unsigned = switch (layout_idx) {
                 .u8, .u16, .u32, .u64 => true,
-                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => false,
+                .bool, .str, .i8, .i16, .i32, .i64, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => false,
             };
             try self.emitProcLocal(GuardedList.at(args, 0));
             try self.emitScalarShiftCount(GuardedList.at(args, 1), layout_idx, vt);
@@ -14333,7 +16381,7 @@ fn emitNumericLowLevel(self: *Self, op: LIR.LowLevel, args: anytype, ret_layout:
                 .u16, .i16 => 16,
                 .u32, .i32 => 32,
                 .u64, .i64 => 64,
-                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => unreachable, // BuiltinLowLevel binds bit counts only to integer types, and 128-bit ones took the composite path
+                .bool, .str, .u128, .i128, .f32, .f64, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => unreachable, // BuiltinLowLevel binds bit counts only to integer types, and 128-bit ones took the composite path
             };
             switch (vt) {
                 .i32 => {
@@ -14789,7 +16837,7 @@ fn emitFloatBinaryBuiltin(self: *Self, args: anytype, ret_layout: layout.Idx, co
     const is_f32 = switch (ret_layout) {
         .f32 => true,
         .f64 => false,
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => wasmInvariantFmt(
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => wasmInvariantFmt(
             "WASM/codegen invariant violated: " ++ op_name ++ " received non-float return layout {s}",
             .{@tagName(ret_layout)},
         ),
@@ -14806,7 +16854,7 @@ fn emitFloatUnaryMath(self: *Self, arg: ProcLocalId, ret_layout: layout.Idx, op:
     const is_f32 = switch (ret_layout) {
         .f32 => true,
         .f64 => false,
-        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, _ => wasmInvariantFmt(
+        .bool, .str, .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128, .dec, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2, _ => wasmInvariantFmt(
             "WASM/codegen invariant violated: {s} received non-float return layout {s}",
             .{ @tagName(op), @tagName(ret_layout) },
         ),
@@ -14838,6 +16886,25 @@ fn emitStrEscapeAndQuote(self: *Self, value: ProcLocalId) Allocator.Error!void {
 fn emitStrGetUtf8ByteUnsafe(self: *Self, args: anytype) Allocator.Error!void {
     const str_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
+    if (self.optimize_wasm) {
+        // Load only the byte pointer (small string inline vs heap ptr at offset 0),
+        // skipping the unused `len`/`cap` loads.
+        try self.emitLocalGet(str_ptr);
+        try self.emitLoadOpSized(.i32, 1, roc_str_size - 1);
+        try self.emitI32Const(0x80);
+        try self.emitOps(.{ Op.i32_and, Op.@"if" });
+        self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+        try self.emitLocalGet(str_ptr);
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        try self.emitLoadAt(str_ptr, .i32, str_bytes_offset);
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+        try self.emitProcLocalAsI32(GuardedList.at(args, 1));
+        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+        try self.emitLoadOpSized(.i32, 1, 0);
+        return;
+    }
+
     const data_ptr, const len = try self.allocAnonymousLocals(.i32, 2);
     try self.emitExtractStrPtrLen(str_ptr, data_ptr, len);
 
@@ -14845,6 +16912,179 @@ fn emitStrGetUtf8ByteUnsafe(self: *Self, args: anytype) Allocator.Error!void {
     try self.emitLocalGet(data_ptr);
     self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
     try self.emitLoadOpSized(.i32, 1, 0);
+}
+
+/// Z3 W15 + W15b: Inline ASCII decimal fast path for `i64`/`u64`/`i32`/`u32` `from_str`.
+/// Parses both inline small strings and heap/slice strings (`1 <= len <= 19` for `u64`,
+/// `1 <= len <= 18` for `i64`, `1 <= len <= 9` for `i32`/`u32`) of ASCII digits (plus
+/// optional leading `'-'` when `signed`) without any builtin call or overflow check;
+/// falls back to `roc_builtins_int_from_str` otherwise.
+fn emitSmallStrDecimalFromStrFastPath(
+    self: *Self,
+    input: u32,
+    result_ptr: u32,
+    disc_offset: u32,
+    width_bytes: u8,
+    signed: bool,
+) Allocator.Error!void {
+    const max_len: i32 = if (width_bytes == 8) (if (signed) 18 else 19) else 9;
+    const flag, const data_ptr, const slen, const idx, const neg, const digit, const ok = try self.allocAnonymousLocals(.i32, 7);
+    const acc = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+
+    try self.emitI32Const(0);
+    try self.emitLocalSet(ok);
+
+    // Extract `(data_ptr, slen)` for both small strings and heap/slice `RocStr`s.
+    try self.emitLocalGet(input);
+    try self.emitLoadOpSized(.i32, 1, str_flag_byte_offset);
+    try self.emitLocalTee(flag);
+    try self.emitI32Const(small_str_flag);
+    try self.emitOps(.{Op.i32_and});
+    try self.emitVoidIf();
+    {
+        try self.emitLocalGet(input);
+        try self.emitLocalSet(data_ptr);
+        try self.emitLocalGet(flag);
+        try self.emitI32Const(small_str_len_mask);
+        try self.emitOps(.{Op.i32_and});
+        try self.emitLocalSet(slen);
+    }
+    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+    {
+        try self.emitLoadAt(input, .i32, str_bytes_offset);
+        try self.emitLocalSet(data_ptr);
+        try self.emitLoadAt(input, .i32, str_len_offset);
+        try self.emitLocalSet(slen);
+    }
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+    try self.emitLocalGet(slen);
+    try self.emitI32Const(0);
+    try self.emitOps(.{Op.i32_gt_u});
+    try self.emitLocalGet(slen);
+    try self.emitI32Const(max_len);
+    try self.emitOps(.{ Op.i32_le_u, Op.i32_and });
+    try self.emitVoidIf();
+    {
+        try self.emitI32Const(0);
+        try self.emitLocalSet(idx);
+        try self.emitI32Const(0);
+        try self.emitLocalSet(neg);
+        try self.emitI64Const(0);
+        try self.emitLocalSet(acc);
+        try self.emitI32Const(1);
+        try self.emitLocalSet(ok);
+
+        if (signed) {
+            try self.emitLocalGet(data_ptr);
+            try self.emitLoadOpSized(.i32, 1, 0);
+            try self.emitI32Const('-');
+            try self.emitOps(.{Op.i32_eq});
+            try self.emitVoidIf();
+            {
+                try self.emitLocalGet(slen);
+                try self.emitI32Const(1);
+                try self.emitOps(.{Op.i32_eq});
+                try self.emitVoidIf();
+                {
+                    try self.emitI32Const(0);
+                    try self.emitLocalSet(ok);
+                }
+                self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                {
+                    try self.emitI32Const(1);
+                    try self.emitLocalSet(neg);
+                    try self.emitI32Const(1);
+                    try self.emitLocalSet(idx);
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+            }
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        }
+
+        try self.emitLocalGet(ok);
+        try self.emitVoidIf();
+        {
+            try self.emitVoidBlock();
+            try self.emitVoidLoop();
+            {
+                try self.emitLocalGets(.{ idx, slen });
+                try self.emitOps(.{Op.i32_ge_u});
+                try self.emitBrIf(1);
+
+                try self.emitLocalGets(.{ data_ptr, idx });
+                try self.emitOps(.{Op.i32_add});
+                try self.emitLoadOpSized(.i32, 1, 0);
+                try self.emitI32Const('0');
+                try self.emitOps(.{Op.i32_sub});
+                try self.emitLocalTee(digit);
+                try self.emitI32Const(10);
+                try self.emitOps(.{Op.i32_ge_u});
+                try self.emitVoidIf();
+                {
+                    try self.emitI32Const(0);
+                    try self.emitLocalSet(ok);
+                    try self.emitBr(2);
+                }
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+                try self.emitLocalGet(acc);
+                try self.emitI64Const(10);
+                try self.emitOps(.{Op.i64_mul});
+                try self.emitLocalGet(digit);
+                try self.emitOps(.{ Op.i64_extend_i32_u, Op.i64_add });
+                try self.emitLocalSet(acc);
+
+                try self.emitLocalGet(idx);
+                try self.emitI32Const(1);
+                try self.emitOps(.{Op.i32_add});
+                try self.emitLocalSet(idx);
+                try self.emitBr(0);
+            }
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+    }
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+
+    try self.emitLocalGet(ok);
+    try self.emitVoidIf();
+    {
+        if (signed) {
+            try self.emitLocalGet(neg);
+            try self.emitVoidIf();
+            {
+                try self.emitI64Const(0);
+                try self.emitLocalGet(acc);
+                try self.emitOps(.{Op.i64_sub});
+                try self.emitLocalSet(acc);
+            }
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        }
+        try self.emitLocalGet(result_ptr);
+        try self.emitLocalGet(acc);
+        if (width_bytes == 8) {
+            try self.emitStoreOp(.i64, 0);
+        } else {
+            self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+            try self.emitStoreOp(.i32, 0);
+        }
+        try self.emitLocalGet(result_ptr);
+        try self.emitI32Const(1); // Ok discriminant = 1
+        try self.emitStoreOpSized(.i32, 1, disc_offset);
+    }
+    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+    {
+        const input_fields = try self.loadRocStrFields(input);
+        try self.emitLocalGet(result_ptr);
+        try self.emitRocStrFields(input_fields);
+        try self.emitI32Const(width_bytes);
+        try self.emitI32Const(if (signed) 1 else 0);
+        try self.emitI32Const(@intCast(disc_offset));
+        try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.numFromStr(.int)));
+    }
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
 }
 
 fn emitStrSubstringUnsafe(self: *Self, args: anytype) Allocator.Error!void {
@@ -15578,6 +17818,7 @@ fn emitSetI32Local(self: *Self, local: u32, value: i32) Allocator.Error!void {
 const SimdLowLevel = enum {
     simd_load_16_unchecked,
     simd_store_16_unchecked,
+    simd_store_16_in_place_unchecked,
     simd_append_16,
     simd_splat,
     simd_get_lane_unchecked,
@@ -15631,6 +17872,13 @@ const SimdLowLevel = enum {
     simd_sum_lanes_wrap,
     simd_clmul_lo,
     simd_clmul_hi,
+    simd_fadd,
+    simd_fsub,
+    simd_fmul,
+    simd_fdiv,
+    simd_fneg,
+    simd_fabs,
+    simd_fsqrt,
 };
 
 const SimdCompareOp = enum { eq_lanes, gt_lanes, gte_lanes };
@@ -15644,6 +17892,12 @@ fn emitSimdOp(self: *Self, opcode: u32) Allocator.Error!void {
 
 fn emitV128Load(self: *Self, align_exponent: u32, offset: u32) Allocator.Error!void {
     try self.emitSimdOp(Op.v128_load);
+    WasmModule.leb128WriteU32(self.allocator, self.currentCode(), align_exponent) catch return error.OutOfMemory;
+    WasmModule.leb128WriteU32(self.allocator, self.currentCode(), offset) catch return error.OutOfMemory;
+}
+
+fn emitV128Store(self: *Self, align_exponent: u32, offset: u32) Allocator.Error!void {
+    try self.emitSimdOp(Op.v128_store);
     WasmModule.leb128WriteU32(self.allocator, self.currentCode(), align_exponent) catch return error.OutOfMemory;
     WasmModule.leb128WriteU32(self.allocator, self.currentCode(), offset) catch return error.OutOfMemory;
 }
@@ -15677,6 +17931,8 @@ fn wasmSimdSplatOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_splat,
         .u32x4, .i32x4 => Op.i32x4_splat,
         .u64x2, .i64x2 => Op.i64x2_splat,
+        .f32x4 => Op.f32x4_splat,
+        .f64x2 => Op.f64x2_splat,
     };
 }
 
@@ -15686,6 +17942,7 @@ fn wasmSimdAddOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_add,
         .u32x4, .i32x4 => Op.i32x4_add,
         .u64x2, .i64x2 => Op.i64x2_add,
+        .f32x4, .f64x2 => unreachable, // float vector add is emitted via simd_fadd, not integer add_wrap
     };
 }
 
@@ -15695,6 +17952,7 @@ fn wasmSimdSubOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_sub,
         .u32x4, .i32x4 => Op.i32x4_sub,
         .u64x2, .i64x2 => Op.i64x2_sub,
+        .f32x4, .f64x2 => unreachable, // float vector sub is emitted via simd_fsub, not integer sub_wrap
     };
 }
 
@@ -15704,7 +17962,7 @@ fn wasmSimdSatOpcode(kind: layout.Vector, add: bool) u32 {
         .i8x16 => if (add) Op.i8x16_add_sat_s else Op.i8x16_sub_sat_s,
         .u16x8 => if (add) Op.i16x8_add_sat_u else Op.i16x8_sub_sat_u,
         .i16x8 => if (add) Op.i16x8_add_sat_s else Op.i16x8_sub_sat_s,
-        .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // Builtin.roc defines plus_saturated and minus_saturated only on 8- and 16-bit lane vectors
+        .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines plus_saturated and minus_saturated only on 8- and 16-bit integer lane vectors
     };
 }
 
@@ -15716,7 +17974,7 @@ fn wasmSimdMinMaxOpcode(kind: layout.Vector, max: bool) u32 {
         .i16x8 => if (max) Op.i16x8_max_s else Op.i16x8_min_s,
         .u32x4 => if (max) Op.i32x4_max_u else Op.i32x4_min_u,
         .i32x4 => if (max) Op.i32x4_max_s else Op.i32x4_min_s,
-        .u64x2, .i64x2 => unreachable, // no caller passes 64-bit lanes: Builtin.roc defines min, max, and abs_diff on narrower lanes only, and narrow_sat clamps only u16x8 and u32x4
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // integer min/max handles only 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -15727,6 +17985,7 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .u16x8, .i16x8 => Op.i16x8_eq,
             .u32x4, .i32x4 => Op.i32x4_eq,
             .u64x2, .i64x2 => Op.i64x2_eq,
+            .f32x4, .f64x2 => unreachable, // integer eq_lanes is never emitted for float SIMD kinds
         },
         .gt_lanes => switch (kind) {
             .u8x16 => Op.i8x16_gt_u,
@@ -15736,7 +17995,8 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .u32x4 => Op.i32x4_gt_u,
             .i32x4 => Op.i32x4_gt_s,
             .i64x2 => Op.i64x2_gt_s,
-            .u64x2 => unreachable, // Builtin.roc defines gt_lanes on I64x2 but not on U64x2
+            .u64x2 => unreachable, // u64x2 gt_lanes is lowered via sign-bit XOR + i64x2.gt_s in emitSimdLowLevel
+            .f32x4, .f64x2 => unreachable, // integer gt_lanes is never emitted for float SIMD kinds
         },
         .gte_lanes => switch (kind) {
             .u8x16 => Op.i8x16_ge_u,
@@ -15746,7 +18006,8 @@ fn wasmSimdCompareOpcode(kind: layout.Vector, op: SimdCompareOp) u32 {
             .u32x4 => Op.i32x4_ge_u,
             .i32x4 => Op.i32x4_ge_s,
             .i64x2 => Op.i64x2_ge_s,
-            .u64x2 => unreachable, // Builtin.roc defines gte_lanes on I64x2 but not on U64x2
+            .u64x2 => unreachable, // u64x2 gte_lanes is lowered via sign-bit XOR + i64x2.ge_s in emitSimdLowLevel
+            .f32x4, .f64x2 => unreachable, // integer gte_lanes is never emitted for float SIMD kinds
         },
     };
 }
@@ -15789,6 +18050,7 @@ fn wasmSimdShiftOpcode(kind: layout.Vector, op: SimdShiftOp) u32 {
             .shr_wrap => Op.i64x2_shr_s,
             .shr_zf_wrap => Op.i64x2_shr_u,
         },
+        .f32x4, .f64x2 => unreachable, // bit shifts are defined only for integer SIMD kinds
     };
 }
 
@@ -15798,6 +18060,7 @@ fn wasmSimdBitmaskOpcode(kind: layout.Vector) u32 {
         .u16x8, .i16x8 => Op.i16x8_bitmask,
         .u32x4, .i32x4 => Op.i32x4_bitmask,
         .u64x2, .i64x2 => Op.i64x2_bitmask,
+        .f32x4, .f64x2 => unreachable, // bitmask is defined only for integer SIMD kinds
     };
 }
 
@@ -15809,7 +18072,7 @@ fn wasmSimdWidenOpcode(src: layout.Vector, high: bool) u32 {
         .i16x8 => if (high) Op.i32x4_extend_high_i16x8_s else Op.i32x4_extend_low_i16x8_s,
         .u32x4 => if (high) Op.i64x2_extend_high_i32x4_u else Op.i64x2_extend_low_i32x4_u,
         .i32x4 => if (high) Op.i64x2_extend_high_i32x4_s else Op.i64x2_extend_low_i32x4_s,
-        .u64x2, .i64x2 => unreachable, // no caller widens 64-bit lanes: Builtin.roc defines no widening method on U64x2 or I64x2
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // widen is defined only on 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -15821,7 +18084,7 @@ fn wasmSimdExtMulOpcode(src: layout.Vector, high: bool) u32 {
         .i16x8 => if (high) Op.i32x4_extmul_high_i16x8_s else Op.i32x4_extmul_low_i16x8_s,
         .u32x4 => if (high) Op.i64x2_extmul_high_i32x4_u else Op.i64x2_extmul_low_i32x4_u,
         .i32x4 => if (high) Op.i64x2_extmul_high_i32x4_s else Op.i64x2_extmul_low_i32x4_s,
-        .u64x2, .i64x2 => unreachable, // Builtin.roc defines times_wide_lo/hi and times_high only on 8-, 16-, and 32-bit lane vectors
+        .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // widening multiply is defined only on 8-, 16-, and 32-bit integer lane vectors
     };
 }
 
@@ -15831,7 +18094,7 @@ fn wasmSimdPairwiseOpcode(src: layout.Vector) u32 {
         .i8x16 => Op.i16x8_extadd_pairwise_i8x16_s,
         .u16x8 => Op.i32x4_extadd_pairwise_i16x8_u,
         .i16x8 => Op.i32x4_extadd_pairwise_i16x8_s,
-        .u32x4, .i32x4, .u64x2, .i64x2 => unreachable, // callers pass only 8- and 16-bit lane vectors, the only ones Builtin.roc gives pairwise_plus_to_*
+        .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // pairwise widening add is defined only on 8- and 16-bit integer lane vectors
     };
 }
 
@@ -15862,7 +18125,7 @@ fn emitSimdLaneAddress(self: *Self, vector_arg: ProcLocalId, index_arg: ProcLoca
 fn emitSimdGetLane(self: *Self, args: anytype, kind: layout.Vector, ret_layout: layout.Idx) Allocator.Error!void {
     _ = try self.emitSimdLaneAddress(GuardedList.at(args, 0), GuardedList.at(args, 1), kind);
     const lane_bytes = wasmSimdLaneBytes(kind);
-    const vt: ValType = if (lane_bytes == 8) .i64 else .i32;
+    const vt = simdV1ValType(kind);
     try self.emitLoadOpSized(vt, lane_bytes, 0);
     try self.emitCanonicalizeScalarForLayout(ret_layout);
 }
@@ -15870,7 +18133,7 @@ fn emitSimdGetLane(self: *Self, args: anytype, kind: layout.Vector, ret_layout: 
 fn emitSimdWithLane(self: *Self, args: anytype, kind: layout.Vector) Allocator.Error!void {
     const scratch = try self.emitSimdLaneAddress(GuardedList.at(args, 0), GuardedList.at(args, 1), kind);
     const lane_bytes = wasmSimdLaneBytes(kind);
-    const vt: ValType = if (lane_bytes == 8) .i64 else .i32;
+    const vt = simdV1ValType(kind);
     try self.emitProcLocal(GuardedList.at(args, 2));
     try self.emitConversion(try self.procLocalValType(GuardedList.at(args, 2)), vt);
     try self.emitStoreOpSized(vt, lane_bytes, 0);
@@ -15967,18 +18230,30 @@ const SimdV1LaneOp = enum {
     shl,
     shr,
     shr_zf,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    fneg,
+    fabs,
+    fsqrt,
 
     fn operandCount(op: SimdV1LaneOp) u2 {
         return switch (op) {
             .splat => 0,
-            .neg, .abs, .bitwise_not, .shl, .shr, .shr_zf => 1,
-            .add, .sub, .mul, .add_sat, .sub_sat, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .eq, .gt, .gte => 2,
+            .neg, .abs, .bitwise_not, .shl, .shr, .shr_zf, .fneg, .fabs, .fsqrt => 1,
+            .add, .sub, .mul, .add_sat, .sub_sat, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv => 2,
         };
     }
 };
 
 fn simdV1ValType(kind: layout.Vector) ValType {
-    return if (wasmSimdLaneBytes(kind) == 8) .i64 else .i32;
+    return switch (kind) {
+        .f32x4 => .f32,
+        .f64x2 => .f64,
+        .u64x2, .i64x2 => .i64,
+        .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4 => .i32,
+    };
 }
 
 /// Push lane `lane` of the vector at `ptr`, extended to its value type by its
@@ -16039,7 +18314,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
             break :scalar try self.emitSetNewLocal(vt);
         },
         // Every other operation reads no scalar operand.
-        .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte => undefined,
+        .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => undefined,
     };
     const ta, const tb = try self.allocAnonymousLocals(vt, 2);
     const result = try self.allocSimdV1Result();
@@ -16070,7 +18345,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .bitwise_and => if (wide) Op.i64_and else Op.i32_and,
                     .bitwise_or => if (wide) Op.i64_or else Op.i32_or,
                     .bitwise_xor => if (wide) Op.i64_xor else Op.i32_xor,
-                    .splat, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_not, .eq, .gt, .gte, .shl, .shr, .shr_zf => unreachable, // the enclosing prong matches only add, sub, mul, and the bitwise binary ops
+                    .splat, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_not, .eq, .gt, .gte, .shl, .shr, .shr_zf, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only add, sub, mul, and the bitwise binary ops
                 }) catch return error.OutOfMemory;
             },
             // Lanes of eight and sixteen bits only, so the exact sum fits.
@@ -16145,7 +18420,7 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .eq => if (wide) Op.i64_eq else Op.i32_eq,
                     .gt => gt,
                     .gte => ge,
-                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .shl, .shr, .shr_zf => unreachable, // the enclosing prong matches only eq, gt, and gte
+                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .shl, .shr, .shr_zf, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only eq, gt, and gte
                 }) catch return error.OutOfMemory;
                 if (wide) self.currentCode().append(self.allocator, Op.i64_extend_i32_u) catch return error.OutOfMemory;
                 self.currentCode().append(self.allocator, sub) catch return error.OutOfMemory;
@@ -16156,8 +18431,36 @@ fn emitSimdV1LaneOp(self: *Self, args: anytype, kind: layout.Vector, op: SimdV1L
                     .shl => if (wide) Op.i64_shl else Op.i32_shl,
                     .shr => if (wide) (if (signed) Op.i64_shr_s else Op.i64_shr_u) else (if (signed) Op.i32_shr_s else Op.i32_shr_u),
                     .shr_zf => if (wide) Op.i64_shr_u else Op.i32_shr_u,
-                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte => unreachable, // the enclosing prong matches only shl, shr, and shr_zf
+                    .splat, .add, .sub, .mul, .add_sat, .sub_sat, .neg, .abs, .min, .max, .abs_diff, .avg_rounded, .mul_high, .mul_q15_sat, .bitwise_and, .bitwise_or, .bitwise_xor, .bitwise_not, .eq, .gt, .gte, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt => unreachable, // the enclosing prong matches only shl, shr, and shr_zf
                 }) catch return error.OutOfMemory;
+            },
+            .fadd, .fsub, .fmul, .fdiv => {
+                try self.emitLocalGets(.{ ta, tb });
+                const is_f64 = vt == .f64;
+                const float_op: u8 = if (op == .fadd)
+                    (if (is_f64) Op.f64_add else Op.f32_add)
+                else if (op == .fsub)
+                    (if (is_f64) Op.f64_sub else Op.f32_sub)
+                else if (op == .fmul)
+                    (if (is_f64) Op.f64_mul else Op.f32_mul)
+                else if (op == .fdiv)
+                    (if (is_f64) Op.f64_div else Op.f32_div)
+                else
+                    unreachable; // enclosing prong matches only fadd/fsub/fmul/fdiv
+                self.currentCode().append(self.allocator, float_op) catch return error.OutOfMemory;
+            },
+            .fneg, .fabs, .fsqrt => {
+                try self.emitLocalGet(ta);
+                const is_f64 = vt == .f64;
+                const float_op: u8 = if (op == .fneg)
+                    (if (is_f64) Op.f64_neg else Op.f32_neg)
+                else if (op == .fabs)
+                    (if (is_f64) Op.f64_abs else Op.f32_abs)
+                else if (op == .fsqrt)
+                    (if (is_f64) Op.f64_sqrt else Op.f32_sqrt)
+                else
+                    unreachable; // enclosing prong matches only fneg/fabs/fsqrt
+                self.currentCode().append(self.allocator, float_op) catch return error.OutOfMemory;
             },
         }
         try self.emitStoreOpSized(vt, width, @intCast(lane * width));
@@ -16492,6 +18795,7 @@ fn emitSimdLowLevelV1(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype,
     switch (op) {
         .simd_load_16_unchecked => try self.emitSimdLoad16(args),
         .simd_store_16_unchecked => try self.emitSimdStore16(args, ll.unique_args),
+        .simd_store_16_in_place_unchecked => try self.emitSimdStore16InPlace(args),
         .simd_append_16 => try self.emitSimdAppend16(args, ll.unique_args),
         .simd_splat => try self.emitSimdV1LaneOp(args, ret_kind, .splat),
         .simd_get_lane_unchecked => try self.emitSimdV1GetLane(args, arg_kind, ll.ret_layout),
@@ -16542,6 +18846,13 @@ fn emitSimdLowLevelV1(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype,
         .simd_narrow_sat => try self.emitSimdV1NarrowSat(args, arg_kind, ret_kind),
         .simd_sum_lanes, .simd_sum_lanes_wrap => try self.emitSimdV1Sum(args, arg_kind),
         .simd_clmul_lo, .simd_clmul_hi => try self.emitSimdClmul(args, op == .simd_clmul_hi),
+        .simd_fadd => try self.emitSimdV1LaneOp(args, arg_kind, .fadd),
+        .simd_fsub => try self.emitSimdV1LaneOp(args, arg_kind, .fsub),
+        .simd_fmul => try self.emitSimdV1LaneOp(args, arg_kind, .fmul),
+        .simd_fdiv => try self.emitSimdV1LaneOp(args, arg_kind, .fdiv),
+        .simd_fneg => try self.emitSimdV1LaneOp(args, arg_kind, .fneg),
+        .simd_fabs => try self.emitSimdV1LaneOp(args, arg_kind, .fabs),
+        .simd_fsqrt => try self.emitSimdV1LaneOp(args, arg_kind, .fsqrt),
     }
 }
 
@@ -16688,6 +18999,7 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
     switch (op) {
         .simd_load_16_unchecked => try self.emitSimdLoad16(args),
         .simd_store_16_unchecked => try self.emitSimdStore16(args, ll.unique_args),
+        .simd_store_16_in_place_unchecked => try self.emitSimdStore16InPlace(args),
         .simd_append_16 => try self.emitSimdAppend16(args, ll.unique_args),
         .simd_splat => {
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -16712,7 +19024,7 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
                 .i16x8 => if (op == .simd_neg_wrap) Op.i16x8_neg else Op.i16x8_abs,
                 .i32x4 => if (op == .simd_neg_wrap) Op.i32x4_neg else Op.i32x4_abs,
                 .i64x2 => if (op == .simd_neg_wrap) Op.i64x2_neg else Op.i64x2_abs,
-                .u8x16, .u16x8, .u32x4, .u64x2 => unreachable, // Builtin.roc defines negate_wrap and abs_wrap only on signed lane vectors
+                .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines negate_wrap and abs_wrap only on signed integer lane vectors
             });
         },
         .simd_min, .simd_max => {
@@ -16730,7 +19042,7 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
                 .u16x8, .i16x8 => Op.i16x8_mul,
                 .u32x4, .i32x4 => Op.i32x4_mul,
                 .u64x2, .i64x2 => Op.i64x2_mul,
-                .u8x16, .i8x16 => unreachable, // Builtin.roc defines times_wrap on no 8-bit lane vector
+                .u8x16, .i8x16, .f32x4, .f64x2 => unreachable, // times_wrap is defined only on 16-, 32-, and 64-bit integer lane vectors
             });
         },
         .simd_mul_high => try self.emitSimdMulHigh(args, arg_kind),
@@ -16775,13 +19087,22 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
             try self.emitSimdBinaryArgs(args);
             try self.emitSimdOp(wasmSimdCompareOpcode(arg_kind, .eq_lanes));
         },
-        .simd_gt_lanes => {
-            try self.emitSimdBinaryArgs(args);
-            try self.emitSimdOp(wasmSimdCompareOpcode(arg_kind, .gt_lanes));
-        },
-        .simd_gte_lanes => {
-            try self.emitSimdBinaryArgs(args);
-            try self.emitSimdOp(wasmSimdCompareOpcode(arg_kind, .gte_lanes));
+        .simd_gt_lanes, .simd_gte_lanes => {
+            if (arg_kind == .u64x2) {
+                // WebAssembly SIMD128 has signed `i64x2.gt_s`/`i64x2.ge_s` but no unsigned
+                // 64-bit compare; flipping both lanes' sign bits maps unsigned order onto signed.
+                const sign_mask = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80 };
+                try self.emitProcLocal(GuardedList.at(args, 0));
+                try self.emitV128Const(sign_mask);
+                try self.emitSimdOp(Op.v128_xor);
+                try self.emitProcLocal(GuardedList.at(args, 1));
+                try self.emitV128Const(sign_mask);
+                try self.emitSimdOp(Op.v128_xor);
+                try self.emitSimdOp(if (op == .simd_gt_lanes) Op.i64x2_gt_s else Op.i64x2_ge_s);
+            } else {
+                try self.emitSimdBinaryArgs(args);
+                try self.emitSimdOp(wasmSimdCompareOpcode(arg_kind, if (op == .simd_gt_lanes) .gt_lanes else .gte_lanes));
+            }
         },
         .simd_bitmask => {
             try self.emitProcLocal(GuardedList.at(args, 0));
@@ -16822,6 +19143,34 @@ fn emitSimdLowLevel(self: *Self, op: SimdLowLevel, ll: anytype, args: anytype) A
         .simd_narrow_sat => try self.emitSimdNarrowSat(args, arg_kind, ret_kind),
         .simd_sum_lanes, .simd_sum_lanes_wrap => try self.emitSimdSum(args, arg_kind),
         .simd_clmul_lo, .simd_clmul_hi => try self.emitSimdClmul(args, op == .simd_clmul_hi),
+        .simd_fadd, .simd_fsub, .simd_fmul, .simd_fdiv => {
+            try self.emitSimdBinaryArgs(args);
+            const is_f64 = arg_kind == .f64x2;
+            const simd_op: u32 = if (op == .simd_fadd)
+                (if (is_f64) Op.f64x2_add else Op.f32x4_add)
+            else if (op == .simd_fsub)
+                (if (is_f64) Op.f64x2_sub else Op.f32x4_sub)
+            else if (op == .simd_fmul)
+                (if (is_f64) Op.f64x2_mul else Op.f32x4_mul)
+            else if (op == .simd_fdiv)
+                (if (is_f64) Op.f64x2_div else Op.f32x4_div)
+            else
+                unreachable; // enclosing prong matches only simd_fadd/fsub/fmul/fdiv
+            try self.emitSimdOp(simd_op);
+        },
+        .simd_fneg, .simd_fabs, .simd_fsqrt => {
+            try self.emitProcLocal(GuardedList.at(args, 0));
+            const is_f64 = arg_kind == .f64x2;
+            const simd_op: u32 = if (op == .simd_fneg)
+                (if (is_f64) Op.f64x2_neg else Op.f32x4_neg)
+            else if (op == .simd_fabs)
+                (if (is_f64) Op.f64x2_abs else Op.f32x4_abs)
+            else if (op == .simd_fsqrt)
+                (if (is_f64) Op.f64x2_sqrt else Op.f32x4_sqrt)
+            else
+                unreachable; // enclosing prong matches only simd_fneg/fabs/fsqrt
+            try self.emitSimdOp(simd_op);
+        },
     }
 }
 
@@ -16861,6 +19210,35 @@ fn emitSimdStore16(self: *Self, args: anytype, unique_args: u64) Allocator.Error
     try self.emitI32Const(updateModeImmForArg(unique_args, 1));
     try self.emitBuiltinCall(.simd_store_16);
     try self.emitFpOffset(result_offset);
+}
+
+fn emitSimdStore16InPlace(self: *Self, args: anytype) Allocator.Error!void {
+    const list_local = GuardedList.at(args, 1);
+    const list_ptr = try self.emitProcLocalToNewLocal(list_local, .i32);
+    try self.emitLoadAt(list_ptr, .i32, list_bytes_offset);
+    try self.emitProcLocal(GuardedList.at(args, 2));
+    try self.emitConversion(try self.procLocalValType(GuardedList.at(args, 2)), .i32);
+    const abi = self.getLayoutStore().builtinListAbi(self.procLocalLayoutIdx(list_local));
+    std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4 or abi.elem_size == 8);
+    if (abi.elem_size > 1) {
+        try self.emitI32Const(@intCast(abi.elem_size));
+        self.currentCode().append(self.allocator, Op.i32_mul) catch return error.OutOfMemory;
+    }
+    self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+    if (self.cpu_level == .v1) {
+        const dest = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+        try self.emitLocalSet(dest);
+        const source = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+        try self.emitMemCopy(dest, 0, source, 16);
+    } else {
+        try self.emitProcLocal(GuardedList.at(args, 0));
+        try self.emitV128Store(0, 0);
+    }
+    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+    try self.emitFpOffset(result_offset);
+    const result_ptr = try self.emitSetNewLocal(.i32);
+    try self.emitMemCopy(result_ptr, 0, list_ptr, roc_list_size);
+    try self.emitLocalGet(result_ptr);
 }
 
 fn emitSimdAppend16(self: *Self, args: anytype, unique_args: u64) Allocator.Error!void {
@@ -16975,7 +19353,7 @@ fn emitSimdRoundedShift(self: *Self, args: anytype, kind: layout.Vector) Allocat
     const widened_kind: layout.Vector = switch (kind) {
         .i16x8 => .i32x4,
         .i32x4 => .i64x2,
-        .u8x16, .i8x16, .u16x8, .u32x4, .u64x2, .i64x2 => unreachable, // Builtin.roc defines shift_right_rounded_by only on I16x8 and I32x4
+        .u8x16, .i8x16, .u16x8, .u32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines shift_right_rounded_by only on I16x8 and I32x4
     };
     var halves: [2]u32 = undefined;
     for ([_]bool{ false, true }, 0..) |high, i| {
@@ -17015,7 +19393,7 @@ fn emitSimdNarrowSat(self: *Self, args: anytype, src: layout.Vector, dst: layout
         const max_lane: u32 = switch (src) {
             .u16x8 => 255,
             .u32x4 => 65535,
-            .u8x16, .i8x16, .i16x8, .i32x4, .u64x2, .i64x2 => unreachable, // the unsigned narrow_sat sources Builtin.roc defines are U16x8 and U32x4
+            .u8x16, .i8x16, .i16x8, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // the unsigned narrow_sat sources Builtin.roc defines are U16x8 and U32x4
         };
         const b = try self.emitSetNewLocal(.v128);
         const a = try self.emitSetNewLocal(.v128);
@@ -17031,7 +19409,7 @@ fn emitSimdNarrowSat(self: *Self, args: anytype, src: layout.Vector, dst: layout
     try self.emitSimdOp(switch (src) {
         .u16x8, .i16x8 => if (dst.isSigned()) Op.i8x16_narrow_i16x8_s else Op.i8x16_narrow_i16x8_u,
         .u32x4, .i32x4 => if (dst.isSigned()) Op.i16x8_narrow_i32x4_s else Op.i16x8_narrow_i32x4_u,
-        .u8x16, .i8x16, .u64x2, .i64x2 => unreachable, // Builtin.roc defines narrow_*_saturated only on 16- and 32-bit lane vectors
+        .u8x16, .i8x16, .u64x2, .i64x2, .f32x4, .f64x2 => unreachable, // Builtin.roc defines narrow_*_saturated only on 16- and 32-bit integer lane vectors
     });
 }
 
@@ -17045,6 +19423,7 @@ fn emitSimdSum(self: *Self, args: anytype, kind: layout.Vector) Allocator.Error!
         },
         .u16x8, .i16x8 => try self.emitSimdOp(wasmSimdPairwiseOpcode(kind)),
         .u32x4, .i32x4, .u64x2, .i64x2 => {},
+        .f32x4, .f64x2 => unreachable, // sum_lanes is defined only for integer SIMD kinds
     }
 
     // Save the reduced lanes before computing their spill address. WebAssembly
@@ -17620,14 +19999,157 @@ fn generateStrMatchSet(self: *Self, str_match_set: anytype) Allocator.Error!u32 
     return matched_arm;
 }
 
+/// Emit `bytes_local + idx_i32_local * elem_size` as an `i32` address on the stack.
+fn emitListElemAddrI32(self: *Self, bytes_local: u32, idx_i32_local: u32, elem_size: u32) Allocator.Error!void {
+    try self.emitLocalGet(bytes_local);
+    try self.emitLocalGet(idx_i32_local);
+    if (elem_size > 1) {
+        if (std.math.isPowerOfTwo(elem_size)) {
+            try self.emitI32Const(@intCast(@ctz(elem_size)));
+            self.currentCode().append(self.allocator, Op.i32_shl) catch return error.OutOfMemory;
+        } else {
+            try self.emitI32Const(@intCast(elem_size));
+            self.currentCode().append(self.allocator, Op.i32_mul) catch return error.OutOfMemory;
+        }
+    }
+    self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+}
+
+/// Store a proc local element directly into `dst_addr_local` without an intermediate stack copy.
+fn emitStoreListElemAtAddr(
+    self: *Self,
+    dst_addr_local: u32,
+    elem_local: ProcLocalId,
+    elem_layout_idx: layout.Idx,
+    elem_size: u32,
+) Allocator.Error!void {
+    if (try self.isCompositeLayout(elem_layout_idx)) {
+        const src_local = try self.emitProcLocalToNewLocal(elem_local, .i32);
+        try self.emitMemCopy(dst_addr_local, 0, src_local, elem_size);
+    } else {
+        const elem_vt = try self.resolveValType(elem_layout_idx);
+        try self.emitLocalGet(dst_addr_local);
+        try self.emitProcLocal(elem_local);
+        try self.emitConversion(try self.procLocalValType(elem_local), elem_vt);
+        try self.emitStoreOpSized(elem_vt, elem_size, 0);
+    }
+}
+
+/// Push `i32` (`1` iff `fields` is a uniquely-owned non-seamless allocated list:
+/// `bytes != 0 && (cap & 1) == 0 && cap != 0 && *(bytes - 4) == 1`).
+fn emitListRuntimeUniqueNonEmpty(self: *Self, fields: RocListFields) Allocator.Error!void {
+    try self.emitLocalGet(fields.bytes);
+    try self.emitI32Const(0);
+    self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+    try self.emitLocalGet(fields.cap);
+    try self.emitI32Const(seamless_slice_tag);
+    try self.emitOps(.{ Op.i32_and, Op.i32_eqz, Op.i32_and });
+    try self.emitLocalGet(fields.cap);
+    try self.emitI32Const(0);
+    try self.emitOps(.{ Op.i32_ne, Op.i32_and });
+    self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+    self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+    try self.emitLocalGet(fields.bytes);
+    try self.emitI32Const(-refcount_offset);
+    self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+    try self.emitLoadOp(.i32, 0);
+    try self.emitI32Const(1);
+    self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+    self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+    try self.emitI32Const(0);
+    self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+}
+
+/// Swap `byte_count` bytes (`1 <= byte_count <= 64`) between `p1` and `p2` in place.
+fn emitInlineByteSwap(self: *Self, p1: u32, p2: u32, byte_count: u32) Allocator.Error!void {
+    var off: u32 = 0;
+    while (off + 8 <= byte_count) : (off += 8) {
+        const tmp1, const tmp2 = try self.allocAnonymousLocals(.i64, 2);
+        try self.emitLoadAt(p1, .i64, off);
+        try self.emitLocalSet(tmp1);
+        try self.emitLoadAt(p2, .i64, off);
+        try self.emitLocalSet(tmp2);
+        try self.emitLocalGets(.{ p1, tmp2 });
+        try self.emitStoreOp(.i64, off);
+        try self.emitLocalGets(.{ p2, tmp1 });
+        try self.emitStoreOp(.i64, off);
+    }
+    while (off + 4 <= byte_count) : (off += 4) {
+        const tmp1, const tmp2 = try self.allocAnonymousLocals(.i32, 2);
+        try self.emitLoadAt(p1, .i32, off);
+        try self.emitLocalSet(tmp1);
+        try self.emitLoadAt(p2, .i32, off);
+        try self.emitLocalSet(tmp2);
+        try self.emitLocalGets(.{ p1, tmp2 });
+        try self.emitStoreOp(.i32, off);
+        try self.emitLocalGets(.{ p2, tmp1 });
+        try self.emitStoreOp(.i32, off);
+    }
+    while (off + 2 <= byte_count) : (off += 2) {
+        const tmp1, const tmp2 = try self.allocAnonymousLocals(.i32, 2);
+        try self.emitLocalGet(p1);
+        try self.emitLoadOpSized(.i32, 2, off);
+        try self.emitLocalSet(tmp1);
+        try self.emitLocalGet(p2);
+        try self.emitLoadOpSized(.i32, 2, off);
+        try self.emitLocalSet(tmp2);
+        try self.emitLocalGets(.{ p1, tmp2 });
+        try self.emitStoreOpSized(.i32, 2, off);
+        try self.emitLocalGets(.{ p2, tmp1 });
+        try self.emitStoreOpSized(.i32, 2, off);
+    }
+    if (off < byte_count) {
+        const tmp1, const tmp2 = try self.allocAnonymousLocals(.i32, 2);
+        try self.emitLocalGet(p1);
+        try self.emitLoadOpSized(.i32, 1, off);
+        try self.emitLocalSet(tmp1);
+        try self.emitLocalGet(p2);
+        try self.emitLoadOpSized(.i32, 1, off);
+        try self.emitLocalSet(tmp2);
+        try self.emitLocalGets(.{ p1, tmp2 });
+        try self.emitStoreOpSized(.i32, 1, off);
+        try self.emitLocalGets(.{ p2, tmp1 });
+        try self.emitStoreOpSized(.i32, 1, off);
+    }
+}
+
 /// Generate LowLevel list_append: create new list with one element appended.
-fn generateLLListAppend(self: *Self, args: anytype, ret_layout: layout.Idx) Allocator.Error!void {
+fn generateLLListAppend(self: *Self, args: anytype, ret_layout: layout.Idx, target: ProcLocalId) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListAppend.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
     const elem_align = list_abi.elem_align;
     const elem_layout_idx = list_abi.elem_layout_idx orelse ret_layout;
 
     const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
+
+    // Z3 #266: Inline `list_append_unsafe` (unique allocation with spare slot guaranteed).
+    // Write the updated RocList header directly into `target`'s positive frame slot so
+    // `WasmSroa` promotes all 3 words without bouncing through shared negative scratch `[fp - 12]`.
+    if (self.optimize_wasm and elem_size > 0) {
+        const fields = try self.loadRocListFields(list_ptr);
+        try self.emitListElemAddrI32(fields.bytes, fields.len, elem_size);
+        const elem_dst = try self.emitSetNewLocal(.i32);
+        try self.emitStoreListElemAtAddr(elem_dst, GuardedList.at(args, 1), elem_layout_idx, elem_size);
+
+        const result_ptr = if (self.backing_offsets.contains(target))
+            try self.backingAddress(target)
+        else blk: {
+            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+            break :blk try self.emitFpOffsetToNewLocal(result_offset);
+        };
+        try self.emitLocalGets(.{ result_ptr, fields.bytes });
+        try self.emitStoreOp(.i32, list_bytes_offset);
+        try self.emitLocalGet(result_ptr);
+        try self.emitLocalGet(fields.len);
+        try self.emitI32Const(1);
+        self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+        try self.emitStoreOp(.i32, list_len_offset);
+        try self.emitLocalGets(.{ result_ptr, fields.cap });
+        try self.emitStoreOp(.i32, list_capacity_offset);
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
+
     try self.emitLocalGet(list_ptr);
     self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
     try self.emitVoidIf();
@@ -17819,9 +20341,24 @@ fn generateLLListAppendRangeWithinUnsafe(self: *Self, args: anytype, ret_layout:
 
 /// Generate LowLevel list_slack_unique: uniquely-owned spare capacity.
 fn generateLLListSlackUnique(self: *Self, args: anytype) Allocator.Error!void {
-    self.requireBuiltinCalls("list_slack_unique");
     const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
     const fields = try self.loadRocListFields(list_ptr);
+    if (self.optimize_wasm) {
+        // Z3 #265: `bytes != 0 && (cap & 1) == 0 && cap != 0 && *(bytes - 4) == 1 ? (cap >> 1) - len : 0`.
+        try self.emitListRuntimeUniqueNonEmpty(fields);
+        self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, @backingInt(BlockType.i64)) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.cap);
+        try self.emitI32Const(capacity_shift);
+        self.currentCode().append(self.allocator, Op.i32_shr_u) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.len);
+        try self.emitOps(.{ Op.i32_sub, Op.i64_extend_i32_u });
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        try self.emitI64Const(0);
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        return;
+    }
+    self.requireBuiltinCalls("list_slack_unique");
     try self.emitRocListFields(fields);
     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_slack_unique)));
 }
@@ -17834,9 +20371,37 @@ fn generateLLListOwnedUnique(self: *Self, args: anytype, unique_args: u64) Alloc
         try self.emitI64Const(1);
         return;
     }
-    self.requireBuiltinCalls("list_owned_unique");
     const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
     const fields = try self.loadRocListFields(list_ptr);
+    if (self.optimize_wasm) {
+        // Z3 #264: `bytes != 0 && (cap & 1) == 0 && (cap == 0 || *(bytes - 4) == 1)`.
+        try self.emitLocalGet(fields.bytes);
+        try self.emitI32Const(0);
+        self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.cap);
+        try self.emitI32Const(seamless_slice_tag);
+        try self.emitOps(.{ Op.i32_and, Op.i32_eqz, Op.i32_and });
+        self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, @backingInt(BlockType.i64)) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.cap);
+        self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, @backingInt(BlockType.i64)) catch return error.OutOfMemory;
+        try self.emitI64Const(1);
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.bytes);
+        try self.emitI32Const(-refcount_offset);
+        self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+        try self.emitLoadOp(.i32, 0);
+        try self.emitI32Const(1);
+        try self.emitOps(.{ Op.i32_eq, Op.i64_extend_i32_u });
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        try self.emitI64Const(0);
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        return;
+    }
+    self.requireBuiltinCalls("list_owned_unique");
     try self.emitRocListFields(fields);
     try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_owned_unique)));
 }
@@ -17849,9 +20414,81 @@ fn generateLLListAppendLeBytes(self: *Self, args: anytype, in_place: bool) Alloc
     const count_local = try self.materializeListIndex(GuardedList.at(args, 2));
 
     const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+    const fields = try self.loadRocListFields(list_ptr);
+
+    if (self.optimize_wasm) {
+        // Inline 8-byte unaligned write fast path when `count != 0`, non-seamless,
+        // `cap >= len + 8` (no u32 wrap), and unique (`in_place` or `*(bytes - 4) == 1`).
+        const result_ptr = try self.emitFpOffsetToNewLocal(result_offset);
+        const cap_elems = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.cap);
+        try self.emitI32Const(capacity_shift);
+        self.currentCode().append(self.allocator, Op.i32_shr_u) catch return error.OutOfMemory;
+        try self.emitLocalSet(cap_elems);
+
+        // Fast check: bytes != 0 && (cap & 1) == 0 && cap_elems >= 8 && len <= cap_elems - 8
+        try self.emitLocalGet(fields.bytes);
+        try self.emitI32Const(0);
+        self.currentCode().append(self.allocator, Op.i32_ne) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.cap);
+        try self.emitI32Const(seamless_slice_tag);
+        try self.emitOps(.{ Op.i32_and, Op.i32_eqz, Op.i32_and });
+        try self.emitLocalGet(cap_elems);
+        try self.emitI32Const(8);
+        try self.emitOps(.{ Op.i32_ge_u, Op.i32_and });
+        try self.emitLocalGet(fields.len);
+        try self.emitLocalGet(cap_elems);
+        try self.emitI32Const(8);
+        try self.emitOps(.{ Op.i32_sub, Op.i32_le_u, Op.i32_and });
+
+        if (!in_place) {
+            self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+            try self.emitLocalGet(fields.bytes);
+            try self.emitI32Const(-refcount_offset);
+            self.currentCode().append(self.allocator, Op.i32_sub) catch return error.OutOfMemory;
+            try self.emitLoadOp(.i32, 0);
+            try self.emitI32Const(1);
+            self.currentCode().append(self.allocator, Op.i32_eq) catch return error.OutOfMemory;
+            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+            try self.emitI32Const(0);
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        }
+
+        try self.emitVoidIf();
+        {
+            // Write 8 little-endian bytes at `bytes + len` (align=1), bump `len += count`.
+            try self.emitLocalGets(.{ fields.bytes, fields.len });
+            self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
+            try self.emitLocalGet(value_local);
+            try self.emitOps(.{ Op.i64_store, 0, 0 });
+
+            try self.emitLocalGets(.{ result_ptr, fields.bytes });
+            try self.emitStoreOp(.i32, list_bytes_offset);
+            try self.emitLocalGet(result_ptr);
+            try self.emitLocalGet(fields.len);
+            try self.emitLocalGet(count_local);
+            try self.emitOps(.{ Op.i32_wrap_i64, Op.i32_add });
+            try self.emitStoreOp(.i32, list_len_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.cap });
+            try self.emitStoreOp(.i32, list_capacity_offset);
+        }
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        {
+            self.requireBuiltinCalls("list_append_le_bytes");
+            try self.emitLocalGet(result_ptr);
+            try self.emitRocListFields(fields);
+            try self.emitLocalGets(.{ value_local, count_local });
+            try self.emitI32Const(1);
+            try self.emitI32Const(@intFromBool(in_place));
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_append_le_bytes)));
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
 
     self.requireBuiltinCalls("list_append_le_bytes");
-    const fields = try self.loadRocListFields(list_ptr);
     try self.emitFpOffset(result_offset);
     try self.emitRocListFields(fields);
     try self.emitLocalGets(.{ value_local, count_local });
@@ -17895,7 +20532,7 @@ fn generateLLListAppendSublist(self: *Self, args: anytype, ret_layout: layout.Id
 }
 
 /// Generate LowLevel list_concat: concatenate two lists.
-fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64) Allocator.Error!void {
+fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListConcat.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
     const elem_align = list_abi.elem_align;
@@ -17925,15 +20562,31 @@ fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, uniq
     self.requireBuiltinCalls("list_concat");
     const a_fields = try self.loadRocListFields(a_ptr);
     const b_fields = try self.loadRocListFields(b_ptr);
-    const rc = try self.listElementCallbacks(list_abi);
-    try self.emitFpOffset(result_offset);
-    try self.emitRocListFields(a_fields);
-    try self.emitRocListFields(b_fields);
-    try self.emitI32Const(@intCast(elem_align));
-    try self.emitI32Const(@intCast(elem_size));
-    try self.emitListElementCallbackArgs(rc);
-    try self.emitI64Const(@intCast(unique_args & 0b11));
-    try self.emitBuiltinCall(.list_concat);
+    switch (alloc_storage) {
+        .heap => {
+            const rc = try self.listElementCallbacks(list_abi);
+            try self.emitFpOffset(result_offset);
+            try self.emitRocListFields(a_fields);
+            try self.emitRocListFields(b_fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitListElementCallbackArgs(rc);
+            try self.emitI64Const(@intCast(unique_args & 0b11));
+            try self.emitBuiltinCall(.list_concat);
+        },
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_concat without active arena", .{});
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocListFields(a_fields);
+            try self.emitRocListFields(b_fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitI64Const(@intCast(unique_args & 0b11));
+            try self.emitBuiltinCall(.scoped_arena_list_concat);
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_concat
+    }
     try self.emitFpOffset(result_offset);
 }
 
@@ -18039,7 +20692,7 @@ fn buildRocListWithCap(self: *Self, data_local: u32, len_local: u32, cap_local: 
 }
 
 /// Generate list_with_capacity: create empty list with given capacity
-fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx) Allocator.Error!void {
+fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx, alloc_storage: LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListWithCapacity.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
 
@@ -18053,6 +20706,24 @@ fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx
         const count_local = try self.emitSetNewLocal(.i32);
         try self.emitZstListWithCapacity(zero_len, count_local);
         return;
+    }
+
+    switch (alloc_storage) {
+        .heap => {},
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_with_capacity without active arena", .{});
+            const cap64 = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
+            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitLocalGet(cap64);
+            try self.emitI32Const(@intCast(list_abi.elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitBuiltinCall(.scoped_arena_list_with_capacity);
+            try self.emitFpOffset(result_offset);
+            return;
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_with_capacity
     }
 
     const elem_align = list_abi.elem_align;
@@ -18138,25 +20809,79 @@ fn listReplaceElemRc(self: *Self, list_abi: BuiltinListAbi, comptime builtin_nam
 
 /// Generate list_set: replace the element at `index` and release the displaced
 /// element through the list's explicit RC callback.
-fn generateLLListSet(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64) Allocator.Error!void {
+fn generateLLListSet(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64, target: ProcLocalId) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListSet.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
     const elem_align = list_abi.elem_align;
 
     const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
-    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
-
     // ZST elements: the element write is a no-op, so list_set returns the input
     // list unchanged. (listReplace would dereference a null element pointer.)
     if (elem_size == 0) {
-        const result_ptr = try self.emitFpOffsetToNewLocal(result_offset);
+        const result_ptr = try self.allocResultPtrForTarget(target, roc_list_size, wasm_word_size);
         try self.emitMemCopy(result_ptr, 0, list_ptr, roc_list_size);
-        try self.emitFpOffset(result_offset);
+        try self.emitLocalGet(result_ptr);
         return;
     }
 
     const elem_layout_idx = list_abi.elem_layout_idx orelse unreachable; // builtinListAbi reports elem_size 0 whenever elem_layout_idx is null, and elem_size 0 returned above
+
+    // Z3 #267: Inline non-RC `list_set` / `list_set_in_place_unsafe` fast path.
+    if (self.optimize_wasm and !list_abi.elements_refcounted) {
+        const is_in_place = (unique_args & 1) != 0;
+        if (is_in_place) {
+            const bytes_local = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
+            try self.emitLoadAt(list_ptr, .i32, list_bytes_offset);
+            try self.emitLocalSet(bytes_local);
+            const idx_local = try self.materializeListIndex(GuardedList.at(args, 1));
+            try self.emitLocalGet(idx_local);
+            self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+            const idx32 = try self.emitSetNewLocal(.i32);
+            try self.emitListElemAddrI32(bytes_local, idx32, elem_size);
+            const elem_dst = try self.emitSetNewLocal(.i32);
+            try self.emitStoreListElemAtAddr(elem_dst, GuardedList.at(args, 2), elem_layout_idx, elem_size);
+            try self.emitLocalGet(list_ptr);
+            return;
+        }
+        const index_local = try self.materializeListIndex(GuardedList.at(args, 1));
+        const fields = try self.loadRocListFields(list_ptr);
+        const result_ptr = try self.allocResultPtrForTarget(target, roc_list_size, wasm_word_size);
+        try self.emitListRuntimeUniqueNonEmpty(fields);
+        try self.emitVoidIf();
+        {
+            try self.emitLocalGet(index_local);
+            self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+            const idx32 = try self.emitSetNewLocal(.i32);
+            try self.emitListElemAddrI32(fields.bytes, idx32, elem_size);
+            const elem_dst = try self.emitSetNewLocal(.i32);
+            try self.emitStoreListElemAtAddr(elem_dst, GuardedList.at(args, 2), elem_layout_idx, elem_size);
+            try self.emitLocalGets(.{ result_ptr, fields.bytes });
+            try self.emitStoreOp(.i32, list_bytes_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.len });
+            try self.emitStoreOp(.i32, list_len_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.cap });
+            try self.emitStoreOp(.i32, list_capacity_offset);
+        }
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        {
+            const elem_ptr = try self.materializeElementPtr(GuardedList.at(args, 2), elem_layout_idx, elem_size, elem_align);
+            const rc = try self.listReplaceElemRc(list_abi, "list_set");
+            try self.emitLocalGet(result_ptr);
+            try self.emitRocListFields(fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitLocalGets(.{ index_local, elem_ptr });
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitListElementCallbackArgs(rc);
+            try self.emitI32Const(@backingInt(builtins.utils.UpdateMode.Immutable));
+            try self.emitBuiltinCall(.list_set);
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
+
+    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
     const index_local = try self.materializeListIndex(GuardedList.at(args, 1));
     const elem_ptr = try self.materializeElementPtr(GuardedList.at(args, 2), elem_layout_idx, elem_size, elem_align);
 
@@ -18197,6 +20922,53 @@ fn generateLLListReplaceUnsafe(self: *Self, args: anytype, ret_layout: layout.Id
 
     const elem_layout_idx = list_abi.elem_layout_idx orelse unreachable; // builtinListAbi reports elem_size 0 whenever elem_layout_idx is null, and elem_size 0 returned above
     const index_local = try self.materializeListIndex(GuardedList.at(args, 1));
+
+    if (self.optimize_wasm) {
+        const fields = try self.loadRocListFields(list_ptr);
+        const result_ptr = try self.emitFpOffsetToNewLocal(result_offset);
+        const is_in_place = (unique_args & 1) != 0;
+        if (!is_in_place) {
+            try self.emitListRuntimeUniqueNonEmpty(fields);
+            try self.emitVoidIf();
+        }
+        {
+            // Fast path: move old element to `result_ptr + elem_offset`, write new element in place,
+            // and copy `(bytes, len, cap)` to `result_ptr + list_offset`.
+            try self.emitLocalGet(index_local);
+            self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+            const idx32 = try self.emitSetNewLocal(.i32);
+            try self.emitListElemAddrI32(fields.bytes, idx32, elem_size);
+            const elem_slot = try self.emitSetNewLocal(.i32);
+
+            try self.emitMemCopy(result_ptr, pair.elem_offset, elem_slot, elem_size);
+            try self.emitStoreListElemAtAddr(elem_slot, GuardedList.at(args, 2), elem_layout_idx, elem_size);
+
+            try self.emitLocalGets(.{ result_ptr, fields.bytes });
+            try self.emitStoreOp(.i32, pair.list_offset + list_bytes_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.len });
+            try self.emitStoreOp(.i32, pair.list_offset + list_len_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.cap });
+            try self.emitStoreOp(.i32, pair.list_offset + list_capacity_offset);
+        }
+        if (!is_in_place) {
+            self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+            const elem_ptr = try self.materializeElementPtr(GuardedList.at(args, 2), elem_layout_idx, elem_size, elem_align);
+            const rc = try self.listReplaceElemRc(list_abi, "list_replace");
+            try self.emitFpOffset(result_offset + pair.list_offset);
+            try self.emitRocListFields(fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitLocalGets(.{ index_local, elem_ptr });
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitFpOffset(result_offset + pair.elem_offset);
+            try self.emitListElementCallbackArgs(rc);
+            try self.emitI32Const(@backingInt(builtins.utils.UpdateMode.Immutable));
+            try self.emitBuiltinCall(BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_replace_unsafe)));
+            self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        }
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
+
     const elem_ptr = try self.materializeElementPtr(GuardedList.at(args, 2), elem_layout_idx, elem_size, elem_align);
 
     const fields = try self.loadRocListFields(list_ptr);
@@ -18215,26 +20987,97 @@ fn generateLLListReplaceUnsafe(self: *Self, args: anytype, ret_layout: layout.Id
 
 /// Generate list_swap: swap the elements at two indices, mutating in place when
 /// the list is statically unique. Routes through `roc_builtins_list_swap`.
-fn generateLLListSwap(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64) Allocator.Error!void {
+fn generateLLListSwap(self: *Self, args: anytype, ret_layout: layout.Idx, unique_args: u64, target: ProcLocalId) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListSwap.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
     const elem_align = list_abi.elem_align;
 
     const list_ptr = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
 
-    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
-
     // ZST elements: swapping is a no-op on the payload.
     if (elem_size == 0) {
-        const result_ptr = try self.emitFpOffsetToNewLocal(result_offset);
+        const result_ptr = try self.allocResultPtrForTarget(target, roc_list_size, wasm_word_size);
         try self.emitMemCopy(result_ptr, 0, list_ptr, roc_list_size);
-        try self.emitFpOffset(result_offset);
+        try self.emitLocalGet(result_ptr);
         return;
     }
 
     const index_1_local = try self.materializeListIndex(GuardedList.at(args, 1));
     const index_2_local = try self.materializeListIndex(GuardedList.at(args, 2));
 
+    // Z3 #268: Inline `list_swap` fast path (valid for both scalar and RC elements).
+    if (self.optimize_wasm and elem_size <= 64) {
+        const fields = try self.loadRocListFields(list_ptr);
+        const result_ptr = try self.allocResultPtrForTarget(target, roc_list_size, wasm_word_size);
+        const len64 = self.storage.allocAnonymousLocal(.i64) catch return error.OutOfMemory;
+        try self.emitLocalGet(fields.len);
+        self.currentCode().append(self.allocator, Op.i64_extend_i32_u) catch return error.OutOfMemory;
+        try self.emitLocalSet(len64);
+
+        // Guard: i1 != i2 && i1 <u len && i2 <u len
+        try self.emitLocalGets(.{ index_1_local, index_2_local });
+        self.currentCode().append(self.allocator, Op.i64_ne) catch return error.OutOfMemory;
+        try self.emitLocalGets(.{ index_1_local, len64 });
+        try self.emitOps(.{ Op.i64_lt_u, Op.i32_and });
+        try self.emitLocalGets(.{ index_2_local, len64 });
+        try self.emitOps(.{ Op.i64_lt_u, Op.i32_and });
+
+        try self.emitVoidIf();
+        {
+            const is_in_place = (unique_args & 1) != 0;
+            if (!is_in_place) {
+                try self.emitListRuntimeUniqueNonEmpty(fields);
+                try self.emitVoidIf();
+            }
+            {
+                try self.emitLocalGet(index_1_local);
+                self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+                const i1_32 = try self.emitSetNewLocal(.i32);
+                try self.emitLocalGet(index_2_local);
+                self.currentCode().append(self.allocator, Op.i32_wrap_i64) catch return error.OutOfMemory;
+                const i2_32 = try self.emitSetNewLocal(.i32);
+                try self.emitListElemAddrI32(fields.bytes, i1_32, elem_size);
+                const p1 = try self.emitSetNewLocal(.i32);
+                try self.emitListElemAddrI32(fields.bytes, i2_32, elem_size);
+                const p2 = try self.emitSetNewLocal(.i32);
+                try self.emitInlineByteSwap(p1, p2, elem_size);
+                try self.emitLocalGets(.{ result_ptr, fields.bytes });
+                try self.emitStoreOp(.i32, list_bytes_offset);
+                try self.emitLocalGets(.{ result_ptr, fields.len });
+                try self.emitStoreOp(.i32, list_len_offset);
+                try self.emitLocalGets(.{ result_ptr, fields.cap });
+                try self.emitStoreOp(.i32, list_capacity_offset);
+            }
+            if (!is_in_place) {
+                self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+                self.requireBuiltinCalls("list_swap");
+                const rc = try self.listElementCallbacks(list_abi);
+                try self.emitLocalGet(result_ptr);
+                try self.emitRocListFields(fields);
+                try self.emitI32Const(@intCast(elem_align));
+                try self.emitI32Const(@intCast(elem_size));
+                try self.emitLocalGets(.{ index_1_local, index_2_local });
+                try self.emitListElementCallbackArgs(rc);
+                try self.emitI32Const(@backingInt(builtins.utils.UpdateMode.Immutable));
+                try self.emitBuiltinCall(.list_swap);
+                self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+            }
+        }
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        {
+            try self.emitLocalGets(.{ result_ptr, fields.bytes });
+            try self.emitStoreOp(.i32, list_bytes_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.len });
+            try self.emitStoreOp(.i32, list_len_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.cap });
+            try self.emitStoreOp(.i32, list_capacity_offset);
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
+
+    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
     self.requireBuiltinCalls("list_swap");
     const fields = try self.loadRocListFields(list_ptr);
     const rc = try self.listElementCallbacks(list_abi);
@@ -18251,7 +21094,7 @@ fn generateLLListSwap(self: *Self, args: anytype, ret_layout: layout.Idx, unique
 
 /// Generate list_reserve or list_reserve_for_append: ensure the list has room
 /// for the given number of additional elements, calling the builtin `kind`.
-fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layout: layout.Idx, unique_args: u64) Allocator.Error!void {
+fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layout: layout.Idx, unique_args: u64, target: ProcLocalId, alloc_storage: lir.LIR.AllocStorage) Allocator.Error!void {
     const list_abi = self.builtinInternalListAbi("wasm.generateLLListReserve.builtin_list_abi", ret_layout);
     const elem_size = list_abi.elem_size;
 
@@ -18289,9 +21132,67 @@ fn generateLLListReserve(self: *Self, kind: BuiltinKind, args: anytype, ret_layo
     try self.emitConversion(try self.procLocalValType(GuardedList.at(args, 1)), .i64);
     const spare_local = try self.emitSetNewLocal(.i64);
 
-    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
     self.requireBuiltinCalls("list_reserve");
     const fields = try self.loadRocListFields(list_ptr);
+    switch (alloc_storage) {
+        .heap => {},
+        .scoped_arena => {
+            const arena_ptr = self.arena_ptr orelse wasmInvariantFmt("WASM/codegen invariant violated: scoped_arena list_reserve without active arena", .{});
+            const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
+            try self.emitFpOffset(result_offset);
+            try self.emitBindingGet(arena_ptr);
+            try self.emitRocListFields(fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitLocalGet(spare_local);
+            const for_append: u64 = if (kind == BuiltinSignatures.kindOf(comptime LowLevelBuiltins.listOp(.list_reserve_for_append))) 2 else 0;
+            try self.emitI64Const(@intCast((unique_args & 1) | for_append));
+            try self.emitBuiltinCall(.scoped_arena_list_reserve);
+            try self.emitFpOffset(result_offset);
+            return;
+        },
+        .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_reserve
+    }
+    if (self.optimize_wasm) {
+        // Inline no-growth fast path: when the list is non-empty, not a seamless slice,
+        // has `spare <= cap - len`, and is uniquely owned (`rc == 1`), copy `fields` to
+        // `result_ptr` without calling the 11-parameter reserve builtin.
+        const result_ptr = try self.allocResultPtrForTarget(target, roc_list_size, wasm_word_size);
+        try self.emitListRuntimeUniqueNonEmpty(fields);
+        self.currentCode().append(self.allocator, Op.@"if") catch return error.OutOfMemory;
+        self.currentCode().append(self.allocator, @backingInt(BlockType.i32)) catch return error.OutOfMemory;
+        try self.emitLocalGet(spare_local);
+        try self.emitLocalGets(.{ fields.cap, fields.len });
+        try self.emitOps(.{ Op.i32_sub, Op.i64_extend_i32_u, Op.i64_le_u });
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        try self.emitI32Const(0);
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitVoidIf();
+        {
+            try self.emitLocalGets(.{ result_ptr, fields.bytes });
+            try self.emitStoreOp(.i32, list_bytes_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.len });
+            try self.emitStoreOp(.i32, list_len_offset);
+            try self.emitLocalGets(.{ result_ptr, fields.cap });
+            try self.emitStoreOp(.i32, list_capacity_offset);
+        }
+        self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
+        {
+            const rc = try self.listElementCallbacks(list_abi);
+            try self.emitLocalGet(result_ptr);
+            try self.emitRocListFields(fields);
+            try self.emitI32Const(@intCast(elem_align));
+            try self.emitLocalGet(spare_local);
+            try self.emitI32Const(@intCast(elem_size));
+            try self.emitListElementCallbackArgs(rc);
+            try self.emitI32Const(updateModeImmForArg(unique_args, 0));
+            try self.emitBuiltinCall(kind);
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
+        try self.emitLocalGet(result_ptr);
+        return;
+    }
+    const result_offset = try self.allocStackMemory(roc_list_size, wasm_word_size);
     const rc = try self.listElementCallbacks(list_abi);
     try self.emitFpOffset(result_offset);
     try self.emitRocListFields(fields);
@@ -20633,6 +23534,210 @@ test "a ref.local of a record that is written again is a copy of the bytes it sa
     var returns = [_]@import("bytebox").Val{.{ .I64 = 0 }};
     try instance.invoke(handle, &params, &returns, .{});
     try std.testing.expectEqual(@as(i64, 5), returns[0].I64);
+}
+
+test "Stage 1B.2: wasm executes stack-frame boxes and encodes valid scoped-arena modules" {
+    const allocator = std.testing.allocator;
+
+    // 1. Live Bytebox execution of `.stack_frame` `box_box` + `box_alloc_zeroed` + `ptr_store` + `box_unbox`.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u32);
+        defer layouts.deinit();
+
+        const box_u64 = try layouts.insertBox(.u64);
+        const x = try store.addLocal(.{ .layout_idx = .u64 });
+        const b1 = try store.addLocal(.{ .layout_idx = box_u64 });
+        const b2 = try store.addLocal(.{ .layout_idx = box_u64 });
+        const unit = try store.addLocal(.{ .layout_idx = .zst });
+        const v1 = try store.addLocal(.{ .layout_idx = .u64 });
+        const v2 = try store.addLocal(.{ .layout_idx = .u64 });
+        const sum = try store.addLocal(.{ .layout_idx = .u64 });
+
+        const s_ret = try store.addCFStmt(.{ .ret = .{ .value = sum } }, .test_fixture);
+        const s_add = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = sum,
+            .op = .num_int_add_wrap,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ v1, v2 }),
+            .next = s_ret,
+        } }, .test_fixture);
+        const s_u2 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = v2,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{b2}),
+            .next = s_add,
+        } }, .test_fixture);
+        const s_u1 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = v1,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{b1}),
+            .next = s_u2,
+        } }, .test_fixture);
+        const s_store = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = unit,
+            .op = .ptr_store,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{ b2, x }),
+            .next = s_u1,
+        } }, .test_fixture);
+        const s_b2 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = b2,
+            .op = .box_alloc_zeroed,
+            .rc_effect = .none,
+            .args = LIR.LocalSpan.empty(),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = s_store,
+        } }, .test_fixture);
+        const s_b1 = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = b1,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{x}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .stack_frame }),
+            .next = s_b2,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(960),
+            .args = try store.addLocalSpan(&.{x}),
+            .body = .some(s_b1),
+            .ret_layout = .u64,
+        }, .none);
+
+        var codegen = Self.init(allocator, &store, &layouts, .default);
+        defer codegen.deinit();
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        try codegen.flushPendingBodies();
+        try codegen.module.addExport("f", .func, codegen.registered_procs.get(0).?);
+        try codegen.module.finalizeMemoryAndTableWithConfig(.{ .stack_bytes = 65536, .export_memory = true });
+        try codegen.module.materializeFuncBodies();
+        const bytes = try codegen.module.encode(allocator);
+        defer allocator.free(bytes);
+
+        var arena_impl = std.heap.ArenaAllocator.init(allocator);
+        defer arena_impl.deinit();
+        const instance = try instantiateForTest(allocator, arena_impl.allocator(), bytes);
+        defer instance.destroy();
+        const handle = try instance.getFunctionHandle("f");
+        var params = [_]@import("bytebox").Val{.{ .I64 = 21 }};
+        var returns = [_]@import("bytebox").Val{.{ .I64 = 0 }};
+        try instance.invoke(handle, &params, &returns, .{});
+        try std.testing.expectEqual(@as(i64, 42), returns[0].I64);
+    }
+
+    // 2. Full scoped-arena + pass_arena + arena_enter/exit + list/str_with_capacity + assign_list Wasm module decode validation.
+    {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u32);
+        defer layouts.deinit();
+
+        const box_u64 = try layouts.insertBox(.u64);
+        const list_u64 = try layouts.insertList(.u64);
+
+        const hx = try store.addLocal(.{ .layout_idx = .u64 });
+        const hbox = try store.addLocal(.{ .layout_idx = box_u64 });
+        const hlist = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hcap = try store.addLocal(.{ .layout_idx = .u64 });
+        const hlcap = try store.addLocal(.{ .layout_idx = list_u64 });
+        const hscap = try store.addLocal(.{ .layout_idx = .str });
+        const hout = try store.addLocal(.{ .layout_idx = .u64 });
+        const h_ret = try store.addCFStmt(.{ .ret = .{ .value = hout } }, .test_fixture);
+        const h_unbox = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hout,
+            .op = .box_unbox_borrowed,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hbox}),
+            .next = h_ret,
+        } }, .test_fixture);
+        const h_sc = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hscap,
+            .op = .str_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_unbox,
+        } }, .test_fixture);
+        const h_lc = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hlcap,
+            .op = .list_with_capacity,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hcap}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_sc,
+        } }, .test_fixture);
+        const h_lit = try store.addCFStmt(.{ .assign_literal = .{
+            .target = hcap,
+            .value = .{ .i64_literal = .{ .value = 32, .layout_idx = .u64 } },
+            .next = h_lc,
+        } }, .test_fixture);
+        const h_list = try store.addCFStmt(.{ .assign_list = .{
+            .target = hlist,
+            .elems = try store.addLocalSpan(&.{hx}),
+            .storage = .scoped_arena,
+            .next = h_lit,
+        } }, .test_fixture);
+        const h_box = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = hbox,
+            .op = .box_box,
+            .rc_effect = .none,
+            .args = try store.addLocalSpan(&.{hx}),
+            .extra = try store.addOptionalStmtRow(LIR.LowLevelExtra, .{ .alloc_storage = .scoped_arena }),
+            .next = h_list,
+        } }, .test_fixture);
+        const helper = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(961),
+            .args = try store.addLocalSpan(&.{hx}),
+            .body = .some(h_box),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(helper, .{ .takes_caller_arena = true, .mark_count = 0 });
+
+        const rx = try store.addLocal(.{ .layout_idx = .u64 });
+        const rres = try store.addLocal(.{ .layout_idx = .u64 });
+        const r_ret = try store.addCFStmt(.{ .ret = .{ .value = rres } }, .test_fixture);
+        const r_deinit = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 0, .mode = .deinit, .next = r_ret } }, .test_fixture);
+        const r_reset = try store.addCFStmt(.{ .arena_exit = .{ .mark_slot = 1, .mode = .reset_retaining_first_slab, .next = r_deinit } }, .test_fixture);
+        const r_call = try store.addCFStmt(.{ .assign_call = .{
+            .target = rres,
+            .proc = helper,
+            .args = try store.addLocalSpan(&.{rx}),
+            .extra = try store.addOptionalStmtRow(LIR.CallExtra, .{ .pass_arena = true }),
+            .next = r_reset,
+        } }, .test_fixture);
+        const r_enter1 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 1, .next = r_call } }, .test_fixture);
+        const r_enter0 = try store.addCFStmt(.{ .arena_enter = .{ .mark_slot = 0, .next = r_enter1 } }, .test_fixture);
+        const root = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(962),
+            .args = try store.addLocalSpan(&.{rx}),
+            .body = .some(r_enter0),
+            .ret_layout = .u64,
+        }, .none);
+        store.setProcArenaInfo(root, .{ .takes_caller_arena = false, .mark_count = 2 });
+
+        var codegen = Self.init(allocator, &store, &layouts, .default);
+        defer codegen.deinit();
+        try codegen.registerUnitImports(store.getProcSpecs(), false);
+        try codegen.compileAllProcSpecs(store.getProcSpecs());
+        try codegen.flushPendingBodies();
+        try codegen.module.addExport("root", .func, codegen.registered_procs.get(@backingInt(root)).?);
+        try codegen.module.finalizeMemoryAndTableWithConfig(.{ .stack_bytes = 65536, .export_memory = true });
+        try codegen.module.materializeFuncBodies();
+        const bytes = try codegen.module.encode(allocator);
+        defer allocator.free(bytes);
+
+        var arena_impl = std.heap.ArenaAllocator.init(allocator);
+        defer arena_impl.deinit();
+        const bytebox = @import("bytebox");
+        var definition = try bytebox.createModuleDefinition(arena_impl.allocator(), .{});
+        try definition.decode(bytes);
+    }
 }
 
 /// Run `op` on a 128-bit source holding `value` and return the Try result's

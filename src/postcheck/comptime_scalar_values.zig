@@ -43,6 +43,9 @@ pub const CompletedScalarValues = struct {
     /// with its bytes: a read lowers as the string's literal, exactly as a
     /// read restoring the stored string does.
     short_strings: StrMap,
+    /// Exact element counts of completed list roots, attached to `static_data`
+    /// literals so downstream LIR passes (`RangeProve`) see known static list lengths.
+    list_lens: ListLenMap,
     /// Owns the short-string bytes.
     arena: collections.SingleThreadArena,
 
@@ -66,10 +69,11 @@ pub const CompletedScalarValues = struct {
 
     const Map = std.HashMapUnmanaged(Key, ScalarLiteral, Context, std.hash_map.default_max_load_percentage);
     const StrMap = std.HashMapUnmanaged(Key, []const u8, Context, std.hash_map.default_max_load_percentage);
+    const ListLenMap = std.HashMapUnmanaged(Key, u64, Context, std.hash_map.default_max_load_percentage);
 
     /// No completed values yet.
     pub fn initEmpty(allocator: Allocator) CompletedScalarValues {
-        return .{ .entries = .empty, .short_strings = .empty, .arena = collections.SingleThreadArena.init(allocator) };
+        return .{ .entries = .empty, .short_strings = .empty, .list_lens = .empty, .arena = collections.SingleThreadArena.init(allocator) };
     }
 
     /// Collects every completed successful root of `program` whose frozen
@@ -105,6 +109,10 @@ pub const CompletedScalarValues = struct {
                 try self.short_strings.put(allocator, key, try self.arena.allocator().dupe(u8, bytes));
                 continue;
             }
+            if (decoder.decodeListLen(data_export.bytes[data_export.symbol_offset..], root.role.value.plan, entry.layout_idx)) |list_len| {
+                try self.list_lens.put(allocator, key, list_len);
+                continue;
+            }
             if (decodeScalar(entry.layout_idx, data_export.bytes[data_export.symbol_offset..])) |literal| {
                 try self.entries.put(allocator, key, literal);
             }
@@ -114,12 +122,18 @@ pub const CompletedScalarValues = struct {
     pub fn deinit(self: *CompletedScalarValues, allocator: Allocator) void {
         self.entries.deinit(allocator);
         self.short_strings.deinit(allocator);
+        self.list_lens.deinit(allocator);
         self.arena.deinit();
     }
 
     /// The bytes of the short string a root completed to, when it did.
     pub fn shortStringFor(self: *const CompletedScalarValues, module: checked.ModuleId, root: LIR.ComptimeProducer) ?[]const u8 {
         return self.short_strings.get(.{ .module = module, .root = root });
+    }
+
+    /// The exact element count of the list a root completed to, when it did.
+    pub fn listLenFor(self: *const CompletedScalarValues, module: checked.ModuleId, root: LIR.ComptimeProducer) ?u64 {
+        return self.list_lens.get(.{ .module = module, .root = root });
     }
 
     /// Scalar immediates preserve the completed value without construction.
@@ -142,6 +156,21 @@ const Decoder = struct {
     program: *const Program.Result,
     frozen: ?*const Program.FrozenStaticData,
     arena: Allocator,
+    pub fn decodeListLen(self: *Decoder, bytes: []const u8, plan_id: Program.ConstPlanId, layout_idx: layout.Idx) ?u64 {
+        var plan = self.program.const_plans.items[@backingInt(plan_id)];
+        while (plan == .named) plan = self.program.const_plans.items[@backingInt(plan.named.backing)];
+        switch (plan) {
+            .list => {},
+            .zst, .scalar, .str, .named, .tuple, .record, .tag_union, .pending, .layout_only, .box, .boxy_fn, .fn_value, .erased_fn => return null,
+        }
+        const tag = self.program.layouts.getLayout(layout_idx).tag;
+        if (tag != .list and tag != .list_of_zst) return null;
+        const size = self.word();
+        if (bytes.len < 3 * size) return null;
+        // RocList layout is `{ ptr, len, cap }`; word 1 is the exact element count.
+        return self.readWord(bytes, 1);
+    }
+
     pub fn decodeShortString(self: *Decoder, data_export: *const Program.StaticDataExport, bytes: []const u8, offset: usize, plan_id: Program.ConstPlanId, layout_idx: layout.Idx) ?[]const u8 {
         var plan = self.program.const_plans.items[@backingInt(plan_id)];
         while (plan == .named) plan = self.program.const_plans.items[@backingInt(plan.named.backing)];
@@ -246,7 +275,7 @@ fn decodeScalar(layout_idx: layout.Idx, bytes: []const u8) ?ScalarLiteral {
         .f64 => if (bytes.len >= 8) .{ .f64_literal = @bitCast(std.mem.readInt(u64, bytes[0..8], .little)) } else null,
         .dec => if (bytes.len >= 16) .{ .dec_literal = std.mem.readInt(i128, bytes[0..16], .little) } else null,
         .bool => intLiteral(u8, layout_idx, bytes),
-        .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => null,
+        .str, .opaque_ptr, .zst, .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 => null,
         _ => null,
     };
 }

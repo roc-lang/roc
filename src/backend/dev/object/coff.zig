@@ -633,17 +633,27 @@ pub const CoffWriter = struct {
     };
 
     fn buildArm64UnwindData(self: *Self, func: FunctionInfo) Allocator.Error!Arm64UnwindData {
-        if (func.frame_size == 0) {
-            invariant("COFF invariant violated: ARM64 function {d}-{d} has no frame size", .{ func.start_offset, func.end_offset });
-        }
-
         var codes: std.ArrayList(u8) = .empty;
         errdefer codes.deinit(self.allocator);
 
+        if (func.frame_size == 0) {
+            if (func.uses_frame_pointer or func.callee_saved_mask != 0) {
+                invariant("COFF invariant violated: ARM64 function {d}-{d} has no frame size", .{ func.start_offset, func.end_offset });
+            }
+            // Pure frameless leaf function: single `end` (0xE4) code, no epilogue scope.
+            try codes.append(self.allocator, 0xE4);
+            return .{
+                .codes = codes,
+                .epilogue_index = 0,
+                .has_epilogue = false,
+            };
+        }
+
+        const effective_has_epilogue = func.has_epilogue and func.epilogue_offset > 0;
         try self.appendArm64BodySequence(&codes, func);
         const epilogue_index: u32 = @intCast(codes.items.len);
         // A fragment with no epilogue scope references no epilogue codes.
-        if (func.has_epilogue) try self.appendArm64EpilogueSequence(&codes, func);
+        if (effective_has_epilogue) try self.appendArm64EpilogueSequence(&codes, func);
 
         const code_words = @as(u32, @intCast((codes.items.len + 3) / 4));
         if (code_words > 255) {
@@ -653,7 +663,7 @@ pub const CoffWriter = struct {
         return .{
             .codes = codes,
             .epilogue_index = epilogue_index,
-            .has_epilogue = func.has_epilogue,
+            .has_epilogue = effective_has_epilogue,
         };
     }
 
@@ -733,9 +743,10 @@ pub const CoffWriter = struct {
                 }
 
                 const code_words = data.codeWords();
+                const epilog_count: u32 = if (data.has_epilogue) 1 else 0;
                 const extended = code_words > 31;
                 const header_code_words: u32 = if (extended) 0 else code_words;
-                const header_epilog_count: u32 = if (extended) 0 else 1;
+                const header_epilog_count: u32 = if (extended) 0 else epilog_count;
                 const arm64_header =
                     (header_code_words << 27) |
                     (header_epilog_count << 22) |
@@ -747,20 +758,22 @@ pub const CoffWriter = struct {
                 try output.appendSlice(self.allocator, &header_bytes);
 
                 if (extended) {
-                    const extension = (code_words << 16) | 1;
+                    const extension = (code_words << 16) | epilog_count;
                     var extension_bytes: [4]u8 = undefined;
                     std.mem.writeInt(u32, &extension_bytes, extension, .little);
                     try output.appendSlice(self.allocator, &extension_bytes);
                 }
 
-                if (func.epilogue_offset % 4 != 0 or func.epilogue_offset / 4 > 0x3ffff or data.epilogue_index > 1023) {
-                    invariant("COFF invariant violated: ARM64 epilogue scope is not encodable: offset={d} index={d}", .{ func.epilogue_offset, data.epilogue_index });
-                }
+                if (data.has_epilogue) {
+                    if (func.epilogue_offset % 4 != 0 or func.epilogue_offset / 4 > 0x3ffff or data.epilogue_index > 1023) {
+                        invariant("COFF invariant violated: ARM64 epilogue scope is not encodable: offset={d} index={d}", .{ func.epilogue_offset, data.epilogue_index });
+                    }
 
-                const epilog_scope = (data.epilogue_index << 22) | (func.epilogue_offset / 4);
-                var epilog_bytes: [4]u8 = undefined;
-                std.mem.writeInt(u32, &epilog_bytes, epilog_scope, .little);
-                try output.appendSlice(self.allocator, &epilog_bytes);
+                    const epilog_scope = (data.epilogue_index << 22) | (func.epilogue_offset / 4);
+                    var epilog_bytes: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &epilog_bytes, epilog_scope, .little);
+                    try output.appendSlice(self.allocator, &epilog_bytes);
+                }
 
                 try output.appendSlice(self.allocator, data.codes.items);
                 try output.appendNTimes(self.allocator, 0, code_words * 4 - data.codes.items.len);

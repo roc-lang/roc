@@ -58,11 +58,11 @@ pub const ScalarTag = enum(u3) {
     int = 1, // Maps to Idx 2-11 (depending on precision)
     frac = 2, // Maps to Idx 12-14 (depending on precision)
     opaque_ptr = 3, // Maps to Idx 15
-    vector = 4, // Maps to Idx 17-24 (depending on lane kind)
+    vector = 4, // Maps to Idx 17-26 (depending on lane kind)
 };
 
-/// Lane interpretation for a fixed-width 128-bit integer SIMD value.
-pub const Vector = enum(u3) {
+/// Lane interpretation for a fixed-width 128-bit integer or IEEE-754 float SIMD value.
+pub const Vector = enum(u4) {
     u8x16,
     i8x16,
     u16x8,
@@ -71,13 +71,15 @@ pub const Vector = enum(u3) {
     i32x4,
     u64x2,
     i64x2,
+    f32x4,
+    f64x2,
 
     pub fn laneBits(self: Vector) u8 {
         return switch (self) {
             .u8x16, .i8x16 => 8,
             .u16x8, .i16x8 => 16,
-            .u32x4, .i32x4 => 32,
-            .u64x2, .i64x2 => 64,
+            .u32x4, .i32x4, .f32x4 => 32,
+            .u64x2, .i64x2, .f64x2 => 64,
         };
     }
 
@@ -85,10 +87,17 @@ pub const Vector = enum(u3) {
         return 128 / self.laneBits();
     }
 
+    pub fn isFloat(self: Vector) bool {
+        return switch (self) {
+            .f32x4, .f64x2 => true,
+            .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2 => false,
+        };
+    }
+
     pub fn isSigned(self: Vector) bool {
         return switch (self) {
             .i8x16, .i16x8, .i32x4, .i64x2 => true,
-            .u8x16, .u16x8, .u32x4, .u64x2 => false,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2 => false,
         };
     }
 
@@ -102,6 +111,7 @@ pub const Vector = enum(u3) {
             .i32x4 => .i32,
             .u64x2 => .u64,
             .i64x2 => .i64,
+            .f32x4, .f64x2 => unreachable, // float SIMD vectors do not have integer lane precision
         };
     }
 };
@@ -127,7 +137,7 @@ pub const Scalar = packed struct {
     }
 
     pub fn getVector(self: Scalar) Vector {
-        return @fromBackingInt(@intCast(@as(u3, @truncate(self.data))));
+        return @fromBackingInt(@intCast(self.data));
     }
 
     pub fn initStr() Scalar {
@@ -183,7 +193,7 @@ pub const Idx = enum(@Int(.unsigned, layout_bit_size - @bitSizeOf(LayoutTag))) {
     // zero-sized type
     zst = 16,
 
-    // 128-bit integer SIMD vectors
+    // 128-bit integer and float SIMD vectors
     u8x16 = 17,
     i8x16 = 18,
     u16x8 = 19,
@@ -192,6 +202,8 @@ pub const Idx = enum(@Int(.unsigned, layout_bit_size - @bitSizeOf(LayoutTag))) {
     i32x4 = 22,
     u64x2 = 23,
     i64x2 = 24,
+    f32x4 = 25,
+    f64x2 = 26,
 
     // Regular indices start from here.
     // num_primitives in store.zig must refer to how many variants we had up to this point.
@@ -201,7 +213,7 @@ pub const Idx = enum(@Int(.unsigned, layout_bit_size - @bitSizeOf(LayoutTag))) {
     /// Used for determining signed vs unsigned operations (sdiv vs udiv, etc.)
     pub fn isSigned(self: Idx) bool {
         // Default to signed for other types (floats don't use this).
-        return self != .u8 and self != .u16 and self != .u32 and self != .u64 and self != .u128 and self != .u8x16 and self != .u16x8 and self != .u32x4 and self != .u64x2;
+        return self != .u8 and self != .u16 and self != .u32 and self != .u64 and self != .u128 and self != .u8x16 and self != .u16x8 and self != .u32x4 and self != .u64x2 and self != .f32x4 and self != .f64x2;
     }
 
     /// Default numeric type for unbound/polymorphic numbers.
@@ -212,7 +224,7 @@ pub const Idx = enum(@Int(.unsigned, layout_bit_size - @bitSizeOf(LayoutTag))) {
     /// of the fixed scalar layouts above. Every aggregate, list, box, closure
     /// and pointer layout is interned.
     pub fn isInterned(self: Idx) bool {
-        return @backingInt(self) > @backingInt(Idx.i64x2);
+        return @backingInt(self) > @backingInt(Idx.f64x2);
     }
 };
 
@@ -1009,4 +1021,32 @@ test "Layout scalar precision coverage" {
     for (complex_layouts, expected_tags) |layout, expected_tag| {
         try testing.expectEqual(expected_tag, layout.tag);
     }
+}
+
+test "Layout 128-bit integer and float SIMD vectors" {
+    const testing = std.testing;
+
+    for ([_]Vector{ .u8x16, .i8x16, .u16x8, .i16x8, .u32x4, .i32x4, .u64x2, .i64x2, .f32x4, .f64x2 }) |vec| {
+        const lay = Layout.vector(vec);
+        try testing.expectEqual(LayoutTag.scalar, lay.tag);
+        try testing.expectEqual(ScalarTag.vector, lay.getScalar().tag);
+        try testing.expectEqual(vec, lay.getScalar().getVector());
+        try testing.expectEqual(@as(u8, 128), vec.laneBits() * vec.laneCount());
+    }
+
+    try testing.expect(Vector.f32x4.isFloat());
+    try testing.expect(Vector.f64x2.isFloat());
+    try testing.expect(!Vector.f32x4.isSigned());
+    try testing.expect(!Vector.f64x2.isSigned());
+    try testing.expectEqual(@as(u8, 32), Vector.f32x4.laneBits());
+    try testing.expectEqual(@as(u8, 4), Vector.f32x4.laneCount());
+    try testing.expectEqual(@as(u8, 64), Vector.f64x2.laneBits());
+    try testing.expectEqual(@as(u8, 2), Vector.f64x2.laneCount());
+
+    try testing.expect(!Idx.f32x4.isInterned());
+    try testing.expect(!Idx.f64x2.isInterned());
+    try testing.expect(!Idx.f32x4.isSigned());
+    try testing.expect(!Idx.f64x2.isSigned());
+    const first_interned: Idx = @fromBackingInt(@backingInt(Idx.f64x2) + 1);
+    try testing.expect(first_interned.isInterned());
 }

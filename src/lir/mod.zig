@@ -61,6 +61,8 @@ pub const Trmc = @import("trmc.zig");
 pub const TailCallBuilder = core.TailCallBuilder;
 /// Compact textual LIR dumps for golden tests and debug flags.
 pub const DebugPrint = @import("debug_print.zig");
+/// Pure-Alias GVN and algebraic simplification over Roc's 3-region uniqueness model.
+pub const PureGvnLicm = @import("pure_gvn_licm.zig");
 /// Checked integer arithmetic metadata shared by LIR producers and consumers.
 pub const CheckedArithmetic = core.CheckedArithmetic;
 /// Exact predicate/result peephole shared by direct backends.
@@ -88,6 +90,12 @@ pub const ImmortalLocals = @import("immortal_locals.zig");
 pub const TailDrive = @import("tail_drive.zig");
 /// Function values built in their caller's frame.
 pub const FrameCallables = @import("frame_callables.zig");
+/// Post-ARC scoped-arena lowering, callee specialization, RC elision, and certification.
+pub const ArenaLower = @import("arena_lower.zig");
+/// Exact post-RangeProve counted-loop auto-vectorization planner, certifier, and SIMD rewriter.
+pub const LoopVectorize = @import("loop_vectorize.zig");
+/// Exact 2-3 level perfect-nest loop interchange planner, certifier, and LIR rewriter.
+pub const LoopInterchange = @import("loop_interchange.zig");
 /// Final immutable failure-image guards and explicit completion.
 pub const ComptimeValueGuards = @import("comptime_value_guards.zig");
 
@@ -170,6 +178,9 @@ pub fn hasherU64Width(op: LowLevel) u8 {
 test "lir tests" {
     _ = @import("proc_passes_test.zig");
     _ = @import("arc_parallel_test.zig");
+    _ = @import("arena_lower_fuzz_test.zig");
+    _ = @import("loop_vectorize_fuzz_test.zig");
+    _ = @import("loop_interchange_fuzz_test.zig");
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(LIR);
     std.testing.refAllDecls(LirStore);
@@ -201,6 +212,10 @@ test "lir tests" {
     std.testing.refAllDecls(ArcDismantle);
     std.testing.refAllDecls(LirImage);
     std.testing.refAllDecls(FrameCallables);
+    std.testing.refAllDecls(PureGvnLicm);
+    std.testing.refAllDecls(ArenaLower);
+    std.testing.refAllDecls(LoopVectorize);
+    std.testing.refAllDecls(LoopInterchange);
 }
 
 /// Canonical packed product data and committed-layout copy plans.

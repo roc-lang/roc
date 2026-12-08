@@ -14,6 +14,7 @@ const num = @import("num.zig");
 const utils = @import("utils.zig");
 const erased_callable = @import("erased_callable.zig");
 const native_callable = @import("native_callable.zig");
+const scoped_arena = @import("scoped_arena.zig");
 const rc_callback_abi = @import("rc_callback_abi.zig");
 const dec = @import("dec.zig");
 const hash = @import("hash.zig");
@@ -302,12 +303,33 @@ pub fn roc_builtins_str_concat(out: *RocStr, a_bytes: ?[*]u8, a_len: usize, a_ca
 /// Wrapper: strConcatC(RocStr, RocStr, UpdateMode, *RocOps) -> RocStr for
 /// the `str_append` low-level: a generated rendering joining a piece onto the
 /// string it is building. Same result and ownership as
-/// `roc_builtins_str_concat`, with no small-string path of its own: the
-/// string being built stops being small after its first pieces, so at these
-/// sites that path is a copy that never pays, and this wrapper is only the
-/// call. The update mode is forwarded to the builtin's uniqueness check;
-/// `.InPlace` skips it.
+/// `roc_builtins_str_concat`, inlining the `.InPlace` big-string spare-capacity
+/// append directly and routing small `a`, seamless slices, shared `a`, and
+/// reallocation through `strConcatOutOfLine`. The update mode is forwarded to
+/// the builtin's uniqueness check; `.InPlace` skips it.
 pub fn roc_builtins_str_append(out: *RocStr, a_bytes: ?[*]u8, a_len: usize, a_cap: usize, b_bytes: ?[*]u8, b_len: usize, b_cap: usize, update_mode: utils.UpdateMode) callconv(.c) void {
+    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
+    const b = RocStr{ .bytes = b_bytes, .length = b_len, .capacity_or_alloc_ptr = b_cap };
+    // Fast path for a proven-unique big string with spare capacity: copy `b`
+    // inline and bump `length` without crossing into `strConcatOutOfLine`.
+    if (update_mode == .InPlace and !a.isSmallStr() and !a.isSeamlessSlice()) {
+        const cap = a.getCapacity();
+        const blen = b.len();
+        const slack = cap - a_len;
+        if (blen <= slack) {
+            if (b.isSmallStr() and @sizeOf(RocStr) <= slack) {
+                const dst: *align(1) str.SmallWords = @ptrCast(a_bytes.? + a_len);
+                dst.* = str.smallWords(b);
+                out.* = .{ .bytes = a_bytes, .length = a_len + blen, .capacity_or_alloc_ptr = a_cap };
+                return;
+            }
+            if (blen > 0) {
+                @memmove(a_bytes.?[a_len .. a_len + blen], b.asU8ptr()[0..blen]);
+            }
+            out.* = .{ .bytes = a_bytes, .length = a_len + blen, .capacity_or_alloc_ptr = a_cap };
+            return;
+        }
+    }
     strConcatOutOfLine(out, a_bytes, a_len, a_cap, b_bytes, b_len, b_cap, update_mode);
 }
 
@@ -489,6 +511,56 @@ pub fn roc_builtins_str_join_with(out: *RocStr, list_bytes: ?[*]u8, list_len: us
 /// literal's `count` parts at `parts`, written once. Every part is borrowed.
 pub fn roc_builtins_str_from_parts(out: *RocStr, parts: [*]const RocStr, count: usize) callconv(.c) void {
     out.* = str.strFromParts(parts[0..count], in_process_host.ops());
+}
+
+noinline fn strFromParts2BigWrapper(out: *RocStr, a: *const RocStr, b: *const RocStr, len_a: usize, len_b: usize, total: usize) void {
+    str.strFromParts2Big(out, a, b, len_a, len_b, total, in_process_host.ops());
+}
+
+noinline fn strFromParts3BigWrapper(out: *RocStr, a: *const RocStr, b: *const RocStr, c: *const RocStr, len_a: usize, len_b: usize, len_c: usize, total: usize) void {
+    str.strFromParts3Big(out, a, b, c, len_a, len_b, len_c, total, in_process_host.ops());
+}
+
+/// Wrapper: strFromParts2(*const RocStr, *const RocStr, *RocOps) -> RocStr.
+/// Zero-frame leaf fast path for small strings (< 24B); tail-calls the heap path on >= 24B.
+pub fn roc_builtins_str_from_parts_2(out: *RocStr, a: *const RocStr, b: *const RocStr) callconv(.c) void {
+    const len_a = a.len();
+    const len_b = b.len();
+    const total = len_a +| len_b;
+    if (total >= @sizeOf(RocStr)) {
+        @branchHint(.cold);
+        return strFromParts2BigWrapper(out, a, b, len_a, len_b, total);
+    }
+    out.* = RocStr{
+        .bytes = null,
+        .capacity_or_alloc_ptr = 0,
+        .length = @as(usize, RocStr.smallStrFlagByte(total)) << (@bitSizeOf(usize) - 8),
+    };
+    const dest = out.asU8ptrMut();
+    str.copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    str.copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+}
+
+/// Wrapper: strFromParts3(*const RocStr, *const RocStr, *const RocStr, *RocOps) -> RocStr.
+/// Zero-frame leaf fast path for small strings (< 24B); tail-calls the heap path on >= 24B.
+pub fn roc_builtins_str_from_parts_3(out: *RocStr, a: *const RocStr, b: *const RocStr, c: *const RocStr) callconv(.c) void {
+    const len_a = a.len();
+    const len_b = b.len();
+    const len_c = c.len();
+    const total = len_a +| len_b +| len_c;
+    if (total >= @sizeOf(RocStr)) {
+        @branchHint(.cold);
+        return strFromParts3BigWrapper(out, a, b, c, len_a, len_b, len_c, total);
+    }
+    out.* = RocStr{
+        .bytes = null,
+        .capacity_or_alloc_ptr = 0,
+        .length = @as(usize, RocStr.smallStrFlagByte(total)) << (@bitSizeOf(usize) - 8),
+    };
+    const dest = out.asU8ptrMut();
+    str.copyStrBytesSmall(dest, a.asU8ptr(), len_a);
+    str.copyStrBytesSmall(dest + len_a, b.asU8ptr(), len_b);
+    str.copyStrBytesSmall(dest + len_a + len_b, c.asU8ptr(), len_c);
 }
 
 /// Wrapper: reserveC(RocStr, u64, UpdateMode, *RocOps) -> RocStr. The update
@@ -1309,6 +1381,33 @@ pub fn roc_builtins_box_prepare_update(payload_ptr: ?[*]u8, payload_size: usize,
 
     roc_builtins_box_decref_with(payload_ptr, payload_alignment, payload_decref);
     return fresh;
+}
+
+/// Prepare a consumed boxed payload for complete overwrite: reuse its
+/// allocation in place when unique (dropping any existing refcounted payload
+/// children first), or release the shared box and allocate fresh uninitialized
+/// storage of the same layout.
+pub fn roc_builtins_box_prepare_overwrite(payload_ptr: ?[*]u8, payload_size: usize, payload_alignment: u32, payload_has_refcounted_children: bool, payload_decref: ?RcDropFn, update_mode: utils.UpdateMode) callconv(.c) ?[*]u8 {
+    const roc_ops = in_process_host.ops();
+    if (payload_size == 0 or payload_ptr == null) {
+        return payload_ptr;
+    }
+
+    if (update_mode == .InPlace or utils.isUnique(payload_ptr, roc_ops)) {
+        if (payload_has_refcounted_children) {
+            const decref = payload_decref orelse utils.builtinInvariant(roc_ops, "box overwrite of a payload with refcounted children received no payload decref callback");
+            decref(payload_ptr);
+        }
+        return payload_ptr;
+    }
+
+    roc_builtins_box_decref_with(payload_ptr, payload_alignment, payload_decref);
+    return allocateWithRefcountC(
+        payload_size,
+        payload_alignment,
+        payload_has_refcounted_children,
+        roc_ops,
+    );
 }
 
 /// Decref a boxed payload, running payload teardown when this releases the
@@ -2540,4 +2639,455 @@ pub noinline fn roc_builtins_native_callable_drive(pending: *native_callable.Pen
 /// The trampoline's pending cell, when the trampoline invoked this callable.
 pub fn roc_builtins_native_callable_caller_cell(out: ?*anyopaque) callconv(.c) ?*native_callable.Pending {
     return native_callable.callerCell(out);
+}
+
+/// Allocate `size` bytes aligned to `alignment` from a scoped bump arena.
+/// Used directly by backends and as the cold slow path after inline bump checks.
+pub fn roc_builtins_scoped_arena_alloc(
+    arena: *scoped_arena.ScopedArena,
+    size: usize,
+    alignment: usize,
+) callconv(.c) [*]u8 {
+    return arena.alloc(size, alignment, in_process_host.ops());
+}
+
+/// Restore a scoped arena to `saved_mark`, releasing any overflow slabs created
+/// after the mark (keeping at most one warm spare slab).
+pub fn roc_builtins_scoped_arena_reset(
+    arena: *scoped_arena.ScopedArena,
+    saved_mark: *const scoped_arena.Mark,
+) callconv(.c) void {
+    arena.reset(saved_mark.*, in_process_host.ops());
+}
+
+/// Loop-backedge rewind of a scoped arena to `saved_mark`, keeping at most one
+/// root slab warm across iterations while freeing any overflow slabs.
+pub fn roc_builtins_scoped_arena_reset_retaining_first_slab(
+    arena: *scoped_arena.ScopedArena,
+    saved_mark: *const scoped_arena.Mark,
+) callconv(.c) void {
+    arena.resetRetainingFirstSlab(saved_mark.*, in_process_host.ops());
+}
+
+/// Release every active slab and any spare slab owned by a scoped arena.
+pub fn roc_builtins_scoped_arena_deinit(arena: *scoped_arena.ScopedArena) callconv(.c) void {
+    arena.deinit(in_process_host.ops());
+}
+
+/// Initialize an empty `RocList` with capacity `capacity` backed by a scoped arena
+/// (no refcount header; lifetime managed by the enclosing arena scope).
+pub fn roc_builtins_scoped_arena_list_with_capacity(
+    out: *RocList,
+    arena: *scoped_arena.ScopedArena,
+    capacity: u64,
+    alignment: u32,
+    element_width: usize,
+) callconv(.c) void {
+    if (capacity == 0) {
+        out.* = RocList.empty();
+        return;
+    }
+    if (element_width == 0) {
+        const cap: usize = @intCast(@min(capacity, @as(u64, RocList.max_zero_sized_capacity)));
+        out.* = RocList.zeroSized(0, cap);
+        return;
+    }
+    const roc_ops = in_process_host.ops();
+    const cap_usize = std.math.cast(usize, capacity) orelse {
+        roc_ops.crash("List capacity overflowed address space");
+    };
+    if (cap_usize > RocList.max_zero_sized_capacity) {
+        roc_ops.crash("List capacity overflowed capacity word");
+    }
+    const total_bytes = std.math.mul(usize, cap_usize, element_width) catch {
+        roc_ops.crash("List allocation size overflowed address space");
+    };
+    const align_usize: usize = @max(@as(usize, alignment), @alignOf(usize));
+    const bytes = arena.alloc(total_bytes, align_usize, roc_ops);
+    out.* = .{
+        .bytes = bytes,
+        .length = 0,
+        .capacity_or_alloc_ptr = RocList.encodeCapacity(cap_usize),
+    };
+}
+
+/// Initialize an empty `RocStr` with capacity `capacity` backed by a scoped arena
+/// (small capacities remain inline small strings; big capacities have no refcount header).
+pub fn roc_builtins_scoped_arena_str_with_capacity(
+    out: *RocStr,
+    arena: *scoped_arena.ScopedArena,
+    capacity: u64,
+) callconv(.c) void {
+    if (capacity < @sizeOf(RocStr)) {
+        out.* = RocStr.empty();
+        return;
+    }
+    const roc_ops = in_process_host.ops();
+    const cap_usize = std.math.cast(usize, capacity) orelse {
+        roc_ops.crash("Str capacity overflowed address space");
+    };
+    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+    if (cap_usize > max_str_capacity) {
+        roc_ops.crash("Str capacity overflowed capacity word");
+    }
+    const bytes = arena.alloc(cap_usize, @sizeOf(usize), roc_ops);
+    out.* = .{
+        .bytes = bytes,
+        .capacity_or_alloc_ptr = RocStr.encodeCapacity(cap_usize),
+        .length = 0,
+    };
+}
+
+/// Reserve capacity for an arena-backed `RocList` (`list_reserve` / `list_reserve_for_append`).
+/// `flags`: bit 0 = statically unique (in-place allowed when capacity suffices),
+/// bit 1 = geometric growth for append. Old backing slices are abandoned in the
+/// arena and reclaimed on arena reset/deinit without individual frees or RC access.
+/// Preserves `result_unique = true`: never returns a shared, seamless-slice, or
+/// static-data backing buffer verbatim.
+pub fn roc_builtins_scoped_arena_list_reserve(
+    out: *RocList,
+    arena: *scoped_arena.ScopedArena,
+    list_bytes: ?[*]u8,
+    list_len: usize,
+    list_cap: usize,
+    alignment: u32,
+    element_width: usize,
+    spare: u64,
+    flags: u64,
+) callconv(.c) void {
+    const l = RocList{ .bytes = list_bytes, .length = list_len, .capacity_or_alloc_ptr = list_cap };
+    const roc_ops = in_process_host.ops();
+    const spare_usize = std.math.cast(usize, spare) orelse {
+        roc_ops.crash("List capacity overflowed address space");
+    };
+    const needed = std.math.add(usize, l.length, spare_usize) catch {
+        roc_ops.crash("List capacity overflowed address space");
+    };
+    if (element_width == 0) {
+        const old_cap = l.getCapacity();
+        const capped = @min(needed, RocList.max_zero_sized_capacity);
+        out.* = RocList.zeroSized(l.length, @max(old_cap, capped));
+        return;
+    }
+    const is_in_place = (flags & 1) != 0;
+    const for_append = (flags & 2) != 0;
+    if (is_in_place and !l.isSeamlessSlice() and l.bytes != null and l.getCapacity() >= needed) {
+        out.* = l;
+        return;
+    }
+    if (needed == 0) {
+        out.* = RocList.empty();
+        return;
+    }
+    const grown: usize = if (for_append and spare_usize > 0) blk: {
+        // Step from `l.length` when reallocating a shared/sliced list so persistent
+        // append loops grow O(n) rather than O(2^n).
+        const growth_base: usize = if (is_in_place and !l.isSeamlessSlice()) l.getCapacity() else l.length;
+        break :blk @max(needed, utils.geometricGrowth(growth_base, element_width));
+    } else needed;
+    if (grown > RocList.max_zero_sized_capacity) {
+        roc_ops.crash("List capacity overflowed capacity word");
+    }
+    const total_bytes = std.math.mul(usize, grown, element_width) catch {
+        roc_ops.crash("List allocation size overflowed address space");
+    };
+    const align_usize: usize = @max(@as(usize, alignment), @alignOf(usize));
+    const new_bytes = arena.alloc(total_bytes, align_usize, roc_ops);
+    if (l.length > 0) {
+        const copy_bytes = l.length * element_width;
+        @memcpy(new_bytes[0..copy_bytes], l.bytes.?[0..copy_bytes]);
+    }
+    out.* = .{
+        .bytes = new_bytes,
+        .length = l.length,
+        .capacity_or_alloc_ptr = RocList.encodeCapacity(grown),
+    };
+}
+
+/// Concatenate two arena-backed `RocList`s without touching refcounts or freeing old slices.
+/// Preserves `result_unique = true`: never returns a shared, seamless-slice, or
+/// static-data backing buffer verbatim.
+pub fn roc_builtins_scoped_arena_list_concat(
+    out: *RocList,
+    arena: *scoped_arena.ScopedArena,
+    a_bytes: ?[*]u8,
+    a_len: usize,
+    a_cap: usize,
+    b_bytes: ?[*]u8,
+    b_len: usize,
+    b_cap: usize,
+    alignment: u32,
+    element_width: usize,
+    update_modes: u64,
+) callconv(.c) void {
+    const a = RocList{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
+    const b = RocList{ .bytes = b_bytes, .length = b_len, .capacity_or_alloc_ptr = b_cap };
+    const roc_ops = in_process_host.ops();
+    const total_len = std.math.add(usize, a.length, b.length) catch {
+        roc_ops.crash("List concat length overflowed address space");
+    };
+    if (total_len > RocList.max_zero_sized_capacity) {
+        roc_ops.crash("List concat length overflowed capacity word");
+    }
+    if (element_width == 0) {
+        out.* = RocList.zeroSized(total_len, @max(a.getCapacity(), total_len));
+        return;
+    }
+    const a_unique = (update_modes & 1) != 0;
+    const b_unique = (update_modes & 2) != 0;
+    const a_byte_len = a.length * element_width;
+    const b_byte_len = b.length * element_width;
+    if (a_unique and !a.isSeamlessSlice() and a.bytes != null and a.getCapacity() >= total_len) {
+        if (b_byte_len > 0) {
+            @memcpy(a.bytes.?[a_byte_len .. a_byte_len + b_byte_len], b.bytes.?[0..b_byte_len]);
+        }
+        out.* = .{
+            .bytes = a.bytes,
+            .length = total_len,
+            .capacity_or_alloc_ptr = a.capacity_or_alloc_ptr,
+        };
+        return;
+    }
+    if (a.length == 0 and b_unique and !b.isSeamlessSlice() and b.bytes != null) {
+        out.* = b;
+        return;
+    }
+    if (total_len == 0) {
+        out.* = RocList.empty();
+        return;
+    }
+    const total_bytes = std.math.mul(usize, total_len, element_width) catch {
+        roc_ops.crash("List concat allocation size overflowed address space");
+    };
+    const align_usize: usize = @max(@as(usize, alignment), @alignOf(usize));
+    const new_bytes = arena.alloc(total_bytes, align_usize, roc_ops);
+    if (a_byte_len > 0) {
+        @memcpy(new_bytes[0..a_byte_len], a.bytes.?[0..a_byte_len]);
+    }
+    if (b_byte_len > 0) {
+        @memcpy(new_bytes[a_byte_len .. a_byte_len + b_byte_len], b.bytes.?[0..b_byte_len]);
+    }
+    out.* = .{
+        .bytes = new_bytes,
+        .length = total_len,
+        .capacity_or_alloc_ptr = RocList.encodeCapacity(total_len),
+    };
+}
+
+/// Concatenate two arena-backed `RocStr`s (`str_concat` / `str_append`).
+/// `flags`: bit 0 = statically unique `a`, bit 1 = geometric growth (`str_append`).
+/// Preserves `result_unique = true`: never aliases shared/borrowed big strings or
+/// `.static_data` buffers.
+pub fn roc_builtins_scoped_arena_str_concat(
+    out: *RocStr,
+    arena: *scoped_arena.ScopedArena,
+    a_bytes: ?[*]u8,
+    a_len: usize,
+    a_cap: usize,
+    b_bytes: ?[*]u8,
+    b_len: usize,
+    b_cap: usize,
+    flags: u64,
+) callconv(.c) void {
+    const a = RocStr{ .bytes = a_bytes, .length = a_len, .capacity_or_alloc_ptr = a_cap };
+    const b = RocStr{ .bytes = b_bytes, .length = b_len, .capacity_or_alloc_ptr = b_cap };
+    const a_slice = a.asSlice();
+    const b_slice = b.asSlice();
+    const roc_ops = in_process_host.ops();
+    const total_len = std.math.add(usize, a_slice.len, b_slice.len) catch {
+        roc_ops.crash("Str concat length overflowed address space");
+    };
+    const is_in_place = (flags & 1) != 0;
+    const for_append = (flags & 2) != 0;
+    if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice() and a.bytes != null and a.getCapacity() >= total_len) {
+        if (b_slice.len > 0) {
+            @memcpy(a.bytes.?[a_slice.len..total_len], b_slice);
+        }
+        out.* = .{
+            .bytes = a.bytes,
+            .capacity_or_alloc_ptr = a.capacity_or_alloc_ptr,
+            .length = total_len,
+        };
+        return;
+    }
+    if (total_len < @sizeOf(RocStr)) {
+        var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+        if (a_slice.len > 0) @memcpy(small_bytes[0..a_slice.len], a_slice);
+        if (b_slice.len > 0) @memcpy(small_bytes[a_slice.len..total_len], b_slice);
+        small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(total_len);
+        @memcpy(std.mem.asBytes(out), &small_bytes);
+        return;
+    }
+    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+    const growth_base: usize = if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice()) a.getCapacity() else a_slice.len;
+    const new_cap: usize = if (for_append and b_slice.len > 0) @max(total_len, utils.geometricGrowth(growth_base, 1)) else total_len;
+    if (new_cap > max_str_capacity) {
+        roc_ops.crash("Str capacity overflowed capacity word");
+    }
+    const new_bytes = arena.alloc(new_cap, @sizeOf(usize), roc_ops);
+    if (a_slice.len > 0) @memcpy(new_bytes[0..a_slice.len], a_slice);
+    if (b_slice.len > 0) @memcpy(new_bytes[a_slice.len..total_len], b_slice);
+    out.* = .{
+        .bytes = new_bytes,
+        .capacity_or_alloc_ptr = RocStr.encodeCapacity(new_cap),
+        .length = total_len,
+    };
+}
+
+/// Reserve capacity for an arena-backed `RocStr` (`str_reserve`).
+/// Preserves `result_unique = true`: never aliases shared big strings or `.static_data`.
+pub fn roc_builtins_scoped_arena_str_reserve(
+    out: *RocStr,
+    arena: *scoped_arena.ScopedArena,
+    s_bytes: ?[*]u8,
+    s_len: usize,
+    s_cap: usize,
+    spare: u64,
+    update_mode: u64,
+) callconv(.c) void {
+    const s = RocStr{ .bytes = s_bytes, .length = s_len, .capacity_or_alloc_ptr = s_cap };
+    const roc_ops = in_process_host.ops();
+    const s_slice = s.asSlice();
+    const spare_usize = std.math.cast(usize, spare) orelse {
+        roc_ops.crash("Str capacity overflowed address space");
+    };
+    const needed = std.math.add(usize, s_slice.len, spare_usize) catch {
+        roc_ops.crash("Str capacity overflowed address space");
+    };
+    const is_in_place = (update_mode & 1) != 0;
+    if (is_in_place and !s.isSmallStr() and !s.isSeamlessSlice() and s.bytes != null and s.getCapacity() >= needed) {
+        out.* = s;
+        return;
+    }
+    if (needed < @sizeOf(RocStr)) {
+        var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+        if (s_slice.len > 0) @memcpy(small_bytes[0..s_slice.len], s_slice);
+        small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(s_slice.len);
+        @memcpy(std.mem.asBytes(out), &small_bytes);
+        return;
+    }
+    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+    if (needed > max_str_capacity) {
+        roc_ops.crash("Str capacity overflowed capacity word");
+    }
+    const new_bytes = arena.alloc(needed, @sizeOf(usize), roc_ops);
+    if (s_slice.len > 0) {
+        @memcpy(new_bytes[0..s_slice.len], s_slice);
+    }
+    out.* = .{
+        .bytes = new_bytes,
+        .capacity_or_alloc_ptr = RocStr.encodeCapacity(needed),
+        .length = s_slice.len,
+    };
+}
+
+test "scoped_arena growable list/str builtins preserve result_unique and linear shared growth" {
+    var env = utils.TestEnv.init(std.testing.allocator);
+    defer env.deinit();
+    const ops = env.getOps();
+    const saved = in_process_host.enter(ops, null);
+    defer in_process_host.leave(saved);
+
+    var arena = scoped_arena.ScopedArena.init();
+    defer arena.deinit(ops);
+
+    // 1. `scoped_arena_list_reserve`: `spare == 0` on a shared list with excess capacity MUST NOT alias.
+    var shared_list: RocList = undefined;
+    roc_builtins_scoped_arena_list_with_capacity(&shared_list, &arena, 10, 8, 8);
+    const shared_elems: [*]u64 = @ptrCast(@alignCast(shared_list.bytes.?));
+    shared_elems[0] = 11;
+    shared_elems[1] = 22;
+    shared_list.length = 2;
+
+    var res_shared_zero: RocList = undefined;
+    roc_builtins_scoped_arena_list_reserve(&res_shared_zero, &arena, shared_list.bytes, shared_list.length, shared_list.capacity_or_alloc_ptr, 8, 8, 0, 0);
+    try std.testing.expect(res_shared_zero.bytes != shared_list.bytes);
+    try std.testing.expectEqual(@as(usize, 2), res_shared_zero.length);
+    const cloned_elems: [*]u64 = @ptrCast(@alignCast(res_shared_zero.bytes.?));
+    try std.testing.expectEqual(@as(u64, 11), cloned_elems[0]);
+    try std.testing.expectEqual(@as(u64, 22), cloned_elems[1]);
+
+    // `spare == 0` on a shared empty list with pre-allocated capacity (e.g. `.static_data` `List.with_capacity(100)`)
+    // MUST return `RocList.empty()` (bytes == null), never aliasing the buffer.
+    var empty_with_cap: RocList = undefined;
+    roc_builtins_scoped_arena_list_with_capacity(&empty_with_cap, &arena, 100, 8, 8);
+    var res_empty_cap: RocList = undefined;
+    roc_builtins_scoped_arena_list_reserve(&res_empty_cap, &arena, empty_with_cap.bytes, 0, empty_with_cap.capacity_or_alloc_ptr, 8, 8, 0, 0);
+    try std.testing.expectEqual(@as(?[*]u8, null), res_empty_cap.bytes);
+    try std.testing.expectEqual(@as(usize, 0), res_empty_cap.length);
+
+    // 2. `scoped_arena_list_concat`: empty-side concat on shared inputs MUST NOT alias.
+    const empty_l = RocList.empty();
+    var lc_a: RocList = undefined;
+    roc_builtins_scoped_arena_list_concat(&lc_a, &arena, shared_list.bytes, shared_list.length, shared_list.capacity_or_alloc_ptr, empty_l.bytes, 0, empty_l.capacity_or_alloc_ptr, 8, 8, 0);
+    try std.testing.expect(lc_a.bytes != shared_list.bytes);
+    var lc_b: RocList = undefined;
+    roc_builtins_scoped_arena_list_concat(&lc_b, &arena, empty_l.bytes, 0, empty_l.capacity_or_alloc_ptr, shared_list.bytes, shared_list.length, shared_list.capacity_or_alloc_ptr, 8, 8, 0);
+    try std.testing.expect(lc_b.bytes != shared_list.bytes);
+    var lc_static_empty: RocList = undefined;
+    roc_builtins_scoped_arena_list_concat(&lc_static_empty, &arena, empty_with_cap.bytes, 0, empty_with_cap.capacity_or_alloc_ptr, empty_l.bytes, 0, empty_l.capacity_or_alloc_ptr, 8, 8, 0);
+    try std.testing.expectEqual(@as(?[*]u8, null), lc_static_empty.bytes);
+
+    // 3. `scoped_arena_str_concat`: never aliases borrowed `b` or shared `a`; preserves unique pre-reserved `a`.
+    var big_s: RocStr = undefined;
+    roc_builtins_scoped_arena_str_with_capacity(&big_s, &arena, 64);
+    const msg = "0123456789abcdefghijklmnopqrstuvwxyz";
+    @memcpy(big_s.bytes.?[0..msg.len], msg);
+    big_s.length = msg.len;
+
+    const empty_s = RocStr.empty();
+    var sc_borrowed_b: RocStr = undefined;
+    roc_builtins_scoped_arena_str_concat(&sc_borrowed_b, &arena, empty_s.bytes, empty_s.length, empty_s.capacity_or_alloc_ptr, big_s.bytes, big_s.length, big_s.capacity_or_alloc_ptr, 0);
+    try std.testing.expect(sc_borrowed_b.bytes != big_s.bytes);
+    try std.testing.expectEqualStrings(msg, sc_borrowed_b.asSlice());
+
+    var sc_shared_a: RocStr = undefined;
+    roc_builtins_scoped_arena_str_concat(&sc_shared_a, &arena, big_s.bytes, big_s.length, big_s.capacity_or_alloc_ptr, empty_s.bytes, empty_s.length, empty_s.capacity_or_alloc_ptr, 0);
+    try std.testing.expect(sc_shared_a.bytes != big_s.bytes);
+    try std.testing.expectEqualStrings(msg, sc_shared_a.asSlice());
+
+    // Unique pre-reserved `Str.with_capacity(64)` + short string preserves capacity in place.
+    var uniq_cap: RocStr = undefined;
+    roc_builtins_scoped_arena_str_with_capacity(&uniq_cap, &arena, 64);
+    const hi_s = RocStr.fromSlice("hi", ops);
+    var sc_in_place: RocStr = undefined;
+    roc_builtins_scoped_arena_str_concat(&sc_in_place, &arena, uniq_cap.bytes, uniq_cap.length, uniq_cap.capacity_or_alloc_ptr, hi_s.bytes, hi_s.length, hi_s.capacity_or_alloc_ptr, 1);
+    try std.testing.expectEqual(uniq_cap.bytes, sc_in_place.bytes);
+    try std.testing.expectEqual(@as(usize, 64), sc_in_place.getCapacity());
+    try std.testing.expectEqualStrings("hi", sc_in_place.asSlice());
+
+    // 4. `scoped_arena_str_reserve`: shared big string with `needed < @sizeOf(RocStr)` returns fresh small string.
+    var shared_short_big: RocStr = undefined;
+    roc_builtins_scoped_arena_str_with_capacity(&shared_short_big, &arena, 64);
+    @memcpy(shared_short_big.bytes.?[0..5], "hello");
+    shared_short_big.length = 5;
+    var sr_small: RocStr = undefined;
+    roc_builtins_scoped_arena_str_reserve(&sr_small, &arena, shared_short_big.bytes, shared_short_big.length, shared_short_big.capacity_or_alloc_ptr, 5, 0);
+    try std.testing.expect(sr_small.isSmallStr());
+    try std.testing.expectEqualStrings("hello", sr_small.asSlice());
+
+    // 5. Persistent/shared `for_append` grows linearly (O(n)), NOT exponentially (O(2^n)).
+    var cur_l = RocList.empty();
+    for (0..40) |i| {
+        var next_l: RocList = undefined;
+        // flags = 2 (for_append=1, is_in_place=0 -> shared!)
+        roc_builtins_scoped_arena_list_reserve(&next_l, &arena, cur_l.bytes, cur_l.length, cur_l.capacity_or_alloc_ptr, 8, 8, 1, 2);
+        const dst_elems: [*]u64 = @ptrCast(@alignCast(next_l.bytes.?));
+        dst_elems[next_l.length] = i;
+        next_l.length += 1;
+        cur_l = next_l;
+    }
+    try std.testing.expectEqual(@as(usize, 40), cur_l.length);
+    try std.testing.expect(cur_l.getCapacity() <= 160);
+
+    var cur_s = big_s;
+    const one_byte = RocStr.fromSlice("x", ops);
+    for (0..40) |_| {
+        var next_s: RocStr = undefined;
+        // flags = 2 (str_append=1, is_in_place=0 -> shared!)
+        roc_builtins_scoped_arena_str_concat(&next_s, &arena, cur_s.bytes, cur_s.length, cur_s.capacity_or_alloc_ptr, one_byte.bytes, one_byte.length, one_byte.capacity_or_alloc_ptr, 2);
+        cur_s = next_s;
+    }
+    try std.testing.expectEqual(msg.len + 40, cur_s.len());
+    try std.testing.expect(cur_s.getCapacity() <= (msg.len + 40) * 4);
 }

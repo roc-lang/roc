@@ -582,6 +582,8 @@ pub const UseOrder = struct {
             .jump,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => true,
         };
     }
@@ -1078,6 +1080,8 @@ pub const UseOrder = struct {
             .join,
             .ret,
             .crash,
+            .arena_enter,
+            .arena_exit,
             => body_clone.forEachSuccessor(store, node, .{ .join_body = false }, Visitor{ .ctx = ctx }, Visitor.call),
         }
         return false;

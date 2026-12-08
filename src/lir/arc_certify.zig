@@ -760,6 +760,8 @@ fn writeFailureContext(
                 });
             },
             .free => |rc| context.append(" value={d} next={d}", .{ @backingInt(rc.value), @backingInt(rc.next) }),
+            .arena_enter => |a| context.append(" slot={d} depth={d} next={d}", .{ a.mark_slot, a.depth, @backingInt(a.next) }),
+            .arena_exit => |a| context.append(" slot={d} depth={d} mode={s} next={d}", .{ a.mark_slot, a.depth, @tagName(a.mode), @backingInt(a.next) }),
             .assign_call => |a| {
                 const sig = sigs.get(a.proc);
                 context.append(" target={d} proc={d} sig(borrowed=0x{x}, ret={s}) args=", .{
@@ -4250,6 +4252,7 @@ const Certifier = struct {
                 .expect_err => |expect_err_stmt| try self.noteProcLocal(expect_err_stmt.message),
                 .expect => |expect_stmt| try self.noteProcLocal(expect_stmt.condition),
                 inline .incref, .decref, .free => |rc| try self.noteProcLocal(rc.value),
+                .arena_enter, .arena_exit => {},
                 .decref_if_initialized => |rc| {
                     try self.noteProcLocal(rc.cond);
                     try self.noteProcLocal(rc.value);
@@ -4432,6 +4435,8 @@ const Certifier = struct {
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 .switch_stmt,
                 .switch_initialized_payload,
                 .str_match,
@@ -4630,6 +4635,8 @@ const Certifier = struct {
                 .ret,
                 .crash,
                 .dyn,
+                .arena_enter,
+                .arena_exit,
                 => {
                     successors.clearRetainingCapacity();
                     try body_clone.appendSuccessors(self.store, &successors, stmt, self.allocator);
@@ -5816,7 +5823,7 @@ const Certifier = struct {
                 const b = self.segment_scalars.get(GuardedList.at(args, 1)) orelse return null;
                 break :blk .{ .value = @intFromBool(a.value == b.value), .from_variant = a.from_variant or b.from_variant };
             },
-            .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
+            .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
         };
     }
 
@@ -5847,7 +5854,7 @@ const Certifier = struct {
                     const source = switch (stmt.*) {
                         .assign_ref => |s| if (s.op.kind == .local) state.variantDiscriminant(s.op.source) else null,
                         .set_local => |s| state.variantDiscriminant(s.value),
-                        .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
+                        .init_uninitialized, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .arena_enter, .arena_exit, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
                     };
                     try state.setVariantDiscriminant(target, source orelse no_value);
                 }
@@ -6118,6 +6125,9 @@ const Certifier = struct {
                     }
                     if (dense) |index| try state.setMaybeUninitializedUnresolved(index, false);
                     cursor = rc.next;
+                },
+                inline .arena_enter, .arena_exit => |s| {
+                    cursor = s.next;
                 },
                 .switch_stmt => |switch_stmt| {
                     _ = try self.requireLive(&state, switch_stmt.cond);

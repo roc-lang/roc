@@ -95,6 +95,8 @@ fn procReachesListSet(store: *const lir.LirStore, start: lir.LIR.LirProcSpecId) 
                 .decref,
                 .decref_if_initialized,
                 .free,
+                .arena_enter,
+                .arena_exit,
                 => |stmt| try stack.append(allocator, .{ .stmt = stmt.next }),
                 .ret,
                 .jump,
@@ -148,6 +150,7 @@ fn retainReachesListSetCall(
                 if (rc.value == retained) return false;
                 current = rc.next;
             },
+            inline .arena_enter, .arena_exit => |s| current = s.next,
             inline .assign_ref,
             .dyn,
             .assign_literal,

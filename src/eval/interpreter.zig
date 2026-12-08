@@ -432,6 +432,16 @@ pub const Interpreter = struct {
     /// The result storage a call passes to a callee whose result is dynamic,
     /// between the call and the callee's activation binding it.
     pending_dyn_result: ?[*]u8 = null,
+    /// The caller's active `ScopedArena` passed across a `pass_arena` call
+    /// boundary until the callee's activation binds it.
+    pending_arena: ?*builtins.scoped_arena.ScopedArena = null,
+    /// Stack of frame-owned `ScopedArena`s currently alive in `frame_stack`,
+    /// drained on `longjmp` crash unwind so arena slabs never leak.
+    active_owned_arenas: std.ArrayListUnmanaged(*builtins.scoped_arena.ScopedArena) = .empty,
+    /// Set once any `.stack_frame` or `.scoped_arena` allocation occurs during
+    /// the current evaluation so debug `rc_conformance` never reads a missing
+    /// heap refcount header before a non-heap pointer.
+    has_non_heap_allocs: bool = false,
 
     pub const Error = @import("layout_runtime.zig").Error;
 
@@ -589,9 +599,13 @@ pub const Interpreter = struct {
         /// The storage of each frame packing (`PackedErasedFnData.frame`),
         /// sorted by statement.
         frame_callables: []FrameCallableSlot = &.{},
+        /// The reusable per-statement payload storage of each `.stack_frame`
+        /// box allocation (`box_box` / `box_alloc_zeroed`), sorted by statement.
+        stack_box_slots: []FrameCallableSlot = &.{},
 
         fn deinit(self: *FrameSlotIndex, allocator: Allocator) void {
             allocator.free(self.frame_callables);
+            allocator.free(self.stack_box_slots);
             self.slot_of.deinit(allocator);
             allocator.free(self.zst_slots);
             allocator.free(self.dyn_frame_slots);
@@ -636,9 +650,19 @@ pub const Interpreter = struct {
         dyn_frame_slots: []const u32,
         /// See `FrameSlotIndex.frame_callables`.
         frame_callables: []const FrameCallableSlot,
+        /// See `FrameSlotIndex.stack_box_slots`.
+        stack_box_slots: []const FrameCallableSlot,
         /// The result storage the caller passed, for a procedure whose result
         /// is dynamic (`LirProcSpec.dyn_result`).
         dyn_result: ?[*]u8 = null,
+        /// Active `ScopedArena` for this activation (either caller-passed or
+        /// frame-owned when `!takes_caller_arena and mark_count > 0`).
+        arena: ?*builtins.scoped_arena.ScopedArena = null,
+        /// True when this activation owns `arena` and must deinit it on exit.
+        owns_arena: bool = false,
+        /// Per-mark-slot snapshots captured by `arena_enter` and restored by
+        /// `arena_exit`.
+        marks: []builtins.scoped_arena.Mark = &.{},
         /// The top of `frame_stack` before this frame was pushed.
         stack_mark: ValueStack.Mark,
 
@@ -717,6 +741,8 @@ pub const Interpreter = struct {
         /// ending frame owns. The bytes move with the call.
         relocations: []const TailCallRelocation = &.{},
         transfers_carry: bool = false,
+        /// Caller's `ScopedArena` forwarded across a `pass_arena` tail call.
+        arena: ?*builtins.scoped_arena.ScopedArena = null,
     };
 
     const TailCallRelocation = struct {
@@ -935,6 +961,8 @@ pub const Interpreter = struct {
     }
 
     pub fn deinit(self: *LirInterpreter) void {
+        self.deinitOwnedArenasDownTo(0);
+        self.active_owned_arenas.deinit(self.allocator);
         self.failed_call_stack.deinit(self.allocator);
         self.call_stack.deinit(self.allocator);
         self.pending_storage.deinit(self.allocator);
@@ -1167,13 +1195,23 @@ pub const Interpreter = struct {
         return .{ .layout_store = self.layout_store, .helper = self.helper, .roc_ops = @constCast(&self.roc_ops), .scratch = self.allocator };
     }
 
+    fn deinitOwnedArenasDownTo(self: *LirInterpreter, base_len: usize) void {
+        while (self.active_owned_arenas.items.len > base_len) {
+            const arena = self.active_owned_arenas.pop() orelse unreachable; // loop condition guarantees len > base_len
+            arena.deinit(&self.roc_ops);
+        }
+    }
+
     /// Discard operation-local allocations between independent host entries.
     fn resetRetainedExecution(self: *LirInterpreter) void {
+        self.deinitOwnedArenasDownTo(0);
         self.call_stack.clearRetainingCapacity();
         self.failed_call_stack.clearRetainingCapacity();
         self.scratch.reset();
         self.frame_stack.reset();
         self.pending_dyn_result = null;
+        self.pending_arena = null;
+        self.has_non_heap_allocs = false;
 
         self.roc_env.resetForEval();
         self.active_stmt_id = null;
@@ -1405,6 +1443,8 @@ pub const Interpreter = struct {
         self.call_stack.clearRetainingCapacity();
         self.failed_call_stack.clearRetainingCapacity();
         self.pending_dyn_result = null;
+        self.pending_arena = null;
+        self.has_non_heap_allocs = false;
         self.active_stmt_id = null;
         self.failed_stmt_loc = base.SourceLoc.none;
         self.failed_stmt_region = base.Region.zero();
@@ -1416,6 +1456,10 @@ pub const Interpreter = struct {
         // including frames a crash unwinds past.
         const frame_mark = self.frame_stack.mark();
         defer self.frame_stack.restore(frame_mark);
+        // Drain any owned scoped arenas pushed during this call before
+        // `frame_stack.restore` reclaims their `ScopedArena` structs (LIFO).
+        const owned_arenas_base = self.active_owned_arenas.items.len;
+        defer self.deinitOwnedArenasDownTo(owned_arenas_base);
 
         if (sljmp.supported) {
             var eval_jmp_buf: JmpBuf = undefined;
@@ -1976,6 +2020,7 @@ pub const Interpreter = struct {
                 self.scratch.restore(if (saved.transfers_carry) carry_end else entry_mark);
                 const call = try self.copyTailCallToScratch(saved, &carry_end);
                 self.pending_dyn_result = call.dyn_result;
+                self.pending_arena = call.arena;
                 step = try self.evalProcActivation(call.proc, self.store.getProcSpec(call.proc), call.args, call.arg_layouts);
             },
         };
@@ -2030,6 +2075,7 @@ pub const Interpreter = struct {
             .dyn_result = call.dyn_result,
             .relocations = relocations[0..call.relocations.len],
             .transfers_carry = call.transfers_carry,
+            .arena = call.arena,
         };
     }
 
@@ -2048,7 +2094,7 @@ pub const Interpreter = struct {
         for (saved.args, saved.arg_layouts, args) |arg, arg_layout, *copy| {
             copy.* = if (arg.isZst()) arg else try self.materializeLocalValue(arg, arg_layout);
         }
-        return .{ .proc = saved.proc, .args = args, .arg_layouts = arg_layouts, .dyn_result = saved.dyn_result };
+        return .{ .proc = saved.proc, .args = args, .arg_layouts = arg_layouts, .dyn_result = saved.dyn_result, .arena = saved.arena };
     }
 
     fn evalProcActivation(
@@ -2060,9 +2106,18 @@ pub const Interpreter = struct {
     ) Error!ProcStep {
         const dyn_result = self.pending_dyn_result;
         self.pending_dyn_result = null;
+        const caller_arena = self.pending_arena;
+        self.pending_arena = null;
+        const proc_arena = self.store.procArenaInfo(proc_id);
         if ((proc_spec.dyn_result != .none) != (dyn_result != null)) {
             return self.invariantFailedError(
                 "LIR/interpreter invariant violated: proc {d} dynamic result storage presence differed from its caller's",
+                .{@backingInt(proc_id)},
+            );
+        }
+        if (proc_arena.takes_caller_arena != (caller_arena != null)) {
+            return self.invariantFailedError(
+                "LIR/interpreter invariant violated: proc {d} caller arena presence differed from ProcArenaInfo",
                 .{@backingInt(proc_id)},
             );
         }
@@ -2120,6 +2175,25 @@ pub const Interpreter = struct {
         if (proc_spec.dyn_result.get()) |result_local| {
             frame.dyn_result = dyn_result;
             bindDynAddress(&frame, result_local, dyn_result.?);
+        }
+        if (proc_arena.takes_caller_arena) {
+            frame.arena = caller_arena;
+        } else if (proc_arena.mark_count > 0) {
+            const own_arena: *builtins.scoped_arena.ScopedArena = @ptrCast(@alignCast(try self.frame_stack.alloc(
+                @sizeOf(builtins.scoped_arena.ScopedArena),
+                .of(builtins.scoped_arena.ScopedArena),
+            )));
+            own_arena.* = builtins.scoped_arena.ScopedArena.init();
+            try self.active_owned_arenas.append(self.allocator, own_arena);
+            frame.arena = own_arena;
+            frame.owns_arena = true;
+        }
+        if (proc_arena.mark_count > 0) {
+            const marks_ptr: [*]builtins.scoped_arena.Mark = @ptrCast(@alignCast(try self.frame_stack.alloc(
+                @as(usize, proc_arena.mark_count) * @sizeOf(builtins.scoped_arena.Mark),
+                .of(builtins.scoped_arena.Mark),
+            )));
+            frame.marks = marks_ptr[0..proc_arena.mark_count];
         }
 
         const params = self.store.getLocalSpan(proc_spec.args);
@@ -2304,8 +2378,23 @@ pub const Interpreter = struct {
             .storage_sizes = slot_index.storage_sizes,
             .dyn_frame_slots = slot_index.dyn_frame_slots,
             .frame_callables = slot_index.frame_callables,
+            .stack_box_slots = slot_index.stack_box_slots,
             .stack_mark = stack_mark,
         };
+    }
+
+    /// The reusable payload pointer of a `.stack_frame`-promoted box
+    /// statement in `frame`'s storage (O(1) across loop iterations).
+    fn frameStackBoxData(frame: *const Frame, stmt: CFStmtId) [*]u8 {
+        var low: usize = 0;
+        var high: usize = frame.stack_box_slots.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const slot = frame.stack_box_slots[mid];
+            if (slot.stmt == stmt) return frame.storage + slot.offset;
+            if (@backingInt(slot.stmt) < @backingInt(stmt)) low = mid + 1 else high = mid;
+        }
+        base.invariant("LIR/interpreter invariant violated: stack_frame box stmt {d} has no frame storage", .{@backingInt(stmt)});
     }
 
     /// The data pointer of the callable frame packing `stmt` builds in
@@ -2326,6 +2415,11 @@ pub const Interpreter = struct {
     /// callable that outlived its frame fails when anything retains,
     /// releases or calls it.
     fn leaveFrame(self: *LirInterpreter, frame: *const Frame) void {
+        if (frame.owns_arena) {
+            const popped = self.active_owned_arenas.pop() orelse unreachable; // frame.owns_arena was set only after appending to active_owned_arenas
+            std.debug.assert(popped == frame.arena.?);
+            popped.deinit(&self.roc_ops);
+        }
         if (std.debug.runtime_safety) {
             for (frame.frame_callables) |slot| builtins.erased_callable.retireFrame(frame.storage + slot.offset + frame_callable_prefix);
         }
@@ -2369,6 +2463,33 @@ pub const Interpreter = struct {
         return packs.toOwnedSlice(self.allocator);
     }
 
+    /// The `.stack_frame`-promoted box statements (`box_box` /
+    /// `box_alloc_zeroed` with `.box` target layout) of `proc_id`'s body,
+    /// sorted by statement id.
+    fn collectStackFrameBoxes(self: *LirInterpreter, proc_id: LirProcSpecId) Allocator.Error![]const CFStmtId {
+        const spec = self.store.getProcSpecImmediate(proc_id);
+        const body = spec.body.get() orelse return &.{};
+        var stmts = std.ArrayList(CFStmtId).empty;
+        errdefer stmts.deinit(self.allocator);
+        var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
+        defer walk.deinit();
+        while (try walk.next()) |stmt_id| {
+            const stmt = self.store.getCFStmt(stmt_id);
+            if (stmt != .assign_low_level) continue;
+            const ll = stmt.assign_low_level;
+            if (ll.op != .box_box and ll.op != .box_alloc_zeroed) continue;
+            if (self.store.stmtRowOrDefault(ll.extra).alloc_storage != .stack_frame) continue;
+            if (self.layout_store.getLayout(self.store.getLocal(ll.target).layout_idx).tag != .box) continue;
+            try stmts.append(self.allocator, stmt_id);
+        }
+        std.mem.sort(CFStmtId, stmts.items, {}, struct {
+            fn lessThan(_: void, a: CFStmtId, b: CFStmtId) bool {
+                return @backingInt(a) < @backingInt(b);
+            }
+        }.lessThan);
+        return stmts.toOwnedSlice(self.allocator);
+    }
+
     /// The slot index of `proc_id`, built from its sorted frame locals on
     /// first entry and rebuilt when the frame-local span changes.
     fn frameSlotIndex(
@@ -2397,11 +2518,14 @@ pub const Interpreter = struct {
         errdefer slot_of.deinit(self.allocator);
         var zst_count: usize = 0;
         var dyn_frame_count: usize = 0;
+        var has_box_local = false;
         for (0..locals.len) |slot| {
             const local_id = GuardedList.at(locals, slot);
             slot_of.set(@backingInt(local_id) - base_id, @fromBackingInt(@intCast(slot)));
             const local = self.store.getLocal(local_id);
-            if (self.layout_store.getLayout(local.layout_idx).tag == .zst) zst_count += 1;
+            const layout_tag = self.layout_store.getLayout(local.layout_idx).tag;
+            if (layout_tag == .zst) zst_count += 1;
+            if (layout_tag == .box) has_box_local = true;
             if (local.dyn) |dyn| {
                 if (dyn.storage == .frame or dyn.storage == .frame_callable) dyn_frame_count += 1;
             }
@@ -2451,6 +2575,20 @@ pub const Interpreter = struct {
                 storage_size += self.frameCallableBytes(self.store.stmtRow(self.store.getCFStmtImmediate(pack).assign_packed_erased_fn.data));
             }
         }
+        const box_stmts = if (has_box_local) try self.collectStackFrameBoxes(proc_id) else &.{};
+        defer if (box_stmts.len != 0) self.allocator.free(box_stmts);
+        const stack_box_slots = try self.allocator.alloc(FrameCallableSlot, box_stmts.len);
+        errdefer self.allocator.free(stack_box_slots);
+        for (box_stmts, stack_box_slots) |stmt_id, *slot| {
+            const target_layout = self.store.getLocal(self.store.getCFStmtImmediate(stmt_id).assign_low_level.target).layout_idx;
+            const box_abi = self.layout_store.builtinBoxAbi(target_layout);
+            const elem_align: usize = @max(@as(usize, box_abi.elem_alignment), 1);
+            const elem_size: usize = @max(@as(usize, box_abi.elem_size), 1);
+            storage_alignment = maxRocAlignment(storage_alignment, .fromByteUnits(@intCast(elem_align)));
+            storage_size = std.mem.alignForward(usize, storage_size, elem_align);
+            slot.* = .{ .stmt = stmt_id, .offset = std.math.cast(u32, storage_size) orelse return error.OutOfMemory };
+            storage_size += elem_size;
+        }
         entry.value_ptr.* = .{
             .span = .some(span),
             .base = base_id,
@@ -2462,6 +2600,7 @@ pub const Interpreter = struct {
             .storage_alignment = storage_alignment,
             .dyn_frame_slots = dyn_frame_slots,
             .frame_callables = frame_callables,
+            .stack_box_slots = stack_box_slots,
         };
         return entry.value_ptr.*;
     }
@@ -2552,6 +2691,9 @@ pub const Interpreter = struct {
                     const arg_values = call_args.values;
                     const arg_layouts = call_args.layouts;
                     if (extra.frame_call != .ordinary) {
+                        if (extra.pass_arena) {
+                            std.debug.assert(!frame.owns_arena);
+                        }
                         return .{ .tail_call = .{
                             .proc = assign.proc,
                             .args = arg_values,
@@ -2562,6 +2704,7 @@ pub const Interpreter = struct {
                             ),
                             .relocations = call_args.relocations,
                             .transfers_carry = extra.frame_call == .transfer,
+                            .arena = if (extra.pass_arena) frame.arena else null,
                         } };
                     }
                     const result_storage: ?[*]u8 = if (callee.dyn_result == .none) null else try self.callResultStorage(frame, assign.target);
@@ -2569,6 +2712,7 @@ pub const Interpreter = struct {
                     const call_region = self.activeStmtRegion();
                     const call_inline_scope = self.activeStmtInlineScope();
                     self.pending_dyn_result = result_storage;
+                    self.pending_arena = if (extra.pass_arena) frame.arena else null;
                     const result = self.evalProcById(assign.proc, arg_values, arg_layouts) catch |err| {
                         self.recordCallerFailureLocForCalleeError(call_loc, call_region, call_inline_scope, err);
                         return err;
@@ -2700,7 +2844,11 @@ pub const Interpreter = struct {
                     else
                         try self.localLayouts(arg_locals);
                     const ret_layout = self.store.getLocal(assign.target).layout_idx;
-                    const observation = rc_conformance.beginStatement(assign.op, arg_values.len);
+                    const ll_extra = self.store.stmtRowOrDefault(assign.extra);
+                    const observation = if (ll_extra.alloc_storage == .heap and frame.arena == null and !self.has_non_heap_allocs)
+                        rc_conformance.beginStatement(assign.op, arg_values.len)
+                    else
+                        null;
                     if (observation) |obs| self.conformanceSnapshotArgs(obs, arg_values, arg_layouts);
                     const value = try self.evalLowLevel(.{
                         .op = assign.op,
@@ -2708,8 +2856,16 @@ pub const Interpreter = struct {
                         .arg_layouts = arg_layouts,
                         .ret_layout = ret_layout,
                         .callable_proc = null,
-                        .unique_args = self.store.stmtRowOrDefault(assign.extra).unique_args,
-                        .interchangeable = self.store.stmtRowOrDefault(assign.extra).interchangeable,
+                        .unique_args = ll_extra.unique_args,
+                        .interchangeable = ll_extra.interchangeable,
+                        .alloc_storage = ll_extra.alloc_storage,
+                        .arena = frame.arena,
+                        .stack_box_ptr = if (ll_extra.alloc_storage == .stack_frame and
+                            (assign.op == .box_box or assign.op == .box_alloc_zeroed) and
+                            self.layout_store.getLayout(ret_layout).tag == .box)
+                            frameStackBoxData(frame, current)
+                        else
+                            null,
                     });
                     if (observation) |obs| {
                         self.conformanceSnapshotResult(obs, value, ret_layout);
@@ -2719,7 +2875,7 @@ pub const Interpreter = struct {
                     current = assign.next;
                 },
                 .assign_list => |assign| {
-                    try self.setLocalChecked(frame, current, assign.target, try self.evalListLiteral(frame, assign.elems, self.store.getLocal(assign.target).layout_idx), false);
+                    try self.setLocalChecked(frame, current, assign.target, try self.evalListLiteral(frame, assign.elems, self.store.getLocal(assign.target).layout_idx, assign.storage), false);
                     current = assign.next;
                 },
                 .assign_struct => |assign| {
@@ -2915,6 +3071,26 @@ pub const Interpreter = struct {
                         }
                     }
                     current = dec_stmt.next;
+                },
+                .arena_enter => |ae| {
+                    const arena = frame.arena orelse return self.invariantFailedError(
+                        "LIR/interpreter invariant violated: arena_enter in proc {d} without active arena",
+                        .{@backingInt(frame.proc_id)},
+                    );
+                    frame.marks[ae.mark_slot] = arena.mark();
+                    current = ae.next;
+                },
+                .arena_exit => |ax| {
+                    const arena = frame.arena orelse return self.invariantFailedError(
+                        "LIR/interpreter invariant violated: arena_exit in proc {d} without active arena",
+                        .{@backingInt(frame.proc_id)},
+                    );
+                    switch (ax.mode) {
+                        .reset => arena.reset(frame.marks[ax.mark_slot], &self.roc_ops),
+                        .reset_retaining_first_slab => arena.resetRetainingFirstSlab(frame.marks[ax.mark_slot], &self.roc_ops),
+                        .deinit => arena.deinit(&self.roc_ops),
+                    }
+                    current = ax.next;
                 },
                 .free => |free_stmt| {
                     if (self.store.getLocal(free_stmt.value).dyn != null) {
@@ -3675,6 +3851,10 @@ pub const Interpreter = struct {
         defer self.scratch.restore(scratch_mark);
         const frame_mark = self.frame_stack.mark();
         defer self.frame_stack.restore(frame_mark);
+        // Drain any owned scoped arenas pushed during this call before
+        // `frame_stack.restore` reclaims their `ScopedArena` structs (LIFO).
+        const owned_arenas_base = self.active_owned_arenas.items.len;
+        defer self.deinitOwnedArenasDownTo(owned_arenas_base);
         if (sljmp.supported) {
             var call_jmp_buf: JmpBuf = undefined;
             const prev_jmp_buf = self.roc_env.installJumpBuf(&call_jmp_buf);
@@ -4220,7 +4400,24 @@ pub const Interpreter = struct {
         return allocated.outer;
     }
 
-    fn evalListLiteral(self: *LirInterpreter, frame: *const Frame, elems: LocalSpan, list_layout: layout_mod.Idx) Error!Value {
+    fn allocFromScopedArena(
+        self: *LirInterpreter,
+        maybe_arena: ?*builtins.scoped_arena.ScopedArena,
+        size: usize,
+        alignment: usize,
+    ) Error![*]u8 {
+        const arena = maybe_arena orelse return self.invariantFailedError(
+            "LIR/interpreter invariant violated: scoped_arena allocation without active arena",
+            .{},
+        );
+        self.has_non_heap_allocs = true;
+        var crash_boundary = self.enterCrashBoundary();
+        defer crash_boundary.deinit();
+        if (crash_boundary.set() != 0) return self.crashError();
+        return arena.alloc(size, @max(alignment, 1), &self.roc_ops);
+    }
+
+    fn evalListLiteral(self: *LirInterpreter, frame: *const Frame, elems: LocalSpan, list_layout: layout_mod.Idx, storage: LIR.AllocStorage) Error!Value {
         const elem_layout = self.layoutRuntime().listElemLayout(list_layout);
         const elem_size = self.helper.sizeOf(elem_layout);
         const elem_locals = self.store.getLocalSpan(elems);
@@ -4235,7 +4432,11 @@ pub const Interpreter = struct {
         const sa = self.helper.sizeAlignOf(elem_layout);
         const elem_alignment: u32 = @intCast(sa.alignment.toByteUnits());
         const elems_rc = self.builtinInternalContainsRefcounted("interpreter.assign_list.elem_rc", elem_layout);
-        const elem_data = try self.allocRocDataWithRc(total_elem_bytes, elem_alignment, elems_rc);
+        const elem_data = switch (storage) {
+            .heap => try self.allocRocDataWithRc(total_elem_bytes, elem_alignment, elems_rc),
+            .scoped_arena => try self.allocFromScopedArena(frame.arena, total_elem_bytes, @max(@as(usize, elem_alignment), @alignOf(usize))),
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to assign_list
+        };
         const elem_layout_val = self.layout_store.getLayout(elem_layout);
         for (0..elem_locals.len) |i| {
             const elem_local = GuardedList.at(elem_locals, i);
@@ -5135,6 +5336,13 @@ pub const Interpreter = struct {
         /// The descriptor of a dynamic result, for an operation whose result
         /// layout is a record the static layout store does not have.
         ret_desc: ?*const TypeDesc = null,
+        /// Explicit storage region chosen by `arena_lower` for allocating ops.
+        alloc_storage: LIR.AllocStorage = .heap,
+        /// Active `ScopedArena` for the enclosing frame, if any.
+        arena: ?*builtins.scoped_arena.ScopedArena = null,
+        /// Reusable per-statement payload storage for `.stack_frame`-promoted
+        /// boxes (`box_box` / `box_alloc_zeroed`).
+        stack_box_ptr: ?[*]u8 = null,
     };
 
     fn listElementRcContext(self: *LirInterpreter, source: ListElemSource) ListElementRcContext {
@@ -5193,6 +5401,36 @@ pub const Interpreter = struct {
         const list_val = self.listValue(list_elems, ll.args[0]);
         if (info.width == 0) {
             return self.listResult(ll, list_val.zeroSizedReserving(ll.args[1].read(u64)));
+        }
+        switch (ll.alloc_storage) {
+            .heap => {},
+            .scoped_arena => {
+                const spare = ll.args[1].read(u64);
+                const spare_usize = std.math.cast(usize, spare) orelse return self.triggerCrash("List capacity overflowed address space");
+                const needed = std.math.add(usize, list_val.length, spare_usize) catch return self.triggerCrash("List capacity overflowed address space");
+                const is_in_place = (ll.unique_args & 1) != 0;
+                if (is_in_place and !list_val.isSeamlessSlice() and list_val.bytes != null and list_val.getCapacity() >= needed) {
+                    return self.listResult(ll, list_val);
+                }
+                if (needed == 0) return self.listResult(ll, RocList.empty());
+                const grown: usize = if (ll.op == .list_reserve_for_append and spare_usize > 0) blk: {
+                    const growth_base: usize = if (is_in_place and !list_val.isSeamlessSlice()) list_val.getCapacity() else list_val.length;
+                    break :blk @max(needed, builtins.utils.geometricGrowth(growth_base, info.width));
+                } else needed;
+                if (grown > RocList.max_zero_sized_capacity) return self.triggerCrash("List capacity overflowed capacity word");
+                const total_bytes = std.math.mul(usize, grown, info.width) catch return self.triggerCrash("List allocation size overflowed address space");
+                const new_bytes = try self.allocFromScopedArena(ll.arena, total_bytes, @max(@as(usize, info.alignment), @alignOf(usize)));
+                if (list_val.length > 0) {
+                    const copy_bytes = list_val.length * info.width;
+                    @memcpy(new_bytes[0..copy_bytes], list_val.bytes.?[0..copy_bytes]);
+                }
+                return self.listResult(ll, .{
+                    .bytes = new_bytes,
+                    .length = list_val.length,
+                    .capacity_or_alloc_ptr = RocList.encodeCapacity(grown),
+                });
+            },
+            .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_reserve
         }
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
@@ -5268,7 +5506,47 @@ pub const Interpreter = struct {
                 val.write(u8, if (result) 1 else 0);
                 break :blk val;
             },
-            .str_concat, .str_append => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+            .str_concat, .str_append => switch (ll.alloc_storage) {
+                .heap => self.callBuiltinStr2Mode(builtins.str.strConcatC, valueToRocStr(args[0]), valueToRocStr(args[1]), updateModeForArg0(ll.unique_args), ll.ret_layout),
+                .scoped_arena => blk: {
+                    const a = valueToRocStr(args[0]);
+                    const b = valueToRocStr(args[1]);
+                    const a_slice = a.asSlice();
+                    const b_slice = b.asSlice();
+                    const total_len = std.math.add(usize, a_slice.len, b_slice.len) catch return self.triggerCrash("Str concat length overflowed address space");
+                    const is_in_place = (ll.unique_args & 1) != 0;
+                    if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice() and a.bytes != null and a.getCapacity() >= total_len) {
+                        if (b_slice.len > 0) @memcpy(a.bytes.?[a_slice.len..total_len], b_slice);
+                        break :blk self.rocStrToValue(.{
+                            .bytes = a.bytes,
+                            .capacity_or_alloc_ptr = a.capacity_or_alloc_ptr,
+                            .length = total_len,
+                        }, ll.ret_layout);
+                    }
+                    if (total_len < @sizeOf(RocStr)) {
+                        var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+                        if (a_slice.len > 0) @memcpy(small_bytes[0..a_slice.len], a_slice);
+                        if (b_slice.len > 0) @memcpy(small_bytes[a_slice.len..total_len], b_slice);
+                        small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(total_len);
+                        var out_str: RocStr = undefined;
+                        @memcpy(std.mem.asBytes(&out_str), &small_bytes);
+                        break :blk self.rocStrToValue(out_str, ll.ret_layout);
+                    }
+                    const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+                    const growth_base: usize = if (is_in_place and !a.isSmallStr() and !a.isSeamlessSlice()) a.getCapacity() else a_slice.len;
+                    const new_cap: usize = if (ll.op == .str_append and b_slice.len > 0) @max(total_len, builtins.utils.geometricGrowth(growth_base, 1)) else total_len;
+                    if (new_cap > max_str_capacity) return self.triggerCrash("Str capacity overflowed capacity word");
+                    const new_bytes = try self.allocFromScopedArena(ll.arena, new_cap, @sizeOf(usize));
+                    if (a_slice.len > 0) @memcpy(new_bytes[0..a_slice.len], a_slice);
+                    if (b_slice.len > 0) @memcpy(new_bytes[a_slice.len..total_len], b_slice);
+                    break :blk self.rocStrToValue(.{
+                        .bytes = new_bytes,
+                        .capacity_or_alloc_ptr = RocStr.encodeCapacity(new_cap),
+                        .length = total_len,
+                    }, ll.ret_layout);
+                },
+                .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_concat/str_append
+            },
             .str_contains => blk: {
                 const result = builtins.str.strContains(valueToRocStr(args[0]), valueToRocStr(args[1]));
                 const val = try self.alloc(ll.ret_layout);
@@ -5499,18 +5777,70 @@ pub const Interpreter = struct {
                 break :blk self.rocStrToValue(result, ll.ret_layout);
             },
             .str_with_capacity => blk: {
-                var crash_boundary = self.enterCrashBoundary();
-                defer crash_boundary.deinit();
-                if (crash_boundary.set() != 0) return self.crashError();
-                const result = builtins.str.withCapacityC(args[0].read(u64), &self.roc_ops);
-                break :blk self.rocStrToValue(result, ll.ret_layout);
+                const cap = args[0].read(u64);
+                switch (ll.alloc_storage) {
+                    .heap => {
+                        var crash_boundary = self.enterCrashBoundary();
+                        defer crash_boundary.deinit();
+                        if (crash_boundary.set() != 0) return self.crashError();
+                        const result = builtins.str.withCapacityC(cap, &self.roc_ops);
+                        break :blk self.rocStrToValue(result, ll.ret_layout);
+                    },
+                    .scoped_arena => {
+                        if (cap < @sizeOf(RocStr)) {
+                            break :blk self.rocStrToValue(RocStr.empty(), ll.ret_layout);
+                        }
+                        const cap_usize = std.math.cast(usize, cap) orelse return self.triggerCrash("Str capacity overflowed address space");
+                        const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+                        if (cap_usize > max_str_capacity) return self.triggerCrash("Str capacity overflowed capacity word");
+                        const bytes = try self.allocFromScopedArena(ll.arena, cap_usize, @sizeOf(usize));
+                        break :blk self.rocStrToValue(.{
+                            .bytes = bytes,
+                            .capacity_or_alloc_ptr = RocStr.encodeCapacity(cap_usize),
+                            .length = 0,
+                        }, ll.ret_layout);
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_with_capacity
+                }
             },
             .str_reserve => blk: {
-                var crash_boundary = self.enterCrashBoundary();
-                defer crash_boundary.deinit();
-                if (crash_boundary.set() != 0) return self.crashError();
-                const result = builtins.str.reserveC(valueToRocStr(args[0]), args[1].read(u64), updateModeForArg0(ll.unique_args), &self.roc_ops);
-                break :blk self.rocStrToValue(result, ll.ret_layout);
+                switch (ll.alloc_storage) {
+                    .heap => {
+                        var crash_boundary = self.enterCrashBoundary();
+                        defer crash_boundary.deinit();
+                        if (crash_boundary.set() != 0) return self.crashError();
+                        const result = builtins.str.reserveC(valueToRocStr(args[0]), args[1].read(u64), updateModeForArg0(ll.unique_args), &self.roc_ops);
+                        break :blk self.rocStrToValue(result, ll.ret_layout);
+                    },
+                    .scoped_arena => {
+                        const s = valueToRocStr(args[0]);
+                        const spare = args[1].read(u64);
+                        const s_slice = s.asSlice();
+                        const spare_usize = std.math.cast(usize, spare) orelse return self.triggerCrash("Str capacity overflowed address space");
+                        const needed = std.math.add(usize, s_slice.len, spare_usize) catch return self.triggerCrash("Str capacity overflowed address space");
+                        if ((ll.unique_args & 1) != 0 and !s.isSmallStr() and !s.isSeamlessSlice() and s.bytes != null and s.getCapacity() >= needed) {
+                            break :blk self.rocStrToValue(s, ll.ret_layout);
+                        }
+                        if (needed < @sizeOf(RocStr)) {
+                            var small_bytes: [@sizeOf(RocStr)]u8 = @splat(0);
+                            if (s_slice.len > 0) @memcpy(small_bytes[0..s_slice.len], s_slice);
+                            small_bytes[@sizeOf(RocStr) - 1] = RocStr.smallStrFlagByte(s_slice.len);
+                            var out_str: RocStr = undefined;
+                            @memcpy(std.mem.asBytes(&out_str), &small_bytes);
+                            break :blk self.rocStrToValue(out_str, ll.ret_layout);
+                        }
+                        const max_str_capacity: usize = std.math.maxInt(usize) >> 1;
+                        if (needed > max_str_capacity) return self.triggerCrash("Str capacity overflowed capacity word");
+                        const new_bytes = try self.allocFromScopedArena(ll.arena, needed, @sizeOf(usize));
+                        if (s_slice.len > 0) @memcpy(new_bytes[0..s_slice.len], s_slice);
+                        break :blk self.rocStrToValue(.{
+                            .bytes = new_bytes,
+                            .capacity_or_alloc_ptr = RocStr.encodeCapacity(needed),
+                            .length = s_slice.len,
+                        }, ll.ret_layout);
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to str_reserve
+                }
             },
             .str_release_excess_capacity => self.callBuiltinStr1(builtins.str.strReleaseExcessCapacity, valueToRocStr(args[0]), updateModeForArg0(ll.unique_args), ll.ret_layout),
             .str_inspect => blk: {
@@ -5624,6 +5954,39 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     const total_len = list_a.len() + list_b.len();
                     break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
+                }
+                switch (ll.alloc_storage) {
+                    .heap => {},
+                    .scoped_arena => {
+                        const total_len = std.math.add(usize, list_a.length, list_b.length) catch return self.triggerCrash("List concat length overflowed address space");
+                        if (total_len > RocList.max_zero_sized_capacity) return self.triggerCrash("List concat length overflowed capacity word");
+                        const a_unique = (ll.unique_args & 1) != 0;
+                        const b_unique = (ll.unique_args & 2) != 0;
+                        const a_byte_len = list_a.length * info.width;
+                        const b_byte_len = list_b.length * info.width;
+                        if (a_unique and !list_a.isSeamlessSlice() and list_a.bytes != null and list_a.getCapacity() >= total_len) {
+                            if (b_byte_len > 0) @memcpy(list_a.bytes.?[a_byte_len .. a_byte_len + b_byte_len], list_b.bytes.?[0..b_byte_len]);
+                            break :blk self.listResult(ll, .{
+                                .bytes = list_a.bytes,
+                                .length = total_len,
+                                .capacity_or_alloc_ptr = list_a.capacity_or_alloc_ptr,
+                            });
+                        }
+                        if (list_a.length == 0 and b_unique and !list_b.isSeamlessSlice() and list_b.bytes != null) {
+                            break :blk self.listResult(ll, list_b);
+                        }
+                        if (total_len == 0) break :blk self.listResult(ll, RocList.empty());
+                        const total_bytes = std.math.mul(usize, total_len, info.width) catch return self.triggerCrash("List concat allocation size overflowed address space");
+                        const new_bytes = try self.allocFromScopedArena(ll.arena, total_bytes, @max(@as(usize, info.alignment), @alignOf(usize)));
+                        if (a_byte_len > 0) @memcpy(new_bytes[0..a_byte_len], list_a.bytes.?[0..a_byte_len]);
+                        if (b_byte_len > 0) @memcpy(new_bytes[a_byte_len .. a_byte_len + b_byte_len], list_b.bytes.?[0..b_byte_len]);
+                        break :blk self.listResult(ll, .{
+                            .bytes = new_bytes,
+                            .length = total_len,
+                            .capacity_or_alloc_ptr = RocList.encodeCapacity(total_len),
+                        });
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_concat
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -6059,23 +6422,43 @@ pub const Interpreter = struct {
             .list_with_capacity => blk: {
                 const result_elems = listElemSource(ll, ll.ret_layout);
                 const info = self.listElemInfo(result_elems);
+                const cap = args[0].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, RocList.zeroSized(0, args[0].read(u64)));
+                    break :blk self.listResult(ll, RocList.zeroSized(0, cap));
                 }
-                const elems_rc = self.builtinListElemRc(result_elems);
-                var crash_boundary = self.enterCrashBoundary();
-                defer crash_boundary.deinit();
-                if (crash_boundary.set() != 0) return self.crashError();
-                const result = builtins.list.listWithCapacity(
-                    args[0].read(u64),
-                    info.alignment,
-                    info.width,
-                    elems_rc,
-                    null,
-                    &builtins.utils.rcNone,
-                    &self.roc_ops,
-                );
-                break :blk self.listResult(ll, result);
+                switch (ll.alloc_storage) {
+                    .heap => {
+                        const elems_rc = self.builtinListElemRc(result_elems);
+                        var crash_boundary = self.enterCrashBoundary();
+                        defer crash_boundary.deinit();
+                        if (crash_boundary.set() != 0) return self.crashError();
+                        const result = builtins.list.listWithCapacity(
+                            cap,
+                            info.alignment,
+                            info.width,
+                            elems_rc,
+                            null,
+                            &builtins.utils.rcNone,
+                            &self.roc_ops,
+                        );
+                        break :blk self.listResult(ll, result);
+                    },
+                    .scoped_arena => {
+                        if (cap == 0) {
+                            break :blk self.listResult(ll, RocList.empty());
+                        }
+                        const cap_usize = std.math.cast(usize, cap) orelse return self.triggerCrash("List capacity overflowed address space");
+                        if (cap_usize > RocList.max_zero_sized_capacity) return self.triggerCrash("List capacity overflowed capacity word");
+                        const total_bytes = std.math.mul(usize, cap_usize, info.width) catch return self.triggerCrash("List allocation size overflowed address space");
+                        const bytes = try self.allocFromScopedArena(ll.arena, total_bytes, @max(@as(usize, info.alignment), @alignOf(usize)));
+                        break :blk self.listResult(ll, .{
+                            .bytes = bytes,
+                            .length = 0,
+                            .capacity_or_alloc_ptr = RocList.encodeCapacity(cap_usize),
+                        });
+                    },
+                    .stack_frame => unreachable, // arena_lower never assigns .stack_frame to list_with_capacity
+                }
             },
             .list_reserve => try self.evalListReserve(ll, list_elems, builtins.list.listReserve),
             .list_reserve_for_append => try self.evalListReserve(ll, list_elems, builtins.list.listReserveForAppend),
@@ -6198,6 +6581,7 @@ pub const Interpreter = struct {
             .num_from_le_bytes_unchecked => self.evalNumFromLeBytes(ll),
             .simd_load_16_unchecked => self.evalSimdLoad(ll),
             .simd_store_16_unchecked => self.evalSimdStore(ll),
+            .simd_store_16_in_place_unchecked => self.evalSimdStoreInPlace(ll),
             .simd_append_16 => self.evalSimdAppend(ll),
             .simd_splat,
             .simd_get_lane_unchecked,
@@ -6251,6 +6635,13 @@ pub const Interpreter = struct {
             .simd_sum_lanes_wrap,
             .simd_clmul_lo,
             .simd_clmul_hi,
+            .simd_fadd,
+            .simd_fsub,
+            .simd_fmul,
+            .simd_fdiv,
+            .simd_fneg,
+            .simd_fabs,
+            .simd_fsqrt,
             => self.evalSimd(ll),
             // ── Comparison ──
             .num_is_eq => self.numCmpOp(args[0], args[1], arg_layout, .eq),
@@ -6533,9 +6924,10 @@ pub const Interpreter = struct {
             },
 
             // ── Box ops ──
-            .box_box => try self.layoutRuntime().boxBox(self.valueHooks(), args[0], ll.ret_layout),
+            .box_box => try self.evalBoxBox(args[0], ll.ret_layout, ll.alloc_storage, ll.arena, ll.stack_box_ptr),
             .box_unbox, .box_unbox_borrowed => try self.evalBoxUnbox(args[0], ll.ret_layout),
             .box_prepare_update => try self.evalBoxPrepareUpdate(args[0], ll.ret_layout, ll.unique_args),
+            .box_prepare_overwrite => try self.evalBoxPrepareOverwrite(args[0], ll.ret_layout, ll.unique_args),
             .erased_capture_load, .erased_capture_load_borrowed => try self.evalErasedCaptureLoad(args[0], ll.ret_layout),
             .erased_capture_take => blk: {
                 const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
@@ -6561,7 +6953,7 @@ pub const Interpreter = struct {
                 break :blk value;
             },
             .ptr_alloca => try self.evalPtrAlloca(ll.ret_layout),
-            .box_alloc_zeroed => try self.evalBoxAllocZeroed(ll.ret_layout),
+            .box_alloc_zeroed => try self.evalBoxAllocZeroed(ll.ret_layout, ll.alloc_storage, ll.arena, ll.stack_box_ptr),
             .ptr_store => try self.evalPtrStore(args[0], args[1], ll.arg_layouts[1]),
             .ptr_load => try self.evalPtrLoad(args[0], ll.ret_layout),
             .ptr_cast => try self.evalPtrCast(args[0], ll.ret_layout),
@@ -6883,6 +7275,8 @@ pub const Interpreter = struct {
             .i32x4 => .i32x4,
             .u64x2 => .u64x2,
             .i64x2 => .i64x2,
+            .f32x4 => .f32x4,
+            .f64x2 => .f64x2,
         };
     }
 
@@ -6953,6 +7347,17 @@ pub const Interpreter = struct {
         }
         const index: usize = @intCast(ll.args[2].read(u64));
         @memcpy(list.bytes.?[index..][0..16], ll.args[0].ptr[0..16]);
+        return self.rocListToValue(list, ll.ret_layout);
+    }
+
+    fn evalSimdStoreInPlace(self: *LirInterpreter, ll: LowLevelEvalInput) Error!Value {
+        const list_layout = try self.lowLevelArgLayout(ll, 1);
+        const list = self.valueToRocListForLayout(ll.args[1], list_layout);
+        const abi = self.layout_store.builtinListAbi(list_layout);
+        std.debug.assert(abi.elem_size == 1 or abi.elem_size == 2 or abi.elem_size == 4 or abi.elem_size == 8);
+        const index: usize = @intCast(ll.args[2].read(u64));
+        const offset = index * abi.elem_size;
+        @memcpy(list.bytes.?[offset..][0..16], ll.args[0].ptr[0..16]);
         return self.rocListToValue(list, ll.ret_layout);
     }
 
@@ -8090,6 +8495,66 @@ pub const Interpreter = struct {
         }
     }
 
+    fn evalBoxPrepareOverwrite(self: *LirInterpreter, boxed: Value, ret_layout: layout_mod.Idx, unique_args: u64) Error!Value {
+        const ret_layout_val = self.layout_store.getLayout(ret_layout);
+        switch (ret_layout_val.tag) {
+            .box_of_zst => return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout),
+            .box => {
+                const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
+                const data_ptr = self.readBoxedDataPointer(boxed) orelse {
+                    const result = try self.alloc(ret_layout);
+                    self.writeBoxedDataPointer(result, null);
+                    return result;
+                };
+
+                if (box_info.elem_size == 0 or (unique_args & 1) != 0 or builtins.utils.isUnique(data_ptr, &self.roc_ops)) {
+                    if (box_info.elem_size != 0 and box_info.contains_rc) {
+                        self.performBuiltinInternalRc(
+                            "interpreter.box_prepare_overwrite.payload_decref",
+                            .decref,
+                            .{ .ptr = data_ptr },
+                            box_info.elem_layout,
+                            1,
+                        );
+                    }
+                    const result = try self.alloc(ret_layout);
+                    self.writeBoxedDataPointer(result, data_ptr);
+                    return result;
+                }
+
+                self.performBuiltinInternalRc(
+                    "interpreter.box_prepare_overwrite.input_decref",
+                    .decref,
+                    boxed,
+                    ret_layout,
+                    1,
+                );
+
+                const fresh = try self.allocRocDataWithRc(
+                    box_info.elem_size,
+                    box_info.elem_alignment,
+                    box_info.contains_rc,
+                );
+
+                const result = try self.alloc(ret_layout);
+                self.writeBoxedDataPointer(result, fresh);
+                return result;
+            },
+            .scalar,
+            .list,
+            .list_of_zst,
+            .struct_,
+            .closure,
+            .erased_callable,
+            .zst,
+            .hole,
+            .tag_union,
+            .ptr,
+            .dynamic,
+            => return error.RuntimeError,
+        }
+    }
+
     fn evalErasedCaptureLoad(self: *LirInterpreter, capture_ptr: Value, ret_layout: layout_mod.Idx) Error!Value {
         if (ret_layout == .zst) return Value.zst;
 
@@ -8131,14 +8596,60 @@ pub const Interpreter = struct {
         return result;
     }
 
-    /// box_alloc_zeroed: a box_box whose payload is all zeroes—heap cell with
-    /// rc=1 and a zero-filled payload (so any box fields inside read as null).
-    fn evalBoxAllocZeroed(self: *LirInterpreter, ret_layout: layout_mod.Idx) Error!Value {
+    /// box_box: copy payload into heap (rc=1), frame stack, or scoped arena
+    /// according to explicit `alloc_storage`.
+    fn evalBoxBox(
+        self: *LirInterpreter,
+        arg: Value,
+        ret_layout: layout_mod.Idx,
+        alloc_storage: LIR.AllocStorage,
+        arena: ?*builtins.scoped_arena.ScopedArena,
+        stack_box_ptr: ?[*]u8,
+    ) Error!Value {
+        if (alloc_storage == .heap) {
+            return self.layoutRuntime().boxBox(self.valueHooks(), arg, ret_layout);
+        }
+        const ret_layout_val = self.layout_store.getLayout(ret_layout);
+        if (ret_layout_val.tag == .box_of_zst) return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout);
+        const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
+        const data_ptr = switch (alloc_storage) {
+            .heap => unreachable, // handled above
+            .stack_frame => blk: {
+                self.has_non_heap_allocs = true;
+                break :blk stack_box_ptr orelse unreachable; // frameSlotIndex pre-reserves a reusable slot for every .stack_frame box statement
+            },
+            .scoped_arena => try self.allocFromScopedArena(arena, @max(box_info.elem_size, 1), @max(box_info.elem_alignment, 1)),
+        };
+        if (box_info.elem_size > 0) {
+            @memcpy(data_ptr[0..box_info.elem_size], arg.ptr[0..box_info.elem_size]);
+        }
+        const boxed = try self.alloc(ret_layout);
+        self.writeBoxedDataPointer(boxed, data_ptr);
+        return boxed;
+    }
+
+    /// box_alloc_zeroed: a box_box whose payload is all zeroes—cell in heap
+    /// (rc=1), frame stack, or scoped arena with a zero-filled payload (so any
+    /// box fields inside read as null).
+    fn evalBoxAllocZeroed(
+        self: *LirInterpreter,
+        ret_layout: layout_mod.Idx,
+        alloc_storage: LIR.AllocStorage,
+        arena: ?*builtins.scoped_arena.ScopedArena,
+        stack_box_ptr: ?[*]u8,
+    ) Error!Value {
         const ret_layout_val = self.layout_store.getLayout(ret_layout);
         if (ret_layout_val.tag == .box_of_zst) return try self.layoutRuntime().allocBoxOfZstValue(self.valueHooks(), ret_layout);
 
         const box_info = self.layoutRuntime().boxAllocInfo(self.valueHooks(), ret_layout_val);
-        const data_ptr = try self.allocRocDataWithRc(box_info.elem_size, box_info.elem_alignment, box_info.contains_rc);
+        const data_ptr = switch (alloc_storage) {
+            .heap => try self.allocRocDataWithRc(box_info.elem_size, box_info.elem_alignment, box_info.contains_rc),
+            .stack_frame => blk: {
+                self.has_non_heap_allocs = true;
+                break :blk stack_box_ptr orelse unreachable; // frameSlotIndex pre-reserves a reusable slot for every .stack_frame box statement
+            },
+            .scoped_arena => try self.allocFromScopedArena(arena, @max(box_info.elem_size, 1), @max(box_info.elem_alignment, 1)),
+        };
         if (box_info.elem_size > 0) {
             @memset(data_ptr[0..box_info.elem_size], 0);
         }
