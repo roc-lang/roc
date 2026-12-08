@@ -55,7 +55,16 @@ fn write(fd: i32, buf: [*]const u8, len: usize) callconv(.c) isize {
 
 /// Instructions one `roc_realloc` executes when it grows an allocation holding
 /// `old_len` bytes to `2 * old_len` bytes.
-fn reallocInstructions(old_len: usize) !u64 {
+const TraceError = error{
+    ForkFailed,
+    ChildDidNotStop,
+    SingleStepFailed,
+    ContinueFailed,
+    TestUnexpectedResult,
+    TestExpectedEqual,
+};
+
+fn reallocInstructions(old_len: usize) TraceError!u64 {
     const alignment = 8;
     const old: [*]u8 = @ptrCast(roc_alloc(old_len, alignment));
     for (old[0..old_len], 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
