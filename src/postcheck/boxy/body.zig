@@ -9380,6 +9380,8 @@ pub const Builder = struct {
     pub fn finishCall(self: *Builder, callee: WorkerId, hidden_words: []const Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result_ty: TypeId) Allocator.Error!void {
         const explicit = try self.popValues(@intCast(arg_types.len));
         defer self.allocator.free(explicit);
+        const hand_on = self.hand_on_armed;
+        self.hand_on_armed = false;
         // Checking identifies compiler-provided operations explicitly. Emit
         // that operation at its checked instantiation, using the same path
         // as the wrapper's own body, rather than calling the wrapper.
@@ -9409,8 +9411,6 @@ pub const Builder = struct {
         // body's unconsumed reuse allocation to the variant receiving it,
         // whose table is the procedure's.
         var target_worker = direct;
-        const hand_on = self.hand_on_armed;
-        self.hand_on_armed = false;
         const reuse = try self.handOnReuse(hand_on, &target_worker, ret, true);
         const args = if (reuse) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
         defer self.allocator.free(args);
