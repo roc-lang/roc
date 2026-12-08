@@ -305,6 +305,7 @@ pub fn staticDataExports(lowered: *const lir.CheckedPipeline.LoweredProgram) std
     };
 }
 
+/// Frees exports returned by `staticDataExports`.
 pub fn freeStaticDataExports(exports: []lir.Program.StaticDataExport) void {
     static_materialization.deinitStaticData(std.testing.allocator, exports);
 }

@@ -54,23 +54,29 @@ fn inspect(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLi
     // The constant list is image data wherever the loop carries it, so
     // nothing retains or releases it.
     var list_layout: ?layout.Idx = null;
-    for (store.getCFStmts()) |stmt| switch (stmt) {
-        .assign_literal => |s| if (s.value == .static_data) {
-            const layout_idx = store.localLayout(s.target);
-            if (list_layout) |seen| try std.testing.expectEqual(seen, layout_idx);
-            list_layout = layout_idx;
-        },
-        else => {},
-    };
+    for (store.getCFStmts()) |stmt| {
+        if (stmt != .assign_literal or stmt.assign_literal.value != .static_data) continue;
+        const layout_idx = store.localLayout(stmt.assign_literal.target);
+        if (list_layout) |seen| try std.testing.expectEqual(seen, layout_idx);
+        list_layout = layout_idx;
+    }
     try std.testing.expect(list_layout != null);
     for (0..store.procSpecCount()) |index| {
         const body = store.getProcSpecImmediate(@fromBackingInt(@intCast(index))).body.get() orelse continue;
         var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(store, body, std.testing.allocator);
         defer walk.deinit();
-        while (try walk.next()) |stmt_id| switch (store.getCFStmt(stmt_id)) {
-            inline .incref, .decref, .decref_if_initialized => |s| try std.testing.expect(store.localLayout(s.value) != list_layout.?),
-            else => {},
-        };
+        while (try walk.next()) |stmt_id| {
+            const stmt = store.getCFStmt(stmt_id);
+            const counted = if (stmt == .incref)
+                stmt.incref.value
+            else if (stmt == .decref)
+                stmt.decref.value
+            else if (stmt == .decref_if_initialized)
+                stmt.decref_if_initialized.value
+            else
+                continue;
+            try std.testing.expect(store.localLayout(counted) != list_layout.?);
+        }
     }
 
     // The list's items are an `available_externally` constant LLVM can fold
