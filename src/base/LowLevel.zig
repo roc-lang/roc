@@ -1163,9 +1163,13 @@ pub const LowLevel = enum(u16) {
         .str_reserve = byType(.runtimeUniqueness(arg_0)),
         .str_release_excess_capacity = byType(.runtimeUniqueness(arg_0)).total(),
 
-        .str_drop_prefix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_drop_suffix = byType(.retainsSharingArgs(arg_0)).total(),
-        .str_substring_unsafe = byType(.retainsSharingArgs(arg_0)),
+        // A cut of a string never allocates and never consumes it: the
+        // result is the string itself or a seamless slice of its allocation.
+        // ARC solves it as a borrow of the string, and retains the result
+        // only where the cut must own its reference.
+        .str_drop_prefix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_drop_suffix = byType(.retainsResultBorrowingArgs(arg_0)).total(),
+        .str_substring_unsafe = byType(.retainsResultBorrowingArgs(arg_0)),
 
         .str_drop_prefix_caseless_ascii = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),
         .str_split_first = byType(.retainsOrReleasesSharingArgs(arg_0)).total(),

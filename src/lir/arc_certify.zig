@@ -6967,13 +6967,18 @@ const Certifier = struct {
         if (self.isRc(assign.target)) {
             if (self.store.stmtRow(assign.rc_effect).retain_result) {
                 // The result reads payload data out of the op's refcounted
-                // arguments; it borrows until the trailing incref lands.
+                // arguments; it borrows until the trailing incref lands. When
+                // the row names the arguments the result borrows, only those
+                // lend: a string cut borrows the string it cuts, not the
+                // prefix it compared against.
+                const borrows = self.store.stmtRow(assign.rc_effect).result_borrows_args;
                 var lenders_buffer: [64]ValueId = undefined;
                 var lender_count: usize = 0;
                 for (0..GuardedList.borrowLen(arg_locals)) |index| {
                     const arg = GuardedList.at(arg_locals, index);
                     if (index >= lenders_buffer.len) break;
                     if (!self.isRc(arg)) continue;
+                    if (borrows != 0 and (borrows & (@as(u64, 1) << @as(u6, @intCast(index)))) == 0) continue;
                     lenders_buffer[lender_count] = arg_values_buffer[index];
                     lender_count += 1;
                 }
