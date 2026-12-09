@@ -2289,10 +2289,8 @@ pub fn exprRowJoinEdge(program: anytype, expr: Expr) ?RowJoinEdge {
         // A nominal value is solved against its named type's backing; a
         // named type without one, and a compiler-generated `Fields` or
         // `Field` backing, leave it unrelated.
-        .nominal => |backing| if (generatedBacking(&program.types, expr.ty))
-            null
-        else if (namedBacking(&program.types, expr.ty)) |backing_ty|
-            .{ .value = program.getExpr(backing).ty, .destination = backing_ty }
+        .nominal => |backing| if (nominalExprJoinDestination(&program.types, expr.ty)) |destination|
+            .{ .value = program.getExpr(backing).ty, .destination = destination }
         else
             null,
         else => null,
@@ -2304,10 +2302,10 @@ pub fn exprRowJoinEdge(program: anytype, expr: Expr) ?RowJoinEdge {
 /// none; a compiler-generated backing is bound at its own type.
 pub fn patRowJoinEdge(program: anytype, pat: Pat) ?RowJoinEdge {
     return switch (pat.data) {
-        .nominal => |backing| if (generatedBacking(&program.types, pat.ty))
-            null
+        .nominal => |backing| if (nominalPatJoinDestination(&program.types, pat.ty)) |destination|
+            .{ .value = program.getPat(backing).ty, .destination = destination }
         else
-            .{ .value = program.getPat(backing).ty, .destination = namedBacking(&program.types, pat.ty) orelse pat.ty },
+            null,
         else => null,
     };
 }
@@ -2318,6 +2316,22 @@ pub fn stmtRowJoinEdge(program: anytype, stmt: Stmt) ?RowJoinEdge {
         .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
         else => null,
     };
+}
+
+/// What a nominal expression of type `ty` joins its backing's type against:
+/// its named type's backing, or nothing when the named type has none or its
+/// backing is compiler-generated.
+pub fn nominalExprJoinDestination(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    if (generatedBacking(types, ty)) return null;
+    return namedBacking(types, ty);
+}
+
+/// What a nominal pattern of type `ty` binds its backing pattern's type
+/// against: its named type's backing, or the named type itself when it has
+/// none, and nothing when its backing is compiler-generated.
+pub fn nominalPatJoinDestination(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    if (generatedBacking(types, ty)) return null;
+    return namedBacking(types, ty) orelse ty;
 }
 
 fn namedBacking(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
@@ -2334,13 +2348,6 @@ fn generatedBacking(types: *const Type.Store, ty: Type.TypeId) bool {
     const owner = content.named.builtin_owner.get() orelse return false;
     return owner == .fields or owner == .field;
 }
-
-/// Where a batch of rows appended to a program starts.
-pub const RowStarts = struct {
-    exprs: usize,
-    pats: usize,
-    stmts: usize,
-};
 
 /// Mutable builder-side Monotype program storage plus side arrays.
 pub const ProgramBuilder = struct {
@@ -2395,6 +2402,9 @@ pub const ProgramBuilder = struct {
     static_data_values: ProgramList(StaticDataValue, "static_data_values"),
     /// Every join edge among this program's rows (`RowJoinEdge`).
     row_join_edges: std.ArrayList(RowJoinEdge) = .empty,
+    /// Debug builds: whether a body's reserved rows still wait for their
+    /// copy, during which nothing else may add, change or read rows.
+    rows_copying: if (@import("builtin").mode == .debug) bool else void = if (@import("builtin").mode == .debug) false else {},
     /// Immutable descriptors live outside hot expression rows.
     comptime_value_roots: ProgramList(Common.ComptimeValueRoot, "comptime_value_roots") = .empty,
     comptime_sites: ProgramList(ComptimeSite, "comptime_sites"),
@@ -2748,31 +2758,25 @@ pub const ProgramBuilder = struct {
         return id;
     }
 
+    /// Mark whether a body's reserved rows still wait for their copy.
+    pub fn setRowsCopying(self: *ProgramBuilder, copying: bool) void {
+        if (@import("builtin").mode == .debug) self.rows_copying = copying;
+    }
+
+    fn assertRowsNotCopying(self: *const ProgramBuilder) void {
+        if (@import("builtin").mode == .debug and self.rows_copying) {
+            Common.invariant("Monotype program rows were used while a body's reserved rows were unwritten");
+        }
+    }
+
     pub fn addExpr(self: *ProgramBuilder, expr: Expr) std.mem.Allocator.Error!ExprId {
+        self.assertRowsNotCopying();
         const id: ExprId = @fromBackingInt(@intCast(@as(u32, @intCast(self.exprs.len()))));
         try self.exprs.append(self.allocator, expr);
         try self.expr_locs.append(self.allocator, self.current_loc);
         try self.expr_regions.append(self.allocator, self.current_region);
         if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
-    }
-
-    /// Record the join edges of the rows appended since `starts`, once every
-    /// row of the batch, children included, is in place.
-    pub fn recordRowJoinEdgesSince(self: *ProgramBuilder, starts: RowStarts) std.mem.Allocator.Error!void {
-        for (self.exprs.unsafeRawItemsForView()[starts.exprs..]) |expr| {
-            if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
-        }
-        for (self.pats.unsafeRawItemsForView()[starts.pats..]) |pat| {
-            if (patRowJoinEdge(self, pat)) |edge| try self.row_join_edges.append(self.allocator, edge);
-        }
-        for (self.stmts.unsafeRawItemsForView()[starts.stmts..]) |stmt| {
-            if (stmtRowJoinEdge(self, stmt)) |edge| try self.row_join_edges.append(self.allocator, edge);
-        }
-    }
-
-    pub fn rowStarts(self: *const ProgramBuilder) RowStarts {
-        return .{ .exprs = self.exprs.len(), .pats = self.pats.len(), .stmts = self.stmts.len() };
     }
 
     pub fn exprsView(self: *const ProgramBuilder) []const Expr {
@@ -2784,6 +2788,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn getExpr(self: *const ProgramBuilder, id: ExprId) Expr {
+        self.assertRowsNotCopying();
         return self.exprs.unsafeRawItemsForView()[@backingInt(id)];
     }
 
@@ -2792,6 +2797,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn setExpr(self: *ProgramBuilder, id: ExprId, expr: Expr) std.mem.Allocator.Error!void {
+        self.assertRowsNotCopying();
         self.exprs.set(@backingInt(id), expr);
         if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
     }
@@ -2801,6 +2807,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn getPat(self: *const ProgramBuilder, id: PatId) Pat {
+        self.assertRowsNotCopying();
         return self.pats.unsafeRawItemsForView()[@backingInt(id)];
     }
 
@@ -2850,6 +2857,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn addPat(self: *ProgramBuilder, pat: Pat) std.mem.Allocator.Error!PatId {
+        self.assertRowsNotCopying();
         const id: PatId = @fromBackingInt(@intCast(@as(u32, @intCast(self.pats.len()))));
         try self.pats.append(self.allocator, pat);
         if (patRowJoinEdge(self, pat)) |edge| try self.row_join_edges.append(self.allocator, edge);
@@ -2857,6 +2865,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn addStmt(self: *ProgramBuilder, stmt: Stmt) std.mem.Allocator.Error!StmtId {
+        self.assertRowsNotCopying();
         const id: StmtId = @fromBackingInt(@intCast(@as(u32, @intCast(self.stmts.len()))));
         try self.stmts.append(self.allocator, stmt);
         try self.stmt_locs.append(self.allocator, self.current_loc);

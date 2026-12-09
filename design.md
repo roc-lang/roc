@@ -21782,7 +21782,13 @@ cumulative relocation into the program. Digest caches are not part of a view,
 since the lane keeps filling them; the program computes its own. Ordinary bodies
 stream through a bounded executor session: the coordinator accepts completed
 shards strictly in request order and immediately makes discovered requests
-available to free lanes. Running and completed-but-unaccepted tasks share the
+available to free lanes. Accepting a shard commits everything about it except
+its rows, which it reserves at their final ids: what the rows read from a
+shared store (their types, labels, compile-time roots, capture operand spans
+and nominal construction layers) commits then, in row order, and the rows are
+written once free lanes have the discovered requests, before the coordinator
+waits or accepts another body. Nothing reads or grows the program's rows in
+between. Running and completed-but-unaccepted tasks share the
 same bounded window. Each immutable lane epoch is absorbed even when its body
 is discarded after an earlier shard committed its reservation, preserving cumulative lane ids.
 The pending FIFO is a reusable geometrically growing ring. Dispatch consumes
