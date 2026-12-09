@@ -5262,6 +5262,22 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"x\"" },
     },
     .{
+        // https://github.com/roc-lang/roc/issues/13447
+        // `fold` borrows the list it walks and owns its starting state, and
+        // this call passes one list as both.
+        .name = "issue 13447: folding a list into itself keeps the list alive while the fold reads it",
+        .source_kind = .module,
+        .source =
+        \\count : List(List(Str)) -> U64
+        \\count = |l|
+        \\    l.fold(l, |m, _| m.keep_if(|_| Bool.False)).len()
+        \\
+        \\main = count([["a"], ["b"]].map(|x| x))
+        ,
+        .expected = .{ .inspect_str = "0" },
+        .specialization_strategy = .boxy,
+    },
+    .{
         // A function definition under a non-function annotation whose where
         // clause constrains an introduced variable generalizes by its
         // right-hand side, so the rejected binding's scheme quantifies the

@@ -6870,6 +6870,12 @@ const Certifier = struct {
                 .borrowed => {},
             }
         }
+        // A borrowed position reads its argument until the callee returns, so
+        // its lender must stay live after the owned positions took their units.
+        for (0..GuardedList.borrowLen(arg_locals)) |index| {
+            if (callee_sig.paramMode(index) != .borrowed) continue;
+            _ = try self.requireLive(state, GuardedList.at(arg_locals, index));
+        }
 
         var target_value: ValueId = no_value;
         if (self.isRc(target)) {
@@ -8086,6 +8092,37 @@ test "certify checks a same-operation borrow after consuming its lender's unit" 
             try f.certify();
         } else {
             try testing.expectError(error.Certification, f.certify());
+            try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
+        }
+    }
+}
+
+test "certify checks a same-call borrow after consuming its lender's unit" {
+    for ([_]bool{ false, true }) |protect| {
+        var f = try CertifyTest.init(testing.allocator);
+        defer f.deinit();
+        const value = try f.local(.str);
+        const result = try f.local(.i64);
+        const callee = try f.store.addProcSpec(.{
+            .name = f.store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(1),
+            .args = LIR.LocalSpan.empty(),
+            .body = .none,
+            .ret_layout = .i64,
+        }, .none);
+        const ret = try f.ret(result);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try f.store.addLocalSpan(&.{ value, value }),
+            .next = if (protect) try f.decrefStmt(value, .str, ret) else ret,
+        } }, .test_fixture);
+        _ = try f.addProc(&.{value}, if (protect) try f.increfStmt(value, .str, call) else call, .i64);
+        const sigs = [_]arc_sig.RcSig{arc_sig.RcSig.all_owned.withBorrowedParam(0)};
+        if (protect) {
+            try f.certifyWith(.{ .sigs = &sigs });
+        } else {
+            try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
             try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
         }
     }

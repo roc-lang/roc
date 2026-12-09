@@ -28203,7 +28203,10 @@ generates constraints per statement:
 - `assign_call`: instantiate the callee's `RcSig`. A borrowed param position
   constrains the argument to be live across the call and emits nothing. An
   owned param position consumes the argument occurrence: a move when the
-  occurrence is final, an `incref` otherwise. A borrowed return position
+  occurrence is final, an `incref` otherwise. An argument the same call also
+  passes to a borrowed position is not final at its owned positions: each
+  takes an `incref`, and the caller's own unit lasts until the call returns.
+  A borrowed return position
   constrains the result's lifetime to the join of the lifetimes of the
   arguments it may borrow from; an owned return is a fresh owned resource.
 - `assign_call_erased`: the erased-callable ABI is a pinned all-owned
