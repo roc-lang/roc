@@ -3889,6 +3889,7 @@ const Lowerer = struct {
                     .link => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved link"),
                     .unbound => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved type"),
                     .mono => Common.invariant("direct Lambda Mono type lowering saw an unfinalized lazy Monotype leaf"),
+                    .image => Common.invariant("direct Lambda Mono type lowering saw an unexpanded delayed image"),
                     .primitive => |primitive| return try self.finishTypeVar(task, .{ .primitive = primitive }),
                     .zst => return try self.finishTypeVar(task, .zst),
                     .hole => return try self.finishTypeVar(task, .hole),
@@ -3923,7 +3924,7 @@ const Lowerer = struct {
                         .members = members,
                     } },
                     .lambda_set => .{ .callable = members },
-                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
+                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
                 });
             },
             TypeVarCursor.children => try self.acceptTypeChild(frame, task, input.?.ty),
@@ -3984,7 +3985,7 @@ const Lowerer = struct {
                 frame.index += 1;
             },
             .tag_union => try task.tys.append(self.allocator, lowered),
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
         }
     }
 
@@ -4079,7 +4080,7 @@ const Lowerer = struct {
                 frame.cursor = @backingInt(TypeVarCursor.named_declared_order);
                 return .{ .call = .{ .declared_order = .{ .span = named.declared_order, .env = env } } };
             },
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // cursor start returns for every content without children
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // cursor start returns for every content without children
         }
     }
 
