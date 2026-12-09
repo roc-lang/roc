@@ -1170,6 +1170,14 @@ pub const ModuleRef = struct {
         return self.pkg.getModule(self.module_id) orelse
             Coordinator.coordinatorInvariant("module reference named missing module {d} in package '{s}'", .{ self.module_id, self.pkg.name });
     }
+
+    fn lessThan(a: ModuleRef, b: ModuleRef) bool {
+        const package_order = std.mem.order(u8, a.pkg.name, b.pkg.name);
+        if (package_order != .eq) return package_order == .lt;
+        const name_order = std.mem.order(u8, a.module().name, b.module().name);
+        if (name_order != .eq) return name_order == .lt;
+        return a.module_id < b.module_id;
+    }
 };
 
 /// A package-qualified import (`pf.Stdout`) a module registered, with the
@@ -1196,31 +1204,104 @@ const PreparedModuleEntry = struct {
     mod: *ModuleState,
 };
 
-/// The dependency edges between the modules one evaluation finalizes: each
+/// The checked identities one evaluation's modules have and depend on: each
 /// module's direct imports, then the app values its platform requirements
-/// bind, in declaration order. Edges to modules outside the evaluation are
-/// absent.
-const PreparedModuleGraph = struct {
+/// bind, in declaration order.
+const PreparedModuleKeys = struct {
     entries: []const PreparedModuleEntry,
-    by_key: *const std.AutoHashMap([32]u8, usize),
 
-    fn nodeCount(self: PreparedModuleGraph) usize {
+    fn nodeCount(self: PreparedModuleKeys) usize {
         return self.entries.len;
     }
 
-    fn edgeCount(self: PreparedModuleGraph, node: usize) usize {
+    fn key(self: PreparedModuleKeys, node: usize) [32]u8 {
+        return self.entries[node].mod.checkedArtifact().?.key.bytes;
+    }
+
+    fn edgeKeyCount(self: PreparedModuleKeys, node: usize) usize {
         const artifact = self.entries[node].mod.checkedArtifact().?;
         return artifact.direct_import_module_keys.items().len + artifact.platform_required_bindings.bindings.items().len;
     }
 
-    fn edge(self: PreparedModuleGraph, node: usize, edge_index: usize) ?usize {
+    fn edgeKey(self: PreparedModuleKeys, node: usize, edge_index: usize) [32]u8 {
         const artifact = self.entries[node].mod.checkedArtifact().?;
         const imports = artifact.direct_import_module_keys.items();
-        const key = if (edge_index < imports.len)
+        return if (edge_index < imports.len)
             imports[edge_index].bytes
         else
             artifact.platform_required_bindings.bindings.items()[edge_index - imports.len].app_value.artifact.bytes;
-        return self.by_key.get(key);
+    }
+};
+
+/// The dependency edges between the modules one evaluation finalizes, by the
+/// checked identities `PreparedModuleKeys` gives. Edges to modules outside
+/// the evaluation are absent.
+///
+/// Packages that hold identical modules give one checked identity several
+/// modules here, each with its own artifact and its own constant store. A
+/// dependency names an identity, and its reader reads whichever artifact of
+/// that identity its lowering views, so an edge to an identity reaches every
+/// module that has it, in node order: all of them are finalized before the
+/// module that depends on them.
+const PreparedModuleGraph = struct {
+    /// The end of each node's run of `targets`.
+    edge_ends: []const usize,
+    targets: []const usize,
+
+    fn init(gpa: Allocator, keys: anytype) Allocator.Error!PreparedModuleGraph {
+        const node_count = keys.nodeCount();
+        // The nodes of each identity, chained through `next_same` from the
+        // first.
+        const Chain = struct { first: usize, last: usize };
+        var chains = std.AutoHashMap([32]u8, Chain).init(gpa);
+        defer chains.deinit();
+        const next_same = try gpa.alloc(?usize, node_count);
+        defer gpa.free(next_same);
+        @memset(next_same, null);
+        for (0..node_count) |node| {
+            const chain = try chains.getOrPut(keys.key(node));
+            if (chain.found_existing) {
+                next_same[chain.value_ptr.last] = node;
+                chain.value_ptr.last = node;
+            } else {
+                chain.value_ptr.* = .{ .first = node, .last = node };
+            }
+        }
+
+        const edge_ends = try gpa.alloc(usize, node_count);
+        errdefer gpa.free(edge_ends);
+        var targets = std.ArrayList(usize).empty;
+        errdefer targets.deinit(gpa);
+        for (0..node_count) |node| {
+            for (0..keys.edgeKeyCount(node)) |edge_index| {
+                const chain = chains.get(keys.edgeKey(node, edge_index)) orelse continue;
+                var target: ?usize = chain.first;
+                while (target) |index| : (target = next_same[index]) try targets.append(gpa, index);
+            }
+            edge_ends[node] = targets.items.len;
+        }
+        return .{ .edge_ends = edge_ends, .targets = try targets.toOwnedSlice(gpa) };
+    }
+
+    fn deinit(self: PreparedModuleGraph, gpa: Allocator) void {
+        gpa.free(self.targets);
+        gpa.free(self.edge_ends);
+    }
+
+    fn nodeCount(self: PreparedModuleGraph) usize {
+        return self.edge_ends.len;
+    }
+
+    fn edgeStart(self: PreparedModuleGraph, node: usize) usize {
+        return if (node == 0) 0 else self.edge_ends[node - 1];
+    }
+
+    fn edgeCount(self: PreparedModuleGraph, node: usize) usize {
+        return self.edge_ends[node] - self.edgeStart(node);
+    }
+
+    fn edge(self: PreparedModuleGraph, node: usize, edge_index: usize) ?usize {
+        return self.targets[self.edgeStart(node) + edge_index];
     }
 };
 
@@ -1298,6 +1379,51 @@ test "dependency post-order follows edges in order and emits each node after its
     var order: [edges.len]usize = undefined;
     try dependencyPostOrder(gpa, DependencyPostOrderTestGraph{ .edges = &edges }, &order);
     try std.testing.expectEqualSlices(usize, &.{ 2, 3, 1, 0, 4, 5 }, &order);
+}
+
+const PreparedModuleKeysTestGraph = struct {
+    keys: []const u8,
+    edge_keys: []const []const u8,
+
+    fn nodeCount(self: PreparedModuleKeysTestGraph) usize {
+        return self.keys.len;
+    }
+
+    fn key(self: PreparedModuleKeysTestGraph, node: usize) [32]u8 {
+        return @splat(self.keys[node]);
+    }
+
+    fn edgeKeyCount(self: PreparedModuleKeysTestGraph, node: usize) usize {
+        return self.edge_keys[node].len;
+    }
+
+    fn edgeKey(self: PreparedModuleKeysTestGraph, node: usize, edge_index: usize) [32]u8 {
+        return @splat(self.edge_keys[node][edge_index]);
+    }
+};
+
+test "issue 13662: every module of a checked identity is finalized before a module that depends on it" {
+    const gpa = std.testing.allocator;
+    // Two packages hold identical `Reader` (r) and `Tables` (t) modules, and
+    // each has a module of its own (a, b) that reads `Reader`:
+    // a/A, a/Reader, a/Tables, b/B, b/Reader, b/Tables. `x` is a dependency
+    // outside the evaluation.
+    const keys = PreparedModuleKeysTestGraph{
+        .keys = "artbrt",
+        .edge_keys = &.{ "xr", "t", "", "r", "t", "" },
+    };
+    const graph = try PreparedModuleGraph.init(gpa, keys);
+    defer graph.deinit(gpa);
+
+    // An edge reaches every module of the identity it names, in node order.
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 2, 5, 1, 4, 2, 5 }, graph.targets);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4, 4, 6, 8, 8 }, graph.edge_ends);
+
+    var order: [6]usize = undefined;
+    try dependencyPostOrder(gpa, graph, &order);
+    // Both `Tables` precede both `Reader`, which precede both readers of it,
+    // so a reader finds the constant complete in whichever artifact it views.
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 1, 4, 0, 3 }, &order);
 }
 
 fn dependencyPostOrderOnSmallStack(edges: []const []const ?usize, order: []usize, result: *Allocator.Error!void) void {
@@ -3602,12 +3728,38 @@ pub const Coordinator = struct {
         return artifact;
     }
 
+    /// Remove `mod` from `checked_artifact_index` when it is the registered
+    /// owner of its checked identity, promoting the lowest remaining sibling
+    /// artifact of that identity if another package still holds it.
     fn unregisterCheckedArtifact(self: *Coordinator, mod: *ModuleState) void {
-        if (mod.checkedArtifact()) |artifact| {
-            _ = self.checked_artifact_index.remove(artifact.key.bytes);
+        const artifact = mod.checkedArtifact() orelse return;
+        const key = artifact.key.bytes;
+        const entry = self.checked_artifact_index.getPtr(key) orelse return;
+        if (entry.module() != mod) return;
+
+        var replacement: ?ModuleRef = null;
+        var packages = self.packages.iterator();
+        while (packages.next()) |package_entry| {
+            const pkg = package_entry.value_ptr.*;
+            for (pkg.modules.items, 0..) |*candidate, raw| {
+                if (candidate == mod) continue;
+                const candidate_artifact = candidate.checkedArtifact() orelse continue;
+                if (!std.mem.eql(u8, &candidate_artifact.key.bytes, &key)) continue;
+                const ref: ModuleRef = .{ .pkg = pkg, .module_id = @intCast(raw) };
+                if (replacement == null or ModuleRef.lessThan(ref, replacement.?)) replacement = ref;
+            }
+        }
+        if (replacement) |ref| {
+            entry.* = ref;
+        } else {
+            _ = self.checked_artifact_index.remove(key);
         }
     }
 
+    /// Record `mod`'s checked artifact in `checked_artifact_index`. When
+    /// several packages hold byte-identical modules of the same checked
+    /// identity, the lowest `(package, module)` owner wins regardless of
+    /// worker completion order.
     fn registerCheckedArtifact(
         self: *Coordinator,
         pkg: *PackageState,
@@ -3615,10 +3767,11 @@ pub const Coordinator = struct {
     ) Allocator.Error!void {
         const artifact = mod.checkedArtifact() orelse return;
         const module_id = moduleIdForPtr(pkg, mod) orelse base.invariant("compile.coordinator could not locate checked artifact module {s} in package {s}", .{ mod.name, pkg.name });
-        try self.checked_artifact_index.put(artifact.key.bytes, .{
-            .pkg = pkg,
-            .module_id = module_id,
-        });
+        const ref: ModuleRef = .{ .pkg = pkg, .module_id = module_id };
+        const entry = try self.checked_artifact_index.getOrPut(artifact.key.bytes);
+        if (!entry.found_existing or ModuleRef.lessThan(ref, entry.value_ptr.*)) {
+            entry.value_ptr.* = ref;
+        }
     }
 
     /// `registerCheckedArtifact` for a module that has an artifact, after the
@@ -3627,10 +3780,11 @@ pub const Coordinator = struct {
         const artifact = mod.checkedArtifact().?;
         const module_id = moduleIdForPtr(pkg, mod) orelse
             coordinatorInvariant("could not locate checked artifact module {s} in package {s}", .{ mod.name, pkg.name });
-        self.checked_artifact_index.putAssumeCapacity(artifact.key.bytes, .{
-            .pkg = pkg,
-            .module_id = module_id,
-        });
+        const ref: ModuleRef = .{ .pkg = pkg, .module_id = module_id };
+        const entry = self.checked_artifact_index.getOrPutAssumeCapacity(artifact.key.bytes);
+        if (!entry.found_existing or ModuleRef.lessThan(ref, entry.value_ptr.*)) {
+            entry.value_ptr.* = ref;
+        }
     }
 
     fn moduleIdForPtr(pkg: *PackageState, mod: *ModuleState) ?ModuleId {
@@ -3992,12 +4146,13 @@ pub const Coordinator = struct {
                 return std.mem.lessThan(u8, a.mod.name, b.mod.name);
             }
         }.lessThan);
-        var indices = std.AutoHashMap([32]u8, usize).init(self.gpa);
-        defer indices.deinit();
-        for (entries.items, 0..) |entry, index| try indices.put(entry.mod.checkedArtifact().?.key.bytes, index);
         const order = try self.gpa.alloc(usize, entries.items.len);
         defer self.gpa.free(order);
-        try dependencyPostOrder(self.gpa, PreparedModuleGraph{ .entries = entries.items, .by_key = &indices }, order);
+        {
+            const graph = try PreparedModuleGraph.init(self.gpa, PreparedModuleKeys{ .entries = entries.items });
+            defer graph.deinit(self.gpa);
+            try dependencyPostOrder(self.gpa, graph, order);
+        }
         var ordered_modules = std.ArrayList(eval.CompileTimeFinalization.ProgramModule).empty;
         defer ordered_modules.deinit(self.gpa);
         try ordered_modules.ensureTotalCapacity(self.gpa, order.len);
@@ -15648,4 +15803,67 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.programs.items.len);
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
+}
+
+test "issue 13662: checked_artifact_index picks canonical owner deterministically and preserves siblings on unregister" {
+    const allocator = std.testing.allocator;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, std.testing.io),
+        .lss,
+    );
+    defer coord.deinit();
+
+    const pkg_one = try coord.ensurePackage("one", "/test/one");
+    const pkg_two = try coord.ensurePackage("two", "/test/two");
+    const one_id = try pkg_one.ensureModule(allocator, "Tables", "/test/one/Tables.roc");
+    const two_id = try pkg_two.ensureModule(allocator, "Tables", "/test/two/Tables.roc");
+    const mod_one = pkg_one.getModule(one_id).?;
+    const mod_two = pkg_two.getModule(two_id).?;
+
+    const shared_key: check.CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = @splat(0xab) };
+    var art_one: CheckedModuleArtifact = undefined;
+    art_one.key = shared_key;
+    var art_two: CheckedModuleArtifact = undefined;
+    art_two.key = shared_key;
+
+    mod_one.semantic = .{ .module_env = undefined, .checked_artifact = &art_one };
+    defer mod_one.semantic = null;
+    mod_two.semantic = .{ .module_env = undefined, .checked_artifact = &art_two };
+    defer mod_two.semantic = null;
+
+    // Registering the higher-ordered package first, then the lower-ordered one,
+    // selects "one".
+    try coord.registerCheckedArtifact(pkg_two, mod_two);
+    try std.testing.expectEqual(mod_two, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+    try coord.registerCheckedArtifact(pkg_one, mod_one);
+    try std.testing.expectEqual(mod_one, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+
+    // Re-registering the higher-ordered package (via either registration entry
+    // point) leaves the canonical owner intact.
+    try coord.registerCheckedArtifact(pkg_two, mod_two);
+    try std.testing.expectEqual(mod_one, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+    try coord.checked_artifact_index.ensureUnusedCapacity(1);
+    coord.registerReservedCheckedArtifact(pkg_two, mod_two);
+    try std.testing.expectEqual(mod_one, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+
+    // Unregistering the non-canonical sibling does not remove the key.
+    coord.unregisterCheckedArtifact(mod_two);
+    try std.testing.expectEqual(mod_one, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+
+    // Unregistering the canonical owner promotes the remaining sibling rather
+    // than leaving the shared identity absent.
+    coord.unregisterCheckedArtifact(mod_one);
+    try std.testing.expectEqual(mod_two, coord.checked_artifact_index.get(shared_key.bytes).?.module());
+    mod_one.semantic = null;
+
+    // Unregistering the last remaining holder removes the key.
+    coord.unregisterCheckedArtifact(mod_two);
+    try std.testing.expect(coord.checked_artifact_index.get(shared_key.bytes) == null);
 }

@@ -2192,7 +2192,9 @@ fn finalizeProgramBoxy(
 /// because the writer completes a module after its imports.
 /// It completes pending value-form roots before either evaluator runs.
 /// Every artifact of one checked identity owns its own store, so each
-/// completes its own roots.
+/// completes its own roots, and a root reads an imported constant from
+/// whichever artifact of its identity the schema views. `modules` therefore
+/// holds every artifact of an identity before any module that imports it.
 fn completeValueFormRoots(
     allocator: Allocator,
     modules: []const ProgramModule,

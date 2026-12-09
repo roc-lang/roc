@@ -2622,7 +2622,13 @@ after the readers it reads (`valueFormReaderOrder`); across modules it
 completes a module after its imports, whose roots finalization completes
 first in either order it runs modules in (a module's evaluation during
 checking starts once its imports are complete, and a program's finalization
-takes its modules in dependency order). A read records no root read
+takes its modules in dependency order). Packages that hold identical modules
+give one checked identity several artifacts, each with its own store; the
+coordinator's checked-artifact index selects the lowest `(package, module)`
+owner deterministically (preserving the key while any sibling still holds it)
+and the dependency order places every artifact of an identity before any
+module that imports the identity (`PreparedModuleGraph`): the constant a root
+reads is complete in whichever artifact it is read from. A read records no root read
 (`CompileTimeRootReadTable`), as no `.boxy` evaluation of a root does: the
 read root is complete whenever the reader is. The checked artifact still carries each such root's
 request, entry wrapper template, and const template: the root graph walks no
