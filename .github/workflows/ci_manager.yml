@@ -774,7 +774,8 @@ jobs:
               # "ROC_CI_PAD_<run>=xy" plus its terminating NUL is 16 bytes.
               extra_env="$extra_env ROC_CI_PAD_$run=xy"
               if ! $fixed_stack env $extra_env "$exe" >actual_stdout 2>actual_stderr; then
-                echo "$exe failed with $run extra environment variables. Its stderr:"
+                echo "$exe failed with $run extra environment variables. The end of its stdout, then its stderr:"
+                tail -n 5 actual_stdout
                 cat actual_stderr
                 exit 1
               fi
