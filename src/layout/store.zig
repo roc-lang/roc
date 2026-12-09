@@ -1220,6 +1220,26 @@ pub const Store = struct {
         };
     }
 
+    /// Whether a slot edge between two nodes of one size cycle is boxed. A
+    /// struct's slot edge is boxed. A tag union's payload edge is boxed unless
+    /// the payload resolves through nominal wrappers to a struct, which stays
+    /// inline with its own slot edges in the cycle boxed. A nominal has its
+    /// backing's layout, so spelling a type as a nominal node over its backing
+    /// or as the backing alone never changes which slots are boxed.
+    fn boxesRecursiveSlotEdge(graph: *const LayoutGraph, parent_id: GraphNodeId, child_id: GraphNodeId) bool {
+        return switch (graph.getNode(parent_id)) {
+            .struct_ => true,
+            .tag_union => switch (RecursiveGraphAnalysis.resolveNominalRef(graph, .{ .local = child_id })) {
+                .canonical => base.invariant("layout.Store invariant violated: a size cycle's payload resolved to a canonical layout", .{}),
+                .local => |resolved_id| switch (graph.getNode(resolved_id)) {
+                    .struct_ => false,
+                    .pending, .committed, .nominal, .box, .list, .closure, .erased_callable, .tag_union => true,
+                },
+            },
+            .pending, .committed, .nominal, .box, .list, .closure, .erased_callable => false,
+        };
+    }
+
     /// Canonically intern a whole temporary logical layout graph.
     /// This is the one shared commit point where recursive nominal size cycles
     /// become explicit box layouts for final executable `LIR` consumption.
@@ -1606,12 +1626,9 @@ pub const Store = struct {
                                     .canonical => {},
                                     .local => |child_id| {
                                         if (self_finder.component_ids.get(@backingInt(child_id)) != @as(LayoutComponentId, @fromBackingInt(component_id))) continue;
-                                        switch (self_finder.graph.getNode(child_id)) {
-                                            .struct_ => {},
-                                            .pending, .committed, .nominal, .box, .list, .closure, .erased_callable, .tag_union => {
-                                                has_boxable_slot_edge = true;
-                                                break;
-                                            },
+                                        if (boxesRecursiveSlotEdge(self_finder.graph, member, child_id)) {
+                                            has_boxable_slot_edge = true;
+                                            break;
                                         }
                                     },
                                 }
@@ -1888,14 +1905,7 @@ pub const Store = struct {
                     return false;
                 }
 
-                return switch (self_finalizer.graph.getNode(parent_id)) {
-                    .struct_ => true,
-                    .tag_union => switch (self_finalizer.graph.getNode(child_id)) {
-                        .struct_ => false,
-                        .pending, .committed, .nominal, .box, .list, .closure, .erased_callable, .tag_union => true,
-                    },
-                    .pending, .committed, .nominal, .box, .list, .closure, .erased_callable => false,
-                };
+                return boxesRecursiveSlotEdge(self_finalizer.graph, parent_id, child_id);
             }
 
             fn recursiveSlotTargetLayout(
@@ -2201,14 +2211,7 @@ pub const Store = struct {
                     return false;
                 }
 
-                return switch (self_resolver.graph.getNode(parent_id)) {
-                    .struct_ => true,
-                    .tag_union => switch (self_resolver.graph.getNode(child_id)) {
-                        .struct_ => false,
-                        .pending, .committed, .nominal, .box, .list, .closure, .erased_callable, .tag_union => true,
-                    },
-                    .pending, .committed, .nominal, .box, .list, .closure, .erased_callable => false,
-                };
+                return boxesRecursiveSlotEdge(self_resolver.graph, parent_id, child_id);
             }
 
             fn recursiveSlotTargetLayout(
@@ -4336,6 +4339,60 @@ test "commitGraph gives a recursion box and an explicit Box of the same type one
         const fields = try commitRecursionBoxBesideExplicitBox(&store, box_first);
         try testing.expectEqual(LayoutTag.box, store.getLayout(fields[0]).tag);
         try testing.expectEqual(fields[0], fields[1]);
+    }
+}
+
+test "commitGraph lays out a recursive union's nominal record payload as the record itself (issue #13581)" {
+    const testing = std.testing;
+
+    // Axis := { first : Node }
+    // Node := [Ax(Axis), Win(U64)]
+    //
+    // A nominal has its backing's layout, so the `Ax` payload is the record
+    // stored inline with `first` boxed, whether the graph spells `Axis` and
+    // `Node` as nominal nodes over their backings or as the backings alone.
+    // A host lays `Node` out from one spelling and compiled code reads it
+    // from the other.
+    for ([_]bool{ false, true }) |nominal_nodes| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+
+        var graph = LayoutGraph{};
+        defer graph.deinit(testing.allocator);
+        const union_node = try graph.reserveNode(testing.allocator);
+        const record_node = try graph.reserveNode(testing.allocator);
+        var node_ref: GraphRef = .{ .local = union_node };
+        var axis_ref: GraphRef = .{ .local = record_node };
+        if (nominal_nodes) {
+            const node_nominal = try graph.reserveNode(testing.allocator);
+            const axis_nominal = try graph.reserveNode(testing.allocator);
+            graph.setNode(node_nominal, .{ .nominal = node_ref });
+            graph.setNode(axis_nominal, .{ .nominal = axis_ref });
+            node_ref = .{ .local = node_nominal };
+            axis_ref = .{ .local = axis_nominal };
+        }
+        graph.setNode(record_node, .{ .struct_ = try graph.appendFields(testing.allocator, &[_]graph_mod.Field{
+            .{ .index = 0, .child = node_ref },
+        }) });
+        graph.setNode(union_node, .{ .tag_union = try graph.appendRefs(testing.allocator, &[_]GraphRef{ axis_ref, .{ .canonical = .u64 } }) });
+
+        var commit = try store.commitGraph(&graph, node_ref);
+        defer commit.deinit(testing.allocator);
+
+        const root = store.getLayout(commit.root_idx);
+        try testing.expectEqual(LayoutTag.tag_union, root.tag);
+        const info = store.getTagUnionInfo(root);
+        try testing.expectEqual(@as(usize, 2), info.variants.len);
+        try testing.expectEqual(Idx.u64, info.variants.get(1).payload_layout);
+
+        const ax_payload = store.getLayout(info.variants.get(0).payload_layout);
+        try testing.expectEqual(LayoutTag.struct_, ax_payload.tag);
+        const first = store.getLayout(store.getStructFieldLayoutByOriginalIndex(ax_payload.getStruct().idx, 0));
+        try testing.expectEqual(LayoutTag.box, first.tag);
+        try testing.expectEqual(commit.root_idx, first.getIdx());
+
+        try testing.expectEqual(@as(u32, 8), info.discriminant_offset);
+        try testing.expectEqual(@as(u32, 16), info.size());
     }
 }
 
