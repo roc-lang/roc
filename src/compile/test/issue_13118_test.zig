@@ -112,10 +112,9 @@ fn countLoopCarriedRecords(store: *const lir.LirStore, layouts: *const layout.St
                 for (0..collections.GuardedList.borrowLen(params)) |index| {
                     const param = collections.GuardedList.at(params, index);
                     const param_layout = layouts.getLayout(store.localLayout(param));
-                    const aggregate = switch (param_layout.tag) {
-                        .struct_, .tag_union, .closure => true,
-                        else => false,
-                    };
+                    const aggregate = param_layout.tag == .struct_ or
+                        param_layout.tag == .tag_union or
+                        param_layout.tag == .closure;
                     if (aggregate and layouts.layoutContainsRefcounted(param_layout)) loop_carried_records += 1;
                 }
             }
