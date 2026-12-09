@@ -2267,6 +2267,81 @@ pub const ProgramView = struct {
     }
 };
 
+/// One relation between a value's Monotype and its destination's that may
+/// relate two different Monotypes, so a row join may change a row through it
+/// (design.md "Row Joins"): a row widening, a typed boundary, a `return` and
+/// its function's result, and a nominal expression's or pattern's backing and
+/// its named type's backing. Every program records one for each of these it
+/// holds when it creates or rewrites it, and Lambda Solved finds the
+/// row-joined Monotypes from them (`RowJoins.joinedTypes`).
+pub const RowJoinEdge = struct {
+    value: Type.TypeId,
+    destination: Type.TypeId,
+};
+
+/// The join edge `expr` makes, reading its children's types from `program`
+/// (a Monotype or lifted program).
+pub fn exprRowJoinEdge(program: anytype, expr: Expr) ?RowJoinEdge {
+    return switch (expr.data) {
+        .row_widen => |widen| .{ .value = program.getExpr(widen.value).ty, .destination = expr.ty },
+        .typed_boundary => |boundary| .{ .value = program.getExpr(boundary.value).ty, .destination = expr.ty },
+        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        // A nominal value is solved against its named type's backing; a
+        // named type without one, and a compiler-generated `Fields` or
+        // `Field` backing, leave it unrelated.
+        .nominal => |backing| if (generatedBacking(&program.types, expr.ty))
+            null
+        else if (namedBacking(&program.types, expr.ty)) |backing_ty|
+            .{ .value = program.getExpr(backing).ty, .destination = backing_ty }
+        else
+            null,
+        else => null,
+    };
+}
+
+/// The join edge `pat` makes: a nominal pattern's backing is bound against
+/// its named type's backing, or against the named type itself when it has
+/// none; a compiler-generated backing is bound at its own type.
+pub fn patRowJoinEdge(program: anytype, pat: Pat) ?RowJoinEdge {
+    return switch (pat.data) {
+        .nominal => |backing| if (generatedBacking(&program.types, pat.ty))
+            null
+        else
+            .{ .value = program.getPat(backing).ty, .destination = namedBacking(&program.types, pat.ty) orelse pat.ty },
+        else => null,
+    };
+}
+
+/// The join edge `stmt` makes.
+pub fn stmtRowJoinEdge(program: anytype, stmt: Stmt) ?RowJoinEdge {
+    return switch (stmt) {
+        .return_ => |ret| .{ .value = program.getExpr(ret.value).ty, .destination = ret.target },
+        else => null,
+    };
+}
+
+fn namedBacking(types: *const Type.Store, ty: Type.TypeId) ?Type.TypeId {
+    const content = types.get(ty);
+    if (content != .named) return null;
+    return if (content.named.backing.get()) |backing| backing.ty else null;
+}
+
+/// Whether `ty` is a `Fields` or `Field` nominal, whose backing the compiler
+/// generates.
+fn generatedBacking(types: *const Type.Store, ty: Type.TypeId) bool {
+    const content = types.get(ty);
+    if (content != .named) return false;
+    const owner = content.named.builtin_owner.get() orelse return false;
+    return owner == .fields or owner == .field;
+}
+
+/// Where a batch of rows appended to a program starts.
+pub const RowStarts = struct {
+    exprs: usize,
+    pats: usize,
+    stmts: usize,
+};
+
 /// Mutable builder-side Monotype program storage plus side arrays.
 pub const ProgramBuilder = struct {
     /// See `MonotypeLifted.Ast.Program.retains_declared_captures`.
@@ -2318,6 +2393,8 @@ pub const ProgramBuilder = struct {
     comptime_value_reads: ProgramList(Common.ComptimeValueRoot, "comptime_value_reads"),
     runtime_schema_requests: ProgramList(RuntimeSchemaRequest, "runtime_schema_requests"),
     static_data_values: ProgramList(StaticDataValue, "static_data_values"),
+    /// Every join edge among this program's rows (`RowJoinEdge`).
+    row_join_edges: std.ArrayList(RowJoinEdge) = .empty,
     /// Immutable descriptors live outside hot expression rows.
     comptime_value_roots: ProgramList(Common.ComptimeValueRoot, "comptime_value_roots") = .empty,
     comptime_sites: ProgramList(ComptimeSite, "comptime_sites"),
@@ -2443,6 +2520,7 @@ pub const ProgramBuilder = struct {
         }
         try result.local_names.appendSlice(allocator, self.local_names.unsafeRawItemsForView());
         result.local_name_table = try self.local_name_table.clone(allocator);
+        try result.row_join_edges.appendSlice(allocator, self.row_join_edges.items);
         result.next_symbol = self.next_symbol;
         result.current_loc = self.current_loc;
         result.current_region = self.current_region;
@@ -2450,6 +2528,7 @@ pub const ProgramBuilder = struct {
     }
 
     pub fn deinit(self: *ProgramBuilder) void {
+        self.row_join_edges.deinit(self.allocator);
         self.local_name_table.deinit(self.allocator);
         self.local_names.deinit(self.allocator);
         self.stmt_regions.deinit(self.allocator);
@@ -2674,7 +2753,26 @@ pub const ProgramBuilder = struct {
         try self.exprs.append(self.allocator, expr);
         try self.expr_locs.append(self.allocator, self.current_loc);
         try self.expr_regions.append(self.allocator, self.current_region);
+        if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
+    }
+
+    /// Record the join edges of the rows appended since `starts`, once every
+    /// row of the batch, children included, is in place.
+    pub fn recordRowJoinEdgesSince(self: *ProgramBuilder, starts: RowStarts) std.mem.Allocator.Error!void {
+        for (self.exprs.unsafeRawItemsForView()[starts.exprs..]) |expr| {
+            if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
+        }
+        for (self.pats.unsafeRawItemsForView()[starts.pats..]) |pat| {
+            if (patRowJoinEdge(self, pat)) |edge| try self.row_join_edges.append(self.allocator, edge);
+        }
+        for (self.stmts.unsafeRawItemsForView()[starts.stmts..]) |stmt| {
+            if (stmtRowJoinEdge(self, stmt)) |edge| try self.row_join_edges.append(self.allocator, edge);
+        }
+    }
+
+    pub fn rowStarts(self: *const ProgramBuilder) RowStarts {
+        return .{ .exprs = self.exprs.len(), .pats = self.pats.len(), .stmts = self.stmts.len() };
     }
 
     pub fn exprsView(self: *const ProgramBuilder) []const Expr {
@@ -2693,8 +2791,9 @@ pub const ProgramBuilder = struct {
         return self.exprs.get(index);
     }
 
-    pub fn setExpr(self: *ProgramBuilder, id: ExprId, expr: Expr) void {
+    pub fn setExpr(self: *ProgramBuilder, id: ExprId, expr: Expr) std.mem.Allocator.Error!void {
         self.exprs.set(@backingInt(id), expr);
+        if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
     }
 
     pub fn patCount(self: *const ProgramBuilder) usize {
@@ -2753,6 +2852,7 @@ pub const ProgramBuilder = struct {
     pub fn addPat(self: *ProgramBuilder, pat: Pat) std.mem.Allocator.Error!PatId {
         const id: PatId = @fromBackingInt(@intCast(@as(u32, @intCast(self.pats.len()))));
         try self.pats.append(self.allocator, pat);
+        if (patRowJoinEdge(self, pat)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -2761,6 +2861,7 @@ pub const ProgramBuilder = struct {
         try self.stmts.append(self.allocator, stmt);
         try self.stmt_locs.append(self.allocator, self.current_loc);
         try self.stmt_regions.append(self.allocator, self.current_region);
+        if (stmtRowJoinEdge(self, stmt)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -3247,7 +3348,7 @@ test "completed monotype type id verifier requires frozen in-bounds type ids" {
 
     var out_of_bounds_expr = program.getExpr(expr_id);
     out_of_bounds_expr.ty = @fromBackingInt(@intCast(99));
-    program.setExpr(expr_id, out_of_bounds_expr);
+    try program.setExpr(expr_id, out_of_bounds_expr);
     try std.testing.expectEqual(
         CompletedTypeIdVerifyError.expr_type_out_of_bounds,
         program.view().verifyCompletedTypeIds().?,
@@ -3379,7 +3480,7 @@ test "setExpr resolves slot after RHS append" {
     const target = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const rhs = try program.addExpr(.{ .ty = unit_ty, .data = .uninitialized });
 
-    program.setExpr(target, .{ .ty = unit_ty, .data = .{ .nominal = rhs } });
+    try program.setExpr(target, .{ .ty = unit_ty, .data = .{ .nominal = rhs } });
 
     try std.testing.expectEqual(ExprData{ .nominal = rhs }, program.getExpr(target).data);
 }

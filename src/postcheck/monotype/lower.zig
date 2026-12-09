@@ -21521,6 +21521,7 @@ const BodyDraftStore = struct {
             });
         }
 
+        const row_starts = program.rowStarts();
         try program.pats.ensureUnusedCapacity(program.allocator, self.pats.items.len);
         for (self.pats.items, 0..) |pat, index| {
             if (!ids.retained(.pats, index)) continue;
@@ -21608,6 +21609,7 @@ const BodyDraftStore = struct {
             program.stmt_locs.appendAssumeCapacity(ids.sourceLoc(self.stmt_locs.items[index]));
             program.stmt_regions.appendAssumeCapacity(self.stmt_regions.items[index]);
         }
+        try program.recordRowJoinEdgesSince(row_starts);
 
         try program.fns.ensureUnusedCapacity(program.allocator, self.fns.items.len);
         for (self.fns.items, 0..) |fn_, index| {

@@ -108,7 +108,7 @@ pub fn copyInside(program: *Ast.Program, parent: Ast.ExprId, shared: []const Ast
         }
     }
     if (!any) return;
-    program.setExprData(parent, try copier.assembledData(data, inside));
+    try program.setExprData(parent, try copier.assembledData(data, inside));
 }
 
 /// Adds an own local for each local a `copyBindingOwnLocals` copy binds.
