@@ -1923,22 +1923,26 @@ pub const Builder = struct {
     /// The word of `callee`'s type table at the inputs `inputs`.
     pub fn tableWord(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!Word {
         if (std.debug.runtime_safety and self.program.inputCount(callee) != inputs.len) invariant("a type table's inputs differ from its worker's");
+        // A reuse variant's body is its original's body, so the two share
+        // one table, which every recipe names by the original
+        // (`Program.reuseOriginal`): a variant's body demands exactly its
+        // original's recipes, and an encoding never names a variant.
+        const owner = self.program.reuseOriginal(callee);
         // This worker's table at its own inputs, in order, is the table it
         // holds, so a call of itself at its own instantiation passes that
-        // table along unchanged (design.md "Tail Return Continuations"). A
-        // reuse variant's call of the procedure it varies does too: their
-        // bodies are one body, so their tables have one layout.
+        // table along unchanged (design.md "Tail Return Continuations").
         if (self.isSelf(callee) and self.table_local != null and self.isOwnInputs(inputs)) {
             return .{ .recipe = try self.recipes.intern(.{ .scope_table = 0 }) };
         }
         try self.program.demandBody(callee);
-        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = callee, .inputs = inputs } }) };
+        if (owner != callee) try self.program.demandBody(owner);
+        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = owner, .inputs = inputs } }) };
     }
 
-    /// Whether `callee` is this worker or, for a reuse variant, the
-    /// procedure it varies (`Program.reuseOriginal`).
+    /// Whether `callee` is this worker or shares its table: a reuse variant
+    /// and its original (`Program.reuseOriginal`) are one body.
     fn isSelf(self: *Builder, callee: WorkerId) bool {
-        return callee == self.worker_id or callee == self.program.reuseOriginal(self.worker_id);
+        return self.program.reuseOriginal(callee) == self.program.reuseOriginal(self.worker_id);
     }
 
     /// Whether `inputs` are this worker's own table inputs, each read from

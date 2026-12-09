@@ -4580,12 +4580,33 @@ pub const Program = struct {
             const demanded = try self.static_descs.drainDemand();
             if (timing) |t| started = t.lap(started, .demand);
             if (demanded) continue;
-            const unfilled = self.static_descs.nextUnfilledTable() orelse return;
+            const unfilled = self.static_descs.nextUnfilledTable() orelse {
+                if (std.debug.runtime_safety) try self.assertVariantsShareNeeds();
+                return;
+            };
             try self.fillTable(unfilled);
             if (timing) |t| {
                 t.tables_filled += 1;
                 started = t.lap(started, .tables);
             }
+        }
+    }
+
+    /// Every lowered reuse variant's needs are its original's: the two read
+    /// one table (`Program.reuseOriginal`), which is filled by the
+    /// original's needs.
+    fn assertVariantsShareNeeds(self: *Program) Allocator.Error!void {
+        for (0..self.workers.items.len) |index| {
+            const id: WorkerId = @fromBackingInt(@intCast(index));
+            const original = self.reuseOriginal(id);
+            if (original == id) continue;
+            const variant_needs = self.worker(id).needs orelse continue;
+            const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs);
+            defer self.allocator.free(variant_bytes);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs);
+            defer self.allocator.free(original_bytes);
+            if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
     }
 
