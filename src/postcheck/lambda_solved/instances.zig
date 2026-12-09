@@ -8,7 +8,9 @@
 //! (`Ast.Polymorphism`). The solver's last step computes this table from
 //! that record without changing the program: LIR lowering lowers each
 //! function once per instance of its group, reading the function's own
-//! types under the instance's substitution.
+//! types under the instance's substitution. Instantiation copies nothing,
+//! so the images an occurrence is compared by and an instance's types read
+//! are made and expanded here, through the solver (`ImageSource`).
 //!
 //! Groups are visited callers first, so every instantiation of a group is
 //! known when the group is visited: each was made at a reference in an
@@ -87,12 +89,64 @@ const Occ = struct {
     env: Env,
 };
 
+/// A body type read through the rest of a chain inside an image discovery
+/// expanded: `image` stands for `ty`, a type of the group `rest`
+/// instantiates, read under the instance `rest` is assigned.
+pub const DelayedRead = struct {
+    image: Type.TypeVarId,
+    ty: Type.TypeVarId,
+    rest: Type.InstId,
+};
+
+/// What instance discovery asks of the solver that solved the program:
+/// instantiation copies nothing, so the images an occurrence is compared
+/// by, and those an instance's types read, are made and expanded here.
+pub const ImageSource = struct {
+    ctx: *anyopaque,
+    imageUnderFn: *const fn (ctx: *anyopaque, ty: Type.TypeVarId, inst: Type.InstId, unread: *?Type.InstId) Allocator.Error!Type.TypeVarId,
+    expandFn: *const fn (ctx: *anyopaque, root: Type.TypeVarId) Allocator.Error!void,
+    composeFn: *const fn (ctx: *anyopaque, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId,
+    openFn: *const fn (ctx: *anyopaque, group: u32) Allocator.Error!void,
+    delayedReadsFn: *const fn (ctx: *anyopaque) *std.ArrayList(DelayedRead),
+
+    /// `ty`, a type of the group `inst` instantiates, read through `inst`,
+    /// and the part of `inst` the result was not read through, if any.
+    fn imageUnder(self: ImageSource, ty: Type.TypeVarId, inst: Type.InstId, unread: *?Type.InstId) Allocator.Error!Type.TypeVarId {
+        return try self.imageUnderFn(self.ctx, ty, inst, unread);
+    }
+
+    /// Give the delayed image at `root` its content.
+    fn expand(self: ImageSource, root: Type.TypeVarId) Allocator.Error!void {
+        try self.expandFn(self.ctx, root);
+    }
+
+    /// The chain holding `inner`'s bases and then `outer`'s.
+    fn compose(self: ImageSource, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
+        return try self.composeFn(self.ctx, inner, outer);
+    }
+
+    /// The delayed reads the expansions since the last call made, for the
+    /// caller to consume and clear.
+    fn delayedReads(self: ImageSource) *std.ArrayList(DelayedRead) {
+        return self.delayedReadsFn(self.ctx);
+    }
+
+    /// Let the delayed images living in `group`'s types expand in place.
+    fn open(self: ImageSource, group: u32) Allocator.Error!void {
+        try self.openFn(self.ctx, group);
+    }
+};
+
 /// A further instance of a generalized group.
 pub const Instance = struct {
     group: u32,
     class: u32,
     /// The occurrence whose images this instance's scheme nodes read.
     rep: Occ,
+    /// The chain this instance's scheme nodes are read through: the
+    /// occurrence's base instantiation, read through its own instance's
+    /// chain.
+    chain: Type.InstId,
     /// The spec function id of the group's first function at this instance.
     first_fn: u32,
 };
@@ -139,14 +193,24 @@ pub const Table = struct {
     /// absent until its group is classified. A group's identity row
     /// is its first instance, which for a group nothing instantiated is its
     /// own types.
-    row_class: []collections.OptionalU32 = &.{},
+    row_class: std.ArrayList(collections.OptionalU32) = .empty,
     /// Instances of occurrences read under a further instance, each added
     /// when the occurrence's group is classified.
     pair_class: std.AutoHashMapUnmanaged(Occ, u32) = .empty,
-    /// Per group: the row of its first instance, if it has one.
-    rep0: []collections.OptionalU32 = &.{},
-    /// The scheme nodes of every group with an instance.
+    /// Per group: the chain its first instance's scheme nodes are read
+    /// through, if it has an instance.
+    chain0: []collections.OptionalU32 = &.{},
+    /// The scheme nodes of every group with an instance, and the delayed
+    /// images living in its types, which an instance reads as it reads a
+    /// scheme node.
     scheme_pos: collections.DenseMapUnmanaged(Type.TypeVarId, SchemePos) = .empty,
+    /// Per group with an instance: where its instances' rows start in
+    /// `images`, and how many positions a row holds. A row gives, per
+    /// position, what the type at that position reads as under the
+    /// instance.
+    image_starts: []u32 = &.{},
+    image_lens: []u32 = &.{},
+    images: std.ArrayList(Ref) = .empty,
     /// Per group: its copied types, for a group with further instances.
     copied: []?Copied = &.{},
     /// Types that equal instances showed equal, each mapped to the one type
@@ -168,10 +232,13 @@ pub const Table = struct {
         self.instances.deinit(allocator);
         allocator.free(self.group_first_env);
         allocator.free(self.group_classes);
-        allocator.free(self.row_class);
+        self.row_class.deinit(allocator);
         self.pair_class.deinit(allocator);
-        allocator.free(self.rep0);
+        allocator.free(self.chain0);
         self.scheme_pos.deinit(allocator);
+        allocator.free(self.image_starts);
+        allocator.free(self.image_lens);
+        self.images.deinit(allocator);
         for (self.copied) |*entry| if (entry.*) |*copied| copied.deinit(allocator);
         allocator.free(self.copied);
         self.canon.deinit(allocator);
@@ -235,8 +302,15 @@ pub const Table = struct {
     fn classOf(self: *const Table, occ: Occ) u32 {
         if (occ.env != .global) return self.pair_class.get(occ) orelse
             Common.invariant("an occurrence under a further instance was never assigned an instance");
-        return self.row_class[@backingInt(occ.row)].get() orelse
+        return self.row_class.items[@backingInt(occ.row)].get() orelse
             Common.invariant("an instantiation row was never assigned an instance");
+    }
+
+    /// Whether `ty`, a body type of `group`, is one each further instance of
+    /// `group` reads under its own environment.
+    pub fn readsUnderInstance(self: *const Table, group: u32, ty: Type.TypeVarId) bool {
+        const copied = self.copied[group] orelse return false;
+        return copied.types.contains(ty);
     }
 
     fn copiedTypes(self: *const Table, env: Env) ?*const collections.DenseMapUnmanaged(Type.TypeVarId, void) {
@@ -253,8 +327,21 @@ pub const Table = struct {
         if (inst == Ast.Polymorphism.identity(instance.group)) return instance.rep;
         if (program.poly.isIdentity(inst)) return .{ .row = inst, .env = .global };
         const copied = self.copied[instance.group] orelse return .{ .row = inst, .env = .global };
-        if (copied.insts.contains(inst)) return .{ .row = inst, .env = env };
+        const row = program.poly.row(inst);
+        if (row.home == instance.group and copied.insts.contains(row.family)) return .{ .row = inst, .env = env };
         return .{ .row = inst, .env = .global };
+    }
+
+    /// The chain the scheme nodes of `group` are read through under `env`:
+    /// the instance's own for a further instance of `group`, and otherwise
+    /// its first instance's, if it has one.
+    fn envChain(self: *const Table, group: u32, env: Env) ?Type.InstId {
+        if (env != .global) {
+            const instance = self.instances.items[@backingInt(env)];
+            if (instance.group == group) return instance.chain;
+        }
+        const chain = self.chain0[group].get() orelse return null;
+        return @fromBackingInt(chain);
     }
 
     fn findCanon(self: *const Table, ref: Ref) Ref {
@@ -264,9 +351,10 @@ pub const Table = struct {
     }
 };
 
-/// `ref` resolved: its root, followed through the scheme nodes its
-/// instance substitutes, read under the instance that owns it, and
-/// the representative of the types equal instances showed equal.
+/// `ref` resolved: its root, followed through the scheme nodes and delayed
+/// images its instance reads through its chain, read under the instance
+/// that owns it, and the representative of the types equal instances showed
+/// equal.
 pub fn resolve(program: *const Ast.Program, ref: Ref) Ref {
     const table = &program.instances;
     const store = &program.types;
@@ -275,14 +363,10 @@ pub fn resolve(program: *const Ast.Program, ref: Ref) Ref {
     while (true) {
         const root = store.root(ty);
         if (table.scheme_pos.get(root)) |pos| {
-            if (env != .global and table.envGroup(env) == pos.group) {
-                const rep = table.instances.items[@backingInt(env)].rep;
-                ty = program.poly.instImages(rep.row)[pos.position];
-                env = rep.env;
-            } else {
-                ty = program.poly.instImages(@fromBackingInt(table.rep0[pos.group].get().?))[pos.position];
-                env = .global;
-            }
+            const class = if (env != .global and table.envGroup(env) == pos.group) table.instances.items[@backingInt(env)].class else 0;
+            const next = table.images.items[table.image_starts[pos.group] + class * table.image_lens[pos.group] + pos.position];
+            ty = next.ty;
+            env = next.env;
             continue;
         }
         const kept: Env = if (table.copiedTypes(env)) |copied| (if (copied.contains(root)) env else .global) else .global;
@@ -467,9 +551,9 @@ fn reachSpecFn(allocator: Allocator, id: SpecFnId, reached: *std.DynamicBitSetUn
 
 /// Compute `program.instances`, and reserve the symbols of every spec
 /// function past the lifted ones.
-pub fn discover(allocator: Allocator, program: *Ast.Program) Allocator.Error!void {
+pub fn discover(allocator: Allocator, program: *Ast.Program, images: ImageSource) Allocator.Error!void {
     program.instances.deinit(allocator);
-    var discovery = try Discovery.init(allocator, program);
+    var discovery = try Discovery.init(allocator, program, images);
     defer discovery.deinit();
     try discovery.run();
     if (diagnostics.isSet(.lambda_solve_stats)) {
@@ -482,12 +566,29 @@ pub fn discover(allocator: Allocator, program: *Ast.Program) Allocator.Error!voi
     }
 }
 
+/// An occurrence as a body or a type names it, and the occurrence of a base
+/// instantiation it denotes.
+const Alias = struct { named: Occ, base: Occ };
+
 const Discovery = struct {
     allocator: Allocator,
     program: *Ast.Program,
-    /// Per binding group, every occurrence of an instantiation of it found
-    /// so far.
+    images: ImageSource,
+    /// Per binding group, every occurrence of a base instantiation of it
+    /// found so far, each once.
     group_occs: []std.ArrayList(Occ) = &.{},
+    occ_seen: std.AutoHashMapUnmanaged(Occ, void) = .empty,
+    /// Per binding group not yet classified: the occurrences found so far
+    /// that name a chain, or were named under a further instance. Which
+    /// base occurrence each denotes is known once every group the chain
+    /// reads through is classified, which they are when its own group is
+    /// visited.
+    group_named: []std.ArrayList(Occ) = &.{},
+    /// Per binding group: the delayed images living in its types.
+    group_images: []std.ArrayList(Type.TypeVarId) = &.{},
+    /// How many instantiation rows have their instance, or wait in
+    /// `group_named` for it.
+    rows_seen: usize = 0,
     /// The groups whose occurrences have their instances: monomorphic groups
     /// from the start, and a generalized group once it is visited.
     classified: std.DynamicBitSetUnmanaged = .{},
@@ -509,14 +610,20 @@ const Discovery = struct {
     /// Pairs of equal types, recorded once their group's instances are
     /// known.
     merges: std.ArrayList([2]Ref) = .empty,
+    heads: std.ArrayList(Type.InstId) = .empty,
 
-    fn init(allocator: Allocator, program: *Ast.Program) Allocator.Error!Discovery {
-        return .{ .allocator = allocator, .program = program };
+    fn init(allocator: Allocator, program: *Ast.Program, images: ImageSource) Allocator.Error!Discovery {
+        return .{ .allocator = allocator, .program = program, .images = images };
     }
 
     fn deinit(self: *Discovery) void {
         for (self.group_occs) |*list| list.deinit(self.allocator);
         self.allocator.free(self.group_occs);
+        for (self.group_named) |*list| list.deinit(self.allocator);
+        self.allocator.free(self.group_named);
+        for (self.group_images) |*list| list.deinit(self.allocator);
+        self.allocator.free(self.group_images);
+        self.occ_seen.deinit(self.allocator);
         self.classified.deinit(self.allocator);
         self.assumed.deinit(self.allocator);
         self.assumed_occs.deinit(self.allocator);
@@ -524,6 +631,7 @@ const Discovery = struct {
         self.trial_assumed.deinit(self.allocator);
         self.trial_assumed_occs.deinit(self.allocator);
         self.merges.deinit(self.allocator);
+        self.heads.deinit(self.allocator);
     }
 
     fn table(self: *Discovery) *Table {
@@ -556,12 +664,15 @@ const Discovery = struct {
         @memset(t.group_first_env, 0);
         t.group_classes = try allocator.alloc(u32, group_count);
         @memset(t.group_classes, 0);
-        t.rep0 = try allocator.alloc(collections.OptionalU32, group_count);
-        @memset(t.rep0, .none);
+        t.chain0 = try allocator.alloc(collections.OptionalU32, group_count);
+        @memset(t.chain0, .none);
+        t.image_starts = try allocator.alloc(u32, group_count);
+        @memset(t.image_starts, 0);
+        t.image_lens = try allocator.alloc(u32, group_count);
+        @memset(t.image_lens, 0);
         t.copied = try allocator.alloc(?Copied, group_count);
         @memset(t.copied, null);
-        t.row_class = try allocator.alloc(collections.OptionalU32, poly_.instantiations.items.len);
-        @memset(t.row_class, .none);
+        try t.row_class.appendNTimes(allocator, .none, poly_.instantiations.items.len);
         t.group_positions = try allocator.alloc(u32, fn_count);
         @memset(t.group_positions, 0);
         try t.instances.append(allocator, undefined);
@@ -578,16 +689,24 @@ const Discovery = struct {
 
         self.group_occs = try allocator.alloc(std.ArrayList(Occ), group_count);
         @memset(self.group_occs, .empty);
-        for (poly_.instantiations.items, 0..) |row, index| {
-            if (row.images == null) continue;
-            try self.group_occs[row.group].append(allocator, .{ .row = @fromBackingInt(@as(u32, @intCast(index))), .env = .global });
+        self.group_named = try allocator.alloc(std.ArrayList(Occ), group_count);
+        @memset(self.group_named, .empty);
+        self.group_images = try allocator.alloc(std.ArrayList(Type.TypeVarId), group_count);
+        @memset(self.group_images, .empty);
+        for (0..self.types().varCount()) |index| {
+            const ty: Type.TypeVarId = @fromBackingInt(@as(u32, @intCast(index)));
+            const ty_content = self.types().get(ty);
+            if (ty_content != .image) continue;
+            try self.group_images[poly_.row(ty_content.image.inst).home].append(allocator, ty);
         }
         self.classified = try std.DynamicBitSetUnmanaged.initEmpty(allocator, group_count);
         for (0..group_count) |group_index| {
             if (poly_.schemes.items[group_index].isGeneric()) continue;
-            t.row_class[group_index] = .some(0);
+            t.row_class.items[group_index] = .some(0);
             self.classified.set(group_index);
         }
+        self.rows_seen = group_count;
+        try self.noteNewRows();
 
         var group_index = group_count;
         while (group_index > 0) {
@@ -597,16 +716,137 @@ const Discovery = struct {
             try self.visitGroup(@intCast(group_index));
         }
 
+        // Every type a program view reads directly is expanded: what is
+        // left delayed lives in the types of a group with an instance,
+        // which every reader reads through that instance's row.
+        var index: usize = 0;
+        while (index < self.types().varCount()) : (index += 1) {
+            const ty: Type.TypeVarId = @fromBackingInt(@as(u32, @intCast(index)));
+            const ty_content = self.types().get(ty);
+            if (ty_content != .image) continue;
+            if (t.group_classes[poly_.row(ty_content.image.inst).home] != 0) continue;
+            // A delayed read reads as the body type it stands for.
+            if (t.canon.contains(.global(ty))) continue;
+            try self.expandImage(ty);
+        }
+        try self.noteNewRows();
+
         // Every merge is made; point each merged type at its class's type.
         var entries = t.canon.iterator();
         while (entries.next()) |entry| entry.value_ptr.* = t.findCanon(entry.value_ptr.*);
         self.program.lifted.next_symbol = t.first_symbol + @as(u32, @intCast(t.spec_fns.items.len));
     }
 
+    /// Give every instantiation row made since the last call its instance,
+    /// or leave it for its group's visit. A base instantiation is an
+    /// occurrence in the global environment; a chain denotes one.
+    fn noteNewRows(self: *Discovery) Allocator.Error!void {
+        const t = self.table();
+        while (self.rows_seen < self.poly().instantiations.items.len) : (self.rows_seen += 1) {
+            const inst: Type.InstId = @fromBackingInt(@as(u32, @intCast(self.rows_seen)));
+            const row = self.poly().row(inst);
+            if (t.row_class.items.len <= self.rows_seen) try t.row_class.appendNTimes(self.allocator, .none, self.rows_seen + 1 - t.row_class.items.len);
+            const occ: Occ = .{ .row = inst, .env = .global };
+            if (self.classified.isSet(row.group)) {
+                t.row_class.items[self.rows_seen] = .some(t.classOf(try self.baseOcc(occ)));
+            } else if (row.len == 1) {
+                try self.addOcc(row.group, occ);
+            } else {
+                try self.group_named[row.group].append(self.allocator, occ);
+            }
+        }
+    }
+
+    fn addOcc(self: *Discovery, group: u32, occ: Occ) Allocator.Error!void {
+        if ((try self.occ_seen.getOrPut(self.allocator, occ)).found_existing) return;
+        try self.group_occs[group].append(self.allocator, occ);
+    }
+
+    /// The occurrence of a base instantiation `occ` denotes. A chain reads
+    /// its head through the rest of it, so it is its head's occurrence
+    /// under the instance the rest of it is assigned. Every group the chain
+    /// reads through must be classified.
+    fn baseOcc(self: *Discovery, occ: Occ) Allocator.Error!Occ {
+        const t = self.table();
+        const poly_ = self.poly();
+        const row = poly_.row(occ.row);
+        if (row.len <= 1) return occ;
+        const outer = poly_.outer(occ.row).?;
+        // In the global environment the rest of the chain is a row with its
+        // instance already.
+        if (occ.env == .global) if (t.row_class.items[@backingInt(outer)].get()) |class| {
+            return t.occOf(self.program, row.head, t.classEnv(poly_.row(outer).group, class));
+        };
+        const base = self.heads.items.len;
+        defer self.heads.shrinkRetainingCapacity(base);
+        var current: ?Type.InstId = occ.row;
+        while (current) |next| {
+            try self.heads.append(self.allocator, poly_.row(next).head);
+            current = poly_.outer(next);
+        }
+        var env = occ.env;
+        var index = self.heads.items.len;
+        while (true) {
+            index -= 1;
+            const head = self.heads.items[index];
+            const head_occ = t.occOf(self.program, head, env);
+            if (index == base) return head_occ;
+            env = t.classEnv(poly_.row(head).group, t.classOf(head_occ));
+        }
+    }
+
+    /// The chain the scheme nodes of `occ`'s group are read through at
+    /// `occ`: its instantiation, read through the chain of the instance it
+    /// is read under.
+    fn occChain(self: *Discovery, occ: Occ) Allocator.Error!Type.InstId {
+        const outer = self.table().envChain(self.poly().row(occ.row).home, occ.env) orelse return occ.row;
+        return try self.images.compose(occ.row, outer);
+    }
+
+    /// The scheme node `node` read through `chain`. A type the chain was
+    /// not wholly read through is a type of the group the rest of the chain
+    /// instantiates, read under the instance that rest is assigned.
+    fn chainImage(self: *Discovery, chain: Type.InstId, node: Type.TypeVarId) Allocator.Error!Ref {
+        var unread: ?Type.InstId = null;
+        const ty = try self.images.imageUnder(node, chain, &unread);
+        const rest = unread orelse return .global(ty);
+        try self.noteNewRows();
+        const t = self.table();
+        const row = self.poly().row(rest);
+        const class = t.row_class.items[@backingInt(rest)].get() orelse return .global(ty);
+        return .{ .ty = ty, .env = t.classEnv(row.group, class) };
+    }
+
+    /// `ref` resolved, with its content expanded if it was a delayed image.
+    fn resolved(self: *Discovery, ref: Ref) Allocator.Error!Ref {
+        const result = resolve(self.program, ref);
+        if (self.types().get(result.ty) == .image) try self.expandImage(result.ty);
+        return result;
+    }
+
+    /// Give the delayed image at `root` its content. A type of an earlier
+    /// visited group that the content reads through the rest of a chain is
+    /// that group's own type under the instance the rest is assigned, as it
+    /// is for a row (`chainImage`); the content names it by a delayed read,
+    /// which resolves to that type under that instance.
+    fn expandImage(self: *Discovery, root: Type.TypeVarId) Allocator.Error!void {
+        try self.images.expand(root);
+        const reads = self.images.delayedReads();
+        if (reads.items.len == 0) return;
+        defer reads.clearRetainingCapacity();
+        try self.noteNewRows();
+        const t = self.table();
+        for (reads.items) |read| {
+            const class = t.row_class.items[@backingInt(read.rest)].get() orelse 0;
+            const env = t.classEnv(self.poly().row(read.rest).group, class);
+            try t.canon.put(self.allocator, .global(read.image), resolve(self.program, .{ .ty = read.ty, .env = env }));
+        }
+    }
+
     fn setClass(self: *Discovery, occ: Occ, class: u32) Allocator.Error!void {
         const t = self.table();
         if (occ.env == .global) {
-            t.row_class[@backingInt(occ.row)] = .some(class);
+            t.row_class.items[@backingInt(occ.row)] = .some(class);
         } else {
             try t.pair_class.put(self.allocator, occ, class);
         }
@@ -614,32 +854,69 @@ const Discovery = struct {
 
     fn visitGroup(self: *Discovery, group: u32) Allocator.Error!void {
         const t = self.table();
+        try self.noteNewRows();
         var reps: std.ArrayList(Occ) = .empty;
         defer reps.deinit(self.allocator);
         self.merges.clearRetainingCapacity();
+
+        // Every group a chain of this group reads through is classified
+        // now, so each named occurrence denotes a known base occurrence.
+        var aliases: std.ArrayList(Alias) = .empty;
+        defer aliases.deinit(self.allocator);
+        for (self.group_named[group].items) |named| {
+            const base = try self.baseOcc(named);
+            try self.addOcc(group, base);
+            if (!std.meta.eql(named, base)) try aliases.append(self.allocator, .{ .named = named, .base = base });
+        }
+        self.group_named[group].clearAndFree(self.allocator);
 
         // Instances are numbered once every occurrence is placed, so
         // comparisons meet this group's occurrences as types, not as
         // numbered instances.
         var classes: std.ArrayList(u32) = .empty;
         defer classes.deinit(self.allocator);
+        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+        defer {
+            var lists = buckets.valueIterator();
+            while (lists.next()) |list| list.deinit(self.allocator);
+            buckets.deinit(self.allocator);
+        }
         for (self.group_occs[group].items) |occ| {
-            const class = for (reps.items, 0..) |rep, class_index| {
+            if (self.group_occs[group].items.len == 1) {
+                try reps.append(self.allocator, occ);
+                try classes.append(self.allocator, 0);
+                break;
+            }
+            const bucket = try buckets.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
+            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+            const class = for (bucket.value_ptr.items) |class_index| {
                 const merges_before = self.merges.items.len;
-                if (try self.instancesEqual(rep, occ)) break class_index;
+                if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
                 self.merges.shrinkRetainingCapacity(merges_before);
             } else blk: {
+                const class_index: u32 = @intCast(reps.items.len);
+                try bucket.value_ptr.append(self.allocator, class_index);
                 try reps.append(self.allocator, occ);
-                break :blk reps.items.len - 1;
+                break :blk class_index;
             };
             try classes.append(self.allocator, @intCast(class));
         }
         for (self.group_occs[group].items, classes.items) |occ, class| try self.setClass(occ, class);
+        for (aliases.items) |alias| try self.setClass(alias.named, t.classOf(alias.base));
         // The identity row reads the group's first instance, which for a
         // group nothing instantiated is its own types.
-        t.row_class[@backingInt(Ast.Polymorphism.identity(group))] = .some(0);
+        t.row_class.items[@backingInt(Ast.Polymorphism.identity(group))] = .some(0);
         self.classified.set(group);
-        if (reps.items.len == 0) return;
+        // Comparing this group's occurrences read each through its chain,
+        // which is a row of this group made while it was still unclassified.
+        for (self.group_named[group].items) |named| try self.setClass(named, t.classOf(try self.baseOcc(named)));
+        self.group_named[group].clearAndFree(self.allocator);
+        if (reps.items.len == 0) {
+            // Nothing instantiated the group, so it keeps its own types, and
+            // the delayed images living in them expand in place.
+            try self.images.open(group);
+            return;
+        }
         if (diagnostics.isSet(.lambda_solve_stats) and reps.items.len > 1) {
             self.relaxed = true;
             defer self.relaxed = false;
@@ -657,6 +934,11 @@ const Discovery = struct {
         t.census.instances += reps.items.len;
         t.census.max_instances = @max(t.census.max_instances, reps.items.len);
 
+        // The first instance is what every type outside a further instance
+        // reads.
+        const first = reps.items[0];
+        if (first.env != .global) Common.invariant("a group's first instance was not an instantiation its source made");
+        t.chain0[group] = .some(@backingInt(try self.occChain(first)));
         if (reps.items.len > 1) try self.addFurtherInstances(group, reps.items);
 
         for (self.merges.items) |pair| {
@@ -665,18 +947,55 @@ const Discovery = struct {
             if (!std.meta.eql(kept, merged)) try t.canon.put(self.allocator, merged, kept);
         }
 
-        // The first instance is what every type outside a further instance
-        // reads: each scheme node reads as that instance's image, which
-        // instantiation built as a copy of it and unification then only
-        // extended.
-        const first = reps.items[0];
-        if (first.env != .global) Common.invariant("a group's first instance was not an instantiation its source made");
-        t.rep0[group] = .some(@backingInt(first.row));
-        const scheme = self.poly().schemes.items[group];
-        for (self.poly().schemeNodes(scheme), 0..) |node, position| {
-            try t.scheme_pos.put(self.allocator, self.types().root(node), .{ .group = group, .position = @intCast(position) });
-        }
+        try self.addImageRows(group, reps.items.len);
         t.group_classes[group] = @intCast(reps.items.len);
+        try self.noteNewRows();
+    }
+
+    /// Give each instance of `group` its row: what each scheme node, and
+    /// each delayed image living in the group's types, reads as under the
+    /// instance. A scheme node reads as its image under the instance's
+    /// chain. So does a delayed image, which is read through the longer
+    /// chain rather than expanded: under a further instance only when the
+    /// instantiation it reads through is one the instance copies, and
+    /// otherwise as the first instance reads it.
+    fn addImageRows(self: *Discovery, group: u32, instance_count: usize) Allocator.Error!void {
+        const t = self.table();
+        const poly_ = self.poly();
+        const scheme = poly_.schemes.items[group];
+        var position: u32 = 0;
+        for (poly_.schemeNodes(scheme)) |node| {
+            try t.scheme_pos.put(self.allocator, self.types().root(node), .{ .group = group, .position = position });
+            position += 1;
+        }
+        for (self.group_images[group].items) |image| {
+            if (self.types().get(image) != .image) continue;
+            const entry = try t.scheme_pos.getOrPut(self.allocator, image);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = .{ .group = group, .position = position };
+            position += 1;
+        }
+        const scheme_len = scheme.nodes_len;
+        const start = std.math.cast(u32, t.images.items.len) orelse return error.OutOfMemory;
+        t.image_starts[group] = start;
+        t.image_lens[group] = position;
+        try t.images.appendNTimes(self.allocator, undefined, @as(usize, position) * instance_count);
+        const copied: ?*const Copied = if (t.copied[group]) |*found| found else null;
+        for (0..instance_count) |class| {
+            const chain = t.envChain(group, t.classEnv(group, @intCast(class))).?;
+            const row_start = start + @as(u32, @intCast(class)) * position;
+            for (poly_.schemeNodes(scheme), 0..) |node, index| {
+                const ref = try self.chainImage(chain, node);
+                t.images.items[row_start + index] = ref;
+            }
+            for (self.group_images[group].items) |image| {
+                const pos = t.scheme_pos.get(image) orelse continue;
+                if (pos.group != group or pos.position < scheme_len) continue;
+                const reads_instance = class == 0 or (copied != null and copied.?.insts.contains(poly_.row(self.types().get(image).image.inst).family));
+                const ref = if (reads_instance) try self.chainImage(chain, image) else t.images.items[start + pos.position];
+                t.images.items[row_start + pos.position] = ref;
+            }
+        }
     }
 
     /// Number `group`'s further instances, give each its spec functions,
@@ -692,7 +1011,8 @@ const Discovery = struct {
         for (reps[1..], 1..) |rep, class| {
             const first_fn: u32 = @intCast(t.specFnCount());
             const env: Env = @fromBackingInt(@as(u32, @intCast(t.instances.items.len)));
-            try t.instances.append(self.allocator, .{ .group = group, .class = @intCast(class), .rep = rep, .first_fn = first_fn });
+            const chain = try self.occChain(rep);
+            try t.instances.append(self.allocator, .{ .group = group, .class = @intCast(class), .rep = rep, .chain = chain, .first_fn = first_fn });
             for (fns) |fn_id| try t.spec_fns.append(self.allocator, .{ .source = fn_id, .env = env });
         }
         t.census.instance_fns += (reps.len - 1) * fns.len;
@@ -700,6 +1020,9 @@ const Discovery = struct {
 
         const order = try region.copyOrder(self);
         defer self.allocator.free(order);
+        t.copied[group] = .{ .types = region.copied, .insts = region.copied_insts };
+        region.copied = .empty;
+        region.copied_insts = .empty;
         for (1..reps.len) |class| {
             const env = t.classEnv(group, @intCast(class));
             for (order) |inst| {
@@ -707,15 +1030,40 @@ const Discovery = struct {
                 // Groups are visited callers first, so the named group is
                 // classified later, and this occurrence with it.
                 if (self.classified.isSet(row.group)) Common.invariant("a further instance named an instantiation of an already classified group");
-                try self.group_occs[row.group].append(self.allocator, .{ .row = inst, .env = env });
+                try self.group_named[row.group].append(self.allocator, .{ .row = inst, .env = env });
             }
         }
-        t.copied[group] = .{ .types = region.copied, .insts = region.copied_insts };
-        region.copied = .empty;
-        region.copied_insts = .empty;
     }
 
     // Equality of occurrences as infinite types.
+
+    /// Equal occurrences agree on every scheme node's outer constructor and
+    /// on the lambda symbols in each callable set. Index those necessary
+    /// conditions once per occurrence; captures, nested types, instantiations
+    /// and hash collisions are still decided by `instancesEqual`.
+    fn occurrenceKey(self: *Discovery, group: u32, occ: Occ) Allocator.Error!u64 {
+        const chain = try self.occChain(occ);
+        const poly_ = self.poly();
+        var hash = std.hash.Wyhash.init(0);
+        for (poly_.schemeNodes(poly_.schemes.items[group])) |node| {
+            const ref = try self.resolved(try self.chainImage(chain, node));
+            const value = self.types().get(ref.ty);
+            std.hash.autoHash(&hash, std.meta.activeTag(value));
+            const members = switch (value) {
+                .lambda_set => |span| span,
+                .erased => |erased| erased.members,
+                .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => continue,
+            };
+            // Multiplicity of a lambda is not a discriminator: members at
+            // equivalent instantiations count once (`membersMatch`).
+            var i: usize = 0;
+            while (i < members.count()) {
+                std.hash.autoHash(&hash, self.types().memberItem(members, i).lambda);
+                i = lambdaRunEnd(self.types(), members, i);
+            }
+        }
+        return hash.final();
+    }
 
     /// Whether `rep` and `other`, two occurrences of one group's
     /// instantiations, give every scheme node equal images. Each pair of
@@ -738,8 +1086,8 @@ const Discovery = struct {
     fn drain(self: *Discovery, base: usize) Allocator.Error!bool {
         while (self.pending.items.len > base) {
             const pair = self.pending.pop().?;
-            const a = resolve(self.program, pair[0]);
-            const b = resolve(self.program, pair[1]);
+            const a = try self.resolved(pair[0]);
+            const b = try self.resolved(pair[1]);
             if (std.meta.eql(a, b)) continue;
             const entry = try self.assumed.getOrPut(self.allocator, .{ a, b });
             if (entry.found_existing) continue;
@@ -759,10 +1107,11 @@ const Discovery = struct {
         // A classified group's occurrences compare by instance; until then
         // they compare by their images.
         if (self.classified.isSet(row_a.group)) {
+            try self.noteNewRows();
             const t = self.table();
-            return t.classOf(a) == t.classOf(b);
+            return t.classOf(try self.baseOcc(a)) == t.classOf(try self.baseOcc(b));
         }
-        if (row_a.images == null or row_b.images == null) return false;
+        if (poly_.isIdentity(a.row) or poly_.isIdentity(b.row)) return false;
         const entry = try self.assumed_occs.getOrPut(self.allocator, .{ a, b });
         if (entry.found_existing) return true;
         if (self.trial_depth != 0) try self.trial_assumed_occs.append(self.allocator, .{ a, b });
@@ -770,10 +1119,13 @@ const Discovery = struct {
         // can hold two members of one lambda at two instantiations, so the
         // path from a function type to a member's captures does not single
         // out one instantiation's captures.
-        const images_a = poly_.instImages(a.row);
-        const images_b = poly_.instImages(b.row);
-        for (images_a, images_b) |image_a, image_b| {
-            try self.pending.append(self.allocator, .{ .{ .ty = image_a, .env = a.env }, .{ .ty = image_b, .env = b.env } });
+        const chain_a = try self.occChain(a);
+        const chain_b = try self.occChain(b);
+        if (chain_a == chain_b) return true;
+        for (poly_.schemeNodes(poly_.schemes.items[row_a.group])) |node| {
+            const image_a = try self.chainImage(chain_a, node);
+            const image_b = try self.chainImage(chain_b, node);
+            try self.pending.append(self.allocator, .{ image_a, image_b });
         }
         return true;
     }
@@ -788,16 +1140,19 @@ const Discovery = struct {
         const fns = self.program.binding_groups.group(row.group);
         const roots = poly_.fn_roots.items[scheme.fn_roots_start..][0..fns.len];
         const store = self.types();
+        const chain_a = try self.occChain(a);
+        const chain_b = try self.occChain(b);
         for (fns, roots) |fn_id, position| {
-            const left_ref = resolve(self.program, .{ .ty = poly_.instImages(a.row)[position], .env = a.env });
-            const right_ref = resolve(self.program, .{ .ty = poly_.instImages(b.row)[position], .env = b.env });
+            const node = poly_.schemeNodes(scheme)[position];
+            const left_ref = try self.resolved(try self.chainImage(chain_a, node));
+            const right_ref = try self.resolved(try self.chainImage(chain_b, node));
             const left = store.get(left_ref.ty).func;
             const right = store.get(right_ref.ty).func;
             if (!try self.pushSpanPairs(left.args, left_ref.env, right.args, right_ref.env)) return false;
             try self.pending.append(self.allocator, .{ .{ .ty = left.ret, .env = left_ref.env }, .{ .ty = right.ret, .env = right_ref.env } });
             const symbol = self.program.lifted.getFn(fn_id).symbol;
-            const left_captures = self.ownCaptures(.{ .ty = left.callable, .env = left_ref.env }, symbol) orelse return false;
-            const right_captures = self.ownCaptures(.{ .ty = right.callable, .env = right_ref.env }, symbol) orelse return false;
+            const left_captures = try self.ownCaptures(.{ .ty = left.callable, .env = left_ref.env }, symbol) orelse return false;
+            const right_captures = try self.ownCaptures(.{ .ty = right.callable, .env = right_ref.env }, symbol) orelse return false;
             if (left_captures.span.count() != right_captures.span.count()) return false;
             for (0..left_captures.span.count()) |index| {
                 try self.pending.append(self.allocator, .{
@@ -811,14 +1166,14 @@ const Discovery = struct {
 
     const EnvSpan = struct { span: Type.Span, env: Env };
 
-    fn ownCaptures(self: *Discovery, callable: Ref, symbol: Common.Symbol) ?EnvSpan {
+    fn ownCaptures(self: *Discovery, callable: Ref, symbol: Common.Symbol) Allocator.Error!?EnvSpan {
         const store = self.types();
-        const resolved = resolve(self.program, callable);
-        const callable_content = store.get(resolved.ty);
+        const resolved_ref = try self.resolved(callable);
+        const callable_content = store.get(resolved_ref.ty);
         const members = if (callable_content == .lambda_set) callable_content.lambda_set else if (callable_content == .erased) callable_content.erased.members else return null;
         for (0..members.count()) |index| {
             const member = store.memberItem(members, index);
-            if (member.lambda == symbol) return .{ .span = member.captures, .env = resolved.env };
+            if (member.lambda == symbol) return .{ .span = member.captures, .env = resolved_ref.env };
         }
         return null;
     }
@@ -842,7 +1197,7 @@ const Discovery = struct {
         const right = store.get(b.ty);
         if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
         switch (left) {
-            .link, .unbound, .mono => return false,
+            .link, .unbound, .mono, .image => return false,
             .zst, .hole => return true,
             .primitive => |primitive| return primitive == right.primitive,
             .list => |elem| try self.pushPair(elem, a.env, right.list, b.env),
@@ -1021,7 +1376,9 @@ const Region = struct {
     /// environment.
     copied: collections.DenseMapUnmanaged(Type.TypeVarId, void) = .empty,
     copied_nodes: std.ArrayList(Type.TypeVarId) = .empty,
-    /// The instantiations in the bodies whose images such a type is.
+    /// The base instantiations in the bodies whose family has an image that
+    /// is such a type: the chains sharing a base as their outermost are its
+    /// family, and each reads its images through that base.
     copied_insts: collections.DenseMapUnmanaged(Type.InstId, void) = .empty,
 
     fn deinit(self: *Region, allocator: Allocator) void {
@@ -1061,7 +1418,7 @@ const Region = struct {
             const inst = poly_.expr_insts.get(expr_id) orelse continue;
             const target = namedFn(discovery.program.lifted.getExpr(expr_id).data);
             if (poly_.fn_groups.items[@backingInt(target)] == self.group) continue;
-            if (inst == identity or !self.copied_insts.contains(inst)) continue;
+            if (inst == identity or !self.copied_insts.contains(poly_.row(inst).family)) continue;
             if ((try seen.getOrPut(allocator, inst)).found_existing) continue;
             try order.append(allocator, inst);
         }
@@ -1070,11 +1427,11 @@ const Region = struct {
             const members = switch (node_content) {
                 .lambda_set => |members| members,
                 .erased => |erased| erased.members,
-                .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono => continue,
+                .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => continue,
             };
             for (0..members.count()) |index| {
                 const inst = store.memberItem(members, index).inst;
-                if (inst == identity or !self.copied_insts.contains(inst)) continue;
+                if (inst == identity or poly_.isIdentity(inst) or !self.copied_insts.contains(poly_.row(inst).family)) continue;
                 if ((try seen.getOrPut(allocator, inst)).found_existing) continue;
                 try order.append(allocator, inst);
             }
@@ -1212,7 +1569,7 @@ const Region = struct {
             try graph.nodes.append(allocator, root);
             try graph.edge(allocator, item.parent.get(), index);
             if (self.positions.contains(root)) {
-                // A scheme node: substituted, never copied, and a seed.
+                // A scheme node: read through the instance's row, and a seed.
                 try graph.reaches.append(allocator, true);
                 continue;
             }
@@ -1287,17 +1644,35 @@ const Region = struct {
             try self.edges.append(allocator, .{ parent orelse return, child });
         }
 
-        fn noteInst(self: *Graph, discovery: *Discovery, inst: Type.InstId, parent: ?u32) Allocator.Error!u32 {
+        /// The node of `named`'s family: one node stands for every chain
+        /// sharing an outermost base, and reaches every image made of any
+        /// of them. What a delayed image or an image never made reaches,
+        /// once expanded, is an image of one of them.
+        fn noteInst(self: *Graph, discovery: *Discovery, named: Type.InstId, parent: ?u32) Allocator.Error!u32 {
             const allocator = discovery.allocator;
+            const poly_ = discovery.poly();
+            const inst = poly_.row(named).family;
             const entry = try self.inst_index.getOrPut(allocator, inst);
             if (!entry.found_existing) {
-                entry.value_ptr.* = @as(u32, @intCast(self.insts.items.len)) | inst_bit;
+                const index = @as(u32, @intCast(self.insts.items.len)) | inst_bit;
+                entry.value_ptr.* = index;
                 try self.insts.append(allocator, inst);
                 try self.inst_reaches.append(allocator, false);
-                for (discovery.poly().instImages(inst)) |image| try self.push(allocator, image, entry.value_ptr.*);
+                var chain: u32 = @backingInt(inst) + 1;
+                while (chain != 0) {
+                    const row = poly_.instantiations.items[chain - 1];
+                    var next = row.last_entry;
+                    while (next != 0) {
+                        const image = poly_.entries.items[next - 1];
+                        next = image.next;
+                        try self.push(allocator, image.image, index);
+                    }
+                    chain = if (chain - 1 == @backingInt(inst)) row.family_rows else row.next_in_family;
+                }
             }
-            try self.edge(allocator, parent, entry.value_ptr.*);
-            return entry.value_ptr.*;
+            const index = self.inst_index.get(inst).?;
+            try self.edge(allocator, parent, index);
+            return index;
         }
 
         fn get(self: *const Graph, index: u32) bool {
@@ -1358,6 +1733,8 @@ fn appendChildren(
     switch (store.get(root)) {
         .link => Common.invariant("Lambda Solved root returned a link"),
         .unbound, .primitive, .zst, .hole, .mono => {},
+        // A delayed image reaches what its instantiation's family reaches.
+        .image => |image| try insts.append(allocator, image.inst),
         .list, .box => |elem| try children.append(allocator, elem),
         .tuple => |items| for (0..items.count()) |index| try children.append(allocator, store.spanItem(items, index)),
         .record => |fields| for (0..fields.count()) |index| {

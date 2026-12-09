@@ -108,7 +108,7 @@ comptime {
 
 comptime {
     // The compiler's `memset` on targets whose libc leaves it to compiler_rt.
-    _ = @import("fast_memset");
+    _ = @import("fast_mem");
 }
 const ipc = @import("ipc");
 const fmt = @import("fmt");

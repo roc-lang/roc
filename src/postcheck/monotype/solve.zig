@@ -2612,20 +2612,6 @@ pub const InstGraph = struct {
         return self.fieldValueNode(field);
     }
 
-    /// Return the explicit field kind seen by generated-codec planning. An
-    /// unresolved specialization-local presence cell has the declared
-    /// Monotype default of `required`; relation freeze commits that same
-    /// choice before any completed Monotype is emitted.
-    pub fn codecFieldKind(self: *InstGraph, field: InstField) ResolvedFieldKind {
-        return switch (field.kind) {
-            .required => .required,
-            .optional => .optional,
-            .defaulted => |default| .{ .defaulted = default },
-            .undetermined => self.resolvedFieldKind(field.kind) orelse .required,
-            .sealed => Common.invariant("sealed record field reached graph-native codec planning"),
-        };
-    }
-
     /// The kind a sealed field's explicit metadata records: a default
     /// identity is defaulted, a separate source value is optional, and an
     /// inline source value is required.
