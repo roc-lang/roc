@@ -3,6 +3,17 @@ on:
     # `ready_for_review` re-runs CI when a draft PR is marked ready, because
     # draft PRs skip the macOS and Windows lanes (see `minici-build-macos`).
     types: [opened, synchronize, reopened, ready_for_review]
+  # Runs this suite on a pushed branch that has no PR:
+  #   gh workflow run ci_manager.yml --ref <branch> -f platforms=linux
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: >-
+          linux runs what a draft PR runs. all adds the macOS and Windows
+          MiniCI lanes, for changes whose behavior can differ by OS.
+        type: choice
+        options: [linux, all]
+        default: linux
 
 # cancel current runs when a new commit is pushed
 concurrency:
@@ -18,6 +29,7 @@ name: CI Manager
 #
 #   static-checks ────────────────────────────┐ (gates macOS + Windows)
 #   check-changes ─┬─> linux-extra-checks     │
+#                  ├─> fuzz-link-check        │
 #                  ├─> minici-build-linux ───>│ minici-linux   (5 shards)
 #                  ├─> minici-build-macos <───┤ minici-macos   (4 shards)
 #                  └─> minici-build-windows <─┘ minici-windows (6 shards)
@@ -29,11 +41,18 @@ name: CI Manager
 # scarce runners, so their lanes also wait for `static-checks` to pass and are
 # skipped on draft PRs.
 #
+# A manual run (`workflow_dispatch`) tests a branch's head commit as pushed,
+# not merged with main. It always runs the MiniCI lanes, and runs the macOS
+# and Windows ones only when started with `platforms=all`. `check-changes`
+# decides all of this in its `scarce` and `perf` outputs.
+#
 # `perf` (ci_perf.yml) compares the PR's release roc with its base's on Linux,
 # macOS and Windows and fails on a confirmed slowdown. `perf-build`
 # (ci_perf_build.yml) builds the binaries alongside `bsd-build-hello-world`,
 # whose Linux release build is the head binary. Like the macOS and Windows
-# lanes, both are skipped on draft PRs.
+# lanes, both are skipped on draft PRs. Both are skipped on every manual run
+# too: the base they measure against is the PR merge commit's first parent,
+# which a branch without a PR does not have.
 #
 # Which MiniCI jobs each shard runs is defined in src/build/minici.zig
 # (`shards`); `static-checks` verifies that this file names every shard of
@@ -49,7 +68,12 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      heavy: ${{ steps.classify.outputs.heavy }}
+      # Whether the MiniCI lanes run at all.
+      heavy: ${{ steps.lanes.outputs.heavy }}
+      # Whether the macOS and Windows lanes run. Never true unless `heavy` is.
+      scarce: ${{ steps.lanes.outputs.scarce }}
+      # Whether the perf jobs run. Never true unless `heavy` is.
+      perf: ${{ steps.lanes.outputs.perf }}
     steps:
       # Needed to find the Markdown files that Roc sources import (see below).
       - name: Checkout
@@ -61,6 +85,7 @@ jobs:
       # it doesn't need them. Renames count both their old and new paths.
       - name: Classify changed files
         id: classify
+        if: github.event_name == 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -131,6 +156,52 @@ jobs:
 
           echo "heavy=$heavy"
           echo "heavy=$heavy" >> "$GITHUB_OUTPUT"
+
+      - name: Choose lanes
+        id: lanes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CLASSIFIED_HEAVY: ${{ steps.classify.outputs.heavy }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+
+          case "$EVENT_NAME" in
+            pull_request)
+              heavy="$CLASSIFIED_HEAVY"
+              if [ "$heavy" = true ] && [ "$DRAFT" != true ]; then
+                scarce=true
+                perf=true
+              else
+                scarce=false
+                perf=false
+              fi
+              ;;
+            workflow_dispatch)
+              heavy=true
+              perf=false
+              case "$PLATFORMS" in
+                linux) scarce=false ;;
+                all) scarce=true ;;
+                *)
+                  echo "::error::Unknown platforms input '$PLATFORMS'."
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "::error::Unexpected event '$EVENT_NAME'."
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "heavy=$heavy"
+            echo "scarce=$scarce"
+            echo "perf=$perf"
+          } | tee -a "$GITHUB_OUTPUT"
 
   # Checks that read only tracked sources run here instead of on every OS:
   # their result should not depend on the host. They are quick, so they gate
@@ -253,8 +324,8 @@ jobs:
         shell: bash
         run: '"$RUNNER_TEMP/actionlint" -color'
 
-  # Keeps the fuzz and Tracy build configurations compiling, and links the
-  # cheap fuzz executables, on every PR (this used to run only nightly). Kept out of `static-checks` because it analyses
+  # Keeps the fuzz and Tracy build configurations compiling on every PR (this
+  # used to run only nightly). Kept out of `static-checks` because it analyses
   # the whole compiler, which would delay the macOS and Windows lanes that wait
   # on `static-checks`. The 32-bit `-Dno-bin` checks stay nightly-only
   # (ci_zig.yml `zig-cross-compile`): analysing `roc` for a 32-bit target peaks
@@ -263,7 +334,9 @@ jobs:
     needs: check-changes
     if: needs.check-changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # `-Dno-bin -Dfuzz` analyses the whole compiler once per fuzz target's
+    # repro executable, and took 26-55 minutes with eight targets.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -297,14 +370,37 @@ jobs:
       - name: Check the fuzz and Tracy configurations
         run: zig build -Dno-bin -Dfuzz -Dtracy=./tracy
 
-      # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
-      # the one that left every Linux fuzzer unbuildable from October to
-      # December 2026 (distro afl-cc vs Zig's LLVM bitcode). These link fuzz
-      # executables exactly as roc-compiler-fuzz's scheduled job does:
-      # ReleaseSafe, system AFL++'s afl-compiler-rt.o, the gnu target. Every
-      # target shares that link path; the three that do not compile the whole
-      # compiler keep this cheap. ci_zig.yml's nightly `fuzz-link` job links
-      # every target.
+  # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
+  # the one that left every Linux fuzzer unbuildable from October to
+  # December 2026 (distro afl-cc vs Zig's LLVM bitcode). This job links fuzz
+  # executables exactly as roc-compiler-fuzz's scheduled job does: ReleaseSafe,
+  # system AFL++'s afl-compiler-rt.o, the gnu target. Every target shares that
+  # link path; the three that do not compile the whole compiler keep this
+  # cheap. It is its own job so it runs beside `linux-extra-checks` instead of
+  # after it. ci_zig.yml's nightly `fuzz-link` job links every target.
+  fuzz-link-check:
+    needs: check-changes
+    if: needs.check-changes.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
+
+      - uses: xyzzylabs/setup-zig@09d85d9dbb73308882e7a26e61a8f706eed40df1 # ratchet:xyzzylabs/setup-zig@v1.0.2
+        with:
+          version: 0.17.1
+          use-cache: false
+
+      - name: Cache Zig dependency packages
+        uses: actions/cache@v6.1.0 # ratchet:actions/cache@v6.1.0
+        with:
+          # See the same step in .github/actions/minici-build.
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}/p
+          key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
+          restore-keys: |
+            zig-deps-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install AFL++
         run: |
           sudo apt-get update
@@ -337,10 +433,11 @@ jobs:
 
   minici-build-macos:
     # macOS and Windows runners are the scarce ones: their lanes wait for the
-    # quick `static-checks` to pass and are skipped on draft PRs
-    # (`ready_for_review` re-runs CI when the PR is marked ready).
+    # quick `static-checks` to pass and run only when `check-changes` says so:
+    # not on draft PRs (`ready_for_review` re-runs CI when the PR is marked
+    # ready), and on a manual run only with `platforms=all`.
     needs: [check-changes, static-checks]
-    if: needs.check-changes.outputs.heavy == 'true' && !github.event.pull_request.draft
+    if: needs.check-changes.outputs.scarce == 'true'
     name: minici-build (macos-15)
     runs-on: macos-15
     # The Zig 0.17 build takes about 110 to 120 minutes here, so 120 leaves no
@@ -353,7 +450,7 @@ jobs:
   minici-build-windows:
     # See `minici-build-macos`.
     needs: [check-changes, static-checks]
-    if: needs.check-changes.outputs.heavy == 'true' && !github.event.pull_request.draft
+    if: needs.check-changes.outputs.scarce == 'true'
     name: minici-build (windows-2025)
     runs-on: windows-2025
     # The Zig 0.17 build takes about 110 to 120 minutes here (the eval runner
@@ -525,8 +622,9 @@ jobs:
 
   # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
   # them), so the BSD smoke test cross-compiles the builtin platform's hello
-  # world on Linux and runs the executables inside BSD VMs below. OpenBSD is
-  # absent because the builtin platform cannot cross-link it.
+  # world on Linux, with the LLVM and dev backends, and runs the executables
+  # inside BSD VMs below. OpenBSD is absent because the builtin platform
+  # cannot cross-link it.
   #
   # The release roc it builds is also the Linux head binary of `perf`.
   bsd-build-hello-world:
@@ -568,9 +666,11 @@ jobs:
 
           mkdir bsd-hello-world
           for target in x64freebsd x64netbsd; do
-            ./zig-out/bin/roc build --opt=speed --no-cache \
-              --target="$target" --output="bsd-hello-world/hello_$target" \
-              test/echo/hello.roc
+            for opt in speed dev; do
+              ./zig-out/bin/roc build --opt="$opt" --no-cache \
+                --target="$target" --output="bsd-hello-world/hello_${target}_$opt" \
+                test/echo/hello.roc
+            done
           done
 
       - name: Upload BSD executables
@@ -594,14 +694,14 @@ jobs:
   # from `bsd-build-hello-world`. See ci_perf_build.yml.
   perf-build:
     needs: check-changes
-    if: needs.check-changes.outputs.heavy == 'true' && !github.event.pull_request.draft
+    if: needs.check-changes.outputs.perf == 'true'
     uses: ./.github/workflows/ci_perf_build.yml
 
   # Fails on a slowdown of the PR's release roc that a second runner confirms.
   # See ci_perf.yml.
   perf:
     needs: [check-changes, bsd-build-hello-world, perf-build]
-    if: needs.check-changes.outputs.heavy == 'true' && !github.event.pull_request.draft
+    if: needs.check-changes.outputs.perf == 'true'
     uses: ./.github/workflows/ci_perf.yml
 
   # Runs on a Linux runner, where bsd-action boots the VM under QEMU. The
@@ -618,9 +718,11 @@ jobs:
           - os: freebsd
             version: '15.1'
             target: x64freebsd
+            opts: speed dev
           - os: netbsd
             version: '11.0'
             target: x64netbsd
+            opts: speed dev
     steps:
       - name: Download BSD executables
         uses: actions/download-artifact@v8.0.1 # ratchet:actions/download-artifact@v8.0.1
@@ -638,20 +740,24 @@ jobs:
         run: |
           set -eu
 
-          chmod +x ./hello_${{ matrix.target }}
-          output="$(./hello_${{ matrix.target }})"
-          echo "$output"
+          for opt in ${{ matrix.opts }}; do
+            exe="./hello_${{ matrix.target }}_$opt"
+            chmod +x "$exe"
+            output="$("$exe")"
+            echo "$opt: $output"
 
-          if [ "$output" != "Hello, World!" ]; then
-            echo "Expected 'Hello, World!' but got '$output'."
-            exit 1
-          fi
+            if [ "$output" != "Hello, World!" ]; then
+              echo "Expected 'Hello, World!' from $exe but got '$output'."
+              exit 1
+            fi
+          done
 
   finish:
     needs:
       - check-changes
       - static-checks
       - linux-extra-checks
+      - fuzz-link-check
       - minici-build-linux
       - minici-linux
       - minici-build-macos
@@ -669,15 +775,18 @@ jobs:
     steps:
       # Every needed job must end with exactly the expected result, so a
       # cancelled or unexpectedly skipped job fails this check. The macOS and
-      # Windows lanes and the perf jobs may be skipped only on a draft PR.
+      # Windows lanes and the perf jobs are skipped exactly when
+      # `check-changes` turned them off.
       - name: Check workflow results
         shell: bash
         env:
           CHECK_CHANGES: ${{ needs.check-changes.result }}
           HEAVY: ${{ needs.check-changes.outputs.heavy }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          SCARCE: ${{ needs.check-changes.outputs.scarce }}
+          RUN_PERF: ${{ needs.check-changes.outputs.perf }}
           STATIC_CHECKS: ${{ needs.static-checks.result }}
           LINUX_EXTRA_CHECKS: ${{ needs.linux-extra-checks.result }}
+          FUZZ_LINK_CHECK: ${{ needs.fuzz-link-check.result }}
           BUILD_LINUX: ${{ needs.minici-build-linux.result }}
           MINICI_LINUX: ${{ needs.minici-linux.result }}
           BUILD_MACOS: ${{ needs.minici-build-macos.result }}
@@ -707,23 +816,24 @@ jobs:
 
           if [ "$CHECK_CHANGES" = success ] && [ "$HEAVY" = true ]; then
             expect linux-extra-checks "$LINUX_EXTRA_CHECKS" success
+            expect fuzz-link-check "$FUZZ_LINK_CHECK" success
             expect minici-build-linux "$BUILD_LINUX" success
             expect minici-linux "$MINICI_LINUX" success
             expect arm64-linux-hello-world "$ARM64_HELLO_WORLD" success
             expect bsd-build-hello-world "$BSD_BUILD_HELLO_WORLD" success
             expect bsd-hello-world "$BSD_HELLO_WORLD" success
 
-            if [ "$DRAFT" = true ]; then
-              scarce=skipped
-            else
-              scarce=success
-            fi
+            expected_result() {
+              if [ "$1" = true ]; then echo success; else echo skipped; fi
+            }
+            scarce="$(expected_result "$SCARCE")"
+            perf="$(expected_result "$RUN_PERF")"
             expect minici-build-macos "$BUILD_MACOS" "$scarce"
             expect minici-macos "$MINICI_MACOS" "$scarce"
             expect minici-build-windows "$BUILD_WINDOWS" "$scarce"
             expect minici-windows "$MINICI_WINDOWS" "$scarce"
-            expect perf-build "$PERF_BUILD" "$scarce"
-            expect perf "$PERF" "$scarce"
+            expect perf-build "$PERF_BUILD" "$perf"
+            expect perf "$PERF" "$perf"
           elif [ "$CHECK_CHANGES" = success ]; then
             echo "Docs-only change: the MiniCI lanes are not required."
           fi

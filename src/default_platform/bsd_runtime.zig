@@ -1,7 +1,8 @@
 //! Freestanding FreeBSD and NetBSD runtime for the build-only default app platform.
 //!
-//! The runtime owns process startup and reaches the kernel directly, so default
-//! apps for these targets can be cross-linked without a BSD libc or sysroot.
+//! The runtime owns process startup, relocating the static PIE itself, and
+//! reaches the kernel directly, so default apps for these targets can be
+//! cross-linked without a BSD libc or sysroot.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,14 +13,11 @@ const RocList = @import("roc_str_view").RocList;
 const raw_pages = @import("raw_pages");
 const roc_args = @import("roc_args");
 const shim_symbols = @import("shim_symbols");
+const static_pie = @import("static_pie");
 const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
-const defaultTrunc = runtime_shared.defaultTrunc;
-const defaultMemcpy = runtime_shared.defaultMemcpy;
-const defaultMemmove = runtime_shared.defaultMemmove;
-const defaultMemset = runtime_shared.defaultMemset;
 
 pub const panic = std.debug.no_panic;
 
@@ -53,11 +51,6 @@ const roc_default_start_main: *const fn (RocList) callconv(.c) i32 =
     @extern(*const fn (RocList) callconv(.c) i32, .{ .name = shim_symbols.roc_default_start_main });
 
 comptime {
-    @export(&defaultMemcpy, .{ .name = "memcpy", .linkage = .weak });
-    @export(&defaultMemmove, .{ .name = "memmove", .linkage = .weak });
-    @export(&defaultMemset, .{ .name = "memset", .linkage = .weak });
-    @export(&defaultTrunc, .{ .name = "trunc", .linkage = .weak });
-
     @export(&runtimeInit, .{ .name = shim_symbols.roc_default_runtime_init });
     @export(&rocDbg, .{ .name = shim_symbols.roc_dbg });
     @export(&rocExpectFailed, .{ .name = shim_symbols.roc_expect_failed });
@@ -108,7 +101,16 @@ comptime {
 /// into 1, matching the other default-platform runtimes.
 var inline_expect_failed: bool = false;
 
+fn bsdRelocate(argc: usize, argv: [*][*:0]u8) callconv(.c) void {
+    @disableInstrumentation();
+    static_pie.relocate(argc, argv);
+}
+
 fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
+    @disableInstrumentation();
+    // No program interpreter applies the executable's relative relocations,
+    // so they must be applied before anything reads a stored pointer.
+    bsdRelocate(argc, argv);
     runtimeInit();
     const args = roc_args.fromPosixArgv(argc, argv, &rocAlloc) orelse {
         writeLiteral(stderr_fd, "Unable to allocate command-line arguments\n");
@@ -227,8 +229,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_ptr = rocAlloc(new_length, alignment);
     const new_user: [*]u8 = @ptrCast(new_ptr);
     const copy_len = @min(old_raw_len - prefix, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) new_user[i] = old_user[i];
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }

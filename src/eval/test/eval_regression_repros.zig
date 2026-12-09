@@ -11,7 +11,8 @@ pub const tests = regression_cases ++
     underEachStrategy(var_reassigned_in_match_scrutinee_read_by_guard_and_shared_arm) ++
     underEachStrategy(var_reassigned_in_tail_match_scrutinee) ++
     underEachStrategy(var_reassigned_in_match_guard) ++
-    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives);
+    underEachStrategy(refcounted_var_reassigned_in_guard_of_alternatives) ++
+    underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -24,6 +25,33 @@ fn underEachStrategy(comptime case: TestCase) [2]TestCase {
     boxy.skip.wasm = true;
     return .{ case, boxy };
 }
+
+// A top-level nominal record destructure in an imported type module must
+// materialize its required extraction roots so associated methods can read its
+// binders.
+const imported_top_level_nominal_record_destructure_read_from_method: TestCase = .{
+    .name = "imported top-level nominal record destructuring read from associated method",
+    .source_kind = .module,
+    .imports = &.{.{
+        .name = "T100",
+        .source =
+        \\v101000 : T100.T100004
+        \\v101000 = { ..(T100.T100004.{ r0: False, r1: T100.A100000 }), r0: False }
+        \\T100.T100004.{ r0: v101001, r1: v101002, r3: _ } = v101000
+        \\T100 := [A100000, A100001(U64), A100002({}), A100003({ r0 : Bool, r3 ?: U64 })].{
+        \\    T100004 := { r0 : Bool, r1 : T100, r3 ?: U64 }
+        \\    f110000 : Bool -> Bool
+        \\    f110000 = |_v110001| v101001
+        \\}
+        ,
+    }},
+    .source =
+    \\import T100
+    \\
+    \\main = T100.f110000(True)
+    ,
+    .expected = .{ .inspect_str = "False" },
+};
 
 // An `if` condition runs before both of its sides, so the branches and the
 // code after the `if` read a variable the condition reassigns at the version

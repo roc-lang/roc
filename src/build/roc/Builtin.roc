@@ -6089,6 +6089,63 @@ Builtin :: [].{
 			(Ok(a), Ok(b)) => Ok(transform!(a, b))
 		}
 
+		## If the result is `Ok`, runs a function on the value it holds. That function
+		## returns a new result, so the next step can itself fail. If the result is
+		## `Err`, the function is not run and the `Err` is returned unchanged. Use
+		## [Try.map_ok] when the transform cannot fail, and [Try.on_err] to continue
+		## from an `Err` instead.
+		## ```roc
+		## expect Try.Ok(4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Ok(8)
+		##
+		## expect Try.Ok(-4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Err("not positive")
+		##
+		## expect {
+		## 	err : Try(I64, Str)
+		## 	err = Err("uh oh")
+		## 	err.join_map(|n| Ok(n * 2)) == Err("uh oh")
+		## }
+		## ```
+		join_map : Try(a, err), (a -> Try(b, err)) -> Try(b, err)
+		join_map = |try, next| match try {
+			Err(err) => Err(err)
+			Ok(a) => next(a)
+		}
+
+		## Like [Try.join_map], but the function is effectful. It runs only when the
+		## result is an `Ok`.
+		## ```roc
+		## user_try.join_map!(|u| Http.get!("https://example.com/users/${u.id}/avatar"))
+		## ```
+		join_map! : Try(a, err), (a => Try(b, err)) => Try(b, err)
+		join_map! = |try, next!| match try {
+			Err(err) => Err(err)
+			Ok(a) => next!(a)
+		}
+
+		## Flattens a result nested inside another result's `Ok`. An outer `Err`, or an
+		## inner `Err` inside an outer `Ok`, is returned as the `Err`. This is
+		## [Try.join_map] with the identity function.
+		## ```roc
+		## expect Try.Ok(Try.Ok(5.I64)).join() == Ok(5)
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Ok(Err("inner"))
+		## 	nested.join() == Err("inner")
+		## }
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Err("outer")
+		## 	nested.join() == Err("outer")
+		## }
+		## ```
+		join : Try(Try(a, err), err) -> Try(a, err)
+		join = |try| match try {
+			Err(err) => Err(err)
+			Ok(inner) => inner
+		}
+
 		## If the result is `Err`, runs a recovery function on the value it holds. That
 		## function returns a new result, so recovering can itself fail—with a
 		## different error type if you like. If the result is `Ok`, this has no effect.

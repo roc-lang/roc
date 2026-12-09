@@ -185,6 +185,13 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
             .link_libc = false,
         }),
     });
+    // The C memory routines' implementations, built without builtin
+    // recognition so their loops are never turned back into calls to
+    // themselves.
+    const fast_mem = b.createModule(.{
+        .root_source_file = b.path("src/fast_mem.zig"),
+        .no_builtin = true,
+    });
     const Member = struct { name: []const u8, source: std.Build.LazyPath };
     for ([_]Member{
         .{ .name = "dll_startup", .source = b.path("src/default_platform/msvc_runtime/dll_startup.zig") },
@@ -204,6 +211,7 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
                 .strip = true,
                 .stack_check = false,
                 .link_libc = false,
+                .imports = &.{.{ .name = "fast_mem", .module = fast_mem }},
             }),
         });
         lib.root_module.addObject(obj);
@@ -1235,6 +1243,30 @@ fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *s
             .{ .name = "compile", .module = roc_modules.compile },
             .{ .name = "eval", .module = roc_modules.eval },
             .{ .name = "roc_target", .module = roc_modules.roc_target },
+        },
+    });
+}
+
+/// The CLI's install manifest parser (`src/cli/install.zig`) as a standalone
+/// module so fuzzers can exercise `parseManifest` without pulling the CLI.
+fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/install.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "ctx", .module = roc_modules.ctx },
+            .{ .name = "unbundle", .module = roc_modules.unbundle },
+        },
+    });
+}
+
+/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
+/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
+fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
         },
     });
 }
@@ -3486,6 +3518,31 @@ pub fn build(b: *std.Build) void {
         run_snapshot_tool_step,
         run_args,
     );
+    // Check-only benchmark: parse, canonicalize and type-check, nothing after.
+    // Build it with -Doptimize=ReleaseFast to measure; it is never part of the
+    // default install. `build-ci` builds it too, so it keeps compiling as the
+    // checker's API changes even though nothing in CI runs it.
+    const check_bench_exe = b.addExecutable(.{
+        .name = "check_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(check_bench_exe, target);
+    check_bench_exe.root_module.addImport("base", roc_modules.base);
+    check_bench_exe.root_module.addImport("parse", roc_modules.parse);
+    check_bench_exe.root_module.addImport("can", roc_modules.can);
+    check_bench_exe.root_module.addImport("check", roc_modules.check);
+    check_bench_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    check_bench_exe.step.dependOn(&write_compiled_builtins.step);
+    add_tracy(b, roc_modules.build_options, check_bench_exe, target, false, flag_enable_tracy);
+    const build_bench_check_step = b.step("build-bench-check", "Build the check-only benchmark (use -Doptimize=ReleaseFast)");
+    build_bench_check_step.dependOn(&b.addInstallArtifact(check_bench_exe, .{}).step);
+    build_ci_step.dependOn(build_bench_check_step);
+
     const check_snapshot_diff = CheckSnapshotDiffStep.create(b);
     check_snapshot_diff.step.dependOn(run_snapshot_tool_step);
     run_check_snapshots_step.dependOn(&check_snapshot_diff.step);
@@ -4496,6 +4553,54 @@ pub fn build(b: *std.Build) void {
             .step_suffix = "archive-member-names",
             .description = "Run archive member-name rewriting tests",
             .compile = names_test,
+        });
+    }
+
+    // The C-runtime default platform object (macOS and Windows) built for the
+    // host with the shipped object's settings, linked into a test that counts
+    // the instructions `roc_realloc` executes by single-stepping it with
+    // ptrace. Only a Linux host can run that count, so elsewhere the test is
+    // built without the object and skips.
+    {
+        const realloc_test = b.addTest(.{
+            .name = "default_platform_realloc_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-realloc/realloc_copy_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(realloc_test, target);
+        if (target.result.os.tag == .linux) {
+            const realloc_runtime_obj = b.addObject(.{
+                .name = "roc_default_c_runtime_realloc_test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/default_platform/c_runtime.zig"),
+                    .target = target,
+                    .optimize = .fast,
+                    .strip = program_object_strip,
+                    .omit_frame_pointer = false,
+                    .pic = true,
+                    .single_threaded = true,
+                }),
+            });
+            realloc_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
+            realloc_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
+            realloc_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
+            realloc_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            const realloc_runtime_options = b.addOptions();
+            realloc_runtime_options.addOption(bool, "include_process_entrypoint", false);
+            realloc_runtime_obj.root_module.addOptions("default_platform_options", realloc_runtime_options);
+            realloc_runtime_obj.root_module.stack_check = false;
+            realloc_runtime_obj.root_module.link_libc = false;
+            realloc_runtime_obj.bundle_compiler_rt = false;
+            configureBackend(realloc_runtime_obj, target);
+            realloc_test.root_module.addObject(realloc_runtime_obj);
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-realloc",
+            .description = "Count the instructions the C-runtime default platform's roc_realloc executes per copied byte",
+            .compile = realloc_test,
         });
     }
 
@@ -5581,7 +5686,10 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "build-incremental",
+        "cache-decode",
         "check-syntax",
+        "eval",
     };
     // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
     // target's repro executable (see test/fuzzing/README.md). A target without a
@@ -5860,6 +5968,8 @@ fn addFuzzLane(
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
@@ -7052,8 +7162,8 @@ fn addMainExe(
             default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_runtime_options = b.addOptions();
             default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
@@ -7130,8 +7240,8 @@ fn addMainExe(
             default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_executable_options = b.addOptions();
             default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);

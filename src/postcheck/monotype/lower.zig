@@ -29221,17 +29221,28 @@ const BodyContext = struct {
         return try self.graphFunctionNode(args, try self.graph.importMono(ret_ty));
     }
 
-    fn graphFunctionTypeCellFromMono(
+    /// The type cell of a function over `arg_tys` and `ret_ty`, for the phase
+    /// the graph is in. While the graph produces relations, its inputs may be
+    /// active snapshots, so the function is a graph node that seals with their
+    /// final types. Once relations are frozen, every type the body still
+    /// lowers at came from the final sealer, so the function is already a
+    /// final store type and the frozen graph gains no node.
+    fn functionTypeCellFromMono(
         self: *BodyContext,
         arg_tys: []const Type.TypeId,
         ret_ty: Type.TypeId,
     ) Allocator.Error!DraftTypeCell {
-        return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        if (self.graph.acceptsRelationMutation()) {
+            return DraftTypeCell.fromGraphNode(try self.graphFunctionNodeFromMono(arg_tys, ret_ty));
+        }
+        const fn_ty = try self.functionType(arg_tys, ret_ty);
+        if (std.debug.runtime_safety) try self.graph.assertTypeHasNoActiveSnapshots(fn_ty);
+        return DraftTypeCell.fromSealed(fn_ty);
     }
 
     fn hashFnTypeCell(self: *BodyContext, value_ty: Type.TypeId, hasher_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
         const args = [_]Type.TypeId{ value_ty, hasher_ty };
-        return try self.graphFunctionTypeCellFromMono(&args, hasher_ty);
+        return try self.functionTypeCellFromMono(&args, hasher_ty);
     }
 
     /// Instantiate a checked type into this specialization's graph, caching by
@@ -62011,18 +62022,7 @@ const BodyContext = struct {
         });
         defer self.codec_contract_expansion_stack.shrinkRetainingCapacity(ancestry_len);
 
-        var added_relation = if (kind == .encoder) try self.prepareEncoderContainerRoles(boundary_expr, boundary_callable_node) else false;
-        if (kind == .parser) {
-            var invalid_value_seen = collections.DenseMap(NodeId, void).init(self.allocator);
-            defer invalid_value_seen.deinit();
-            if (try self.graphParserShapeNeedsInvalidValue(shape_node, &invalid_value_seen)) {
-                added_relation = try self.prepareParserInvalidValueCodecCall(
-                    boundary_expr,
-                    shape_node,
-                    boundary_callable_node,
-                );
-            }
-        }
+        const added_relation = if (kind == .encoder) try self.prepareEncoderContainerRoles(boundary_expr, boundary_callable_node) else false;
         var seen = collections.DenseMap(NodeId, void).init(self.allocator);
         defer seen.deinit();
         const added = try self.prepareCustomCodecCallsAtNode(
@@ -62048,20 +62048,11 @@ const BodyContext = struct {
     ) Allocator.Error!bool {
         var added_relation = false;
 
-        var invalid_value_seen = collections.DenseMap(NodeId, void).init(self.allocator);
-        defer invalid_value_seen.deinit();
         var seen = collections.DenseMap(NodeId, void).init(self.allocator);
         defer seen.deinit();
 
         for ((try self.graph.tagRowNodes(union_node)).tags) |tag| {
             for (tag.payloads) |payload| {
-                if (try self.graphParserShapeNeedsInvalidValue(payload, &invalid_value_seen)) {
-                    added_relation = try self.prepareParserInvalidValueCodecCall(
-                        boundary_expr,
-                        payload,
-                        boundary_callable_node,
-                    ) or added_relation;
-                }
                 added_relation = try self.prepareCustomCodecCallsAtNode(
                     boundary_expr,
                     .parser,
@@ -63813,12 +63804,6 @@ const BodyContext = struct {
         return Ident.textEql(self.nameStore().tagLabelText(tags[0].name), tag_text);
     }
 
-    fn graphMissingTryOkNode(self: *BodyContext, node: NodeId) Allocator.Error!?NodeId {
-        if (!(try self.graphNodeIsBuiltinTry(node))) return null;
-        const payloads = try self.graphTryPayloads(node);
-        return if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing")) payloads.ok else null;
-    }
-
     /// The ok payload of a builtin `Try` whose error is the format's `[Null]`
     /// or the optional-field `[Missing]` marker. Codecs read and write only
     /// that payload; any other `Try` is an ordinary tag union whose declared
@@ -63829,10 +63814,6 @@ const BodyContext = struct {
         if (try self.graphErrorIsExactUnitTag(payloads.err, "Null")) return payloads.ok;
         if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing")) return payloads.ok;
         return null;
-    }
-
-    fn graphNodeHasJsonScalarParser(self: *BodyContext, node: NodeId) Allocator.Error!bool {
-        return (try self.graphScalarCodecMethodName(node, "parse_")) != null;
     }
 
     /// The graph counterpart of `derivedCodecLayerBackingType`: the backing
@@ -64390,123 +64371,6 @@ const BodyContext = struct {
                 entries_node,
             ),
         };
-    }
-
-    /// A pending step of an invalid-value search: a node, or the remaining
-    /// fields of a record or payloads of a tag union, read in order as the
-    /// search reaches them.
-    const InvalidValueStep = union(enum) {
-        node: NodeId,
-        fields: struct { fields: []const InstField, next: usize },
-        payloads: struct { tags: []const InstTag, tag: usize, payload: usize },
-    };
-
-    /// Whether any shape reachable from `root` needs the format's invalid
-    /// value. Components are searched depth first in source order, each node
-    /// once.
-    fn graphParserShapeNeedsInvalidValue(
-        self: *BodyContext,
-        root: NodeId,
-        seen: *collections.DenseMap(NodeId, void),
-    ) Allocator.Error!bool {
-        var pending = std.ArrayList(InvalidValueStep).empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .node = root });
-        while (pending.pop()) |step| {
-            const node = switch (step) {
-                .node => |node| node,
-                .fields => |fields| {
-                    if (fields.next == fields.fields.len) continue;
-                    try pending.append(self.allocator, .{ .fields = .{ .fields = fields.fields, .next = fields.next + 1 } });
-                    const value_node = self.graph.codecFieldValueNode(fields.fields[fields.next]);
-                    if (try self.graphMissingTryOkNode(value_node)) |payload| {
-                        try pending.append(self.allocator, .{ .node = payload });
-                        continue;
-                    }
-                    switch (self.graph.codecFieldKind(fields.fields[fields.next])) {
-                        .optional, .defaulted, .required => try pending.append(self.allocator, .{ .node = value_node }),
-                    }
-                    continue;
-                },
-                .payloads => |payloads| {
-                    if (payloads.tag == payloads.tags.len) continue;
-                    const tag = payloads.tags[payloads.tag];
-                    if (payloads.payload == tag.payloads.len) {
-                        try pending.append(self.allocator, .{ .payloads = .{ .tags = payloads.tags, .tag = payloads.tag + 1, .payload = 0 } });
-                        continue;
-                    }
-                    try pending.append(self.allocator, .{ .payloads = .{ .tags = payloads.tags, .tag = payloads.tag, .payload = payloads.payload + 1 } });
-                    try pending.append(self.allocator, .{ .node = tag.payloads[payloads.payload] });
-                    continue;
-                },
-            };
-            const entry = try seen.getOrPut(node);
-            if (entry.found_existing) continue;
-
-            if ((try self.graphNodeHasJsonScalarParser(node))) continue;
-            if ((try self.generatedCodecBoundaryCall(.parser, node)) != null) continue;
-            if ((try self.graphNodeIsBuiltinTry(node))) {
-                const payloads = try self.graphTryPayloads(node);
-                if (try self.graphErrorIsExactUnitTag(payloads.err, "Missing") or
-                    try self.graphErrorIsExactUnitTag(payloads.err, "Null"))
-                {
-                    try pending.append(self.allocator, .{ .node = payloads.ok });
-                }
-                continue;
-            }
-
-            switch ((try self.graph.content(node))) {
-                .list, .box => |payload| try pending.append(self.allocator, .{ .node = payload }),
-                .tuple => return true,
-                .record => try pending.append(self.allocator, .{ .fields = .{ .fields = (try self.graph.recordNodes(node)).fields, .next = 0 } }),
-                .tag_union => try pending.append(self.allocator, .{ .payloads = .{ .tags = (try self.graph.tagRowNodes(node)).tags, .tag = 0, .payload = 0 } }),
-                .named => |named| {
-                    if (named.builtin_owner.get() == .set and named.args.len == 1) {
-                        try pending.append(self.allocator, .{ .node = named.args[0] });
-                    } else if (named.builtin_owner.get() == .dict and named.args.len == 2) {
-                        if ((try self.graphScalarCodecMethodName(named.args[0], "parse_key_")) != null) {
-                            // A builtin scalar key is decoded directly by its
-                            // exact `parse_key_*` method.
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                        } else if ((try self.graphNodeIsStringRenderedDictKey(named.args[0]))) {
-                            if (try self.graphNodeIsUnitTagUnion(named.args[0])) return true;
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                        } else {
-                            try pending.append(self.allocator, .{ .node = named.args[1] });
-                            try pending.append(self.allocator, .{ .node = named.args[0] });
-                        }
-                    } else if (named.backing.get()) |backing| {
-                        try pending.append(self.allocator, .{ .node = backing.node });
-                    }
-                },
-                .redirect, .leaf => unreachable, // graph.content reads a class root and expands its leaf, so it never returns redirect or leaf content
-                .unresolved,
-                .primitive,
-                .empty_tag_union,
-                .empty_record,
-                .func,
-                .erased,
-                .zst,
-                .hole,
-                => {},
-            }
-        }
-        return false;
-    }
-
-    fn graphNodeIsUnitTagUnion(self: *BodyContext, raw_node: NodeId) Allocator.Error!bool {
-        const node = (try self.graphShapeNode(raw_node));
-        switch ((try self.graph.content(node))) {
-            .tag_union, .named => {},
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => return false,
-        }
-        if (!try self.graph.tagRowIsClosed(node)) return false;
-        const tags = (try self.graph.tagRowNodes(node)).tags;
-        if (tags.len == 0) return false;
-        for (tags) |tag| {
-            if (tag.payloads.len != 0) return false;
-        }
-        return true;
     }
 
     fn prepareCustomCodecCallsAtNode(
@@ -72766,7 +72630,7 @@ const EqDeriver = struct {
     }
 
     fn fnType(self: *BodyContext, value_ty: Type.TypeId, result_ty: Type.TypeId) Allocator.Error!DraftTypeCell {
-        return try self.graphFunctionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
+        return try self.functionTypeCellFromMono(&.{ value_ty, value_ty }, result_ty);
     }
 
     fn callArgs(operand: Operand) [2]DraftExprId {

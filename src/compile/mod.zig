@@ -22,6 +22,8 @@ pub const watch_inputs = @import("watch_inputs.zig");
 // Actor model components
 pub const messages = @import("messages.zig");
 pub const canonicalized_cache_entry = @import("canonicalized_cache_entry.zig");
+pub const checked_cache_entry = @import("checked_cache_entry.zig");
+pub const cache_module = @import("cache_module.zig");
 pub const channel = @import("channel.zig");
 pub const coordinator = @import("coordinator.zig");
 pub const app_header = @import("app_header.zig");
@@ -151,6 +153,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/unfixed_constant_instance_test.zig"));
     std.testing.refAllDecls(@import("test/zero_sized_struct_construction_test.zig"));
     std.testing.refAllDecls(@import("test/retired_branch_value_test.zig"));
+    std.testing.refAllDecls(@import("test/effectful_top_level_value_recovery_test.zig"));
     std.testing.refAllDecls(@import("test/issue_10831_test.zig"));
     std.testing.refAllDecls(@import("test/issue_11302_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12052_test.zig"));
@@ -255,6 +258,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12727_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12717_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12787_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_12858_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13051_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12988_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13040_test.zig"));
@@ -350,7 +354,9 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_12999_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13000_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13431_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13419_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13429_test.zig"));
 }

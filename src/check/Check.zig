@@ -1742,6 +1742,10 @@ boundary_leak_vars: collections.EpochBitSet(Var, .insertion),
 // at the start of its step and never read across the step-4 cascade.
 literal_defaulting_open_roots: std.ArrayListUnmanaged(Var) = .empty,
 literal_defaulting_seen_roots: collections.DenseMap(Var, void),
+/// Every root a scan for open literals has examined, whatever it found, so
+/// a root that many pool vars resolve to has its constraints read once per
+/// scan rather than once per var.
+literal_candidate_scanned_roots: collections.EpochBitSet(Var, .unlisted),
 /// Each pair of distinct gathered literals where the first's method
 /// signatures reach the second.
 literal_defaulting_reaches: std.AutoHashMapUnmanaged(LiteralReach, void) = .empty,
@@ -2293,6 +2297,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .boundary_leak_vars = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
+    .literal_candidate_scanned_roots = .scratch,
     .literal_defaulting_reaches = .scratch,
     .literal_defaulting_waiting = .scratch,
     .literal_defaulting_footprint = .scratch,
@@ -5108,6 +5113,7 @@ fn initAssumePrepared(
         .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
+        .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .literal_defaulting_waiting = collections.DenseMap(Var, void).init(gpa),
         .literal_defaulting_footprint = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_receiver_copy_heads = collections.DenseMap(Var, u32).init(gpa),
@@ -9517,7 +9523,7 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
-    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.copied = failure.copied;
+    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.copied_requirement = failure.copied;
 }
 
 /// The `match` that closed a tag row whose empty tail refused the other
@@ -23131,11 +23137,15 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     if (self.rejected_value_annotations.contains(def.pattern)) {
         try self.markErroneousValueExpr(def.expr);
     }
+    // An effectful top-level value's right-hand side is retired as a runtime
+    // error, and (when unannotated, or destructuring) its binders become
+    // erroneous below. Never poison `expr_var`'s solved class: it may be
+    // shared with another binding or an imported/builtin nominal type
+    // (design.md "Every Rejection Is Explicit Recovery").
     if (def_does_fx) {
         _ = try self.problems.appendProblem(.{ .effectful_top_level = .{
             .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.expr)),
         } });
-        try self.markErroneous(expr_var);
         try self.markErroneousValueExpr(def.expr);
     }
     // An unannotated value that always crashes has no value: the crash
@@ -47492,12 +47502,14 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         // --- 1. Gather the still-open literal roots (deduped). ---
         self.literal_defaulting_open_roots.clearRetainingCapacity();
         self.literal_defaulting_seen_roots.clearRetainingCapacity();
+        self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
             .finalize => |finalize| {
                 for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
@@ -47513,6 +47525,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     // A signature-reachable literal stays open (let-polymorphic) and
                     // generalizes—quotes and interpolations included (interpolations
@@ -50217,12 +50230,14 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
 
 /// Whether this boundary's pool holds an open literal: a var still flex at
 /// this rank with literal-conversion provenance.
-fn boundaryHasLiteralCandidate(self: *Self, env: *Env) bool {
+fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
     const rank = env.rank();
+    self.literal_candidate_scanned_roots.clearRetainingCapacity();
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
         if (resolved.desc.content != .flex) continue;
         if (resolved.desc.rank != rank) continue;
+        if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
         if (self.varLiteralKind(resolved.var_) == null) continue;
         return true;
     }
@@ -50265,7 +50280,7 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
 /// revisited until a pass relates no new interpolation. Returns whether any
 /// same-method requirements were related.
 fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!bool {
-    const defaulting: BoundaryDefaulting = if (self.boundaryHasLiteralCandidate(env)) .gated else .none;
+    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env)) .gated else .none;
     var related_interpolations: std.AutoHashMapUnmanaged(Var, void) = .empty;
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
@@ -50315,7 +50330,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     const pool_vars = env.var_pool.getVarsForRank(rank);
 
     // Fast path: no open literal at this boundary, nothing to do.
-    if (!self.boundaryHasLiteralCandidate(env)) {
+    if (!try self.boundaryHasLiteralCandidate(env)) {
         // A boundary without literals still owns the instantiated relations
         // its definition created, so they settle here, in this definition's
         // context, exactly as the literal path's round zero settles them.
@@ -66618,15 +66633,14 @@ fn stepDerivedParse(
             switch (frame.stage) {
                 .start => {
                     frame.stage = .fields;
+                    // The format knows the expected arity from
+                    // `parse_tuple_start`, so it reports a wrong runtime item
+                    // count through these methods; a tuple parser calls no
+                    // other format method.
                     return try self.startParseMethodChecks(frame, &.{
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_start } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_next } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_end } },
-                        // A tuple with the wrong runtime element count is
-                        // rejected by the generated driver rather than by a
-                        // format method, so this call is an unconditional part
-                        // of the checked tuple-parser contract.
-                        .invalid_value,
                     });
                 },
                 .fields => {

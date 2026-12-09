@@ -28,7 +28,7 @@ term	guides	?	langref/operators/#-unwrap-if-ok-early-return-if-err	Operators ›
 term	guides	?	langref/operators/#-with-a-handler	Operators › ? with a Handler
 term	guides	|>	langref/operators/#-pipe	Operators › |> (pipe)
 term	guides	-	langref/operators/#--negate	Operators › - (negation)
-term	guides	!	langref/operators/#-not	Operators › ! (not)
+term	guides	!	langref/operators/#-boolnot	Operators › ! (not)
 term	guides	[]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
 term	guides	[…]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
 term	guides	[...]	langref/operators/#…-subscript-operator	Operators › Subscript Operator (not yet implemented)
@@ -69,6 +69,15 @@ term	guides	andThen	langref/operators/#-unwrap-if-ok-early-return-if-err	?
 term	guides	(>>=)	langref/operators/#-unwrap-if-ok-early-return-if-err	?
 term	guides	Result.try	langref/operators/#-unwrap-if-ok-early-return-if-err	?
 term	api	zip	List/#map2	List.map2(x, y, |a, b| (a, b))
+term	api	join_map_ok	Try/#join_map	Try.join_map
+term	api	bind	Try/#join_map	Try.join_map
+term	api	flatMap	Try/#join_map	Try.join_map
+term	api	flat_map	Try/#join_map	Try.join_map
+term	api	andThen	Try/#join_map	Try.join_map
+term	api	and_then	Try/#join_map	Try.join_map
+term	api	(>>=)	Try/#join_map	Try.join_map
+term	api	Result.try	Try/#join_map	Try.join_map
+term	api	join_map_err	Try/#on_err	Try.on_err
 
 # Empty-search suggestions: query and group label.
 suggestion	List	a type

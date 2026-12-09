@@ -1217,7 +1217,7 @@ pub const ReportBuilder = struct {
                 .value => self.buildInvalidNominalBacking(mismatch.types, mismatch.actual_region, "Invalid Nominal Type", "I'm having trouble with this nominal type.", "The value I found has type:"),
             },
             .fn_args_bound_var => |ctx| self.buildIncompatibleFnArgsBoundVar(mismatch.types, ctx),
-            .method_type => |ctx| self.buildIncompatibleMethodType(mismatch.types, ctx),
+            .method_type => |ctx| self.buildIncompatibleMethodType(mismatch.types, ctx, mismatch.copied_requirement),
             .expect => self.buildNonBoolReport(mismatch.types, mismatch.actual_region, "expect", "statement must evaluate to a"),
             .record_access => |ctx| self.buildRecordAccess(mismatch.types, mismatch.actual_region, mismatch.evidence, ctx),
             .record_update => |ctx| self.buildRecordUpdate(mismatch.types, mismatch.actual_region, mismatch.evidence, ctx),
@@ -3951,11 +3951,12 @@ pub const ReportBuilder = struct {
         self: *Self,
         types: TypePair,
         ctx: Context.MethodTypeContext,
+        copied_requirement: ?CopiedRequirement,
     ) Allocator.Error!Report {
         // Note: The unifier's actual/expected are opposite to display order.
         // We want to show "type has X" (from expected_snapshot) then "expected Y" (from actual_snapshot)
         var report = try self.makeMismatchReport(
-            if (ctx.copied) |copied|
+            if (copied_requirement) |copied|
                 .{ .direct = copied.use_region }
             else if (ctx.source_region) |region|
                 .{ .direct = region }
@@ -3981,7 +3982,7 @@ pub const ReportBuilder = struct {
             },
         );
         errdefer report.deinit();
-        if (ctx.copied) |copied| try self.addCopiedRequirementNotes(&report, copied);
+        if (copied_requirement) |copied| try self.addCopiedRequirementNotes(&report, copied);
         return report;
     }
 

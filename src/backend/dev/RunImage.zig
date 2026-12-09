@@ -994,6 +994,7 @@ fn sliceFromRef(comptime T: type, base_ptr: [*]align(1) u8, image_size: usize, r
     const bytes = try bytesFromRef(base_ptr, image_size, ref);
     if (bytes.len % @sizeOf(T) != 0) return error.InvalidDevRunImage;
     if (bytes.len == 0) return &.{};
+    if (!std.mem.isAligned(@intFromPtr(bytes.ptr), @alignOf(T))) return error.InvalidDevRunImage;
     const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr));
     return ptr[0 .. bytes.len / @sizeOf(T)];
 }
@@ -1015,6 +1016,16 @@ test "run image offsets reject values outside the host buffer" {
     if (@sizeOf(usize) == 4) {
         try std.testing.expectError(error.InvalidDevRunImage, asBoundedLen(@as(u64, 1) << 32));
     }
+}
+
+test "run image slices reject unaligned offsets" {
+    var buf: [64]u8 align(16) = @splat(0);
+    try std.testing.expectError(
+        error.InvalidDevRunImage,
+        sliceFromRef(u64, &buf, buf.len, .{ .offset = 1, .len = @sizeOf(u64) }),
+    );
+    const ok = try sliceFromRef(u64, &buf, buf.len, .{ .offset = 8, .len = @sizeOf(u64) });
+    try std.testing.expectEqual(@as(usize, 1), ok.len);
 }
 
 fn bytesOf(ptr: anytype) []u8 {
