@@ -19683,10 +19683,6 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
     const u8_ty = try program.types.add(.{ .primitive = .u8 });
     const u64_ty = try program.types.add(.{ .primitive = .u64 });
     const list_ty = try program.types.add(.{ .list = u64_ty });
-    const fn_ty = try program.types.add(.{ .func = .{
-        .args = try program.types.addSpan(&.{u64_ty}),
-        .ret = u64_ty,
-    } });
     const zero: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 0)), .kind = .i128 };
     const one: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 1)), .kind = .i128 };
     const ninety_six: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 96)), .kind = .i128 };
@@ -19713,14 +19709,14 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .ret = u8_ty,
     });
 
-    // Builtin wrapper for `list_map_can_reuse(items, transform)`.
+    // Builtin wrapper for `list_map_can_reuse(items, output)`.
     const reuse_list_arg = try program.addLocal(@fromBackingInt(4), list_ty);
-    const reuse_fn_arg = try program.addLocal(@fromBackingInt(5), fn_ty);
+    const reuse_output_arg = try program.addLocal(@fromBackingInt(5), list_ty);
     const reuse_op = try program.addExpr(.{ .ty = u8_ty, .data = .{ .low_level = .{
         .op = .list_map_can_reuse,
         .args = try program.addExprSpan(&.{
             try program.addExpr(.{ .ty = list_ty, .data = .{ .local = reuse_list_arg } }),
-            try program.addExpr(.{ .ty = fn_ty, .data = .{ .local = reuse_fn_arg } }),
+            try program.addExpr(.{ .ty = list_ty, .data = .{ .local = reuse_output_arg } }),
         }),
     } } });
     const reuse_wrapper = try program.addFn(.{
@@ -19728,7 +19724,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .symbol = @fromBackingInt(6),
         .args = try program.addTypedLocalSpan(&.{
             .{ .local = reuse_list_arg, .ty = list_ty },
-            .{ .local = reuse_fn_arg, .ty = fn_ty },
+            .{ .local = reuse_output_arg, .ty = list_ty },
         }),
         .captures = .empty(),
         .body = .{ .roc = reuse_op },
@@ -19751,19 +19747,6 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         }),
         .captures = .empty(),
         .body = .{ .roc = len_op },
-        .ret = u64_ty,
-    });
-
-    // Known callable passed to `list_map_can_reuse`.
-    const transform_arg = try program.addLocal(@fromBackingInt(9), u64_ty);
-    const transform_fn = try program.addFn(.{
-        .shapes = program.finishFnShapes(.{}),
-        .symbol = @fromBackingInt(10),
-        .args = try program.addTypedLocalSpan(&.{
-            .{ .local = transform_arg, .ty = u64_ty },
-        }),
-        .captures = .empty(),
-        .body = .{ .roc = try program.addExpr(.{ .ty = u64_ty, .data = .{ .local = transform_arg } }) },
         .ret = u64_ty,
     });
 
@@ -19790,7 +19773,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .callee = .{ .lifted = reuse_wrapper },
         .args = try program.addExprSpan(&.{
             try program.addExpr(.{ .ty = list_ty, .data = .{ .local = caller_items } }),
-            try program.addExpr(.{ .ty = fn_ty, .data = .{ .fn_ref = .{ .fn_id = transform_fn, .captures = .empty() } } }),
+            try program.addExpr(.{ .ty = list_ty, .data = .{ .list = .empty() } }),
         }),
     } } });
     const reuse_arm = try program.addExpr(.{ .ty = u8_ty, .data = .{ .int_lit = one } });

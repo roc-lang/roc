@@ -15,6 +15,15 @@ const Allocator = std.mem.Allocator;
 const Program = lir.Program;
 const SymbolId = static_data.StaticDataSymbolId;
 
+// Count entries inspected, not lookup requests: a linear search and an
+// indexed lookup answer the same number of requests.
+threadlocal var test_relocation_reads: usize = 0;
+
+fn relocationAt(relocations: []const static_data.StaticDataRelocation, index: usize) static_data.StaticDataRelocation {
+    if (@import("builtin").is_test) test_relocation_reads += 1;
+    return relocations[index];
+}
+
 const PlanView = struct { plan: Program.ConstPlanId, layout_idx: layout.Idx, storage: Program.CaptureSlotStorage = .value };
 
 /// Re-encode a frozen graph from explicit source and destination root plans.
@@ -135,14 +144,15 @@ const Builder = struct {
         if (!self.indexed_sources.contains(src.symbol)) {
             try self.source_relocations.ensureUnusedCapacity(self.graph.allocator, @intCast(relocations.len));
             try self.indexed_sources.put(self.graph.allocator, src.symbol, {});
-            for (relocations, 0..) |rel, index| {
+            for (0..relocations.len) |index| {
+                const rel = relocationAt(relocations, index);
                 const entry = self.source_relocations.getOrPutAssumeCapacity(.{ .symbol = src.symbol, .offset = @intCast(rel.offset) });
                 if (entry.found_existing) invariant("frozen symbol had two relocations at one offset");
                 entry.value_ptr.* = @intCast(index);
             }
         }
         const index = self.source_relocations.get(src) orelse return null;
-        return relocations[index];
+        return relocationAt(relocations, index);
     }
     fn pointer(self: *Builder, src: Destination) Allocator.Error!Destination {
         const rel = try self.sourceRelocation(src) orelse invariant("frozen pointer lacked a relocation");
@@ -548,9 +558,6 @@ test "frozen root transcode rejects a list too long for a 32-bit target as out o
 }
 
 test "frozen root transcode of a list of many string pointers stays proportional to the list" {
-    // Each element is a pointer the transcoder resolves through its source
-    // relocation; a lookup that scans the symbol's relocations makes this
-    // list quadratic, which at this length runs for minutes.
     const allocator = std.testing.allocator;
     const TargetUsize = @import("base").target.TargetUsize;
     var source = try Program.Result.init(allocator, TargetUsize.native);
@@ -567,15 +574,20 @@ test "frozen root transcode of a list of many string pointers stays proportional
     const target_list = try target.layouts.insertList(.str);
     const text = "one heap string every element of the list points at";
     const string = builtins.str.RocStr{ .bytes = @constCast(text.ptr), .length = text.len, .capacity_or_alloc_ptr = builtins.str.RocStr.encodeCapacity(text.len) };
-    const count = 200_000;
+    const count = 256;
     const items = try allocator.alloc(builtins.str.RocStr, count);
     defer allocator.free(items);
     @memset(items, string);
     var list_value = builtins.list.RocList{ .bytes = @ptrCast(items.ptr), .length = count, .capacity_or_alloc_ptr = builtins.list.RocList.encodeCapacity(count) };
     const native = try @import("native_root_export.zig").freezeRoot(allocator, &source, try testSlot(&source, source_list), testRoot(list_plan, source_list), .{ .ptr = @ptrCast(&list_value) }, .{});
     defer static_data.deinitStaticData(allocator, native);
+    test_relocation_reads = 0;
     const converted = try transcodeRoot(allocator, &source, testRoot(list_plan, source_list), native, try testRootSymbol(native), &target, testRoot(list_plan, target_list), try testSlot(&target, target_list));
     defer static_data.deinitStaticData(allocator, converted);
+    // The list pointer and its element pointers are each indexed once
+    // and read once. Scanning the list for each offset exceeds this bound.
+    try std.testing.expect(test_relocation_reads >= count + 1);
+    try std.testing.expect(test_relocation_reads <= 2 * (count + 1));
     try std.testing.expectEqual(@as(usize, 3), converted.len);
     const list_export = converted[@backingInt(converted[0].relocations[0].target.data_symbol)];
     try std.testing.expectEqual(@as(usize, count), list_export.relocations.len);
