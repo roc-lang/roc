@@ -89,11 +89,10 @@ fn expectInlineCheckedI128Multiply(lowered: *const lir.CheckedPipeline.LoweredPr
 }
 
 test "issue 13233: a checked I128 multiply emits an inline multiply, not only a builtin call" {
-    // Expected: the function computing `a * b` on `I128` multiplies inline
-    // (a 64-bit fast path with the builtin as a cold fallback, or LLVM's
-    // `smul.with.overflow.i128`). Actual: it always calls
-    // `roc_builtins_num_mul_with_overflow_i128`, which costs about six times
-    // `times_wrap` per multiply.
+    // The function computing `a * b` on `I128` multiplies inline (a 64-bit
+    // fast path), and reaches `roc_builtins_num_mul_with_overflow_i128` only
+    // through its cold-path shim, which costs about six times `times_wrap`
+    // per multiply.
     try harness.runLoweredInspection(
         \\main! = |args| {
         \\    a = args.len().to_i64_wrap().to_i128() - 500_000
