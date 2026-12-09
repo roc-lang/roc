@@ -1742,6 +1742,10 @@ boundary_leak_vars: collections.EpochBitSet(Var, .insertion),
 // at the start of its step and never read across the step-4 cascade.
 literal_defaulting_open_roots: std.ArrayListUnmanaged(Var) = .empty,
 literal_defaulting_seen_roots: collections.DenseMap(Var, void),
+/// Every root a scan for open literals has examined, whatever it found, so
+/// a root that many pool vars resolve to has its constraints read once per
+/// scan rather than once per var.
+literal_candidate_scanned_roots: collections.EpochBitSet(Var, .unlisted),
 /// Each pair of distinct gathered literals where the first's method
 /// signatures reach the second.
 literal_defaulting_reaches: std.AutoHashMapUnmanaged(LiteralReach, void) = .empty,
@@ -2293,6 +2297,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .boundary_leak_vars = .scratch,
     .literal_defaulting_open_roots = .scratch,
     .literal_defaulting_seen_roots = .scratch,
+    .literal_candidate_scanned_roots = .scratch,
     .literal_defaulting_reaches = .scratch,
     .literal_defaulting_waiting = .scratch,
     .literal_defaulting_footprint = .scratch,
@@ -5108,6 +5113,7 @@ fn initAssumePrepared(
         .boundary_reachable_vars = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .boundary_leak_vars = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_seen_roots = collections.DenseMap(Var, void).init(gpa),
+        .literal_candidate_scanned_roots = collections.EpochBitSet(Var, .unlisted).init(gpa),
         .literal_defaulting_waiting = collections.DenseMap(Var, void).init(gpa),
         .literal_defaulting_footprint = collections.EpochBitSet(Var, .insertion).init(gpa),
         .literal_defaulting_receiver_copy_heads = collections.DenseMap(Var, u32).init(gpa),
@@ -9517,7 +9523,7 @@ fn refineMethodTypeMismatch(self: *Self, problem_idx: problem.Problem.Idx) Alloc
     }
     const requirement = self.instantiatedDispatchCopy(requirement_fn_var) orelse return;
     const failure = try self.copiedRequirementFailure(requirement, ctx.method_type.owner_expr) orelse return;
-    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.context.method_type.copied = failure.copied;
+    self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.copied_requirement = failure.copied;
 }
 
 /// The `match` that closed a tag row whose empty tail refused the other
@@ -10238,6 +10244,18 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
     defer invalid_rows.deinit(self.gpa);
     var repeating_rows: std.ArrayListUnmanaged(Var) = .empty;
     defer repeating_rows.deinit(self.gpa);
+    // A row variable is a record row or a tag-union row, never both. Unifying
+    // a variable with structure of one kind and then the other is already a
+    // mismatch, but a variable that ends two rows as their open tail is never
+    // unified with either row's structure: a rigid written as both `{ ..a }`
+    // and `[A, ..a]` reaches here with no diagnostic. Each record row's open
+    // tail maps to the first record row ending at it, and each tag row ending
+    // at an open tail waits until every record row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    const TagRowTail = struct { row: Var, tail: Var, repeats: bool };
+    var tag_row_tails: std.ArrayListUnmanaged(TagRowTail) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
 
     for (row_roots.items) |row_root| {
         seen_names.clearRetainingCapacity();
@@ -10248,6 +10266,7 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
         };
         var current = row_root;
         var invalid_at: ?Var = null;
+        var open_tail: ?Var = null;
         var repeats = false;
 
         while (true) {
@@ -10288,10 +10307,28 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
                         .tag_union, .empty_record, .empty_tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound => break,
                     },
                 },
-                .flex, .rigid, .err => break,
+                .flex, .rigid => {
+                    open_tail = resolved.var_;
+                    break;
+                },
+                .err => break,
                 .field_presence => {
                     invalid_at = resolved.var_;
                     break;
+                },
+            }
+        }
+
+        if (open_tail) |tail| {
+            std.debug.assert(invalid_at == null);
+            switch (row_kind) {
+                .fields => {
+                    const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                    if (!entry.found_existing) entry.value_ptr.* = row_root;
+                },
+                .tags => {
+                    try tag_row_tails.append(self.gpa, .{ .row = row_root, .tail = tail, .repeats = repeats });
+                    continue;
                 },
             }
         }
@@ -10307,6 +10344,26 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
             try repeating_rows.append(self.gpa, row_root);
         }
     }
+
+    // A tag row whose open tail also ends a record row is invalid exactly as
+    // if that tail had been unified with the record row: the tag row's
+    // extension is a record. The tag row is blamed and recovered, so the
+    // shared tail is left the tail of record rows alone.
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            const problem_idx = try self.reportInvalidRow(.tag_union, record_row, env, self.getRegionAt(tag_row.row), .none);
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.types.actual_var = tag_row.row;
+            self.problems.problems.items[@backingInt(problem_idx)].type_mismatch.actual_region = self.getRegionAt(tag_row.row);
+            try invalid_rows.append(self.gpa, tag_row.row);
+        } else if (tag_row.repeats) {
+            try repeating_rows.append(self.gpa, tag_row.row);
+        }
+    }
+    std.mem.sort(Var, repeating_rows.items, {}, struct {
+        fn lessThan(_: void, a: Var, b: Var) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
 
     // Row roots are in ascending var order, so normalization order, and
     // therefore every diagnostic, is independent of traversal order.
@@ -21364,7 +21421,23 @@ fn reportPolymorphicTopLevelValues(self: *Self) std.mem.Allocator.Error!void {
 
         if (!try self.varHasUnresolvedStaticDispatchConstraintsAlone(def_var)) continue;
 
-        try self.reportPolymorphicValueProblem(def_var, ModuleEnv.varFrom(def.pattern), self.getPatternIdent(def.pattern));
+        const pattern_var = ModuleEnv.varFrom(def.pattern);
+        try self.reportPolymorphicValueProblem(def_var, pattern_var, self.getPatternIdent(def.pattern));
+
+        // A binding that generalized by its right-hand side (a function
+        // definition under a non-function annotation, which the right-hand
+        // side then failed) has a scheme quantifying the requirement-carrying
+        // variable. No instantiation can supply that requirement's evidence
+        // to the value's one evaluation, so the reported binding is retired
+        // (Every Rejection Is Explicit Recovery): its name is erroneous, so
+        // every use becomes a runtime error, and its own solved class is
+        // erroneous, so its compile-time root lowers no quantified
+        // requirement. A weak binding's variables are shared with its uses
+        // and are closed or defaulted when the module finishes instead.
+        if (self.isBindingSchemeVar(pattern_var)) {
+            try self.markErroneousValuePattern(def.pattern);
+            try self.markErroneous(def_var);
+        }
     }
 }
 
@@ -23064,11 +23137,15 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     if (self.rejected_value_annotations.contains(def.pattern)) {
         try self.markErroneousValueExpr(def.expr);
     }
+    // An effectful top-level value's right-hand side is retired as a runtime
+    // error, and (when unannotated, or destructuring) its binders become
+    // erroneous below. Never poison `expr_var`'s solved class: it may be
+    // shared with another binding or an imported/builtin nominal type
+    // (design.md "Every Rejection Is Explicit Recovery").
     if (def_does_fx) {
         _ = try self.problems.appendProblem(.{ .effectful_top_level = .{
             .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.expr)),
         } });
-        try self.markErroneous(expr_var);
         try self.markErroneousValueExpr(def.expr);
     }
     // An unannotated value that always crashes has no value: the crash
@@ -24756,6 +24833,9 @@ fn stepGroup(self: *Self, state: *GroupActivity, env: *Env) std.mem.Allocator.Er
             // (see `judgeRecordDestructBinds`).
             try self.judgeRecordDestructBinds(env);
             try self.dischargeDeferredResultRelations(env);
+            // A weak member's classes leave the boundary before its literal
+            // defaulting, so the boundary decides none of them.
+            try self.keepWeakGroupMembersWeak(scc.defs, env);
             state.stage = .boundary;
             return .{ .push = .{ .boundary = .{ .roots = state.member_roots.items } } };
         },
@@ -24887,6 +24967,7 @@ fn finishRecursiveGroupBoundary(self: *Self, defs: []const CIR.Def.Idx, member_r
     try self.judgePendingAccessesAtBoundary(env);
     self.unify_scratch.clearPersistentOpenings();
     try self.linkDeferredUsesFrom(env.rank());
+    try self.keepWeakGroupMembersWeak(defs, env);
     {
         var interfaces: std.ArrayListUnmanaged(Var) = .empty;
         defer interfaces.deinit(self.gpa);
@@ -30704,6 +30785,11 @@ const AliasRowFrame = union(enum) {
 /// contributes. Field names collected so far live in a run of
 /// `alias_row_names` starting at `names_base`.
 const RecordRowFrame = struct {
+    /// The record this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     fields: types_mod.RecordField.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30723,6 +30809,11 @@ const RecordRowFrame = struct {
 /// contributes. Tag names collected so far live in a run of `alias_row_names`
 /// starting at `names_base`.
 const TagRowFrame = struct {
+    /// The tag union this row starts at.
+    row: Var,
+    /// The flex or rigid variable the row's extension chain ends at, once the
+    /// chain has been exhausted.
+    open_tail: ?Var = null,
     names_base: u32,
     tags: types_mod.Tag.SafeMultiList.Range,
     idx: u32 = 0,
@@ -30758,6 +30849,13 @@ fn validateAliasRowsHelp(
         frames.items.len = frames_base;
         self.truncateAliasRowNames(names_base);
     }
+    // A row variable is a record row or a tag-union row, never both; see
+    // `validateSettledValueRows`. Each record row's open tail maps to the
+    // first record row ending at it, checked once every row has been seen.
+    var record_row_tails: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer record_row_tails.deinit(self.gpa);
+    var tag_row_tails: std.ArrayListUnmanaged(struct { row: Var, tail: Var }) = .empty;
+    defer tag_row_tails.deinit(self.gpa);
     try frames.append(self.gpa, .{ .node = root_var });
 
     while (frames.items.len > frames_base) {
@@ -30774,6 +30872,11 @@ fn validateAliasRowsHelp(
                 switch (try self.stepRecordRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| {
+                            const entry = try record_row_tails.getOrPut(self.gpa, tail);
+                            if (!entry.found_existing) entry.value_ptr.* = frame.row;
+                        }
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
@@ -30785,12 +30888,20 @@ fn validateAliasRowsHelp(
                 switch (try self.stepTagRow(frame, env, region)) {
                     .suspended => {},
                     .finished => {
+                        // A finished step pushed nothing, so `frame` is still the top.
+                        if (frame.open_tail) |tail| try tag_row_tails.append(self.gpa, .{ .row = frame.row, .tail = tail });
                         frames.items.len -= 1;
                         self.truncateAliasRowNames(row_names_base);
                     },
                     .failed => return false,
                 }
             },
+        }
+    }
+    for (tag_row_tails.items) |tag_row| {
+        if (record_row_tails.get(tag_row.tail)) |record_row| {
+            _ = try self.failAliasRow(.tag_union, record_row, env, region);
+            return false;
         }
     }
     return true;
@@ -30820,6 +30931,7 @@ fn stepAliasRowNode(
             },
             .record => |record| {
                 try self.alias_row_frames.append(self.gpa, .{ .record_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .fields = record.fields,
                     .ext = record.ext,
@@ -30828,6 +30940,7 @@ fn stepAliasRowNode(
             },
             .tag_union => |tag_union| {
                 try self.alias_row_frames.append(self.gpa, .{ .tag_row = .{
+                    .row = resolved.var_,
                     .names_base = @intCast(self.alias_row_names.items.len),
                     .tags = tag_union.tags,
                     .report_var = tag_union.ext,
@@ -30973,7 +31086,11 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                                 return try self.failAliasRow(.record, current, env, region);
                             },
                         },
-                        .flex, .rigid, .field_presence, .err => return .finished,
+                        .flex, .rigid => {
+                            frame.open_tail = resolved.var_;
+                            return .finished;
+                        },
+                        .field_presence, .err => return .finished,
                     }
                 }
             },
@@ -31064,6 +31181,7 @@ fn stepTagRow(self: *Self, frame: *TagRowFrame, env: *Env, region: Region) Alloc
                         },
                         .flex, .rigid => {
                             try self.types.requireTagRow(current);
+                            frame.open_tail = resolved.var_;
                             return .finished;
                         },
                         .field_presence, .err => return .finished,
@@ -36413,6 +36531,17 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         },
         .s_dbg => |expr| {
             const expr_var: Var = ModuleEnv.varFrom(expr.expr);
+            // `dbg` inspects its operand's value. An operand whose checked
+            // value type contains an error has already reported that error
+            // and has no value to inspect, so, exactly like an expression
+            // statement over such a value, the statement is rejected and
+            // becomes the evaluation of the operand's runtime error.
+            if (self.call_operand_type_error_exprs.items[nodeSlot(expr.expr)]) {
+                try self.markErroneousValueExpr(expr.expr);
+                try self.erroneous_statements.put(self.gpa, stmt_idx, .some(expr.expr));
+                try self.markErroneous(stmt_var);
+                return .done;
+            }
             _ = try self.unify(stmt_var, expr_var, env);
             return .done;
         },
@@ -38191,6 +38320,11 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
         return .child;
     }
     task.does_fx = false;
+    // `dbg` inspects its operand's value, so an erroneous operand retires it
+    // as it retires any other consumer of an operand's value (Erroneous Call
+    // Operand Retirement): the runtime error evaluates the operand, which
+    // crashes before anything is inspected.
+    if (try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, &.{frame.expr.e_dbg.expr})) return .done;
     try self.unifyWith(frame.expr_var, .{ .structure = .empty_record }, env);
     return .done;
 }
@@ -39400,6 +39534,7 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_field_access => try pool.append(self.gpa, store.exprView(expr_idx).e_field_access.get(.receiver)),
         .e_tuple_access => try pool.append(self.gpa, store.exprView(expr_idx).e_tuple_access.get(.tuple)),
         .e_for => try pool.append(self.gpa, store.exprView(expr_idx).e_for.get(.expr)),
+        .e_dbg => try pool.append(self.gpa, store.exprView(expr_idx).e_dbg.get(.expr)),
         .e_num,
         .e_frac_f32,
         .e_frac_f64,
@@ -39428,7 +39563,6 @@ fn appendEvaluationOperands(self: *Self, expr_idx: CIR.Expr.Idx, pool: *std.Arra
         .e_lambda,
         .e_runtime_error,
         .e_crash,
-        .e_dbg,
         .e_expect_err,
         .e_expect,
         .e_ellipsis,
@@ -40014,6 +40148,36 @@ fn keepRequirementVarsWeak(self: *Self, env: *Env, instantiation_dispatchers_sta
         try pending.append(self.gpa, parked.dispatcher_var);
         try pending.append(self.gpa, parked.constraint.fn_var);
     }
+    try self.pinWeakClasses(&pending, outer_rank, env);
+}
+
+/// Keep every class a recursive group's weak value member reaches out of the
+/// group's shared generalization (design.md "Value Bindings Generalize By
+/// Expression"). Only a member whose right-hand side generalizes on its own
+/// (`bindingRhsGeneralizes`) may quantify. A value member, such as a block
+/// that reads a member function `f = |_| x` without calling it and ends in a
+/// number literal, is weak exactly as it would be alone, and it is no
+/// polymorphic constant, which needs a group of its own
+/// (`topLevelConstantGeneralizes`): every member whose type shares one of its
+/// classes, and every use, shares that class.
+fn keepWeakGroupMembersWeak(self: *Self, defs: []const CIR.Def.Idx, env: *Env) std.mem.Allocator.Error!void {
+    var pending: std.ArrayListUnmanaged(Var) = .empty;
+    defer pending.deinit(self.gpa);
+    for (defs) |def_idx| {
+        const def = self.cir.store.getDef(def_idx);
+        if (bindingRhsGeneralizes(&self.cir.store, def.expr)) continue;
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.pattern));
+        try pending.append(self.gpa, ModuleEnv.varFrom(def.expr));
+    }
+    if (pending.items.len == 0) return;
+    try self.pinWeakClasses(&pending, env.rank().prev(), env);
+}
+
+/// Pin at `outer_rank` every class in `pending` and every class each one
+/// reaches, its static-dispatch requirements' callables among them, so none of
+/// them generalizes at the boundary being judged: each stays one weak variable
+/// shared by every use. Consumes `pending`.
+fn pinWeakClasses(self: *Self, pending: *std.ArrayListUnmanaged(Var), outer_rank: Rank, env: *Env) std.mem.Allocator.Error!void {
     var seen: collections.DenseMapUnmanaged(Var, void) = .empty;
     defer seen.deinit(self.gpa);
     while (pending.pop()) |var_| {
@@ -47338,12 +47502,14 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
         // --- 1. Gather the still-open literal roots (deduped). ---
         self.literal_defaulting_open_roots.clearRetainingCapacity();
         self.literal_defaulting_seen_roots.clearRetainingCapacity();
+        self.literal_candidate_scanned_roots.clearRetainingCapacity();
         switch (universe) {
             .finalize => |finalize| {
                 for (self.open_literal_vars.items[0..finalize.literal_count]) |literal_var| {
                     const resolved = self.types.resolveVar(literal_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank == .generalized) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     const gop = try self.literal_defaulting_seen_roots.getOrPut(resolved.var_);
                     if (gop.found_existing) continue;
@@ -47359,6 +47525,7 @@ fn runLiteralDefaultingRounds(self: *Self, env: *Env, universe: LiteralDefaultUn
                     const resolved = self.types.resolveVar(pool_var);
                     if (resolved.desc.content != .flex) continue;
                     if (resolved.desc.rank != boundary.rank) continue;
+                    if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
                     if (self.varLiteralKind(resolved.var_) == null) continue;
                     // A signature-reachable literal stays open (let-polymorphic) and
                     // generalizes—quotes and interpolations included (interpolations
@@ -50063,12 +50230,14 @@ fn boundaryDefaultsReceiver(self: *Self, defaulting: BoundaryDefaulting, resolve
 
 /// Whether this boundary's pool holds an open literal: a var still flex at
 /// this rank with literal-conversion provenance.
-fn boundaryHasLiteralCandidate(self: *Self, env: *Env) bool {
+fn boundaryHasLiteralCandidate(self: *Self, env: *Env) Allocator.Error!bool {
     const rank = env.rank();
+    self.literal_candidate_scanned_roots.clearRetainingCapacity();
     for (env.var_pool.getVarsForRank(rank)) |pool_var| {
         const resolved = self.types.resolveVar(pool_var);
         if (resolved.desc.content != .flex) continue;
         if (resolved.desc.rank != rank) continue;
+        if (try self.literal_candidate_scanned_roots.testAndInsert(resolved.var_)) continue;
         if (self.varLiteralKind(resolved.var_) == null) continue;
         return true;
     }
@@ -50111,7 +50280,7 @@ fn collectBoundaryReachableVars(self: *Self, roots: []const BoundaryRoot) std.me
 /// revisited until a pass relates no new interpolation. Returns whether any
 /// same-method requirements were related.
 fn relateBoundaryRequirements(self: *Self, roots: []const BoundaryRoot, env: *Env) std.mem.Allocator.Error!bool {
-    const defaulting: BoundaryDefaulting = if (self.boundaryHasLiteralCandidate(env)) .gated else .none;
+    const defaulting: BoundaryDefaulting = if (try self.boundaryHasLiteralCandidate(env)) .gated else .none;
     var related_interpolations: std.AutoHashMapUnmanaged(Var, void) = .empty;
     defer related_interpolations.deinit(self.gpa);
     var related_methods = false;
@@ -50161,7 +50330,7 @@ fn defaultLiteralsAtGeneralizationBoundaryMultiRoot(
     const pool_vars = env.var_pool.getVarsForRank(rank);
 
     // Fast path: no open literal at this boundary, nothing to do.
-    if (!self.boundaryHasLiteralCandidate(env)) {
+    if (!try self.boundaryHasLiteralCandidate(env)) {
         // A boundary without literals still owns the instantiated relations
         // its definition created, so they settle here, in this definition's
         // context, exactly as the literal path's round zero settles them.
@@ -66464,15 +66633,14 @@ fn stepDerivedParse(
             switch (frame.stage) {
                 .start => {
                     frame.stage = .fields;
+                    // The format knows the expected arity from
+                    // `parse_tuple_start`, so it reports a wrong runtime item
+                    // count through these methods; a tuple parser calls no
+                    // other format method.
                     return try self.startParseMethodChecks(frame, &.{
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_start } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_next } },
                         .{ .format = .{ .shape_var = task.var_, .spec_decl = .tuple_end } },
-                        // A tuple with the wrong runtime element count is
-                        // rejected by the generated driver rather than by a
-                        // format method, so this call is an unconditional part
-                        // of the checked tuple-parser contract.
-                        .invalid_value,
                     });
                 },
                 .fields => {

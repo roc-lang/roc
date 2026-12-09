@@ -443,11 +443,11 @@ top_level = {
 		(patt (type "Stream(Str) => {}"))
 		(patt (type "Stream(U64) -> U64"))
 		(patt (type "Stream(U64) -> U64"))
-		(patt (type "Error")))
+		(patt (type "U64")))
 	(expressions
 		(expr (type "Stream(U64) => U64"))
 		(expr (type "Stream(Str) => {}"))
 		(expr (type "Stream(U64) -> U64"))
 		(expr (type "Stream(U64) -> U64"))
-		(expr (type "Error"))))
+		(expr (type "U64"))))
 ~~~

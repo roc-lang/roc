@@ -21,7 +21,7 @@ EndOfFile,
 # PARSE
 ~~~clojure
 (e-tuple
-	(e-arrow-call
+	(e-arrow-call (target "method-call")
 		(e-ident (raw "foo"))
 		(e-method-call (method ".blah")
 			(receiver

@@ -295,8 +295,9 @@ pub const HostSplice = struct {
             total += @max(item.bytes.len, 1);
         }
         // Static data starts on its own page, so it stays writable while
-        // everything before it becomes executable.
-        const executable_len = std.mem.alignForward(usize, total, std.heap.page_size_min);
+        // everything before it becomes executable. That is the kernel's page,
+        // which can be larger than `page_size_min` (16 KiB on arm64 Linux).
+        const executable_len = std.mem.alignForward(usize, total, std.heap.pageSize());
         if (self.static_data) |layout| {
             self.static_data_offset = executable_len;
             binder.static_data_start = executable_len;

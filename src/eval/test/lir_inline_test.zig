@@ -2459,7 +2459,7 @@ test "issue 9802 same-type map2 specialization counters are bounded" {
         .nested_misses = 8,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 74,
+        .specialization_type_digest_requests = 73,
         .max_specialization_type_digest_cache_hits = 160,
         .max_specialization_type_digest_cache_misses = 160,
         .max_specialization_type_digest_nodes_visited = 160,
@@ -2944,7 +2944,7 @@ test "issue 9802 growing-structural map2 specialization counters are bounded" {
         .nested_misses = 6,
         .template_lookup_candidates = 0,
         .nested_lookup_candidates = 0,
-        .specialization_type_digest_requests = 70,
+        .specialization_type_digest_requests = 69,
         .max_specialization_type_digest_cache_hits = 320,
         .max_specialization_type_digest_cache_misses = 360,
         .max_specialization_type_digest_nodes_visited = 360,
@@ -4756,6 +4756,28 @@ test "spec constr preserves nested known-match payload effect order" {
     , &.{ "\"payload\"", "\"branch-before\"" });
 }
 
+test "spec constr runs the parts of a let's only arm value once, before the rest of the block" {
+    try expectOptimizedDbgEvents(
+        \\tap : I64 -> I64
+        \\tap = |n| {
+        \\    dbg "part"
+        \\    if n < 0 { tap(n + 1) } else { n }
+        \\}
+        \\
+        \\pick : Bool, I64 -> I64
+        \\pick = |flag, n| {
+        \\    a : (I64, I64)
+        \\    a = if flag { crash "flag" } else { (tap(n), 1) }
+        \\    dbg "rest"
+        \\    b = List.map([1.I64, 2], |k| if k == 1 { a } else { (k, k) })
+        \\    a.0 + a.1 + List.fold(b, 0, |sum, pair| sum + pair.0)
+        \\}
+        \\
+        \\main : I64
+        \\main = pick(Str.is_empty("k"), 1) + pick(Str.is_empty("l"), 2)
+    , &.{ "\"part\"", "\"rest\"", "\"part\"", "\"rest\"" });
+}
+
 test "spec constr writes dynamically discovered workers once" {
     const allocator = std.testing.allocator;
     const source =
@@ -6118,12 +6140,13 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
 // case below must retain `sum_it` as either a reachable proc or an inline scope
 // (the debug-name sanity probe), avoid the public `Iter.next` boundary, and
 // lower without iterator-state heap or ARC operations.
-// List-backed cases retain exactly the one decref required to release their
-// concrete source list; range-backed cases have none.
+// A list of number literals is packed image data, which is never released, so
+// those cases and the range-backed ones have no decref. The list of tuples is
+// built at runtime and keeps exactly the one decref that releases it.
 test "iterator producers and delegating wrappers fuse into a scalar loop" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, decrefs: usize, src: []const u8 }{
-        .{ .name = "direct List (baseline)", .decrefs = 1, .src =
+        .{ .name = "direct List (baseline)", .decrefs = 0, .src =
         \\sum_it : List(U64) -> U64
         \\sum_it = |xs| {
         \\    var $sum = 0
@@ -6136,7 +6159,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "type alias of List", .decrefs = 1, .src =
+        .{ .name = "type alias of List", .decrefs = 0, .src =
         \\Nums : List(U64)
         \\
         \\sum_it : Nums -> U64
@@ -6151,7 +6174,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "record wrapper with method delegate", .decrefs = 1, .src =
+        .{ .name = "record wrapper with method delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6169,7 +6192,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "tag wrapper with qualified delegate", .decrefs = 1, .src =
+        .{ .name = "tag wrapper with qualified delegate", .decrefs = 0, .src =
         \\Bag(a) := [Items({ entries : List(a) })].{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| match bag {
@@ -6189,7 +6212,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.Items({ entries: [1, 2, 3] }))
         },
-        .{ .name = "generic record wrapper", .decrefs = 1, .src =
+        .{ .name = "generic record wrapper", .decrefs = 0, .src =
         \\Bag(a) := { entries : List(a) }.{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| bag.entries.iter()
@@ -6225,7 +6248,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.{ entries: [(1, 10), (2, 20)] })
         },
-        .{ .name = "explicit method invocation", .decrefs = 1, .src =
+        .{ .name = "explicit method invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6244,7 +6267,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "fully qualified invocation", .decrefs = 1, .src =
+        .{ .name = "fully qualified invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6263,7 +6286,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "reverse-list delegate", .decrefs = 1, .src =
+        .{ .name = "reverse-list delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter_rev()
@@ -7300,7 +7323,7 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 11);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }

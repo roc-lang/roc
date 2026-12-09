@@ -7203,22 +7203,23 @@ const Inserter = struct {
         const switch_stmt = self.store.getCFStmtImmediate(refinement).switch_stmt;
         const branches = self.store.getCFSwitchBranches(switch_stmt.branches);
         const outcomes = self.solution.sigTable().outcomesOf(sig);
+        // An arm no outcome reaches restores nothing, so it must not use the
+        // argument's place either.
         var has_restored_outcome = false;
         for (0..GuardedList.borrowLen(branches)) |index| {
             const branch = GuardedList.at(branches, index);
-            const mask = arc_sig.outcomeMaskForValue(outcomes, branch.value) orelse continue;
+            const mask = arc_sig.outcomeMaskForValue(outcomes, branch.value) orelse 0;
             if ((mask & bit) != 0) {
                 has_restored_outcome = true;
             } else if (try self.ownershipPlaceUsedInPath(branch.body, local)) {
                 return null;
             }
         }
-        if (arc_sig.defaultOutcomeMask(outcomes, branches)) |mask| {
-            if ((mask & bit) != 0) {
-                has_restored_outcome = true;
-            } else if (try self.ownershipPlaceUsedInPath(switch_stmt.default_branch, local)) {
-                return null;
-            }
+        const default_mask = arc_sig.defaultOutcomeMask(outcomes, branches) orelse 0;
+        if ((default_mask & bit) != 0) {
+            has_restored_outcome = true;
+        } else if (try self.ownershipPlaceUsedInPath(switch_stmt.default_branch, local)) {
+            return null;
         }
         if (!has_restored_outcome) return null;
         return .{
@@ -13913,6 +13914,96 @@ test "RC atomicity: bodyless callee arguments keep atomic counts" {
     try f.expectRcAtomicity(list, .atomic);
 }
 
+fn visibleLocals(f: *ArcTest, roots: []const LIR.LirProcSpecId) error{OutOfMemory}!std.bit_set.DynamicBitSetUnmanaged {
+    var pinned = try arc_solve.computePinnedProcs(testing.allocator, &f.store, roots);
+    defer pinned.deinit(testing.allocator);
+    return arc_solve.computeVisibility(testing.allocator, &f.store, &f.layouts, &pinned);
+}
+
+/// Two lists, each stored in memory of its own and loaded back through a copy
+/// of its address.
+const AddressedLists = struct {
+    stored: [2]LIR.LocalId,
+    loaded: [2]LIR.LocalId,
+    body: LIR.CFStmtId,
+
+    fn build(f: *ArcTest, comptime memory: enum { slot, cell, caller_struct }) error{OutOfMemory}!AddressedLists {
+        const pair = try f.layouts.putStructFields(&.{.{ .index = 0, .layout = f.list_i64 }});
+        const held = if (memory == .caller_struct) pair else f.list_i64;
+        const ptr = try f.layouts.insertPtr(held);
+        var lists: AddressedLists = .{ .stored = undefined, .loaded = undefined, .body = try f.ret(try f.local(.i64)) };
+        for (&lists.stored, &lists.loaded) |*stored, *loaded| {
+            stored.* = try f.local(f.list_i64);
+            loaded.* = try f.local(held);
+            const address = try f.local(ptr);
+            const copy = try f.local(ptr);
+            const done = try f.local(.zst);
+            const load = try f.store.addLowLevelStmt(loaded.*, .ptr_load, &.{copy}, lists.body, .test_fixture);
+            switch (memory) {
+                // address = alloca; copy = address; *address = stored; loaded = *copy
+                .slot => {
+                    const write = try f.store.addLowLevelStmt(done, .ptr_store, &.{ address, stored.* }, load, .test_fixture);
+                    const alias = try f.assignRefLocal(copy, address, write);
+                    lists.body = try f.store.addLowLevelStmt(address, .ptr_alloca, &.{}, alias, .test_fixture);
+                },
+                // cell = box; copy = address of cell; *cell = stored; loaded = *copy
+                .cell => {
+                    const cell = try f.local(try f.layouts.insertBox(f.list_i64));
+                    const write = try f.store.addLowLevelStmt(done, .ptr_store, &.{ cell, stored.* }, load, .test_fixture);
+                    const cast = try f.store.addLowLevelStmt(copy, .ptr_cast, &.{cell}, write, .test_fixture);
+                    lists.body = try f.store.addLowLevelStmt(cell, .box_alloc_zeroed, &.{}, cast, .test_fixture);
+                },
+                // fill(out, list) = *out = { list }
+                // address = alloca; copy = address; fill(address, stored); loaded = *copy
+                .caller_struct => {
+                    const out = try f.local(ptr);
+                    const list = try f.local(f.list_i64);
+                    const result = try f.local(.i64);
+                    const write = try f.store.addCFStmt(.{ .store_struct = .{
+                        .dest = out,
+                        .struct_layout = pair,
+                        .fields = try f.span(&.{list}),
+                        .next = try f.assignI64(result, 1, try f.ret(result)),
+                    } }, .test_fixture);
+                    const fill = try f.addProc(&.{ out, list }, write, .i64);
+                    const call = try f.store.addCFStmt(.{ .assign_call = .{
+                        .target = try f.local(.i64),
+                        .proc = fill,
+                        .args = try f.span(&.{ address, stored.* }),
+                        .next = load,
+                    } }, .test_fixture);
+                    const alias = try f.assignRefLocal(copy, address, call);
+                    lists.body = try f.store.addLowLevelStmt(address, .ptr_alloca, &.{}, alias, .test_fixture);
+                },
+            }
+        }
+        return lists;
+    }
+};
+
+test "RC atomicity: a value loaded through an address is what was stored there" {
+    inline for (.{ .slot, .cell, .caller_struct }) |memory| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const lists = try AddressedLists.build(&f, memory);
+        // main(host) = stored0 = host, ...: the first list comes from the host.
+        const host = try f.local(f.list_i64);
+        const second = try f.assignList(lists.stored[1], &.{}, lists.body);
+        const first = try f.assignRefLocal(lists.stored[0], host, second);
+        const main = try f.addProc(&.{host}, first, .i64);
+
+        var visible = try visibleLocals(&f, &.{main});
+        defer visible.deinit(testing.allocator);
+        // caller_struct's two calls reach two procedures, so nothing joins
+        // the two lists' memory.
+        try testing.expect(visible.isSet(@backingInt(lists.loaded[0])));
+        try testing.expect(!visible.isSet(@backingInt(lists.stored[1])));
+        try testing.expect(!visible.isSet(@backingInt(lists.loaded[1])));
+        // The solver's facts and this walk must agree.
+        _ = try insert(&f.store, &f.layouts, .{ .roots = &.{main}, .thread_confined_rc = true });
+    }
+}
+
 test "uniqueness: freshly built list consumed by a checked op elides the check" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -15435,6 +15526,50 @@ test "uniqueness: the owned flag read through a borrowed alias of a fresh list i
     try f.run();
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(flag));
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(appended));
+}
+
+test "uniqueness: the owned flag stays check-free in every copy of an unshared suffix" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const choice = try f.local(.u64);
+    const other = try f.local(f.list_i64);
+    const list = try f.local(f.list_i64);
+    const view = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const elem = try f.local(.i64);
+    const used = try f.local(f.list_i64);
+    const appended = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    // switch choice { 1 => used := checked_op(other); _ => {} }
+    // list = []; view = list; flag = list_owned_unique(view); appended = checked_op(list).
+    // Only the second arm releases `other`, so emission gives each arm its
+    // own copy of the suffix and binds `view` once per copy.
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const append = try f.assignLowLevel(appended, &.{ list, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), result_assign);
+    const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = flag,
+        .op = .list_owned_unique,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_owned_unique.rcEffect()),
+        .args = try f.span(&.{view}),
+        .next = append,
+    } }, .test_fixture);
+    const view_assign = try f.assignRefLocal(view, list, measure);
+    const suffix = try f.assignList(list, &.{}, view_assign);
+    const use_other = try f.assignLowLevel(used, &.{ other, elem }, LIR.LowLevel.RcEffect.runtimeUniqueness(1), suffix);
+    const dispatch = try f.switchStmt(choice, use_other, suffix, null);
+    const body = try f.assignI64(elem, 5, dispatch);
+    _ = try f.addProc(&.{ choice, other }, body, .i64);
+
+    try f.run();
+    var copies: usize = 0;
+    for (0..f.store.cfStmtCount()) |index| {
+        const stmt = f.store.getCFStmt(@fromBackingInt(@intCast(@as(u32, @intCast(index)))));
+        if (stmt != .assign_low_level or stmt.assign_low_level.target != flag) continue;
+        if (f.store.stmtRowOrDefault(stmt.assign_low_level.extra).unique_args == 1) copies += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), copies);
 }
 
 test "uniqueness: a record handed through a result join keeps its field births" {
@@ -17841,6 +17976,57 @@ test "RC outcome restitution refuses transfer when success still uses the old in
     try testing.expectEqual(base_proc_count, f.store.procSpecCount());
     try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
     try testing.expectEqual(@as(u64, 0), try f.uniqueArgsInProc(callee.proc, callee.changed));
+}
+
+test "RC outcome restitution refuses transfer when an arm no outcome reaches still uses the old input" {
+    // The callee returns only discriminants 0 and 1. The caller also reads
+    // `input` on an arm for discriminant 2: an explicit one, then the default
+    // one left over once every returned discriminant is named.
+    for ([_]bool{ true, false }) |explicit_arm| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+            try f.layouts.ensureZstLayout(),
+            f.list_i64,
+            try f.layouts.ensureZstLayout(),
+        });
+        const callee = try addOutcomeMutationCallee(&f, f.list_i64, outcome_layout);
+
+        const input = try f.local(f.list_i64);
+        const choose = try f.local(.i64);
+        const call_result = try f.local(outcome_layout);
+        const discriminant = try f.local(.u8);
+        const done = try f.local(.i64);
+        const success = try f.assignI64(done, 1, try f.ret(done));
+        const failure = try f.expectStmt(input, try f.assignI64(done, 0, try f.ret(done)));
+        const unreached = try f.expectStmt(input, try f.assignI64(done, 2, try f.ret(done)));
+        const refine = try f.store.addCFStmt(.{ .switch_stmt = .{
+            .cond = discriminant,
+            .branches = try f.store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{
+                .{ .value = 1, .body = success },
+                if (explicit_arm) .{ .value = 2, .body = unreached } else .{ .value = 0, .body = failure },
+            }),
+            .default_branch = if (explicit_arm) failure else unreached,
+            .default_is_cold = false,
+            .continuation = null,
+        } }, .test_fixture);
+        const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = call_result,
+            .proc = callee.proc,
+            .args = try f.span(&.{ input, choose }),
+            .next = read_discriminant,
+        } }, .test_fixture);
+        const choose_assign = try f.assignI64(choose, 1, call);
+        const caller_body = try f.assignList(input, &.{}, choose_assign);
+        _ = try f.addProc(&.{}, caller_body, .i64);
+
+        const base_proc_count = f.store.procSpecCount();
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+        try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+        try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+    }
 }
 
 test "RC unrefined outcome uses the unconditional base ownership schedule" {

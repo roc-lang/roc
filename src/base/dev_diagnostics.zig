@@ -32,6 +32,11 @@ pub const Var = enum {
     spec_resolution_profile,
     /// Print the final LIR of every procedure whose debug name contains the value.
     lir_dump,
+    /// Print every procedure at each LIR pass boundary, and each procedure
+    /// before and after each procedure-local phase that changes it, for
+    /// the lir-passes model (`src/lir/pass_dump.zig`, `models/lir-passes`).
+    /// Not written on Windows.
+    lir_pass_dump,
     /// Print every closed specialization key.
     spec_census,
     /// Print the procedures each lowered LIR program compiles, one line per
@@ -88,9 +93,20 @@ pub const Var = enum {
     /// an evaluator completes, roots the checked-value writer completes, and
     /// value-form expressions their bodies keep.
     hoist_root_stats,
+    /// Write every Monotype Lifted program, after lifting and after
+    /// SpecConstr, into the named directory in the line format of
+    /// `postcheck/monotype_lifted/ir_export.zig`, one file per program and
+    /// stage. Not written on Windows.
+    lifted_ir_export,
     /// Print, for every module the type checker checks, how many of each
     /// probe site's probes were kept and how many were discarded.
     checker_speculation_stats,
+    /// Write every program Lambda Solved lowered to LIR, into the named
+    /// directory: the Monotype Lifted program Lambda Solved consumed, in the
+    /// format of `postcheck/monotype_lifted/ir_export.zig`, plus the callable
+    /// variants each value call's callee was lowered with. Not written on
+    /// Windows.
+    lambda_set_export,
 
     /// The variable's name in the environment.
     pub fn envName(comptime self: Var) [:0]const u8 {
@@ -100,6 +116,7 @@ pub const Var = enum {
             .trace_boxy_digests => "ROC_TRACE_BOXY_DIGESTS",
             .verify_boxy_object_reuse => "ROC_VERIFY_BOXY_OBJECT_REUSE",
             .lir_dump => "ROC_LIR_DUMP",
+            .lir_pass_dump => "ROC_LIR_PASS_DUMP",
             .spec_census => "ROC_SPEC_CENSUS",
             .proc_census => "ROC_PROC_CENSUS",
             .lambda_solve_stats => "ROC_LAMBDA_SOLVE_STATS",
@@ -119,7 +136,9 @@ pub const Var = enum {
             .range_prove_stats => "ROC_RANGE_PROVE_STATS",
             .trace_run_order => "ROC_TRACE_RUN_ORDER",
             .hoist_root_stats => "ROC_HOIST_ROOT_STATS",
+            .lifted_ir_export => "ROC_LIFTED_IR_EXPORT",
             .checker_speculation_stats => "ROC_CHECKER_SPECULATION_STATS",
+            .lambda_set_export => "ROC_LAMBDA_SET_EXPORT",
         };
     }
 };

@@ -375,9 +375,6 @@ pub const Context = union(enum) {
         requirement_fn_var: ?Var = null,
         /// The expression that owns the obligation, where a copy fails.
         owner_expr: ?CIR.Expr.Idx = null,
-        /// Set when the check failed and the requirement is a copy a use made
-        /// out of another definition's type.
-        copied: ?CopiedRequirement = null,
     };
 
     /// Context for method type mismatch (where clause)

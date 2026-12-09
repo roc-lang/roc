@@ -3603,6 +3603,18 @@ const Pass = struct {
         var cloner = Cloner.initForOriginalBodyRewrite(self);
         defer cloner.deinit();
         cloner.crossing_root_fn = fn_id;
+        // Record the function being rewritten as active on the inline stack so
+        // self-recursive and mutually recursive calls back to `fn_id` stay
+        // residual instead of unrolling `fn_id` into its own body. Keep
+        // `result_boundary` above this root frame so crossing queries start at
+        // `crossing_root_fn` and original-body subtree reuse still recognizes
+        // positions outside any inlined callee.
+        try cloner.inline_stack.append(self.allocator, .{ .fn_id = fn_id, .known_size = null });
+        cloner.result_boundary = cloner.inline_stack.items.len;
+        defer {
+            const popped = cloner.inline_stack.pop() orelse Common.invariant("whole-body inline stack underflow while rewriting function");
+            if (popped.fn_id != fn_id) Common.invariant("whole-body inline stack was corrupted while rewriting function");
+        }
         cloner.inline_calls = switch (self.clone_inlining) {
             .all_calls => .all,
             .no_calls => .none,
@@ -7646,6 +7658,9 @@ const Cloner = struct {
         join: *LetCaseJoin,
         site: LetCaseJumpSite,
         rest_ty: Type.TypeId,
+        /// The site's bindings, then the strict parts of its values.
+        bindings: *BindingChain = undefined,
+        values: []Value = &.{},
         change_start: usize = 0,
         value_expr: Ast.ExprId = undefined,
         bind: Ast.PatId = undefined,
@@ -7653,42 +7668,57 @@ const Cloner = struct {
 
     fn stepInlineLetCaseJoin(self: *Cloner, frame: *CloneFrame, task: *InlineLetCaseJoinTask, input: ?CloneResult) Common.LowerError!CloneStep {
         const join = task.join;
-        const site = task.site;
         const body = switch (frame.cursor) {
-            0 => {
+            // The continuation can use a binder any number of times, so each
+            // value's strict parts are bound at the site, in the order they
+            // ran there, and the binders hold only reads of them.
+            0, 1 => {
+                if (frame.cursor == 0) {
+                    const arena = self.arena.allocator();
+                    task.bindings = try arena.create(BindingChain);
+                    task.bindings.* = task.site.bindings;
+                    task.values = try arena.alloc(Value, task.site.values.len);
+                    frame.cursor = 1;
+                } else {
+                    task.values[frame.index] = input.?.get(.value);
+                    frame.index += 1;
+                }
+                if (frame.index < task.values.len) {
+                    return .{ .call = try self.makeReusableTask(task.site.values[frame.index], task.bindings) };
+                }
                 task.change_start = self.subst.watermark();
                 switch (join.binding) {
                     .locals => |locals| {
-                        if (site.values.len != locals.len) {
+                        if (task.values.len != locals.len) {
                             Common.invariant("let-of-case jump site argument count differed from join binder count");
                         }
-                        for (locals, site.values) |local, value| try self.subst.put(self.pass.program, local, value);
-                        frame.cursor = 1;
+                        for (locals, task.values) |local, value| try self.subst.put(self.pass.program, local, value);
+                        frame.cursor = 2;
                         return .{ .call = .{ .expr = join.body } };
                     },
                     .pattern => |binding| {
-                        if (try self.bindPatToFlowValue(binding.pat, site.values[0])) {
-                            frame.cursor = 1;
+                        if (try self.bindPatToFlowValue(binding.pat, task.values[0])) {
+                            frame.cursor = 2;
                             return .{ .call = .{ .expr = join.body } };
                         }
                         // The pattern could not consume the value's structure; keep
                         // an ordinary let of the materialized value at the site.
                         self.subst.restore(task.change_start);
-                        frame.cursor = 2;
-                        return .{ .call = .{ .materialize = .{ .value = site.values[0] } } };
+                        frame.cursor = 3;
+                        return .{ .call = .{ .materialize = .{ .value = task.values[0] } } };
                     },
                 }
             },
-            1 => blk: {
+            2 => blk: {
                 const body = input.?.get(.expr);
                 self.subst.restore(task.change_start);
                 break :blk body;
             },
-            2 => {
+            3 => {
                 task.value_expr = input.?.get(.expr);
                 task.change_start = self.subst.watermark();
                 task.bind = try self.clonePat(join.binding.pattern.pat, .bind_runtime);
-                frame.cursor = 3;
+                frame.cursor = 4;
                 return .{ .call = .{ .expr = join.body } };
             },
             else => blk: {
@@ -7702,8 +7732,8 @@ const Cloner = struct {
                 } } });
             },
         };
-        const wrapped = try self.wrapBindings(site.bindings, body);
-        self.pass.program.setExprData(site.expr, self.pass.program.getExpr(wrapped).data);
+        const wrapped = try self.wrapBindings(task.bindings.*, body);
+        self.pass.program.setExprData(task.site.expr, self.pass.program.getExpr(wrapped).data);
         return .{ .ret = .none };
     }
 
@@ -11844,7 +11874,28 @@ const Cloner = struct {
         // local the context does not have, so the call cannot stay residual
         // and must inline.
         if (self.callCapturesAreForeign(call.captures)) return .required;
-        return if (try self.crossingIsProductive(expr_id, callee, call)) .productive else .residual;
+        return switch (try self.crossingProductivity(expr_id, callee, call)) {
+            .none => .residual,
+            .inline_required => .productive,
+            // Outside a loop or callable worker, an argument-only crossing
+            // consumed inside the callee is specialized by an out-of-line
+            // call-pattern worker (`stepCallProc`) without merging the
+            // callee's body and loops into the caller.
+            .argument_specializable => if (self.loop_stack.items.len != 0 or
+                self.worker_source_fn != null or
+                !self.canSpecializeCallPattern(callee, call))
+                .productive
+            else
+                .residual,
+        };
+    }
+
+    fn canSpecializeCallPattern(self: *const Cloner, callee: Ast.FnId, call: Mono.CallProc) bool {
+        const raw = @backingInt(callee);
+        return self.rewrite_call_patterns and
+            !call.demand_shaped and
+            raw < self.pass.plans.len and
+            self.pass.plans[raw].source.size.admits();
     }
 
     fn crossingIndex(self: *const Cloner) *const InlineCrossing.Index {
@@ -11857,12 +11908,22 @@ const Cloner = struct {
             Common.invariant("a clone that admits only productive inlines ran without a crossing session");
     }
 
+    const CrossingProductivity = enum {
+        none,
+        inline_required,
+        argument_specializable,
+    };
+
     /// Whether inlining `expr_id` lets a known value cross the call and meet
     /// a consumer that simplifies on it: a part of the result the callee
     /// builds on every path that returns, met in the caller's continuation,
     /// or a known part of an argument or capture, met in the callee's extent
     /// or, through its result, in the caller's continuation.
     fn crossingIsProductive(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!bool {
+        return (try self.crossingProductivity(expr_id, callee, call)) != .none;
+    }
+
+    fn crossingProductivity(self: *Cloner, expr_id: Ast.ExprId, callee: Ast.FnId, call: Mono.CallProc) Allocator.Error!CrossingProductivity {
         // A query's scratch is its own: only the answer leaves it.
         const position = self.arena.mark();
         defer self.arena.restore(position);
@@ -11874,22 +11935,43 @@ const Cloner = struct {
 
         const root_fn = self.crossing_root_fn;
         var result_seed: ResultSeed = .{ .cloner = self, .callee = callee, .call = call };
-        if (try session.resultCrosses(result_seed.oracle(), root_fn, frames, expr_id)) return true;
+        if (try session.resultCrosses(result_seed.oracle(), root_fn, frames, expr_id)) return .inline_required;
 
         const program = self.pass.program;
-        const args = program.exprSpan(call.args);
-        for (0..args.len) |index| {
-            var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
-            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .arg, .index = @intCast(index) })) return true;
-        }
         const operands = program.captureOperandSpan(call.captures);
         for (0..operands.len) |index| {
             const operand = GuardedList.at(operands, index);
             var seed: ArgumentSeed = .{ .cloner = self, .expr = operand.value };
             const slot = InlineCrossing.captureSlot(program, callee, operand.id);
-            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return true;
+            if (try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, .{ .kind = .capture, .index = slot })) return .inline_required;
         }
-        return false;
+
+        const raw = @backingInt(callee);
+        const used_args: ?[]const bool = if (raw < self.pass.plans.len) self.pass.plans[raw].used_args else null;
+        // An out-of-line call-pattern worker specializes consumers inside the
+        // callee on its known arguments, but cannot propagate a tag or callable
+        // derived from those arguments back across its return boundary into the
+        // caller's continuation (e.g. `Iter.next` returning a step tag union or
+        // `range_len_if_known` returning `Try`). Only defer when the callee's
+        // return type holds neither a tag union nor a function.
+        const return_is_gainable = try typeHoldsTagOrFunction(arena, program, program.getFn(callee).ret);
+        const args = program.exprSpan(call.args);
+        var any_specializable = false;
+        for (0..args.len) |index| {
+            var seed: ArgumentSeed = .{ .cloner = self, .expr = GuardedList.at(args, index) };
+            const slot: InlineCrossing.Slot = .{ .kind = .arg, .index = @intCast(index) };
+            if (!try session.argumentCrosses(seed.oracle(), root_fn, frames, expr_id, callee, slot)) continue;
+            if (!return_is_gainable) {
+                if (used_args) |uses| {
+                    if (uses[index] and try session.calleeConsumes(seed.oracle(), callee, slot)) {
+                        any_specializable = true;
+                        continue;
+                    }
+                }
+            }
+            return .inline_required;
+        }
+        return if (any_specializable) .argument_specializable else .none;
     }
 
     /// The parts of an argument or capture this clone knows.
@@ -12215,12 +12297,12 @@ const Cloner = struct {
     fn placeSourceExpr(self: *Cloner, expr_id: Ast.ExprId) Allocator.Error!Ast.ExprId {
         if (@backingInt(expr_id) >= self.output_start) return expr_id;
         if (self.pass.program.getExpr(expr_id).data.isLeaf()) return expr_id;
-        if (self.source_reuse == .original_body and self.inline_stack.items.len == 0) return expr_id;
+        if (self.source_reuse == .original_body and self.inline_stack.items.len == self.result_boundary) return expr_id;
         return try body_copy.copyBindingOwnLocals(self.pass.program, expr_id, &self.pass.symbols);
     }
 
     fn canReuseOriginalExpr(self: *const Cloner, expr_id: Ast.ExprId) bool {
-        if (self.source_reuse != .original_body or self.inline_stack.items.len != 0) return false;
+        if (self.source_reuse != .original_body or self.inline_stack.items.len != self.result_boundary) return false;
 
         // Reuse is valid only when cloning would preserve the source metadata.
         // Missing child metadata otherwise inherits the surrounding clone's
@@ -18402,6 +18484,76 @@ test "a direct call inlines only where its surroundings consume the result it co
     try std.testing.expect((try cloner.cloneExprValue(matched_call)).value == .tag);
 }
 
+test "whole-body normalization does not inline a recursive function into itself" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const union_ty = try program.types.add(.{ .tag_union = Type.Span.empty() });
+    const tag_done = try program.names.internTagLabel("Done");
+    const tag_step = try program.names.internTagLabel("Step");
+
+    const rec_fn = try program.reserveFnSlot();
+    const arg = try program.addLocal(@fromBackingInt(@intCast(1)), union_ty);
+    const arg_ref = try program.addExpr(.{ .ty = union_ty, .data = .{ .local = arg } });
+    const done_expr = try program.addExpr(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_done, .payloads = .empty() } } });
+    const self_call = try program.addExpr(.{ .ty = union_ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = rec_fn },
+        .args = try program.addExprSpan(&.{arg_ref}),
+    } } });
+    const inner_done_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_done, .payloads = .empty() } } });
+    const inner_other_pat = try program.addPat(.{ .ty = union_ty, .data = .wildcard });
+    const match_self = try program.addExpr(.{ .ty = union_ty, .data = .{ .match_ = .{
+        .scrutinee = self_call,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = inner_done_pat, .body = done_expr },
+            .{ .pat = inner_other_pat, .body = done_expr },
+        }),
+    } } });
+    const step_pat = try program.addPat(.{ .ty = union_ty, .data = .{ .tag = .{ .name = tag_step, .payloads = .empty() } } });
+    const outer_other_pat = try program.addPat(.{ .ty = union_ty, .data = .wildcard });
+    const body = try program.addExpr(.{ .ty = union_ty, .data = .{ .match_ = .{
+        .scrutinee = arg_ref,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = step_pat, .body = match_self },
+            .{ .pat = outer_other_pat, .body = done_expr },
+        }),
+    } } });
+    program.setFn(rec_fn, .{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(@intCast(2)),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = union_ty }}),
+        .captures = .empty(),
+        .body = .{ .roc = body },
+        .ret = union_ty,
+    });
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    const crossing_index = try pass.buildCrossingIndex();
+    defer crossing_index.deinit();
+    var crossing_session = try InlineCrossing.Session.init(pass.allocator, crossing_index, pass.program);
+    defer crossing_session.deinit();
+    try crossing_index.classifyWrappers(&crossing_session);
+    pass.crossing_index = crossing_index;
+    pass.crossing_session = &crossing_session;
+
+    // Even though `rec_fn` constructs `Done` on every path and matches its own
+    // recursive call, rewriting `rec_fn` keeps the self-call residual instead
+    // of unrolling `rec_fn` into itself.
+    try pass.cloneFnBody(rec_fn);
+    const rewritten = switch (program.getFn(rec_fn).body) {
+        .roc => |expr| expr,
+        .hosted => return error.TestUnexpectedResult,
+    };
+    const outer_match = program.getExpr(rewritten).data.match_;
+    const step_arm = program.branchAt(outer_match.branches, 0).body;
+    const inner_match = program.getExpr(step_arm).data.match_;
+    try std.testing.expect(program.getExpr(inner_match.scrutinee).data == .call_proc);
+    // Unchanged non-leaf subtrees outside any inlined callee are still reused in place.
+    try std.testing.expectEqual(done_expr, program.branchAt(outer_match.branches, 1).body);
+}
+
 test "issue 10168 SpecConstr clones every capture when nested cloning grows the capture store" {
     const allocator = std.testing.allocator;
     // Repro for https://github.com/roc-lang/roc/issues/10168. Cloning one
@@ -19813,4 +19965,101 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
     try std.testing.expect(loop_inspector.size_branches_ok);
     try std.testing.expect(loop_inspector.saw_reuse_match);
     try std.testing.expect(loop_inspector.reuse_branch_ok);
+}
+
+test "issue 13419: argument-only crossing defers to call-pattern worker outside loops and workers" {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const ty = try program.types.add(.zst);
+    const tag_a = try program.names.internTagLabel("A");
+    const unit_expr = try program.addExpr(.{ .ty = ty, .data = .unit });
+    const tag_expr = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
+
+    // Callee matches its argument after a preceding statement so it is not a wrapper.
+    const arg_local = try program.addLocal(@fromBackingInt(1), ty);
+    const arg_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg_local } });
+    const a_pat = try program.addPat(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
+    const other_pat = try program.addPat(.{ .ty = ty, .data = .wildcard });
+    const match_expr = try program.addExpr(.{ .ty = ty, .data = .{ .match_ = .{
+        .scrutinee = arg_ref,
+        .branches = try program.addBranchSpan(&.{
+            .{ .pat = a_pat, .body = unit_expr },
+            .{ .pat = other_pat, .body = unit_expr },
+        }),
+    } } });
+    const callee_body = try program.addExpr(.{ .ty = ty, .data = .{ .block = .{
+        .statements = try program.addStmtSpan(&.{try program.addStmt(.{ .expr = unit_expr })}),
+        .final_expr = match_expr,
+    } } });
+    const callee = try program.addFn(.{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(2),
+        .args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = ty }}),
+        .captures = .empty(),
+        .body = .{ .roc = callee_body },
+        .ret = ty,
+    });
+
+    const call_expr = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{
+        .callee = .{ .lifted = callee },
+        .args = try program.addExprSpan(&.{tag_expr}),
+    } } });
+    const caller = try program.addFn(.{
+        .shapes = program.finishFnShapes(.{}),
+        .symbol = @fromBackingInt(3),
+        .args = .empty(),
+        .captures = .empty(),
+        .body = .{ .roc = call_expr },
+        .ret = ty,
+    });
+
+    var pass = try Pass.init(allocator, &program);
+    defer pass.deinit();
+    try pass.collectArgUses(program.fnCount());
+    try std.testing.expect(pass.plans[@backingInt(callee)].used_args[0]);
+
+    const index = try pass.buildCrossingIndex();
+    defer index.deinit();
+    var session = try InlineCrossing.Session.init(allocator, index, &program);
+    defer session.deinit();
+    try index.classifyWrappers(&session);
+    pass.crossing_index = index;
+    pass.crossing_session = &session;
+
+    var cloner = Cloner.initForRewrite(&pass);
+    defer cloner.deinit();
+    cloner.inline_direct_requires_productivity = true;
+    cloner.crossing_root_fn = caller;
+    const call_data = program.getExpr(call_expr).data.call_proc;
+
+    // Outside a loop or callable worker, the call stays residual so
+    // `stepCallProc` specializes it via an out-of-line call-pattern worker.
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.residual, try cloner.admitsDirectInline(call_expr, callee, call_data));
+
+    // Inside a loop, direct inlining is still admitted.
+    try cloner.loop_stack.append(allocator, .{ .values = &.{}, .any_demoted = false });
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    _ = cloner.loop_stack.pop();
+
+    // Inside a callable worker, direct inlining is still admitted.
+    cloner.worker_source_fn = caller;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    cloner.worker_source_fn = null;
+
+    // If the callee's return type holds a tag union or function, direct inlining
+    // stays admitted so tags/callables derived from arguments remain visible to
+    // the caller's continuation.
+    const tag_ret_ty = try program.types.add(.{ .tag_union = Type.Span.empty() });
+    var callee_fn = program.getFn(callee);
+    callee_fn.ret = tag_ret_ty;
+    program.setFn(callee, callee_fn);
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
+    callee_fn.ret = ty;
+    program.setFn(callee, callee_fn);
+
+    // If the argument is not tracked in `used_args`, direct inlining is still admitted.
+    pass.plans[@backingInt(callee)].used_args[0] = false;
+    try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
 }

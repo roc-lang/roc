@@ -3284,7 +3284,7 @@ Builtin :: [].{
 		## expect Iter.fold([1.I64, 2].iter().concat([3, 4].iter()), [], |acc, item| acc.append(item)) == [1, 2, 3, 4]
 		## ```
 		concat : Iter(item), Iter(item) -> Iter(item)
-		concat = |first, second| {
+		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
 				iter_from_step(
 					match remaining_first.len_if_known {
@@ -3316,7 +3316,7 @@ Builtin :: [].{
 						},
 				)
 
-			make(first, second)
+			make(first_iterator, second_iterator)
 		}
 
 		## Returns an iterator that yields everything from the given iterator,
@@ -3361,6 +3361,23 @@ Builtin :: [].{
 
 		next : Iter(item) -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]
 		next = |iterator| (iterator.step)()
+
+		## Returns the first item of an iterator, or `Err(IterWasEmpty)` if the
+		## iterator is empty.
+		## ```roc
+		## expect [3.I64, 1, 2].iter().first() == Ok(3)
+		##
+		## expect [1.I64, 2, 3, 4].iter().keep_if(|n| n > 2).first() == Ok(3)
+		##
+		## expect [7.I64].iter().drop_first(1).first() == Err(IterWasEmpty)
+		## ```
+		first : Iter(item) -> Try(item, [IterWasEmpty])
+		first = |iterator|
+			match Iter.next(iterator) {
+				Done => Err(IterWasEmpty)
+				One({ item, .. }) => Ok(item)
+				Skip({ rest }) => Iter.first(rest)
+			}
 
 		map : Iter(a), (a -> b) -> Iter(b)
 		map = |iterator, transform|
@@ -3422,6 +3439,58 @@ Builtin :: [].{
 					},
 			)
 
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Ok`. Items the function maps
+		## to `Err` are dropped. Use [Iter.keep_errs] to keep the `Err`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_oks(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [2, 4]
+		## ```
+		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
+		keep_oks = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Ok(after) => One({
+							item: after,
+							rest: Iter.keep_oks(rest, transform),
+						})
+						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
+					}
+				},
+			)
+
+		## Run the given function on each item of an iterator, and return an
+		## iterator of the values it wrapped in `Err`. Items the function maps
+		## to `Ok` are dropped. Use [Iter.keep_oks] to keep the `Ok`
+		## values instead.
+		## ```roc
+		## expect [1.I64, 2, 3, 4].iter()
+		## 	   .keep_errs(|n| if n.is_even() Ok(n) else Err(n))
+		## 	   .collect() == [1, 3]
+		## ```
+		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
+		keep_errs = |iterator, transform|
+			iter_from_step(
+				Err(Unknown),
+				|| match Iter.next(iterator) {
+					Done => Done
+					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					One({ item, rest }) => match transform(item) {
+						Err(after) => One({
+							item: after,
+							rest: Iter.keep_errs(rest, transform),
+						})
+						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
+					}
+				},
+			)
+
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
 			var $state = init
@@ -3455,7 +3524,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Item.default()
 				Skip({ rest }) => Iter.sum(rest)
-				One({ item: first, rest }) => Iter.fold(rest, first, |acc, item| acc + item)
+				One({ item: initial, rest }) => Iter.fold(rest, initial, |acc, item| acc + item)
 			}
 		}
 
@@ -3479,7 +3548,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.product(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |acc, item| acc * item))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |acc, item| acc * item))
 			}
 
 		## Find the minimum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3495,7 +3564,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.min(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.min(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.min(item)))
 			}
 
 		## Find the maximum item of an iterator, or `Err(IterWasEmpty)` if the
@@ -3511,7 +3580,7 @@ Builtin :: [].{
 			match Iter.next(iterator) {
 				Done => Err(IterWasEmpty)
 				Skip({ rest }) => Iter.max(rest)
-				One({ item: first, rest }) => Ok(Iter.fold(rest, first, |best_so_far, item| best_so_far.max(item)))
+				One({ item: initial, rest }) => Ok(Iter.fold(rest, initial, |best_so_far, item| best_so_far.max(item)))
 			}
 
 		## Returns the iterator's length if it is known up front, so collections
@@ -4599,10 +4668,13 @@ Builtin :: [].{
 		map : List(a), (a -> b) -> List(b)
 		map = |list, transform| {
 			prepared_list = list_map_prepare_reuse(list)
-			match list_map_can_reuse(prepared_list, transform) {
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared_list, transform, output) {
 				1 => {
 					length = prepared_list.len()
-					var $out = list_map_cast_unsafe(prepared_list)
+					var $out = list_map_cast_unsafe(prepared_list, output)
 					var $index = 0
 					while $index < length {
 						item = list_map_extract_unsafe($out, $index, prepared_list)
@@ -6015,6 +6087,63 @@ Builtin :: [].{
 			(Err(err), _) => Err(err)
 			(_, Err(err)) => Err(err)
 			(Ok(a), Ok(b)) => Ok(transform!(a, b))
+		}
+
+		## If the result is `Ok`, runs a function on the value it holds. That function
+		## returns a new result, so the next step can itself fail. If the result is
+		## `Err`, the function is not run and the `Err` is returned unchanged. Use
+		## [Try.map_ok] when the transform cannot fail, and [Try.on_err] to continue
+		## from an `Err` instead.
+		## ```roc
+		## expect Try.Ok(4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Ok(8)
+		##
+		## expect Try.Ok(-4.I64).join_map(|n| if (n > 0) Ok(n * 2) else Err("not positive")) == Err("not positive")
+		##
+		## expect {
+		## 	err : Try(I64, Str)
+		## 	err = Err("uh oh")
+		## 	err.join_map(|n| Ok(n * 2)) == Err("uh oh")
+		## }
+		## ```
+		join_map : Try(a, err), (a -> Try(b, err)) -> Try(b, err)
+		join_map = |try, next| match try {
+			Err(err) => Err(err)
+			Ok(a) => next(a)
+		}
+
+		## Like [Try.join_map], but the function is effectful. It runs only when the
+		## result is an `Ok`.
+		## ```roc
+		## user_try.join_map!(|u| Http.get!("https://example.com/users/${u.id}/avatar"))
+		## ```
+		join_map! : Try(a, err), (a => Try(b, err)) => Try(b, err)
+		join_map! = |try, next!| match try {
+			Err(err) => Err(err)
+			Ok(a) => next!(a)
+		}
+
+		## Flattens a result nested inside another result's `Ok`. An outer `Err`, or an
+		## inner `Err` inside an outer `Ok`, is returned as the `Err`. This is
+		## [Try.join_map] with the identity function.
+		## ```roc
+		## expect Try.Ok(Try.Ok(5.I64)).join() == Ok(5)
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Ok(Err("inner"))
+		## 	nested.join() == Err("inner")
+		## }
+		##
+		## expect {
+		## 	nested : Try(Try(I64, Str), Str)
+		## 	nested = Err("outer")
+		## 	nested.join() == Err("outer")
+		## }
+		## ```
+		join : Try(Try(a, err), err) -> Try(a, err)
+		join = |try| match try {
+			Err(err) => Err(err)
+			Ok(inner) => inner
 		}
 
 		## If the result is `Err`, runs a recovery function on the value it holds. That
@@ -28000,13 +28129,16 @@ list_map_prepare_reuse : List(input) -> List(input)
 # layouts are interchangeable, and at runtime the list is uniquely owned and
 # not a seamless slice. Lowered to a constant 0 when the layouts are not
 # interchangeable, which lets lowering drop the in-place branch entirely.
+# The output list is never evaluated: its type is the returned list's, so its
+# item is the one the in-place loop writes.
 # Note: success is U8 (0 = false, 1 = true) since Bool is not available at top level
-list_map_can_reuse : List(input), (input -> output) -> U8
+list_map_can_reuse : List(input), (input -> output), List(output) -> U8
 
 # Implemented by the compiler. Retypes a unique, non-slice list in place so
 # List.map can overwrite its items without allocating a new list. Must only
-# be called on a list for which list_map_can_reuse returned 1.
-list_map_cast_unsafe : List(input) -> List(output)
+# be called on a list for which list_map_can_reuse returned 1. The output list is
+# never evaluated: the result has its type.
+list_map_cast_unsafe : List(input), List(output) -> List(output)
 
 # Implemented by the compiler. Moves ownership of the item at the given
 # index out of the list's buffer; the slot keeps stale bytes until

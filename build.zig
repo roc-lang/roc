@@ -185,6 +185,13 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
             .link_libc = false,
         }),
     });
+    // The C memory routines' implementations, built without builtin
+    // recognition so their loops are never turned back into calls to
+    // themselves.
+    const fast_mem = b.createModule(.{
+        .root_source_file = b.path("src/fast_mem.zig"),
+        .no_builtin = true,
+    });
     const Member = struct { name: []const u8, source: std.Build.LazyPath };
     for ([_]Member{
         .{ .name = "dll_startup", .source = b.path("src/default_platform/msvc_runtime/dll_startup.zig") },
@@ -204,6 +211,7 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
                 .strip = true,
                 .stack_check = false,
                 .link_libc = false,
+                .imports = &.{.{ .name = "fast_mem", .module = fast_mem }},
             }),
         });
         lib.root_module.addObject(obj);
@@ -1197,20 +1205,7 @@ fn addBuiltinUnitTool(
     optimize: OptimizeMode,
     tracy: ?[]const u8,
 ) *Step.Compile {
-    const lowering_policy = b.createModule(.{
-        .root_source_file = b.path("src/cli/lowering_policy.zig"),
-        .imports = &.{
-            .{ .name = "base", .module = roc_modules.base },
-            .{ .name = "check", .module = roc_modules.check },
-            .{ .name = "lir", .module = roc_modules.lir },
-            .{ .name = "postcheck", .module = roc_modules.postcheck },
-            .{ .name = "backend", .module = roc_modules.backend },
-            .{ .name = "builtins", .module = roc_modules.builtins },
-            .{ .name = "compile", .module = roc_modules.compile },
-            .{ .name = "eval", .module = roc_modules.eval },
-            .{ .name = "roc_target", .module = roc_modules.roc_target },
-        },
-    });
+    const lowering_policy = createLoweringPolicyModule(b, roc_modules);
     const tool = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -1231,6 +1226,49 @@ fn addBuiltinUnitTool(
     add_tracy(b, roc_modules.build_options, tool, target, false, tracy);
     tool.step.dependOn(&write_compiled_builtins.step);
     return tool;
+}
+
+/// The CLI's lowering policy (`src/cli/lowering_policy.zig`) as a module of
+/// its own, for the tools outside the CLI that lower as it does.
+fn createLoweringPolicyModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/lowering_policy.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "check", .module = roc_modules.check },
+            .{ .name = "lir", .module = roc_modules.lir },
+            .{ .name = "postcheck", .module = roc_modules.postcheck },
+            .{ .name = "backend", .module = roc_modules.backend },
+            .{ .name = "builtins", .module = roc_modules.builtins },
+            .{ .name = "compile", .module = roc_modules.compile },
+            .{ .name = "eval", .module = roc_modules.eval },
+            .{ .name = "roc_target", .module = roc_modules.roc_target },
+        },
+    });
+}
+
+/// The CLI's install manifest parser (`src/cli/install.zig`) as a standalone
+/// module so fuzzers can exercise `parseManifest` without pulling the CLI.
+fn createInstallModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/install.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+            .{ .name = "ctx", .module = roc_modules.ctx },
+            .{ .name = "unbundle", .module = roc_modules.unbundle },
+        },
+    });
+}
+
+/// The CLI's cached test-outcome file codec (`src/cli/test_outcome_file.zig`)
+/// as a standalone module so fuzzers can exercise `parse` without pulling the CLI.
+fn createTestOutcomeFileModule(b: *std.Build, roc_modules: modules.RocModules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/cli/test_outcome_file.zig"),
+        .imports = &.{
+            .{ .name = "base", .module = roc_modules.base },
+        },
+    });
 }
 
 /// Link into `exe` the table of Boxy unit entries it carries: the table a
@@ -3480,6 +3518,31 @@ pub fn build(b: *std.Build) void {
         run_snapshot_tool_step,
         run_args,
     );
+    // Check-only benchmark: parse, canonicalize and type-check, nothing after.
+    // Build it with -Doptimize=ReleaseFast to measure; it is never part of the
+    // default install. `build-ci` builds it too, so it keeps compiling as the
+    // checker's API changes even though nothing in CI runs it.
+    const check_bench_exe = b.addExecutable(.{
+        .name = "check_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/check_bench/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    configureBackend(check_bench_exe, target);
+    check_bench_exe.root_module.addImport("base", roc_modules.base);
+    check_bench_exe.root_module.addImport("parse", roc_modules.parse);
+    check_bench_exe.root_module.addImport("can", roc_modules.can);
+    check_bench_exe.root_module.addImport("check", roc_modules.check);
+    check_bench_exe.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    check_bench_exe.step.dependOn(&write_compiled_builtins.step);
+    add_tracy(b, roc_modules.build_options, check_bench_exe, target, false, flag_enable_tracy);
+    const build_bench_check_step = b.step("build-bench-check", "Build the check-only benchmark (use -Doptimize=ReleaseFast)");
+    build_bench_check_step.dependOn(&b.addInstallArtifact(check_bench_exe, .{}).step);
+    build_ci_step.dependOn(build_bench_check_step);
+
     const check_snapshot_diff = CheckSnapshotDiffStep.create(b);
     check_snapshot_diff.step.dependOn(run_snapshot_tool_step);
     run_check_snapshots_step.dependOn(&check_snapshot_diff.step);
@@ -4490,6 +4553,54 @@ pub fn build(b: *std.Build) void {
             .step_suffix = "archive-member-names",
             .description = "Run archive member-name rewriting tests",
             .compile = names_test,
+        });
+    }
+
+    // The C-runtime default platform object (macOS and Windows) built for the
+    // host with the shipped object's settings, linked into a test that counts
+    // the instructions `roc_realloc` executes by single-stepping it with
+    // ptrace. Only a Linux host can run that count, so elsewhere the test is
+    // built without the object and skips.
+    {
+        const realloc_test = b.addTest(.{
+            .name = "default_platform_realloc_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-realloc/realloc_copy_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(realloc_test, target);
+        if (target.result.os.tag == .linux) {
+            const realloc_runtime_obj = b.addObject(.{
+                .name = "roc_default_c_runtime_realloc_test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/default_platform/c_runtime.zig"),
+                    .target = target,
+                    .optimize = .fast,
+                    .strip = program_object_strip,
+                    .omit_frame_pointer = false,
+                    .pic = true,
+                    .single_threaded = true,
+                }),
+            });
+            realloc_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
+            realloc_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
+            realloc_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
+            realloc_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            const realloc_runtime_options = b.addOptions();
+            realloc_runtime_options.addOption(bool, "include_process_entrypoint", false);
+            realloc_runtime_obj.root_module.addOptions("default_platform_options", realloc_runtime_options);
+            realloc_runtime_obj.root_module.stack_check = false;
+            realloc_runtime_obj.root_module.link_libc = false;
+            realloc_runtime_obj.bundle_compiler_rt = false;
+            configureBackend(realloc_runtime_obj, target);
+            realloc_test.root_module.addObject(realloc_runtime_obj);
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-realloc",
+            .description = "Count the instructions the C-runtime default platform's roc_realloc executes per copied byte",
+            .compile = realloc_test,
         });
     }
 
@@ -5575,9 +5686,17 @@ pub fn build(b: *std.Build) void {
         "typecheck",
         "build",
         "build-errors",
+        "build-incremental",
+        "cache-decode",
+        "check-syntax",
+        "eval",
     };
+    // Replays the checked-in corpus `test/fuzzing/corpus/<name>/` through every
+    // target's repro executable (see test/fuzzing/README.md). A target without a
+    // corpus directory fails this step, not configuration.
+    const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
     for (names) |name| {
-        add_fuzz_target(
+        const repro_exe = add_fuzz_target(
             b,
             fuzz,
             build_afl,
@@ -5593,6 +5712,15 @@ pub fn build(b: *std.Build) void {
             flag_enable_tracy,
             name,
         );
+        if (!no_bin) {
+            const replay = b.addRunArtifact(repro_exe);
+            replay.setName(b.fmt("replay fuzz corpus {s}", .{name}));
+            replay.addDirectoryArg(b.path(b.fmt("test/fuzzing/corpus/{s}", .{name})));
+            // Re-run whenever asked: the corpus is the input, and a Run step does
+            // not hash a directory argument's contents.
+            replay.has_side_effects = true;
+            run_test_fuzz_corpus_step.dependOn(&replay.step);
+        }
     }
 
     test_fixtures.addUpdateStep(&.{build_test_hosts_step});
@@ -5756,17 +5884,73 @@ fn add_fuzz_target(
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
     name: []const u8,
-) void {
+) *Step.Compile {
+    // Two lanes per target. The main lane (`fuzz-<name>`, `repro-<name>`)
+    // compiles the fuzzed compiler ReleaseSafe for throughput. The Debug lane
+    // (`fuzz-<name>-debug`, `repro-<name>-debug`) compiles it Debug, so every
+    // `builtin.mode == .debug` cross-check (the ARC certifier, the LIR store
+    // and Monotype identity checks, ...) runs and the developer-diagnostic
+    // variables are honored. It is far slower per execution, so it is a second,
+    // lower-volume lane, built only on request rather than by `zig build -Dfuzz`.
+    const lanes = [_]FuzzLane{
+        .{
+            .suffix = "",
+            // Work around instrumentation bugs on mac without giving up perf on linux.
+            .fuzz_optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .repro_optimize = optimize,
+            .default_build = true,
+        },
+        .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
+    };
+    // The main lane's repro executable replays the checked-in corpus.
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lanes[0]);
+    for (lanes[1..]) |lane| {
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lane);
+    }
+    return main_repro;
+}
+
+/// One build of a fuzz target: the fuzz object's optimize mode and the names
+/// its steps and executables get.
+const FuzzLane = struct {
+    /// Appended to `fuzz-<name>`, `repro-<name>` and their step names.
+    suffix: []const u8,
+    /// The optimize mode of the fuzzed code, in both the AFL++ executable and
+    /// the repro executable.
+    fuzz_optimize: OptimizeMode,
+    /// The optimize mode of the repro executable's own command line driver.
+    repro_optimize: OptimizeMode,
+    /// Whether `zig build` installs this lane's repro executable and
+    /// `zig build -Dfuzz` its AFL++ executable. Otherwise only the lane's own
+    /// `build-*` and `run-*` steps build them.
+    default_build: bool,
+};
+
+fn addFuzzLane(
+    b: *std.Build,
+    fuzz: bool,
+    build_afl: bool,
+    use_system_afl: bool,
+    vendored_afl: ?VendoredAfl,
+    no_bin: bool,
+    run_args: []const []const u8,
+    target: ResolvedTarget,
+    roc_modules: modules.RocModules,
+    compiled_builtins_module: *std.Build.Module,
+    write_compiled_builtins: *Step.WriteFile,
+    tracy: ?[]const u8,
+    name: []const u8,
+    lane: FuzzLane,
+) *Step.Compile {
     // We always include the repro scripts (no dependencies).
     // We only include the fuzzing scripts if `-Dfuzz` is set.
     const root_source_file = b.path(b.fmt("test/fuzzing/fuzz-{s}.zig", .{name}));
     const fuzz_obj = b.addObject(.{
-        .name = b.fmt("{s}_obj", .{name}),
+        .name = b.fmt("{s}{s}_obj", .{ name, lane.suffix }),
         .root_module = b.createModule(.{
             .root_source_file = root_source_file,
             .target = target,
-            // Work around instrumentation bugs on mac without giving up perf on linux.
-            .optimize = if (target.result.os.tag == .macos) .debug else .safe,
+            .optimize = lane.fuzz_optimize,
         }),
     });
     configureBackend(fuzz_obj, target);
@@ -5774,25 +5958,31 @@ fn add_fuzz_target(
     fuzz_obj.root_module.link_libc = true;
     fuzz_obj.root_module.stack_check = false;
     // Enable coverage instrumentation for AFL++ when building fuzz targets.
+    // Only the LLVM backend emits it: a Debug object built by Zig's
+    // self-hosted backend would have no `__sancov_guards` section to link.
     if (fuzz and build_afl) {
         fuzz_obj.sanitize_coverage_trace_pc_guard = true;
+        fuzz_obj.use_llvm = true;
     }
 
     roc_modules.addAll(fuzz_obj);
     fuzz_obj.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
-    const name_exe = b.fmt("fuzz-{s}", .{name});
-    const name_repro = b.fmt("repro-{s}", .{name});
-    const build_repro_step = b.step(b.fmt("build-repro-{s}", .{name}), b.fmt("Build fuzz reproduction for {s}", .{name}));
-    const run_repro_step = b.step(b.fmt("run-repro-{s}", .{name}), b.fmt("Run fuzz reproduction for {s}", .{name}));
+    const name_exe = b.fmt("fuzz-{s}{s}", .{ name, lane.suffix });
+    const name_repro = b.fmt("repro-{s}{s}", .{ name, lane.suffix });
+    const build_repro_step = b.step(b.fmt("build-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
+    const run_repro_step = b.step(b.fmt("run-repro-{s}{s}", .{ name, lane.suffix }), b.fmt("Run fuzz reproduction for {s}{s}", .{ name, lane.suffix }));
     const repro_exe = b.addExecutable(.{
         .name = name_repro,
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/fuzzing/fuzz-repro.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = lane.repro_optimize,
             .link_libc = true,
         }),
     });
@@ -5800,11 +5990,29 @@ fn add_fuzz_target(
     repro_exe.root_module.addImport("fuzz_test", fuzz_obj.root_module);
     repro_exe.root_module.addImport("build_options", roc_modules.build_options);
 
-    _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    if (lane.default_build) {
+        _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+    } else {
+        // Only this lane's own steps build it, so a plain `zig build` (and a
+        // `-Dno-bin` check, which would type-check the same sources again)
+        // does not compile another copy of the compiler per fuzz target.
+        run_repro_step.dependOn(build_repro_step);
+        if (no_bin) {
+            build_repro_step.dependOn(&repro_exe.step);
+        } else {
+            const install_repro = b.addInstallArtifact(repro_exe, .{});
+            build_repro_step.dependOn(&install_repro.step);
+            const run_repro = b.addRunArtifact(repro_exe);
+            run_repro.step.dependOn(&install_repro.step);
+            if (run_args.len != 0) run_repro.addArgs(run_args);
+            run_repro.addPassthruArgs();
+            run_repro_step.dependOn(&run_repro.step);
+        }
+    }
 
     if (fuzz and build_afl and !no_bin) {
-        const fuzz_step = b.step(b.fmt("build-fuzz-{s}", .{name}), b.fmt("Build fuzz executable for {s}", .{name}));
-        b.default_step.dependOn(fuzz_step);
+        const fuzz_step = b.step(b.fmt("build-fuzz-{s}{s}", .{ name, lane.suffix }), b.fmt("Build fuzz executable for {s}{s}", .{ name, lane.suffix }));
+        if (lane.default_build) b.default_step.dependOn(fuzz_step);
 
         // Both paths link Zig's own pc-guard instrumentation against
         // afl-compiler-rt.o, so no afl-cc has to read Zig's LLVM bitcode
@@ -5812,16 +6020,17 @@ fn add_fuzz_target(
         // Linux, the build requires the gnu ABI (`-Dtarget=native-native-gnu`)
         // so the distro's glibc afl-compiler-rt.o links.
         const fuzz_exe = if (use_system_afl)
-            addSystemAflFuzzExe(b, target, .safe, fuzz_obj) orelse return
+            addSystemAflFuzzExe(b, target, lane.fuzz_optimize, fuzz_obj) orelse return repro_exe
         else blk: {
-            const afl = vendored_afl orelse return;
+            const afl = vendored_afl orelse return repro_exe;
             fuzz_step.dependOn(afl.tools);
-            break :blk linkAflFuzzExe(b, target, .safe, afl.afl_kit, afl.compiler_rt, fuzz_obj);
+            break :blk linkAflFuzzExe(b, target, lane.fuzz_optimize, afl.afl_kit, afl.compiler_rt, fuzz_obj);
         };
         const install_fuzz = b.addInstallBinFile(fuzz_exe, name_exe);
         fuzz_step.dependOn(&install_fuzz.step);
-        b.getInstallStep().dependOn(&install_fuzz.step);
+        if (lane.default_build) b.getInstallStep().dependOn(&install_fuzz.step);
     }
+    return repro_exe;
 }
 
 /// AFL++ built from source (`-Dsystem-afl=false`), so fuzzing needs neither
@@ -6953,8 +7162,8 @@ fn addMainExe(
             default_platform_runtime_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_runtime_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_runtime_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_runtime_options = b.addOptions();
             default_platform_runtime_options.addOption(bool, "include_process_entrypoint", false);
@@ -7031,8 +7240,8 @@ fn addMainExe(
             default_platform_executable_obj.root_module.addImport("raw_pages", roc_modules.raw_pages);
             default_platform_executable_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
             default_platform_executable_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
-            default_platform_executable_obj.root_module.addImport("linux_static_pie", b.createModule(.{
-                .root_source_file = b.path("src/builtins/linux_static_pie.zig"),
+            default_platform_executable_obj.root_module.addImport("static_pie", b.createModule(.{
+                .root_source_file = b.path("src/builtins/static_pie.zig"),
             }));
             const default_platform_executable_options = b.addOptions();
             default_platform_executable_options.addOption(bool, "include_process_entrypoint", true);

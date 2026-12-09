@@ -153,6 +153,20 @@ pub const Settled = struct {
         self.shape_digests.clearRetainingCapacity();
     }
 
+    /// Canonical digest of one acyclic node whose children are all already
+    /// settled. Matches `Graph.resolve` for a single non-self-referential
+    /// node with only `.settled` children.
+    pub fn resolveAcyclicSingle(self: *const Settled, content: Identity, child_digests: []const Identity) Identity {
+        var hasher = TypeDigestHasher.init();
+        writeBytes(&hasher, self.domain);
+        writeBytes(&hasher, "unfolding");
+        hasher.update(&content);
+        writeU32(&hasher, @intCast(child_digests.len));
+        for (child_digests) |child| hasher.update(&child);
+        const unfolding = hasher.finalResult();
+        return self.unfoldings.get(unfolding) orelse unfolding;
+    }
+
     /// A copy owned by `gpa`.
     pub fn clone(self: *const Settled, gpa: Allocator) Allocator.Error!Settled {
         var result = Settled.init(gpa, self.domain);

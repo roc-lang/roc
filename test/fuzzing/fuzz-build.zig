@@ -23,6 +23,12 @@ pub export fn zig_fuzz_test(buf: [*]u8, len: isize) void {
     zig_fuzz_test_inner(buf, len, false);
 }
 
+/// Print the compiler configuration `input` selects (read by the repro
+/// executable).
+pub fn describeInput(input: []const u8) void {
+    BuildFuzzDriver.describe(input);
+}
+
 pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
     BuildFuzzDriver.run(buf, len, debug, .well_typed);
 }

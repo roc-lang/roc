@@ -764,6 +764,9 @@ pub const TypeMismatch = struct {
     actual_region: base.Region,
     /// Where this type mismatch occurred (for contextual error messages)
     context: Context = .none,
+    /// Provenance for a failed method requirement copied from another definition.
+    /// Only the recorded failure needs it, not each expression's expectation.
+    copied_requirement: ?CopiedRequirement = null,
     /// Exact structural evidence retained by unification so reports can show
     /// a nested mismatch hidden behind the root operands. This is populated
     /// only for contexts that consume it.

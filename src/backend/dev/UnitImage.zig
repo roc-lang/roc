@@ -402,19 +402,26 @@ pub const View = struct {
         try checkRange(bytes.len, header.debug_abbrev_offset, header.debug_abbrev_size, 1);
         try checkRange(bytes.len, header.pdata_offset, header.pdata_size, 1);
         try checkRange(bytes.len, header.xdata_offset, header.xdata_size, 1);
+        const total_atoms = std.math.add(u32, header.atom_count, header.data_atom_count) catch return error.InvalidImage;
+        const edge_starts_count = std.math.add(u32, total_atoms, 1) catch return error.InvalidImage;
+        const ref_starts_count = std.math.add(u32, header.atom_count, 1) catch return error.InvalidImage;
         try checkRange(bytes.len, header.atoms_offset, header.atom_count, @sizeOf(u32));
         try checkRange(bytes.len, header.symbol_atoms_offset, header.symbol_count, @sizeOf(u32));
         try checkRange(bytes.len, header.data_atoms_offset, header.data_atom_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.edge_starts_offset, header.atom_count + header.data_atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.edge_starts_offset, edge_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.edges_offset, header.edge_count, @sizeOf(u32));
         try checkRange(bytes.len, header.roots_offset, header.root_count, @sizeOf(u32));
-        try checkRange(bytes.len, header.ref_starts_offset, header.atom_count + 1, @sizeOf(u32));
+        try checkRange(bytes.len, header.ref_starts_offset, ref_starts_count, @sizeOf(u32));
         try checkRange(bytes.len, header.refs_offset, header.ref_count, @sizeOf(Ref));
         if (header.atom_count == 0 or header.data_atom_count == 0) return error.InvalidImage;
         if (header.text_size > header.block_size or header.import_site_count > header.site_count) return error.InvalidImage;
         if (header.strings_size == 0 or bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidImage;
         if (header.block_offset % page_size != 0 or header.symbols_offset % 8 != 0 or header.exports_offset % 8 != 0 or
-            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0) return error.InvalidImage;
+            header.imports_offset % 8 != 0 or header.sites_offset % 8 != 0 or
+            header.atoms_offset % @alignOf(u32) != 0 or header.symbol_atoms_offset % @alignOf(OptionalAtom) != 0 or
+            header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
+            header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
+            header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
         return .{ .bytes = bytes, .header = header };
     }
 

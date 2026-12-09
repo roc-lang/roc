@@ -183,8 +183,12 @@ A few builtin operations crash too, when there's no sensible value they could re
 - Integer division by zero
 - Running out of memory
 
-Each of these has a non-crashing alternative when you want to handle the problem yourself. For
-example, `a.plus_try(b)` returns `Err(Overflow)` instead of crashing.
+The integer operations each have a version that returns a `Try` instead, for when you'd like to
+handle the problem yourself. For example, `a.plus_try(b)` returns `Err(Overflow)` instead of
+crashing.
+
+There is no equivalent for running out of heap memory. Instead, as with any other crash, the
+platform's [host](platforms#memory-management) decides what happens next.
 
 ### When to Crash
 
