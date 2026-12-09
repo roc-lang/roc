@@ -2912,7 +2912,14 @@ address relocations as symbolic pointer fields—as an internal constant in the
 app module, and the readonly object binds every node globally so those
 references resolve; only slots with function-pointer relocations stay
 external declarations. Slot reads therefore fold to immediates and
-relocatable addresses instead of loads from a linker symbol.
+relocatable addresses instead of loads from a linker symbol. A node those
+constants address, such as the items of a constant list, is declared
+`available_externally` with its image when the image is a link-time constant
+that starts at the node's symbol, so loads through it fold too—a loop over a
+constant list unrolls to the code of its items—while the readonly object
+remains its only emitted definition. A node named inside its allocation stays
+an external declaration: an LLVM global begins at its symbol, so a read below
+it, such as of the refcount word, would fall outside the definition.
 Self-contained glue generator objects instead own the complete retained frozen
 graph in their LLVM module, including callable and explicit helper relocations.
 They never embed compiler-process addresses: installed generators must survive

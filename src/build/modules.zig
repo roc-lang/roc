@@ -282,7 +282,7 @@ pub const ModuleType = enum {
     lsp_unit,
     lsp_integration,
     host_alloc,
-    fast_memset,
+    fast_mem,
 
     /// The build's facts about this module. Adding a module means adding its
     /// arm here and its field to `RocModules`; both are checked at comptime.
@@ -521,9 +521,9 @@ pub const ModuleType = enum {
             },
             // The compiler executable's `memset` on musl targets. It is
             // tested as it is built: with its stores kept as stores.
-            .fast_memset => .{
-                .root = "src/fast_memset.zig",
-                .tests = .{ .unit = .{ .root = "src/fast_memset_test.zig" } },
+            .fast_mem => .{
+                .root = "src/fast_mem.zig",
+                .tests = .{ .unit = .{ .root = "src/fast_mem_test.zig" } },
                 .no_builtin = true,
             },
         };
@@ -632,7 +632,7 @@ pub const RocModules = struct {
     bump: *Module,
     glue: *Module,
     host_alloc: *Module,
-    fast_memset: *Module,
+    fast_mem: *Module,
     embedded_lld: *Module,
     compiler_platform_sources: *Module,
 
