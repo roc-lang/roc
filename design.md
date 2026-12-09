@@ -19205,10 +19205,16 @@ whose slots on the type's size cycle are boxed: the store boxes a slot only
 for a cycle of its size edges, the components a type stores inside itself
 (record fields, tuple items, tag payloads, nominal backings), while a type
 recursive only through a list or box has no boxed slot, since the list or box
-already points at it. A boxed slot's descriptor is a recursion box over the
-member it leads back to, and descriptors reach one another through
-relocations, so the member's descriptor is the same static data wherever it
-appears. A type written over variables can close into a recursive type only
+already points at it. Within a size cycle, every record field and tuple item
+is boxed, and a tag payload is boxed unless it is a record or tuple through
+its nominal wrappers, which stays inline with its own slots boxed. A nominal
+has its backing's layout, so whether a producer spells a type as a nominal
+node over its backing or as the backing alone never changes which slots are
+boxed: the store classifies a payload through nominal wrappers, and Boxy's
+type-level statement of the rule (`Layouts.boxedEdge`) does the same. A
+boxed slot's descriptor is a recursion box over the member it leads back to,
+and descriptors reach one another through relocations, so the member's
+descriptor is the same static data wherever it appears. A type written over variables can close into a recursive type only
 once the variables have types (`[Leaf(a), Next(b)]` with `b` a nominal over
 `[Leaf(U64), Next(b)]` is that nominal's backing); its descriptor recipe is
 evaluated at the closed type, so it has the closed type's one layout.
@@ -27844,9 +27850,11 @@ Lowering marks the read of such a payload `RefExtra.payload_boxable`, and
 where ARC moves the union's unit into the payload it stamps the read exactly
 as it stamps a take of a boxable field; the backend then releases the slot
 with `roc_desc_tag_payload_release_box`. That covers a payload that moves out
-whole. A boxable payload that is itself a product would give up its fields
-one at a time through a view of the box, so lowering reads it as a component
-borrowed from the union instead.
+whole. A product payload, through its nominal wrappers, is never in a
+recursion box itself, since the committed layout boxes its fields instead.
+A payload that is boxable in some instantiation but not a product in every
+one would give up its fields one at a time through a view of the box, so
+lowering reads it as a component borrowed from the union instead.
 
 An erased argument product's recorded slot boundaries are authoritative for
 both the start and width of each field read. Its non-owning prefix and scalar
