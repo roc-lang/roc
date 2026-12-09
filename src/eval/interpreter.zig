@@ -5881,10 +5881,8 @@ pub const Interpreter = struct {
             .list_set_len_unsafe => blk: {
                 // The same list with its length replaced; no item is touched.
                 const rl = self.listValue(list_elems, args[0]);
-                const len: usize = @intCast(args[1].read(u64));
-                if (self.listElemInfo(list_elems).width == 0) break :blk self.listResult(ll, rl.zeroSizedKeeping(len));
                 var out = rl;
-                out.length = len;
+                out.length = @intCast(args[1].read(u64));
                 break :blk self.listResult(ll, out);
             },
             .list_sublist, .list_sublist_borrowed => blk: {

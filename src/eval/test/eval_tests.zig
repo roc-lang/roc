@@ -1853,9 +1853,9 @@ const core_tests = [_]TestCase{
         .name = "inspect: List.keep_oks and List.keep_errs in place over unique lists of heap strings",
         .source =
         \\{
-        \\    words = |_| List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("z", 30)])
+        \\    words = || List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("z", 30)])
         \\    pick = |s| if Str.starts_with(s, "y") { Err(Str.concat(s, "!")) } else { Ok(Str.concat(s, "?")) }
-        \\    (List.keep_oks(words({}), pick), List.keep_errs(words({}), pick))
+        \\    (List.keep_oks(words(), pick), List.keep_errs(words(), pick))
         \\}
         ,
         .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx?\", \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz?\"], [\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy!\"])" },

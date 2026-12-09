@@ -134,9 +134,10 @@ pub const LowLevel = enum(u16) {
     /// Moves the item at an index out of a uniquely owned list's buffer. The
     /// result is an item of the list's own type.
     list_move_out_unsafe,
-    /// Sets a uniquely owned, non-slice list's length to a smaller one,
-    /// keeping its capacity and releasing nothing: the caller has already
-    /// moved out or released every item past the new length.
+    /// Sets a uniquely owned, non-slice list's length to one no greater than
+    /// its current length, keeping its capacity and releasing nothing: the
+    /// caller has already moved out or released every item past the new
+    /// length.
     list_set_len_unsafe,
     /// Whether the list's item layout occupies at most the given number of
     /// bytes: 1 or 0. A `match` on it with a literal bound folds at lowering
