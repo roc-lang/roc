@@ -955,12 +955,10 @@ pub const Builder = struct {
     /// move the union's unit into it and take its fields. Any other payload
     /// is a component address borrowed from the union.
     pub fn readDynamicTagPayloadInto(self: *Builder, target: LocalId, union_value: LocalId, desc: LocalId, variant: usize, payload_index: u32, only: bool, payload_ty: TypeId) Allocator.Error!void {
-        // A structural product payload stays inline even on a size cycle:
-        // the committed layout puts recursion boxes in its fields instead.
-        const product = switch (self.program.store.get(payload_ty)) {
-            .record, .tuple => true,
-            .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => false,
-        };
+        // A product payload, through its nominal wrappers, stays inline even
+        // on a size cycle: the committed layout puts recursion boxes in its
+        // fields instead.
+        const product = try self.program.layouts.isProduct(payload_ty);
         // A payload whose slot some instantiation stores in a recursion box
         // moves out whole, and the read that moves it releases the box. A
         // product would give up its fields one at a time through a view of

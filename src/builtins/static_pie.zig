@@ -1,5 +1,6 @@
-//! Self-relocation for libc-free Linux startup, before stored pointers or
-//! instrumented runtime code can depend on the executable's chosen load base.
+//! Self-relocation for libc-free startup on Linux, FreeBSD and NetBSD,
+//! before stored pointers or instrumented runtime code can depend on the
+//! executable's chosen load base.
 
 const std = @import("std");
 

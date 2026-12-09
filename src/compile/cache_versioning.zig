@@ -114,7 +114,9 @@ const checked_reports_layout: [32]u8 = check.rootLayoutVersionHash(check.Checked
 /// program's data root is stored as an image at its declared rows' layout.
 /// Platform-pairing entries share it.
 /// Version 68 records unchanged imported-file ranges in stored images.
-const checked_envelope_version: u32 = 68;
+/// Version 69 stores a recursive tag union's payload that is a record or
+/// tuple through nominal wrappers inline, with its own recursive slots boxed.
+const checked_envelope_version: u32 = 69;
 
 /// Version of the canonicalized-module envelope: its magic, header layout, and
 /// body order and alignment. Version 5 rejects builtin-conflicting import
