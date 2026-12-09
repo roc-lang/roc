@@ -15479,6 +15479,14 @@ it and retain their absent-field behavior. JSON implements it with
 return only `[InvalidJson(Str)]`. A custom parser must return the format error
 or explicitly translate its domain errors.
 
+A dict key of a closed union of payload-free tags demands the format method
+`invalid_value : encoding, state -> err`. Generated parsing reads such a key as
+a string and calls that method when the string names none of the key type's
+tags. No other shape demands it. A tuple's parser hands the format the expected
+arity through `parse_tuple_start`, `parse_tuple_next` and `parse_tuple_end`, so
+the format reports a wrong item count through those methods and a format
+that parses tuples need not implement `invalid_value`.
+
 Selected methods still settle their own transitive dispatch requirements before
 their errors are related. Generated call evidence records the exact resulting
 callables and target substitutions. A normalized callable row cannot recover
@@ -18190,7 +18198,8 @@ Other solved-graph mutations:
   unified with the empty row through ordinary unification.
 - `beginParseErrorMethod`—policy: Derived Parser Format-Owned Errors
   (above). Required record fields demand the format's error-construction method
-  through ordinary dispatch and unification, not a compiler-owned error tag.
+  through ordinary dispatch and unification, not a compiler-owned error tag,
+  and so do closed unit-tag dict keys for `invalid_value`.
   Both `missing_field` and `invalid_value` settle their method requirements and
   use the same complete-error equality as parsing methods.
 - `constrainDerivedParserFormatError` /
