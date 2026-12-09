@@ -1925,12 +1925,20 @@ pub const Builder = struct {
         if (std.debug.runtime_safety and self.program.inputCount(callee) != inputs.len) invariant("a type table's inputs differ from its worker's");
         // This worker's table at its own inputs, in order, is the table it
         // holds, so a call of itself at its own instantiation passes that
-        // table along unchanged (design.md "Tail Return Continuations").
-        if (callee == self.worker_id and self.table_local != null and self.isOwnInputs(inputs)) {
+        // table along unchanged (design.md "Tail Return Continuations"). A
+        // reuse variant's call of the procedure it varies does too: their
+        // bodies are one body, so their tables have one layout.
+        if (self.isSelf(callee) and self.table_local != null and self.isOwnInputs(inputs)) {
             return .{ .recipe = try self.recipes.intern(.{ .scope_table = 0 }) };
         }
         try self.program.demandBody(callee);
         return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = callee, .inputs = inputs } }) };
+    }
+
+    /// Whether `callee` is this worker or, for a reuse variant, the
+    /// procedure it varies (`Program.reuseOriginal`).
+    fn isSelf(self: *Builder, callee: WorkerId) bool {
+        return callee == self.worker_id or callee == self.program.reuseOriginal(self.worker_id);
     }
 
     /// Whether `inputs` are this worker's own table inputs, each read from
@@ -3613,7 +3621,11 @@ pub const Builder = struct {
                 }
             },
             .jump => |join| {
-                if (self.reuse_at_joins.getPtr(join)) |left| left.* = left.* and self.reuse_available;
+                // A branch with no open hole has ended (a crash, return or
+                // break) and never reaches the join.
+                if (self.hole != null) if (self.reuse_at_joins.getPtr(join)) |left| {
+                    left.* = left.* and self.reuse_available;
+                };
                 try self.emitJump(join, self.popValue());
             },
             .jump_without_value => |join| try self.emitJump(join, null),
@@ -7017,10 +7029,10 @@ pub const Builder = struct {
     }
 
     /// Whether the table of worker `callee` at `inputs` is this worker's own
-    /// table: `callee` is this worker, and each input is the same input of
-    /// this worker's table.
+    /// table: `callee` is this worker or the procedure it varies (`isSelf`),
+    /// and each input is the same input of this worker's table.
     fn isOwnTable(self: *Builder, callee: WorkerId, inputs: []const Word) bool {
-        if (callee != self.worker_id or self.table_local == null) return false;
+        if (!self.isSelf(callee) or self.table_local == null) return false;
         if (inputs.len != self.program.inputCount(callee)) return false;
         for (inputs, 0..) |word, index| {
             const named = switch (word) {
@@ -9406,15 +9418,14 @@ pub const Builder = struct {
         // its integer list worker for that type, whose inputs are the
         // generic worker's.
         const direct = try self.program.directCallTarget(callee, bound);
-        // The callee's one hidden argument: its type table at the hidden
-        // words.
-        const call_args = try self.callArgs(explicit, direct, hidden_words);
-        defer self.allocator.free(call_args);
         // A top-level procedure's call in result position hands this body's
-        // unconsumed reuse allocation to the variant receiving it, whose
-        // table is the procedure's.
+        // unconsumed reuse allocation to the variant receiving it.
         var target_worker = direct;
         const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
+        // The callee's one hidden argument: its type table at the hidden
+        // words.
+        const call_args = try self.callArgs(explicit, target_worker, hidden_words);
+        defer self.allocator.free(call_args);
         const args = if (reuse) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
         defer self.allocator.free(args);
         const target = try self.localOf(ret, .frame);
