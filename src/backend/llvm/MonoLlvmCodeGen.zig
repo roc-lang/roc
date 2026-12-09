@@ -425,15 +425,24 @@ pub const MonoLlvmCodeGen = struct {
     /// module as an internal constant: LLVM folds loads from a constant it
     /// can see, so a compile-time value reaches the optimizer as the
     /// immediates and relocatable addresses it is made of rather than as an
-    /// opaque copy from a linker symbol.
+    /// opaque copy from a linker symbol. The nodes those constants address
+    /// are visible the same way (`staticDataSymbol`).
     static_data_exports: []const lir.Program.StaticDataExport = &.{},
     static_data_export_rows: std.AutoHashMap(u32, u32),
+    /// The export row defining each readonly-object symbol, by name.
+    static_data_symbol_rows: std.StringHashMapUnmanaged(u32) = .empty,
     /// Self-contained objects own their entire frozen graph instead of
     /// referring to a separately linked readonly-data object.
     embed_static_data: bool = false,
-    /// External declarations of readonly-object symbols, by name, so a
-    /// symbol referenced from several constants is declared once.
+    /// Declarations of readonly-object symbols, by name, so a symbol
+    /// referenced from several constants is declared once.
     static_data_symbols: std.StringHashMap(LlvmBuilder.Constant),
+    /// Symbols declared `available_externally` whose initializers are not
+    /// yet set. Setting one declares the symbols its relocations name, so
+    /// they are drained in a loop rather than by recursion, which a long
+    /// chain of frozen nodes would turn into unbounded stack depth.
+    static_data_pending_initializers: std.ArrayList(PendingStaticDataInitializer) = .empty,
+    static_data_draining: bool = false,
     /// Distinguishes callable exports from independent modules in one JIT library.
     static_symbol_prefix: []const u8 = "",
     runtime_error_func: ?LlvmBuilder.Function.Index = null,
@@ -680,6 +689,11 @@ pub const MonoLlvmCodeGen = struct {
         found_offset: u32,
     };
 
+    const PendingStaticDataInitializer = struct {
+        row: u32,
+        variable: LlvmBuilder.Variable.Index,
+    };
+
     const RcHelperEntry = struct {
         key: layout.RcHelperKey,
         atomicity: RcAtomicity,
@@ -802,8 +816,10 @@ pub const MonoLlvmCodeGen = struct {
         if (self.output_backings) |*pool| pool.deinit(self.allocator);
         self.static_data_globals.deinit();
         self.static_data_export_rows.deinit();
+        self.static_data_symbol_rows.deinit(self.allocator);
         self.clearStaticDataSymbols();
         self.static_data_symbols.deinit();
+        self.static_data_pending_initializers.deinit(self.allocator);
         self.rc_helpers.deinit();
         self.join_points.deinit();
         self.compiled_joins.deinit();
@@ -858,6 +874,7 @@ pub const MonoLlvmCodeGen = struct {
         var it = self.static_data_symbols.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.static_data_symbols.clearRetainingCapacity();
+        self.static_data_pending_initializers.clearRetainingCapacity();
     }
 
     fn clearStaticBytes(self: *MonoLlvmCodeGen) void {
@@ -10443,7 +10460,9 @@ pub const MonoLlvmCodeGen = struct {
     pub fn setStaticDataExports(self: *MonoLlvmCodeGen, exports: []const lir.Program.StaticDataExport) Allocator.Error!void {
         self.static_data_exports = exports;
         self.static_data_export_rows.clearRetainingCapacity();
+        self.static_data_symbol_rows.clearRetainingCapacity();
         for (exports, 0..) |data_export, row| {
+            try self.static_data_symbol_rows.put(self.allocator, data_export.symbol_name, @intCast(row));
             const value_id = data_export.value_id orelse continue;
             try self.static_data_export_rows.put(@backingInt(value_id), @intCast(row));
         }
@@ -10621,17 +10640,59 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Declares a readonly-object symbol once and returns its address.
+    ///
+    /// A symbol whose export image starts at the symbol and is a link-time
+    /// constant is declared `available_externally` with that image as its
+    /// initializer: LLVM folds loads through it, as it does through an
+    /// embedded slot, so the items of a constant list reach the optimizer as
+    /// immediates, while the readonly object still holds the only emitted
+    /// definition. An image that starts before its symbol stays opaque: an
+    /// LLVM global begins at its symbol, so a read below it, such as of the
+    /// allocation's refcount word, would fall outside the definition.
     fn staticDataSymbol(self: *MonoLlvmCodeGen, symbol_name: []const u8) Error!LlvmBuilder.Constant {
         if (self.static_data_symbols.get(symbol_name)) |existing| return existing;
         if (self.embed_static_data) llvmInvariantFmt("every frozen data edge must name a declared node", .{});
         const builder = self.builder orelse return error.CompilationFailed;
-        const key = self.allocator.dupe(u8, symbol_name) catch return error.OutOfMemory;
-        errdefer self.allocator.free(key);
-        const variable = builder.addVariable(builder.strtabString(symbol_name) catch return error.OutOfMemory, .i8, .default) catch return error.OutOfMemory;
-        variable.ptrConst(builder).global.setLinkage(.external, builder);
+        const name = builder.strtabString(symbol_name) catch return error.OutOfMemory;
+        const visible: ?struct { row: u32, ty: LlvmBuilder.Type } = visible: {
+            const row = self.static_data_symbol_rows.get(symbol_name) orelse break :visible null;
+            const data_export = self.static_data_exports[row];
+            if (data_export.symbol_offset != 0) break :visible null;
+            const image = (try self.frozenExportImage(data_export, false)) orelse break :visible null;
+            break :visible .{ .row = row, .ty = image.ty };
+        };
+        const variable = builder.addVariable(name, if (visible) |v| v.ty else .i8, .default) catch return error.OutOfMemory;
+        if (visible) |v| {
+            variable.ptrConst(builder).global.setLinkage(.available_externally, builder);
+            variable.setMutability(.constant, builder);
+            variable.setAlignment(LlvmBuilder.Alignment.fromByteUnits(self.static_data_exports[v.row].alignment), builder);
+        } else {
+            variable.ptrConst(builder).global.setLinkage(.external, builder);
+        }
         const address = variable.toConst(builder);
-        try self.static_data_symbols.put(key, address);
+        {
+            const key = self.allocator.dupe(u8, symbol_name) catch return error.OutOfMemory;
+            errdefer self.allocator.free(key);
+            try self.static_data_symbols.put(key, address);
+        }
+        if (visible) |v| {
+            try self.static_data_pending_initializers.append(self.allocator, .{ .row = v.row, .variable = variable });
+            if (!self.static_data_draining) try self.drainStaticDataInitializers();
+        }
         return address;
+    }
+
+    /// Sets the initializer of every pending `available_externally` symbol,
+    /// including those the initializers themselves declare.
+    fn drainStaticDataInitializers(self: *MonoLlvmCodeGen) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        self.static_data_draining = true;
+        defer self.static_data_draining = false;
+        while (self.static_data_pending_initializers.pop()) |pending| {
+            const initializer = (try self.frozenExportConstant(self.static_data_exports[pending.row])) orelse
+                llvmInvariantFmt("a visible readonly-object symbol must have a constant image", .{});
+            pending.variable.setInitializer(initializer, builder) catch return error.OutOfMemory;
+        }
     }
 
     fn emitBytesLiteral(self: *MonoLlvmCodeGen, out: LlvmBuilder.Value, literal: lir.LIR.ListLiteral) Error!void {
@@ -15610,10 +15671,11 @@ pub const MonoLlvmCodeGen = struct {
 
         switch (self.target.os.tag) {
             .linux, .freebsd, .netbsd => {},
-            // Without a system call ABI to inline, the line goes through the
-            // `roc_default_echo_line` the default platform's runtime exports.
-            .macos, .windows => return false,
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
+            // Without a system call ABI to inline (OpenBSD only lets libc make
+            // system calls), the line goes through the `roc_default_echo_line`
+            // the default platform's runtime exports.
+            .macos, .windows, .openbsd => return false,
+            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
         if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
             return error.CompilationFailed;
@@ -15654,8 +15716,8 @@ pub const MonoLlvmCodeGen = struct {
         switch (self.target.os.tag) {
             .linux => try self.emitLinuxWriteStdout(ptr, len),
             .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
+            .macos, .windows, .openbsd => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
+            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
     }
 
@@ -15671,19 +15733,26 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Write to stdout with the x86-64 `syscall` instruction; `write_syscall`
     /// is the target OS's `write` syscall number.
+    ///
+    /// The constraints cover what any of the kernels changes across the
+    /// instruction. Linux changes only `%rcx` and `%r11`. FreeBSD also zeroes
+    /// `%r8`-`%r10`, NetBSD returns a second value in `%rdx`, and both set
+    /// the carry flag on failure. `%rdx` also carries the length, so it is an
+    /// output as well as an input.
     fn emitX86_64WriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value, write_syscall: u64) Error!void {
         if (self.target.cpu.arch != .x86_64) return error.CompilationFailed;
 
         const builder, const wip = try self.builderAndWip();
         const usize_ty = self.ptrSizedIntType();
-        const fn_ty = builder.fnType(.i64, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
+        const ret_ty = builder.structType(.normal, &.{ .i64, .i64 }) catch return error.OutOfMemory;
+        const fn_ty = builder.fnType(ret_ty, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
 
         _ = wip.callAsm(
             .none,
             fn_ty,
             .{ .sideeffect = true },
             builder.string("syscall") catch return error.OutOfMemory,
-            builder.string("={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}") catch return error.OutOfMemory,
+            builder.string("={rax},={rdx},{rax},{rdi},{rsi},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{dirflag},~{fpsr},~{flags},~{memory}") catch return error.OutOfMemory,
             &.{
                 builder.intValue(.i64, write_syscall) catch return error.OutOfMemory,
                 builder.intValue(.i64, 1) catch return error.OutOfMemory,
@@ -16534,6 +16603,59 @@ test "static-data slots with constant images are internal constants and function
     const callable = builder.variables.items[builder.variables.items.len - 1];
     try std.testing.expectEqual(.external, callable.global.ptrConst(&builder).linkage);
     try std.testing.expect(callable.init == .no_init);
+}
+
+test "issue 12858: readonly-object nodes a slot reaches are visible to LLVM when their images start at their symbols" {
+    const allocator = std.testing.allocator;
+    var store = lir.LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u64);
+    defer layouts.deinit();
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux });
+    var codegen = MonoLlvmCodeGen.initForLinkedObject(allocator, &store, target);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    // A list slot pointing past the refcount word of its items, which form a
+    // cycle with another node; a node named inside its allocation; and a
+    // node holding a function pointer.
+    const slot_edges = [_]lir.Program.StaticDataRelocation{
+        .{ .offset = 0, .target_symbol_name = "roc__items", .addend = 8 },
+        .{ .offset = 8, .target_symbol_name = "roc__inner", .addend = 0 },
+        .{ .offset = 16, .target_symbol_name = "roc__callable", .addend = 0 },
+    };
+    const items_edges = [_]lir.Program.StaticDataRelocation{.{ .offset = 16, .target_symbol_name = "roc__cycle", .addend = 0 }};
+    const cycle_edges = [_]lir.Program.StaticDataRelocation{.{ .offset = 0, .target_symbol_name = "roc__items", .addend = 8 }};
+    const callable_edges = [_]lir.Program.StaticDataRelocation{.{ .offset = 0, .target_symbol_name = "roc__p1", .kind = .function_pointer }};
+    var exports = [_]lir.Program.StaticDataExport{
+        .{ .symbol_name = "roc__slot", .bytes = &(@as([24]u8, @splat(0))), .alignment = 8, .relocations = &slot_edges },
+        .{ .symbol_name = "roc__items", .bytes = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .alignment = 8, .relocations = &items_edges },
+        .{ .symbol_name = "roc__cycle", .bytes = &(@as([8]u8, @splat(0))), .alignment = 8, .relocations = &cycle_edges },
+        .{ .symbol_name = "roc__inner", .bytes = &(@as([16]u8, @splat(7))), .symbol_offset = 8, .alignment = 8 },
+        .{ .symbol_name = "roc__callable", .bytes = &(@as([8]u8, @splat(0))), .alignment = 8, .relocations = &callable_edges },
+    };
+    // The slot is this program's only static value, and static values are
+    // exported densely in root order, so its id is its export position.
+    const slot_index: u32 = 0;
+    exports[slot_index].value_id = @fromBackingInt(slot_index);
+    try codegen.setStaticDataExports(&exports);
+    var builder = try codegen.createBuilder("static_data_nodes");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+
+    _ = try codegen.staticDataGlobal(exports[slot_index].value_id.?, 24);
+    var printed = std.Io.Writer.Allocating.init(allocator);
+    defer printed.deinit();
+    try builder.print(&printed.writer);
+    const ir = printed.written();
+    try std.testing.expect(std.mem.find(u8, ir, "@roc__items = available_externally constant ") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "@roc__cycle = available_externally constant ") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "\\00\\01\\02\\03") != null);
+    // A read below `roc__inner` would fall outside an LLVM global starting
+    // at it, and a function pointer is not a link-time constant here.
+    try std.testing.expect(std.mem.find(u8, ir, "@roc__inner = external global i8") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "@roc__callable = external global i8") != null);
+    try std.testing.expectEqual(@as(usize, 0), codegen.static_data_pending_initializers.items.len);
 }
 
 fn rcHelperIsNoinline(codegen: *MonoLlvmCodeGen, builder: *const LlvmBuilder, helper_key: layout.RcHelperKey) MonoLlvmCodeGen.Error!bool {

@@ -185,6 +185,13 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
             .link_libc = false,
         }),
     });
+    // The C memory routines' implementations, built without builtin
+    // recognition so their loops are never turned back into calls to
+    // themselves.
+    const fast_mem = b.createModule(.{
+        .root_source_file = b.path("src/fast_mem.zig"),
+        .no_builtin = true,
+    });
     const Member = struct { name: []const u8, source: std.Build.LazyPath };
     for ([_]Member{
         .{ .name = "dll_startup", .source = b.path("src/default_platform/msvc_runtime/dll_startup.zig") },
@@ -204,6 +211,7 @@ fn msvcRuntimeLib(b: *std.Build, target_name: []const u8) std.Build.LazyPath {
                 .strip = true,
                 .stack_check = false,
                 .link_libc = false,
+                .imports = &.{.{ .name = "fast_mem", .module = fast_mem }},
             }),
         });
         lib.root_module.addObject(obj);
@@ -1448,6 +1456,57 @@ fn muslStaticPieStartup(b: *std.Build, target: ResolvedTarget) std.Build.LazyPat
         "libc/musl/src/include",
     }) |path| obj.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, path));
     return obj.getEmittedBin();
+}
+
+/// The `crt0.o` an OpenBSD default-platform executable starts from: `_start`,
+/// which hands the process to libc's `_csu_finish` and then `main`, and the
+/// `.note.openbsd.ident` the kernel requires. Built from the OpenBSD sources
+/// the pinned Zig toolchain ships, as Zig builds its own OpenBSD `Scrt0.o`.
+fn openBsdStartup(b: *std.Build, target: ResolvedTarget, target_name: []const u8) std.Build.LazyPath {
+    // Roc's OpenBSD targets are all x86_64, whose csu directory is `amd64`.
+    if (target.result.cpu.arch != .x86_64) @panic("OpenBSD default-platform startup is only built for x86_64");
+    const obj = b.addObject(.{
+        .name = b.fmt("openbsd_crt0_{s}", .{target_name}),
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = .small,
+            .strip = true,
+            .pic = true,
+            // For the OpenBSD libc headers the sources include.
+            .link_libc = true,
+            .stack_protector = false,
+        }),
+    });
+    for ([_][]const u8{ "crt0.c", "crtbegin.c" }) |file| {
+        obj.root_module.addCSourceFile(.{
+            .file = std.Build.LazyPath.zig_lib.path(b, b.pathJoin(&.{ "libc/openbsd/lib/csu", file })),
+            .flags = &.{"-w"},
+        });
+    }
+    for ([_][]const u8{
+        "libc/openbsd/lib/csu",
+        "libc/openbsd/lib/csu/amd64",
+    }) |path| obj.root_module.addIncludePath(std.Build.LazyPath.zig_lib.path(b, path));
+    return obj.getEmittedBin();
+}
+
+/// The stub `libc.so` an OpenBSD default-platform executable links against
+/// in place of a sysroot (see src/default_platform/openbsd_libc_stub.zig).
+fn openBsdLibcStub(b: *std.Build, target: ResolvedTarget) std.Build.LazyPath {
+    const lib = b.addLibrary(.{
+        // Unversioned, so the soname, and the executable's DT_NEEDED, is `libc.so`.
+        .name = "c",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/default_platform/openbsd_libc_stub.zig"),
+            .target = target,
+            .optimize = .small,
+            .strip = true,
+            .pic = true,
+            .single_threaded = true,
+        }),
+    });
+    return lib.getEmittedBin();
 }
 
 /// Builds a test platform host library and sets up a step to copy it to the target-specific directory.
@@ -4548,6 +4607,54 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    // The C-runtime default platform object (macOS and Windows) built for the
+    // host with the shipped object's settings, linked into a test that counts
+    // the instructions `roc_realloc` executes by single-stepping it with
+    // ptrace. Only a Linux host can run that count, so elsewhere the test is
+    // built without the object and skips.
+    {
+        const realloc_test = b.addTest(.{
+            .name = "default_platform_realloc_test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/default-platform-realloc/realloc_copy_test.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        configureBackend(realloc_test, target);
+        if (target.result.os.tag == .linux) {
+            const realloc_runtime_obj = b.addObject(.{
+                .name = "roc_default_c_runtime_realloc_test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/default_platform/c_runtime.zig"),
+                    .target = target,
+                    .optimize = .fast,
+                    .strip = program_object_strip,
+                    .omit_frame_pointer = false,
+                    .pic = true,
+                    .single_threaded = true,
+                }),
+            });
+            realloc_runtime_obj.root_module.addImport("roc_str_view", roc_modules.roc_str_view);
+            realloc_runtime_obj.root_module.addImport("roc_args", roc_modules.roc_args);
+            realloc_runtime_obj.root_module.addImport("memory_fault", roc_modules.memory_fault);
+            realloc_runtime_obj.root_module.addImport("shim_symbols", roc_modules.shim_symbols);
+            const realloc_runtime_options = b.addOptions();
+            realloc_runtime_options.addOption(bool, "include_process_entrypoint", false);
+            realloc_runtime_obj.root_module.addOptions("default_platform_options", realloc_runtime_options);
+            realloc_runtime_obj.root_module.stack_check = false;
+            realloc_runtime_obj.root_module.link_libc = false;
+            realloc_runtime_obj.bundle_compiler_rt = false;
+            configureBackend(realloc_runtime_obj, target);
+            realloc_test.root_module.addObject(realloc_runtime_obj);
+        }
+        test_suites.register(.{
+            .step_suffix = "default-platform-realloc",
+            .description = "Count the instructions the C-runtime default platform's roc_realloc executes per copied byte",
+            .compile = realloc_test,
+        });
+    }
+
     if (main_exe_result.machine_code_shim_archive_check) |machine_code_shim_archive_check| {
         run_check_machine_code_shim_archive_step.dependOn(machine_code_shim_archive_check);
     }
@@ -7036,13 +7143,13 @@ fn addMainExe(
                 cross_boxy_runtime_obj.getEmittedBin(),
                 b.pathJoin(&.{ "targets", cross_target.name, boxy_runtime_ext }),
             );
-            // A fast dev link of a 64-bit x86 or ARM executable (Linux, a
-            // BSD, macOS or Windows) places the builtins and the Boxy
-            // runtime as one unit image, converted here once
-            // (src/build/support_image.zig).
+            // A fast dev link of a 64-bit x86 or ARM executable (Linux,
+            // FreeBSD, NetBSD, macOS or Windows; `fastDevLinkFormat` in
+            // src/cli/main.zig) places the builtins and the Boxy runtime as
+            // one unit image, converted here once (src/build/support_image.zig).
             const os = cross_target.query.os_tag.?;
             const fast_dev_link_target = (cross_target.query.cpu_arch == .x86_64 or cross_target.query.cpu_arch == .aarch64) and
-                (os == .linux or os == .macos or os == .windows or os == .freebsd or os == .openbsd or os == .netbsd);
+                (os == .linux or os == .macos or os == .windows or os == .freebsd or os == .netbsd);
             if (fast_dev_link_target) {
                 const convert = b.addRunArtifact(support_image_tool);
                 const image = convert.addOutputFileArg("roc_support.rbxu");
@@ -7131,17 +7238,18 @@ fn addMainExe(
             // The synthetic default platform is freestanding on Linux, FreeBSD
             // and NetBSD: it links no libc and has no external platform host,
             // so nothing else in its links is certain to provide compiler-rt
-            // or the C math and memory routines code generation calls. Keep
-            // that carrier explicit and default-platform-owned instead of
-            // hiding it in the machine-code shim, which is also linked with
-            // user hosts. A shared-memory run and every standalone
-            // default-platform link consume it. Each routine gets its own
-            // section so a link keeps only the ones it references, and the
-            // object carries no debug info: a linker keeps an input's debug
-            // sections even when it discards all of that input's code, so
-            // they would be copied into every executable whether or not it
-            // calls anything here.
-            if (default_platform_os == .linux or default_platform_os == .freebsd or default_platform_os == .netbsd) {
+            // or the C math and memory routines code generation calls. On
+            // OpenBSD it links only the libc stub below, and the math
+            // routines live in libm. Keep that carrier explicit and
+            // default-platform-owned instead of hiding it in the machine-code
+            // shim, which is also linked with user hosts. A shared-memory run
+            // and every standalone default-platform link consume it. Each
+            // routine gets its own section so a link keeps only the ones it
+            // references, and the object carries no debug info: a linker
+            // keeps an input's debug sections even when it discards all of
+            // that input's code, so they would be copied into every
+            // executable whether or not it calls anything here.
+            if (default_platform_os == .linux or default_platform_os == .freebsd or default_platform_os == .netbsd or default_platform_os == .openbsd) {
                 const default_platform_compiler_rt_obj = b.addObject(.{
                     .name = b.fmt("roc_default_compiler_rt_{s}", .{cross_target.name}),
                     .root_module = b.createModule(.{
@@ -7165,6 +7273,24 @@ fn addMainExe(
                 );
                 embedded_digests.addArg(b.fmt("default_compiler_rt_{s}", .{cross_target.name}));
                 embedded_digests.addFileArg(default_platform_compiler_rt_obj.getEmittedBin());
+            }
+
+            // OpenBSD only lets libc make system calls, so its default
+            // platform runs on the system libc: roc links its own startup
+            // object and a stub libc.so, and the executable binds to the
+            // installed libc when it loads. Nothing comes from the machine
+            // `roc` runs on.
+            if (default_platform_os == .openbsd) {
+                const crt0 = openBsdStartup(b, cross_resolved_target, cross_target.name);
+                const libc_stub = openBsdLibcStub(b, cross_resolved_target);
+                for ([_]struct { name: []const u8, file: []const u8, path: std.Build.LazyPath }{
+                    .{ .name = "default_crt0", .file = "crt0.o", .path = crt0 },
+                    .{ .name = "default_libc", .file = "libc.so", .path = libc_stub },
+                }) |input| {
+                    _ = embedded_assets.addCopyFile(input.path, b.pathJoin(&.{ "targets", cross_target.name, input.file }));
+                    embedded_digests.addArg(b.fmt("{s}_{s}", .{ input.name, cross_target.name }));
+                    embedded_digests.addFileArg(input.path);
+                }
             }
 
             const default_platform_executable_obj = b.addObject(.{

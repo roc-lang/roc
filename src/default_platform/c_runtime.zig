@@ -400,10 +400,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_user: [*]u8 = @ptrCast(new_ptr);
 
     const copy_len = @min(old_header.len, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) {
-        new_user[i] = old_user[i];
-    }
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }

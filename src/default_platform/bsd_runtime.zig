@@ -18,10 +18,6 @@ const runtime_shared = @import("runtime_shared.zig");
 const SourceFrame = runtime_shared.SourceFrame;
 const normalizedAlignment = runtime_shared.normalizedAlignment;
 const alignForward = runtime_shared.alignForward;
-const defaultTrunc = runtime_shared.defaultTrunc;
-const defaultMemcpy = runtime_shared.defaultMemcpy;
-const defaultMemmove = runtime_shared.defaultMemmove;
-const defaultMemset = runtime_shared.defaultMemset;
 
 pub const panic = std.debug.no_panic;
 
@@ -55,11 +51,6 @@ const roc_default_start_main: *const fn (RocList) callconv(.c) i32 =
     @extern(*const fn (RocList) callconv(.c) i32, .{ .name = shim_symbols.roc_default_start_main });
 
 comptime {
-    @export(&defaultMemcpy, .{ .name = "memcpy", .linkage = .weak });
-    @export(&defaultMemmove, .{ .name = "memmove", .linkage = .weak });
-    @export(&defaultMemset, .{ .name = "memset", .linkage = .weak });
-    @export(&defaultTrunc, .{ .name = "trunc", .linkage = .weak });
-
     @export(&runtimeInit, .{ .name = shim_symbols.roc_default_runtime_init });
     @export(&rocDbg, .{ .name = shim_symbols.roc_dbg });
     @export(&rocExpectFailed, .{ .name = shim_symbols.roc_expect_failed });
@@ -130,14 +121,23 @@ fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     rawExit(@intCast(status));
 }
 
+/// The register holding the address of the kernel's initial process stack
+/// (argc, then the argv, envp and auxiliary vectors) at process entry.
+/// FreeBSD passes that address in %rdi and sets %rsp to
+/// `((stack - 8) & ~0xF) + 8`, which is 8 bytes below argc whenever the
+/// stack address is a multiple of 16. NetBSD passes it in %rsp.
+const initial_stack_register = switch (bsd_os) {
+    .freebsd => "rdi",
+    .netbsd => "rsp",
+};
+
 fn bsdStartX86_64() callconv(.naked) noreturn {
-    asm volatile (
-        \\movq %%rsp, %%rbx
-        \\andq $-16, %%rsp
-        \\movq (%%rbx), %%rdi
-        \\leaq 8(%%rbx), %%rsi
-        \\call roc_default_bsd_start_main
-        \\ud2
+    asm volatile ("movq %%" ++ initial_stack_register ++ ", %%rbx\n" ++
+            \\andq $-16, %%rsp
+            \\movq (%%rbx), %%rdi
+            \\leaq 8(%%rbx), %%rsi
+            \\call roc_default_bsd_start_main
+            \\ud2
     );
 }
 
@@ -238,8 +238,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const new_ptr = rocAlloc(new_length, alignment);
     const new_user: [*]u8 = @ptrCast(new_ptr);
     const copy_len = @min(old_raw_len - prefix, new_length);
-    var i: usize = 0;
-    while (i < copy_len) : (i += 1) new_user[i] = old_user[i];
+    @memcpy(new_user[0..copy_len], old_user[0..copy_len]);
     rocDealloc(ptr, alignment);
     return new_ptr;
 }
@@ -313,6 +312,10 @@ fn heapFree(raw: [*]u8, raw_len: usize) void {
     slot_free_lists[class] = raw;
 }
 
+// Besides `%rax`, an x86-64 `syscall` changes `%rcx` and `%r11`, and on
+// FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
+// `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
+// always clobbers.
 fn rawSyscall1(number: usize, arg1: usize) usize {
     return asm volatile (
         \\syscall
@@ -322,21 +325,24 @@ fn rawSyscall1(number: usize, arg1: usize) usize {
         : [ret] "={rax}" (-> usize),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
 }
 
 fn rawSyscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
-    return asm volatile (
+    var rdx: usize = undefined;
+    const ret = asm volatile (
         \\syscall
         \\jnc 1f
         \\negq %%rax
         \\1:
         : [ret] "={rax}" (-> usize),
+          [rdx] "={rdx}" (rdx),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
+    return ret;
 }
 
 fn rawExit(code: usize) noreturn {

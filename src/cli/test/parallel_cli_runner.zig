@@ -649,7 +649,8 @@ const CustomCase = enum {
     default_platform_float_libcalls_x64v1musl,
     default_platform_float_libcalls_x64freebsd,
     default_platform_float_libcalls_x64netbsd,
-    default_platform_build_x64openbsd_rejected,
+    default_platform_build_x64openbsd,
+    default_platform_float_libcalls_x64openbsd,
     default_platform_build_wasm32,
     default_platform_wasm32_archive_reproducible,
     native_build_thread_count_reproducible,
@@ -1513,6 +1514,8 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "loop append capacity replacement (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter" }, .roc_file = "test/echo/loop_append_capacity_replacement.roc", .app_args = &.{"abc"}, .stdout_exact = "[[42], [42], [42]]" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: issue 11453 method encodes a record reached through three record aliases (dev, object cache on)", .backend = .dev, .body = .{ .custom = .issue_11453_nested_alias_json_encode } },
     .{ .id = 0, .suite = .echo, .name = "issue 13246: stored encoder preserves both nested record roles", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/issue_13246_stored_json_encoder.roc", .stdout_exact = "{\"first\":{\"label\":\"a\",\"value\":\"b\"},\"remaining\":[{\"label\":\"c\",\"value\":\"d\"}]}" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13429: derived equality and hashing of a structural value holding a recursive nominal (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/issue_13429_derived_eq_recursive_nominal.roc", .stdout_exact = "(False, True, True) (False, True, True) 2" } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13429: derived equality and hashing of a structural value holding a recursive nominal (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/issue_13429_derived_eq_recursive_nominal.roc", .stdout_exact = "(False, True, True) (False, True, True) 2" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: local generic nominal method annotation instantiates its declaration (issue 12020, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/issue_12020_local_generic_nominal_method.roc", .stdout_exact = "label: 42text: hipair: b" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: local generic nominal method annotation instantiates its declaration (issue 12020, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_12020_local_generic_nominal_method.roc", .stdout_exact = "label: 42text: hipair: b" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: local generic nominal method annotation instantiates its declaration (issue 12020, boxy dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/issue_12020_local_generic_nominal_method.roc", .stdout_exact = "label: 42text: hipair: b" } } },
@@ -1693,6 +1696,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: a stored nominal over Box (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_nominal_box_field.roc", .stdout_exact = "[0, 1]" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a stored nominal over Box (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_nominal_box_field.roc", .stdout_exact = "[0, 1]" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a stored nominal over Box (size, --specialize=no)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_nominal_box_field.roc", .stdout_exact = "[0, 1]" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive union's nominal record payload read and rebuilt generically (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_recursive_nominal_record_payload.roc", .app_args = &.{"x"}, .stdout_exact = "((.<label stored on the heap>.)root.) [\"first label stored on the heap\", \"second\", \"third label stored on the heap\"] (.root(.<label stored on the heap>.)) [\"third label stored on the heap\", \"second\", \"first label stored on the heap\"] [2, 1]" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive union's nominal record payload read and rebuilt generically (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_recursive_nominal_record_payload.roc", .app_args = &.{"x"}, .stdout_exact = "((.<label stored on the heap>.)root.) [\"first label stored on the heap\", \"second\", \"third label stored on the heap\"] (.root(.<label stored on the heap>.)) [\"third label stored on the heap\", \"second\", \"first label stored on the heap\"] [2, 1]" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive union's nominal record payload read and rebuilt generically (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_recursive_nominal_record_payload.roc", .app_args = &.{"x"}, .stdout_exact = "((.<label stored on the heap>.)root.) [\"first label stored on the heap\", \"second\", \"third label stored on the heap\"] (.root(.<label stored on the heap>.)) [\"third label stored on the heap\", \"second\", \"first label stored on the heap\"] [2, 1]" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive union's nominal record payload read and rebuilt generically (size, --specialize=no)", .backend = .size, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_recursive_nominal_record_payload.roc", .app_args = &.{"x"}, .stdout_exact = "((.<label stored on the heap>.)root.) [\"first label stored on the heap\", \"second\", \"third label stored on the heap\"] (.root(.<label stored on the heap>.)) [\"third label stored on the heap\", \"second\", \"first label stored on the heap\"] [2, 1]" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a recursive union's nominal record payload read and rebuilt generically (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/boxy_recursive_nominal_record_payload.roc", .app_args = &.{"x"}, .stdout_exact = "((.<label stored on the heap>.)root.) [\"first label stored on the heap\", \"second\", \"third label stored on the heap\"] (.root(.<label stored on the heap>.)) [\"third label stored on the heap\", \"second\", \"first label stored on the heap\"] [2, 1]" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a parameter typed as a bare row (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_bare_row_parameter.roc", .stdout_exact = "1" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: dbg prints a function's uncommitted record and tag union as each use has them (interpreter, --specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=yes", "--no-cache" }, .roc_file = "test/echo/printing_follows_use_dbg.roc", .exit = .success, .stdout_exact = "redgreen(shown 1, 2.0)", .stderr_exact = printing_follows_use_dbg_stderr } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: dbg prints a function's uncommitted record and tag union as each use has them (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/printing_follows_use_dbg.roc", .exit = .success, .stdout_exact = "redgreen(shown 1, 2.0)", .stderr_exact = printing_follows_use_dbg_stderr } } },
@@ -3045,6 +3053,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an LLVM wasm32 build (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=size", "--specialize=no", "--no-cache", "--output=mutual_tail_calls_size.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an LLVM wasm32 build (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--specialize=no", "--no-cache", "--output=mutual_tail_calls_size.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a NetBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64netbsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64netbsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an OpenBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64openbsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64openbsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a FreeBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64freebsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64freebsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a x86-64 macOS build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64mac", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64mac" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12029: tail calls between functions build for wasm32 (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--no-cache", "--output=mutual_tail_calls_speed.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
@@ -4313,7 +4322,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64v1musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64v1musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64freebsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 10598: roc build default platform x64openbsd explains unsupported cross-link", .body = .{ .custom = .default_platform_build_x64openbsd_rejected } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive succeeds", .body = .{ .custom = .default_platform_build_wasm32 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive output is reproducible", .body = .{ .custom = .default_platform_wasm32_archive_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
@@ -6327,6 +6337,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12022: dispatch on a transparent alias of a where-constrained variable (boxy, interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=interpreter", "--no-cache" }, .roc_file = "test/cli/Issue12022AliasReceiverDispatch.roc", .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12022: dispatch on a transparent alias of a where-constrained variable (boxy, dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/Issue12022AliasReceiverDispatch.roc", .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12255: parsed record fields holding nested tag unions whose payloads need format calls", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/Issue12255NestedTagUnionInParsedRecordField.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (3) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13431: parsing a builtin Try with a tuple payload", .body = .{ .command = .{ .args = &.{ "test", "--no-cache" }, .roc_file = "test/cli/Issue13431ParsedTryWithTuplePayload.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13431: parsing a builtin Try with a tuple payload (specialized)", .body = .{ .command = .{ .args = &.{ "test", "--specialize=yes", "--no-cache" }, .roc_file = "test/cli/Issue13431ParsedTryWithTuplePayload.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (8) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "postcheck invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12608: roc check reports the missing name a `?` unwraps beside a literal passed to a custom from_numeral type", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/issue_12608_try_after_custom_numeral/Level.roc", .exit = .{ .code = 1 }, .occurrences = &.{.{ .stream = .stderr, .text = "name not in scope", .count = 1 }}, .contains = &.{.{ .stream = .stderr, .text = "missing" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12608: roc check reports a rejected `?` operand and a rejected explicit `return` beside literals passed to a custom from_numeral type", .body = .{ .command = .{ .args = &.{ "check", "--no-cache", "--no-color" }, .roc_file = "test/cli/issue_12608_try_after_custom_numeral/LevelReturn.roc", .exit = .{ .code = 1 }, .occurrences = &.{ .{ .stream = .stderr, .text = "type mismatch", .count = 1 }, .{ .stream = .stderr, .text = "name not in scope", .count = 1 } }, .not_contains = &.{ .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build keep temp", .backend = .size, .body = .{ .command = .{ .args = &.{ "build", "--opt=size", "--keep-temp" }, .roc_file = "test/fx/hello_world.roc", .exit = .success, .contains = &.{.{ .stream = .stderr, .text = "Kept temporary directory" }}, .not_contains = &.{} } } },
@@ -7467,7 +7479,8 @@ fn runCustomCase(
         .default_platform_float_libcalls_x64v1musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64v1musl),
         .default_platform_float_libcalls_x64freebsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_float_libcalls_x64netbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
-        .default_platform_build_x64openbsd_rejected => customDefaultPlatformOpenBsdRejected(io, allocator, &env, &timer, timeout_ms),
+        .default_platform_build_x64openbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
+        .default_platform_float_libcalls_x64openbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_build_wasm32 => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .wasm32),
         .default_platform_wasm32_archive_reproducible => customDefaultPlatformWasm32ArchiveReproducible(io, allocator, &env, &timer, timeout_ms),
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
@@ -11235,9 +11248,10 @@ fn customDefaultPlatformBuild(
 const default_platform_float_libcalls_app = "test/echo/runtime_float_libcalls.roc";
 const default_platform_float_libcalls_stdout = "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)";
 
-/// A freestanding default platform links no libc, so every routine the
-/// compiled program calls for a float operation its target has no instruction
-/// for has to be defined inside the link. Builds the float program for
+/// A freestanding default platform links no libc, and OpenBSD's links only
+/// roc's libc stub, so every routine the compiled program calls for a float
+/// operation its target has no instruction for has to be defined inside the
+/// link. Builds the float program for
 /// `target` with each backend that can cross-compile, which fails at link
 /// time when one is left undefined, and runs the result where the host can.
 fn customDefaultPlatformFloatLibcallsBuild(
@@ -11289,31 +11303,6 @@ fn customDefaultPlatformFloatLibcallsBuild(
     }
 
     return null;
-}
-
-fn customDefaultPlatformOpenBsdRejected(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "default_platform_build_x64openbsd.roc" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate default platform app path: {}", .{err});
-
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to write default platform app: {}", .{err});
-
-    return runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
-        .args = &.{ "build", "--opt=speed", "--no-cache", "--target=x64openbsd" },
-        .roc_file = app_path,
-        .exit = .failure,
-        .contains = &.{
-            .{ .stream = .stderr, .text = "unsupported default platform target" },
-            .{ .stream = .stderr, .text = "OpenBSD requires its system C runtime" },
-        },
-        .not_contains = &.{.{ .stream = .stderr, .text = "unreported error" }},
-    });
 }
 
 fn customDefaultPlatformWasm32ArchiveReproducible(
