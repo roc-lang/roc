@@ -22128,12 +22128,16 @@ frames' variables. The active frame already applies the scope's relations,
 and what they imply about enclosing variables is the same at every
 instantiation.
 
-A single-request component takes a parametric
-summary from its expansion before relating back to the request, so the summary
-keeps its holes open. Members of a larger component relate back to each other's
-requests before their summaries are taken, so a parametric member stores no
-reusable summary, and neither does a member whose request holds another
-member's hole cell, which that member's request settles. The pins are the monotype capture test
+A component is complete when its root expansion finishes, before the root
+relates back to its request: every other member has related back only to a
+request made inside the component. The root therefore takes a parametric
+summary from the component before relating back, so the summary keeps its
+holes open, and every later request for the same interface replays it instead
+of expanding the whole component again. The other members' summaries are taken
+after they relate back to requests made inside the component, so a parametric
+member other than the root stores no reusable summary, and neither does a
+member whose request holds another member's hole cell, which that member's
+request settles. The pins are the monotype capture test
 "interface constraints capture representation-neutral holes as variables", the
 compile test "interface summaries share one expansion across parametric
 instantiations", and test/echo/parametric_interface_summaries.roc (a template
