@@ -8257,11 +8257,6 @@ const Cloner = struct {
         // The failed clone is discarded and the attempt repeats. Each retry
         // erases at least one constructor leaf, so attempts are bounded by the
         // leaf count.
-        //
-        // Shape splitting is proved only by the local `continue` edges below.
-        // A `return` exits the enclosing function outside that fixed point, so
-        // a loop containing one must retain its whole runtime slots.
-        if (task.has_constructor and contents.contains_return) task.has_constructor = false;
         return try self.nextLoopAttempt(frame, task);
     }
 

@@ -1,8 +1,8 @@
-//! A `for` loop over `Iter.custom(seed, len, advance)`, and an `Iter.fold`
-//! over one, carries only the seed and the loop's own state from one item to
-//! the next. `advance` and its captures are loop invariants, so a loop whose
-//! body leaves with `?`, or a fold with a `Try` accumulator, does not copy the
-//! iterator's captures into a new `Iter` on every item.
+//! A `for` loop over `Iter.custom(seed, len, advance)` carries the seed and
+//! `advance`'s captures as separate scalars from one item to the next, even
+//! when its body can leave the function with `?` or `return`, and so does an
+//! `Iter.fold` with a `Try` accumulator. No loop carries the iterator record,
+//! which would copy every capture into a new `Iter` on every item.
 //! https://github.com/roc-lang/roc/issues/13118
 
 const std = @import("std");
@@ -13,27 +13,45 @@ const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
 const app =
-    \\walk : List(I64), U64 -> Iter(I64)
+    \\walk : List(I64), U64 -> Iter(Try(I64, [Null]))
     \\walk = |values, start| {
     \\    end = start + 5
-    \\    Iter.custom(start, Ok(5), |j| if (j < end) Ok((values.get(j) ?? 0, j + 1)) else Err(NoMore))
+    \\    Iter.custom(start, Ok(5), |j| if (j < end) Ok((if (j % 3 == 0) Err(Null) else Ok(values.get(j) ?? 0), j + 1)) else Err(NoMore))
     \\}
     \\
     \\sum_try : List(I64), U64 -> Try(I64, [Overflow])
     \\sum_try = |values, start| {
     \\    var $sum = 0.I64
-    \\    for v in walk(values, start) {
-    \\        $sum = $sum.plus_try(v)?
+    \\    for item in walk(values, start) {
+    \\        match item {
+    \\            Ok(v) => {
+    \\                $sum = $sum.plus_try(v)?
+    \\            }
+    \\            Err(Null) => {}
+    \\        }
     \\    }
     \\    Ok($sum)
+    \\}
+    \\
+    \\first_negative : List(I64), U64 -> Try(I64, [NotFound])
+    \\first_negative = |values, start| {
+    \\    for item in walk(values, start) {
+    \\        match item {
+    \\            Ok(v) => if (v < 0) {
+    \\                return Ok(v)
+    \\            }
+    \\            Err(Null) => {}
+    \\        }
+    \\    }
+    \\    Err(NotFound)
     \\}
     \\
     \\sum_fold : List(I64), U64 -> Try(I64, [Overflow])
     \\sum_fold = |values, start| walk(values, start).fold(
     \\    Ok(0),
-    \\    |acc, v| match acc {
-    \\        Ok(s) => s.plus_try(v)
-    \\        Err(_) => acc
+    \\    |acc, item| match (acc, item) {
+    \\        (Ok(s), Ok(v)) => s.plus_try(v)
+    \\        _ => acc
     \\    },
     \\)
     \\
@@ -41,6 +59,7 @@ const app =
     \\main! = |args| {
     \\    values = [1, 2, 3, 4, 5, 6, 7]
     \\    echo!(Str.inspect(sum_try(values, args.len())))
+    \\    echo!(Str.inspect(first_negative(values, args.len())))
     \\    echo!(Str.inspect(sum_fold(values, args.len())))
     \\    Ok({})
     \\}
@@ -48,7 +67,7 @@ const app =
 ;
 
 var loops_found: usize = 0;
-var loop_params_with_captures: usize = 0;
+var loop_carried_records: usize = 0;
 
 /// Whether the statements reachable from `start` jump to `target`, which
 /// makes the join `target` a loop with a back edge from its own body.
@@ -69,11 +88,13 @@ fn bodyJumpsTo(store: *const lir.LirStore, start: lir.LIR.CFStmtId, target: lir.
 }
 
 /// Counts the loop-carried parameters, across every loop in the program,
-/// whose layout holds refcounted data. The only refcounted value in either
-/// loop is the `values` list that `advance` captures.
-fn countLoopCarriedCaptures(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {
+/// that are records or tag unions holding refcounted data. The only
+/// refcounted value in these loops is the `values` list `advance` captures,
+/// so such a parameter is the iterator (or a step result) holding it. The
+/// list itself may be carried as its own parameter.
+fn countLoopCarriedRecords(store: *const lir.LirStore, layouts: *const layout.Store) harness.LowerToLirHarnessError!void {
     loops_found = 0;
-    loop_params_with_captures = 0;
+    loop_carried_records = 0;
     const gpa = std.testing.allocator;
     for (store.getProcSpecs()) |proc| {
         const body = proc.body.get() orelse continue;
@@ -91,7 +112,11 @@ fn countLoopCarriedCaptures(store: *const lir.LirStore, layouts: *const layout.S
                 for (0..collections.GuardedList.borrowLen(params)) |index| {
                     const param = collections.GuardedList.at(params, index);
                     const param_layout = layouts.getLayout(store.localLayout(param));
-                    if (layouts.layoutContainsRefcounted(param_layout)) loop_params_with_captures += 1;
+                    const aggregate = switch (param_layout.tag) {
+                        .struct_, .tag_union, .closure => true,
+                        else => false,
+                    };
+                    if (aggregate and layouts.layoutContainsRefcounted(param_layout)) loop_carried_records += 1;
                 }
             }
             try lir.BodyClone.appendSuccessors(store, &pending, id, gpa);
@@ -99,8 +124,8 @@ fn countLoopCarriedCaptures(store: *const lir.LirStore, layouts: *const layout.S
     }
 }
 
-test "issue 13118: a for loop with `?` and a Try fold over Iter.custom carry only the seed, not advance's captures" {
-    try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = .wrappers }, countLoopCarriedCaptures);
-    try std.testing.expect(loops_found >= 2);
-    try std.testing.expectEqual(@as(usize, 0), loop_params_with_captures);
+test "issue 13118: loops over Iter.custom that leave with `?` or `return`, and a Try fold, carry no iterator record" {
+    try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = .wrappers }, countLoopCarriedRecords);
+    try std.testing.expect(loops_found >= 3);
+    try std.testing.expectEqual(@as(usize, 0), loop_carried_records);
 }
