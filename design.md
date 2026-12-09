@@ -26856,6 +26856,17 @@ moves. Parameters with any whole-value use remain unsplit, and the pass
 iterates so nested wrappers dissolve. A dynamic parameter is never a
 candidate: its fields have no static layout to split into.
 
+No rewrite moves a read across a write of what it reads: a join parameter is
+written again on every edge into its join, so a transparent alias of it is a
+snapshot, not a synonym. The alias's definition becomes snapshots of the
+replacement parameters its uses read, and those uses read the snapshots.
+Likewise, a deleted literal whose operand may be rewritten (a join parameter,
+or a local with more than one definition) keeps a snapshot of that operand
+where the literal stood, for the reads and writes that consume the literal's
+fields elsewhere. Without this, a self tail call that copies one parameter
+aside to swap it with another would read the parameter again after the swap
+overwrote it.
+
 Alias transparency is solved along explicit source dependencies. Every opaque
 alias contributes a whole-value use before propagation starts, each transparent
 alias can be demoted once, and equivalent alias roots share already resolved paths.
