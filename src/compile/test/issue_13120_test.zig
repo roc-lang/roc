@@ -1,0 +1,115 @@
+//! Repro for https://github.com/roc-lang/roc/issues/13120
+//!
+//! A `Dec` multiplication by a literal `m / 10^k` (here `1.08`, so `m = 108`
+//! and `k = 2`) is the 128-bit integer multiply `attos * m` followed by a
+//! division by the small constant `10^k`, and an `I128` or `U128` division or
+//! remainder by a constant is a reciprocal multiply. The LLVM backend multiplies the
+//! attos by `m` for the literal factor, and emits no generic 128-bit
+//! division (an `sdiv`/`udiv`/`srem`/`urem` on `i128`, which LLVM lowers to a
+//! `compiler_rt` call, or a call to Roc's 128-bit division builtins) for a
+//! division by a constant.
+const std = @import("std");
+const builtin = @import("builtin");
+const lir = @import("lir");
+const llvm_codegen = @import("llvm_codegen");
+const harness = @import("lower_to_lir_harness.zig");
+
+var printed_ir: std.ArrayList(u8) = .empty;
+
+fn capture(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
+        std.testing.allocator,
+        &lowered.lir_result.store,
+        builtin.target,
+    );
+    defer codegen.deinit();
+    codegen.layout_store = &lowered.lir_result.layouts;
+
+    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer ir.deinit();
+    codegen.printEntrypointModule("issue_13120", &.{}, &ir.writer) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TestUnexpectedResult,
+    };
+    printed_ir.clearRetainingCapacity();
+    try printed_ir.appendSlice(std.testing.allocator, ir.written());
+}
+
+/// The LLVM IR of an app whose `main!` adds `expr` (an `I128`, with `a` an
+/// `I128` attos value the compiler cannot see through) to a running sum.
+fn irFor(comptime expr: []const u8) harness.LowerToLirHarnessError![]const u8 {
+    const app =
+        \\main! = |args| {
+        \\    rows = U64.from_str(args.get(0) ?? "1000") ?? 1000
+        \\    var $sum = 0.I128
+        \\    for r in (0.U64).until(rows) {
+        \\        a = (100 + (r * 37) % 100000).to_i128() * 10_000_000_000_000_000
+        \\        $sum = $sum + (
+    ++ expr ++
+        \\)
+        \\    }
+        \\    echo!($sum.to_str())
+        \\    Ok({})
+        \\}
+    ;
+    try harness.runLoweredInspection(app, .{}, capture);
+    return printed_ir.items;
+}
+
+/// Whether some instruction of `ir` calls a function whose name contains `name`.
+fn callsFunction(ir: []const u8, name: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        const call = std.mem.find(u8, line, "call ") orelse continue;
+        if (std.mem.find(u8, line[call..], name) != null) return true;
+    }
+    return false;
+}
+
+/// The first generic 128-bit division or remainder instruction or call in `ir`.
+fn genericI128Division(ir: []const u8) ?[]const u8 {
+    const instructions = [_][]const u8{ " sdiv i128 ", " udiv i128 ", " srem i128 ", " urem i128 ", " sdiv exact i128 ", " udiv exact i128 " };
+    for (instructions) |instruction| {
+        if (std.mem.find(u8, ir, instruction) != null) return instruction;
+    }
+    for ([_][]const u8{ "div_trunc_i128", "div_trunc_u128", "rem_trunc_i128", "rem_trunc_u128", "mod_i128", "__divti3", "__udivti3", "__modti3", "__umodti3", "udivmod" }) |name| {
+        if (callsFunction(ir, name)) return name;
+    }
+    return null;
+}
+
+/// Whether some instruction of `ir` has the integer constant `value` as an
+/// `i64` or `i128` operand.
+fn hasIntegerOperand(ir: []const u8, value: []const u8) bool {
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "i64", "i128" }) |ty| {
+        const operand = std.fmt.bufPrint(&buf, "{s} {s}", .{ ty, value }) catch unreachable;
+        var rest = ir;
+        while (std.mem.find(u8, rest, operand)) |at| {
+            const after = at + operand.len;
+            if (after == rest.len or rest[after] == ',' or rest[after] == ')' or rest[after] == '\n') return true;
+            rest = rest[after..];
+        }
+    }
+    return false;
+}
+
+test "issue 13120: Dec multiplication by the literal 1.08 multiplies the attos by 108" {
+    defer printed_ir = .empty;
+    defer printed_ir.deinit(std.testing.allocator);
+    const ir = try irFor("(Dec.from_attos(a) * 1.08).to_attos()");
+    if (!hasIntegerOperand(ir, "108")) {
+        std.debug.print("`Dec.from_attos(a) * 1.08` emits no integer multiply of the attos by 108\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "issue 13120: I128 division by the constant 100 emits no generic 128-bit division" {
+    defer printed_ir = .empty;
+    defer printed_ir.deinit(std.testing.allocator);
+    const ir = try irFor("a * 108 // 100");
+    if (genericI128Division(ir)) |division| {
+        std.debug.print("`a * 108 // 100` on I128 emits a generic 128-bit division: {s}\n", .{division});
+        return error.TestUnexpectedResult;
+    }
+}
