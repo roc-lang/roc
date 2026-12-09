@@ -8,11 +8,11 @@ const Allocator = std.mem.Allocator;
 
 /// Maximum number of bytes a materialized `Num.Numeral` digit list can carry.
 /// The checked IR stores these list lengths in `u16` fields.
-pub const max_numeral_digit_bytes: usize = std.math.maxInt(u16);
+pub const max_numeral_digit_bytes: usize = 1786;
 
 /// Any nonzero base-10 digit sequence longer than this cannot fit in
 /// `max_numeral_digit_bytes` base-256 bytes.
-const max_decimal_digits_for_numeral_bytes: u64 = 157_825;
+const max_decimal_digits_for_numeral_bytes: u64 = 4300;
 
 /// Index of a parsed numeric literal stored in `NodeStore.numeric_literals`.
 pub const Idx = enum(u32) { _ };
