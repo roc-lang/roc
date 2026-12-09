@@ -467,7 +467,16 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
                 const holder = self.segmentOf(at);
                 if (holder) |index| if (!kept[index] or !placed[index]) continue;
                 const moved_at = self.movedOffset(at, new_start);
-                const moved_target = self.movedOffset(self.pointerTarget(at), new_start);
+                const target = self.pointerTarget(at);
+                // Resolve allocation payload targets through `by_payload` rather
+                // than `segmentOf`: a zero-byte allocation has `payload == end`,
+                // which equals the next segment's `start`, so a range lookup by
+                // `start` would attribute it to the following segment and drop
+                // its RC header offset.
+                const moved_target = if (by_payload.get(target)) |index|
+                    new_start[index] + (segments[index].payload - segments[index].start)
+                else
+                    self.movedOffset(target, new_start);
                 std.mem.writeInt(u64, block.items[moved_at..][0..8], moved_target, .little);
                 try pointers.append(gpa, @intCast(moved_at));
             }
@@ -532,4 +541,95 @@ pub fn ImageGraph(comptime AllocationKey: type) type {
 
 fn invariant(comptime message: []const u8) noreturn {
     compilerInvariant("frozen graph invariant violated: {s}", .{message});
+}
+
+test "ImageGraph.mergeEqualAllocations preserves RC headers for zero-byte allocations" {
+    const gpa = std.testing.allocator;
+    var graph = ImageGraph(u32){
+        .allocator = gpa,
+        .program = undefined,
+    };
+    defer graph.deinit();
+
+    // Root holds 4 pointer words (offsets 0, 8, 16, 24) plus a nonzero trailing
+    // word at offset 32 (mirrors a record whose last field ends with a nonzero
+    // capacity word right before the first segment's RC header).
+    const root_dest = try graph.root(40, 8);
+    try graph.writeWord(root_dest.offsetBy(32), 0x1a68);
+
+    // Three zero-byte allocations interleaved with one non-empty allocation:
+    // seg 0 (0 bytes): start=40, payload=48, end=48 == seg 1 start
+    // seg 1 (8 bytes): start=48, payload=56, end=64 == seg 2 start
+    // seg 2 (0 bytes): start=64, payload=72, end=72 == seg 3 start
+    // seg 3 (0 bytes): start=72, payload=80, end=80
+    const s0 = try graph.reserveAllocation(0, 0, 8, false, null);
+    const s1 = try graph.reserveAllocation(1, 8, 8, false, null);
+    try graph.writeWord(s1.dest, 0xdeadbeefcafebabe);
+    const s2 = try graph.reserveAllocation(2, 0, 8, false, null);
+    const s3 = try graph.reserveAllocation(3, 0, 8, false, null);
+
+    try graph.relocate(root_dest.offsetBy(0), s0.dest);
+    try graph.relocate(root_dest.offsetBy(8), s1.dest);
+    try graph.relocate(root_dest.offsetBy(16), s2.dest);
+    try graph.relocate(root_dest.offsetBy(24), s3.dest);
+
+    const finished = try graph.finish();
+
+    const p0: usize = @intCast(std.mem.readInt(u64, finished.bytes[0..8], .little));
+    const p1: usize = @intCast(std.mem.readInt(u64, finished.bytes[8..16], .little));
+    const p2: usize = @intCast(std.mem.readInt(u64, finished.bytes[16..24], .little));
+    const p3: usize = @intCast(std.mem.readInt(u64, finished.bytes[24..32], .little));
+
+    // All three equal zero-byte allocations must merge to the same payload
+    // offset, strictly behind an 8-byte zero static RC header (not pointing at
+    // offset 40 where the word at offset 32 is 0x1a68).
+    try std.testing.expectEqual(p0, p2);
+    try std.testing.expectEqual(p0, p3);
+    try std.testing.expect(p0 >= 48);
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, finished.bytes[p0 - 8 ..][0..8], .little));
+
+    // The non-empty allocation must remain distinct with a zero RC header and
+    // intact payload.
+    try std.testing.expect(p1 != p0);
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, finished.bytes[p1 - 8 ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0xdeadbeefcafebabe), std.mem.readInt(u64, finished.bytes[p1..][0..8], .little));
+}
+
+test "ImageGraph.mergeEqualAllocations preserves reordered and 16-byte-header zero-byte allocations" {
+    const gpa = std.testing.allocator;
+    var graph = ImageGraph(u32){
+        .allocator = gpa,
+        .program = undefined,
+    };
+    defer graph.deinit();
+
+    // Root points at seg 1 (non-empty) before seg 0 (zero-byte with 16-byte
+    // refcounted header), forcing `mergeEqualAllocations` to reorder segments.
+    const root_dest = try graph.root(32, 8);
+    try graph.writeWord(root_dest.offsetBy(24), 0xfeedface);
+
+    const s0 = try graph.reserveAllocation(0, 0, 16, true, 0);
+    const s1 = try graph.reserveAllocation(1, 8, 8, false, null);
+    try graph.writeWord(s1.dest, 0x1122334455667788);
+    const s2 = try graph.reserveAllocation(2, 0, 16, true, 0);
+
+    try graph.relocate(root_dest.offsetBy(0), s1.dest);
+    try graph.relocate(root_dest.offsetBy(8), s0.dest);
+    try graph.relocate(root_dest.offsetBy(16), s2.dest);
+
+    const finished = try graph.finish();
+
+    const p_nonempty: usize = @intCast(std.mem.readInt(u64, finished.bytes[0..8], .little));
+    const p_empty0: usize = @intCast(std.mem.readInt(u64, finished.bytes[8..16], .little));
+    const p_empty1: usize = @intCast(std.mem.readInt(u64, finished.bytes[16..24], .little));
+
+    try std.testing.expectEqual(p_empty0, p_empty1);
+    try std.testing.expect(p_empty0 % 16 == 0);
+    // Both the element-count word (-16) and static RC word (-8) must be zero.
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, finished.bytes[p_empty0 - 16 ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, finished.bytes[p_empty0 - 8 ..][0..8], .little));
+    // Non-empty allocation placed first must stay intact and distinct.
+    try std.testing.expect(p_nonempty != p_empty0);
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, finished.bytes[p_nonempty - 8 ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), std.mem.readInt(u64, finished.bytes[p_nonempty..][0..8], .little));
 }
