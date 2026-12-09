@@ -1,13 +1,9 @@
-//! Regression test for issue #13316.
-//!
-//! Repro for https://github.com/roc-lang/roc/issues/13316.
 //! Import source-path validation canonicalizes paths through the build's
 //! filesystem. A module imported by many modules, and the package root, must
 //! be canonicalized a fixed number of times, however many import edges lead
 //! to that module.
 
 const std = @import("std");
-const base = @import("base");
 const CoreCtx = @import("ctx").CoreCtx;
 const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");

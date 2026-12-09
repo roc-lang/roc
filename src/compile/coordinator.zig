@@ -938,7 +938,7 @@ const ImportSourceOutcomes = std.HashMapUnmanaged(
 pub const PackageState = struct {
     /// The package source root, canonicalized once by the first import
     /// source-path validation that needs it.
-    pub const CanonicalSourceRoot = union(enum) { path: []const u8, unavailable };
+    const CanonicalSourceRoot = union(enum) { path: []const u8, unavailable };
     canonical_source_root: ?CanonicalSourceRoot = null,
     /// Outcome of validating each (logical module, source path) pair. A module
     /// imported by many modules reaches validation once per import edge, and
