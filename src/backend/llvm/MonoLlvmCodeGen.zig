@@ -35,6 +35,7 @@ const CoreCtx = @import("ctx").CoreCtx;
 const LlvmBuilder = @import("vendor_llvm_ir").Builder;
 const SlotLifetimes = @import("SlotLifetimes.zig");
 const ValuePlan = @import("ValuePlan.zig");
+const DivisionByConstant = @import("DivisionByConstant.zig");
 const boxy_runtime = @import("boxy_runtime");
 
 const Allocator = std.mem.Allocator;
@@ -7066,7 +7067,11 @@ pub const MonoLlvmCodeGen = struct {
         }
 
         if (op == .dec_mul) {
-            try self.emitDecBinary(target, op, args);
+            if (self.decLiteralFactor(args)) |factor| {
+                try self.emitDecMulByLiteral(target, args, factor);
+            } else {
+                try self.emitDecBinary(target, op, args);
+            }
             return;
         }
 
@@ -7122,6 +7127,9 @@ pub const MonoLlvmCodeGen = struct {
                 if (plain_op == .num_div_by or plain_op == .num_div_trunc_by or
                     plain_op == .num_rem_by or plain_op == .num_mod_by)
                 {
+                    if (self.constantI128Divisor(GuardedList.at(args, 1), target_layout)) |divisor| {
+                        break :blk try self.emitI128DivRemByConstant(plain_op, lhs, divisor, target_layout == .u128);
+                    }
                     break :blk try self.emitI128DivRem(plain_op, lhs, rhs, target_layout == .u128);
                 }
             }
@@ -7331,6 +7339,240 @@ pub const MonoLlvmCodeGen = struct {
         else
             return error.UnsupportedLowLevel;
         return self.callI128BinaryBuiltin(builtin_fn, lhs, rhs);
+    }
+
+    /// The divisor of a 128-bit division, remainder or modulo when `local`
+    /// holds an integer literal of the operation's layout whose magnitude is
+    /// at least 2. Dividing by 0 or by -1 keeps its own checks in the general
+    /// path, and dividing by 1 is never written in practice.
+    fn constantI128Divisor(self: *MonoLlvmCodeGen, local: LocalId, target_layout: layout.Idx) ?i128 {
+        if (self.localLayout(local) != target_layout) return null;
+        const bits = self.value_plan.intLiteral(local) orelse return null;
+        const magnitude: u128 = if (target_layout == .u128) @bitCast(bits) else @abs(bits);
+        return if (magnitude >= 2) bits else null;
+    }
+
+    /// 128-bit division, remainder and modulo by a constant: an unsigned
+    /// reciprocal multiply instead of the generic division. A signed operation
+    /// divides the magnitudes and restores the sign, which keeps truncation
+    /// toward zero; the remainder takes the dividend's sign, and the modulo
+    /// adds the divisor to a nonzero remainder whose sign differs from it.
+    fn emitI128DivRemByConstant(
+        self: *MonoLlvmCodeGen,
+        plain_op: lir.LowLevel,
+        lhs: LlvmBuilder.Value,
+        divisor: i128,
+        unsigned: bool,
+    ) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const is_div = plain_op == .num_div_by or plain_op == .num_div_trunc_by;
+        if (!is_div and plain_op != .num_rem_by and plain_op != .num_mod_by) {
+            unreachable; // emitNumericBinary calls this only for div_by, div_trunc_by, rem_by, and mod_by
+        }
+        const zero = builder.intValue(.i128, 0) catch return error.OutOfMemory;
+        if (unsigned) {
+            const d: u128 = @bitCast(divisor);
+            const quotient = try self.emitU128DivByConstant(lhs, d);
+            if (is_div) return quotient;
+            const product = wip.bin(.mul, quotient, builder.intValue(.i128, d) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            return wip.bin(.sub, lhs, product, "") catch return error.OutOfMemory;
+        }
+
+        const magnitude: u128 = @abs(divisor);
+        const lhs_negative = wip.icmp(.slt, lhs, zero, "") catch return error.OutOfMemory;
+        const lhs_negated = wip.bin(.sub, zero, lhs, "") catch return error.OutOfMemory;
+        const lhs_magnitude = wip.select(.normal, lhs_negative, lhs_negated, lhs, "") catch return error.OutOfMemory;
+        const quotient = try self.emitU128DivByConstant(lhs_magnitude, magnitude);
+        if (is_div) {
+            const quotient_negative = if (divisor < 0)
+                wip.icmp(.sge, lhs, zero, "") catch return error.OutOfMemory
+            else
+                lhs_negative;
+            const quotient_negated = wip.bin(.sub, zero, quotient, "") catch return error.OutOfMemory;
+            return wip.select(.normal, quotient_negative, quotient_negated, quotient, "") catch return error.OutOfMemory;
+        }
+
+        const product = wip.bin(.mul, quotient, builder.intValue(.i128, magnitude) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        const remainder_magnitude = wip.bin(.sub, lhs_magnitude, product, "") catch return error.OutOfMemory;
+        const remainder_negated = wip.bin(.sub, zero, remainder_magnitude, "") catch return error.OutOfMemory;
+        const remainder = wip.select(.normal, lhs_negative, remainder_negated, remainder_magnitude, "") catch return error.OutOfMemory;
+        if (plain_op == .num_rem_by) return remainder;
+
+        const remainder_nonzero = wip.icmp(.ne, remainder_magnitude, zero, "") catch return error.OutOfMemory;
+        const signs_differ = if (divisor < 0)
+            wip.icmp(.sge, lhs, zero, "") catch return error.OutOfMemory
+        else
+            lhs_negative;
+        const adjust = wip.bin(.@"and", remainder_nonzero, signs_differ, "") catch return error.OutOfMemory;
+        const adjusted = wip.bin(.add, remainder, builder.intValue(.i128, @as(u128, @bitCast(divisor))) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        return wip.select(.normal, adjust, adjusted, remainder, "") catch return error.OutOfMemory;
+    }
+
+    /// `numerator / divisor` for an unsigned 128-bit numerator and a constant
+    /// divisor of at least 2, following `DivisionByConstant.planFor`.
+    fn emitU128DivByConstant(self: *MonoLlvmCodeGen, numerator: LlvmBuilder.Value, divisor: u128) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const magic = switch (DivisionByConstant.planFor(divisor)) {
+            .shift => |shift| return wip.bin(.lshr, numerator, builder.intValue(.i128, shift) catch return error.OutOfMemory, "") catch return error.OutOfMemory,
+            .compare => {
+                const at_least = wip.icmp(.uge, numerator, builder.intValue(.i128, divisor) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+                return wip.conv(.unsigned, at_least, .i128, "") catch return error.OutOfMemory;
+            },
+            .multiply => |magic| magic,
+        };
+        var shifted = numerator;
+        if (magic.pre_shift != 0) {
+            shifted = wip.bin(.lshr, numerator, builder.intValue(.i128, magic.pre_shift) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        }
+        var quotient = try self.emitU128MulHighByConstant(shifted, magic.magic);
+        if (magic.add) {
+            const difference = wip.bin(.sub, numerator, quotient, "") catch return error.OutOfMemory;
+            const half = wip.bin(.lshr, difference, builder.intValue(.i128, 1) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            quotient = wip.bin(.add, half, quotient, "") catch return error.OutOfMemory;
+        }
+        if (magic.post_shift == 0) return quotient;
+        return wip.bin(.lshr, quotient, builder.intValue(.i128, magic.post_shift) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+    }
+
+    /// The high 128 bits of the 256-bit product of `value` and the constant
+    /// `factor`, from four 64-by-64-bit products.
+    fn emitU128MulHighByConstant(self: *MonoLlvmCodeGen, value: LlvmBuilder.Value, factor: u128) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const low_mask = builder.intValue(.i128, std.math.maxInt(u64)) catch return error.OutOfMemory;
+        const sixty_four = builder.intValue(.i128, 64) catch return error.OutOfMemory;
+        const value_low = wip.bin(.@"and", value, low_mask, "") catch return error.OutOfMemory;
+        const value_high = wip.bin(.lshr, value, sixty_four, "") catch return error.OutOfMemory;
+        const factor_low = builder.intValue(.i128, @as(u64, @truncate(factor))) catch return error.OutOfMemory;
+        const factor_high_bits: u64 = @intCast(factor >> 64);
+
+        const low_low = wip.bin(.@"mul nuw", value_low, factor_low, "") catch return error.OutOfMemory;
+        const high_low = wip.bin(.@"mul nuw", value_high, factor_low, "") catch return error.OutOfMemory;
+        var middle = wip.bin(.lshr, low_low, sixty_four, "") catch return error.OutOfMemory;
+        middle = wip.bin(.@"add nuw", middle, wip.bin(.@"and", high_low, low_mask, "") catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+        var high = wip.bin(.lshr, high_low, sixty_four, "") catch return error.OutOfMemory;
+        if (factor_high_bits != 0) {
+            const factor_high = builder.intValue(.i128, factor_high_bits) catch return error.OutOfMemory;
+            const low_high = wip.bin(.@"mul nuw", value_low, factor_high, "") catch return error.OutOfMemory;
+            const high_high = wip.bin(.@"mul nuw", value_high, factor_high, "") catch return error.OutOfMemory;
+            middle = wip.bin(.@"add nuw", middle, wip.bin(.@"and", low_high, low_mask, "") catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            high = wip.bin(.@"add nuw", high, wip.bin(.lshr, low_high, sixty_four, "") catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            high = wip.bin(.@"add nuw", high, high_high, "") catch return error.OutOfMemory;
+        }
+        const middle_carry = wip.bin(.lshr, middle, sixty_four, "") catch return error.OutOfMemory;
+        return wip.bin(.@"add nuw", high, middle_carry, "") catch return error.OutOfMemory;
+    }
+
+    /// A Dec multiplication operand that holds a literal `m / 10^k` with
+    /// `k < 18` and `m < 2^64`: one whose attos end in at least one zero
+    /// digit. Multiplying by it is `trunc(attos * m / 10^k)`, the same value
+    /// `Dec.times` computes as `trunc(attos * (m * 10^(18-k)) / 10^18)`.
+    const DecLiteralFactor = struct {
+        /// The index of the other operand.
+        other: u1,
+        /// The literal's sign.
+        negative: bool,
+        /// `m`, the literal's magnitude with its trailing zero digits removed.
+        scale: u64,
+        /// `k`, the number of decimal places that remain.
+        places: u5,
+    };
+
+    fn decLiteralFactor(self: *MonoLlvmCodeGen, args: anytype) ?DecLiteralFactor {
+        for ([_]u1{ 1, 0 }) |literal_index| {
+            const attos = self.value_plan.intLiteral(GuardedList.at(args, literal_index)) orelse continue;
+            var scale: u128 = @abs(attos);
+            var places: u5 = 18;
+            while (places > 0 and scale % 10 == 0) {
+                scale /= 10;
+                places -= 1;
+            }
+            if (places == 18 or scale > std.math.maxInt(u64)) continue;
+            return .{ .other = 1 - literal_index, .negative = attos < 0, .scale = @intCast(scale), .places = places };
+        }
+        return null;
+    }
+
+    /// `other * literal` for a Dec literal factor `m / 10^k`: the magnitude of
+    /// `other`'s attos times `m`, divided by the constant `10^k`. When that
+    /// product needs more than 128 bits, or the quotient does not fit in a
+    /// Dec, the general Dec multiplication computes the result instead, so
+    /// every value and every overflow crash is the one it gives.
+    fn emitDecMulByLiteral(self: *MonoLlvmCodeGen, target: LocalId, args: anytype, factor: DecLiteralFactor) Error!void {
+        const builder, const wip = try self.builderAndWip();
+        const lhs = try self.loadLocalScalar(GuardedList.at(args, 0), .dec);
+        const rhs = try self.loadLocalScalar(GuardedList.at(args, 1), .dec);
+        const other = if (factor.other == 0) lhs else rhs;
+
+        const zero = builder.intValue(.i128, 0) catch return error.OutOfMemory;
+        const low_mask = builder.intValue(.i128, std.math.maxInt(u64)) catch return error.OutOfMemory;
+        const sixty_four = builder.intValue(.i128, 64) catch return error.OutOfMemory;
+        const scale = builder.intValue(.i128, factor.scale) catch return error.OutOfMemory;
+
+        const other_negative = wip.icmp(.slt, other, zero, "") catch return error.OutOfMemory;
+        const other_negated = wip.bin(.sub, zero, other, "") catch return error.OutOfMemory;
+        const magnitude = wip.select(.normal, other_negative, other_negated, other, "") catch return error.OutOfMemory;
+        const magnitude_low = wip.bin(.@"and", magnitude, low_mask, "") catch return error.OutOfMemory;
+        const magnitude_high = wip.bin(.lshr, magnitude, sixty_four, "") catch return error.OutOfMemory;
+        const product_low = wip.bin(.@"mul nuw", magnitude_low, scale, "") catch return error.OutOfMemory;
+        const product_high = wip.bin(.@"mul nuw", magnitude_high, scale, "") catch return error.OutOfMemory;
+        const middle = wip.bin(
+            .@"add nuw",
+            wip.bin(.lshr, product_low, sixty_four, "") catch return error.OutOfMemory,
+            wip.bin(.@"and", product_high, low_mask, "") catch return error.OutOfMemory,
+            "",
+        ) catch return error.OutOfMemory;
+        const high_fits = wip.icmp(.eq, wip.bin(.lshr, product_high, sixty_four, "") catch return error.OutOfMemory, zero, "") catch return error.OutOfMemory;
+        const middle_fits = wip.icmp(.ule, middle, low_mask, "") catch return error.OutOfMemory;
+        const product = wip.bin(
+            .@"or",
+            wip.bin(.shl, middle, sixty_four, "") catch return error.OutOfMemory,
+            wip.bin(.@"and", product_low, low_mask, "") catch return error.OutOfMemory,
+            "",
+        ) catch return error.OutOfMemory;
+
+        var ten_to_places: u128 = 1;
+        for (0..factor.places) |_| ten_to_places *= 10;
+        const quotient = if (ten_to_places == 1) product else try self.emitU128DivByConstant(product, ten_to_places);
+
+        const result_negative = if (factor.negative)
+            wip.icmp(.sge, other, zero, "") catch return error.OutOfMemory
+        else
+            other_negative;
+        const max_positive: u128 = std.math.maxInt(i128);
+        const limit = wip.select(
+            .normal,
+            result_negative,
+            builder.intValue(.i128, max_positive + 1) catch return error.OutOfMemory,
+            builder.intValue(.i128, max_positive) catch return error.OutOfMemory,
+            "",
+        ) catch return error.OutOfMemory;
+        const quotient_fits = wip.icmp(.ule, quotient, limit, "") catch return error.OutOfMemory;
+        const fits = wip.bin(
+            .@"and",
+            wip.bin(.@"and", high_fits, middle_fits, "") catch return error.OutOfMemory,
+            quotient_fits,
+            "",
+        ) catch return error.OutOfMemory;
+
+        const scaled_block = wip.block(1, "dec_mul_scaled") catch return error.OutOfMemory;
+        const general_block = wip.block(1, "dec_mul_general") catch return error.OutOfMemory;
+        const done_block = wip.block(2, "dec_mul_done") catch return error.OutOfMemory;
+        _ = wip.brCond(fits, scaled_block, general_block, .then_likely) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = scaled_block };
+        const quotient_negated = wip.bin(.sub, zero, quotient, "") catch return error.OutOfMemory;
+        const scaled_result = wip.select(.normal, result_negative, quotient_negated, quotient, "") catch return error.OutOfMemory;
+        _ = wip.br(done_block) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = general_block };
+        const general_result = try self.callI128BinaryBuiltin(LowLevelBuiltins.decBinaryArith(.dec_mul), lhs, rhs);
+        const general_end = wip.cursor.block;
+        _ = wip.br(done_block) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = done_block };
+        const result = wip.phi(.i128, "dec_mul") catch return error.OutOfMemory;
+        result.finish(&.{ scaled_result, general_result }, &.{ scaled_block, general_end }, wip);
+        try self.storeLocalScalar(target, .dec, result.toValue());
     }
 
     fn emitIntegerShift(self: *MonoLlvmCodeGen, op: lir.LowLevel, lhs: LlvmBuilder.Value, rhs: LlvmBuilder.Value, target_layout: layout.Idx) Error!LlvmBuilder.Value {

@@ -78,17 +78,17 @@ fn genericI128Division(ir: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Whether some instruction of `ir` has the integer constant `value` as an
-/// `i64` or `i128` operand.
-fn hasIntegerOperand(ir: []const u8, value: []const u8) bool {
-    var buf: [64]u8 = undefined;
-    for ([_][]const u8{ "i64", "i128" }) |ty| {
-        const operand = std.fmt.bufPrint(&buf, "{s} {s}", .{ ty, value }) catch unreachable;
-        var rest = ir;
-        while (std.mem.find(u8, rest, operand)) |at| {
-            const after = at + operand.len;
-            if (after == rest.len or rest[after] == ',' or rest[after] == ')' or rest[after] == '\n') return true;
-            rest = rest[after..];
+/// Whether some `mul` instruction of `ir` has the integer constant `value` as
+/// an operand. LLVM prints the type once, before the first operand, so the
+/// constant is either that first operand (`mul i128 108, %x`) or follows a
+/// comma (`mul i128 %x, 108`).
+fn multipliesBy(ir: []const u8, value: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        const mul = std.mem.find(u8, line, " = mul ") orelse continue;
+        var operands = std.mem.tokenizeAny(u8, line[mul + " = mul ".len ..], " ,");
+        while (operands.next()) |operand| {
+            if (std.mem.eql(u8, operand, value)) return true;
         }
     }
     return false;
@@ -98,7 +98,7 @@ test "issue 13120: Dec multiplication by the literal 1.08 multiplies the attos b
     defer printed_ir = .empty;
     defer printed_ir.deinit(std.testing.allocator);
     const ir = try irFor("(Dec.from_attos(a) * 1.08).to_attos()");
-    if (!hasIntegerOperand(ir, "108")) {
+    if (!multipliesBy(ir, "108")) {
         std.debug.print("`Dec.from_attos(a) * 1.08` emits no integer multiply of the attos by 108\n", .{});
         return error.TestUnexpectedResult;
     }
