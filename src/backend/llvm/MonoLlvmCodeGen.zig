@@ -7342,14 +7342,15 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// The divisor of a 128-bit division, remainder or modulo when `local`
-    /// holds an integer literal of the operation's layout whose magnitude is
-    /// at least 2. Dividing by 0 or by -1 keeps its own checks in the general
-    /// path, and dividing by 1 is never written in practice.
+    /// holds an integer literal of the operation's layout other than 0 and,
+    /// for a signed operation, -1. Those two keep the general path, which
+    /// decides division by zero and the one quotient, `lowest // -1`, that
+    /// does not fit.
     fn constantI128Divisor(self: *MonoLlvmCodeGen, local: LocalId, target_layout: layout.Idx) ?i128 {
         if (self.localLayout(local) != target_layout) return null;
         const bits = self.value_plan.intLiteral(local) orelse return null;
-        const magnitude: u128 = if (target_layout == .u128) @bitCast(bits) else @abs(bits);
-        return if (magnitude >= 2) bits else null;
+        if (bits == 0 or (target_layout == .i128 and bits == -1)) return null;
+        return bits;
     }
 
     /// 128-bit division, remainder and modulo by a constant: an unsigned
@@ -7408,10 +7409,11 @@ pub const MonoLlvmCodeGen = struct {
         return wip.select(.normal, adjust, adjusted, remainder, "") catch return error.OutOfMemory;
     }
 
-    /// `numerator / divisor` for an unsigned 128-bit numerator and a constant
-    /// divisor of at least 2, following `DivisionByConstant.planFor`.
+    /// `numerator / divisor` for an unsigned 128-bit numerator and a nonzero
+    /// constant divisor, following `DivisionByConstant.planFor`.
     fn emitU128DivByConstant(self: *MonoLlvmCodeGen, numerator: LlvmBuilder.Value, divisor: u128) Error!LlvmBuilder.Value {
         const builder, const wip = try self.builderAndWip();
+        if (divisor == 1) return numerator;
         const magic = switch (DivisionByConstant.planFor(divisor)) {
             .shift => |shift| return wip.bin(.lshr, numerator, builder.intValue(.i128, shift) catch return error.OutOfMemory, "") catch return error.OutOfMemory,
             .compare => {
@@ -7479,7 +7481,9 @@ pub const MonoLlvmCodeGen = struct {
 
     fn decLiteralFactor(self: *MonoLlvmCodeGen, args: anytype) ?DecLiteralFactor {
         for ([_]u1{ 1, 0 }) |literal_index| {
-            const attos = self.value_plan.intLiteral(GuardedList.at(args, literal_index)) orelse continue;
+            const literal_local = GuardedList.at(args, literal_index);
+            if (self.localLayout(literal_local) != .dec) continue;
+            const attos = self.value_plan.intLiteral(literal_local) orelse continue;
             var scale: u128 = @abs(attos);
             var places: u5 = 18;
             while (places > 0 and scale % 10 == 0) {

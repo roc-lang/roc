@@ -114,7 +114,7 @@ fn divideWith(plan: Plan, d: u128, x: u128) u128 {
     return mulHigh(x >> m.pre_shift, m.magic) >> m.post_shift;
 }
 
-fn expectExact(d: u128, numerators: []const u128) !void {
+fn expectExact(d: u128, numerators: []const u128) error{TestExpectedEqual}!void {
     const plan = planFor(d);
     for (numerators) |x| try std.testing.expectEqual(x / d, divideWith(plan, d, x));
     const max = std.math.maxInt(u128);

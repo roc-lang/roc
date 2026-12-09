@@ -14,10 +14,10 @@ main! = |_args| {
 		s = $x.shr_wrap((i % 127).to_u8_wrap())
 		u = $x.to_u128_wrap().shr_zf_wrap((i % 128).to_u8_wrap())
 
-		$i128_div = $i128_div.plus_wrap(s // 100).plus_wrap(s // 7).plus_wrap(s // -3).plus_wrap(s // 1_000_000_000_000_000_000).plus_wrap(s // -64).plus_wrap(s // 12345678901234567890123).plus_wrap(s // 170141183460469231731687303715884105727).plus_wrap(s // -170141183460469231731687303715884105728)
+		$i128_div = $i128_div.plus_wrap(s // 100).plus_wrap(s // 7).plus_wrap(s // -3).plus_wrap(s // 1_000_000_000_000_000_000).plus_wrap(s // -64).plus_wrap(s // 12345678901234567890123).plus_wrap(s // 170141183460469231731687303715884105727).plus_wrap(s // -170141183460469231731687303715884105728).plus_wrap(s // 1)
 		$i128_rem = $i128_rem.plus_wrap(s % 100).plus_wrap(s % 7).plus_wrap(s % -3).plus_wrap(s % 1_000_000_000_000_000_000).plus_wrap(s % -64).plus_wrap(s % 12345678901234567890123)
 		$i128_mod = $i128_mod.plus_wrap(s.mod_by(100)).plus_wrap(s.mod_by(-7)).plus_wrap(s.mod_by(1_000_000_000_000_000_000)).plus_wrap(s.mod_by(-64)).plus_wrap(s.mod_by(-12345678901234567890123))
-		$u128_div = $u128_div.plus_wrap(u // 100).plus_wrap(u // 3).plus_wrap(u // 10_000_000_000_000_000_000).plus_wrap(u // 170141183460469231731687303715884105729).plus_wrap(u // 340282366920938463463374607431768211455).plus_wrap(u // 4096)
+		$u128_div = $u128_div.plus_wrap(u // 100).plus_wrap(u // 3).plus_wrap(u // 10_000_000_000_000_000_000).plus_wrap(u // 170141183460469231731687303715884105729).plus_wrap(u // 340282366920938463463374607431768211455).plus_wrap(u // 4096).plus_wrap(u // 1)
 		$u128_rem = $u128_rem.plus_wrap(u % 100).plus_wrap(u % 3).plus_wrap(u % 10_000_000_000_000_000_000).plus_wrap(u % 170141183460469231731687303715884105729).plus_wrap(u.mod_by(340282366920938463463374607431768211455))
 
 		wide = Dec.from_attos($x.shr_wrap((1 + i % 126).to_u8_wrap()))

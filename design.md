@@ -31372,6 +31372,20 @@ operand of a hosted call are address accesses. A required address is a planned
 representation, not an emission-time fallback. Asking for the slot of an SSA
 local is a compiler invariant violation.
 
+The plan also records each local whose only definition assigns a string, a
+128-bit integer, or a Dec literal, or copies a local that holds one, so every
+read of it reads that literal. The emitter specializes an operation on such an
+operand only where the result is exactly the general operation's. A 128-bit
+division, remainder, or modulo whose divisor holds a literal other than 0 (and,
+for `I128`, -1) is a reciprocal multiply of the magnitudes
+(`src/backend/llvm/DivisionByConstant.zig`) instead of the generic division
+routine, which LLVM would otherwise call even for a constant divisor. A Dec
+multiplication with an operand that holds a literal `m / 10^k`, where `k < 18`
+and `m < 2^64`, multiplies the other operand's attos by `m` and divides by the
+constant `10^k`; when that product needs more than 128 bits or the quotient
+does not fit in a Dec, the emitted code calls the general Dec multiplication,
+so every result and every overflow crash is the one it gives.
+
 An SSA local is `dominating` when it has one definition, or is a parameter that
 only the prologue defines, and is not live on entry to the procedure. Liveness
 then proves the definition dominates every read, so the emitter records its
