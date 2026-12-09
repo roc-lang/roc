@@ -13655,7 +13655,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Byte size of the shared scratch slot for RC-helper arguments; values
-    /// wider than this pass their own slot pointer as before.
+    /// wider than this pass their own slot pointer.
     const rc_arg_scratch_size = 64;
 
     fn rcUsesLocalSlot(size: u32) bool {
