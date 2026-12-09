@@ -6,8 +6,8 @@
 //! Specializing the renderer on the tree's known shape must read each list
 //! inside it from static data too, not rebuild it at run time from the
 //! tree's initializer; a program of many such trees would otherwise hand
-//! LLVM one huge function of stack copies, which its MemCpyOpt pass handles
-//! in superlinear time.
+//! LLVM one huge function of stack copies, which its memcpy optimization
+//! handles in superlinear time.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");
