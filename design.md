@@ -2912,7 +2912,14 @@ address relocations as symbolic pointer fields—as an internal constant in the
 app module, and the readonly object binds every node globally so those
 references resolve; only slots with function-pointer relocations stay
 external declarations. Slot reads therefore fold to immediates and
-relocatable addresses instead of loads from a linker symbol.
+relocatable addresses instead of loads from a linker symbol. A node those
+constants address, such as the items of a constant list, is declared
+`available_externally` with its image when the image is a link-time constant
+that starts at the node's symbol, so loads through it fold too—a loop over a
+constant list unrolls to the code of its items—while the readonly object
+remains its only emitted definition. A node named inside its allocation stays
+an external declaration: an LLVM global begins at its symbol, so a read below
+it, such as of the refcount word, would fall outside the definition.
 Self-contained glue generator objects instead own the complete retained frozen
 graph in their LLVM module, including callable and explicit helper relocations.
 They never embed compiler-process addresses: installed generators must survive
@@ -15472,6 +15479,14 @@ it and retain their absent-field behavior. JSON implements it with
 return only `[InvalidJson(Str)]`. A custom parser must return the format error
 or explicitly translate its domain errors.
 
+A dict key of a closed union of payload-free tags demands the format method
+`invalid_value : encoding, state -> err`. Generated parsing reads such a key as
+a string and calls that method when the string names none of the key type's
+tags. No other shape demands it. A tuple's parser hands the format the expected
+arity through `parse_tuple_start`, `parse_tuple_next` and `parse_tuple_end`, so
+the format reports a wrong item count through those methods and a format
+that parses tuples need not implement `invalid_value`.
+
 Selected methods still settle their own transitive dispatch requirements before
 their errors are related. Generated call evidence records the exact resulting
 callables and target substitutions. A normalized callable row cannot recover
@@ -18183,7 +18198,8 @@ Other solved-graph mutations:
   unified with the empty row through ordinary unification.
 - `beginParseErrorMethod`—policy: Derived Parser Format-Owned Errors
   (above). Required record fields demand the format's error-construction method
-  through ordinary dispatch and unification, not a compiler-owned error tag.
+  through ordinary dispatch and unification, not a compiler-owned error tag,
+  and so do closed unit-tag dict keys for `invalid_value`.
   Both `missing_field` and `invalid_value` settle their method requirements and
   use the same complete-error equality as parsing methods.
 - `constrainDerivedParserFormatError` /
@@ -19189,10 +19205,16 @@ whose slots on the type's size cycle are boxed: the store boxes a slot only
 for a cycle of its size edges, the components a type stores inside itself
 (record fields, tuple items, tag payloads, nominal backings), while a type
 recursive only through a list or box has no boxed slot, since the list or box
-already points at it. A boxed slot's descriptor is a recursion box over the
-member it leads back to, and descriptors reach one another through
-relocations, so the member's descriptor is the same static data wherever it
-appears. A type written over variables can close into a recursive type only
+already points at it. Within a size cycle, every record field and tuple item
+is boxed, and a tag payload is boxed unless it is a record or tuple through
+its nominal wrappers, which stays inline with its own slots boxed. A nominal
+has its backing's layout, so whether a producer spells a type as a nominal
+node over its backing or as the backing alone never changes which slots are
+boxed: the store classifies a payload through nominal wrappers, and Boxy's
+type-level statement of the rule (`Layouts.boxedEdge`) does the same. A
+boxed slot's descriptor is a recursion box over the member it leads back to,
+and descriptors reach one another through relocations, so the member's
+descriptor is the same static data wherever it appears. A type written over variables can close into a recursive type only
 once the variables have types (`[Leaf(a), Next(b)]` with `b` a nominal over
 `[Leaf(U64), Next(b)]` is that nominal's backing); its descriptor recipe is
 evaluated at the closed type, so it has the closed type's one layout.
@@ -26850,6 +26872,17 @@ moves. Parameters with any whole-value use remain unsplit, and the pass
 iterates so nested wrappers dissolve. A dynamic parameter is never a
 candidate: its fields have no static layout to split into.
 
+No rewrite moves a read across a write of what it reads: a join parameter is
+written again on every edge into its join, so a transparent alias of it is a
+snapshot, not a synonym. The alias's definition becomes snapshots of the
+replacement parameters its uses read, and those uses read the snapshots.
+Likewise, a deleted literal whose operand may be rewritten (a join parameter,
+or a local with more than one definition) keeps a snapshot of that operand
+where the literal stood, for the reads and writes that consume the literal's
+fields elsewhere. Without this, a self tail call that copies one parameter
+aside to swap it with another would read the parameter again after the swap
+overwrote it.
+
 Alias transparency is solved along explicit source dependencies. Every opaque
 alias contributes a whole-value use before propagation starts, each transparent
 alias can be demoted once, and equivalent alias roots share already resolved paths.
@@ -27827,9 +27860,11 @@ Lowering marks the read of such a payload `RefExtra.payload_boxable`, and
 where ARC moves the union's unit into the payload it stamps the read exactly
 as it stamps a take of a boxable field; the backend then releases the slot
 with `roc_desc_tag_payload_release_box`. That covers a payload that moves out
-whole. A boxable payload that is itself a product would give up its fields
-one at a time through a view of the box, so lowering reads it as a component
-borrowed from the union instead.
+whole. A product payload, through its nominal wrappers, is never in a
+recursion box itself, since the committed layout boxes its fields instead.
+A payload that is boxable in some instantiation but not a product in every
+one would give up its fields one at a time through a view of the box, so
+lowering reads it as a component borrowed from the union instead.
 
 An erased argument product's recorded slot boundaries are authoritative for
 both the start and width of each field read. Its non-owning prefix and scalar
@@ -35867,7 +35902,11 @@ separate drafts. A specialization is keyed by its sealed request interface:
 deferred emission calls one prepared callee per sealed type and requires every
 other callee prepared for that type to be a draft of the same template, with
 equal evidence, codec contract and lexical context, whose request seals to the
-same type.
+same type. Deferred emission adds nothing to the frozen graph: the generated
+recursive helper of a derived inspection, equality or hash has a callee type
+built over the sealed types emission runs at, so it is a final store type, and
+only a derivation lowered while the graph still accepts relations builds that
+callee type as a graph node.
 
 SIMD inspection appends lane text directly into the result string without
 materializing lane or string lists. Eight- and sixteen-lane results always

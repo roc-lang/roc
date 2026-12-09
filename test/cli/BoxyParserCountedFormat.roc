@@ -110,9 +110,6 @@ Counted := [Default].{
 
 	parse_key_u64 : Counted, State -> Try({ value : U64, rest : State }, [Bad, MissingRequiredField(Str)])
 	parse_key_u64 = |encoding, state| Counted.parse_u64(encoding, state)
-
-	invalid_value : Counted, State -> [Bad, MissingRequiredField(Str)]
-	invalid_value = |_, _| Bad
 }
 
 State := { raw : Str }

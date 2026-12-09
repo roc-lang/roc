@@ -6140,12 +6140,13 @@ test "ARC keeps a loop-invariant record field out of the loop body keep" {
 // case below must retain `sum_it` as either a reachable proc or an inline scope
 // (the debug-name sanity probe), avoid the public `Iter.next` boundary, and
 // lower without iterator-state heap or ARC operations.
-// List-backed cases retain exactly the one decref required to release their
-// concrete source list; range-backed cases have none.
+// A list of number literals is packed image data, which is never released, so
+// those cases and the range-backed ones have no decref. The list of tuples is
+// built at runtime and keeps exactly the one decref that releases it.
 test "iterator producers and delegating wrappers fuse into a scalar loop" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { name: []const u8, decrefs: usize, src: []const u8 }{
-        .{ .name = "direct List (baseline)", .decrefs = 1, .src =
+        .{ .name = "direct List (baseline)", .decrefs = 0, .src =
         \\sum_it : List(U64) -> U64
         \\sum_it = |xs| {
         \\    var $sum = 0
@@ -6158,7 +6159,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "type alias of List", .decrefs = 1, .src =
+        .{ .name = "type alias of List", .decrefs = 0, .src =
         \\Nums : List(U64)
         \\
         \\sum_it : Nums -> U64
@@ -6173,7 +6174,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it([1, 2, 3])
         },
-        .{ .name = "record wrapper with method delegate", .decrefs = 1, .src =
+        .{ .name = "record wrapper with method delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6191,7 +6192,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "tag wrapper with qualified delegate", .decrefs = 1, .src =
+        .{ .name = "tag wrapper with qualified delegate", .decrefs = 0, .src =
         \\Bag(a) := [Items({ entries : List(a) })].{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| match bag {
@@ -6211,7 +6212,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.Items({ entries: [1, 2, 3] }))
         },
-        .{ .name = "generic record wrapper", .decrefs = 1, .src =
+        .{ .name = "generic record wrapper", .decrefs = 0, .src =
         \\Bag(a) := { entries : List(a) }.{
         \\    iter : Bag(a) -> Iter(a)
         \\    iter = |bag| bag.entries.iter()
@@ -6247,7 +6248,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Bag.{ entries: [(1, 10), (2, 20)] })
         },
-        .{ .name = "explicit method invocation", .decrefs = 1, .src =
+        .{ .name = "explicit method invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6266,7 +6267,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "fully qualified invocation", .decrefs = 1, .src =
+        .{ .name = "fully qualified invocation", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter()
@@ -6285,7 +6286,7 @@ test "iterator producers and delegating wrappers fuse into a scalar loop" {
         \\main : U64
         \\main = sum_it(Rows.{ items: [1, 2, 3] })
         },
-        .{ .name = "reverse-list delegate", .decrefs = 1, .src =
+        .{ .name = "reverse-list delegate", .decrefs = 0, .src =
         \\Rows := { items : List(U64) }.{
         \\    iter : Rows -> Iter(U64)
         \\    iter = |rows| rows.items.iter_rev()
