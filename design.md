@@ -27958,8 +27958,8 @@ statement that only copies saved metadata.
 Inference lifts each proc body once, assigning fresh resource variables, and
 generates constraints per statement:
 
-- `assign_literal` (str), `assign_list`, `assign_struct`, `assign_tag` with
-  refcounted payload, `assign_packed_erased_fn`: the target's top-level
+- `assign_list`, `assign_packed_erased_fn`, and an `assign_struct` or
+  `assign_tag` with two or more refcounted operands: the target's top-level
   resource is a newly created reference count, so its binding mode is owned.
   Operand occurrences that are stored into the new allocation must be owned
   at that occurrence (storage constraint). Inference treats every packing
@@ -27967,6 +27967,12 @@ generates constraints per statement:
   after ARC and the certifier and drops only the callable's own retains and
   releases, its calls' transfers and its repack, releasing its capture
   record where it dies (Frame Callables).
+- an image literal (`assign_literal` of a `str_literal`, `static_data` or
+  `bytes_literal`) and an `assign_struct` or `assign_tag` with no refcounted
+  operand: an immortal value (see Borrows Beyond One Lender).
+- an `assign_struct` or `assign_tag` with exactly one refcounted operand: a
+  single-unit aggregate, which is a same-value alias of that operand in
+  ownership terms (see Borrows Beyond One Lender).
 - `assign_ref` with `.field`, `.tag_payload`, `.tag_payload_struct`: a payload
   read. The result may be a borrow of the source. The source must be live as
   long as the result is used (lifetime constraint), and the access mode of
@@ -28099,10 +28105,12 @@ generates constraints per statement:
   layout retain acquires a separate unit without altering the original.
   Borrowing loads remain appropriate where the record needs no unit.
 - `join` / `jump`: each join parameter's resources get modes and lifetime
-  relations like an intra-proc signature. `set_local` with
-  `initialize_join_param` followed by `jump` is a flow edge from the
-  jump-site resource into the join-param resource. Back edges contribute the
-  same constraints; the fixpoint handles them.
+  relations like an intra-proc signature. Every definition of a join
+  parameter on a path to a `jump` (an `initialize_join_param` `set_local`, or
+  any statement that binds the parameter directly) is a flow edge from that
+  definition's value into the join-param resource. Back edges contribute the
+  same constraints; the fixpoint handles them. A join parameter nothing
+  demands may itself be a borrow (see Borrows Beyond One Lender).
 - `ret`: flow into the proc's `RcSig` return position.
 - `expect`, `debug`: borrowed reads.
 - `crash`, `runtime_error`: terminal; every live owned resource is dropped on
@@ -28117,7 +28125,72 @@ occurrence instead of the alias paying a retain while the source's unit is
 separately released. Payload reads do not propagate demands; borrowing the
 container is exactly the win there. The one payload read that does is a
 dynamic tag union's complete payload projection ("Resources Over Layouts"),
-which holds all of the union's refcounted contents.
+which holds all of the union's refcounted contents. Demands also propagate
+from a single-unit aggregate to its refcounted operand, and from a join
+parameter to every definition that writes it.
+
+### Borrows Beyond One Lender
+
+A borrow keeps its *anchors* live: the values whose ownership units it
+depends on. A borrow of one owned local or borrowed parameter has that one
+anchor. Three rules let a binding borrow with fewer or more anchors than one,
+so a value that is only read never pays an `incref`/`decref` pair merely
+because it was built from a literal, wrapped in a tag, or chosen between
+branches.
+
+- **Immortal values.** An image literal (`str_literal`, `static_data`,
+  `bytes_literal`) lives in the program image with the constant count
+  `REFCOUNT_STATIC_DATA`, or inline with no count at all, on every backend
+  and in the interpreter. An aggregate with no refcounted operand (a tag
+  such as `Err(BadUtf8)` in a union whose other variants hold strings) holds
+  no allocation. Neither needs a lender: such a binding is borrowed with no
+  anchor unless something demands it, in which case it is owned exactly as
+  before, with a unit that no runtime count ever observes.
+  `immortal_locals` still elides the RC statements an owned literal
+  receives; this rule only stops ARC from creating them for values nothing
+  consumes.
+- **Single-unit aggregates.** `assign_struct` and `assign_tag` build by-value
+  aggregates: committed layouts give `struct_` and `tag_union` values no
+  reference count of their own (every recursive occurrence sits behind a
+  box). An aggregate whose fields hold exactly one refcounted operand
+  therefore holds exactly that operand's ownership: a retain or release of
+  the aggregate is a retain or release of the operand's allocations through
+  the aggregate's helper. The aggregate is a same-value alias of the operand
+  for ownership: it borrows when the operand can lend and nothing demands
+  the aggregate, a demand on the aggregate is a demand on the operand, and an
+  owned aggregate takes the operand's unit, or retains it when the operand is
+  read afterwards, exactly as an owned pure alias does. `Ok(slice)` returned
+  from a cut therefore borrows from whatever the slice borrows from.
+- **Several lenders.** A join parameter that nothing demands is borrowed
+  when every definition that writes it is itself borrowed or immortal, and
+  every anchor of those definitions is a borrowed parameter of the
+  procedure, or an owned local bound once outside the join (its definition
+  is not in the join's body or remainder; the parameters of an enclosing
+  join count as bound at that join). The parameter's anchors are the union
+  of its definitions' anchors, found as the least fixpoint over back edges;
+  a definition whose anchor is bound inside the join, or a definition that
+  is a fresh allocation, leaves the parameter owned, as before. Likewise a
+  direct call whose callee returns a borrow of several parameters borrows
+  from every matching argument, and a procedure whose every return is
+  immortal or borrows from its borrowed parameters returns a borrow whose
+  lenders are those parameters (none, for a procedure that returns only
+  immortal values). Every binding derived from a multi-anchor borrow
+  inherits the whole anchor set.
+
+Emission keeps every anchor live until the borrow's last use: a use of a
+borrowed binding is a use of each of its anchors' liveness groups, and an
+anchor's release waits for all of them. Writes into a borrowed join
+parameter transfer no unit and kill no anchor's liveness, so each anchor is
+held on every path into the join body, matching the join's keep set. A
+borrowed parameter or immortal anchor never needs holding. Two bindings may
+share an allocation whenever their anchor sets intersect, and every
+may-alias query uses that test. The solver records one primary anchor per
+binding as its liveness-group leader and the rest of a multi-anchor set
+beside it; single-anchor bindings carry no extra data. The certifier
+checks these borrows independently: an immortal value is live forever and is
+exempt from the leak check, a single-unit aggregate shares its operand's
+value, and a borrowed join parameter's name takes the union of its arrivals'
+lenders.
 
 The solver runs three equation groups to their least fixed points, in order,
 following the paper's Figure 8 adapted to LIR vocabulary:
