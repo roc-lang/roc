@@ -29303,8 +29303,8 @@ nothing, and the caller has nothing to restore. Such a position is excluded
 from every caller-side requirement below, and the debug certifier records it
 as a unitless receipt whose restoration does nothing. Thus
 `List.set(bits, i, Bool.True) ?? bits` through the generic `List.set` worker
-admits the outcome convention exactly as a refcounted element does, while a
-refcounted element argument still needs its own receipt.
+admits the outcome convention exactly as a refcounted item does, while a
+refcounted item argument still needs its own receipt.
 
 The initial caller domain also requires every potentially restitutable
 argument position that needs a receipt to name a distinct

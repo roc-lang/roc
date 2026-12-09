@@ -4,7 +4,7 @@ import pf.Host
 
 # Repro for issue 13214. `List.set(list, index, value) ?? list` on a uniquely
 # owned list must update it in place, so a loop of such writes allocates
-# nothing no matter how many writes it makes. The element type matters: a
+# nothing no matter how many writes it makes. The item type matters: a
 # `Bool` argument carries no refcounted state, unlike the list it is written
 # into.
 set_true : List(Bool), U64 -> List(Bool)
