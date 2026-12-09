@@ -868,7 +868,6 @@ const Analysis = struct {
         if (self.unionRootOf(root)) |root_index| {
             const entry = try self.unionEntryOf(root_index);
             try entry.lent_results.append(self.gpa, target);
-            return;
         }
         const candidate = (try self.entryOf(root)) orelse return;
         try candidate.lent_results.append(self.gpa, target);
