@@ -142,11 +142,11 @@ const initial_stack_register = switch (bsd_os) {
 
 fn bsdStartX86_64() callconv(.naked) noreturn {
     asm volatile ("movq %%" ++ initial_stack_register ++ ", %%rbx\n" ++
-        \\andq $-16, %%rsp
-        \\movq (%%rbx), %%rdi
-        \\leaq 8(%%rbx), %%rsi
-        \\call roc_default_bsd_start_main
-        \\ud2
+            \\andq $-16, %%rsp
+            \\movq (%%rbx), %%rdi
+            \\leaq 8(%%rbx), %%rsi
+            \\call roc_default_bsd_start_main
+            \\ud2
     );
 }
 
