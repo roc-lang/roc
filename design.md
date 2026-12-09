@@ -25790,7 +25790,16 @@ living in the group's types, scheme node or not, since none of them is ever
 expanded there: each reads as the scheme node it stands for under the longer
 chain. A delayed image outside the scheme reads that way under a further
 instance only when the instance copies the instantiation it reads through;
-otherwise it reads as the first instance reads it. Once every group is
+otherwise it reads as the first instance reads it. An image discovery
+expands can reach, through a recorded prefix of its chain, a body type of an
+earlier visited group that is no scheme node but that each of that group's
+instances reads under its own environment (a local a call's result joined).
+That type is read under the instance the rest of the chain is assigned, as it
+is at the top of a row, and a type variable names no instance, so the
+expanded content names it by a delayed read (`Instances.DelayedRead`): a
+variable that resolves to that type under that instance. Solving never makes
+one, since a chain reaches such a type only through the bodies discovery
+reads under their instances. Once every group is
 visited, every delayed image that no instance's row stands in for is
 expanded, so a reader never meets one. A type reads under an environment
 (`Instances.resolve`) as its root; a scheme node or delayed image of the

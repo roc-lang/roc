@@ -629,6 +629,12 @@ const Solver = struct {
     /// The generalized groups nothing instantiated, whose delayed images
     /// instance discovery expands in place.
     opened_groups: std.DynamicBitSetUnmanaged = .{},
+    /// Whether instance discovery is reading images: an image it expands
+    /// names a body type read through the rest of a chain by a delayed read
+    /// (`delayedRead`).
+    discovering: bool = false,
+    /// The delayed reads made since instance discovery last consumed them.
+    delayed_reads: std.ArrayList(Instances.DelayedRead) = .empty,
     /// Scratch for chain composition.
     chain_scratch: std.ArrayList(Type.InstId) = .empty,
     /// Generalization scratch: the families whose images the scheme walk
@@ -773,6 +779,7 @@ const Solver = struct {
     fn deinit(self: *Solver) void {
         self.mono_root_fns.deinit(self.allocator);
         self.chain_scratch.deinit(self.allocator);
+        self.delayed_reads.deinit(self.allocator);
         self.opened_groups.deinit(self.allocator);
         self.gen_families.deinit(self.allocator);
         self.gen_env.deinit(self.allocator);
@@ -1126,7 +1133,36 @@ const Solver = struct {
     /// for it, so the rest of the chain reads that node instead.
     pub fn imageUnder(self: *Solver, ty: Type.TypeVarId, inst: Type.InstId) Allocator.Error!Type.TypeVarId {
         var unread: ?Type.InstId = null;
-        return try self.imageUnderUnread(ty, inst, &unread);
+        const result = try self.imageUnderUnread(ty, inst, &unread);
+        if (!self.discovering) return result;
+        const rest = unread orelse return result;
+        // A type outside the scheme of the group `inst` itself instantiates
+        // is one every instance of that group shares.
+        if (rest == inst) return result;
+        if (!self.program.instances.readsUnderInstance(self.program.poly.row(rest).group, result)) return result;
+        return try self.delayedRead(result, rest);
+    }
+
+    /// The var standing for `ty`, a body type of the group `rest`
+    /// instantiates that each of that group's instances reads under its own
+    /// environment, read under the instance `rest` is assigned. A type
+    /// variable names no instance, so content that instance discovery
+    /// expands names such a type by this var, and discovery resolves the var
+    /// to the type under that instance (`Instances.DelayedRead`). Solving
+    /// never meets one: a chain reaches a body type outside every scheme
+    /// only through the bodies discovery reads under their instances.
+    fn delayedRead(self: *Solver, ty: Type.TypeVarId, rest: Type.InstId) Allocator.Error!Type.TypeVarId {
+        const poly = &self.program.poly;
+        const types = &self.program.types;
+        const key = Ast.Polymorphism.pairKey(@backingInt(rest), @backingInt(ty));
+        if (poly.images.get(key)) |existing| return existing;
+        try poly.images.ensureUnusedCapacity(self.allocator, 1);
+        try self.delayed_reads.ensureUnusedCapacity(self.allocator, 1);
+        const image = try types.add(.{ .image = .{ .inst = rest, .node = ty } });
+        types.owners.items[@backingInt(image)] = groupOwner(poly.row(rest).home);
+        poly.images.putAssumeCapacity(key, image);
+        self.delayed_reads.appendAssumeCapacity(.{ .image = image, .ty = ty, .rest = rest });
+        return image;
     }
 
     /// `imageUnder`, also giving the part of `inst` the result was not read
@@ -1755,6 +1791,9 @@ const Solver = struct {
             fn compose(ctx: *anyopaque, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
                 return try solver(ctx).composeChains(inner, outer);
             }
+            fn delayedReads(ctx: *anyopaque) *std.ArrayList(Instances.DelayedRead) {
+                return &solver(ctx).delayed_reads;
+            }
             fn open(ctx: *anyopaque, group: u32) Allocator.Error!void {
                 const self_ = solver(ctx);
                 if (self_.opened_groups.capacity() == 0) {
@@ -1763,7 +1802,8 @@ const Solver = struct {
                 self_.opened_groups.set(group);
             }
         };
-        return .{ .ctx = self, .imageUnderFn = Fns.imageUnder, .expandFn = Fns.expand, .composeFn = Fns.compose, .openFn = Fns.open };
+        self.discovering = true;
+        return .{ .ctx = self, .imageUnderFn = Fns.imageUnder, .expandFn = Fns.expand, .composeFn = Fns.compose, .openFn = Fns.open, .delayedReadsFn = Fns.delayedReads };
     }
 
     /// Give every erased callable that records the function type it was

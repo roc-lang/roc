@@ -89,6 +89,15 @@ const Occ = struct {
     env: Env,
 };
 
+/// A body type read through the rest of a chain inside an image discovery
+/// expanded: `image` stands for `ty`, a type of the group `rest`
+/// instantiates, read under the instance `rest` is assigned.
+pub const DelayedRead = struct {
+    image: Type.TypeVarId,
+    ty: Type.TypeVarId,
+    rest: Type.InstId,
+};
+
 /// What instance discovery asks of the solver that solved the program:
 /// instantiation copies nothing, so the images an occurrence is compared
 /// by, and those an instance's types read, are made and expanded here.
@@ -98,6 +107,7 @@ pub const ImageSource = struct {
     expandFn: *const fn (ctx: *anyopaque, root: Type.TypeVarId) Allocator.Error!void,
     composeFn: *const fn (ctx: *anyopaque, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId,
     openFn: *const fn (ctx: *anyopaque, group: u32) Allocator.Error!void,
+    delayedReadsFn: *const fn (ctx: *anyopaque) *std.ArrayList(DelayedRead),
 
     /// `ty`, a type of the group `inst` instantiates, read through `inst`,
     /// and the part of `inst` the result was not read through, if any.
@@ -113,6 +123,12 @@ pub const ImageSource = struct {
     /// The chain holding `inner`'s bases and then `outer`'s.
     fn compose(self: ImageSource, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
         return try self.composeFn(self.ctx, inner, outer);
+    }
+
+    /// The delayed reads the expansions since the last call made, for the
+    /// caller to consume and clear.
+    fn delayedReads(self: ImageSource) *std.ArrayList(DelayedRead) {
+        return self.delayedReadsFn(self.ctx);
     }
 
     /// Let the delayed images living in `group`'s types expand in place.
@@ -288,6 +304,13 @@ pub const Table = struct {
             Common.invariant("an occurrence under a further instance was never assigned an instance");
         return self.row_class.items[@backingInt(occ.row)].get() orelse
             Common.invariant("an instantiation row was never assigned an instance");
+    }
+
+    /// Whether `ty`, a body type of `group`, is one each further instance of
+    /// `group` reads under its own environment.
+    pub fn readsUnderInstance(self: *const Table, group: u32, ty: Type.TypeVarId) bool {
+        const copied = self.copied[group] orelse return false;
+        return copied.types.contains(ty);
     }
 
     fn copiedTypes(self: *const Table, env: Env) ?*const collections.DenseMapUnmanaged(Type.TypeVarId, void) {
@@ -702,7 +725,9 @@ const Discovery = struct {
             const ty_content = self.types().get(ty);
             if (ty_content != .image) continue;
             if (t.group_classes[poly_.row(ty_content.image.inst).home] != 0) continue;
-            try self.images.expand(ty);
+            // A delayed read reads as the body type it stands for.
+            if (t.canon.contains(.global(ty))) continue;
+            try self.expandImage(ty);
         }
         try self.noteNewRows();
 
@@ -795,8 +820,27 @@ const Discovery = struct {
     /// `ref` resolved, with its content expanded if it was a delayed image.
     fn resolved(self: *Discovery, ref: Ref) Allocator.Error!Ref {
         const result = resolve(self.program, ref);
-        if (self.types().get(result.ty) == .image) try self.images.expand(result.ty);
+        if (self.types().get(result.ty) == .image) try self.expandImage(result.ty);
         return result;
+    }
+
+    /// Give the delayed image at `root` its content. A type of an earlier
+    /// visited group that the content reads through the rest of a chain is
+    /// that group's own type under the instance the rest is assigned, as it
+    /// is for a row (`chainImage`); the content names it by a delayed read,
+    /// which resolves to that type under that instance.
+    fn expandImage(self: *Discovery, root: Type.TypeVarId) Allocator.Error!void {
+        try self.images.expand(root);
+        const reads = self.images.delayedReads();
+        if (reads.items.len == 0) return;
+        defer reads.clearRetainingCapacity();
+        try self.noteNewRows();
+        const t = self.table();
+        for (reads.items) |read| {
+            const class = t.row_class.items[@backingInt(read.rest)].get() orelse 0;
+            const env = t.classEnv(self.poly().row(read.rest).group, class);
+            try t.canon.put(self.allocator, .global(read.image), resolve(self.program, .{ .ty = read.ty, .env = env }));
+        }
     }
 
     fn setClass(self: *Discovery, occ: Occ, class: u32) Allocator.Error!void {
@@ -1008,7 +1052,7 @@ const Discovery = struct {
             const members = switch (value) {
                 .lambda_set => |span| span,
                 .erased => |erased| erased.members,
-                else => continue,
+                .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => continue,
             };
             // Multiplicity of a lambda is not a discriminator: members at
             // equivalent instantiations count once (`membersMatch`).
