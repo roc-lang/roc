@@ -23603,12 +23603,12 @@ const BodyContext = struct {
     inline_literal_inner: ?ExprSite = null,
     /// Whether a value-form expression its body keeps with a constructor
     /// spine (`inlineLiteralHasParts`) is having its initializer lowered,
-    /// outside any part of it. Each non-empty list in
-    /// that initializer is a part of the expression and lowers as its own
-    /// nested candidate (`inlineLiteralSite`), so a constructor-specialization
-    /// read of that part names its static data instead of rebuilding it on
-    /// the heap, as a restored constant's parts do
-    /// (`static_data_part_root`). A part's own initializer has no parts.
+    /// outside any part of it. Each non-empty list in that initializer is a
+    /// part of the expression and lowers as its own nested candidate
+    /// (`inlineLiteralSite`), so a constructor-specialization read of that
+    /// part names its static data instead of rebuilding it on the heap, as a
+    /// restored constant's parts do (`static_data_part_root`). A part's own
+    /// initializer has no parts.
     inline_literal_parts: bool = false,
     /// Generated local for the top-level constant root currently being
     /// restored. Recursive references to that exact checked const identity

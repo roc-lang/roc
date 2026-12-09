@@ -2703,11 +2703,11 @@ any other image data.
   and expression (`StaticDataValue.inline_literal`); LIR lowering then treats
   it exactly as a stored constant's candidate. Unless the expression is
   itself a list, each non-empty list in that initializer, outside another
-  such list, is a part of the expression and
-  is a static data candidate of its own, requested by its own expression,
-  exactly as a restored constant's lists and boxes are parts of it: a
-  SpecConstr specialization on the expression's known shape that reads the
-  part names its static data instead of rebuilding the list at runtime.
+  such list, is a part of the expression and a static data candidate of its
+  own, requested by its own expression, exactly as a restored constant's
+  lists and boxes are parts of it: a SpecConstr specialization on the
+  expression's known shape that reads the part names its static data
+  instead of rebuilding the list at runtime.
 
 A listed expression in a function called from many places is one static
 datum per program, read at every call. Equal listed expressions in one
