@@ -6182,6 +6182,8 @@ fn computeUniquenessDetailed(
     defer join_incoming_stmts.deinit(allocator);
     var join_targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
     defer join_targets.deinit(allocator);
+    var returned = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    defer returned.deinit(allocator);
     var field_stores = std.ArrayList(FieldStoreEdge).empty;
     defer field_stores.deinit(allocator);
     var mask_aliases = std.ArrayList(MaskAliasEdge).empty;
@@ -6686,7 +6688,10 @@ fn computeUniquenessDetailed(
             },
             // Returning is the value's consuming use: the unit moves to the
             // caller, which feeds the per-proc unique-return solve.
-            .ret => |ret_stmt| try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index)),
+            .ret => |ret_stmt| {
+                try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index));
+                if (marks.indexOf(ret_stmt.value)) |value| returned.set(value);
+            },
             .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| {
                 try marks.consumeAt(allocator, &consumes, message, @intCast(stmt_index));
             },
@@ -6810,6 +6815,12 @@ fn computeUniquenessDetailed(
     // definitions aliasing one source bind the same value whichever runs --
     // emission unshares a statement suffix that several paths reach into one
     // copy per path -- so each is its own transfer edge from that source.
+    // A returned local bound more than once is the result cell of the
+    // conditional whose arms each assign it and return it, exactly as a join
+    // result cell is the parameter its arms assign before jumping.
+    returned.setIntersection(multi_def);
+    join_targets.setUnion(returned);
+
     const cell_edge_counts = try allocator.alloc(u32, local_count);
     defer allocator.free(cell_edge_counts);
     @memset(cell_edge_counts, 0);
@@ -8111,6 +8122,96 @@ test "uniqueness seed masks compose through direct calls" {
     var metrics: UniquenessMetrics = .{};
     try UniquenessOracleState.compare(&f, rc, &solution, .none, &metrics);
     try std.testing.expectEqual(@as(arc_sig.ParamMask, 0b01), solution.unique_seed_masks[@backingInt(top)]);
+}
+
+test "uniqueness keeps the origin of a result each branch assigns and returns" {
+    // An `if` whose value the procedure returns assigns its result in each
+    // branch and returns it there: one branch aliases a fresh list, the
+    // other builds one. Whichever branch ran, the returned value is fresh.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const flag = try f.local(.u8);
+    const fresh = try f.local(f.list);
+    const result = try f.local(f.list);
+    const aliased = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = fresh,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_ref = .{ .target = result, .op = .local(fresh), .next = try f.ret(result) } }, .test_fixture),
+    } }, .test_fixture);
+    const built = try f.store.addCFStmt(.{ .assign_list = .{ .target = result, .elems = try f.store.addLocalSpan(&.{}), .next = try f.ret(result) } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = aliased }}),
+        .default_branch = built,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.list);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+}
+
+test "uniqueness keeps the fields of a record each branch assigns and returns" {
+    // One branch returns a callee's fresh pair and the other builds a fresh
+    // pair, each assigning the returned result directly: both fields are
+    // fresh on either branch.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const callee_first = try f.local(f.list);
+    const callee_second = try f.local(f.list);
+    const callee_pair = try f.local(f.pair);
+    const callee_body = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = callee_first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = callee_second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = callee_pair, .fields = try f.store.addLocalSpan(&.{ callee_first, callee_second }), .next = try f.ret(callee_pair) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const callee = try f.proc(&.{}, callee_body, f.pair);
+
+    const flag = try f.local(.u8);
+    const first = try f.local(f.list);
+    const second = try f.local(f.list);
+    const result = try f.local(f.pair);
+    const from_call = try f.call(result, callee, &.{}, try f.ret(result));
+    const built = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = result, .fields = try f.store.addLocalSpan(&.{ first, second }), .next = try f.ret(result) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = built }}),
+        .default_branch = from_call,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.pair);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(callee).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(callee).ret_unique_fields);
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(proc).ret_unique_fields);
 }
 
 test "uniqueness vetoes a join cell's field that a call definition does not vouch for" {

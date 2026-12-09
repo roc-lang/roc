@@ -30586,9 +30586,10 @@ Several definitions do not by themselves lose a value's origin. An alias
 target whose every definition aliases one source keeps that source's origin,
 each definition being its own transfer edge: emission unshares a statement
 suffix that several paths reach into one copy per path, so the procedure the
-certifier reads binds such a target once on each path. A join
-result cell—the parameter a conditional's arms assign directly before
-jumping to the join, often declared by several nested joins—keeps a
+certifier reads binds such a target once on each path. A result
+cell—the join parameter a conditional's arms assign directly before
+jumping to the join, often declared by several nested joins, or the local
+they assign directly before each returns it—keeps a
 tracked origin when every definition is a birth, a join declaration, an
 alias, or a committed field take, each alias or take being one of the cell's
 incoming edges alongside its explicit initializations; whichever arm ran,

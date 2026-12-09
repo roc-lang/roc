@@ -17192,7 +17192,9 @@ test "issue 12868: an if/else body copies its large result no more than the earl
 
     const if_else_copies = try issue12868RecursiveFunctionCopies(if_else, payload_bytes);
     const early_return_copies = try issue12868RecursiveFunctionCopies(early_return, payload_bytes);
-    if (if_else_copies > early_return_copies) {
+    // The early-return spelling must still move its payload with a whole
+    // `llvm.memcpy`; otherwise the counts no longer measure the copies.
+    if (early_return_copies == 0 or if_else_copies > early_return_copies) {
         std.debug.print("payload-sized copies in optimized `advance`: if/else {d}, early return {d}\n", .{ if_else_copies, early_return_copies });
         return error.TestUnexpectedResult;
     }
