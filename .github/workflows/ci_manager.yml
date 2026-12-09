@@ -740,16 +740,33 @@ jobs:
         run: |
           set -eu
 
+          # FreeBSD hands process entry the initial stack in %rdi and aligns
+          # %rsp separately, leaving %rsp 8 bytes below argc whenever argc
+          # lands on a 16-byte boundary. Its stack ASLR moves argc in 8-byte
+          # steps, so FreeBSD runs here disable ASLR, and each extra
+          # 16-byte environment string (with its 8-byte envp slot) moves argc
+          # by 24 bytes: consecutive runs start with argc at both alignments.
+          # NetBSD hands process entry the initial stack in %rsp itself.
+          case "${{ matrix.os }}" in
+            freebsd) fixed_stack="proccontrol -m aslr -s disable" ;;
+            netbsd) fixed_stack="" ;;
+          esac
+
           for opt in ${{ matrix.opts }}; do
             exe="./hello_${{ matrix.target }}_$opt"
             chmod +x "$exe"
-            output="$("$exe")"
-            echo "$opt: $output"
+            extra_env=""
+            for run in 1 2 3 4; do
+              # "ROC_CI_PAD_<run>=xy" plus its terminating NUL is 16 bytes.
+              extra_env="$extra_env ROC_CI_PAD_$run=xy"
+              output="$($fixed_stack env $extra_env "$exe")"
+              echo "$opt ($run extra environment variables): $output"
 
-            if [ "$output" != "Hello, World!" ]; then
-              echo "Expected 'Hello, World!' from $exe but got '$output'."
-              exit 1
-            fi
+              if [ "$output" != "Hello, World!" ]; then
+                echo "Expected 'Hello, World!' from $exe with $run extra environment variables but got '$output'."
+                exit 1
+              fi
+            done
           done
 
   finish:

@@ -847,6 +847,282 @@ test "tce loop-back copies swapped params through temps" {
     try std.testing.expectEqual(@as(u64, 1), try runProcU64Args(allocator, &store, &layouts, proc, &runtime_env, &.{ 1, 2, 100 }));
 }
 
+// Repro for https://github.com/roc-lang/roc/issues/13635: a self tail call
+// that swaps two struct parameters. The loop-back transfer copies one
+// parameter into a temporary before overwriting it, and that copy must keep
+// the value the parameter held when it was taken, including once the struct
+// parameters are split into one join parameter per field.
+test "tce loop-back keeps swapped struct params apart once joins are scalarized" {
+    try expectSwappedParamsStayApart(.record);
+}
+
+// The same swap over single-variant tag parameters, which scalarize to their
+// payloads.
+test "tce loop-back keeps swapped single-tag params apart once joins are scalarized" {
+    try expectSwappedParamsStayApart(.single_tag);
+}
+
+fn expectSwappedParamsStayApart(wrapper: enum { record, single_tag }) TrmcLirTestError!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const wrapped = switch (wrapper) {
+        .record => try layouts.putStructFields(&.{.{ .index = 0, .layout = .u64 }}),
+        .single_tag => try layouts.putTagUnion(&.{.u64}),
+    };
+
+    var b = ProcBuilder.init(&store);
+    defer b.deinit(allocator);
+
+    // swap = |a, b, n| if n == 0 { a.x - b.x } else { swap(b, a, n - 1) }
+    const a_a = try b.addLocal(allocator, wrapped);
+    const a_b = try b.addLocal(allocator, wrapped);
+    const a_n = try b.addLocal(allocator, .u64);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(9),
+        .args = try store.addLocalSpan(&.{ a_a, a_b, a_n }),
+        .ret_layout = .u64,
+    }, .none);
+    var tail_builder = lir.TailCallBuilder.init(allocator, proc);
+    defer tail_builder.deinit();
+    store.tail_call_builder = &tail_builder;
+    defer store.tail_call_builder = null;
+
+    const zero = try b.addLocal(allocator, .u64);
+    const cond = try b.addLocal(allocator, .bool);
+    const one = try b.addLocal(allocator, .u64);
+    const m = try b.addLocal(allocator, .u64);
+    const r = try b.addLocal(allocator, .u64);
+    const ax = try b.addLocal(allocator, .u64);
+    const bx = try b.addLocal(allocator, .u64);
+    const diff = try b.addLocal(allocator, .u64);
+
+    const ret_diff = try store.addCFStmt(.{ .ret = .{ .value = diff } }, .test_fixture);
+    const mk_diff = try lowLevelStmt(&store, diff, .num_int_sub_wrap, &.{ ax, bx }, ret_diff);
+    const read_bx = try store.addCFStmt(.{ .assign_ref = .{
+        .target = bx,
+        .op = switch (wrapper) {
+            .record => .field(a_b, 0),
+            .single_tag => .tagPayloadStruct(a_b, 0, 0),
+        },
+        .next = mk_diff,
+    } }, .test_fixture);
+    const read_ax = try store.addCFStmt(.{ .assign_ref = .{
+        .target = ax,
+        .op = switch (wrapper) {
+            .record => .field(a_a, 0),
+            .single_tag => .tagPayloadStruct(a_a, 0, 0),
+        },
+        .next = read_bx,
+    } }, .test_fixture);
+    const ret_r = try store.addCFStmt(.{ .ret = .{ .value = r } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = r,
+        .proc = proc,
+        .args = try store.addLocalSpan(&.{ a_b, a_a, m }),
+        .next = ret_r,
+    } }, .test_fixture);
+    const mk_m = try lowLevelStmt(&store, m, .num_int_sub_wrap, &.{ a_n, one }, call);
+    const mk_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = mk_m,
+    } }, .test_fixture);
+    const branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = read_ax }});
+    const switch_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = branches,
+        .default_branch = mk_one,
+    } }, .test_fixture);
+    const mk_cond = try lowLevelStmt(&store, cond, .num_is_eq, &.{ a_n, zero }, switch_stmt);
+    const mk_zero = try store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = mk_cond,
+    } }, .test_fixture);
+    store.setProcSpecBody(proc, mk_zero);
+    store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
+
+    const tail_sites = try tail_builder.finish(&store);
+    store.getProcSpecPtr(proc).tail_calls = .of(tail_sites);
+    store.tail_call_builder = null;
+
+    // root = |x, y, n| swap(wrap(x), wrap(y), n)
+    const root_x = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_y = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_n = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_a = try store.addLocal(.{ .layout_idx = wrapped });
+    const root_b = try store.addLocal(.{ .layout_idx = wrapped });
+    const root_r = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_ret = try store.addCFStmt(.{ .ret = .{ .value = root_r } }, .test_fixture);
+    const root_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = root_r,
+        .proc = proc,
+        .args = try store.addLocalSpan(&.{ root_a, root_b, root_n }),
+        .next = root_ret,
+    } }, .test_fixture);
+    const mk_root_b = try store.addCFStmt(try wrapStmt(&store, wrapper == .record, root_b, root_y, root_call), .test_fixture);
+    const mk_root_a = try store.addCFStmt(try wrapStmt(&store, wrapper == .record, root_a, root_x, mk_root_b), .test_fixture);
+    const root = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(10),
+        .args = try store.addLocalSpan(&.{ root_x, root_y, root_n }),
+        .body = .some(mk_root_a),
+        .ret_layout = .u64,
+    }, .none);
+    store.getProcSpecPtr(root).frame_locals = try store.addLocalSpan(&.{ root_x, root_y, root_n, root_a, root_b, root_r });
+
+    try lir.Trmc.run(&store, &layouts);
+    try std.testing.expectEqual(LIR.TailTransform.tce, store.getProcSpecImmediate(proc).tail_transform);
+    try lir.ScalarizeJoins.run(&store, &layouts);
+    _ = try lir.Arc.insert(&store, &layouts, .{});
+
+    // An even swap count leaves the parameters in place and an odd one
+    // exchanges them, so the difference is 4 or -4, never 0.
+    try std.testing.expectEqual(@as(u64, 4), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 7, 3, 0 }));
+    try std.testing.expectEqual(@as(u64, 4), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 7, 3, 2 }));
+    try std.testing.expectEqual(@as(u64, 0) -% 4, try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 7, 3, 1 }));
+    try std.testing.expectEqual(@as(u64, 0) -% 4, try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 7, 3, 3 }));
+}
+
+// A self tail call whose struct argument is built from a parameter the same
+// transfer rewrites: `count = |r, n| if n == 0 { r.x } else { count({ x: n }, n - 1) }`.
+// Once the struct parameter is split into per-field parameters, the literal's
+// operand must still be read where the literal was built, before the loop-back
+// transfer writes the new `n`.
+test "tce loop-back reads a struct argument where it was built once joins are scalarized" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const record = try layouts.putStructFields(&.{.{ .index = 0, .layout = .u64 }});
+
+    var b = ProcBuilder.init(&store);
+    defer b.deinit(allocator);
+
+    const a_r = try b.addLocal(allocator, record);
+    const a_n = try b.addLocal(allocator, .u64);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(9),
+        .args = try store.addLocalSpan(&.{ a_r, a_n }),
+        .ret_layout = .u64,
+    }, .none);
+    var tail_builder = lir.TailCallBuilder.init(allocator, proc);
+    defer tail_builder.deinit();
+    store.tail_call_builder = &tail_builder;
+    defer store.tail_call_builder = null;
+
+    const zero = try b.addLocal(allocator, .u64);
+    const cond = try b.addLocal(allocator, .bool);
+    const one = try b.addLocal(allocator, .u64);
+    const m = try b.addLocal(allocator, .u64);
+    const next_r = try b.addLocal(allocator, record);
+    const result = try b.addLocal(allocator, .u64);
+    const rx = try b.addLocal(allocator, .u64);
+
+    const ret_rx = try store.addCFStmt(.{ .ret = .{ .value = rx } }, .test_fixture);
+    const read_rx = try store.addCFStmt(.{ .assign_ref = .{
+        .target = rx,
+        .op = .field(a_r, 0),
+        .next = ret_rx,
+    } }, .test_fixture);
+    const ret_result = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = proc,
+        .args = try store.addLocalSpan(&.{ next_r, m }),
+        .next = ret_result,
+    } }, .test_fixture);
+    const mk_m = try lowLevelStmt(&store, m, .num_int_sub_wrap, &.{ a_n, one }, call);
+    const mk_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = mk_m,
+    } }, .test_fixture);
+    const mk_next_r = try store.addCFStmt(.{ .assign_struct = .{
+        .target = next_r,
+        .fields = try store.addLocalSpan(&.{a_n}),
+        .next = mk_one,
+    } }, .test_fixture);
+    const branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = read_rx }});
+    const switch_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = branches,
+        .default_branch = mk_next_r,
+    } }, .test_fixture);
+    const mk_cond = try lowLevelStmt(&store, cond, .num_is_eq, &.{ a_n, zero }, switch_stmt);
+    const mk_zero = try store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = mk_cond,
+    } }, .test_fixture);
+    store.setProcSpecBody(proc, mk_zero);
+    store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
+
+    const tail_sites = try tail_builder.finish(&store);
+    store.getProcSpecPtr(proc).tail_calls = .of(tail_sites);
+    store.tail_call_builder = null;
+
+    // root = |x, n| count({ x }, n)
+    const root_x = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_n = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_r = try store.addLocal(.{ .layout_idx = record });
+    const root_result = try store.addLocal(.{ .layout_idx = .u64 });
+    const root_ret = try store.addCFStmt(.{ .ret = .{ .value = root_result } }, .test_fixture);
+    const root_call = try store.addCFStmt(.{ .assign_call = .{
+        .target = root_result,
+        .proc = proc,
+        .args = try store.addLocalSpan(&.{ root_r, root_n }),
+        .next = root_ret,
+    } }, .test_fixture);
+    const mk_root_r = try store.addCFStmt(try wrapStmt(&store, true, root_r, root_x, root_call), .test_fixture);
+    const root = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(10),
+        .args = try store.addLocalSpan(&.{ root_x, root_n }),
+        .body = .some(mk_root_r),
+        .ret_layout = .u64,
+    }, .none);
+    store.getProcSpecPtr(root).frame_locals = try store.addLocalSpan(&.{ root_x, root_n, root_r, root_result });
+
+    try lir.Trmc.run(&store, &layouts);
+    try std.testing.expectEqual(LIR.TailTransform.tce, store.getProcSpecImmediate(proc).tail_transform);
+    try lir.ScalarizeJoins.run(&store, &layouts);
+    _ = try lir.Arc.insert(&store, &layouts, .{});
+
+    // The last literal is built while `n` is 1.
+    try std.testing.expectEqual(@as(u64, 100), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 100, 0 }));
+    try std.testing.expectEqual(@as(u64, 1), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 100, 1 }));
+    try std.testing.expectEqual(@as(u64, 1), try runProcU64Args(allocator, &store, &layouts, root, &runtime_env, &.{ 100, 5 }));
+}
+
+/// `target = { value }` when `record`, else `target = W(value)`.
+fn wrapStmt(store: *LirStore, record: bool, target: LocalId, value: LocalId, next: CFStmtId) TrmcLirTestError!LIR.CFStmt {
+    if (record) return .{ .assign_struct = .{
+        .target = target,
+        .fields = try store.addLocalSpan(&.{value}),
+        .next = next,
+    } };
+    return .{ .assign_tag = .{
+        .target = target,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = value,
+        .next = next,
+    } };
+}
+
 test "mixed construct and plain-tail branches both become jumps" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
