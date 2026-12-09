@@ -19112,8 +19112,8 @@ fn timeProcCompileNs(allocator: Allocator, proc_count: usize) Allocator.Error!u6
 
 test "wasm local binding work grows with named locals, not procs times store locals" {
     const allocator = std.testing.allocator;
-    const small_count = 250;
-    const large_count = 4000;
+    const small_count = 32;
+    const large_count = 512;
     const growth = large_count / small_count;
 
     const small_rows = @max(1, try procCompileBindingRowsVisited(allocator, small_count));

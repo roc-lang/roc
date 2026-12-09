@@ -25,6 +25,11 @@ const shallow_stack_bytes = 2 * 1024 * 1024;
 /// state, so its ownership facts cost the square of its depth.
 const loop_depth = 300;
 
+/// Monotype lowering instantiates the type of each lambda and of each
+/// application of a curried function, and that type nests as deeply as the
+/// levels that remain, so its work costs the square of the nesting depth.
+const lambda_depth = 500;
+
 /// Each level of a custom-parser chain compiles a complete derived record
 /// parser. Compilation is linear in the depth, but that per-level cost is far
 /// higher than any other case's, so the chain nests less deeply.
@@ -268,12 +273,9 @@ const cases = [_]TestCase{
     .{
         .name = "issue 11698: curried lambdas",
         .source_kind = .module,
-        .source = "f = " ++ repeat("|_| ", depth) ++ "1.U64\nmain = f" ++ repeat("(0)", depth) ++ "\n",
+        .source = "f = " ++ repeat("|_| ", lambda_depth) ++ "1.U64\nmain = f" ++ repeat("(0)", lambda_depth) ++ "\n",
         .expected = .{ .inspect_str = "1" },
-        .stack_bytes = stack_bytes,
-        // Ignored under specialization until
-        // https://github.com/roc-lang/roc/issues/13560 is fixed.
-        .ignore = .{ .issue = 13560, .strategy = .lss },
+        .stack_bytes = shallow_stack_bytes,
     },
     .{
         .name = "issue 11698: deep equality",

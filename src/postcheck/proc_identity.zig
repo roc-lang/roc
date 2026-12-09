@@ -125,7 +125,7 @@ pub const Renderer = struct {
         const fn_ref = self.renderedRef(solved_fn_ty);
         const signature = switch (self.types().get(fn_ref.ty)) {
             .func => |func| func,
-            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .lambda_set, .erased, .zst, .hole, .mono => Common.invariant("procedure identity requires a solved function signature"),
+            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .lambda_set, .erased, .zst, .hole, .mono, .image => Common.invariant("procedure identity requires a solved function signature"),
         };
         writeBytes(&hasher, "args");
         const args = self.types().span(signature.args);
@@ -296,7 +296,7 @@ const Engine = struct {
         const env = self.tys.items[node].env;
         const content = renderer.types().get(self.tys.items[node].ty);
         switch (content) {
-            .mono, .link, .unbound => Common.invariant("unresolved Lambda Solved type reached procedure identity rendering"),
+            .mono, .image, .link, .unbound => Common.invariant("unresolved Lambda Solved type reached procedure identity rendering"),
             .primitive => |primitive| {
                 try self.putBytes("primitive");
                 try self.putBytes(@tagName(primitive));
