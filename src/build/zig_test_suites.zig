@@ -43,6 +43,7 @@ pub const suites = [_]Suite{
     .{ .suffix = "interpreter-boundary-link", .coverage = .minici },
     .{ .suffix = "machine-code-shim-archive", .coverage = .minici },
     .{ .suffix = "archive-member-names", .coverage = .minici },
+    .{ .suffix = "default-platform-realloc", .coverage = .minici },
     .{ .suffix = "tidy-unit", .coverage = .{ .elsewhere = "ci_manager.yml's source-check job runs it: it tests a source check, needs no build-ci output, and its result is the same on every host" } },
     .{ .suffix = "restamp-zig-cache", .coverage = .{ .elsewhere = "ci_manager.yml's source-check job runs it: it tests a CI tool, needs no build-ci output, and its result is the same on every host" } },
 };
