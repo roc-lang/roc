@@ -9,8 +9,8 @@ import pf.Host
 Inst := [Inst((U64 -> (Inst, U64)))]
 Block : { tag : U64, children : List(Inst) }
 
-noop : {} -> Inst
-noop = |_| Inst(|x| (noop({}), x))
+noop : () -> Inst
+noop = || Inst(|x| (noop(), x))
 
 call : Inst, U64 -> (Inst, U64)
 call = |Inst(f), pos| f(pos)
@@ -18,7 +18,7 @@ call = |Inst(f), pos| f(pos)
 fire : Block, U64 -> (Block, U64)
 fire = |block, pos| {
 	{ tag, children } = block
-	{ list, prev } = children.replace(0, noop({})) ?? crash "child"
+	{ list, prev } = children.replace(0, noop()) ?? crash "child"
 	(next, out) = call(prev, pos + 1)
 	({ tag, children: list.set(0, next) ?? crash "child" }, out)
 }
