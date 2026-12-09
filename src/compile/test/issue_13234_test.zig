@@ -40,10 +40,13 @@ const app =
 
 var measured_lists: usize = 0;
 
-/// Count the list constructions in every procedure body of the program.
+/// Count the non-empty list constructions, each of which allocates, in every
+/// procedure body the program runs. A static data initializer runs only at
+/// compile time, to build its datum.
 fn countLists(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
     var lists: usize = 0;
     for (store.getProcSpecs()) |proc| {
+        if (proc.is_static_initializer) continue;
         const body = proc.body.get() orelse continue;
         var pending: std.ArrayList(lir.LIR.CFStmtId) = .empty;
         defer pending.deinit(std.testing.allocator);
@@ -52,7 +55,8 @@ fn countLists(store: *const lir.LirStore, _: *const layout.Store) harness.LowerT
         try pending.append(std.testing.allocator, body);
         while (pending.pop()) |id| {
             if ((try visited.getOrPut(id)).found_existing) continue;
-            if (store.getCFStmt(id) == .assign_list) lists += 1;
+            const stmt = store.getCFStmt(id);
+            if (stmt == .assign_list and stmt.assign_list.elems.len != 0) lists += 1;
             try lir.BodyClone.appendSuccessors(store, &pending, id, std.testing.allocator);
         }
     }

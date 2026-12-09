@@ -2701,8 +2701,9 @@ any other image data.
   every other listed expression as a static data candidate whose initializer
   is the expression's own value (`InlineLiteralTask`), requested by module
   and expression (`StaticDataValue.inline_literal`); LIR lowering then treats
-  it exactly as a stored constant's candidate. Each non-empty list in that
-  initializer, outside another such list, is a part of the expression and
+  it exactly as a stored constant's candidate. Unless the expression is
+  itself a list, each non-empty list in that initializer, outside another
+  such list, is a part of the expression and
   is a static data candidate of its own, requested by its own expression,
   exactly as a restored constant's lists and boxes are parts of it: a
   SpecConstr specialization on the expression's known shape that reads the

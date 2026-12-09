@@ -6295,6 +6295,22 @@ fn inlineLiteralUsesStaticData(view: ModuleView, expr: CIR.Expr.Idx) bool {
     };
 }
 
+/// Whether `expr` is a value-form expression its body keeps whose lists are
+/// parts of it (`inline_literal_parts`): one with a constructor spine, as a
+/// restored constant has one (`staticDataPartRootFor`). A list's items are
+/// no spine, since SpecConstr has no symbolic list shape to read a part
+/// through, and a part has no parts of its own.
+fn inlineLiteralHasParts(view: ModuleView, expr: CIR.Expr.Idx) bool {
+    if (!view.compile_time_roots.isInlineLiteral(expr)) return false;
+    var current = expr;
+    while (true) switch (view.bodies.exprDataKind(current)) {
+        .block => current = view.bodies.exprDataOf(current, .block).final_expr,
+        .list, .empty_list => return false,
+        .nominal, .tuple, .record, .tag => return true,
+        .numeral, .str, .str_segment, .zero_argument_tag, .empty_record, .bytes_literal, .lookup_local, .lookup_external, .lookup_required, .match_, .if_, .call, .closure, .lambda, .binop, .unary_minus, .field_access, .dispatch_call, .interpolation, .structural_eq, .structural_hash, .method_eq, .type_dispatch_call, .tuple_access, .runtime_error, .crash, .dbg, .expect_err, .expect, .ellipsis, .anno_only, .break_, .return_, .for_, .hosted_lambda, .run_low_level => Common.invariant("a value-form expression read from static data is not a list or construction"),
+    };
+}
+
 /// The storage a value-form expression its body keeps needs: a string's
 /// backing for a string literal, possibly inside nominal wrappers, and an
 /// aggregate otherwise.
@@ -23585,8 +23601,9 @@ const BodyContext = struct {
     /// value is being lowered as its static data candidate's initializer
     /// (`InlineLiteralTask`). The step that lowers the value consumes it.
     inline_literal_inner: ?ExprSite = null,
-    /// Whether a value-form expression its body keeps is having its
-    /// initializer lowered, outside any part of it. Each non-empty list in
+    /// Whether a value-form expression its body keeps with a constructor
+    /// spine (`inlineLiteralHasParts`) is having its initializer lowered,
+    /// outside any part of it. Each non-empty list in
     /// that initializer is a part of the expression and lowers as its own
     /// nested candidate (`inlineLiteralSite`), so a constructor-specialization
     /// read of that part names its static data instead of rebuilding it on
@@ -38483,7 +38500,7 @@ const BodyContext = struct {
             task.enclosing_inner = self.inline_literal_inner;
             task.enclosing_parts = self.inline_literal_parts;
             self.inline_literal_inner = task.expr;
-            self.inline_literal_parts = self.view.compile_time_roots.isInlineLiteral(exprSourceNode(self.view, task.expr).?);
+            self.inline_literal_parts = inlineLiteralHasParts(self.view, exprSourceNode(self.view, task.expr).?);
             return switch (task.inner) {
                 .cell => |cell| requestLowerTask(self, .{ .cell_inner = .{ .expr = task.expr, .cell = cell.cell, .expected_node = cell.expected_node } }),
                 .ty => |ty| requestLowerTask(self, .{ .type_inner = .{ .expr = task.expr, .ty = ty } }),
