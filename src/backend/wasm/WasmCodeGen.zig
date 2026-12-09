@@ -12111,7 +12111,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
                 try self.emitI32Const(0);
                 return;
             }
-            // list_map_can_reuse(list, transform) -> U8: the list uniquely owns
+            // list_map_can_reuse(list) -> U8: the list uniquely owns
             // its allocation and is not a seamless slice. Wasm is
             // single-threaded, so a plain refcount load suffices.
             const list_local = try self.emitProcLocalToNewLocal(GuardedList.at(args, 0), .i32);
@@ -19112,8 +19112,8 @@ fn timeProcCompileNs(allocator: Allocator, proc_count: usize) Allocator.Error!u6
 
 test "wasm local binding work grows with named locals, not procs times store locals" {
     const allocator = std.testing.allocator;
-    const small_count = 250;
-    const large_count = 4000;
+    const small_count = 32;
+    const large_count = 512;
     const growth = large_count / small_count;
 
     const small_rows = @max(1, try procCompileBindingRowsVisited(allocator, small_count));

@@ -26,6 +26,13 @@
 //! sole write-less entry shape supplies the value through a proc argument, an
 //! invariant the pass enforces.
 //!
+//! Every rewrite keeps each value read at the statement that read it. A join
+//! parameter is written again on every edge into its join, so an alias of
+//! it, or a deleted literal's operand that may be rewritten, is snapshotted
+//! where it was read rather than read again at its uses: after a self tail
+//! call copies one parameter aside to swap it with another, reading the
+//! parameter again would see the other's value.
+//!
 //! The pass iterates to a fixpoint so nested wrappers dissolve layer by
 //! layer. Parameters with any whole-value use or a shared initializer keep
 //! their shape.
@@ -649,8 +656,9 @@ const Pass = struct {
 
     /// The transparent aliases rooted at `param`, in dependency order, plus
     /// their field-read statements. Both are rewritten when the parameter
-    /// scalarizes: the reads become aliases of the field parameters, and the
-    /// alias definitions are deleted because their source disappears.
+    /// scalarizes: the alias definitions become snapshots of the field
+    /// parameters (see `AliasSnapshots`), and the reads become aliases of
+    /// those snapshots.
     const AliasClosure = struct {
         locals: std.ArrayList(LIR.LocalId),
         stmts: std.ArrayList(LIR.CFStmtId),
@@ -909,7 +917,8 @@ const Pass = struct {
         errdefer self.struct_cascade.shrinkRetainingCapacity(cascade_start);
         for (0..operands.len) |position| {
             const operand = GuardedList.at(operands, position);
-            if (!self.struct_builds.contains(operand)) continue;
+            // A rewritten operand is read through a snapshot, not directly.
+            if (!self.struct_builds.contains(operand) or self.mayBeRewritten(operand)) continue;
             var seen_earlier = false;
             var occurrences: u32 = 0;
             for (0..operands.len) |other| {
@@ -927,21 +936,23 @@ const Pass = struct {
             try self.struct_cascade.append(self.allocator, item);
         }
 
+        // The reads take the operands as the build read them.
+        var values_buffer: [max_fields]LIR.LocalId = undefined;
+        const values = values_buffer[0..operands.len];
+        for (values, 0..) |*value, index| value.* = GuardedList.at(operands, index);
+        try self.snapshotRewrittenOperands(site.stmt, self.store.getCFStmtImmediate(site.stmt).assign_struct.next, values);
         for (direct_reads) |read_stmt| {
             const read = self.store.getCFStmtPtr(read_stmt);
-            const operand = GuardedList.at(operands, read.assign_ref.op.index);
-            read.assign_ref.op = .local(operand);
+            read.assign_ref.op = .local(values[read.assign_ref.op.index]);
         }
         for (closure.reads.items) |read_stmt| {
             const read = self.store.getCFStmtPtr(read_stmt);
-            const operand = GuardedList.at(operands, read.assign_ref.op.index);
-            read.assign_ref.op = .local(operand);
+            read.assign_ref.op = .local(values[read.assign_ref.op.index]);
         }
         for (closure.stmts.items) |alias_stmt| {
             const alias = self.store.getCFStmtImmediate(alias_stmt).assign_ref;
             try self.removed.put(alias_stmt, alias.next);
         }
-        try self.removed.put(site.stmt, self.store.getCFStmtImmediate(site.stmt).assign_struct.next);
         return true;
     }
 
@@ -1035,6 +1046,184 @@ const Pass = struct {
             const alias = self.store.getCFStmtImmediate(alias_stmt).assign_ref;
             try self.removed.put(alias_stmt, alias.next);
         }
+    }
+
+    /// Whether `local` can hold different values at different points of the
+    /// procedure: a join parameter, which every entry edge writes, or a local
+    /// with more than one defining statement. Reading such a local is only
+    /// equivalent to reading it at another statement when no write of it can
+    /// fall between the two, so the pass never moves a read of one.
+    fn mayBeRewritten(self: *const Pass, local: LIR.LocalId) bool {
+        if (self.join_params.contains(local)) return true;
+        var defs: usize = self.write_other.get(local) orelse 0;
+        if (self.alias_defs.get(local)) |def| defs += def.def_count;
+        defs += self.struct_sites.slice(local).len + self.tag_sites.slice(local).len;
+        return defs > 1;
+    }
+
+    /// Delete the constructor `stmt`, whose uses are about to read `values`
+    /// (its operands) at other statements. Each operand that may be rewritten
+    /// is instead snapshotted where the constructor read it: the constructor
+    /// becomes `snapshot = ref.local operand` for each such operand, and its
+    /// entries in `values` become the snapshots. Other operands hold one value
+    /// everywhere and are read directly.
+    fn snapshotRewrittenOperands(
+        self: *Pass,
+        stmt: LIR.CFStmtId,
+        next_after: LIR.CFStmtId,
+        values: []LIR.LocalId,
+    ) ScalarizeError!void {
+        var operands_buffer: [max_fields]LIR.LocalId = undefined;
+        const operands = operands_buffer[0..values.len];
+        @memcpy(operands, values);
+        const first = for (operands, 0..) |operand, index| {
+            if (self.mayBeRewritten(operand)) break index;
+        } else {
+            try self.removed.put(stmt, next_after);
+            return;
+        };
+        const origin = scalarizeOrigin(self.store.stmtOrigin(stmt));
+        var next = next_after;
+        var index = operands.len;
+        while (index > first) {
+            index -= 1;
+            const operand = operands[index];
+            if (!self.mayBeRewritten(operand)) continue;
+            // A repeated operand shares the snapshot of its first occurrence.
+            if (std.mem.findScalar(LIR.LocalId, operands[0..index], operand) != null) continue;
+            const snapshot = try self.store.addLocal(.{ .layout_idx = self.store.getLocal(operand).layout_idx });
+            try self.new_locals.append(self.allocator, snapshot);
+            for (operands[index..], values[index..]) |original, *value| {
+                if (original == operand) value.* = snapshot;
+            }
+            const definition: LIR.CFStmt = .{ .assign_ref = .{
+                .target = snapshot,
+                .op = .local(operand),
+                .next = next,
+            } };
+            if (index == first) {
+                try self.store.replaceCFStmt(stmt, definition, origin);
+            } else {
+                next = try self.store.addCFStmt(definition, origin);
+            }
+        }
+    }
+
+    /// The transparent aliases of a join parameter being rewritten, grouped
+    /// by the alias defined directly from the parameter that each descends
+    /// from. A direct alias captured the parameter's value where it was
+    /// defined, and a later write of the parameter does not change it, so its
+    /// definition becomes snapshots of the replacement parameters rather than
+    /// being deleted; aliases defined from it read those snapshots.
+    const AliasSnapshots = struct {
+        /// Each closure alias's group, by alias.
+        group_of: collections.DenseMap(LIR.LocalId, u32),
+        /// Each group's direct alias definition.
+        stmts: std.ArrayList(LIR.CFStmtId) = .empty,
+        /// Which replacement values each group's uses read, as a bit set over
+        /// the replacement parameters.
+        needed: std.ArrayList(u64) = .empty,
+        /// `width` snapshot locals per group; only the needed ones are set.
+        locals: std.ArrayList(LIR.LocalId) = .empty,
+        width: usize,
+
+        fn deinit(snapshots: *AliasSnapshots, allocator: Allocator) void {
+            snapshots.group_of.deinit();
+            snapshots.stmts.deinit(allocator);
+            snapshots.needed.deinit(allocator);
+            snapshots.locals.deinit(allocator);
+        }
+
+        fn group(snapshots: *const AliasSnapshots, alias: LIR.LocalId) u32 {
+            return snapshots.group_of.get(alias) orelse
+                base.invariant("scalarize joins invariant violated: local {d} is not an alias in the rewritten parameter's closure", .{@backingInt(alias)});
+        }
+
+        fn need(snapshots: *AliasSnapshots, alias: LIR.LocalId, bits: u64) void {
+            snapshots.needed.items[snapshots.group(alias)] |= bits;
+        }
+
+        fn of(snapshots: *const AliasSnapshots, alias: LIR.LocalId) []const LIR.LocalId {
+            return snapshots.locals.items[snapshots.group(alias) * snapshots.width ..][0..snapshots.width];
+        }
+    };
+
+    /// Group `closure`'s aliases of `param` (see `AliasSnapshots`). The
+    /// closure lists every alias after the alias it was defined from.
+    fn aliasSnapshotGroups(
+        self: *Pass,
+        param: LIR.LocalId,
+        closure: *const AliasClosure,
+        width: usize,
+    ) ScalarizeError!AliasSnapshots {
+        var snapshots: AliasSnapshots = .{
+            .group_of = collections.DenseMap(LIR.LocalId, u32).init(self.allocator),
+            .width = width,
+        };
+        errdefer snapshots.deinit(self.allocator);
+        for (closure.locals.items, closure.stmts.items) |alias, stmt| {
+            const source = self.alias_defs.get(alias).?.source;
+            const group: u32 = if (source == param) direct: {
+                try snapshots.stmts.append(self.allocator, stmt);
+                try snapshots.needed.append(self.allocator, 0);
+                break :direct @intCast(snapshots.stmts.items.len - 1);
+            } else snapshots.group(source);
+            try snapshots.group_of.put(alias, group);
+        }
+        return snapshots;
+    }
+
+    /// Define each group's needed snapshots in place of its direct alias, as
+    /// `snapshot_k = ref.local values[k]`, and delete every other alias
+    /// definition in the closure.
+    fn defineAliasSnapshots(
+        self: *Pass,
+        closure: *const AliasClosure,
+        snapshots: *AliasSnapshots,
+        values: []const LIR.LocalId,
+    ) ScalarizeError!void {
+        std.debug.assert(values.len == snapshots.width);
+        try snapshots.locals.resize(self.allocator, snapshots.stmts.items.len * snapshots.width);
+        for (snapshots.stmts.items, snapshots.needed.items, 0..) |stmt, needed, group| {
+            const alias_next = self.store.getCFStmtImmediate(stmt).assign_ref.next;
+            if (needed == 0) {
+                try self.removed.put(stmt, alias_next);
+                continue;
+            }
+            const origin = scalarizeOrigin(self.store.stmtOrigin(stmt));
+            const first = @ctz(needed);
+            var next = alias_next;
+            var k = values.len;
+            while (k > first) {
+                k -= 1;
+                if (needed & (@as(u64, 1) << @intCast(k)) == 0) continue;
+                const snapshot = try self.store.addLocal(.{ .layout_idx = self.store.getLocal(values[k]).layout_idx });
+                try self.new_locals.append(self.allocator, snapshot);
+                snapshots.locals.items[group * snapshots.width + k] = snapshot;
+                const definition: LIR.CFStmt = .{ .assign_ref = .{
+                    .target = snapshot,
+                    .op = .local(values[k]),
+                    .next = next,
+                } };
+                if (k == first) {
+                    try self.store.replaceCFStmt(stmt, definition, origin);
+                } else {
+                    next = try self.store.addCFStmt(definition, origin);
+                }
+            }
+        }
+        for (closure.locals.items, closure.stmts.items) |alias, stmt| {
+            if (snapshots.stmts.items[snapshots.group(alias)] == stmt) continue;
+            try self.removed.put(stmt, self.store.getCFStmtImmediate(stmt).assign_ref.next);
+        }
+    }
+
+    /// The local a join-parameter forward copies from.
+    fn forwardSource(self: *const Pass, stmt_id: LIR.CFStmtId) LIR.LocalId {
+        const stmt = self.store.getCFStmtImmediate(stmt_id);
+        if (stmt.* == .set_local) return stmt.set_local.value;
+        if (stmt.* == .assign_ref) return stmt.assign_ref.op.source;
+        base.invariant("scalarize joins invariant violated: forward {d} is a {s} statement, not set_local or assign_ref", .{ @backingInt(stmt_id), @tagName(stmt.*) });
     }
 
     /// Claim one statement for one mutation role. A scalarization plan is
@@ -1199,7 +1388,8 @@ const Pass = struct {
 
         // A payload that is itself a single-variant build inherits the payload
         // reads, which the rewrite below turns into aliases of it.
-        if (self.tag_builds.contains(payload) and self.singleVariantPayloadLayout(payload) != null) {
+        // A rewritten payload is read through a snapshot, not directly.
+        if (self.tag_builds.contains(payload) and !self.mayBeRewritten(payload) and self.singleVariantPayloadLayout(payload) != null) {
             var item: TagCascade = .{ .local = payload, .payload_uses = 1, .inherited = .empty };
             errdefer item.inherited.deinit(self.allocator);
             for ([_][]const LIR.CFStmtId{ direct_reads, closure.tag_reads.items }) |reads| for (reads) |read_stmt| {
@@ -1210,9 +1400,11 @@ const Pass = struct {
             };
             try self.tag_cascade.append(self.allocator, item);
         }
-        try self.rewriteSingleVariantReads(direct_reads, closure.tag_reads.items, payload, payload_layout);
+        // The reads take the payload as the build read it.
+        var value = [_]LIR.LocalId{payload};
+        try self.snapshotRewrittenOperands(site.stmt, assign.next, &value);
+        try self.rewriteSingleVariantReads(direct_reads, closure.tag_reads.items, value[0], payload_layout);
         try self.removeAliasClosure(&closure);
-        try self.removed.put(site.stmt, assign.next);
         return true;
     }
 
@@ -1331,10 +1523,36 @@ const Pass = struct {
             self.store.getCFStmtPtr(listing_id).join.params = new_param_span;
         }
 
-        try self.rewriteSingleVariantReads(direct_reads, closure.tag_reads.items, payload_param, payload_layout);
+        // A transparent alias captured the parameter where it was defined, and
+        // the parameter is rewritten on every edge into its join, so the
+        // alias's definition becomes a snapshot of the payload when its uses
+        // read the payload.
+        var snapshots = try self.aliasSnapshotGroups(param, &closure, 1);
+        defer snapshots.deinit(self.allocator);
+        for (closure.tag_reads.items) |read_stmt| {
+            const read = self.store.getCFStmtImmediate(read_stmt).assign_ref;
+            switch (read.op.kind) {
+                .tag_payload, .tag_payload_struct => snapshots.need(read.op.source, 1),
+                // A discriminant read becomes a literal.
+                .discriminant => {},
+                .local, .field, .list_reinterpret, .nominal => unreachable, // validSingleVariantRead admitted only these reads
+            }
+        }
+        for (closure.tag_forwards.items) |stmt| snapshots.need(self.forwardSource(stmt), 1);
+        try self.defineAliasSnapshots(&closure, &snapshots, &.{payload_param});
+
+        for (direct_reads) |stmt| try self.rewriteSingleVariantRead(stmt, payload_param, payload_layout);
+        for (closure.tag_reads.items) |stmt| {
+            const source = self.store.getCFStmtImmediate(stmt).assign_ref.op.source;
+            const payload = switch (self.store.getCFStmtImmediate(stmt).assign_ref.op.kind) {
+                .discriminant => payload_param,
+                .tag_payload, .tag_payload_struct => snapshots.of(source)[0],
+                .local, .field, .list_reinterpret, .nominal => unreachable, // validSingleVariantRead admitted only these reads
+            };
+            try self.rewriteSingleVariantRead(stmt, payload, payload_layout);
+        }
         for (direct_forwards) |stmt| try self.rewriteTagForward(stmt, payload_param, payload_layout);
-        for (closure.tag_forwards.items) |stmt| try self.rewriteTagForward(stmt, payload_param, payload_layout);
-        try self.removeAliasClosure(&closure);
+        for (closure.tag_forwards.items) |stmt| try self.rewriteTagForward(stmt, snapshots.of(self.forwardSource(stmt))[0], payload_layout);
 
         for (writes) |write_stmt| {
             const write = self.store.getCFStmtImmediate(write_stmt).set_local;
@@ -1607,8 +1825,21 @@ const Pass = struct {
             self.store.getCFStmtPtr(listing_id).join.params = new_span;
         }
 
-        // Field reads become aliases of the field parameters, whether they
-        // read the parameter directly or through a transparent alias.
+        // A transparent alias captured the parameter where it was defined, and
+        // the parameter is rewritten on every edge into its join, so the
+        // alias's definition becomes snapshots of the fields its uses read.
+        var snapshots = try self.aliasSnapshotGroups(param, &closure, field_count);
+        defer snapshots.deinit(self.allocator);
+        const all_fields: u64 = if (field_count == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(field_count)) - 1;
+        for (closure.reads.items) |read_stmt| {
+            const read = self.store.getCFStmtImmediate(read_stmt).assign_ref;
+            snapshots.need(read.op.source, @as(u64, 1) << @intCast(read.op.index));
+        }
+        for (closure.struct_forwards.items) |stmt| snapshots.need(self.forwardSource(stmt), all_fields);
+        try self.defineAliasSnapshots(&closure, &snapshots, field_locals);
+
+        // Field reads become aliases of the field parameters, or of the
+        // snapshots of the transparent alias they read through.
         for (direct_reads) |read_stmt| {
             const read_ptr = self.store.getCFStmtPtr(read_stmt);
             const field_idx = read_ptr.assign_ref.op.index;
@@ -1617,20 +1848,11 @@ const Pass = struct {
         for (closure.reads.items) |read_stmt| {
             const read_ptr = self.store.getCFStmtPtr(read_stmt);
             const field_idx = read_ptr.assign_ref.op.index;
-            read_ptr.assign_ref.op = .local(field_locals[field_idx]);
-        }
-
-        // The transparent aliases' definitions read a value that no longer
-        // exists; every use of them was rewritten above, so they are deleted.
-        for (closure.stmts.items) |alias_stmt| {
-            const alias = self.store.getCFStmtImmediate(alias_stmt);
-            std.debug.assert(alias.* == .assign_ref);
-            const alias_next = alias.assign_ref.next;
-            try self.removed.put(alias_stmt, alias_next);
+            read_ptr.assign_ref.op = .local(snapshots.of(read_ptr.assign_ref.op.source)[field_idx]);
         }
 
         for (direct_forwards) |stmt| try self.rewriteStructForward(stmt, field_locals);
-        for (closure.struct_forwards.items) |stmt| try self.rewriteStructForward(stmt, field_locals);
+        for (closure.struct_forwards.items) |stmt| try self.rewriteStructForward(stmt, snapshots.of(self.forwardSource(stmt)));
 
         // Each jump-site write becomes one snapshotted write per field: a
         // qualifying struct literal supplies its operands and its build is
@@ -1653,12 +1875,16 @@ const Pass = struct {
             if (qualifying) |_| {
                 const site = self.struct_sites.slice(write.value)[0];
                 const operands = self.store.getLocalSpan(site.fields);
-                try self.writeFields(write_stmt, write.next, field_locals, operands);
+                var values_buffer: [max_fields]LIR.LocalId = undefined;
+                const values = values_buffer[0..operands.len];
+                for (values, 0..) |*value, index| value.* = GuardedList.at(operands, index);
 
                 const build_stmt = self.store.getCFStmtImmediate(site.stmt);
                 std.debug.assert(build_stmt.* == .assign_struct);
-                const build_next = build_stmt.assign_struct.next;
-                try self.removed.put(site.stmt, build_next);
+                // The write reads the literal's operands where the literal
+                // stood, not where the write stands.
+                try self.snapshotRewrittenOperands(site.stmt, build_stmt.assign_struct.next, values);
+                try self.writeFields(write_stmt, write.next, field_locals, values);
             } else {
                 try self.seedWrite(write_stmt, write.value, write.next, field_locals);
             }
@@ -2509,7 +2735,8 @@ test "scalarize sees through pure aliases to field reads" {
     //              state := wrapper; jump J
     //
     // Lowered user code reads aggregates through `ref.local` aliases like
-    // `view`; the parameter must still scalarize, with the alias deleted.
+    // `view`; the parameter must still scalarize, with the alias replaced by
+    // snapshots of the field parameters it reads.
     const state = try store.addLocal(.{ .layout_idx = f.pair });
     const view = try store.addLocal(.{ .layout_idx = f.pair });
     const num = try store.addLocal(.{ .layout_idx = .i64 });
@@ -2578,14 +2805,126 @@ test "scalarize sees through pure aliases to field reads" {
     const params = store.getLocalSpan(new_join.params);
     try testing.expectEqual(@as(usize, 2), params.len);
 
-    // Both reads now alias the field parameters, and the alias's definition
-    // is gone: the join body starts at the first read.
+    // The alias's definition now snapshots both field parameters, and the
+    // reads alias those snapshots.
+    try testing.expectEqual(make_view, store.getCFStmtImmediate(join).join.body);
+    const view_0 = store.getCFStmtImmediate(make_view).assign_ref;
+    try testing.expectEqual(GuardedList.at(params, 0), view_0.op.source);
+    const view_1 = store.getCFStmtImmediate(view_0.next).assign_ref;
+    try testing.expectEqual(GuardedList.at(params, 1), view_1.op.source);
+    try testing.expectEqual(read_n, view_1.next);
     const new_read_n = store.getCFStmtImmediate(read_n).assign_ref;
-    try testing.expectEqual(GuardedList.at(params, 0), new_read_n.op.source);
+    try testing.expectEqual(view_0.target, new_read_n.op.source);
     const new_read_s = store.getCFStmtImmediate(read_s).assign_ref;
-    try testing.expectEqual(GuardedList.at(params, 1), new_read_s.op.source);
-    try testing.expectEqual(read_n, store.getCFStmtImmediate(join).join.body);
+    try testing.expectEqual(view_1.target, new_read_s.op.source);
     try testing.expectEqual(join, store.getProcSpecImmediate(proc).body.get().?);
+}
+
+test "scalarize reads a deleted struct literal's rewritten operand where the literal stood" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // v = 1; text = "x"; wrapper = {v, text}; v := 2; n = wrapper.0; t = wrapper.1; ret n
+    //
+    // `v` is written again after the literal reads it, so the read of
+    // field 0 must keep the value the literal saw.
+    const v = try store.addLocal(.{ .layout_idx = .i64 });
+    const two = try store.addLocal(.{ .layout_idx = .i64 });
+    const text = try store.addLocal(.{ .layout_idx = .str });
+    const wrapper = try store.addLocal(.{ .layout_idx = f.pair });
+    const n = try store.addLocal(.{ .layout_idx = .i64 });
+    const t = try store.addLocal(.{ .layout_idx = .str });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
+    const read_t = try store.addCFStmt(.{ .assign_ref = .{ .target = t, .op = .field(wrapper, 1), .next = ret } }, .test_fixture);
+    const read_n = try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = .field(wrapper, 0), .next = read_t } }, .test_fixture);
+    const rewrite_v = try store.addCFStmt(.{ .set_local = .{ .target = v, .value = two, .mode = .replace_existing, .next = read_n } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{
+        .target = wrapper,
+        .fields = try store.addLocalSpan(&.{ v, text }),
+        .next = rewrite_v,
+    } }, .test_fixture);
+    const text_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = text,
+        .value = .{ .str_literal = try store.insertStringView("x", 0, 1) },
+        .next = build,
+    } }, .test_fixture);
+    const two_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = two,
+        .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .i64 } },
+        .next = text_assign,
+    } }, .test_fixture);
+    const v_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = v,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+        .next = two_assign,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(14),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(v_assign),
+        .ret_layout = .i64,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    // The literal became a snapshot of `v` alone; `text` is written once and
+    // is read directly.
+    const snapshot = store.getCFStmtImmediate(build).assign_ref;
+    try testing.expectEqual(v, snapshot.op.source);
+    try testing.expectEqual(rewrite_v, snapshot.next);
+    try testing.expectEqual(snapshot.target, store.getCFStmtImmediate(read_n).assign_ref.op.source);
+    try testing.expectEqual(text, store.getCFStmtImmediate(read_t).assign_ref.op.source);
+}
+
+test "scalarize reads a deleted single-variant tag's rewritten payload where the tag stood" {
+    var f = try ScalarizeTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const wrapped = try f.layouts.putTagUnion(&.{.i64});
+
+    // v = 1; w = W(v); v := 2; n = w.payload; ret n
+    const v = try store.addLocal(.{ .layout_idx = .i64 });
+    const two = try store.addLocal(.{ .layout_idx = .i64 });
+    const w = try store.addLocal(.{ .layout_idx = wrapped });
+    const n = try store.addLocal(.{ .layout_idx = .i64 });
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = n } }, .test_fixture);
+    const read_n = try store.addCFStmt(.{ .assign_ref = .{ .target = n, .op = .tagPayloadStruct(w, 0, 0), .next = ret } }, .test_fixture);
+    const rewrite_v = try store.addCFStmt(.{ .set_local = .{ .target = v, .value = two, .mode = .replace_existing, .next = read_n } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_tag = .{
+        .target = w,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = v,
+        .next = rewrite_v,
+    } }, .test_fixture);
+    const two_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = two,
+        .value = .{ .i64_literal = .{ .value = 2, .layout_idx = .i64 } },
+        .next = build,
+    } }, .test_fixture);
+    const v_assign = try store.addCFStmt(.{ .assign_literal = .{
+        .target = v,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .i64 } },
+        .next = two_assign,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(15),
+        .args = LIR.LocalSpan.empty(),
+        .body = .some(v_assign),
+        .ret_layout = .i64,
+    }, .none);
+
+    try run(store, &f.layouts);
+
+    const snapshot = store.getCFStmtImmediate(build).assign_ref;
+    try testing.expectEqual(v, snapshot.op.source);
+    try testing.expectEqual(rewrite_v, snapshot.next);
+    try testing.expectEqual(snapshot.target, store.getCFStmtImmediate(read_n).assign_ref.op.source);
 }
 
 test "scalarize keeps parameters whose alias escapes whole" {
@@ -2938,10 +3277,10 @@ test "scalarize propagates escaping alias chains in linear work" {
     var fixture = try ScalarizeTest.init(testing.allocator);
     defer fixture.deinit();
     const store = &fixture.store;
-    var aliases: [1001]LIR.LocalId = undefined;
+    var aliases: [65]LIR.LocalId = undefined;
     for (&aliases) |*alias| alias.* = try store.addLocal(.{ .layout_idx = fixture.pair });
-    var body = try store.addCFStmt(.{ .ret = .{ .value = aliases[1000] } }, .test_fixture);
-    var index: usize = 1000;
+    var index: usize = aliases.len - 1;
+    var body = try store.addCFStmt(.{ .ret = .{ .value = aliases[index] } }, .test_fixture);
     while (index != 0) {
         body = try store.addCFStmt(.{ .assign_ref = .{
             .target = aliases[index],

@@ -121,14 +121,23 @@ fn bsdStartMain(argc: usize, argv: [*][*:0]u8) callconv(.c) noreturn {
     rawExit(@intCast(status));
 }
 
+/// The register holding the address of the kernel's initial process stack
+/// (argc, then the argv, envp and auxiliary vectors) at process entry.
+/// FreeBSD passes that address in %rdi and sets %rsp to
+/// `((stack - 8) & ~0xF) + 8`, which is 8 bytes below argc whenever the
+/// stack address is a multiple of 16. NetBSD passes it in %rsp.
+const initial_stack_register = switch (bsd_os) {
+    .freebsd => "rdi",
+    .netbsd => "rsp",
+};
+
 fn bsdStartX86_64() callconv(.naked) noreturn {
-    asm volatile (
-        \\movq %%rsp, %%rbx
-        \\andq $-16, %%rsp
-        \\movq (%%rbx), %%rdi
-        \\leaq 8(%%rbx), %%rsi
-        \\call roc_default_bsd_start_main
-        \\ud2
+    asm volatile ("movq %%" ++ initial_stack_register ++ ", %%rbx\n" ++
+            \\andq $-16, %%rsp
+            \\movq (%%rbx), %%rdi
+            \\leaq 8(%%rbx), %%rsi
+            \\call roc_default_bsd_start_main
+            \\ud2
     );
 }
 
