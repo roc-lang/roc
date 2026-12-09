@@ -23581,10 +23581,18 @@ const BodyContext = struct {
     /// value is discarded, so the root has nothing to restore there; the
     /// statement lowers its original expression, keeping its failure in place.
     in_place_statement_expr: ?ExprSite = null,
-    /// A value-form expression its body keeps whose own value is being
-    /// lowered as its static data candidate's initializer
+    /// A value-form expression its body keeps, or a part of one, whose own
+    /// value is being lowered as its static data candidate's initializer
     /// (`InlineLiteralTask`). The step that lowers the value consumes it.
     inline_literal_inner: ?ExprSite = null,
+    /// Whether a value-form expression its body keeps is having its
+    /// initializer lowered, outside any part of it. Each non-empty list in
+    /// that initializer is a part of the expression and lowers as its own
+    /// nested candidate (`inlineLiteralSite`), so a constructor-specialization
+    /// read of that part names its static data instead of rebuilding it on
+    /// the heap, as a restored constant's parts do
+    /// (`static_data_part_root`). A part's own initializer has no parts.
+    inline_literal_parts: bool = false,
     /// Generated local for the top-level constant root currently being
     /// restored. Recursive references to that exact checked const identity
     /// consume this local so the restored value becomes an explicit recursive
@@ -38444,19 +38452,23 @@ const BodyContext = struct {
             ty: Type.TypeId,
             own,
         },
+        /// The enclosing initializer's `inline_literal_inner` and
+        /// `inline_literal_parts`, restored once this value is lowered.
+        enclosing_inner: ?ExprSite = null,
+        enclosing_parts: bool = false,
     };
 
-    /// Whether `expr_id` is a value-form expression its body keeps that is
-    /// read as a static data candidate here, rather than built in place: its
-    /// value has a part a restored constant reads from static data
-    /// (`inlineLiteralUsesStaticData`), and it is not the value its own
-    /// candidate's initializer is lowering.
+    /// Whether `expr_id` is read as a static data candidate here, rather
+    /// than built in place, and is not the value its own candidate's
+    /// initializer is lowering: a value-form expression its body keeps
+    /// whose value has a part a restored constant reads from static data
+    /// (`inlineLiteralUsesStaticData`), or a non-empty list that is a part
+    /// of one (`inline_literal_parts`).
     fn inlineLiteralSite(self: *BodyContext, expr_id: ExprSite) bool {
         const node = exprSourceNode(self.view, expr_id) orelse return false;
-        if (!self.view.compile_time_roots.isInlineLiteral(node)) return false;
-        if (!inlineLiteralUsesStaticData(self.view, node)) return false;
         if (self.inline_literal_inner) |inner| if (inner == expr_id) return false;
-        return true;
+        if (self.view.compile_time_roots.isInlineLiteral(node)) return inlineLiteralUsesStaticData(self.view, node);
+        return self.inline_literal_parts and self.view.bodies.exprDataKind(node) == .list;
     }
 
     /// The static data candidate of a value-form expression its body keeps
@@ -38468,14 +38480,18 @@ const BodyContext = struct {
     fn stepInlineLiteral(self: *BodyContext, frame: *LowerFrame, task: *InlineLiteralTask, input: ?LowerResult) Allocator.Error!LowerStep {
         if (frame.cursor == 0) {
             frame.cursor = 1;
+            task.enclosing_inner = self.inline_literal_inner;
+            task.enclosing_parts = self.inline_literal_parts;
             self.inline_literal_inner = task.expr;
+            self.inline_literal_parts = self.view.compile_time_roots.isInlineLiteral(exprSourceNode(self.view, task.expr).?);
             return switch (task.inner) {
                 .cell => |cell| requestLowerTask(self, .{ .cell_inner = .{ .expr = task.expr, .cell = cell.cell, .expected_node = cell.expected_node } }),
                 .ty => |ty| requestLowerTask(self, .{ .type_inner = .{ .expr = task.expr, .ty = ty } }),
                 .own => requestLowerTask(self, .{ .expr_inner = .{ .expr = task.expr } }),
             };
         }
-        self.inline_literal_inner = null;
+        self.inline_literal_inner = task.enclosing_inner;
+        self.inline_literal_parts = task.enclosing_parts;
         const lowered = input.?.exprValue();
         const node = exprSourceNode(self.view, task.expr).?;
         const cell = self.exprTypeCell(lowered);
