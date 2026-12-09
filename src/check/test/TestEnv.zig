@@ -304,7 +304,6 @@ fn initConfiguredWithDeepestRank(
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
 ) TestEnvError!TestEnv {
-
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
     // Allocate our ModuleEnv and Can on the heap
