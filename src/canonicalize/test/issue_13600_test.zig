@@ -45,7 +45,7 @@ test "issue 13600: name not in scope suggests a close in-scope local" {
         try report.render(&rendered.writer, .markdown);
 
         // The headline names `upp`; the suggestion must name `up` on its own.
-        if (std.mem.indexOf(u8, rendered.written(), "`up`") == null) {
+        if (std.mem.find(u8, rendered.written(), "`up`") == null) {
             std.debug.print("report for `upp` does not suggest `up`:\n{s}\n", .{rendered.written()});
             return error.TestExpectedSuggestion;
         }
