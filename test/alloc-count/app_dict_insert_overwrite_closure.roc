@@ -2,10 +2,10 @@ app [run!] { pf: platform "./platform/main.roc" }
 
 import pf.Host
 
-measure_allocs! : ({} => a) => { value : a, allocations : U64 }
+measure_allocs! : (() => a) => { value : a, allocations : U64 }
 measure_allocs! = |body!| {
 	before = Host.alloc_count!()
-	value = body!({})
+	value = body!()
 	after = Host.alloc_count!()
 	{ value, allocations: after - before }
 }
@@ -26,7 +26,7 @@ run! = |input| {
 	count = 1000 + Str.count_utf8_bytes(input)
 	start = filled_dict(count)
 	measured = measure_allocs!(
-		|{}| {
+		|| {
 			var $dict = start
 			var $index = 0
 			while $index < count {
