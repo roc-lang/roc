@@ -1093,6 +1093,8 @@ const Unifier = struct {
             // the relation that first fixes it to a non-row owns the error.
             if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
             if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
+            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(b);
+            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(a);
 
             // A deferred requirement callable is linked to its copy before
             // anything relates it.
@@ -1574,7 +1576,7 @@ const Unifier = struct {
         while (remaining > 0) : (remaining -= 1) {
             switch (current.word.kind) {
                 .flex, .rigid, .tag_union => {
-                    if (current.word.flags().uncommitted_record_tail) return error.TypeMismatch;
+                    if (current.word.flags().uncommitted_record_tail or current.word.requiresRecordRow()) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireTagRow(current.var_);
@@ -1583,6 +1585,32 @@ const Unifier = struct {
                 .alias => current = self.types_store.resolveVarWord(self.types_store.aliasBackingVarAt(current.desc_idx)),
                 .empty_tag_union, .err => return,
                 .field_presence, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record => return error.TypeMismatch,
+            }
+        }
+        return error.TypeMismatch;
+    }
+
+    /// A class that must stay a record row (`requires_record_row`: a record
+    /// pattern's `..rest` binder, or a type variable an annotation writes
+    /// after a record's `..`) relates only to a record row: a variable that
+    /// is not a tag row, a record, the empty record, or an alias of one
+    /// (design.md "Record Row Variables").
+    fn checkRecordRowKind(self: *Self, other: ResolvedVarWord) Error!void {
+        if (other.word.requiresRecordRow()) return;
+        var current = other;
+        var remaining = self.types_store.len();
+        while (remaining > 0) : (remaining -= 1) {
+            switch (current.word.kind) {
+                .flex, .rigid => {
+                    if (current.word.requiresTagRow()) return error.TypeMismatch;
+                    // A transparent alias keeps its own spelling. The
+                    // obligation must reach its backing's independent uses.
+                    if (other.word.kind == .alias) try self.types_store.unifierRequireRecordRow(current.var_);
+                    return;
+                },
+                .alias => current = self.types_store.resolveVarWord(self.types_store.aliasBackingVarAt(current.desc_idx)),
+                .record, .empty_record, .err => return,
+                .field_presence, .tag_union, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_tag_union => return error.TypeMismatch,
             }
         }
         return error.TypeMismatch;
@@ -3925,7 +3953,7 @@ const Unifier = struct {
     fn memberBinding(self: *Self, binder: Var, payload: Var) bool {
         const a = self.types_store.resolveVarWord(binder);
         const b = self.types_store.resolveVarWord(payload);
-        return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresTagRow() and
+        return a.desc_idx == b.desc_idx or (self.isPlainFlex(a) and !a.word.requiresRowKind() and
             !a.word.flags().frozen and !b.word.flags().frozen and self.storedContentMerge(a, b) != null);
     }
 
@@ -4062,7 +4090,7 @@ const Unifier = struct {
     /// adding the member to a row relates the variable to nothing.
     fn isFreshPayload(self: *const Self, payload: Var) bool {
         const word = self.types_store.resolveVarWord(payload);
-        return self.isPlainFlex(word) and !word.word.flags().frozen and !word.word.requiresTagRow();
+        return self.isPlainFlex(word) and !word.word.flags().frozen and !word.word.requiresRowKind();
     }
 
     /// One stored run holding the members of two runs that share no name. Tag

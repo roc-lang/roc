@@ -30691,6 +30691,7 @@ fn stepRecordAnnoGen(self: *Self, frame: *AnnoGenFrame, rec: std.meta.fieldInfo(
         ModuleEnv.varFrom(ext_anno_idx)
     else
         try self.freshFromContent(.{ .structure = .empty_record }, env, anno_region);
+    try self.types.requireRecordRow(ext_var);
 
     // Create the type for the anno in the store
     try self.unifyWith(
@@ -31087,6 +31088,7 @@ fn stepRecordRow(self: *Self, frame: *RecordRowFrame, env: *Env, region: Region)
                             },
                         },
                         .flex, .rigid => {
+                            try self.types.requireRecordRow(current);
                             frame.open_tail = resolved.var_;
                             return .finished;
                         },
@@ -31924,11 +31926,15 @@ fn stepPatternCheck(
                     },
                     .Rest => {
                         // If this pattern is rest pattern:
-                        // eg { name, ...rest }
+                        // eg { name, ..rest }
                         //               ^^^^
                         //
-                        // Then capture this as the ext var
+                        // Then capture this as the ext var. The binder's
+                        // type is the record's extension, so it must stay a
+                        // record row whatever its uses relate it to
+                        // (design.md "Record Row Variables").
                         _ = try self.unify(destruct_var, field_pattern_var, env);
+                        try self.types.requireRecordRow(field_pattern_var);
                         state.mb_ext_var = field_pattern_var;
                     },
                 }

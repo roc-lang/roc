@@ -6236,15 +6236,16 @@ from its low bit:
 |-------|-------|
 | 0-3   | content kind (`ContentKind`) |
 | 4-10  | the flags every kind can hold: `frozen`, `static_dispatch_rejected`, `default_decided`, `nominal_backing_structure`, `bounded_row_ext`, `deferred_callable`, `annotation_tag_ext` |
-| 11-15 | on a flex: its row-tail state (ordinary, tag row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
+| 11-15 | on a flex: its row-tail state (ordinary, tag row, record row, or record tail with its copy/pattern marks) and the 2-bit literal marker (`Flex.Literal`); on a rigid: `requires_tag_row` and `requires_record_row`; on every other kind: `host_fixed_row`, `compared_plain`, `annotation_tag_union`, `uncommitted_tag_tail`, `requires_tag_row` |
 | 16-17 | generalization's two scratch marks (`generalizing`, `rank_adjusted`) |
 | 18-31 | the 14-bit rank |
 
 Bits 11-15 are shared by kind (`Descriptor.FlagBits`). Exclusivity is a
 compiler invariant: an uncommitted record tail's marks and a literal marker
-describe a row variable, so only a flex holds them; the empty-tag-union,
+describe a row variable, so only a flex holds them; a record-row requirement
+describes a variable, so only a flex or rigid holds it; the empty-tag-union,
 host-row, compared-plain and annotated-union marks describe structure, so a
-flex never holds them. Packing a word asserts it in debug builds. A write that
+flex or rigid never holds them. Packing a word asserts it in debug builds. A write that
 replaces a class's content keeps only the flags its new kind holds
 (`DescriptorFlags.forKind`): a flex-only flag means nothing once the class is
 structure, and a structure-only flag nothing once it is a flex. A merge keeps
@@ -6831,6 +6832,34 @@ of the worker's signature (Methods On Open Rows): one hidden descriptor of the
 whole value as each use has it, so printing it renders the nominal type a use
 lifted it into in both lowering modes. Neither a commitment nor a lift
 changes a layout, so neither costs anything at run time.
+
+### Record Row Variables
+
+A record pattern's `..rest` binder has the type of the record's other fields,
+which is a record (docs/langref/pattern-matching.md). The checker types the
+binder as the record's extension variable itself, so the one class is both a
+record row's extension and the type of a value, and the value's uses relate it
+like any other type. A type variable an annotation writes after a record's
+`..` is the same: `f : { a : I64, ..r }, r -> I64` names `r` both as the rest
+of a record and as an argument's type.
+
+Such a class must stay a record row: a variable that is not a tag row, a
+record, the empty record, or an alias of one. The checker marks it
+(`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
+binder, at each annotated record's extension, and at an alias's record row
+tail, and the unifier checks the kind before relating the class to anything
+(`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
+(`requires_tag_row`). A use that would make it anything else (`r + 1`,
+`r == "x"`, `r(0)`, a number pattern matched against `r`, `[r, "x"]`) is a
+Type Mismatch at that use. The mark rides the class: copies carry it, a merge
+keeps it while the class is a flex or rigid, and an uncommitted record tail
+drops it, being a record row already. A tag row and a record row are never the
+same class.
+
+Every consumer after checking reads a record's extension chain as ending in a
+record row (Boxy's record conversion, dispatch evidence's row walk), so a
+checked type in which a record's extension is any other type is a compiler
+bug.
 
 ### Uncommitted Tag Tails
 

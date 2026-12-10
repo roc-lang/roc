@@ -129,6 +129,7 @@ const Fill = struct {
     annotation_tag_union: bool,
     uncommitted_tag_tail: bool,
     requires_tag_row: bool,
+    requires_record_row: bool,
 };
 
 const IdentityResult = enum { flex, rigid };
@@ -391,6 +392,7 @@ fn request(ctx: *CopyContext, source_var: Var) std.mem.Allocator.Error!bool {
         .annotation_tag_union = resolved.desc.flags.annotation_tag_union,
         .uncommitted_tag_tail = resolved.desc.flags.uncommitted_tag_tail,
         .requires_tag_row = resolved.desc.flags.requires_tag_row,
+        .requires_record_row = resolved.desc.flags.requires_record_row,
     };
 
     // NOTE: a copied var whose content is a flex carrying a literal-conversion
@@ -561,6 +563,7 @@ fn finishFrame(ctx: *CopyContext, fill: Fill, content: Content) std.mem.Allocato
             .annotation_tag_union = fill.annotation_tag_union,
             .uncommitted_tag_tail = fill.uncommitted_tag_tail,
             .requires_tag_row = fill.requires_tag_row,
+            .requires_record_row = fill.requires_record_row,
         },
     });
     try ctx.scratch.values.append(ctx.allocator, fill.placeholder);

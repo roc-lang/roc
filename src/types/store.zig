@@ -3176,6 +3176,42 @@ pub const Store = struct {
         }
     }
 
+    /// Record that a variable ending a record row is also named as a value
+    /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
+    /// binder, or a type variable an annotation writes after a record's `..`.
+    /// Aliases are transparent. An uncommitted record tail is a record row
+    /// already, and a class that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict.
+    pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.plain, target_var);
+    }
+
+    /// `requireRecordRow` written by the unifier (see `WriteFamily`).
+    pub fn unifierRequireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
+        return self.requireRecordRowWith(.unifier, target_var);
+    }
+
+    fn requireRecordRowWith(self: *Self, comptime family: WriteFamily, target_var: Var) Allocator.Error!void {
+        var current = target_var;
+        var remaining = self.len();
+        while (remaining > 0) : (remaining -= 1) {
+            const resolved = self.resolveVarWord(current);
+            const flags = resolved.word.flags();
+            if (flags.requires_record_row or flags.requires_tag_row) return;
+            switch (resolved.word.kind) {
+                .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
+                .rigid, .flex => {
+                    if (flags.uncommitted_record_tail or flags.frozen) return;
+                    var word = resolved.word;
+                    word.setFlag(.requires_record_row, true);
+                    try self.setDescWord(family, resolved.desc_idx, word);
+                    return;
+                },
+                .field_presence, .err, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => return,
+            }
+        }
+    }
+
     /// End the bound on a row: a platform-required definition's rows are
     /// released where the platform relates them, and a bound an enclosing
     /// release cleared is applied again for the owners that still hold it.
@@ -4494,6 +4530,11 @@ pub const Store = struct {
             (a_flags.annotation_tag_ext or b_flags.annotation_tag_ext);
         flags.bounded_row_ext = a_flags.bounded_row_ext or b_flags.bounded_row_ext;
         flags.requires_tag_row = a_flags.requires_tag_row or b_flags.requires_tag_row;
+        // An uncommitted record tail is a record row already, and a class
+        // that became structure is whatever row it is.
+        flags.requires_record_row = (merged_kind == .flex or merged_kind == .rigid) and
+            (a_flags.requires_record_row or b_flags.requires_record_row) and
+            !(merged_kind == .flex and (a_flags.uncommitted_record_tail or b_flags.uncommitted_record_tail));
         flags.host_fixed_row = a_flags.host_fixed_row or b_flags.host_fixed_row;
         // A rejected dispatch edge is a fact about the constraint callable's
         // equivalence class, so merging two classes rejects the result if
