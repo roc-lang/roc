@@ -11025,3 +11025,11 @@ test "legacy arrow to a record field migrates to a pipe to that field" {
     try expectFormatsPreservingAst("x = a->d.e.f", "x = (a |> d.e).f\n", .{});
     try expectFormatsPreservingAst("x = a->pf.Stdout.line!", "x = a |> pf.Stdout.line!\n", .{});
 }
+
+test "a declaration whose `=` starts the next line keeps the space after `=`" {
+    try expectFormatsPreservingAst(
+        "f = || {\n\ta\n\t\t= 1\n\tvar $b\n\t\t= 1\n\t(a, $b)\n}\n",
+        "f = || {\n\ta\n\t\t= 1\n\tvar $b\n\t\t= 1\n\t(a, $b)\n}\n",
+        .{},
+    );
+}
