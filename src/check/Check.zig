@@ -1575,6 +1575,12 @@ scratch_embed_cut_count: usize = 0,
 /// repeats) from being walked once per path that reaches it. Cleared at each
 /// growth-rule invocation.
 scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
+/// Reusable stacks and row buffers of one receiver-size walk, cleared as
+/// each walk and each row begins.
+scratch_size_work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty,
+scratch_size_measures: std.ArrayListUnmanaged(DispatchMeasure) = .empty,
+scratch_size_fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty,
+scratch_size_tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty,
 /// Scratch buffer for the (scheme var → fresh var) pairs of one constrained
 /// scheme instantiation, flushed into `cir.scheme_uses`.
 scratch_evidence_pairs: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty,
@@ -2266,6 +2272,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_memo = .scratch,
     .scratch_embed_cut_count = .scratch,
     .scratch_size_memo = .scratch,
+    .scratch_size_work = .scratch,
+    .scratch_size_measures = .scratch,
+    .scratch_size_fields = .scratch,
+    .scratch_size_tags = .scratch,
     .scratch_evidence_pairs = .scratch,
     .scratch_evidence_pairs_sorted = .scratch,
     .scratch_generated_codec_calls = .scratch,
@@ -54564,10 +54574,10 @@ fn dispatchCollectRow(
 /// var already on the walk path means cyclic structure, which has no finite
 /// measure.
 fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResult {
-    var work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty;
-    defer work.deinit(self.gpa);
-    var measures: std.ArrayListUnmanaged(DispatchMeasure) = .empty;
-    defer measures.deinit(self.gpa);
+    const work = &self.scratch_size_work;
+    const measures = &self.scratch_size_measures;
+    work.clearRetainingCapacity();
+    measures.clearRetainingCapacity();
     try work.append(self.gpa, .{ .visit = var_ });
     while (work.pop()) |item| {
         switch (item) {
@@ -54595,7 +54605,7 @@ fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResu
                 // `measures`, before this var's exit marker.
                 const exit_index = work.items.len;
                 try work.append(self.gpa, .{ .exit = .{ .var_ = resolved.var_, .children = 0 } });
-                try self.dispatchReceiverSizeChildren(&work, resolved);
+                try self.dispatchReceiverSizeChildren(resolved);
                 work.items[exit_index].exit.children = @intCast(work.items.len - exit_index - 1);
             },
             .exit => |exit| {
@@ -54622,12 +54632,10 @@ const DispatchSizeItem = union(enum) {
     exit: struct { var_: Var, children: u32 },
 };
 
-/// Push one item per child the size walk counts below `resolved`.
-fn dispatchReceiverSizeChildren(
-    self: *Self,
-    work: *std.ArrayListUnmanaged(DispatchSizeItem),
-    resolved: types_mod.ResolvedVarDesc,
-) Allocator.Error!void {
+/// Push one item per child the size walk counts below `resolved` onto the
+/// walk's work stack.
+fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc) Allocator.Error!void {
+    const work = &self.scratch_size_work;
     switch (resolved.desc.content) {
         .flex, .rigid, .field_presence, .err => {},
         .alias => |alias| {
@@ -54655,9 +54663,9 @@ fn dispatchReceiverSizeChildren(
                 try work.append(self.gpa, .{ .visit = func.ret });
             },
             .record => {
-                var fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty;
-                defer fields.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, &fields);
+                const fields = &self.scratch_size_fields;
+                fields.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, fields);
                 for (fields.items) |field| {
                     try work.append(self.gpa, .{ .visit = field.presence.typeVar() });
                     try work.append(self.gpa, if (field.presence.presenceVar()) |presence_var|
@@ -54668,9 +54676,9 @@ fn dispatchReceiverSizeChildren(
                 if (tail.kind == .open) try work.append(self.gpa, .{ .visit = tail.var_ });
             },
             .tag_union => {
-                var tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty;
-                defer tags.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, &tags);
+                const tags = &self.scratch_size_tags;
+                tags.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, tags);
                 for (tags.items) |tag| {
                     for (self.types.sliceVars(tag.args)) |arg| {
                         try work.append(self.gpa, .{ .visit = arg });
