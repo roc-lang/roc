@@ -27107,6 +27107,38 @@ The names state what happens rather than using "checked", which fails to
 distinguish three members that all check. `_overflows` is present tense because
 it asks about a hypothetical addition rather than reporting on one that ran.
 
+### Arithmetic on literal operands
+
+No target has a 128-bit divide instruction, so a general 128-bit division,
+remainder, or modulo calls a division routine, and a general Dec
+multiplication computes a 256-bit product and rescales it. When one operand is
+a literal, both have cheaper exact forms, and one LIR pass
+(`src/lir/constant_operands.zig`) rewrites them before ARC for every backend
+and optimization level, so no backend has a version of its own and every
+backend computes the same results. An operand is a literal when it is a local
+whose one definition in its procedure assigns a literal, directly or through
+`assign_ref .local` copies; that is the explicit LIR the pass reads, and
+nothing else.
+
+A division, remainder, or modulo of an `I128` or `U128` by a constant `d`
+other than 0 and, for `I128`, -1 becomes a multiply-high by a precomputed
+reciprocal and shifts (`src/lir/division_by_constant.zig`, the 128-bit form of
+the reciprocal LLVM uses for 64-bit divisors). A signed operation divides the
+magnitudes and restores the sign the operation specifies with masks, without
+branches. The divisors 0 and -1 keep the general operation, which decides
+division by zero and the one quotient, `lowest // -1`, that does not fit. The
+multiply-high is one LIR operation, `u128_mul_high`, which every backend
+implements from four 64-by-64-bit products.
+
+A Dec multiplication by a literal `±m / 10^k` (its digits with trailing zeros
+removed, while `10^k * m` fits in 128 bits) computes `|x| * m / 10^k`
+truncated toward zero as `q * m + (r * m) / 10^k`, where `|x| = q * 10^k + r`.
+Both divisions are by the constant `10^k`, `r * m` always fits, and only the
+final product and sum can exceed 128 bits; the pass checks those, and the
+sign-dependent Dec bound, with the overflow predicates and a comparison, and
+crashes with the message the general multiplication crashes with. A check the
+literal's size rules out is not emitted.
+
 ### Plain arithmetic always crashes on overflow
 
 Plain `+`, `-`, and `*` on integers crash on overflow at every optimization
@@ -31468,20 +31500,6 @@ result returned through a pointer, a result a tail driver writes, and every
 operand of a hosted call are address accesses. A required address is a planned
 representation, not an emission-time fallback. Asking for the slot of an SSA
 local is a compiler invariant violation.
-
-The plan also records each local whose only definition assigns a string, a
-128-bit integer, or a Dec literal, or copies a local that holds one, so every
-read of it reads that literal. The emitter specializes an operation on such an
-operand only where the result is exactly the general operation's. A 128-bit
-division, remainder, or modulo whose divisor holds a literal other than 0 (and,
-for `I128`, -1) is a reciprocal multiply of the magnitudes
-(`src/backend/llvm/DivisionByConstant.zig`) instead of the generic division
-routine, which LLVM would otherwise call even for a constant divisor. A Dec
-multiplication with an operand that holds a literal `m / 10^k`, where `k < 18`
-and `m < 2^64`, multiplies the other operand's attos by `m` and divides by the
-constant `10^k`; when that product needs more than 128 bits or the quotient
-does not fit in a Dec, the emitted code calls the general Dec multiplication,
-so every result and every overflow crash is the one it gives.
 
 An SSA local is `dominating` when it has one definition, or is a parameter that
 only the prologue defines, and is not live on entry to the procedure. Liveness

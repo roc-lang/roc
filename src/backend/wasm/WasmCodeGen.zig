@@ -5365,6 +5365,121 @@ fn emitI128Mul(self: *Self, lhs_local: u32, rhs_local: u32) Allocator.Error!void
     try self.emitLocalGet(result_local);
 }
 
+/// The high 128 bits of the 256-bit product of two U128 values, from the
+/// four 64-by-64-bit products of their words; pushes the result's address.
+fn emitU128MulHigh(self: *Self, args: anytype) Allocator.Error!void {
+    try self.emitProcLocal(GuardedList.at(args, 0));
+    const lhs_local = try self.stabilizeCompositeResult(16);
+    try self.emitProcLocal(GuardedList.at(args, 1));
+    const rhs_local = try self.stabilizeCompositeResult(16);
+    const result_offset = try self.allocStackMemory(16, 8);
+    const result_local = try self.emitFpOffsetToNewLocal(result_offset);
+
+    const a_lo = try self.emitLoadAtToNewLocal(lhs_local, .i64, 0);
+    const a_hi = try self.emitLoadAtToNewLocal(lhs_local, .i64, 8);
+    const b_lo = try self.emitLoadAtToNewLocal(rhs_local, .i64, 0);
+    const b_hi = try self.emitLoadAtToNewLocal(rhs_local, .i64, 8);
+
+    const low_low = try self.emitMulWide64(a_lo, b_lo);
+    const low_high = try self.emitMulWide64(a_lo, b_hi);
+    const high_low = try self.emitMulWide64(a_hi, b_lo);
+    const high_high = try self.emitMulWide64(a_hi, b_hi);
+
+    // The middle word sums low_low.high, low_high.low and high_low.low; only
+    // its two carries reach the result.
+    const middle = try self.emitAddWithCarry64(low_low.high, low_high.low);
+    const middle_2 = try self.emitAddWithCarry64(middle.sum, high_low.low);
+    // The result's low word sums low_high.high, high_low.high,
+    // high_high.low and the middle word's carries.
+    const word = try self.emitAddWithCarry64(low_high.high, high_low.high);
+    const word_2 = try self.emitAddWithCarry64(word.sum, high_high.low);
+    try self.emitLocalGets(.{ middle.carry, middle_2.carry });
+    self.currentCode().append(self.allocator, Op.i64_add) catch return error.OutOfMemory;
+    const middle_carries = try self.emitSetNewLocal(.i64);
+    const word_3 = try self.emitAddWithCarry64(word_2.sum, middle_carries);
+
+    try self.emitLocalGets(.{ result_local, word_3.sum });
+    try self.emitStoreOp(.i64, 0);
+    // The result's high word: high_high.high plus the low word's carries.
+    try self.emitLocalGets(.{ result_local, high_high.high, word.carry });
+    self.currentCode().append(self.allocator, Op.i64_add) catch return error.OutOfMemory;
+    try self.emitLocalGet(word_2.carry);
+    self.currentCode().append(self.allocator, Op.i64_add) catch return error.OutOfMemory;
+    try self.emitLocalGet(word_3.carry);
+    self.currentCode().append(self.allocator, Op.i64_add) catch return error.OutOfMemory;
+    try self.emitStoreOp(.i64, 8);
+
+    try self.emitLocalGet(result_local);
+}
+
+const Wide64 = struct { low: u32, high: u32 };
+
+/// The 128-bit product of two i64 locals read as unsigned, as two i64
+/// locals, from 32-bit halves.
+fn emitMulWide64(self: *Self, a: u32, b: u32) Allocator.Error!Wide64 {
+    try self.emitLocalGets(.{ a, b });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    const low = try self.emitSetNewLocal(.i64);
+
+    const a0 = try self.emitLowHalf32(a);
+    const a1 = try self.emitHighHalf32(a);
+    const b0 = try self.emitLowHalf32(b);
+    const b1 = try self.emitHighHalf32(b);
+
+    // cross = (a0*b0 >> 32) + a1*b0, which cannot overflow.
+    try self.emitLocalGets(.{ a0, b0 });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitI64Const(32);
+    self.currentCode().append(self.allocator, Op.i64_shr_u) catch return error.OutOfMemory;
+    try self.emitLocalGets(.{ a1, b0 });
+    try self.emitOps(.{ Op.i64_mul, Op.i64_add });
+    const cross = try self.emitSetNewLocal(.i64);
+    // cross + a0*b1, which can carry out once.
+    try self.emitLocalGets(.{ a0, b1 });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    const other = try self.emitSetNewLocal(.i64);
+    const total = try self.emitAddWithCarry64(cross, other);
+
+    // high = a1*b1 + (total >> 32) + (carry << 32)
+    try self.emitLocalGets(.{ a1, b1 });
+    self.currentCode().append(self.allocator, Op.i64_mul) catch return error.OutOfMemory;
+    try self.emitLocalGet(total.sum);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shr_u, Op.i64_add });
+    try self.emitLocalGet(total.carry);
+    try self.emitI64Const(32);
+    try self.emitOps(.{ Op.i64_shl, Op.i64_add });
+    const high = try self.emitSetNewLocal(.i64);
+    return .{ .low = low, .high = high };
+}
+
+const SumWithCarry = struct { sum: u32, carry: u32 };
+
+/// `a + b` of two i64 locals, wrapping, and its carry out (0 or 1) as i64.
+fn emitAddWithCarry64(self: *Self, a: u32, b: u32) Allocator.Error!SumWithCarry {
+    try self.emitLocalGets(.{ a, b });
+    self.currentCode().append(self.allocator, Op.i64_add) catch return error.OutOfMemory;
+    const sum = try self.emitSetNewLocal(.i64);
+    try self.emitLocalGets(.{ sum, b });
+    try self.emitOps(.{ Op.i64_lt_u, Op.i64_extend_i32_u });
+    const carry = try self.emitSetNewLocal(.i64);
+    return .{ .sum = sum, .carry = carry };
+}
+
+fn emitLowHalf32(self: *Self, value: u32) Allocator.Error!u32 {
+    try self.emitLocalGet(value);
+    try self.emitI64Const(0xFFFFFFFF);
+    self.currentCode().append(self.allocator, Op.i64_and) catch return error.OutOfMemory;
+    return self.emitSetNewLocal(.i64);
+}
+
+fn emitHighHalf32(self: *Self, value: u32) Allocator.Error!u32 {
+    try self.emitLocalGet(value);
+    try self.emitI64Const(32);
+    self.currentCode().append(self.allocator, Op.i64_shr_u) catch return error.OutOfMemory;
+    return self.emitSetNewLocal(.i64);
+}
+
 const I128CmpOp = enum { eq, lt, lte, gt, gte };
 
 fn emitI128CompareWithSignedness(self: *Self, lhs_local: u32, rhs_local: u32, cmp_op: I128CmpOp, is_signed: bool) Allocator.Error!void {
@@ -11629,6 +11744,7 @@ fn generateLowLevel(self: *Self, ll: anytype) Allocator.Error!void {
         => {
             return self.emitNumericLowLevel(ll.op, args, ll.ret_layout);
         },
+        .u128_mul_high => return self.emitU128MulHigh(args),
 
         .bool_not => {
             try self.emitProcLocal(GuardedList.at(args, 0));

@@ -203,6 +203,10 @@ pub const LowLevel = enum(u16) {
     num_int_mul_crash_on_overflow,
     num_int_mul_overflows,
     num_int_mul_proven_cannot_overflow,
+    /// The high 128 bits of the 256-bit product of two U128 operands. Only
+    /// the compiler emits it, when it lowers a 128-bit division by a constant
+    /// or a Dec multiplication by a literal (`src/lir/constant_operands.zig`).
+    u128_mul_high,
     num_float_add,
     num_float_sub,
     num_float_mul,
@@ -1419,6 +1423,7 @@ pub const LowLevel = enum(u16) {
         .num_int_sub_overflows = byType(.none()).total(),
         .num_int_sub_proven_cannot_overflow = byType(.none()),
         .num_int_mul_wrap = byType(.none()).total(),
+        .u128_mul_high = byType(.none()).total(),
         .num_int_mul_crash_on_overflow = byType(.none()),
         .num_int_mul_overflows = byType(.none()).total(),
         .num_int_mul_proven_cannot_overflow = byType(.none()),

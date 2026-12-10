@@ -113,3 +113,60 @@ test "issue 13120: I128 division by the constant 100 emits no generic 128-bit di
         return error.TestUnexpectedResult;
     }
 }
+
+/// The low-level operations of `store` that divide a 128-bit integer or
+/// multiply a Dec, and whether any multiply-high appears.
+const LoweredArithmetic = struct {
+    general: ?lir.LIR.LowLevel = null,
+    multiply_high: bool = false,
+};
+
+var lowered_arithmetic: LoweredArithmetic = .{};
+
+fn inspectArithmetic(store: *const lir.LirStore, _: *const @import("layout").Store) harness.LowerToLirHarnessError!void {
+    lowered_arithmetic = .{};
+    for (store.getCFStmts()) |stmt| {
+        if (stmt != .assign_low_level) continue;
+        const assign = stmt.assign_low_level;
+        if (assign.op == .u128_mul_high) lowered_arithmetic.multiply_high = true;
+        const result_layout = store.getLocal(assign.target).layout_idx;
+        const divides = switch (assign.op) {
+            .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked => result_layout == .i128 or result_layout == .u128,
+            .dec_mul => true,
+            else => false,
+        };
+        if (divides and lowered_arithmetic.general == null) lowered_arithmetic.general = assign.op;
+    }
+}
+
+test "issue 13120: lowering for every backend replaces 128-bit division by constants and Dec multiplication by literals" {
+    const app =
+        \\main! = |args| {
+        \\    rows = U64.from_str(args.get(0) ?? "1000") ?? 1000
+        \\    var $sum = 0.I128
+        \\    var $unsigned = 0.U128
+        \\    var $dec = 0.Dec
+        \\    for r in (0.U64).until(rows) {
+        \\        a = (100 + (r * 37) % 100000).to_i128() * 10_000_000_000_000_000
+        \\        $sum = $sum + a // 100 + a % -1_000_000_007 + a.mod_by(7)
+        \\        $unsigned = $unsigned + a.to_u128_wrap() // 10_000_000_000_000_000_000
+        \\        $dec = $dec + Dec.from_attos(a) * 1.08 + 0.000001 * Dec.from_attos(a)
+        \\    }
+        \\    echo!($sum.to_str())
+        \\    echo!($unsigned.to_str())
+        \\    echo!($dec.to_str())
+        \\    Ok({})
+        \\}
+    ;
+    // The dev backend's lowering policy, which inlines only compiler-provided
+    // wrappers; the optimized policies inline at least as much.
+    try harness.expectLirInspectionWithOptions(app, .{ .inline_mode = lir.CheckedPipeline.dev_inline_mode }, inspectArithmetic);
+    if (lowered_arithmetic.general) |op| {
+        std.debug.print("lowering left a general {t} on a literal operand\n", .{op});
+        return error.TestUnexpectedResult;
+    }
+    if (!lowered_arithmetic.multiply_high) {
+        std.debug.print("lowering emitted no multiply-high for a division by a constant\n", .{});
+        return error.TestUnexpectedResult;
+    }
+}

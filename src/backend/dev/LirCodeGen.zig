@@ -113,6 +113,7 @@ const IntBinOp = enum(u16) {
     num_is_gte = @backingInt(lir.LowLevel.num_is_gte),
     num_is_lt = @backingInt(lir.LowLevel.num_is_lt),
     num_is_lte = @backingInt(lir.LowLevel.num_is_lte),
+    u128_mul_high = @backingInt(lir.LowLevel.u128_mul_high),
 };
 
 const BitCountOp = enum(u16) {
@@ -4134,6 +4135,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .num_int_mul_crash_on_overflow,
                 .num_int_mul_overflows,
                 .num_int_mul_proven_cannot_overflow,
+                .u128_mul_high,
                 .num_float_add,
                 .num_float_sub,
                 .num_float_mul,
@@ -9387,7 +9389,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             if (plain_op == .num_shift_left_by or plain_op == .num_shift_right_by or plain_op == .num_shift_right_zf_by) {
                 const result_low, const result_high = try self.allocTempGenerals(2);
 
-                try self.callI128Shift(lhs_parts, rhs_loc, result_low, result_high, operand_layout, plain_op);
+                const immediate_amount: ?u7 = switch (rhs_loc) {
+                    .immediate_i64 => |amount| std.math.cast(u7, amount),
+                    else => null,
+                };
+                if (immediate_amount) |amount| {
+                    try self.emitI128ShiftImm(plain_op, operand_layout, lhs_parts, result_low, result_high, amount);
+                } else {
+                    try self.callI128Shift(lhs_parts, rhs_loc, result_low, result_high, operand_layout, plain_op);
+                }
                 self.freeGenerals(.{ lhs_parts.low, lhs_parts.high });
 
                 const stack_offset = self.codegen.allocStackSlot(16);
@@ -9647,6 +9657,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     return .{ .general_reg = result_reg };
                 },
                 .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by => unreachable, // generateI128Binop returns early for the shift ops above
+                .u128_mul_high => try self.emitU128MulHigh(lhs_parts, rhs_parts, result_low, result_high),
             }
 
             // Free the part registers we loaded
@@ -10395,6 +10406,153 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Call i128/u128 shift builtin via decomposed wrapper.
         /// Wrapper signature: (out_low: *u64, out_high: *u64, a_low: u64, a_high: u64, shift_amount: u8) -> void
+        /// A 128-bit shift by an amount below 128 known at compile time, on
+        /// the two 64-bit words.
+        fn emitI128ShiftImm(
+            self: *Self,
+            op: lir.LowLevel,
+            operand_layout: layout.Idx,
+            parts: I128Parts,
+            result_low: GeneralReg,
+            result_high: GeneralReg,
+            amount: u7,
+        ) Allocator.Error!void {
+            const w = widths.wide64_width;
+            if (amount == 0) {
+                try self.emitMovRegReg(w, result_low, parts.low);
+                try self.emitMovRegReg(w, result_high, parts.high);
+                return;
+            }
+            const carry = try self.allocTempGeneral();
+            defer self.codegen.freeGeneral(carry);
+            if (op == .num_shift_left_by) {
+                if (amount < 64) {
+                    try self.emitShiftImm(.shl, w, result_high, parts.high, amount);
+                    try self.emitShiftImm(.shr, w, carry, parts.low, 64 - @as(u8, amount));
+                    try self.codegen.emitOr(w, result_high, result_high, carry);
+                    try self.emitShiftImm(.shl, w, result_low, parts.low, amount);
+                } else {
+                    try self.emitShiftImm(.shl, w, result_high, parts.low, amount - 64);
+                    try self.emitLoadImm(w, result_low, 0);
+                }
+                return;
+            }
+            const arithmetic = op == .num_shift_right_by and operand_layout != .u128;
+            if (amount < 64) {
+                try self.emitShiftImm(.shr, w, result_low, parts.low, amount);
+                try self.emitShiftImm(.shl, w, carry, parts.high, 64 - @as(u8, amount));
+                try self.codegen.emitOr(w, result_low, result_low, carry);
+                if (arithmetic) {
+                    try self.emitShiftImm(.sar, w, result_high, parts.high, amount);
+                } else {
+                    try self.emitShiftImm(.shr, w, result_high, parts.high, amount);
+                }
+                return;
+            }
+            if (arithmetic) {
+                try self.emitShiftImm(.sar, w, result_low, parts.high, amount - 64);
+                try self.emitShiftImm(.sar, w, result_high, parts.high, 63);
+            } else {
+                try self.emitShiftImm(.shr, w, result_low, parts.high, amount - 64);
+                try self.emitLoadImm(w, result_high, 0);
+            }
+        }
+
+        /// The high 128 bits of the 256-bit product of two U128 values, from
+        /// the four 64-by-64-bit products of their words.
+        fn emitU128MulHigh(
+            self: *Self,
+            lhs_parts: I128Parts,
+            rhs_parts: I128Parts,
+            result_low: GeneralReg,
+            result_high: GeneralReg,
+        ) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => {
+                    const emit = &self.codegen.emit;
+                    const middle, const low, const high = try self.allocTempGenerals(3);
+                    defer self.freeGenerals(.{ middle, low, high });
+                    // The high word of lhs.low * rhs.low.
+                    try emit.umulhRegRegReg(middle, lhs_parts.low, rhs_parts.low);
+                    // Add lhs.low * rhs.high: its low word to the middle word,
+                    // its high word (which cannot carry out) to the result.
+                    try emit.mulRegRegReg(.w64, low, lhs_parts.low, rhs_parts.high);
+                    try emit.umulhRegRegReg(high, lhs_parts.low, rhs_parts.high);
+                    try emit.addsRegRegReg(.w64, middle, middle, low);
+                    try emit.adcsRegRegReg(.w64, result_low, high, .ZRSP);
+                    // Add lhs.high * rhs.low the same way, carrying into the
+                    // result's high word.
+                    try emit.mulRegRegReg(.w64, low, lhs_parts.high, rhs_parts.low);
+                    try emit.umulhRegRegReg(high, lhs_parts.high, rhs_parts.low);
+                    try emit.addsRegRegReg(.w64, middle, middle, low);
+                    try emit.adcsRegRegReg(.w64, result_low, result_low, high);
+                    try emit.adcsRegRegReg(.w64, result_high, .ZRSP, .ZRSP);
+                    // Add lhs.high * rhs.high.
+                    try emit.mulRegRegReg(.w64, low, lhs_parts.high, rhs_parts.high);
+                    try emit.umulhRegRegReg(high, lhs_parts.high, rhs_parts.high);
+                    try emit.addsRegRegReg(.w64, result_low, result_low, low);
+                    try emit.adcsRegRegReg(.w64, result_high, result_high, high);
+                },
+                .x86_64 => {
+                    // MUL writes RDX:RAX. getI128Parts allocates RAX, RCX and
+                    // RDX first for the operands, so the results are never
+                    // RAX or RDX; operands there move to other registers.
+                    std.debug.assert(result_low != .RAX and result_low != .RDX);
+                    std.debug.assert(result_high != .RAX and result_high != .RDX);
+                    self.codegen.markRegisterInUse(.RAX);
+                    self.codegen.markRegisterInUse(.RDX);
+                    const a_low = try self.movedOffMulRegisters(lhs_parts.low);
+                    const a_high = try self.movedOffMulRegisters(lhs_parts.high);
+                    const b_low = try self.movedOffMulRegisters(rhs_parts.low);
+                    const b_high = try self.movedOffMulRegisters(rhs_parts.high);
+                    defer for ([_]MovedReg{ a_low, a_high, b_low, b_high }) |moved| {
+                        if (moved.owned) self.codegen.freeGeneral(moved.reg);
+                    };
+                    const middle, const zero = try self.allocTempGenerals(2);
+                    defer self.freeGenerals(.{ middle, zero });
+                    self.freeGenerals(.{ .RAX, .RDX });
+
+                    const emit = &self.codegen.emit;
+                    try self.emitLoadImm(.w64, zero, 0);
+                    try emit.movRegReg(.w64, result_high, zero);
+                    // The high word of a.low * b.low.
+                    try emit.movRegReg(.w64, .RAX, a_low.reg);
+                    try emit.mulReg(.w64, b_low.reg);
+                    try emit.movRegReg(.w64, middle, .RDX);
+                    // Add a.low * b.high: its low word to the middle word, its
+                    // high word (which cannot carry out) to the result.
+                    try emit.movRegReg(.w64, .RAX, a_low.reg);
+                    try emit.mulReg(.w64, b_high.reg);
+                    try emit.addRegReg(.w64, middle, .RAX);
+                    try emit.movRegReg(.w64, result_low, .RDX);
+                    try emit.adcRegReg(.w64, result_low, zero);
+                    // Add a.high * b.low the same way, carrying into the
+                    // result's high word.
+                    try emit.movRegReg(.w64, .RAX, a_high.reg);
+                    try emit.mulReg(.w64, b_low.reg);
+                    try emit.addRegReg(.w64, middle, .RAX);
+                    try emit.adcRegReg(.w64, result_low, .RDX);
+                    try emit.adcRegReg(.w64, result_high, zero);
+                    // Add a.high * b.high.
+                    try emit.movRegReg(.w64, .RAX, a_high.reg);
+                    try emit.mulReg(.w64, b_high.reg);
+                    try emit.addRegReg(.w64, result_low, .RAX);
+                    try emit.adcRegReg(.w64, result_high, .RDX);
+                },
+            }
+        }
+
+        const MovedReg = struct { reg: GeneralReg, owned: bool };
+
+        /// `reg`, or a copy of it in a fresh register when it is RAX or RDX,
+        /// which MUL overwrites.
+        fn movedOffMulRegisters(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
+            if (reg != .RAX and reg != .RDX) return .{ .reg = reg, .owned = false };
+            const moved = try self.allocTempGeneral();
+            try self.codegen.emit.movRegReg(.w64, moved, reg);
+            return .{ .reg = moved, .owned = true };
+        }
+
         fn callI128Shift(
             self: *Self,
             lhs_parts: I128Parts,

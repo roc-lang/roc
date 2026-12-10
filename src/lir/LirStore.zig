@@ -9,6 +9,7 @@ const layout = @import("layout");
 const lir_defs = @import("LIR.zig");
 const TailCallBuilder = @import("tail_call_builder.zig");
 const CheckedArithmetic = @import("checked_arithmetic.zig");
+const ConstantOperands = @import("constant_operands.zig");
 
 const Allocator = std.mem.Allocator;
 pub const GuardedList = collections.GuardedList;
@@ -2345,6 +2346,7 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
             if (CheckedArithmetic.isFamily(assign.op)) self.shapes.checked_arithmetic = true;
             if (assign.op == .num_div_by_checked or assign.op == .num_div_trunc_by_checked or assign.op == .num_rem_by_checked or assign.op == .num_mod_by_checked) self.shapes.checked_division = true;
             if (assign.op == .simd_concat_shift_bytes) self.shapes.simd_concat_shift = true;
+            if (ConstantOperands.isCandidateOp(assign.op)) self.shapes.literal_operand_arithmetic = true;
             if (assign.op == .num_is_eq or assign.op == .num_is_lt or assign.op == .num_is_lte or assign.op == .num_is_gt or assign.op == .num_is_gte) {
                 const args = self.getLocalSpan(assign.args);
                 if (GuardedList.borrowLen(args) != 0) {

@@ -126,6 +126,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .num_int_mul_crash_on_overflow,
         .num_int_mul_overflows,
         .num_int_mul_proven_cannot_overflow,
+        .u128_mul_high,
         .num_float_add,
         .num_float_sub,
         .num_float_mul,
@@ -700,12 +701,12 @@ planned: std.ArrayList(CFStmtId) = .empty,
 value_accesses: std.ArrayList(ValueAccesses) = .empty,
 merge_nodes: std.ArrayList(MergeNode) = .empty,
 pairs: std.ArrayList(MergePair) = .empty,
-/// The locals that hold one string, 128-bit integer or Dec literal wherever
-/// they are read, in the order their definitions were walked. During planning,
-/// every local such a literal assignment or a copy of such a local defines.
-literal_defs: std.ArrayList(LiteralDef) = .empty,
-/// By local: one more than its index in `literal_defs`, or zero.
-literal_slots: std.ArrayList(u32) = .empty,
+/// The locals that hold one string literal wherever they are read, in the
+/// order their definitions were walked. During planning, every local a string
+/// literal assignment or a copy of such a local defines.
+str_literal_defs: std.ArrayList(StrLiteralDef) = .empty,
+/// By local: one more than its index in `str_literal_defs`, or zero.
+str_literal_slots: std.ArrayList(u32) = .empty,
 
 const ValueAccesses = struct { start: u32, end: u32, definition: ?u32 = null };
 
@@ -716,20 +717,11 @@ const PartCandidate = struct { target: LocalId, part: LocalId, offset: u32 };
 const MergeNode = struct { position: u32, node: u32, stmt: u32 };
 const MergePair = struct { stmt: u32, local: LocalId };
 
-/// A literal whose value the emitter can specialize an operation on.
-pub const Literal = union(enum) {
-    str: lir.LIR.StrLiteral,
-    /// A 128-bit integer or Dec literal, as the bits `assign_literal`
-    /// materializes: an `i64_literal`'s value zero-extended from 64 bits, an
-    /// `i128_literal`'s value, or a `dec_literal`'s attos.
-    int: i128,
-};
-
-/// A local whose one definition assigns a literal, so every read of it reads
-/// that literal.
-const LiteralDef = struct {
+/// A local whose one definition assigns a string literal, so every read of
+/// it reads that literal.
+const StrLiteralDef = struct {
     local: LocalId,
-    literal: Literal,
+    literal: lir.LIR.StrLiteral,
     /// The local this one copies, for a copy.
     source: ?LocalId,
 };
@@ -741,8 +733,8 @@ pub fn init(allocator: Allocator) Self {
 pub fn deinit(self: *Self) void {
     self.indexes.deinit();
     self.reps.deinit(self.allocator);
-    self.literal_defs.deinit(self.allocator);
-    self.literal_slots.deinit(self.allocator);
+    self.str_literal_defs.deinit(self.allocator);
+    self.str_literal_slots.deinit(self.allocator);
     self.places.deinit(self.allocator);
     self.inventory.deinit(self.allocator);
     self.view_states.deinit(self.allocator);
@@ -831,36 +823,20 @@ pub fn ssaLocals(self: *const Self) []const LocalId {
 /// defined any other way. While the procedure is being planned, it answers
 /// for every local some statement defines either way.
 pub fn strLiteral(self: *const Self, local: LocalId) ?lir.LIR.StrLiteral {
-    return switch (self.literalOf(local) orelse return null) {
-        .str => |str| str,
-        .int => null,
-    };
-}
-
-/// The 128-bit integer or Dec literal bits `local` holds wherever it is
-/// read, under the same conditions as `strLiteral`.
-pub fn intLiteral(self: *const Self, local: LocalId) ?i128 {
-    return switch (self.literalOf(local) orelse return null) {
-        .int => |bits| bits,
-        .str => null,
-    };
-}
-
-fn literalOf(self: *const Self, local: LocalId) ?Literal {
     const raw = @backingInt(local);
-    if (raw >= self.literal_slots.items.len) return null;
-    const slot = self.literal_slots.items[raw];
-    return if (slot == 0) null else self.literal_defs.items[slot - 1].literal;
+    if (raw >= self.str_literal_slots.items.len) return null;
+    const slot = self.str_literal_slots.items[raw];
+    return if (slot == 0) null else self.str_literal_defs.items[slot - 1].literal;
 }
 
 /// Record that a statement defines `local` as `literal`, directly or by
 /// copying `source`.
-fn noteLiteralDef(self: *Self, local: LocalId, value: Literal, source: ?LocalId) Allocator.Error!void {
-    const slot = &self.literal_slots.items[@backingInt(local)];
+fn noteStrLiteralDef(self: *Self, local: LocalId, literal: lir.LIR.StrLiteral, source: ?LocalId) Allocator.Error!void {
+    const slot = &self.str_literal_slots.items[@backingInt(local)];
     // A second definition disqualifies the local once definitions are counted.
     if (slot.* != 0) return;
-    try self.literal_defs.append(self.allocator, .{ .local = local, .literal = value, .source = source });
-    slot.* = @intCast(self.literal_defs.items.len);
+    try self.str_literal_defs.append(self.allocator, .{ .local = local, .literal = literal, .source = source });
+    slot.* = @intCast(self.str_literal_defs.items.len);
 }
 
 /// Forget the planned procedure.
@@ -870,8 +846,8 @@ pub fn clear(self: *Self) void {
         self.view_states.items[@backingInt(local)] = .untracked;
     }
     self.inventory.clearRetainingCapacity();
-    for (self.literal_defs.items) |def| self.literal_slots.items[@backingInt(def.local)] = 0;
-    self.literal_defs.clearRetainingCapacity();
+    for (self.str_literal_defs.items) |def| self.str_literal_slots.items[@backingInt(def.local)] = 0;
+    self.str_literal_defs.clearRetainingCapacity();
     self.deferred.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
     self.part_candidates.clearRetainingCapacity();
@@ -915,10 +891,10 @@ pub fn plan(
         try self.addressed.resize(self.allocator, local_count);
         @memset(self.addressed.items[old_len..], false);
     }
-    if (self.literal_slots.items.len < local_count) {
-        const old_len = self.literal_slots.items.len;
-        try self.literal_slots.resize(self.allocator, local_count);
-        @memset(self.literal_slots.items[old_len..], 0);
+    if (self.str_literal_slots.items.len < local_count) {
+        const old_len = self.str_literal_slots.items.len;
+        try self.str_literal_slots.resize(self.allocator, local_count);
+        @memset(self.str_literal_slots.items[old_len..], 0);
     }
     if (self.places.items.len < local_count) {
         const old_len = self.places.items.len;
@@ -969,7 +945,7 @@ pub fn plan(
                 // Only a copy walked after its source's definition is
                 // recorded.
                 if (assign.op.kind == .local) {
-                    if (self.literalOf(assign.op.source)) |value| try self.noteLiteralDef(assign.target, value, assign.op.source);
+                    if (self.strLiteral(assign.op.source)) |literal| try self.noteStrLiteralDef(assign.target, literal, assign.op.source);
                 }
             },
             .set_local => |assign| try self.copies.append(self.allocator, .{ assign.value, assign.target }),
@@ -991,18 +967,8 @@ pub fn plan(
                 try self.notePartCandidate(assign.target, payload, .{ .payload = assign.discriminant }, ops);
             },
             .assign_literal => |assign| switch (assign.value) {
-                .str_literal => |str| try self.noteLiteralDef(assign.target, .{ .str = str }, null),
-                // Only 128-bit integer and Dec operations read integer
-                // literals, so narrower ones are not recorded.
-                .i64_literal => |lit| if (lit.layout_idx == .i128 or lit.layout_idx == .u128) {
-                    try self.noteLiteralDef(assign.target, .{ .int = @as(u64, @bitCast(lit.value)) }, null);
-                },
-                .i128_literal => |lit_id| {
-                    const lit = store.stmtRow(lit_id);
-                    if (lit.layout_idx == .i128 or lit.layout_idx == .u128) try self.noteLiteralDef(assign.target, .{ .int = lit.value }, null);
-                },
-                .dec_literal => |attos| try self.noteLiteralDef(assign.target, .{ .int = attos }, null),
-                .f64_literal, .f32_literal, .static_data, .bytes_literal, .proc_ref => {},
+                .str_literal => |literal| try self.noteStrLiteralDef(assign.target, literal, null),
+                .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .static_data, .bytes_literal, .proc_ref => {},
             },
             .init_uninitialized,
             .dyn,
@@ -1054,7 +1020,7 @@ pub fn plan(
     const has_memory_candidates = for (self.inventory.items) |local| {
         if (self.view_states.items[@backingInt(local)] == .candidate) break true;
     } else false;
-    if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.literal_defs.items.len == 0) return;
+    if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
 }
 
@@ -1079,7 +1045,7 @@ const Tracked = struct {
 
     pub fn tracks(self: Tracked, local: LocalId) bool {
         return self.plan.rep(local) != .memory or self.plan.view_states.items[@backingInt(local)] != .untracked or
-            self.plan.literalOf(local) != null;
+            self.plan.strLiteral(local) != null;
     }
 
     pub fn statement(_: Tracked, _: *StackPlan, _: u32, _: lir.LIR.CFStmt) Allocator.Error!void {}
@@ -1318,10 +1284,10 @@ fn classify(self: *Self, store: *const LirStore, params: LocalSpan, param_count:
 
     // Keep the locals whose candidate definition is their only one, and
     // whose copied local, walked before them, was kept.
-    for (self.literal_defs.items) |def| {
+    for (self.str_literal_defs.items) |def| {
         const value = stack_plan.values.items[stack_plan.localIndex(def.local).?];
-        const copies_literal = if (def.source) |source| self.literalOf(source) != null else true;
-        if (value.definitions != 1 or value.mutable or !copies_literal) self.literal_slots.items[@backingInt(def.local)] = 0;
+        const copies_literal = if (def.source) |source| self.strLiteral(source) != null else true;
+        if (value.definitions != 1 or value.mutable or !copies_literal) self.str_literal_slots.items[@backingInt(def.local)] = 0;
     }
 
     const entry = self.indexes.nodeOf(root).?;

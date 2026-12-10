@@ -1,8 +1,8 @@
 //! Unsigned 128-bit division by a constant as a multiply-high and shifts.
 //!
-//! No target Roc compiles to has a 128-bit divide instruction, and LLVM turns
-//! a 128-bit `udiv` by most constants into a call to the generic division
-//! routine. For a divisor `d` known at compile time, `x / d` equals
+//! No target Roc compiles to has a 128-bit divide instruction, so a 128-bit
+//! division by a variable is a call to a generic division routine. For a
+//! divisor `d` known at compile time, `x / d` equals
 //! `mulhi(x >> pre_shift, magic) >> post_shift` (with the `add` correction
 //! below when the magic number needs 129 bits), the 128-bit form of the
 //! Granlund–Montgomery reciprocal that LLVM uses for 64-bit divisors.

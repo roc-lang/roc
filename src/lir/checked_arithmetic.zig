@@ -204,6 +204,9 @@ pub fn overflowMessageForLayout(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]con
     return overflowMessage(op);
 }
 
+/// The crash message of a Dec multiplication whose product does not fit.
+pub const dec_mul_overflow_message = "Decimal multiplication overflowed!";
+
 /// Returns the canonical crash message for a checked zero-denominator operation.
 pub fn zeroDenominatorMessage(op: LIR.LowLevel, layout_idx: layout.Idx) ?[]const u8 {
     if (op == .num_div_by_checked or op == .num_div_trunc_by_checked) return divisionByZeroMessage(layout_idx);
