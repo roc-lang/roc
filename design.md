@@ -29487,9 +29487,12 @@ A container qualifies for dismantling when all of the following hold:
   flow follows the back edge, so a take on a path that loops again is a
   take of a field that may already be gone. Lowering gives
   every `if`/`match` value join whose result is a struct holding refcounted
-  fields this form: each branch computes its value into a branch-local and
-  writes the join parameter with `initialize_join_param`, so a record chosen
-  by an `if`, a `match`, or `?` hands its fields on without retains. A branch
+  fields this form, and so the value join of a call through a function
+  value, whose branches are the calls of the callable's variants: each
+  branch computes its value into a branch-local and writes the join
+  parameter with `initialize_join_param`, so a record chosen by an `if`, a
+  `match`, or `?`, or returned through a function value, hands its fields on
+  without retains. A branch
   that transfers control away (a jump to a join point, `return`, `break`,
   `continue`, a crash, or a block the statement-termination relation
   stopped) never reaches the join: it gets no branch-local and no write, and
