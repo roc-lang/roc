@@ -17102,3 +17102,43 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
 }
+
+// `shrink` has one source call site inside `step`, and `step` is called twice
+// from `main` with a known `Wrapped` value, which SpecConstr could inline at
+// both calls. Source single-use inlining lowers `shrink`'s body once per
+// lowering of the procedure that holds its one call.
+test "a source single-use body whose owner is called twice is lowered once per owner" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Payload : { xs : List(U64), ys : List(U64), n : U64 }
+        \\
+        \\Wrapped : [Wrapped(Payload), Missing]
+        \\
+        \\keep : Wrapped -> Wrapped
+        \\keep = |wrapped| wrapped
+        \\
+        \\shrink : Payload -> Payload
+        \\shrink = |payload| { xs: payload.xs.append(payload.n), ys: payload.ys.drop_last(1), n: payload.n }
+        \\
+        \\step : Wrapped, U8 -> Wrapped
+        \\step = |wrapped, kind| match kind {
+        \\    0 => keep(wrapped)
+        \\    _ => match wrapped {
+        \\        Wrapped(payload) => Wrapped(shrink(payload))
+        \\        Missing => wrapped
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    first = step(Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n), n }), U64.to_u8_wrap(n))
+        \\    match step(first, U64.to_u8_wrap(n + 1)) {
+        \\        Wrapped({ xs, ys, .. }) => List.len(xs) + List.len(ys)
+        \\        Missing => 0
+        \\    }
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers_and_source_single_use, .{});
+    defer lowered.deinit(allocator);
+}
