@@ -1122,7 +1122,16 @@ pub const StaticDescs = struct {
         };
         // A nominal over a record stores its backing record's bytes.
         const ty = try self.peelNominals(described);
-        if (self.store.get(ty) != .record) types.invariant("a rest descriptor's record is not a record");
+        switch (self.store.get(ty)) {
+            .record => {},
+            // A row naming no fields over the empty record: the rest is the
+            // whole empty record.
+            .empty_record => {
+                if (names.len != 0) types.invariant("an empty record's rest omits named fields");
+                return (try self.reserveDescriptor(.{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) })).node;
+            },
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a rest descriptor's record is not a record"),
+        }
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
         try appendKeyWord(self.allocator, &key, @backingInt(ty));
@@ -1131,12 +1140,15 @@ pub const StaticDescs = struct {
         if (self.rest_descs.get(key.items)) |existing| return existing;
         const desc_layout = desc_format.TypeDesc.layout(self.width);
         const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const pending_key: Key = .{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) };
+        const omit = try self.allocator.dupe(NameId, names);
+        self.pending.append(self.allocator, .{ .key = pending_key, .node = reserved.node, .omit = omit }) catch |err| {
+            self.allocator.free(omit);
+            return err;
+        };
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.rest_descs.put(self.allocator, owned_key, reserved.node);
-        const omit = try self.allocator.dupe(NameId, names);
-        errdefer self.allocator.free(omit);
-        try self.pending.append(self.allocator, .{ .key = .{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) }, .node = reserved.node, .omit = omit });
         return reserved.node;
     }
 

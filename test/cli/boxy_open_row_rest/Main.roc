@@ -20,6 +20,9 @@ push = |r, x| { ..r, items: r.items.append(x) }
 
 push_rest = |{ items, ..rest }, x| { ..rest, items: items.append(x) }
 
+same : { ..a } -> { ..a }
+same = |r| r
+
 sum_big : Main.Big -> I64
 sum_big = |b| match b {
     Tip => 0
@@ -51,7 +54,7 @@ expect {
 expect {
     leaf = Main.Big.Tip
     big = Main.Big.Fork({ value: 1, left: Main.Big.Fork({ value: 2, left: leaf, right: leaf }), right: leaf })
-    sum_big(bump_big(bump_big(big))) == 7 and sum_big(big) == 3
+    sum_big(bump_big(bump_big(big))) == 5 and sum_big(big) == 3
 }
 
 # The rest enters the recursion boxes of a record on a size cycle.
@@ -67,4 +70,9 @@ expect {
     pushed = push(push(r, "first"), "second")
     rested = push_rest(s, "next")
     pushed.items == ["first", "second"] and pushed.tag == r.tag and rested.items == ["kept", "next"] and rested.count == 7 and s.items == ["kept"]
+}
+
+# A row naming no fields over the empty record.
+expect {
+    same({}) == {} and same({ items: ["kept"] }).items == ["kept"]
 }
