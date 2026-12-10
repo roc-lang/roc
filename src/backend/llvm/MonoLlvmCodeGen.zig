@@ -5128,10 +5128,13 @@ pub const MonoLlvmCodeGen = struct {
                     const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
                     const bytes = try self.bytesAddress(assign.op.source);
                     switch (assign.op.kind) {
-                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{ desc, bytes, switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
-                            .index => |field_index| try self.dynIndexValue(field_index),
-                            .rest => unreachable, // the rest of an open row's record is never boxable
-                        } }),
+                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                            desc, bytes,
+                            switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                                .index => |field_index| try self.dynIndexValue(field_index),
+                                .rest => unreachable, // the rest of an open row's record is never boxable
+                            },
+                        }),
                         .tag_payload_struct => _ = try self.callBoxyRuntime("roc_desc_tag_payload_release_box", .void, &.{ ptr_ty, ptr_ty }, &.{ desc, bytes }),
                         .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => unreachable, // ARC stamps only field and whole-payload takes
                     }

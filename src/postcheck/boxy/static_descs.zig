@@ -1273,7 +1273,7 @@ pub const StaticDescs = struct {
                 defer self.allocator.free(omitted);
                 @memset(omitted, false);
                 for (fields, omitted[0..fields.len]) |field, *omit| omit.* = std.mem.findScalar(NameId, item.omit, field.name) != null;
-                if (item.omit.len != 0) flags.contains_refcounted = try self.anyRefcountedField(storage, omitted);
+                if (item.omit.len != 0) flags.contains_refcounted = try self.anyRefcountedField(storage[0..fields.len], omitted[0..fields.len]);
                 try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null, omitted);
             },
             .tuple => |items_span| {
@@ -1430,8 +1430,9 @@ pub const StaticDescs = struct {
         return padding or (index < omitted.len and omitted[index]);
     }
 
-    /// Whether a record's component other than those `omitted` holds a
-    /// reference count.
+    /// Whether a record's named field other than those `omitted` holds a
+    /// reference count. A padded record's unnamed fields are padding, which
+    /// reference counting never visits.
     fn anyRefcountedField(self: *StaticDescs, storage: []const TypeId, omitted: []const bool) Allocator.Error!bool {
         for (storage, omitted) |ty, omit| {
             if (omit) continue;
@@ -1695,7 +1696,7 @@ pub const StaticDescs = struct {
         for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
         if (self.update_plans.get(key.items)) |existing| return existing;
 
-        // An open row's rest can be empty: its projection copies nothing.
+        // An update can leave no field of an open row: its plan copies nothing.
         const result_fields = switch (self.store.get(result_record)) {
             .record => |record| try self.allocator.dupe(types.Field, self.store.fieldSpan(record.fields)),
             .empty_record => try self.allocator.alloc(types.Field, 0),
