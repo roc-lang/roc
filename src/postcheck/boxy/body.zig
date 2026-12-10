@@ -989,24 +989,16 @@ pub const Builder = struct {
         defer self.allocator.free(components);
         // A field whose slot some instantiation stores in a recursion box
         // is marked boxable: a field read opens the box, so a take of the
-        // field also releases the box it leaves behind. Such a field is one
-        // ownership slot. A committed struct would spread over several,
-        // each takeable out of the one box, so a product holding one keeps
-        // its whole-value ownership.
+        // field also releases the box it leaves behind. ARC moves or
+        // releases such a field whole, never one of its slots through the
+        // box, so a committed struct field keeps all its slots together.
         const boxable = try self.allocator.alloc(u32, components.len);
         defer self.allocator.free(boxable);
         var any_boxable = false;
         for (components, boxable) |component, *mark| {
             const is_boxable = !try self.program.layouts.alwaysInlineComponent(component);
             mark.* = @intFromBool(is_boxable);
-            if (!is_boxable) continue;
-            any_boxable = true;
-            if (!try self.closed(component)) continue;
-            const committed = try self.program.layouts.layoutOf(component);
-            if (self.program.result.layouts.getLayout(committed).tag == .struct_) {
-                try self.product_shapes.put(self.allocator, ty, .none);
-                return .none;
-            }
+            if (is_boxable) any_boxable = true;
         }
         const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{});
         if (any_boxable) self.has_boxable_shape = true;
