@@ -1,5 +1,5 @@
-//! The patch link of a fast dev link of an ELF executable (Linux or a BSD,
-//! x86_64 or AArch64): the
+//! The patch link of a fast dev link of an ELF executable (Linux, FreeBSD or
+//! NetBSD, x86_64 or AArch64): the
 //! executable is the pre-linked host's bytes (`host_prelink.zig`) followed
 //! by the app region, made of the unit images (`backend.dev.UnitImage`) the
 //! program reaches and the support image, placed at addresses that are a

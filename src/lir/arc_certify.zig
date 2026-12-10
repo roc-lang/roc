@@ -1052,6 +1052,9 @@ const RepeatClaims = struct {
 const RestitutionReceipt = struct {
     value: ValueId = no_value,
     mutations: []const OwnershipMutation = &.{},
+    /// The argument carried no refcounted state, so the position has no
+    /// unit to hand back and its restoration does nothing.
+    unitless: bool = false,
 };
 
 /// Immutable per-value data shared by every forked state in one proc walk.
@@ -3215,6 +3218,7 @@ const Certifier = struct {
             const position: usize = @intCast(@ctz(bits));
             const bit = arc_sig.paramBit(position).?;
             bits &= ~bit;
+            if (position < receipts.len and receipts[position].unitless) continue;
             if (position >= receipts.len or receipts[position].value == no_value) {
                 return self.fail("outcome refinement lacked argument receipt {d}", .{position});
             }
@@ -6823,9 +6827,14 @@ const Certifier = struct {
             for (0..@min(GuardedList.borrowLen(arg_locals), arc_sig.tracked_param_count)) |position| {
                 const bit = arc_sig.paramBit(position).?;
                 if ((restitutable_mask & bit) == 0) continue;
+                if (!self.isRc(GuardedList.at(arg_locals, position))) {
+                    receipts_buffer[position].unitless = true;
+                    continue;
+                }
                 for (0..position) |earlier| {
                     const earlier_bit = arc_sig.paramBit(earlier).?;
                     if ((restitutable_mask & earlier_bit) == 0) continue;
+                    if (receipts_buffer[earlier].unitless) continue;
                     if (arg_values_buffer[position] == arg_values_buffer[earlier]) {
                         return self.fail(
                             "outcome restitution positions {d} and {d} named the same ownership place",
@@ -6896,7 +6905,7 @@ const Certifier = struct {
                     bits &= ~bit;
                     if (position >= receipt_len or
                         callee_sig.paramMode(position) != .owned or
-                        receipts_buffer[position].value == no_value)
+                        (receipts_buffer[position].value == no_value and !receipts_buffer[position].unitless))
                     {
                         return self.fail("outcome restitution named unavailable owned argument position {d}", .{position});
                     }
