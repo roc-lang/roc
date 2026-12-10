@@ -20032,27 +20032,42 @@ overwrite the captures that later reads still view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
-direct calls reach (`Worker.direct`); the call is in result position, which
-is the body's root, a block's final expression, an `if` or `match` branch,
-or a part of a record, tuple, tag or nominal value in result position; and
-the call's result holds exactly one erased-callable slot (`erasedResultSlots`,
-the test `result_reuse` uses). The call then targets the callee's reuse
-variant for the allocation's kind (`WorkerKey.lambda.reuse`: a dynamic
-capture record, or a closed capture layout), which takes the allocation as
-its last argument, named by `LirProcSpec.erased_reuse_arg`, and consumes it
-as an erased worker consumes its own: its first packing of that kind repacks
-it, and otherwise ARC releases it as an owned argument. The variant's
-procedure identity names the kind, and a closed layout by its layout content
+direct calls reach (`Worker.direct`), or a top-level procedure, including a
+local procedure checking promoted to one, whose template worker this
+lowering defines rather than imports; the call is in result
+position, which is the body's root, a block's final expression, an `if` or
+`match` branch, or a part of a record, tuple, tag or nominal value in result
+position; and the call's result holds exactly one erased-callable slot
+(`erasedResultSlots`, the test `result_reuse` uses). The call then targets the
+callee's reuse variant for the allocation's kind (`WorkerKey.lambda.reuse`, or
+`WorkerKey.template.reuse` for a top-level procedure: a dynamic capture record,
+or a closed capture layout), which takes the allocation as its last argument,
+named by `LirProcSpec.erased_reuse_arg`, and consumes it as an erased worker
+consumes its own: its first packing of that kind repacks it, and otherwise ARC
+releases it as an owned argument. The variant's procedure identity names the
+original's identity and the kind, and a closed layout by its layout content
 digest, so it is the same in every lowering. A variant's lambdas are its
 original's (`Program.reuseOriginal`), since the variant's body is the
 original's body with one more argument. `List.iter`'s step thunk builds the
-next step by calling its local `make` in result position, so each step
-repacks the allocation of the step before it, and a `for` loop over a list
-allocates one step closure, not one per item. A template worker is not
-handed an allocation: the captures of the step that calls it, such as the
-iterator an adapter's step wraps, stay shared with the allocation until the
-template's packing repacks it, so the wrapped iterator is not unique when it
-is stepped and allocates anyway.
+next step by calling its local `make` in result position, so each step repacks
+the allocation of the step before it, and a `for` loop over a list allocates
+one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
+such as `Iter.map`, build their next step by calling themselves in result
+position, a call of a top-level procedure of their own module, so a loop over
+a uniquely owned chain of them allocates a constant number of step closures.
+An imported procedure is not handed an allocation: another module's object
+defines its workers without seeing this caller.
+
+The reuse argument is unconsumed or consumed per control-flow path, as
+lowering emits the body. Every branch of an `if` or `match` starts from the
+availability where its construct's branches start: after the condition or
+scrutinee, which run before every branch. What follows the construct's join
+finds the argument unconsumed only when every branch reaching the join left
+it so, and what follows a loop only when the loop body's end and every
+`break` left it so. A `match` guard consumes nothing, since a guard that
+fails continues to other branches. So an adapter whose step builds the next
+step in several branches, such as `keep_if`'s `One` and `Skip`, hands the
+allocation on in each of them.
 
 An erased call passes its arguments as one record in the uniform ABI. When the
 call's argument types are closed, that record has a static layout; when they
@@ -31257,8 +31272,13 @@ entry that names the reuse argument as its owner ("Constraints Per Statement
 Form"), so a repack or release of the transferred allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
-direct call of a local procedure, whose reuse variant takes it as an owned
-last argument ("Function Values" under `.boxy`).
+direct call of a local procedure, or of a top-level procedure this lowering
+defines, whose reuse variant takes it as an owned last argument ("Function
+Values" under `.boxy`). A variant's body is its original's, so the two share
+one type table, which every table recipe names by the original
+(`Program.reuseOriginal`): the variant's body demands exactly its original's
+recipes, a call of either at the caller's own inputs passes the caller's own
+table, and no encoding names a variant.
 
 ARC, not lowering, decides each call's transfer: an erased call transfers its
 closure's unit exactly when that unit dies at the call (the callee consumes
