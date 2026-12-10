@@ -1,5 +1,4 @@
-# Fixture for the record consumer copy check
-# (repro for https://github.com/roc-lang/roc/issues/13318).
+# Fixture for the record consumer copy check.
 #
 # `run` threads a 288-byte record through every iteration. This fixture
 # passes `use` into `advance`, which calls it on the record;

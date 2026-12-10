@@ -9,7 +9,7 @@ inputs:
     description: 'The MiniCI shard to run'
     required: true
   valgrind:
-    description: 'Whether to install Valgrind (for run-check-str-eq-same-allocation)'
+    description: 'Whether to install Valgrind and gdb (for run-check-str-eq-same-allocation and run-check-record-consumer-copies)'
     required: false
     default: 'false'
 runs:
@@ -60,15 +60,16 @@ runs:
 
     - uses: ./.github/actions/setup-rust
 
-    - name: Install Valgrind
+    - name: Install Valgrind and gdb
       if: inputs.valgrind == 'true'
       shell: bash
       run: |
         # libc6-dbg is required for Valgrind's function redirections. Ubuntu's
         # Valgrind is enough here because build.zig pins x86-64 builds to the
         # baseline CPU, so they contain no AVX-512 instructions it can't emulate.
-        sudo apt-get update && sudo apt-get install -y libc6-dbg valgrind
+        sudo apt-get update && sudo apt-get install -y libc6-dbg valgrind gdb
         valgrind --version
+        gdb --version
 
     # The embedded lld-link resolves /defaultlib via the LIB env and roc's
     # linker locates the Windows SDK/MSVC libpaths at runtime (needed by

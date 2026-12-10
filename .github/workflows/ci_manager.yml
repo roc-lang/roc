@@ -466,7 +466,8 @@ jobs:
   # ci_zig.yml's nightly hosts run too. Every check and test a shard runs is a MiniCI job,
   # so MiniCI measures what each one compiled; the one per-shard extra is a
   # matrix flag:
-  #   valgrind         - install Valgrind (for run-check-str-eq-same-allocation)
+  #   valgrind         - install Valgrind and gdb (for run-check-str-eq-same-allocation
+  #                      and run-check-record-consumer-copies)
   minici-linux:
     needs: [check-changes, minici-build-linux]
     if: needs.check-changes.outputs.heavy == 'true'

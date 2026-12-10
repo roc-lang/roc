@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# repro for https://github.com/roc-lang/roc/issues/13318
-#
 # Pin that handing a record to its consumer costs the same whether the consumer
 # is applied to the record a recursive function returns, or passed into that
 # function and called there.
