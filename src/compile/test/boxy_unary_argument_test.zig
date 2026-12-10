@@ -139,11 +139,11 @@ test "boxy unary argument blocks preserve views and omit independent packing" {
     for ([_]@import("base").target.TargetUsize{ .u32, .u64 }) |width| {
         try harness.expectLirInspectionWithOptions(
             \\made = |f, x| f({ value: x })
-            \\viewed = |f, x| f(x.value)
+            \\viewed = |f, x| match x { Wrap(value) => f(value) }
             \\pair = |f, x, y| f(x, y)
             \\main! = |args| {
             \\    echo!(Str.inspect(made(|x| x, args)))
-            \\    echo!(Str.inspect(viewed(|x| x, { value: args })))
+            \\    echo!(Str.inspect(viewed(|x| x, Wrap(args))))
             \\    echo!(Str.inspect(pair(|x, y| { x, y }, args, args)))
             \\    Ok({})
             \\}

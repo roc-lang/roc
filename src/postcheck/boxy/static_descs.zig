@@ -1863,7 +1863,8 @@ pub const StaticDescs = struct {
 
     /// The plan converting descriptor `from`'s values to descriptor `to`'s,
     /// in the order the conversion checks the two sides: one descriptor
-    /// copies; a presence slot on one side alone wraps or unwraps; a
+    /// copies; a recursion box on one side alone unboxes or reboxes; a
+    /// presence slot on one side alone wraps or unwraps; a
     /// nominal on one side alone is its backing; a tag union and Bool
     /// re-tag by the names `False` and `True`; otherwise the two sides are
     /// one kind of value, converted component by component. A pair of
@@ -1875,6 +1876,19 @@ pub const StaticDescs = struct {
             const node = try self.reservePlanNode(.copy, 0, 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
             try self.finishPlanNode(node, null, to, null, null);
+            return node;
+        }
+        // A recursion box on one side alone holds what the other side
+        // stores inline: the record holding it is on a size cycle and the
+        // other is not.
+        if (from.recursive_box != to.recursive_box) {
+            const node = try self.reservePlanNode(if (from.recursive_box) .unbox else .rebox, 0, 0);
+            try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
+            var from_value = from;
+            var to_value = to;
+            from_value.recursive_box = false;
+            to_value.recursive_box = false;
+            try self.finishPlanNode(node, from, to, try self.planBetween(from_value, to_value), null);
             return node;
         }
         const from_shape = try self.shapeOf(from);

@@ -53,15 +53,13 @@ fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLi
         try pending.append(allocator, body);
         while (pending.pop()) |id| {
             if ((try seen.getOrPut(id)).found_existing) continue;
-            switch (store.getCFStmt(id)) {
-                .dyn => |dyn| switch (store.stmtRow(dyn.data)) {
-                    .field_addr, .tag_payload_addr => if (dyn.target) |target| {
-                        _ = try borrowed.getOrPut(target);
-                    },
-                    else => {},
-                },
-                .incref => |inc| try increfs.append(allocator, inc.value),
-                else => {},
+            const stmt = store.getCFStmt(id);
+            if (stmt == .incref) try increfs.append(allocator, stmt.incref.value);
+            if (stmt == .dyn) {
+                const op = store.stmtRow(stmt.dyn.data);
+                if (op == .field_addr or op == .tag_payload_addr) {
+                    if (stmt.dyn.target) |target| _ = try borrowed.getOrPut(target);
+                }
             }
             try lir.BodyClone.appendSuccessors(store, &pending, id, allocator);
         }

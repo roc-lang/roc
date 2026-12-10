@@ -128,6 +128,8 @@ pub const Task = union(enum) {
     /// Return to the enclosing expression's source region.
     restore_region: base.Region,
     finish_record: ExprId,
+    /// Read the rest of an open-row update's base before its fields' values.
+    update_rest: ExprId,
     finish_tuple: ExprId,
     finish_tag: ExprId,
     /// `finish_tag` at the type of the nominal the tag constructs.
@@ -638,6 +640,9 @@ pub const Builder = struct {
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
     product_shapes: collections.DenseMapUnmanaged(TypeId, LIR.StmtRowId(LIR.ProductShape)) = .empty,
+    /// The rest of each open-row record update's base being lowered, read by
+    /// `update_rest` and consumed by `finishRecord`.
+    update_rests: std.AutoHashMapUnmanaged(ExprId, LocalId) = .empty,
     /// Some shape in `product_shapes` marks a field boxable.
     has_boxable_shape: bool = false,
 
@@ -868,6 +873,7 @@ pub const Builder = struct {
         self.root_thunks.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
+        self.update_rests.deinit(self.allocator);
         self.constant_slots.deinit(self.allocator);
         self.static_parts.deinit(self.allocator);
         self.recipes.deinit();
@@ -1684,35 +1690,14 @@ pub const Builder = struct {
         return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .names_block = .{ .desc = desc } }) });
     }
 
-    /// The field index of the rest of `source`'s record when its shape has
-    /// one (`LIR.ProductShape.positions`) and `ty` is exactly that rest: the
-    /// row's tail itself or a fieldless record over it.
-    pub fn recordRestField(self: *Builder, ty: TypeId, source: LocalId, source_ty: TypeId) Allocator.Error!?u32 {
-        if (self.store.getLocal(source).product == .none) return null;
-        const record = switch (self.program.store.get(try self.structuralType(source_ty))) {
-            .record => |record| record,
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return null,
-        };
-        const rest = record.ext.get() orelse return null;
-        const exact = ty == rest or switch (self.program.store.get(ty)) {
-            .record => |rest_record| rest_record.fields.len == 0 and rest_record.ext.get() == rest,
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
-        };
-        if (!exact) return null;
-        return @intCast(self.program.store.fieldSpan(record.fields).len);
-    }
-
     /// Bind `target`, of type `to`, to the rest of record `src`, of type
     /// `from`: `src` itself when the rest has its structure (a later update
-    /// replaces the fields the pattern names), the shape's rest field when
-    /// `recordRestField` finds one, and otherwise the fields `adapt` moves by
-    /// its plan.
+    /// replaces the fields the pattern names), and otherwise the fields
+    /// `adapt` copies by its plan. Lowering never reads a shape's rest field
+    /// (`LIR.ProductShape.positions`): only a take projects it.
     pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
         if (try self.structuralType(from) == try self.structuralType(to)) {
             return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(src), .next = undefined } });
-        }
-        if (try self.recordRestField(to, src, from)) |index| {
-            return self.readFieldInto(target, from, src, index, to);
         }
         try self.emitAdapt(target, src, from, to);
     }
@@ -3713,6 +3698,7 @@ pub const Builder = struct {
             .finish_low_level => |ll| try self.finishLowLevel(ll.op, ll.arg_count, ll.result, ll.arg_types, ll.type_only_types),
             .restore_region => |region| self.region = region,
             .finish_record => |expr| try self.finishRecord(expr),
+            .update_rest => |expr| try self.updateRest(expr),
             .restore => |restore| try self.restoreStep(restore.source, restore.node, restore.ty, restore.root),
             .restore_callable_eval => |eval| {
                 const owner = self.program.module(eval.module);
@@ -4239,7 +4225,10 @@ pub const Builder = struct {
                     try self.push(.{ .expr = self.bodies().recordFieldValue(record.fields[index]) });
                 }
                 // An update evaluates its base first.
-                if (record.ext) |base_expr| try self.push(.{ .expr = base_expr });
+                if (record.ext) |base_expr| {
+                    try self.push(.{ .update_rest = expr_id });
+                    try self.push(.{ .expr = base_expr });
+                }
             },
             .tuple => |items| {
                 try self.push(.{ .finish_tuple = expr_id });
@@ -10350,6 +10339,31 @@ pub const Builder = struct {
 
     // -- Aggregates --
 
+    /// Copy the rest of an open-row record update's shaped base (the fields
+    /// its row does not name) out of it before the update's values are
+    /// evaluated: the copy reads the base whole, so reading it first leaves
+    /// each named field's last read to the values and the update, which can
+    /// take it from a dying base (design.md "Resources Over Layouts").
+    pub fn updateRest(self: *Builder, expr_id: ExprId) Allocator.Error!void {
+        const ext = self.bodies().exprDataOf(expr_id, .record).ext orelse invariant("a record update has no base");
+        const base_value = self.popValue();
+        try self.pushValue(base_value);
+        const record_ty = switch (self.program.store.get(try self.structuralType(try self.exprType(expr_id)))) {
+            .record => |value| value,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return,
+        };
+        if (record_ty.ext == .none or self.store.getLocal(base_value).product == .none) return;
+        const base_ty = try self.valueType(ext);
+        const base_record = switch (self.program.store.get(try self.structuralType(base_ty))) {
+            .record => |value| value,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record update's base is not a record"),
+        };
+        const rest_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
+        const rest = try self.localOf(rest_ty, .frame);
+        try self.emitAdapt(rest, base_value, base_ty, rest_ty);
+        try self.update_rests.put(self.allocator, expr_id, rest);
+    }
+
     pub fn finishRecord(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprDataKind(expr_id)) {
             .record => self.bodies().exprDataOf(expr_id, .record),
@@ -10418,16 +10432,16 @@ pub const Builder = struct {
                 var base_ty = try self.valueType(record.ext.?);
                 var base_local = base_value;
                 // A base whose shape enumerates its row reads each field its
-                // row names that the update keeps, and the rest of the
-                // record as a record of its own, so the update holds no field
-                // the base keeps (design.md "Resources Over Layouts").
-                if (self.store.getLocal(base_value).product != .none) {
+                // row names that the update keeps, and builds from the rest
+                // of the record `updateRest` read before the update's values,
+                // so the update holds no field the base keeps (design.md
+                // "Resources Over Layouts").
+                if (self.update_rests.fetchRemove(expr_id)) |entry| {
                     const base_structural = try self.structuralType(base_ty);
                     const base_record = switch (self.program.store.get(base_structural)) {
                         .record => |value| value,
                         .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record update's base is not a record"),
                     };
-                    const rest_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
                     const base_fields = try self.allocator.dupe(types.Field, self.program.store.fieldSpan(base_record.fields));
                     defer self.allocator.free(base_fields);
                     for (fields, ordered) |field, value| {
@@ -10438,8 +10452,8 @@ pub const Builder = struct {
                         try names.append(self.allocator, field.name);
                         try updated.append(self.allocator, try self.readField(base_structural, base_value, @intCast(index), try self.program.layouts.fieldStorage(field)));
                     }
-                    base_local = try self.readField(base_structural, base_value, @intCast(base_fields.len), rest_ty);
-                    base_ty = rest_ty;
+                    base_local = entry.value;
+                    base_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
                 }
                 const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
                     .base = try self.descWord(base_ty),
@@ -10926,22 +10940,27 @@ pub const Builder = struct {
                         .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record pattern's type is not a record"),
                     };
                     const fields = self.program.store.fieldSpan(record.fields);
+                    // The rest is read first: a copy of it reads the record
+                    // whole, so the named fields' reads stay their last.
+                    for (destruct_ids) |destruct_id| {
+                        const rest = switch (self.bodies().recordDestruct(destruct_id).kind) {
+                            .required, .sub_pattern => continue,
+                            .rest => |rest| rest,
+                        };
+                        // `..` with nothing to bind reads nothing.
+                        if (self.bodies().patternDataKind(rest) == .underscore) continue;
+                        // The rest is the fields the pattern does not name.
+                        const rest_ty = try self.patternType(rest);
+                        const rest_value = try self.localOf(rest_ty, .frame);
+                        try self.emitRecordRest(rest_value, item.value, item.ty, rest_ty);
+                        try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
+                    }
                     for (destruct_ids) |destruct_id| {
                         const destruct = self.bodies().recordDestruct(destruct_id);
                         const name = try self.program.store.internName(self.view.nameStore().recordFieldLabelText(destruct.label));
                         const sub = switch (destruct.kind) {
                             .required, .sub_pattern => |p| p,
-                            .rest => |rest| {
-                                // `..` with nothing to bind reads nothing.
-                                if (self.bodies().patternDataKind(rest) == .underscore) continue;
-                                // The rest is the fields the pattern does
-                                // not name, read by name.
-                                const rest_ty = try self.patternType(rest);
-                                const rest_value = try self.localOf(rest_ty, .frame);
-                                try self.emitRecordRest(rest_value, item.value, item.ty, rest_ty);
-                                try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
-                                continue;
-                            },
+                            .rest => continue,
                         };
                         const position = for (fields, 0..) |field, index| {
                             if (field.name == name) break index;

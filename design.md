@@ -27895,17 +27895,20 @@ and one last field for the rest of the record: a record of the row's
 remaining fields, of the row variable's type. Its positions
 (`ProductShape.positions`), read at entry like its descriptors, address
 each named field by the descriptor position its instantiation gives it and
-project the rest by an update plan (`roc_desc_project_record`), which copies
-the remaining fields' bytes into a record of the rest's own and, like every
-generic field read, retains nothing. The rest is therefore one dynamic field
-like any other: ARC takes it, retains it, or releases it residually through
-the rest's own descriptor, and a named field leaves the record by a take
-while the rest stays one unit. An update of such a record reads the named
-fields it keeps and the rest, and builds its result from them, so a dying
-record gives its fields to the update instead of retaining each of them; a
-`..rest` pattern whose type is exactly the row's remainder binds the rest
-field. A `..rest` pattern of the record's own structure (an update of `rest`
-that replaces the fields the pattern names gives it their types) binds the
+project the rest by an update plan (`roc_desc_project_record`). A named
+field leaves the record by a take like any other field. The rest is never
+read by lowering: its own descriptor can store a field in a recursion box
+where the record stores it inline, or the reverse, so a projection that
+shared the record's units could need a box no unit owns. Only ARC reads the
+rest, by a take that releases it residually: the projection moves each
+field into the slot the rest's descriptor gives it, releasing a box the
+value leaves as a boxable field's take does and boxing a value that enters
+one. Lowering binds a rest by `adapt`, which copies it by plan, and reads
+it before any named field of the same record, so a named field's last read
+is its own and a dying record still gives it up by a take. An update of
+such a record builds from that rest and the named fields it keeps. A
+`..rest` pattern of the record's own structure (an update of `rest` that
+replaces the fields the pattern names gives it their types) binds the
 record itself, never a copy that would retain the named fields twice.
 `{ ..r, items: r.items.append(x) }` and
 `|{ items, ..rest }, x| { ..rest, items: items.append(x) }` on unannotated

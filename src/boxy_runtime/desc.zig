@@ -408,6 +408,13 @@ pub const AdaptKind = enum(u8) {
     /// The two sides describe different kinds of value; reaching it is a
     /// compiler bug.
     mismatch,
+    /// A recursion box `from` whose destination stores its payload inline:
+    /// the payload converted by `child`, from `from.child` to `to`.
+    unbox,
+    /// A value whose destination is the recursion box `to`: a box of its
+    /// own holding the value converted by `child`, from `from` to
+    /// `to.child`.
+    rebox,
 };
 
 /// One node of a coercion plan: how a value `from` describes is rebuilt as

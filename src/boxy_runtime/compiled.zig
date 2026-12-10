@@ -187,12 +187,15 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
     if (end != record.size) @memset(dst[end..record.size], 0);
 }
 
-/// Copy into `dst`, the record `desc` describes, the fields of the record
+/// Move into `dst`, the record `desc` describes, the fields of the record
 /// `base` (described by `base_desc`) the update plan `plan` names for each
-/// of them: the bytes of the rest of an open row's record. This copies
-/// representation only; compiled code supplies every reference count change
-/// (design.md "Resources Over Layouts").
-pub fn projectRecord(base_desc: *const TypeDesc, base: [*]const u8, desc: *const TypeDesc, dst: [*]u8, plan: [*]const u32, ops: *RocOps) void {
+/// of them: a take of the rest of an open row's record. The rest's own
+/// descriptor can store a field in a recursion box where `base` stores it
+/// inline, or the reverse, so each field moves into the slot `desc` gives
+/// it: a value leaving a box releases that box as `fieldReleaseBox` does,
+/// and one entering a box gets a box of its own. The value's own reference
+/// counts move unchanged (design.md "Resources Over Layouts").
+pub fn projectRecord(base_desc: *const TypeDesc, base: [*]u8, desc: *const TypeDesc, dst: [*]u8, plan: [*]const u32, ops: *RocOps) void {
     const record = recordOf(desc, ops);
     const base_fields = recordOf(base_desc, ops).fields();
     var end: u32 = 0;
@@ -202,9 +205,39 @@ pub fn projectRecord(base_desc: *const TypeDesc, base: [*]const u8, desc: *const
         end = field.offset + field.desc.size;
         const entry = plan[slot];
         if (entry & desc_mod.update_value_flag != 0 or entry >= base_fields.len) invariant(ops, "a record projection's plan names a field past its base's fields");
-        walk.copyBytes(dst + field.offset, base + base_fields[entry].offset, field.desc.size);
+        const source = &base_fields[entry];
+        const source_slot = base + source.offset;
+        const source_boxed = source.desc.kind == .recursive_box;
+        if (source_boxed == (field.desc.kind == .recursive_box)) {
+            walk.copyBytes(dst + field.offset, source_slot, field.desc.size);
+        } else if (source_boxed) {
+            walk.copyBytes(dst + field.offset, componentAddr(source.desc, source_slot), field.desc.size);
+            releaseSlotBox(source.desc, source_slot, ops);
+        } else {
+            writeComponent(field.desc, dst + field.offset, source_slot, ops);
+        }
     }
     if (end != record.size) @memset(dst[end..record.size], 0);
+}
+
+/// Write to the component slot `to` describes, at `dst`, a value of its own
+/// sharing the value in the component slot `from` describes, at `src`. A
+/// record's descriptor stores a field in a recursion box where the record
+/// is on a size cycle, so the two slots can disagree on boxing: the value
+/// then leaves or enters a box, and a box written here is its own.
+fn shareComponent(from: *const TypeDesc, src: [*]u8, to: *const TypeDesc, dst: [*]u8, ops: *RocOps) void {
+    const from_boxed = from.kind == .recursive_box;
+    const to_boxed = to.kind == .recursive_box;
+    if (from_boxed == to_boxed) {
+        walk.copyBytes(dst, src, to.size);
+        walk.incref(to, dst, 1, ops);
+    } else if (from_boxed) {
+        walk.copyBytes(dst, componentAddr(from, src), to.size);
+        walk.incref(to, dst, 1, ops);
+    } else {
+        writeComponent(to, dst, src, ops);
+        walk.incref(to.child.?, componentAddr(to, dst), 1, ops);
+    }
 }
 
 /// Build the record `desc` describes at `dst` from the record `base`
@@ -228,9 +261,7 @@ pub fn updateRecord(base_desc: *const TypeDesc, base: [*]u8, desc: *const TypeDe
             continue;
         }
         if (entry >= base_fields.len) invariant(ops, "an update plan names a field past its base's fields");
-        const source = &base_fields[entry];
-        walk.copyBytes(dst + field.offset, base + source.offset, field.desc.size);
-        walk.incref(field.desc, dst + field.offset, 1, ops);
+        shareComponent(base_fields[entry].desc, base + base_fields[entry].offset, field.desc, dst + field.offset, ops);
     }
     if (end != record.size) @memset(dst[end..record.size], 0);
     walk.decref(base_desc, base, ops);
@@ -320,8 +351,9 @@ const AdaptWork = struct { plan: *const AdaptPlan, src: [*]const u8, dst: [*]u8 
 /// pair of descriptors the coercion converts between: record fields move by
 /// offset, variants re-tag by discriminant, and presence slots wrap or
 /// unwrap, a `#Missing` slot crashing where its destination requires the
-/// field. Lists and boxes whose contents change storage are rebuilt;
-/// everything else is copied and retained.
+/// field. Lists and boxes whose contents change storage are rebuilt, and a
+/// value moves out of or into a recursion box where only one side stores it
+/// in one; everything else is copied and retained.
 pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps) void {
     var stack: walk.Stack(AdaptWork, 16) = undefined;
     stack.init();
@@ -397,6 +429,18 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                 stack.push(.{ .plan = node.child.?, .src = @ptrFromInt(word), .dst = data }, ops);
             },
             .mismatch => invariant(ops, "adapted descriptors describe different kinds of value"),
+            .unbox => stack.push(.{ .plan = node.child.?, .src = boxPayloadAddr(node.from.?.child.?, @ptrCast(@alignCast(work.src))), .dst = work.dst }, ops),
+            .rebox => {
+                const payload_to = node.to.?.child.?;
+                const target: *usize = @ptrCast(@alignCast(work.dst));
+                if (payload_to.size == 0) {
+                    target.* = 0;
+                    continue;
+                }
+                const data = utils.allocateWithRefcount(payload_to.size, payload_to.alignment, payload_to.flags.contains_refcounted, ops);
+                target.* = @intFromPtr(data);
+                stack.push(.{ .plan = node.child.?, .src = work.src, .dst = data }, ops);
+            },
         }
     }
 }

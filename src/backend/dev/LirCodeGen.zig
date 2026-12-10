@@ -18108,12 +18108,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.ensureStableLocationForLocal(pinned);
                 }
                 // A field read of an open row's record reads its field's
-                // position or projection plan (`LIR.ProductShape.positions`).
+                // position, or the projection plan and descriptor of its
+                // rest (`LIR.ProductShape.positions`).
                 const product = self.store.getLocal(local).product;
                 if (product == .none) continue;
-                const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
-                for (0..positions.len) |position_index| {
-                    const pinned = GuardedList.at(positions, position_index);
+                const shape = self.store.stmtRow(product);
+                const positions = self.store.getLocalSpan(shape.positions);
+                if (positions.len == 0) continue;
+                const descriptors = self.store.getLocalSpan(shape.descriptors);
+                for (0..positions.len + 1) |position_index| {
+                    const pinned = if (position_index < positions.len) GuardedList.at(positions, position_index) else GuardedList.at(descriptors, descriptors.len - 1);
                     if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
                     try self.ensureStableLocationForLocal(pinned);
                 }
