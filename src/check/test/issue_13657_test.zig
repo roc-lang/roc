@@ -7,7 +7,7 @@
 const std = @import("std");
 const TestEnv = @import("./TestEnv.zig");
 
-fn expectTypeError(source: []const u8) !void {
+fn expectTypeError(source: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Repro", source);
     defer env.deinit();
 
@@ -81,7 +81,7 @@ test "issue 13657 - an annotation's record row variable passed as a number is a 
     );
 }
 
-fn expectNoErrors(source: []const u8) !void {
+fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Repro", source);
     defer env.deinit();
 
