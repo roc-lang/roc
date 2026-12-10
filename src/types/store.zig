@@ -3145,7 +3145,10 @@ pub const Store = struct {
     }
 
     /// Record the kind of a variable used as an extension. Aliases are
-    /// transparent; a known non-row is rejected by the annotation checker.
+    /// transparent; a known non-row is rejected by the annotation checker. A
+    /// flex that must stay a record row keeps that requirement: relating it
+    /// to the tag row's other uses reports the conflict. A rigid can hold
+    /// both, and checking rejects the tag row (`validateSettledValueRows`).
     pub fn requireTagRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireTagRowWith(.plain, target_var);
     }
@@ -3162,6 +3165,7 @@ pub const Store = struct {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
             if (flags.requires_tag_row) return;
+            if (flags.requires_record_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex, .tag_union => {
@@ -3180,8 +3184,10 @@ pub const Store = struct {
     /// (`DescriptorFlags.requires_record_row`): a record pattern's `..rest`
     /// binder, or a type variable an annotation writes after a record's `..`.
     /// Aliases are transparent. An uncommitted record tail is a record row
-    /// already, and a class that must stay a tag row keeps that requirement:
-    /// relating it to the record's other uses reports the conflict.
+    /// already, and a flex that must stay a tag row keeps that requirement:
+    /// relating it to the record's other uses reports the conflict. A rigid
+    /// can hold both, and checking rejects the tag row
+    /// (`validateSettledValueRows`).
     pub fn requireRecordRow(self: *Self, target_var: Var) Allocator.Error!void {
         return self.requireRecordRowWith(.plain, target_var);
     }
@@ -3197,7 +3203,8 @@ pub const Store = struct {
         while (remaining > 0) : (remaining -= 1) {
             const resolved = self.resolveVarWord(current);
             const flags = resolved.word.flags();
-            if (flags.requires_record_row or flags.requires_tag_row) return;
+            if (flags.requires_record_row) return;
+            if (flags.requires_tag_row and resolved.word.kind == .flex) return;
             switch (resolved.word.kind) {
                 .alias => current = self.aliasBackingVarAt(resolved.desc_idx),
                 .rigid, .flex => {

@@ -1093,12 +1093,14 @@ const Unifier = struct {
             // the relation that first fixes it to a non-row owns the error.
             if (a.word.requiresTagRow()) try self.checkTagRowKind(b);
             if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
-            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(b);
-            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(a);
+            if (a.word.requiresRecordRow()) try self.checkRecordRowKind(a, b);
+            if (b.word.requiresRecordRow()) try self.checkRecordRowKind(b, a);
             // An uncommitted record tail is a record row too, and a literal's
             // type is never one.
-            if (a.word.flags().uncommitted_record_tail and b.word.kind == .flex and self.isLiteralType(b)) return error.TypeMismatch;
-            if (b.word.flags().uncommitted_record_tail and a.word.kind == .flex and self.isLiteralType(a)) return error.TypeMismatch;
+            if (a.word.kind == .flex and b.word.kind == .flex) {
+                if (a.word.flags().uncommitted_record_tail and self.isLiteralType(b)) return error.TypeMismatch;
+                if (b.word.flags().uncommitted_record_tail and self.isLiteralType(a)) return error.TypeMismatch;
+            }
 
             // A deferred requirement callable is linked to its copy before
             // anything relates it.
@@ -1598,9 +1600,18 @@ const Unifier = struct {
     /// pattern's `..rest` binder, or a type variable an annotation writes
     /// after a record's `..`) relates only to a record row: a variable that
     /// is not a tag row, a record, the empty record, or an alias of one
-    /// (design.md "Record Row Variables").
-    fn checkRecordRowKind(self: *Self, other: ResolvedVarWord) Error!void {
+    /// (design.md "Record Row Variables"). A rigid relates to no structure,
+    /// so within its definition it stays a record row by itself: only its
+    /// copies, which are flexes, are checked against what they meet, and the
+    /// rigid only refuses to join a class that must be a tag row when it is
+    /// not also one (an annotation that ends both rows with it, which
+    /// checking rejects in `validateSettledValueRows`).
+    fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
+        if (required.word.kind == .rigid) {
+            if (other.word.requiresTagRow() and !required.word.requiresTagRow()) return error.TypeMismatch;
+            return;
+        }
         var current = other;
         var remaining = self.types_store.len();
         while (remaining > 0) : (remaining -= 1) {

@@ -205,6 +205,9 @@ pub const DescriptorFlags = packed struct(u16) {
     /// preserve it), and so does a frozen replay copy, which stands for a
     /// fresh instance (design.md "Concrete dispatch replay").
     pub fn copied(self: DescriptorFlags) DescriptorFlags {
+        // A rigid an annotation wrote as both a record's and a tag union's
+        // `..` is rejected, the tag row blamed (`validateSettledValueRows`),
+        // so its copies are record rows.
         return .{
             .nominal_backing_structure = self.nominal_backing_structure,
             .host_fixed_row = self.host_fixed_row,
@@ -214,7 +217,7 @@ pub const DescriptorFlags = packed struct(u16) {
             .compared_plain = self.compared_plain,
             .annotation_tag_union = self.annotation_tag_union,
             .uncommitted_tag_tail = self.uncommitted_tag_tail,
-            .requires_tag_row = self.requires_tag_row,
+            .requires_tag_row = self.requires_tag_row and !self.requires_record_row,
             .requires_record_row = self.requires_record_row,
         };
     }
