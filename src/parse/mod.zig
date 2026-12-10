@@ -1770,6 +1770,6 @@ test "issue 13604: call argument end diagnostic spaces its example and omits the
     });
     const rendered = writer.written();
 
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "For example:\n\n    add(1, 2)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "I found") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "For example:\n\n    add(1, 2)") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "I found") == null);
 }
