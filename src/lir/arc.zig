@@ -7894,7 +7894,7 @@ const Inserter = struct {
             const reads = &graph.nodes.items[node_index].reads;
             switch (current) {
                 .assign_ref => |assign| {
-                    if (!self.solution.isRepresentationAlias(assign.target)) {
+                    if (!self.solution.isRepresentationAlias(assign.target) and !self.readsOnlyInlineScalar(assign)) {
                         try self.noteLivenessUseRefOp(reads, assign.op);
                     }
                 },
@@ -8635,6 +8635,21 @@ const Inserter = struct {
             .host_drop => arcInvariant("ARC RC statement carried a host-shaped drop adapter"),
             .decref_queued => arcInvariant("ARC RC statement carried a queued drop helper"),
         };
+    }
+
+    /// A field read that yields no refcounted data, out of a product held in
+    /// its own inline storage (a concrete struct, or a dynamic product in
+    /// independent frame storage rather than a view into its container),
+    /// copies bytes of that representation only. It needs neither the
+    /// product's units nor those of the place the product borrows from, so
+    /// it does not extend their liveness. The certifier admits the same
+    /// reads (`isInlineProductRepresentation`).
+    fn readsOnlyInlineScalar(self: *const Inserter, assign: anytype) bool {
+        if (assign.op.kind != .field) return false;
+        if (self.localContainsRefcounted(assign.target)) return false;
+        const source = self.store.getLocal(assign.op.source);
+        return self.layouts.getLayout(source.layout_idx).tag == .struct_ or
+            (source.product != .none and source.dyn.?.storage != .view);
     }
 
     fn isClosedList(self: *const Inserter, local: LIR.LocalId) bool {
@@ -11779,6 +11794,44 @@ test "RC complete payload moves while parent representation has a later scalar f
     // manufacturing another unit, while the certifier keeps the shell read
     // distinct from any later RC-bearing use.
     try testing.expectEqual(@as(usize, 0), f.countRc(extracted, .incref));
+}
+
+test "RC scalar field read of a borrowed struct view does not keep its consumed container alive" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = inner_layout },
+    });
+    const items = try f.local(.str);
+    const label = try f.local(.str);
+    const flag = try f.local(.i64);
+    const inner = try f.local(inner_layout);
+    const record = try f.local(record_layout);
+    const view = try f.local(inner_layout);
+    const call_result = try f.local(.i64);
+    const scalar = try f.local(.i64);
+
+    const ret = try f.ret(scalar);
+    const read_scalar = try f.assignRefField(scalar, view, 1, ret);
+    const consume_record = try f.assignCall(call_result, &.{record}, read_scalar);
+    const read_view = try f.assignRefField(view, record, 1, consume_record);
+    const make_record = try f.assignStruct(record, &.{ items, inner }, read_view);
+    const make_inner = try f.assignStruct(inner, &.{ label, flag }, make_record);
+    const make_flag = try f.assignI64(flag, 1, make_inner);
+    const make_label = try f.assignStr(label, "label", make_flag);
+    const body = try f.assignStr(items, "items", make_label);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    // The scalar read after the call copies bytes of the view's inline
+    // representation only, so the record moves into the call with no retain.
+    try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(record, .decref));
 }
 
 test "RC owned complete payload takes only the enclosing record slot" {

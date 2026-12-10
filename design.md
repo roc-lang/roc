@@ -28036,6 +28036,16 @@ metadata reads of the copied descriptor require only that saved value. When
 assignment or loop rebinding replaces a list, existing descriptor copies keep
 their saved values.
 
+A field read that yields no refcounted data, out of a product held in its own
+inline storage (a concrete struct, or a dynamic product in independent frame
+storage rather than a view into its container), is the same kind of read: it
+copies bytes of the product's saved representation. It does not extend the
+liveness of the product's units, nor of the place the product borrows from.
+So `props = state.props` followed by a call consuming `state` and a later read
+of `props.wide` hands `state` to the call without a retain, and the callee
+updates its lists in place. A read of a refcounted field still needs the unit
+live.
+
 The certifier independently permits metadata reads and descriptor copies from
 bound list representations after their units move or die. It preserves their
 original allocation identity: any later payload read, retain, or ownership
