@@ -1469,6 +1469,8 @@ pub const RuntimeRecordSchema = postcheck.SolvedLirLower.RuntimeRecordSchema;
 pub const RuntimeTagSchema = postcheck.SolvedLirLower.RuntimeTagSchema;
 pub const RuntimeTagUnionSchema = postcheck.SolvedLirLower.RuntimeTagUnionSchema;
 pub const InlineMode = postcheck.SolvedInline.Mode;
+pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
+pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
 /// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
 /// when that mode runs no SpecConstr. `.wrappers_and_source_single_use`
@@ -1483,8 +1485,6 @@ fn specConstrCloneInlining(target: TargetConfig) ?SpecConstrCloneInlining {
         .wrappers_and_source_single_use => .no_calls,
     };
 }
-pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
-pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
 /// One consumer's explicit share of a shared producer program: the producer
 /// root positions it is responsible for, and whether it materializes the
