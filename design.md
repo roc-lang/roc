@@ -3674,9 +3674,11 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements of its own, and a leaf, a moderate
-loop-free body that emits no calls. A leaf is judged by the body LLVM emits
-for it, with its always-inline callees expanded: it emits no calls only when
+loop-free body of a few statements, and a leaf, a moderate loop-free body
+that emits no calls. Both are judged by the body LLVM emits, with always-inline
+callees expanded, so a chain of small procedures that each call the next
+several times is not a chain of wrappers: each call site of a wrapper
+duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
 every procedure it calls is always-inline and emits no calls itself; it is
@@ -11670,7 +11672,11 @@ literal crash, reading nothing but its arguments. A direct call and a
 low-level operation are one operation each, and so is one indirect call of a
 callable read from an argument or from a field or tuple item of one, such as
 `Iter.next`'s `(iterator.step)()`. A callable computed by another call, or a
-call after a statement, is not one operation.
+call after a statement, is not one operation. Anywhere in the body, guard and
+operands included, a wrapper calls at most one procedure whose body the
+compiler does not provide (`FnTemplate.provided_low_level`). Substituting a
+provided body adds one low-level operation, but a wrapper that calls another
+wrapper twice would double its copies at every level of a chain of them.
 
 Under `.wrappers_and_source_single_use`, how many callers a whole program has
 plays no part. Checking outputs, per module, the procedure templates its
