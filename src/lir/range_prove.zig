@@ -9551,6 +9551,7 @@ const Pass = struct {
             .list_item_size_at_most,
             .list_map_extract_unsafe,
             .list_move_out_unsafe,
+            .list_set_len_unsafe,
             .dict_pseudo_seed,
             .hasher_finish,
             .hasher_write_bool,

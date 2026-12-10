@@ -237,6 +237,8 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .list_set, .list_set_in_place_unsafe, .list_replace_unsafe => OpAccess.args(0b010, false),
         // (list, element): the element's bytes are stored after the last.
         .list_append_unsafe => OpAccess.args(0b10, false),
+        // (list, length): the list's words are copied, then its length set.
+        .list_set_len_unsafe => OpAccess.args(0b10, false),
         .list_len, .list_capacity => OpAccess.args(0, true),
         // (vector, list, index)
         .simd_store_16_unchecked => OpAccess.args(0b101, false),

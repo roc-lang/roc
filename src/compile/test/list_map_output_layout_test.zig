@@ -48,3 +48,30 @@ const larger_elsewhere =
 test "List.map copies when a capture from elsewhere makes the output item larger" {
     try harness.expectLirInspectionWithOptions(larger_elsewhere, .{ .list_in_place_map = true, .inline_mode = .wrappers }, expectNoReuseCheck);
 }
+
+/// The reuse check's one runtime operand is the list: the output list beside
+/// it exists for its type alone, and the transform is not an operand.
+fn expectReuseCheckReadsOnlyTheList(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+    var checks: usize = 0;
+    for (0..store.cfStmtCount()) |index| {
+        const stmt = store.getCFStmt(@fromBackingInt(@intCast(index)));
+        if (stmt != .assign_low_level or stmt.assign_low_level.op != .list_map_can_reuse) continue;
+        checks += 1;
+        try std.testing.expectEqual(@as(usize, 1), store.getLocalSpan(stmt.assign_low_level.args).len);
+    }
+    try std.testing.expect(checks != 0);
+}
+
+const same_layout =
+    \\main! = |args| {
+    \\    shouted = args.map(|arg| Str.concat(arg, "!"))
+    \\    match shouted.len() {
+    \\        0 => Err(Exit(1))
+    \\        _ => Ok({})
+    \\    }
+    \\}
+;
+
+test "List.map's reuse check reads only the list" {
+    try harness.expectLirInspectionWithOptions(same_layout, .{ .list_in_place_map = true, .inline_mode = .wrappers }, expectReuseCheckReadsOnlyTheList);
+}

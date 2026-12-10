@@ -1,8 +1,8 @@
 platform ""
     requires {
         [Model : model] for main : {
-            init : {} -> model,
-            init_append : {} -> model,
+            init : () -> model,
+            init_append : () -> model,
             update : model -> model,
             update_append : model -> model,
             update_pattern : model -> { model : model, effects : List([Observe]) },
@@ -39,11 +39,11 @@ platform ""
 
 import Host
 
-init_for_host : {} -> Box(Model)
-init_for_host = |{}| Box.box((main.init)({}))
+init_for_host : () -> Box(Model)
+init_for_host = || Box.box((main.init)())
 
-init_append_for_host : {} -> Box(Model)
-init_append_for_host = |{}| Box.box((main.init_append)({}))
+init_append_for_host : () -> Box(Model)
+init_append_for_host = || Box.box((main.init_append)())
 
 update_straight_for_host : Box(Model) -> Box(Model)
 update_straight_for_host = |boxed| Box.box((main.update)(Box.unbox(boxed)))

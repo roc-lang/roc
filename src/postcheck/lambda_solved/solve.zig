@@ -3776,12 +3776,10 @@ const Solver = struct {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, args[0]);
             },
-            .list_map_can_reuse => {
-                expectLowLevelArity(op, args, 3);
-                const transform = try self.functionShape(args[1]);
-                if (transform.args.count() != 1) Common.invariant("list map transform must have one argument");
-                try self.unify(try self.listElem(args[0]), self.program.types.spanItem(transform.args, 0));
-            },
+            // The decision relates nothing: its output list operand is the
+            // one `list_map_cast_unsafe` gives the retyped buffer, and an
+            // item reaches the transform through `list_map_extract_unsafe`.
+            .list_map_can_reuse => expectLowLevelArity(op, args, 2),
             // The buffer is typed by the output item, so only the input
             // list's type says that a slot read here holds one of its items.
             // The map's transform cannot say it: each reference to a known
@@ -3793,6 +3791,10 @@ const Solver = struct {
             .list_move_out_unsafe => {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, try self.listElem(args[0]));
+            },
+            .list_set_len_unsafe => {
+                expectLowLevelArity(op, args, 2);
+                try self.unify(expected, args[0]);
             },
             .list_append_range_within => {
                 expectLowLevelArity(op, args, 3);
@@ -7491,19 +7493,21 @@ test "lambda solved list map primitives preserve callable element flow" {
         } });
         list.* = try program.types.add(.{ .list = element.* });
     }
-    const transform = try program.types.add(.{ .func = .{
-        .args = try program.types.addSpan(&.{elements[1]}),
-        .callable = try program.types.add(.unbound),
-        .ret = elements[3],
-    } });
+    // The reuse decision relates neither list to the other.
     const reuse_result = try program.types.add(.{ .primitive = .u8 });
-    try solver.bindLowLevelTypes(.list_map_can_reuse, reuse_result, &.{ lists[0], transform, lists[2] });
-    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[1]));
+    try solver.bindLowLevelTypes(.list_map_can_reuse, reuse_result, &.{ lists[0], lists[2] });
+    try std.testing.expect(program.types.rootCompressed(callables[0]) != program.types.rootCompressed(callables[2]));
 
     // The retyped buffer has the output list operand's callable set, and not
     // the input's.
     try solver.bindLowLevelTypes(.list_map_cast_unsafe, lists[3], &.{ lists[0], lists[2] });
     try std.testing.expectEqual(program.types.rootCompressed(callables[2]), program.types.rootCompressed(callables[3]));
+
+    // An item extracted from the buffer has the input list's callable set,
+    // and not the buffer's.
+    try solver.bindLowLevelTypes(.list_map_extract_unsafe, elements[1], &.{ lists[3], scalar, lists[0] });
+    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[1]));
+    try std.testing.expect(program.types.rootCompressed(callables[1]) != program.types.rootCompressed(callables[3]));
 
     // A write preserves the buffer's element representation, including the
     // lambda set, both in the stored value and in the returned list handle.

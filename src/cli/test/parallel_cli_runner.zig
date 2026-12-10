@@ -649,7 +649,8 @@ const CustomCase = enum {
     default_platform_float_libcalls_x64v1musl,
     default_platform_float_libcalls_x64freebsd,
     default_platform_float_libcalls_x64netbsd,
-    default_platform_build_x64openbsd_rejected,
+    default_platform_build_x64openbsd,
+    default_platform_float_libcalls_x64openbsd,
     default_platform_build_wasm32,
     default_platform_wasm32_archive_reproducible,
     native_build_thread_count_reproducible,
@@ -774,6 +775,7 @@ const CustomCase = enum {
     optimized_transcript_deterministic_before_summary,
     optimized_failure_transcript_deterministic_before_summary,
     optimized_multi_module_compiles_once,
+    issue_12886_boxy_iter_step_allocations,
     verbose_and_non_verbose_failure_format_match,
     build_warning,
     issue_9392_deterministic_no_cache,
@@ -868,6 +870,7 @@ const dev_diagnostics_cases = [_]CustomCase{
     .issue_12569_specialized_callables,
     .native_build_excerpt_round_trip,
     .optimized_multi_module_compiles_once,
+    .issue_12886_boxy_iter_step_allocations,
 };
 
 fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
@@ -3059,6 +3062,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an LLVM wasm32 build (size)", .backend = .size, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=size", "--specialize=no", "--no-cache", "--output=mutual_tail_calls_size.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an LLVM wasm32 build (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--specialize=no", "--no-cache", "--output=mutual_tail_calls_size.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a NetBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64netbsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64netbsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into an OpenBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64openbsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64openbsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a FreeBSD build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64freebsd", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64freebsd" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "the Boxy runtime links into a x86-64 macOS build (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "build", "--target=x64mac", "--specialize=no", "--opt=dev", "--no-cache", "--output=boxy_runtime_links_x64mac" }, .roc_file = "test/echo/boxy_box_of_function_inspect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12029: tail calls between functions build for wasm32 (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "build", "--target=wasm32", "--opt=speed", "--no-cache", "--output=mutual_tail_calls_speed.wasm" }, .roc_file = "test/wasm/mutual_tail_calls_static_lib_app.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{.{ .stream = .stderr, .text = "panic" }} } } },
@@ -4327,7 +4331,8 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64v1musl links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64v1musl } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64freebsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64freebsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64netbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64netbsd } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 10598: roc build default platform x64openbsd explains unsupported cross-link", .body = .{ .custom = .default_platform_build_x64openbsd_rejected } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd succeeds", .body = .{ .custom = .default_platform_build_x64openbsd } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64openbsd links float library calls on every backend", .body = .{ .custom = .default_platform_float_libcalls_x64openbsd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive succeeds", .body = .{ .custom = .default_platform_build_wasm32 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform wasm32 archive output is reproducible", .body = .{ .custom = .default_platform_wasm32_archive_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
@@ -4965,9 +4970,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time list keeps the capacity it was evaluated with (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_static_list_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 1000 300 50 1000, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time list keeps the capacity it was evaluated with (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_static_list_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 1000 300 50 1000, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time list keeps the capacity it was evaluated with (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_static_list_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "lengths: 1000 300 50 1000, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1, reserved: abx" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1, reserved: abx" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12931: a compile-time string keeps the capacity it was evaluated with (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_static_str_capacity.roc", .contains = &.{.{ .stream = .stderr, .text = "read: 2, lengths: 1000 500 300, allocations: 0 1 1 1 1, reserved: abx" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a string literal too long to hold inline is read from the image (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_str_literal.roc", .contains = &.{.{ .stream = .stderr, .text = "matches: 0, lengths: 70 70, allocations: 0 2" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a string literal too long to hold inline is read from the image (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_str_literal.roc", .contains = &.{.{ .stream = .stderr, .text = "matches: 0, lengths: 70 70, allocations: 0 2" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "a string literal too long to hold inline is read from the image (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_str_literal.roc", .contains = &.{.{ .stream = .stderr, .text = "matches: 0, lengths: 70 70, allocations: 0 2" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5011,14 +5016,15 @@ const subcommand_cases = [_]CliCase{
     // Values").
     .{ .id = 0, .suite = .subcommands, .name = "boxy local closures called only directly allocate nothing (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_direct_local_closures.roc", .contains = &.{.{ .stream = .stderr, .text = "direct local closure allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy local closures called only directly allocate nothing (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_direct_local_closures.roc", .contains = &.{.{ .stream = .stderr, .text = "direct local closure allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 118 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 118 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 2 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "boxy generic arithmetic and range literals allocate nothing per step (boxy size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_generic_arith_loops.roc", .contains = &.{.{ .stream = .stderr, .text = "generic recursion: 79200 0 allocations; range of 116: 6670 2 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12306: List.sort_with does not heap-allocate (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_sort_with.roc", .contains = &.{.{ .stream = .stderr, .text = "sorted length: 8, sort allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12306: List.sort_with does not heap-allocate (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_sort_with.roc", .contains = &.{.{ .stream = .stderr, .text = "sorted length: 8, sort allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized: under `.boxy` each predicate that captures `offset` is a
     // function value, one allocation (design.md "Function Values").
     .{ .id = 0, .suite = .subcommands, .name = "issue 12644: List.keep_if compacts a unique list in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "keep_if allocations: some 0, all 0, none 0, drop_if 0, strings 0, shared 1, shared all 0, shared none 1, keep_oks 1, keep_oks none 0" }, .{ .stream = .stderr, .text = "kept lengths: [6, 8, 0, 2, 7, 8, 0] 2 2 0, shared input sum: 156" } }, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12644: List.keep_if compacts a unique list in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_keep_if.roc", .contains = &.{ .{ .stream = .stderr, .text = "keep_if allocations: some 0, all 0, none 0, drop_if 0, strings 0, shared 1, shared all 0, shared none 1, keep_oks 1, keep_oks none 0" }, .{ .stream = .stderr, .text = "kept lengths: [6, 8, 0, 2, 7, 8, 0] 2 2 0, shared input sum: 156" } }, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12681: List.keep_oks and List.keep_errs reuse a unique same-layout list in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_keep_oks_reuse.roc", .contains = &.{ .{ .stream = .stderr, .text = "keep_oks/keep_errs reuse allocations: keep_oks 0, keep_errs 0" }, .{ .stream = .stderr, .text = "kept lengths: 5 3" } }, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized: under `.boxy` each predicate that captures `offset` is a
     // function value, one allocation (design.md "Function Values").
     .{ .id = 0, .suite = .subcommands, .name = "issue 12680: List.keep_if_try compacts a unique list in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_list_keep_if_try.roc", .contains = &.{ .{ .stream = .stderr, .text = "keep_if_try allocations: some 0, all 0, none 0, strings 0, stopped 0, stopped strings 0, effectful 0, shared 1, shared all 0, shared effectful 1;" }, .{ .stream = .stderr, .text = "kept lengths: [6, 8, 0, 99, 5, 7, 8, 2] 2 99, shared input sum: 156;" } }, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5063,6 +5069,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 13087: Boxy remove workers own dying containers (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_remove_worker.roc", .contains = &.{.{ .stream = .stderr, .text = "kept miss 0, kept hit 2, dying miss 0, dying hit 0" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13087: generic checked set restitutes a captured list (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_set_capture_outcomes.roc", .contains = &.{.{ .stream = .stderr, .text = "unique 0/0 bytes, shared copied/0 bytes" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13087: generic checked set restitutes a captured list (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_set_capture_outcomes.roc", .contains = &.{.{ .stream = .stderr, .text = "unique 0/0 bytes, shared copied/0 bytes" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13214: List.set with a fallback updates a unique list in place (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/alloc-count/app_list_set_fallback.roc", .contains = &.{.{ .stream = .stderr, .text = "32 writes set 32 bits, allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized for the same deferred-call heap block as the dev case above.
     .{ .id = 0, .suite = .subcommands, .name = "issue 12971: a while loop over a var holding a record of two Dicts, in a function with two callers, inserts in place (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_while_record_two_dicts.roc", .contains = &.{.{ .stream = .stderr, .text = "1000 updates of two dicts of 1016: 0 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11162: Dict overwrites stay unique across a closure (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_insert_overwrite_closure.roc", .contains = &.{.{ .stream = .stderr, .text = "entries: 1016, closure overwrite allocations: 0" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5140,6 +5149,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "an erased call repacks the dying closure it is handed as the closure its result holds (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=yes" }, .roc_file = "test/alloc-count/app_erased_result_reuse.roc", .contains = &.{.{ .stream = .stderr, .text = "same-shape result: 2 allocations; owner chain: 2 allocations; aggregate result: 3 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "an erased call repacks the dying closure it is handed as the closure its result holds (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_erased_result_reuse.roc", .contains = &.{.{ .stream = .stderr, .text = "same-shape result: 2 allocations; owner chain: 2 allocations; aggregate result: 3 allocations" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // https://github.com/roc-lang/roc/issues/13002: compile-time evaluation runs `.boxy` code built with a dev build's LIR settings, where a dying Dict or Set hands its storage to the insert or update that changes it.
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13196: a derived Dict parser's cursor updates its name Set in place (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--no-cache" }, .roc_file = "test/alloc-count/app_cursor_name_set.roc", .contains = &.{.{ .stream = .stderr, .text = "allocations, fewer than half the keys" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13196: a derived Dict parser's cursor updates its name Set in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_cursor_name_set.roc", .contains = &.{.{ .stream = .stderr, .text = "allocations, fewer than half the keys" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13196: a derived Dict parser's cursor updates its name Set in place (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/alloc-count/app_cursor_name_set.roc", .contains = &.{.{ .stream = .stderr, .text = "allocations, fewer than half the keys" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13002: Dict and Set inserts of new keys update in place (dev, --specialize=no)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_set_insert.roc", .contains = &.{.{ .stream = .stderr, .text = "2016 inserts: Dict allocations fewer than half the inserts, Set allocations fewer than half the inserts" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13002: Dict and Set inserts of new keys update in place (speed, --specialize=no)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_set_insert.roc", .contains = &.{.{ .stream = .stderr, .text = "2016 inserts: Dict allocations fewer than half the inserts, Set allocations fewer than half the inserts" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13002: Dict and Set inserts of new keys update in place (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/alloc-count/app_dict_set_insert.roc", .contains = &.{.{ .stream = .stderr, .text = "2016 inserts: Dict allocations fewer than half the inserts, Set allocations fewer than half the inserts" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
@@ -5195,10 +5207,10 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a list allocates one step closure per loop, not per element, under --specialize=no (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_list_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "totals: 64 1024, loop allocations: 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a list allocates one step closure per loop, not per element, under --specialize=no (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_list_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "totals: 64 1024, loop allocations: 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a list allocates one step closure per loop, not per element, under --specialize=no (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_list_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "totals: 64 1024, loop allocations: 1 1" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 2r0 2r0 2r0 1r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 2r0 2r0 2r0 1r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 2r0 2r0 2r0 1r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
-    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 2r0 2r0 2r0 1r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (dev)", .backend = .dev, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 0r0 0r0 0r0 0r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (speed)", .backend = .speed, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 0r0 0r0 0r0 0r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (size)", .backend = .size, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=size", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 0r0 0r0 0r0 0r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12854: a for loop over a chain of iterator adapters allocates at most one closure per stage per element under --specialize=no (interpreter)", .backend = .interpreter, .skip = .{ .windows = "test/alloc-count platform does not have Windows host libraries" }, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/alloc-count/app_for_chain_boxy.roc", .contains = &.{.{ .stream = .stderr, .text = "sum: 60537, allocations per element: 0r0 0r0 0r0 0r0 0r0, within one per stage: yes" }}, .not_contains = &.{.{ .stream = .stderr, .text = "Expect failed" }} } } },
     // Specialized: the `for` loop itself allocates nothing under `.boxy`, but
     // stepping the `Str.iter_utf8` and `List.iter_rev` iterator values packs a
     // fresh closure each step (design.md "Iterator `for`"), and the derived
@@ -5863,6 +5875,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized transcript is deterministic before summary", .backend = .speed, .body = .{ .custom = .optimized_transcript_deterministic_before_summary } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized failure transcript is deterministic before summary", .backend = .speed, .body = .{ .custom = .optimized_failure_transcript_deterministic_before_summary } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test optimized multi-module execution compiles one object", .backend = .speed, .body = .{ .custom = .optimized_multi_module_compiles_once } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12886: iterator loops make the same allocations for 62 items as for 31 (dev, specialize=no)", .backend = .dev, .body = .{ .custom = .issue_12886_boxy_iter_step_allocations } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12886: a generic top-level procedure's reuse variant reads a table of its own layout (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/Issue12886ReuseVariantTable.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }} } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12886: a generic top-level procedure's reuse variant reads a table of its own layout (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/Issue12886ReuseVariantTable.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (5) tests passed" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test with nested list chunks does not panic on layout upgrade (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter" }, .roc_file = "test/cli/issue8699.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "fail" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "overflow" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test with nested list chunks does not panic on layout upgrade (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--opt=dev" }, .roc_file = "test/cli/issue8699.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "fail" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "overflow" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test failure output contains source snippet (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "test", "--opt=interpreter" }, .roc_file = "test/cli/SomeFailTests.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "add(1, 1) == 3" }} } } },
@@ -7483,7 +7498,8 @@ fn runCustomCase(
         .default_platform_float_libcalls_x64v1musl => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64v1musl),
         .default_platform_float_libcalls_x64freebsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64freebsd),
         .default_platform_float_libcalls_x64netbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64netbsd),
-        .default_platform_build_x64openbsd_rejected => customDefaultPlatformOpenBsdRejected(io, allocator, &env, &timer, timeout_ms),
+        .default_platform_build_x64openbsd => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
+        .default_platform_float_libcalls_x64openbsd => customDefaultPlatformFloatLibcallsBuild(io, allocator, &env, &timer, timeout_ms, .x64openbsd),
         .default_platform_build_wasm32 => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .wasm32),
         .default_platform_wasm32_archive_reproducible => customDefaultPlatformWasm32ArchiveReproducible(io, allocator, &env, &timer, timeout_ms),
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
@@ -7620,6 +7636,7 @@ fn runCustomCase(
         .optimized_transcript_deterministic_before_summary => customOptimizedTranscriptDeterministicBeforeSummary(io, allocator, &env, &timer, timeout_ms),
         .optimized_failure_transcript_deterministic_before_summary => customOptimizedFailureTranscriptDeterministicBeforeSummary(io, allocator, &env, &timer, timeout_ms),
         .optimized_multi_module_compiles_once => customOptimizedMultiModuleCompilesOnce(io, allocator, &env, &timer, timeout_ms),
+        .issue_12886_boxy_iter_step_allocations => customIssue12886BoxyIterStepAllocations(io, allocator, &env, &timer, timeout_ms),
         .verbose_and_non_verbose_failure_format_match => customVerboseAndNonVerboseFailureFormatMatch(io, allocator, &timer, timeout_ms, spec.backend orelse .interpreter),
         .build_warning => customBuildWarning(io, allocator, &env, &timer, timeout_ms, spec.backend orelse .interpreter),
         .issue_9392_deterministic_no_cache => customIssue9392Deterministic(io, allocator, &env, &timer, timeout_ms),
@@ -11251,9 +11268,10 @@ fn customDefaultPlatformBuild(
 const default_platform_float_libcalls_app = "test/echo/runtime_float_libcalls.roc";
 const default_platform_float_libcalls_stdout = "rem: 1.5 1.5 -1.5, div_trunc: 3 3, floor: Ok(7) Ok(7), ceiling: Ok(8) Ok(8)";
 
-/// A freestanding default platform links no libc, so every routine the
-/// compiled program calls for a float operation its target has no instruction
-/// for has to be defined inside the link. Builds the float program for
+/// A freestanding default platform links no libc, and OpenBSD's links only
+/// roc's libc stub, so every routine the compiled program calls for a float
+/// operation its target has no instruction for has to be defined inside the
+/// link. Builds the float program for
 /// `target` with each backend that can cross-compile, which fails at link
 /// time when one is left undefined, and runs the result where the host can.
 fn customDefaultPlatformFloatLibcallsBuild(
@@ -11305,31 +11323,6 @@ fn customDefaultPlatformFloatLibcallsBuild(
     }
 
     return null;
-}
-
-fn customDefaultPlatformOpenBsdRejected(
-    io: std.Io,
-    allocator: Allocator,
-    env: *const CaseEnv,
-    timer: *harness.Timer,
-    timeout_ms: u64,
-) ?TestResult {
-    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "default_platform_build_x64openbsd.roc" }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to allocate default platform app path: {}", .{err});
-
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = default_platform_echo_app }) catch |err|
-        return customInfraFailure(allocator, timer, "failed to write default platform app: {}", .{err});
-
-    return runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
-        .args = &.{ "build", "--opt=speed", "--no-cache", "--target=x64openbsd" },
-        .roc_file = app_path,
-        .exit = .failure,
-        .contains = &.{
-            .{ .stream = .stderr, .text = "unsupported default platform target" },
-            .{ .stream = .stderr, .text = "OpenBSD requires its system C runtime" },
-        },
-        .not_contains = &.{.{ .stream = .stderr, .text = "unreported error" }},
-    });
 }
 
 fn customDefaultPlatformWasm32ArchiveReproducible(
@@ -18605,6 +18598,63 @@ fn customOptimizedMultiModuleCompilesOnce(io: std.Io, allocator: Allocator, env:
         return customFailure(allocator, timer, "expected optimized multi-module roc test to compile exactly one plugin object, observed {d}", .{compile_count});
     }
 
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/12886: under
+/// `--specialize=no`, stepping a uniquely owned iterator reuses the dying step
+/// closure's block, so each loop shape in the fixture makes the same number of
+/// allocations at 62 items (odd roots) as at 31 items (the even root before it).
+fn customIssue12886BoxyIterStepAllocations(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    var work_env = CaseEnv{
+        .dirs = env.dirs,
+        .env_map = env.env_map.clone(allocator) catch |err|
+            return customInfraFailure(allocator, timer, "failed to clone environment: {}", .{err}),
+    };
+    defer work_env.env_map.deinit();
+    work_env.env_map.put("ROC_TEST_COMMAND_WORK", "1") catch |err|
+        return customInfraFailure(allocator, timer, "failed to set ROC_TEST_COMMAND_WORK: {}", .{err});
+
+    const shapes = [_][]const u8{
+        "list.iter().map(f).fold(0, g)",
+        "for i in 0.U64..<limit",
+        "for byte in Str.iter_utf8(s)",
+        "a hand-written `$iter.next()` loop",
+        "a chain of the other `Iter` adapters",
+    };
+    const roc_file = "test/cli/Issue12886IterRecycle.roc";
+    const result = runRocInEnv(io, allocator, &work_env, &.{ "test", "--jobs=1", "--opt=dev", "--specialize=no", "--no-cache" }, roc_file, .absolute, &.{}, null, timeout_ms) catch |err|
+        return customInfraFailure(allocator, timer, "failed to run roc test on {s}: {}", .{ roc_file, err });
+    if (std.mem.find(u8, result.stdout, "All (10) tests passed") == null) {
+        return customFailure(allocator, timer, "roc test {s} did not pass all 10 tests\nstdout:\n{s}\nstderr:\n{s}", .{ roc_file, result.stdout, result.stderr });
+    }
+
+    var calls: [shapes.len * 2]?u64 = @splat(null);
+    var lines = std.mem.splitScalar(u8, result.stderr, '\n');
+    while (lines.next()) |line| {
+        const prefix = "test-alloc root=";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        var fields = std.mem.tokenizeScalar(u8, line[prefix.len..], ' ');
+        const root = std.fmt.parseInt(usize, fields.next() orelse continue, 10) catch continue;
+        const calls_field = fields.next() orelse continue;
+        if (root >= calls.len or !std.mem.startsWith(u8, calls_field, "calls=")) continue;
+        calls[root] = std.fmt.parseInt(u64, calls_field["calls=".len..], 10) catch continue;
+    }
+
+    var mismatches: std.ArrayList(u8) = .empty;
+    for (shapes, 0..) |shape, index| {
+        const small = calls[2 * index] orelse
+            return customFailure(allocator, timer, "no test-alloc line for root {d}\nstderr:\n{s}", .{ 2 * index, result.stderr });
+        const large = calls[2 * index + 1] orelse
+            return customFailure(allocator, timer, "no test-alloc line for root {d}\nstderr:\n{s}", .{ 2 * index + 1, result.stderr });
+        if (small != large) {
+            mismatches.print(allocator, "`{s}` made {d} allocations for 31 items but {d} for 62 items. ", .{ shape, small, large }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to format mismatch: {}", .{err});
+        }
+    }
+    if (mismatches.items.len != 0) {
+        return customFailure(allocator, timer, "{s}A uniquely owned iterator's steps should reuse the dying step closure's block", .{mismatches.items});
+    }
     return null;
 }
 

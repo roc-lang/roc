@@ -617,12 +617,20 @@ const EmbeddedTargetObjects = struct {
     default_runtime_digest: ?[32]u8 = null,
     /// The default platform's compiler-rt carrier: compiler-rt and the C math
     /// and memory routines code generation calls, for the targets whose
-    /// default platform is freestanding and so has no platform runtime library
-    /// to provide them. Every other default platform links its target's C
-    /// runtime, which does, and has no carrier.
+    /// default platform is freestanding, or links only the libc stub below,
+    /// and so has no platform runtime library to provide them. Every other
+    /// default platform links its target's C runtime, which does, and has no
+    /// carrier.
     default_compiler_rt: ?[]const u8 = null,
     default_compiler_rt_digest: ?[32]u8 = null,
     default_compiler_rt_link_digest: ?[32]u8 = null,
+    /// OpenBSD's process startup object and stub `libc.so`, which stand in
+    /// for a sysroot: the executable names `libc.so` as needed, and ld.so
+    /// binds it to the installed libc (src/default_platform/openbsd_libc_stub.zig).
+    default_crt0: ?[]const u8 = null,
+    default_crt0_link_digest: ?[32]u8 = null,
+    default_libc: ?[]const u8 = null,
+    default_libc_link_digest: ?[32]u8 = null,
     /// A wasm target's builtins and boxy runtime for platforms that reserve
     /// low memory, whose runtime functions check the stack bounds wherever
     /// they recurse (`builtins.stack_guard`).
@@ -633,7 +641,15 @@ const EmbeddedTargetObjects = struct {
     /// for the targets a fast dev link serves.
     support_image: ?[]const u8 = null,
 
-    const DefaultPlatform = enum { none, runtime, runtime_and_compiler_rt };
+    const DefaultPlatform = enum {
+        none,
+        /// Links its target's C runtime.
+        runtime,
+        /// Freestanding, with the compiler-rt carrier.
+        runtime_and_compiler_rt,
+        /// Links roc's own startup object and libc stub, and the carrier.
+        runtime_libc_stub_and_compiler_rt,
+    };
 
     fn embedded(comptime path: []const u8) []const u8 {
         return if (builtin.is_test) &[_]u8{} else @import("embedded_assets").file(path);
@@ -665,7 +681,7 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none => {},
-            .runtime, .runtime_and_compiler_rt => {
+            .runtime, .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_runtime = embedded(dir ++ "roc_default_runtime" ++ ext);
                 objects.default_platform = embedded(dir ++ "roc_default_platform" ++ ext);
                 objects.default_platform_link_digest = embeddedBlake3("default_platform_" ++ name);
@@ -674,10 +690,19 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none, .runtime => {},
-            .runtime_and_compiler_rt => {
+            .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_compiler_rt = embedded(dir ++ "roc_default_compiler_rt.o");
                 objects.default_compiler_rt_digest = embeddedDigest("default_compiler_rt_" ++ name);
                 objects.default_compiler_rt_link_digest = embeddedBlake3("default_compiler_rt_" ++ name);
+            },
+        }
+        switch (default_platform) {
+            .none, .runtime, .runtime_and_compiler_rt => {},
+            .runtime_libc_stub_and_compiler_rt => {
+                objects.default_crt0 = embedded(dir ++ "crt0.o");
+                objects.default_crt0_link_digest = embeddedBlake3("default_crt0_" ++ name);
+                objects.default_libc = embedded(dir ++ "libc.so");
+                objects.default_libc_link_digest = embeddedBlake3("default_libc_" ++ name);
             },
         }
         return objects;
@@ -729,9 +754,10 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            .x64openbsd,
-            .x64v1openbsd,
             => |target| comptime cross(target, .runtime),
+            inline .x64openbsd,
+            .x64v1openbsd,
+            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
             inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
             .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
             .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
@@ -8422,12 +8448,6 @@ test "default app output keeps the target's default extension" {
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
 
-    if (defaultBuildTarget(args).toOsTag() == .openbsd) {
-        return ctx.fail(.{ .unsupported_default_platform_target = .{
-            .target = "x64openbsd",
-        } });
-    }
-
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -8505,13 +8525,6 @@ fn defaultBuildPlatformSource(args: cli_args.BuildArgs) []const u8 {
         }
     }
     return echo_platform.platform_main_source;
-}
-
-fn defaultBuildTarget(args: cli_args.BuildArgs) RocTarget {
-    if (args.target) |target_str| {
-        if (RocTarget.fromString(target_str)) |requested| return requested.defaultCpuTarget();
-    }
-    return RocTarget.detectNative().defaultCpuTarget();
 }
 
 fn nativeBuildEntrypoints(
@@ -8908,9 +8921,19 @@ fn writeDefaultPlatformExecutableObject(ctx: *CliCtx, artifact_dir: []const u8, 
     return runtime_path;
 }
 
-/// Add the default platform's own inputs to a standalone link: its process
-/// startup object and, where the platform is freestanding, its compiler-rt
-/// carrier.
+fn writeDefaultPlatformInput(ctx: *CliCtx, artifact_dir: []const u8, filename: []const u8, bytes: []const u8) CliMainError![]const u8 {
+    const path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, path, bytes) catch |err| {
+        std.log.err("Failed to write default platform input {s}: {}", .{ path, err });
+        return err;
+    };
+    return path;
+}
+
+/// Add the default platform's own inputs to a standalone link, in order: its
+/// process startup object; on OpenBSD, roc's `crt0.o`; where the platform is
+/// freestanding or links only roc's libc stub, its compiler-rt carrier; and
+/// on OpenBSD, that libc stub.
 ///
 /// The carrier defines the routines code generation calls for operations the
 /// target has no instruction for (`fmod` for a float remainder, `floor` on a
@@ -8929,11 +8952,18 @@ fn appendDefaultPlatformLinkInputs(
     artifact_dir: []const u8,
     target: RocTarget,
 ) CliMainError!void {
+    const embedded = EmbeddedTargetObjects.forTarget(target);
     const runtime_path = (try writeDefaultPlatformExecutableObject(ctx, artifact_dir, target)) orelse
         return error.UnsupportedTarget;
     try object_files.append(runtime_path);
+    if (embedded.default_crt0) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "crt0.o", bytes));
+    }
     if (try writeDefaultPlatformCompilerRtObject(ctx, artifact_dir, target)) |compiler_rt_path| {
         try object_files.append(compiler_rt_path);
+    }
+    if (embedded.default_libc) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "libc.so", bytes));
     }
 }
 
@@ -8959,6 +8989,7 @@ fn linkerOutputKind(output: roc_target.OutputKind) linker.OutputKind {
 
 /// The ABI a `roc build` executable links with. The default platform makes no
 /// libc calls, so Linux default apps link statically for every libc target.
+/// OpenBSD default apps call libc, and link it dynamically like any other.
 fn buildLinkAbi(target: RocTarget, synthetic_default_platform: bool) linker.TargetAbi {
     if (synthetic_default_platform) {
         const os = target.toOsTag();
@@ -11609,12 +11640,18 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 /// compiler embeds.
 fn fastDevLinkFormat(target: RocTarget) ?fast_dev_link.Format {
     return switch (target) {
-        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64openbsd, .x64netbsd => .elf,
-        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1openbsd, .x64v1netbsd => .elf,
+        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64netbsd => .elf,
+        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1netbsd => .elf,
         .arm64musl, .arm64glibc, .arm64linux, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .elf,
         .arm64mac, .x64mac, .x64v1mac => .macho,
         .x64win, .x64mingw, .arm64win, .arm64mingw, .x64v1win, .x64v1mingw, .arm64v1win, .arm64v1mingw => .coff,
         .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
+        // Zig links libc into everything it builds for OpenBSD
+        // (`std.os.targetRequiresLibC`), so the builtins' compiler-rt imports
+        // libc's pthread functions for emulated thread-local storage, and a
+        // prelinked host exports only the symbols it defines, not those of
+        // the libc it links.
+        .x64openbsd, .x64v1openbsd => null,
     };
 }
 
@@ -12150,8 +12187,8 @@ const FastDevLink = struct {
             .win_gui => {},
         };
         // The synthetic default platform's host is the compiler's own
-        // startup object before the app and, where the platform is
-        // freestanding, its compiler-rt carrier after it
+        // startup object before the app and the rest of its inputs, such as
+        // the compiler-rt carrier, after it
         // (`appendDefaultPlatformLinkInputs`); the host's key names them
         // as link items and digests their contents like any input.
         var platform_files_pre: std.ArrayList([]const u8) = .empty;
@@ -12820,9 +12857,12 @@ fn linkNativeBuild(
         try object_files.append(objects.materializeKnown(boxy_runtime, .{ .digest = embedded.boxy_runtime_digest.?, .size = boxy_runtime.len }) catch return error.BuiltinsExtractionFailed);
     }
     if (args.synthetic_default_platform) {
+        // The same inputs, in the same order, as `appendDefaultPlatformLinkInputs`.
         const startup = embedded.default_platform orelse return error.UnsupportedTarget;
         try object_files.append(objects.materializeKnown(startup, .{ .digest = embedded.default_platform_link_digest.?, .size = startup.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_crt0) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_crt0_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
         if (embedded.default_compiler_rt) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_compiler_rt_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_libc) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_libc_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
     }
     try object_files.appendSlice(extra_objects);
     const objects_ns: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - objects_started.nanoseconds);
