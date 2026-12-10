@@ -28,7 +28,7 @@ const z_rejected_by_list_len =
     \\```
     \\        ^
     \\
-    \\The type was determined to be non-numeric here:
+    \\It gets that type from here:
     \\```roc
     \\    _n = List.len(z)
     \\```
@@ -70,7 +70,7 @@ test "a loop binder's literal rejected by a later use reports only the literal" 
         \\```
         \\              ^
         \\
-        \\The type was determined to be non-numeric here:
+        \\It gets that type from here:
         \\```roc
         \\        _n = List.len(y)
         \\```
@@ -189,7 +189,7 @@ test "a numeral a later use gives a type without from_numeral reports only the l
         \\```
         \\        ^
         \\
-        \\The type was determined to be non-numeric here:
+        \\It gets that type from here:
         \\```roc
         \\    _u = takes_foo(z)
         \\```
@@ -226,9 +226,11 @@ test "a string literal a later use gives a type without from_quote reports only 
         \\```
         \\        ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    Foo
+        \\
+        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
         \\
         \\
     });
@@ -292,7 +294,7 @@ test "a valid branch beside the rejected literal still reports its missing metho
         \\```
         \\        ^
         \\
-        \\The type was determined to be non-numeric here:
+        \\It gets that type from here:
         \\```roc
         \\    apply(if (c) (z) else (w))
         \\```

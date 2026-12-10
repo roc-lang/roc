@@ -73,9 +73,11 @@ test "issue 12553: a literal that a merged method requirement converts to a call
         \\```
         \\                     ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U64
+        \\
+        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
         \\
         \\These `map` calls share one `map` type, because the type of the value they are called on is not known where they are:
         \\```roc
@@ -99,9 +101,11 @@ test "issue 12553: a literal that a merged method requirement converts to a call
         \\```
         \\                          ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U64
+        \\
+        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
         \\
         \\
         ,
@@ -165,9 +169,11 @@ test "issue 12553: a copied string literal conversion that fails is reported at 
         \\```
         \\                    ^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U64
+        \\
+        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
         \\
         \\
         ,
@@ -249,9 +255,11 @@ test "issue 12553: a function stored where it is written reports its own literal
         \\```
         \\                       ^^^^^^^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U64
+        \\
+        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
         \\
         \\
         ,

@@ -6,8 +6,8 @@ const TestEnv = @import("./TestEnv.zig");
 // https://github.com/roc-lang/roc/issues/13602
 //
 // Passing a string literal where a function expects a `U64` reports a type
-// mismatch that says plainly what was expected (`U64`) and what the argument
-// actually is (`Str`), rather than the vague "The type was determined to be:".
+// mismatch that says plainly which type the code expects (`U64`) and which
+// types a string literal can have (`Str`, or a type with `from_quote`).
 
 test "issue 13602: string literal passed where U64 is expected names expected and actual types" {
     const source =

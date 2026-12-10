@@ -83,7 +83,7 @@ TYPE MISMATCH - lambda_multi_arg_mismatch.md:11:5:11:12
 		(document
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 9 5) (end 9 7) (annotation error) (line-text "    42,        # x1: U64 (type 'a')"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 15 5) (end 15 9) (annotation error) (line-text "    True,      # x7: Bool (should be 'a' = U64) - MISMATCH"))
 			(line-break)
@@ -103,13 +103,23 @@ TYPE MISMATCH - lambda_multi_arg_mismatch.md:11:5:11:12
 		(document
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 11 5) (end 11 12) (annotation error) (line-text "    \"world\",   # x3: Str (should be 'a' = U64) - MISMATCH  "))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[True]")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or a type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig

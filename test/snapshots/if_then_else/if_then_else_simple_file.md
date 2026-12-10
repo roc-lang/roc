@@ -42,13 +42,23 @@ TYPE MISMATCH - if_then_else_simple_file.md:4:2:4:9
 		(document
 			(source-region (file "if_then_else_simple_file.md") (start 4 2) (end 4 9) (annotation error) (line-text "\t\"hello\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[A]")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or a type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig

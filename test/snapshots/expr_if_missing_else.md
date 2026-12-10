@@ -35,7 +35,7 @@ TYPE MISMATCH - expr_if_missing_else.md:1:14:1:15
 		(document
 			(source-region (file "expr_if_missing_else.md") (start 1 14) (end 1 15) (annotation error) (line-text "foo = if tru 0"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "expr_if_missing_else.md") (start 1 7) (end 1 15) (annotation error) (line-text "foo = if tru 0"))
 			(line-break)

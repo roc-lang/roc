@@ -159,13 +159,23 @@ TYPE MISMATCH - type_var_underscore_conventions.md:9:26:9:35
 		(document
 			(source-region (file "type_var_underscore_conventions.md") (start 9 26) (end 9 35) (annotation error) (line-text "starting_dollar = |list| \"default\""))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "$elem")
-			(annotation-end))))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or a type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method."))))
 ~~~
 # TOKENS
 ~~~zig
