@@ -3053,7 +3053,7 @@ pub const MonoLlvmCodeGen = struct {
         for (self.value_plan.inventory.items) |local| {
             const view = switch (self.value_plan.place(local)) {
                 .view, .part => |view| view,
-                .slot, .parameter => continue,
+                .slot, .parameter, .result => continue,
             };
             const sa = self.sizeAlignOf(self.localLayout(local));
             self.local_slots[@backingInt(local)] = .{
@@ -3291,6 +3291,17 @@ pub const MonoLlvmCodeGen = struct {
         /// A dynamic result is copied from the returned value's bytes.
         pub fn returnAccess(self: PlanOps) ValuePlan.Access {
             return if (self.proc.dyn_result != .none) .address else .value;
+        }
+
+        /// A register-passing function whose result does not fit in
+        /// registers writes it through the leading result pointer, which
+        /// names the caller's storage and no argument (it is `noalias`), so
+        /// a local in the result's layout can be defined there.
+        pub fn resultStorage(self: PlanOps, local: LocalId) bool {
+            const sig = self.fast_sig orelse return false;
+            if (sig.lowered.ret != .indirect) return false;
+            const codegen = self.codegen;
+            return codegen.localDyn(local) == null and codegen.localLayout(local) == self.proc.ret_layout;
         }
     };
 
@@ -3774,12 +3785,19 @@ pub const MonoLlvmCodeGen = struct {
     fn allocProcLocalSlot(self: *MonoLlvmCodeGen, local_id: LocalId) Error!void {
         const local_slot = &self.local_slots[@backingInt(local_id)];
         if (local_slot.allocated or self.isSsaLocal(local_id)) return;
-        if (self.value_plan.place(local_id) != .slot) return;
+        const in_result = switch (self.value_plan.place(local_id)) {
+            .slot => false,
+            .result => true,
+            .parameter, .view, .part => return,
+        };
 
         const local = self.store.getLocal(local_id);
         const sa = self.sizeAlignOf(local.layout_idx);
         const alignment = self.llvmAlignment(sa.alignment);
-        const ptr = try self.allocEntryBlockSlot(.i8, @max(sa.size, 1), alignment, "local");
+        const ptr = if (in_result)
+            self.ret_ptr_arg orelse llvmInvariantFmt("local {d} placed in the result storage of a procedure without a result pointer", .{@backingInt(local_id)})
+        else
+            try self.allocEntryBlockSlot(.i8, @max(sa.size, 1), alignment, "local");
         local_slot.* = .{
             .ptr = ptr,
             .layout_idx = local.layout_idx,
@@ -5429,6 +5447,10 @@ pub const MonoLlvmCodeGen = struct {
             return self.codegen.value_plan.isDeferredCapture(local);
         }
 
+        pub fn inResultStorage(self: AddressedCallLocals, local: LocalId) bool {
+            return self.codegen.value_plan.place(local) == .result;
+        }
+
         fn appendLowLevelOperand(self: AddressedCallLocals, local: LocalId, access: ValuePlan.Access, out: *std.ArrayList(LocalId)) AppendError!void {
             const codegen = self.codegen;
             if (access != .address or codegen.isSsaLocal(local) or codegen.localDyn(local) != null) return;
@@ -6069,7 +6091,7 @@ pub const MonoLlvmCodeGen = struct {
     fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
         const part = switch (self.value_plan.place(operand)) {
             .part => |part| part,
-            .slot, .parameter, .view => return false,
+            .slot, .parameter, .result, .view => return false,
         };
         return part.source == self.value_plan.storageRoot(target) and part.offset == self.value_plan.storageOffset(target) + offset;
     }
@@ -10090,8 +10112,9 @@ pub const MonoLlvmCodeGen = struct {
             return;
         }
         // A by-value result is read straight from the returned local; any
-        // other result is written through the result pointer.
-        if (self.fast_ret_registers == null) {
+        // other result is written through the result pointer, unless the
+        // returned local was defined there.
+        if (self.fast_ret_registers == null and self.value_plan.place(value) != .result) {
             const size = self.layoutDataSize(self.current_ret_layout);
             if (size > 0) {
                 const ret_ptr = self.ret_ptr_arg orelse return error.CompilationFailed;

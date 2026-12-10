@@ -17,7 +17,8 @@
 //! Locals the backend reads or writes outside the statements LIR says access
 //! them keep their activation lifetime: procedure arguments, which the
 //! prologue writes, and every local that takes part in a deferred string-match
-//! capture, which the backend materializes lazily.
+//! capture, which the backend materializes lazily. A local defined in the
+//! caller's result storage has no slot of its own to mark.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");
@@ -100,8 +101,10 @@ pub fn at(self: *const Self, stmt: CFStmtId) []const Marker {
 /// whose slot addresses one statement passes to an out-of-line callee, and
 /// fails only with `calls.AppendError`. `calls.storageRoot(local)` is the
 /// local owning `local`'s bytes, `calls.ownerDefinition(local)` how defining
-/// `local` writes them, and `calls.isDeferredCapture(local)` whether the
-/// backend accesses `local` outside the statements LIR says access it.
+/// `local` writes them, `calls.isDeferredCapture(local)` whether the
+/// backend accesses `local` outside the statements LIR says access it, and
+/// `calls.inResultStorage(local)` whether `local` lives in the caller's result
+/// storage rather than a slot.
 pub fn plan(self: *Self, store: *const LirStore, root: CFStmtId, params: anytype, calls: anytype) (Allocator.Error || @TypeOf(calls).AppendError)!void {
     self.clear();
     try self.collectCandidates(store, root, params, calls);
@@ -158,7 +161,9 @@ fn collectCandidates(self: *Self, store: *const LirStore, root: CFStmtId, params
         for (addressed.items) |local| {
             // A deferred capture never shares storage, so it is its own root.
             if (calls.isDeferredCapture(local)) continue;
-            try self.candidates.put(self.allocator, @backingInt(calls.storageRoot(local)), {});
+            const owner = calls.storageRoot(local);
+            if (calls.inResultStorage(owner)) continue;
+            try self.candidates.put(self.allocator, @backingInt(owner), {});
         }
         try lir.BodyClone.appendSuccessors(store, &self.work, id, self.allocator);
     }
@@ -237,6 +242,9 @@ test "issue 12505 projected call arguments extend their storage owner's lifetime
             return .reads;
         }
         pub fn isDeferredCapture(_: @This(), _: LocalId) bool {
+            return false;
+        }
+        pub fn inResultStorage(_: @This(), _: LocalId) bool {
             return false;
         }
         pub fn appendAddressed(self: @This(), stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {

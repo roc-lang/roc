@@ -31440,6 +31440,19 @@ frame-replacing calls overwrite shared argument storage. This changes neither
 the logical ownership of arguments nor explicit ARC operations. Heap-unboxing
 and dynamic descriptor adaptations are not inline-storage views.
 
+A procedure whose fast function returns its result through the leading result
+pointer defines a returned local directly in that storage when the local has
+the result's layout, has one definition, is no part or view of another local,
+and its definition is followed only by reference counting statements and the
+`ret` of it. That is the structural tail form a call returning its result has
+(see "Tail Return Continuations"), and the form a construction of the result
+has, so the callee writes the caller's result, the construction builds it in
+place together with its parts, and the `ret` copies nothing. The result
+pointer names caller storage no argument names, and such a local is live only
+from its definition to its return, so no other write of the storage, a
+frame-replacing call's or another returned local's, happens while it is
+live.
+
 Immediately before emitting a procedure's body, the LLVM backend plans how each
 of the procedure's LIR locals is represented (`src/backend/llvm/ValuePlan.zig`).
 The plan is LLVM-specific preparation: it runs only inside the LLVM backend's
@@ -31454,8 +31467,9 @@ are reset from the procedure's own inventory when the body finishes, including
 on allocation failure, so specializations that reuse a `LocalId` never observe
 each other's plans.
 
-A local is either `memory`, an address in a borrowed parameter, an immutable
-view, or its own fixed-size entry-block slot, or SSA, a sequence of LLVM values.
+A local is either `memory`, an address in a borrowed parameter, the caller's
+result storage, an immutable view, or its own fixed-size entry-block slot, or
+SSA, a sequence of LLVM values.
 Only a layout with a scalar carrier can be SSA: Bool as `i1`, an integer as `iN`, Dec as `i128`, F32 and F64,
 and a SIMD vector as its LLVM vector type. Strings, lists, boxes, pointers,
 records, tag unions, and callables stay in memory, because their consumers (RC
