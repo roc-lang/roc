@@ -1940,3 +1940,57 @@ test "a construction operand keeps its own slot while the previous aggregate is 
     try value_plan.plan(&store, try store.addLocalSpan(&.{ input, done }), try store.addLocalSpan(&.{ field, previous, record }), reordered, TestOps{ .store = &store, .parts = true });
     try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(field).part);
 }
+
+test "a returned construction is built in the caller's result storage together with its parts" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const first = try store.addLocal(.{ .layout_idx = .str });
+    const second = try store.addLocal(.{ .layout_idx = .str });
+    const record = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = record } }, .test_fixture);
+    // Reference counting between the definition and the return writes no
+    // local's bytes.
+    const release = try store.addCFStmt(.{ .decref = .{
+        .value = input,
+        .rc = try store.addRcHelperRef(.{ .concrete = .{ .op = .decref, .layout_idx = .str } }),
+        .next = ret,
+    } }, .test_fixture);
+    const build = try store.addCFStmt(.{ .assign_struct = .{ .target = record, .fields = try store.addLocalSpan(&.{ first, second }), .next = release } }, .test_fixture);
+    const make_second = try store.addCFStmt(.{ .assign_call = .{ .target = second, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = build } }, .test_fixture);
+    const make_first = try store.addCFStmt(.{ .assign_call = .{ .target = first, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = make_second } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ first, second, record }), make_first, TestOps{ .store = &store, .parts = true, .result_storage = true });
+    try std.testing.expect(value_plan.place(record) == .result);
+    try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(first).part);
+    try std.testing.expectEqual(View{ .source = record, .offset = 8 }, value_plan.place(second).part);
+
+    // Without a result pointer the record keeps its own slot.
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ first, second, record }), make_first, TestOps{ .store = &store, .parts = true });
+    try std.testing.expect(value_plan.place(record) == .slot);
+}
+
+test "only a call result the next statement returns is defined in the caller's result storage" {
+    const gpa = std.testing.allocator;
+    var store = LirStore.init(gpa);
+    defer store.deinit();
+    const input = try store.addLocal(.{ .layout_idx = .str });
+    const kept = try store.addLocal(.{ .layout_idx = .str });
+    const returned = try store.addLocal(.{ .layout_idx = .str });
+    const callee_param = try store.addLocal(.{ .layout_idx = .str });
+    const callee = try store.addProcSpec(.{ .name = .fromRaw(1), .identity = lir.LIR.ProcIdentity.forTest(1), .args = try store.addLocalSpan(&.{callee_param}), .ret_layout = .str }, .none);
+    // `kept` is read by the second call before anything returns it, so it
+    // must not occupy the storage the second call's result is written to.
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = returned } }, .test_fixture);
+    const make_returned = try store.addCFStmt(.{ .assign_call = .{ .target = returned, .proc = callee, .args = try store.addLocalSpan(&.{kept}), .next = ret } }, .test_fixture);
+    const make_kept = try store.addCFStmt(.{ .assign_call = .{ .target = kept, .proc = callee, .args = try store.addLocalSpan(&.{input}), .next = make_returned } }, .test_fixture);
+    var value_plan = Self.init(gpa);
+    defer value_plan.deinit();
+    try value_plan.plan(&store, try store.addLocalSpan(&.{input}), try store.addLocalSpan(&.{ kept, returned }), make_kept, TestOps{ .store = &store, .result_storage = true });
+    try std.testing.expect(value_plan.place(returned) == .result);
+    try std.testing.expect(value_plan.place(kept) == .slot);
+}

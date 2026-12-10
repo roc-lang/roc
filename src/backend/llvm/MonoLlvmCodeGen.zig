@@ -5461,8 +5461,10 @@ pub const MonoLlvmCodeGen = struct {
         pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
             const codegen = self.codegen;
             switch (stmt) {
-                inline .incref, .decref, .decref_if_initialized, .free => |rc| {
-                    if (codegen.localDyn(rc.value) == null and rcUsesLocalSlot(codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
+                inline .incref, .decref, .decref_if_initialized, .free => |rc, tag| {
+                    if (codegen.localDyn(rc.value) != null) return;
+                    const helper = if (tag == .decref_if_initialized) codegen.store.stmtRow(rc.data).rc else codegen.store.rcHelper(rc.rc);
+                    if (codegen.rcPassesAddress(helper.concrete, codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
                         try out.append(codegen.allocator, rc.value);
                     }
                     return;
@@ -13786,12 +13788,31 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitConcreteRcForLocal(helper.concrete, local, count, atomicity);
     }
 
-    /// Byte size of the shared scratch slot for RC-helper arguments; values
-    /// wider than this pass their own slot pointer as before.
+    /// Byte size of the shared scratch slot for RC-helper arguments (see
+    /// `emitRcOfBytes`).
     const rc_arg_scratch_size = 64;
 
     fn rcUsesLocalSlot(size: u32) bool {
         return size > rc_arg_scratch_size;
+    }
+
+    /// Whether `emitRcOfBytes` hands some helper an address inside the
+    /// storage of the `size`-byte value it runs `helper_key` on.
+    fn rcPassesAddress(self: *MonoLlvmCodeGen, helper_key: layout.RcHelperKey, size: u32) bool {
+        if (!rcUsesLocalSlot(size)) return false;
+        const struct_plan = switch (self.layouts().rcHelperPlan(helper_key)) {
+            .noop => return false,
+            .struct_ => |struct_plan| struct_plan,
+            else => return true,
+        };
+        const field_count = self.layouts().rcHelperStructFieldCount(struct_plan);
+        var i: u32 = 0;
+        while (i < field_count) : (i += 1) {
+            const field_plan = self.layouts().rcHelperStructFieldPlan(struct_plan, i) orelse continue;
+            const field_size = self.sizeAlignOf(self.layouts().getStructFieldLayout(struct_plan.struct_idx, i)).size;
+            if (self.rcPassesAddress(field_plan.child, field_size)) return true;
+        }
+        return false;
     }
 
     fn emitRcForLocal(self: *MonoLlvmCodeGen, op: layout.RcOp, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
@@ -13825,14 +13846,39 @@ pub const MonoLlvmCodeGen = struct {
             }
             return;
         }
-        // Handing the helper the local's own slot pointer makes that slot's
-        // address escape, which forces every dominating store of the value
-        // to stay in memory -- for a loop-carried value whose only RC traffic
-        // sits on cold exit paths, that means refreshing the slot on every
-        // hot iteration. Copying into a shared per-function scratch slot at
-        // the call site keeps those stores next to the (usually cold) call,
-        // and the helpers only read through the pointer.
-        const rc_ptr = if (!rcUsesLocalSlot(slot_v.size)) blk: {
+        const builder = self.builder orelse return error.CompilationFailed;
+        const count_value = if (helper_key.op == .incref)
+            builder.intValue(self.ptrSizedIntType(), count) catch return error.OutOfMemory
+        else
+            null;
+        try self.emitRcOfBytes(helper_key, slot_v.ptr, slot_v.size, slot_v.alignment, count_value, atomicity);
+    }
+
+    /// Run the RC helper `helper_key` on the value whose `size` bytes are at
+    /// `ptr`, in a local's storage.
+    ///
+    /// Handing a helper the storage's own address makes it escape, which
+    /// forces every dominating store of the value to stay in memory: for a
+    /// loop-carried value whose only RC traffic sits on cold exit paths, that
+    /// means refreshing the storage on every hot iteration, and a value built
+    /// in a slot and then copied whole (into a result, a list item, a parent)
+    /// cannot be built where it is copied instead. A value no wider than the
+    /// shared per-function scratch slot is copied there at the call site, which
+    /// keeps those stores next to the (usually cold) call, and the helpers only
+    /// read through the pointer. A wider record runs its fields' helpers one by
+    /// one, which is exactly what its own helper does, so each field gets the
+    /// same treatment. Only a wider value of any other layout passes its own
+    /// address.
+    fn emitRcOfBytes(
+        self: *MonoLlvmCodeGen,
+        helper_key: layout.RcHelperKey,
+        ptr: LlvmBuilder.Value,
+        size: u32,
+        alignment: LlvmBuilder.Alignment,
+        count_value: ?LlvmBuilder.Value,
+        atomicity: RcAtomicity,
+    ) Error!void {
+        if (!rcUsesLocalSlot(size)) {
             if (self.rc_arg_scratch == null) {
                 self.rc_arg_scratch = try self.allocEntryBlockSlot(
                     .i8,
@@ -13842,16 +13888,27 @@ pub const MonoLlvmCodeGen = struct {
                 );
             }
             const tmp = self.rc_arg_scratch.?;
-            try self.copyBytes(tmp, slot_v.ptr, slot_v.size, slot_v.alignment);
-            break :blk tmp;
-        } else slot_v.ptr;
-
-        const builder = self.builder orelse return error.CompilationFailed;
-        const count_value = if (helper_key.op == .incref)
-            builder.intValue(self.ptrSizedIntType(), count) catch return error.OutOfMemory
-        else
-            null;
-        try self.emitRcHelperCall(helper_key, atomicity, rc_ptr, count_value);
+            try self.copyBytes(tmp, ptr, size, alignment);
+            return self.emitRcHelperCall(helper_key, atomicity, tmp, count_value);
+        }
+        const struct_plan = switch (self.layouts().rcHelperPlan(helper_key)) {
+            .struct_ => |struct_plan| struct_plan,
+            else => return self.emitRcHelperCall(helper_key, atomicity, ptr, count_value),
+        };
+        const field_count = self.layouts().rcHelperStructFieldCount(struct_plan);
+        var i: u32 = 0;
+        while (i < field_count) : (i += 1) {
+            const field_plan = self.layouts().rcHelperStructFieldPlan(struct_plan, i) orelse continue;
+            const field_sa = self.sizeAlignOf(self.layouts().getStructFieldLayout(struct_plan.struct_idx, i));
+            try self.emitRcOfBytes(
+                field_plan.child,
+                try self.offsetPtr(ptr, field_plan.offset),
+                field_sa.size,
+                self.llvmAlignment(field_sa.alignment),
+                if (field_plan.child.op == .incref) count_value else null,
+                atomicity,
+            );
+        }
     }
 
     /// Backend cache key for one generated RC helper. `HelperKey.encode` uses
