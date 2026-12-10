@@ -10039,7 +10039,7 @@ test "settled walk marks each root whose structure reaches a cycle, across seeds
     try store.union_(element, infinite, store.resolveVar(infinite).desc);
     const free = try store.fresh();
     const tuple = struct {
-        fn of(types: *types_mod.Store, a: Var, b: Var) !Var {
+        fn of(types: *types_mod.Store, a: Var, b: Var) Allocator.Error!Var {
             return types.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types.appendVars(&.{ a, b }) } } });
         }
     }.of;
