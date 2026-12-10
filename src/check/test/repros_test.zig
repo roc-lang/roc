@@ -303,7 +303,7 @@ test "check - repro - issue 10365 - erroneous captured lambda poisons closure ow
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 
     var raw_node_idx: u32 = 0;
     while (raw_node_idx < test_env.checker.cir.store.nodes.len()) : (raw_node_idx += 1) {
@@ -1606,7 +1606,7 @@ test "check - repro - issue 11940 - pure annotation rejects effectful for_each h
     var test_env = try TestEnv.init("Test", src);
     defer test_env.deinit();
 
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - effectful annotation accepts for_each helper" {
@@ -1687,7 +1687,7 @@ test "check - issue 11940 - imported deferred method helper rejects a pure annot
     , "Helper", &helper);
     defer test_env.deinit();
     try test_env.assertCanErrors(&.{});
-    try test_env.assertOneTypeError("Type Mismatch");
+    try test_env.assertOneTypeError("Effectful Function Annotated As Pure");
 }
 
 test "check - issue 11940 - creating an effectful callback leaves its enclosing function pure" {
