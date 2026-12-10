@@ -22161,7 +22161,7 @@ fn bumpCheckSide(
             .message = try std.fmt.allocPrint(
                 ctx.arena,
                 "The {s} package ({s}) does not compile with this compiler. roc bump needs both packages to compile so their public APIs can be compared.",
-                .{ @tagName(side), path },
+                .{ @tagName(side), try ctx.displayPath(path) },
             ),
         } });
     }
