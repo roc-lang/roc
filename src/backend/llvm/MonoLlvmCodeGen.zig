@@ -17918,9 +17918,9 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     const runtime_wrapper = try fixture.runtimeWrapper(.str_to_utf8);
     const over_runtime_wrapper = try fixture.straightLineOverWrapperBudget(runtime_wrapper, false, null, false);
     // Issue #13325: each level is small on its own, but expands to two copies
-    // of the level below, so only the levels whose expansion fits the wrapper
-    // budget are wrappers.
-    var doubling_chain: [6]LirProcSpecId = undefined;
+    // of the level below: 2 statements, then 7, 17 and 37, past the wrapper
+    // budget. A level that stays a call is not expanded into its callers.
+    var doubling_chain: [4]LirProcSpecId = undefined;
     doubling_chain[0] = runtime_wrapper;
     for (doubling_chain[1..], doubling_chain[0 .. doubling_chain.len - 1]) |*level, below| {
         level.* = try fixture.callsTwice(below);
@@ -17947,12 +17947,8 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     try std.testing.expect(codegen.inlineEverywhere(runtime_wrapper));
     try std.testing.expect(!codegen.inlineEverywhere(over_runtime_wrapper));
     try std.testing.expect(codegen.inlineEverywhere(doubling_chain[1]));
-    // Once a level's expansion passes the budget, no level above it is a
-    // wrapper either.
-    var inlined_levels: usize = 0;
-    while (inlined_levels < doubling_chain.len and codegen.inlineEverywhere(doubling_chain[inlined_levels])) inlined_levels += 1;
-    try std.testing.expect(inlined_levels < doubling_chain.len);
-    for (doubling_chain[inlined_levels..]) |level| try std.testing.expect(!codegen.inlineEverywhere(level));
+    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[2]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[3]));
 
     const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{
         .{ .symbol_name = "arbitrary_export", .proc = over_leaf, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
