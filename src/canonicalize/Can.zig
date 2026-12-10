@@ -9266,8 +9266,8 @@ fn canonicalizeUnqualifiedIdentExpr(
 /// using either is itself reported.
 fn closestResolvableValueName(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
     const gpa = self.env.gpa;
-    var names: std.ArrayList(Ident.Idx) = .empty;
-    defer names.deinit(gpa);
+    var closest = try reporting.suggestion.Closest(Ident.Idx).init(gpa, self.env.getIdent(ident));
+    defer closest.deinit(gpa);
 
     var scope_index = self.scopes.items.len;
     while (scope_index > 0) {
@@ -9277,28 +9277,28 @@ fn closestResolvableValueName(self: *Self, ident: Ident.Idx) std.mem.Allocator.E
         while (next.get()) |slot| {
             const binding = self.ident_bindings.slots.items[slot];
             if (!binding.name.attributes.ignored and !self.isDefiningBoundVar(binding.value)) {
-                try names.append(gpa, binding.name);
+                closest.consider(self.env.getIdent(binding.name), binding.name);
             }
             next = binding.next_in_scope;
         }
+        // Exposed items include type and module names, which never name a value.
         var exposed = scope.exposed_items.keyIterator();
-        while (exposed.next()) |name| try names.append(gpa, name.*);
+        while (exposed.next()) |name| {
+            if (!self.isSourceTagIdent(name.*)) closest.consider(self.env.getIdent(name.*), name.*);
+        }
     }
-    for (self.env.requires_types.items()) |required| try names.append(gpa, required.ident);
+    for (self.env.requires_types.items()) |required| {
+        closest.consider(self.env.getIdent(required.ident), required.ident);
+    }
     for (self.active_decl_value_entries.items) |entry| {
         const parser_decl_scope = self.parse_ir.decl_index.scopes.items[@backingInt(entry.binding.parser_scope)];
         if (parser_decl_scope.kind != .module) continue;
         if (entry.ident.attributes.ignored) continue;
         // A bound name resolves through its binding, already considered above.
         if (self.scopeLookup(.ident, entry.ident) == .found) continue;
-        try names.append(gpa, entry.ident);
+        closest.consider(self.env.getIdent(entry.ident), entry.ident);
     }
-
-    const texts = try gpa.alloc([]const u8, names.items.len);
-    defer gpa.free(texts);
-    for (names.items, texts) |name, *text| text.* = self.env.getIdent(name);
-    const index = try reporting.suggestion.closestCandidate(gpa, self.env.getIdent(ident), texts) orelse return Ident.Idx.NONE;
-    return names.items[index];
+    return closest.best orelse Ident.Idx.NONE;
 }
 
 /// Canonicalize an unqualified name no open scope binds, or that names only the
