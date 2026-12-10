@@ -1703,9 +1703,14 @@ pub const Builder = struct {
     }
 
     /// Bind `target`, of type `to`, to the rest of record `src`, of type
-    /// `from`: the shape's rest field when `recordRestField` finds one, and
-    /// otherwise the fields `adapt` moves by its plan.
+    /// `from`: `src` itself when the rest has its structure (a later update
+    /// replaces the fields the pattern names), the shape's rest field when
+    /// `recordRestField` finds one, and otherwise the fields `adapt` moves by
+    /// its plan.
     pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
+        if (try self.structuralType(from) == try self.structuralType(to)) {
+            return self.emitLinear(.{ .assign_ref = .{ .target = target, .op = LIR.RefOp.local(src), .next = undefined } });
+        }
         if (try self.recordRestField(to, src, from)) |index| {
             return self.readFieldInto(target, from, src, index, to);
         }
