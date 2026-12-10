@@ -108,7 +108,15 @@ pub const StaticDescs = struct {
     /// Each record update plan, by its base, result, and updated fields.
     update_plans: std.StringHashMapUnmanaged(ExportIndex) = .empty,
     /// Each coercion plan node, by the descriptors it converts between.
-    adapt_plans: std.AutoHashMapUnmanaged(struct { from: Key, to: Key }, ExportIndex) = .empty,
+    adapt_plans: std.AutoHashMapUnmanaged(KeyPair, ExportIndex) = .empty,
+    /// Whether each settled pair of descriptors represents its values alike
+    /// (`alike`).
+    alike_pairs: std.AutoHashMapUnmanaged(KeyPair, bool) = .empty,
+    /// The pairs `alike` is deciding, by their depth on its path.
+    alike_path: std.AutoHashMapUnmanaged(KeyPair, u32) = .empty,
+    /// The pairs `alike` found alike on assumptions of pairs still on its
+    /// path, in the order it decided them.
+    alike_assumed: std.ArrayList(KeyPair) = .empty,
     /// Each names block, by its descriptor's type and recursion box; null
     /// for a type with no label in its reach.
     names_blocks: std.AutoHashMapUnmanaged(Key, ?ExportIndex) = .empty,
@@ -129,6 +137,8 @@ pub const StaticDescs = struct {
     /// the override scope that supplies the overrides of the nominal types
     /// in its reach that no static descriptor holds on its own.
     const Key = struct { ty: TypeId, recursive_box: bool, scope: ScopeId = .none };
+    /// A pair of descriptors a coercion converts between.
+    const KeyPair = struct { from: Key, to: Key };
     const LabelWalk = @import("check").CheckedReachability.AnyReachable(Key, StaticDescs);
     pub const Reserved = struct { slot: LIR.StaticDataId, node: ExportIndex };
 
@@ -212,6 +222,9 @@ pub const StaticDescs = struct {
         self.word_slots.deinit(self.allocator);
         freeKeys(self.allocator, &self.update_plans);
         self.adapt_plans.deinit(self.allocator);
+        self.alike_pairs.deinit(self.allocator);
+        self.alike_path.deinit(self.allocator);
+        self.alike_assumed.deinit(self.allocator);
         self.names_blocks.deinit(self.allocator);
         if (self.label_reachability) |*walk| walk.deinit();
         self.pending.deinit(self.allocator);
@@ -1860,16 +1873,17 @@ pub const StaticDescs = struct {
     }
 
     /// The plan converting descriptor `from`'s values to descriptor `to`'s,
-    /// in the order the conversion checks the two sides: one descriptor
-    /// copies; a presence slot on one side alone wraps or unwraps; a
-    /// nominal on one side alone is its backing; a tag union and Bool
-    /// re-tag by the names `False` and `True`; otherwise the two sides are
-    /// one kind of value, converted component by component. A pair of
+    /// in the order the conversion checks the two sides: two descriptors
+    /// representing their values alike (`alike`) copy; a presence slot on
+    /// one side alone wraps or unwraps; a nominal on one side alone is its
+    /// backing; a tag union and Bool re-tag by the names `False` and
+    /// `True`; otherwise the two sides are one kind of value, converted
+    /// component by component. A pair of
     /// descriptors has one plan node, reserved before its components' plans
     /// are built, so a recursive type's plan reaches itself.
     fn planBetween(self: *StaticDescs, from: Key, to: Key) Allocator.Error!ExportIndex {
         if (self.adapt_plans.get(.{ .from = from, .to = to })) |known| return known;
-        if (from.ty == to.ty and from.recursive_box == to.recursive_box) {
+        if (try self.alike(.{ .from = from, .to = to })) {
             const node = try self.reservePlanNode(.copy, 0, 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
             try self.finishPlanNode(node, null, to, null, null);
@@ -1952,12 +1966,7 @@ pub const StaticDescs = struct {
                 var next: u32 = 0;
                 for (to_fields) |to_field| {
                     if (to_field.padding) continue;
-                    // Fields match by name, tuple elements by position.
-                    const source: ?FieldShape = for (from_fields) |candidate| {
-                        if (candidate.padding) continue;
-                        const same = if (to_shape == .tuple) candidate.field_index == to_field.field_index else candidate.name.? == to_field.name.?;
-                        if (same) break candidate;
-                    } else null;
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple);
                     const base_offset = next * field_layout.size;
                     writeU32(@constCast(self.exports.items[entries].bytes), base_offset + field_layout.of(.to_offset), to_field.offset);
                     const plan = if (source) |found| blk: {
@@ -1975,20 +1984,13 @@ pub const StaticDescs = struct {
                 const sources = from_shape.tag_union.variants;
                 const node = try self.reservePlanNode(.retag, @intCast(sources.len), 0);
                 try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
-                // The destination's variant is the source's by tag name; a
-                // label a joined row holds at several payload types names
-                // the variant whose payload describes the same values.
+                // The destination's variant is the source's (`targetVariant`).
                 const targets = try self.allocator.alloc(OptionalVariant, sources.len);
                 defer self.allocator.free(targets);
                 const payloads = try self.allocator.alloc(OptionalExport, sources.len);
                 defer self.allocator.free(payloads);
                 for (sources, targets, payloads) |source, *target, *payload| {
-                    target.* = .none;
-                    for (to_union.variants, 0..) |candidate, index| {
-                        if (candidate.name != source.name or candidate.payload_count != source.payload_count) continue;
-                        if (target.* != .none) types.invariant("a re-tagged variant matches two destination variants");
-                        target.* = .some(@fromBackingInt(@as(u32, @intCast(index))));
-                    }
+                    target.* = if (targetVariant(to_union.variants, source)) |index| .some(@fromBackingInt(@as(u32, @intCast(index)))) else .none;
                     payload.* = if (target.get()) |position| if (source.payload_count != 0)
                         .some(@fromBackingInt(try self.planBetween(source.payload, to_union.variants[@backingInt(position)].payload)))
                     else
@@ -2014,6 +2016,165 @@ pub const StaticDescs = struct {
                 return node;
             },
         }
+    }
+
+    /// Whether the descriptors of `pair` represent every value of the
+    /// conversion alike, so that its bytes, retained by the destination's
+    /// descriptor, are the converted value: the pair `planBetween` would
+    /// build a plan of only copies, record fields at their own offsets,
+    /// and variants keeping their discriminants. One descriptor, and two
+    /// leaves or two Bools, are alike. A nominal on one side alone is its
+    /// backing. Two records or tuples of one size are alike when each
+    /// destination field that is not padding is a source field at its
+    /// own offset of a pair alike, and the source has no other field.
+    /// Two lists, boxes, or recursion boxes are alike when their items'
+    /// or payloads' descriptors are. Two tag unions of one size and one
+    /// discriminant offset and size are alike when each source variant
+    /// is the destination's variant of its own discriminant, with a
+    /// payload of a pair alike. Every other pair, a presence slot on one
+    /// side alone or Bool against a tag union among them, converts.
+    ///
+    /// Alikeness is the greatest relation closed under these rules, so a
+    /// pair a recursive type's components reach again is assumed alike
+    /// while it is decided. A pair alike on no assumption of a pair
+    /// before it on the path settles; one alike on such an assumption
+    /// settles with the shallowest pair it assumed, and is dropped with it
+    /// when that pair is not alike.
+    fn alike(self: *StaticDescs, pair: KeyPair) Allocator.Error!bool {
+        var lowest: u32 = 0;
+        return try self.alikeAt(pair, 0, &lowest);
+    }
+
+    /// `alike` for a pair at `depth` on the path, lowering `lowest` to the
+    /// depth of the shallowest pair on the path the answer assumed alike.
+    fn alikeAt(self: *StaticDescs, pair: KeyPair, depth: u32, lowest: *u32) Allocator.Error!bool {
+        if (pair.from.ty == pair.to.ty and pair.from.recursive_box == pair.to.recursive_box) return true;
+        if (self.alike_pairs.get(pair)) |settled| return settled;
+        if (self.alike_path.get(pair)) |on_path| {
+            lowest.* = @min(lowest.*, on_path);
+            return true;
+        }
+        try self.alike_path.put(self.allocator, pair, depth);
+        const assumed_start = self.alike_assumed.items.len;
+        var reached: u32 = depth;
+        const result = try self.alikeShapes(pair, depth, &reached);
+        _ = self.alike_path.remove(pair);
+        if (result and reached < depth) {
+            // Alike on the assumption of a pair below it on the path: that
+            // pair settles it.
+            lowest.* = @min(lowest.*, reached);
+            try self.alike_assumed.append(self.allocator, pair);
+            return true;
+        }
+        // Settled: every pair it assumed alike since it was entered settles
+        // with it, and is alike exactly when it is.
+        for (self.alike_assumed.items[assumed_start..]) |assumed| {
+            if (result) try self.alike_pairs.put(self.allocator, assumed, true);
+        }
+        self.alike_assumed.shrinkRetainingCapacity(assumed_start);
+        try self.alike_pairs.put(self.allocator, pair, result);
+        return result;
+    }
+
+    /// `alike`'s rules for the components of `pair`, at `depth` on the path.
+    fn alikeShapes(self: *StaticDescs, pair: KeyPair, depth: u32, lowest: *u32) Allocator.Error!bool {
+        const from_shape = try self.shapeOf(pair.from);
+        defer from_shape.deinit(self.allocator);
+        const to_shape = try self.shapeOf(pair.to);
+        defer to_shape.deinit(self.allocator);
+        if (from_shape.isPresenceSlot() != to_shape.isPresenceSlot()) return false;
+        if (from_shape == .nominal or to_shape == .nominal) {
+            const inner: KeyPair = .{
+                .from = if (from_shape == .nominal) from_shape.nominal else pair.from,
+                .to = if (to_shape == .nominal) to_shape.nominal else pair.to,
+            };
+            return try self.alikeAt(inner, depth + 1, lowest);
+        }
+        if (from_shape.kind() != to_shape.kind()) return false;
+        switch (to_shape) {
+            .leaf, .bool_ => return true,
+            .nominal => unreachable, // a nominal on either side was handled above
+            .record, .tuple => |to_fields| {
+                const from_fields = switch (from_shape) {
+                    .record, .tuple => |fields| fields,
+                    .leaf, .bool_, .list, .box, .recursive_box, .nominal, .tag_union => unreachable, // the kinds are equal
+                };
+                if (try self.keySize(pair.from) != try self.keySize(pair.to)) return false;
+                var from_count: usize = 0;
+                for (from_fields) |field| from_count += @intFromBool(!field.padding);
+                var to_count: usize = 0;
+                for (to_fields) |to_field| {
+                    if (to_field.padding) continue;
+                    to_count += 1;
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple) orelse return false;
+                    if (source.offset != to_field.offset) return false;
+                    if (!try self.alikeAt(.{ .from = source.key, .to = to_field.key }, depth + 1, lowest)) return false;
+                }
+                return from_count == to_count;
+            },
+            .tag_union => |to_union| {
+                const sources = from_shape.tag_union.variants;
+                if (try self.keySize(pair.from) != try self.keySize(pair.to)) return false;
+                if (!std.meta.eql(try self.discriminantPlace(pair.from.ty), try self.discriminantPlace(pair.to.ty))) return false;
+                for (sources, 0..) |source, index| {
+                    const position = targetVariant(to_union.variants, source) orelse return false;
+                    if (position != index) return false;
+                    if (source.payload_count != 0 and !try self.alikeAt(.{ .from = source.payload, .to = to_union.variants[position].payload }, depth + 1, lowest)) return false;
+                }
+                return true;
+            },
+            .list => |to_elem| return try self.alikeAt(.{ .from = from_shape.list, .to = to_elem }, depth + 1, lowest),
+            .box, .recursive_box => |to_payload| {
+                const from_payload = switch (from_shape) {
+                    .box, .recursive_box => |payload| payload,
+                    .leaf, .bool_, .list, .nominal, .record, .tuple, .tag_union => unreachable, // the kinds are equal
+                };
+                return try self.alikeAt(.{ .from = from_payload, .to = to_payload }, depth + 1, lowest);
+            },
+        }
+    }
+
+    /// The size in bytes of a value descriptor `key` describes.
+    fn keySize(self: *StaticDescs, key: Key) Allocator.Error!u32 {
+        if (key.recursive_box) return self.ptrSize();
+        const layouts = self.layouts.layouts;
+        return layouts.layoutSizeAlign(layouts.getLayout(try self.layouts.layoutOf(key.ty))).size;
+    }
+
+    /// Where a tag union of type `ty` stores its discriminant, as its
+    /// descriptor's header records it (`fill`).
+    fn discriminantPlace(self: *StaticDescs, ty: TypeId) Allocator.Error!struct { offset: u32, size: u32 } {
+        const layouts = self.layouts.layouts;
+        const committed_layout = layouts.getLayout(try self.layouts.layoutOf(ty));
+        if (committed_layout.tag != .tag_union) return .{ .offset = 0, .size = 0 };
+        const info = layouts.getTagUnionInfo(committed_layout);
+        return .{ .offset = info.discriminant_offset, .size = info.data.discriminant_size };
+    }
+
+    /// The source field a destination field of a record or tuple plan reads:
+    /// a record's field of the same name, or a tuple's element at the same
+    /// position.
+    fn sourceField(from_fields: []const FieldShape, to_field: FieldShape, tuple: bool) ?FieldShape {
+        for (from_fields) |candidate| {
+            if (candidate.padding) continue;
+            const same = if (tuple) candidate.field_index == to_field.field_index else candidate.name.? == to_field.name.?;
+            if (same) return candidate;
+        }
+        return null;
+    }
+
+    /// The destination variant of source variant `source` in a re-tag plan:
+    /// the variant of the same tag name and payload count. A label a joined
+    /// row holds at several payload types names the variant whose payload
+    /// describes the same values.
+    fn targetVariant(targets: []const VariantShape, source: VariantShape) ?usize {
+        var found: ?usize = null;
+        for (targets, 0..) |candidate, index| {
+            if (candidate.name != source.name or candidate.payload_count != source.payload_count) continue;
+            if (found != null) types.invariant("a re-tagged variant matches two destination variants");
+            found = index;
+        }
+        return found;
     }
 
     /// The plan of the pair `from`, `to`, which is the plan of the pair
@@ -2474,4 +2635,28 @@ test "override scopes are interned by content and restricted to a type's reach" 
     try std.testing.expectEqual(both, try fixture.descs.restrictScope(both, holds_both));
     try std.testing.expect(std.meta.eql(local_methods.methods, fixture.descs.scopedMethods(both, local).?));
     try std.testing.expect(fixture.descs.scopedMethods(both, number) == null);
+}
+
+test "coercion plans copy a pair of descriptors that represent values alike" {
+    var fixture: TestFixture = undefined;
+    try fixture.init(.u64);
+    defer fixture.deinit();
+    const store = &fixture.store;
+    const number = try store.primitive(.u64);
+    const a = try store.internName("A");
+    const b = try store.internName("B");
+    const c = try store.internName("C");
+    // Widening `[A, B(U64)]` by `C`, which sorts last and has no payload,
+    // keeps every discriminant and the union's size: a list of either is
+    // the same bytes.
+    const narrow = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = a, .payloads = &.{} }, .{ .name = b, .payloads = &.{number} } }, .ext = null } });
+    const wide = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = a, .payloads = &.{} }, .{ .name = b, .payloads = &.{number} }, .{ .name = c, .payloads = &.{} } }, .ext = null } });
+    const alike = try fixture.descs.adaptPlan(.{ .desc = try store.intern(.{ .list = narrow }) }, .{ .desc = try store.intern(.{ .list = wide }) });
+    const plan_layout = desc_format.AdaptPlan.layout(.u64);
+    try std.testing.expectEqual(@as(u8, @backingInt(desc_format.AdaptKind.copy)), fixture.descs.exports.items[alike].bytes[plan_layout.of(.kind)]);
+    // Widening `[B(U64), C]` by `A`, which sorts first, moves `B` and `C`
+    // to new discriminants: the list's items are re-tagged.
+    const shifted_from = try store.intern(.{ .tag_union = .{ .tags = &.{ .{ .name = b, .payloads = &.{number} }, .{ .name = c, .payloads = &.{} } }, .ext = null } });
+    const rebuilt = try fixture.descs.adaptPlan(.{ .desc = try store.intern(.{ .list = shifted_from }) }, .{ .desc = try store.intern(.{ .list = wide }) });
+    try std.testing.expectEqual(@as(u8, @backingInt(desc_format.AdaptKind.list)), fixture.descs.exports.items[rebuilt].bytes[plan_layout.of(.kind)]);
 }

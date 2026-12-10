@@ -8,7 +8,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 # dictionary parameters of that row through the call's `Try` backing, and
 # running it must produce `h(r) == "hi"`.
 
-h = |r| match r.t {
+h = |value| match value.t {
     Ok(x) => x
     _ => "none"
 }

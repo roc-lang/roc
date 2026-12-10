@@ -1,6 +1,6 @@
 //! A fast dev link: `roc build --opt=dev --specialize=no` of an executable
-//! for any 64-bit x86 or ARM target (ELF for Linux and the BSDs, Mach-O,
-//! COFF), linked by copying the
+//! for any 64-bit x86 or ARM target but OpenBSD (ELF for Linux, FreeBSD
+//! and NetBSD, Mach-O, COFF), linked by copying the
 //! pre-linked host (`host_prelink.zig`, `macho/HostPrelink.zig`,
 //! `coff/HostPrelink.zig`) and patching the program's unit images in after
 //! it (`patch_link.zig`, `macho/PatchLink.zig`, `coff/PatchLink.zig`)

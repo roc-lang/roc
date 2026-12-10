@@ -543,7 +543,7 @@ TODO
 
 ## Glue
 
-TODO
+Code in a platform host's language (such as Rust, Zig, or C) that declares the Roc types and functions the host and the Roc application exchange, using the exact memory layout the compiler chose for each target. Platform authors generate it with `roc glue`, which runs a glue spec (a Roc program using the compiler's built-in `glue` platform) on the platform module. See [Glue](docs/langref/platforms.md#glue) in the language reference; the implementation lives in `src/glue/`.
 
 ## WASM
 
