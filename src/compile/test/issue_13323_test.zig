@@ -1,13 +1,17 @@
 //! repro for https://github.com/roc-lang/roc/issues/13323
 //!
 //! A function that builds a list of many interpolated strings must not reach
-//! LLVM as one basic block whose length grows with the list. LLVM's
-//! SelectionDAG list schedulers are superlinear in block size, so such a
-//! block costs minutes of `roc build --opt=speed` time.
+//! LLVM's code generation as one basic block whose length grows with the list.
+//! LLVM's SelectionDAG list schedulers are superlinear in block size, so such a
+//! block costs minutes of `roc build --opt=speed` time. The block measured is
+//! the one code generation receives: after optimization has inlined the
+//! builtins into it, and after the block budget has cut long blocks.
 const std = @import("std");
 const builtin = @import("builtin");
+const eval = @import("eval");
 const lir = @import("lir");
 const llvm_codegen = @import("llvm_codegen");
+const llvm_compile = @import("llvm_compile");
 const harness = @import("lower_to_lir_harness.zig");
 
 const small_list = 200;
@@ -40,22 +44,45 @@ fn longestBlock(ir: []const u8) usize {
 
 var measured_block: usize = 0;
 
+/// Compiles the lowered program with LLVM at `--opt=speed` and measures the
+/// module code generation received.
 fn measure(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
-    var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
-        std.testing.allocator,
-        &lowered.lir_result.store,
-        builtin.target,
-    );
-    defer codegen.deinit();
-    codegen.layout_store = &lowered.lir_result.layouts;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var bitcode = generate: {
+        var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, builtin.target);
+        defer codegen.deinit();
+        codegen.layout_store = &lowered.lir_result.layouts;
+        break :generate codegen.generateEntrypointModule("issue_13323", &.{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.TestUnexpectedResult,
+        };
+    };
+    defer bitcode.deinit();
 
-    var ir: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer ir.deinit();
-    codegen.printEntrypointModule("issue_13323", &.{}, &ir.writer) catch |err| switch (err) {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "codegen.ll", .data = "" });
+    const ir_path = try tmp.dir.realPathFileAlloc(io, "codegen.ll", allocator);
+    defer allocator.free(ir_path);
+    const ir_path_z = try allocator.dupeSentinel(u8, ir_path, 0);
+    defer allocator.free(ir_path_z);
+
+    var compile_options = eval.InspectedRun.llvmCompileOptions(allocator, lowered.target_usize, .O3) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TestUnexpectedResult,
     };
-    measured_block = longestBlock(ir.written());
+    defer compile_options.deinit(allocator);
+    compile_options.options.codegen_ir_path = ir_path_z.ptr;
+    const object = llvm_compile.compileBitcodeModulesToObject(allocator, io, &.{bitcode.bitcode}, compile_options.options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TestUnexpectedResult,
+    };
+    allocator.free(object);
+
+    const ir = tmp.dir.readFileAlloc(io, "codegen.ll", allocator, .unlimited) catch return error.TestUnexpectedResult;
+    defer allocator.free(ir);
+    measured_block = longestBlock(ir);
 }
 
 /// The issue's program: `greet` builds a list of `elements` interpolated

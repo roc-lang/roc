@@ -12,6 +12,7 @@ const roc_target = @import("roc_target");
 pub const dev = @import("dev/mod.zig");
 const abiOf = dev.isa.abiOf;
 pub const wasm = @import("wasm/mod.zig");
+pub const llvm_block_budget = @import("llvm_block_budget.zig");
 
 comptime {
     if (@import("builtin").is_test) {}

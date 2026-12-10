@@ -6,6 +6,7 @@ const target = @import("target.zig");
 const reporting = @import("reporting");
 const builtins = @import("builtins");
 const base = @import("base");
+const backend = @import("backend");
 const builtin_registry = builtins.builtin_registry;
 const BuiltinFn = builtin_registry.BuiltinFn;
 
@@ -242,6 +243,8 @@ const ZigLLVMEmitOptions = extern struct {
     extra_bin_filename_count: c_uint = 0,
     codegen_threads: c_uint = 1,
     bin_files_written: ?*c_uint = null,
+    /// See `ZigLLVMEmitOptions` in zig_llvm.h and design.md "LLVM Block Budget".
+    max_block_instructions: c_uint,
 };
 
 // LLVM Code Generation Optimization Levels
@@ -1070,6 +1073,7 @@ pub fn compileBitcodeToObject(gpa: Allocator, std_io: std.Io, config: CompileCon
         .extra_bin_filename_count = @intCast(extra_bin_filenames.len),
         .codegen_threads = config.codegen_threads,
         .bin_files_written = &bin_files_written,
+        .max_block_instructions = backend.llvm_block_budget.fromEnvironment(),
     };
 
     // LLVM keeps this limit in process-wide options that code generation

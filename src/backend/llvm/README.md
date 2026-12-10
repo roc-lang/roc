@@ -113,7 +113,9 @@ const error_msg = bindings.compileBitcodeToObject(
     "generic",                  // CPU name (or null for default)
     null,                       // CPU features (or null)
     "output.o",                 // output object file path
+    .O3,                        // IR optimization level
     false,                      // is_debug (false = optimized)
+    backend.llvm_block_budget.max_instructions, // see design.md "LLVM Block Budget"
 );
 
 if (error_msg) |msg| {

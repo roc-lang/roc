@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const dev_diagnostics = @import("base").dev_diagnostics;
+const backend = @import("backend");
 const bindings = @import("vendor_llvm_compile_bindings");
 const llvm_embedded = @import("llvm_embedded");
 const builtins = @import("builtins");
@@ -226,6 +227,10 @@ pub const CompileOptions = struct {
     /// Lower LLVM memory intrinsics to explicit loops before codegen. Callers set
     /// this for targets that cannot use libcalls or native memory operations.
     lower_memory_intrinsics_to_loops: bool = false,
+    /// When set, the module as code generation received it (optimized, with
+    /// its long blocks cut by the block budget) is written to this file as
+    /// LLVM IR text.
+    codegen_ir_path: ?[*:0]const u8 = null,
     /// Receives LLVM's own text for the failures that produce some. Callers
     /// that render diagnostics pass one; callers that only propagate the error
     /// leave it null.
@@ -688,11 +693,12 @@ fn emitMergedBitcodeModulesToObject(
         .allow_machine_outliner = true,
         .asm_filename = null,
         .bin_filename = null,
-        .llvm_ir_filename = null,
+        .llvm_ir_filename = options.codegen_ir_path,
         .bitcode_filename = null,
         .coverage = default_coverage,
         .no_target_libcalls = options.no_target_libcalls,
         .lower_memory_intrinsics_to_loops = options.lower_memory_intrinsics_to_loops,
+        .max_block_instructions = backend.llvm_block_budget.fromEnvironment(),
     };
 
     // In-process objects are for the host, which keeps LLVM's own memory

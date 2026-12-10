@@ -99,6 +99,10 @@ struct ZigLLVMEmitOptions {
     unsigned extra_bin_filename_count;
     unsigned codegen_threads;
     unsigned *bin_files_written;
+    // The longest basic block code generation receives, in IR instructions.
+    // Longer blocks are cut into non-inlinable functions first (design.md,
+    // "LLVM Block Budget"). Must be at least 1.
+    unsigned max_block_instructions;
 };
 
 // synchronize with llvm/include/Object/Archive.h::Object::Archive::Kind

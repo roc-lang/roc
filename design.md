@@ -208,7 +208,8 @@ explicit input from the embedder, never inferred from timing or progress.
 ## Core Principles
 
 Compiler stages after parsing and error reporting must not use workarounds,
-fallbacks, heuristics, or best-effort reconstruction.
+fallbacks, heuristics, or best-effort reconstruction. The one approved
+exception is the LLVM backend's block budget (see "LLVM Block Budget").
 
 A method may have any name. The compiler reports problems with a method only
 for the reasons it reports problems with any other definition, such as a type
@@ -781,6 +782,7 @@ reads that distinction, or anything else, back out of the spelling:
 | `roc__i{digest}` | a stored constant's image, by its digest in hex (`lir.Program.poolImageSymbolName`; design "Constant Pool") | shared |
 | `roc__p{hash}` | a procedure, by its `ProcIdentity` | shared |
 | `roc__p{hash}.{k}` | the `k`th fragment function (from 1) of a procedure's wasm code ("Wasm Function Limits") | shared |
+| `{function}.b{k}` | the `k`th piece (from 1) of an LLVM function's over-budget blocks ("LLVM Block Budget"), named after the function it was cut from | as the function |
 
 An owner is whoever freezes a value, and its number keeps names unique by
 construction without a counter shared between producers. Owners below the
@@ -31607,6 +31609,62 @@ same call names. The packed function's argument pack is a fresh caller buffer,
 so it is `noalias`, `readonly`, and `nocapture`. The erased ABI's result,
 capture, and reuse pointers carry no `noalias`, since the result can be written
 into a reused allocation that the capture points into.
+
+## LLVM Block Budget
+
+LLVM's instruction schedulers, its instruction selection and its register
+allocation do work that grows faster than the length of the basic block they
+are given. Optimization can leave one block of tens of thousands of
+instructions: inlining a procedure's single-use callees and the builtins they
+call, and folding their small branches into selects, turns a function that
+builds a list of a thousand interpolated strings into one straight-line block,
+and scheduling that block alone takes minutes. Splitting the source does not
+help, because inlining puts the pieces back together. So the LLVM pipeline
+bounds the length of every block code generation receives.
+
+The bound is the block budget, `backend.llvm_block_budget.max_instructions`
+(2,000 IR instructions), passed to the pipeline as
+`ZigLLVMEmitOptions.max_block_instructions`. It is a tuned size threshold, the
+one exception the compiler makes to the rule against heuristics (see "Core
+Principles"), approved for the LLVM backend alone. It was chosen from
+measurements: the cost of scheduling a block grows about fourfold per doubling
+of its length, and below about this length cutting a block starts to cost code
+size, as values live across the cuts are passed between functions.
+
+After the optimization pipeline (and the late vectorization, memory intrinsic
+lowering and coverage passes that follow it), and before code generation,
+`splitOverBudgetBlocks` in `zig_llvm.cpp` cuts every block longer than the
+budget:
+
+- An instruction moves to a piece unless it observes its own frame or its
+  place in the block, or reads or produces a value no function can take as a
+  parameter: terminators, phis, allocas, exception-handling pads, `musttail`
+  calls, inline assembly, calls that return twice, frame and stack intrinsics,
+  variadic-argument intrinsics, and anything producing or reading a token stay
+  where they are (`movableToPiece`).
+- Each maximal run of movable instructions is cut into pieces of at most the
+  budget. Each cut but a run's last falls in the second half of the budget, at
+  the position where the fewest values defined before the cut are used after
+  it, the latest such position on a tie: each such value becomes an output of
+  one piece and an input of a later one.
+- Each piece becomes an internal, `noinline` function (LLVM's
+  `CodeExtractor`): values it reads from before it are parameters, and values
+  it defines that are used after it are written through pointers to slots in
+  the caller's frame. Nothing inlines after this point; `noinline` keeps it so.
+
+Every block code generation receives is then at most the budget, apart from
+the instructions that never move and one call (with its outputs' reloads) per
+piece. A block within the budget is untouched, so programs without long blocks
+compile exactly as they would without a budget. The cuts move code, not
+meaning: every backend still runs the same LIR, and a program's results do not
+depend on where the cuts fall. A piece that `CodeExtractor` refuses is a
+compiler invariant violation, checked in builds with LLVM assertions on.
+
+A function's pieces are named after it, `{function}.b{k}` for the `k`th piece
+(from 1) in block order (see "Object Symbol Names").
+
+The developer-diagnostic variable `ROC_LLVM_BLOCK_INSTRUCTIONS` lowers the
+budget to its value, so every program with longer blocks exercises splitting.
 
 ## Dev Backend Instruction Sets
 

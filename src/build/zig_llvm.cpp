@@ -70,12 +70,14 @@
 #include <llvm/Transforms/Scalar.h>
 #include <llvm/Transforms/Utils.h>
 #include <llvm/Transforms/Utils/AddDiscriminators.h>
+#include <llvm/Transforms/Utils/CodeExtractor.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/LowerMemIntrinsics.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
 #include <llvm/Transforms/Utils/SplitModule.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Support/xxhash.h>
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -328,6 +330,164 @@ static bool openEmitFile(const char *filename, std::unique_ptr<raw_fd_ostream> &
         return true;
     }
     return false;
+}
+
+// The block budget (design.md, "LLVM Block Budget"). LLVM's instruction
+// schedulers, instruction selection and register allocation do work that grows
+// faster than the length of the basic block they work on, so before code
+// generation every block longer than the budget is cut into pieces of at most
+// that many instructions, and each piece becomes a function of its own that
+// the block calls and nothing inlines.
+
+// Whether `inst` computes the same thing in a function of its own: it does not
+// observe its frame or its place in the block, and no value it reads or
+// produces is one a function cannot take as a parameter.
+static bool movableToPiece(const Instruction &inst) {
+    if (inst.isTerminator() || inst.isEHPad() || isa<PHINode>(inst) || isa<AllocaInst>(inst)) return false;
+    if (inst.getType()->isTokenTy()) return false;
+    for (const Use &operand : inst.operands()) {
+        if (operand->getType()->isTokenTy()) return false;
+    }
+    const auto *call = dyn_cast<CallInst>(&inst);
+    if (call == nullptr) return true;
+    if (call->isMustTailCall() || call->isInlineAsm() || call->hasFnAttr(Attribute::ReturnsTwice)) return false;
+    switch (call->getIntrinsicID()) {
+        case Intrinsic::stacksave:
+        case Intrinsic::stackrestore:
+        case Intrinsic::frameaddress:
+        case Intrinsic::returnaddress:
+        case Intrinsic::addressofreturnaddress:
+        case Intrinsic::sponentry:
+        case Intrinsic::localescape:
+        case Intrinsic::vastart:
+        case Intrinsic::vaend:
+        case Intrinsic::vacopy:
+        case Intrinsic::eh_typeid_for:
+        case Intrinsic::read_register:
+        case Intrinsic::write_register:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// Cuts `block` into pieces and appends each piece's block to `pieces`, in
+// block order. Every maximal run of movable instructions is cut into pieces of
+// at most `budget` instructions. Each cut but a run's last falls in the second
+// half of the budget, where the fewest values defined before the cut are used
+// after it, the latest such position on a tie, because each such value becomes
+// an output of one piece and an input of a later one.
+static void isolatePieces(BasicBlock &block, unsigned budget, std::vector<BasicBlock *> &pieces) {
+    std::vector<Instruction *> insts;
+    for (Instruction &inst : block) insts.push_back(&inst);
+    const unsigned count = static_cast<unsigned>(insts.size());
+
+    DenseMap<const Instruction *, unsigned> position;
+    position.reserve(count);
+    for (unsigned i = 0; i < count; i++) position[insts[i]] = i;
+
+    // `crossing[c]` counts the values defined before position `c` and used at
+    // or after it, a use outside the block or by a phi counting as after.
+    std::vector<int> delta(count + 2, 0);
+    for (unsigned i = 0; i < count; i++) {
+        unsigned last_use = i;
+        for (const User *user : insts[i]->users()) {
+            const auto *use = cast<Instruction>(user);
+            const auto found = position.find(use);
+            if (found == position.end() || isa<PHINode>(use)) {
+                last_use = count;
+                break;
+            }
+            if (found->second > last_use) last_use = found->second;
+        }
+        if (last_use > i) {
+            delta[i + 1] += 1;
+            delta[last_use + 1] -= 1;
+        }
+    }
+    std::vector<unsigned> crossing(count + 1);
+    int live = 0;
+    for (unsigned c = 0; c <= count; c++) {
+        live += delta[c];
+        crossing[c] = static_cast<unsigned>(live);
+    }
+
+    std::vector<bool> movable(count);
+    for (unsigned i = 0; i < count; i++) movable[i] = movableToPiece(*insts[i]);
+
+    struct Range {
+        unsigned begin;
+        unsigned end;
+    };
+    std::vector<Range> ranges;
+    unsigned next = 0;
+    while (next < count) {
+        if (!movable[next]) {
+            next++;
+            continue;
+        }
+        unsigned end = next;
+        while (end < count && movable[end]) end++;
+        unsigned start = next;
+        while (end - start > budget) {
+            const unsigned earliest = start + (budget + 1) / 2;
+            unsigned cut = start + budget;
+            for (unsigned c = cut; c-- > earliest;) {
+                if (crossing[c] < crossing[cut]) cut = c;
+            }
+            ranges.push_back({start, cut});
+            start = cut;
+        }
+        ranges.push_back({start, end});
+        next = end;
+    }
+
+    // Splitting from the last piece back moves each instruction at most twice.
+    // A piece's end is never the block's end: the terminator is not movable.
+    const size_t first_piece = pieces.size();
+    for (auto range = ranges.rbegin(); range != ranges.rend(); ++range) {
+        Instruction *after = insts[range->end];
+        if (&after->getParent()->front() != after) {
+            after->getParent()->splitBasicBlock(after);
+        }
+        Instruction *begin = insts[range->begin];
+        pieces.push_back(begin->getParent()->splitBasicBlock(begin));
+    }
+    std::reverse(pieces.begin() + first_piece, pieces.end());
+}
+
+static void splitOverBudgetBlocks(Module &module, unsigned budget) {
+    std::vector<Function *> functions;
+    for (Function &function : module) {
+        if (!function.isDeclaration()) functions.push_back(&function);
+    }
+    for (Function *function : functions) {
+        std::vector<BasicBlock *> long_blocks;
+        for (BasicBlock &block : *function) {
+            if (block.size() > budget) long_blocks.push_back(&block);
+        }
+        if (long_blocks.empty()) continue;
+
+        std::vector<BasicBlock *> pieces;
+        for (BasicBlock *block : long_blocks) isolatePieces(*block, budget, pieces);
+
+        CodeExtractorAnalysisCache cache(*function);
+        unsigned piece_number = 0;
+        for (BasicBlock *piece : pieces) {
+            piece_number++;
+            CodeExtractor extractor(ArrayRef<BasicBlock *>(piece), /*DT=*/nullptr, /*AggregateArgs=*/false,
+                /*BFI=*/nullptr, /*BPI=*/nullptr, /*AC=*/nullptr, /*AllowVarArgs=*/false, /*AllowAlloca=*/false,
+                /*AllocationBlock=*/nullptr, "b" + std::to_string(piece_number));
+            if (assertions_on && !extractor.isEligible()) {
+                report_fatal_error("LLVM block budget invariant violated: a piece of " + function->getName() +
+                    " cannot be extracted");
+            }
+            Function *extracted = extractor.extractCodeRegion(cache);
+            if (extracted == nullptr) llvm_unreachable("LLVM block budget: piece extraction failed");
+            extracted->removeFnAttr(Attribute::AlwaysInline);
+            extracted->addFnAttr(Attribute::NoInline);
+        }
+    }
 }
 
 // Code generation of a large module splits across threads: the optimized
@@ -698,6 +858,19 @@ static bool emitWithBinStream(LLVMTargetMachineRef targ_machine_ref, LLVMModuleR
             sancov_pm.addPass(VerifierPass());
         }
         sancov_pm.run(llvm_module, module_am);
+    }
+
+    if ((dest_bin && !options->lto) || dest_asm) {
+        splitOverBudgetBlocks(llvm_module, options->max_block_instructions);
+        if (assertions_on) {
+            std::string verify_error;
+            raw_string_ostream verify_stream(verify_error);
+            if (verifyModule(llvm_module, &verify_stream)) {
+                verify_stream.flush();
+                *error_message = strdup(verify_error.c_str());
+                return true;
+            }
+        }
     }
 
     // Code generation phase

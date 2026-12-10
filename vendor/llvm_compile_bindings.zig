@@ -207,6 +207,8 @@ pub const TargetMachine = opaque {
         extra_bin_filename_count: c_uint = 0,
         codegen_threads: c_uint = 1,
         bin_files_written: ?*c_uint = null,
+        /// See `ZigLLVMEmitOptions` in zig_llvm.h and design.md "LLVM Block Budget".
+        max_block_instructions: c_uint,
 
         pub const LtoPhase = enum(c_int) {
             None,
@@ -354,6 +356,7 @@ pub fn compileBitcodeToObject(
     output_path: [*:0]const u8,
     ir_opt_level: IrOptimizationLevel,
     is_debug: bool,
+    max_block_instructions: c_uint,
 ) ?[*:0]const u8 {
     // Initialize all targets
     initializeAllTargets();
@@ -439,6 +442,7 @@ pub fn compileBitcodeToObject(
         .coverage = default_coverage,
         .no_target_libcalls = false,
         .lower_memory_intrinsics_to_loops = false,
+        .max_block_instructions = max_block_instructions,
     };
 
     // Emit object file with the target's own memory intrinsic expansion
