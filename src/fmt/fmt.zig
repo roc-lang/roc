@@ -889,12 +889,10 @@ const Formatter = struct {
                         try fmt.pushIndent();
                         try fmt.push('=');
                     } else {
-                        try fmt.pushAll(" = ");
+                        try fmt.pushAll(" =");
                     }
                     const body_region = fmt.nodeRegion(@backingInt(d.body));
-                    if (multiline and try fmt.flushContinuationComments(body_region.start)) {
-                        try fmt.pushIndent();
-                    }
+                    try fmt.continuationOrSpace(multiline, body_region.start);
                     f.phase = 2;
                     return call(exprFrame(d.body, .{}));
                 },
@@ -11030,6 +11028,11 @@ test "a declaration whose `=` starts the next line keeps the space after `=`" {
     try expectFormatsPreservingAst(
         "f = || {\n\ta\n\t\t= 1\n\tvar $b\n\t\t= 1\n\t(a, $b)\n}\n",
         "f = || {\n\ta\n\t\t= 1\n\tvar $b\n\t\t= 1\n\t(a, $b)\n}\n",
+        .{},
+    );
+    try expectFormatsPreservingAst(
+        "f = || {\n\ta # c1\n\t\t= # c2\n\t\t\t1\n\ta\n}\n",
+        "f = || {\n\ta # c1\n\t\t= # c2\n\t\t\t1\n\ta\n}\n",
         .{},
     );
 }
