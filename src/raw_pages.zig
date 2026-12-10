@@ -220,6 +220,10 @@ comptime {
     );
 }
 
+// Besides `%rax`, an x86-64 `syscall` changes `%rcx` and `%r11`, and on
+// FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
+// `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
+// always clobbers. An argument register the kernel changes is also an output.
 fn bsdSyscall2(number: usize, arg1: usize, arg2: usize) usize {
     return asm volatile (
         \\syscall
@@ -230,7 +234,7 @@ fn bsdSyscall2(number: usize, arg1: usize, arg2: usize) usize {
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
 }
 
 fn bsdSyscall6(
@@ -242,12 +246,20 @@ fn bsdSyscall6(
     arg5: usize,
     arg6: usize,
 ) usize {
-    return asm volatile (
+    var rdx: usize = undefined;
+    var r8: usize = undefined;
+    var r9: usize = undefined;
+    var r10: usize = undefined;
+    const ret = asm volatile (
         \\syscall
         \\jnc 1f
         \\negq %%rax
         \\1:
         : [ret] "={rax}" (-> usize),
+          [rdx] "={rdx}" (rdx),
+          [r8] "={r8}" (r8),
+          [r9] "={r9}" (r9),
+          [r10] "={r10}" (r10),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
@@ -256,4 +268,5 @@ fn bsdSyscall6(
           [arg5] "{r8}" (arg5),
           [arg6] "{r9}" (arg6),
         : .{ .rcx = true, .r11 = true, .memory = true });
+    return ret;
 }

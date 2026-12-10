@@ -4477,7 +4477,12 @@ An app's runtime-entrypoint inventory is exactly the value definitions selected
 by its header `provides` list. The module-wide exposed-item table is broader: it
 also contains associated methods exported for imported method lookup. Checked
 root construction consumes the explicit header export-definition span and must
-not treat that broader public-API table as an entrypoint list.
+not treat that broader public-API table as an entrypoint list. A provided
+procedure whose scheme has codec requirements that require instantiation has no
+template-root evidence, so it is a root only when a successful platform
+requirement on it supplies the instantiated root edge. Otherwise nothing
+instantiates it (an unused provided `Json.parse` wrapper, or a `main!` whose
+requirement failed checking), and it is not a root.
 
 A platform header's hosted section is the complete list of functions the host
 supplies, and it is what gives each one its linker symbol and its host dispatch
@@ -29302,10 +29307,22 @@ reaching that continuation restores it. No source symbol, tag name, function
 name, source pattern, range proof, or backend behavior participates in this
 decision.
 
+A restitutable position whose argument carries no refcounted state at the
+call needs no receipt. A dynamic parameter's representation is decided by its
+caller, so the callee's rows name it whenever some instantiation could pass a
+refcounted value, but where the argument carries none there is no unit to hand
+back: the callee's restituting and releasing returns of that parameter both do
+nothing, and the caller has nothing to restore. Such a position is excluded
+from every caller-side requirement below, and the debug certifier records it
+as a unitless receipt whose restoration does nothing. Thus
+`List.set(bits, i, Bool.True) ?? bits` through the generic `List.set` worker
+admits the outcome convention exactly as a refcounted item does, while a
+refcounted item argument still needs its own receipt.
+
 The initial caller domain also requires every potentially restitutable
-argument position to name a distinct representation-transparent ownership
-place. Passing the same local twice, or passing it together with a same-value
-alias, rejects the outcome variant and uses the unconditional base convention;
+argument position that needs a receipt to name a distinct
+representation-transparent ownership place. Passing the same local twice, or
+passing it together with a same-value alias, rejects the outcome variant and uses the unconditional base convention;
 the must-owned set cannot yet represent two independently returned units at
 one place. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
@@ -29346,8 +29363,8 @@ about conditional ownership.
 
 An outcome span is one atomic calling convention for a call. If any argument
 requires that convention, every owned parameter position named by any row in
-the span must transfer an exact distinct ownership place and register its
-receipt at the same result-refinement switch. This includes a returned unit
+the span and needing a receipt must transfer an exact distinct ownership place
+and register its receipt at the same result-refinement switch. This includes a returned unit
 whose only caller action is path-local release: omitting that receipt would
 make the callee return ownership that the caller state cannot represent. ARC
 admits the span only after checking all named positions without mutating the
@@ -29366,8 +29383,8 @@ the alias is an argument of a checked direct call reached with only
 same-container aliases, non-RC field reads, and statements that do not mention
 the local in between, and that call's outcome switch restores the local's unit
 on every arm where the local is read again, and when the call's outcome rows
-name no restitutable position other than the alias's. The alias bind registers
-the local as the resource the refinement restores for that position, exactly
+name no restitutable position needing a receipt other than the alias's. The
+alias bind registers the local as the resource the refinement restores for that position, exactly
 as an ownership-complete field read registers its root, so the call's outcome
 admission sees the root receipt and selects the outcome convention. Admission
 is atomic over every restitutable position, and a moved unit cannot be taken
