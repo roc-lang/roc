@@ -1339,6 +1339,10 @@ pub const RootRequestTable = struct {
             provided_exports,
             top_level_values,
             top_level_procedure_bindings,
+            callable_eval_templates,
+            entry_wrappers,
+            template_root_evidence,
+            platform_solutions,
             platform_app_relation,
             platform_required_declarations,
             validation,
@@ -2489,6 +2493,10 @@ fn appendPublishedEntrypointRoots(
     provided_exports: *const ProvidedExportTable,
     top_level_values: *const TopLevelValueTable,
     top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
     platform_app_relation: ?PlatformAppRelationKey,
     platform_required_declarations: *const PlatformRequiredDeclarationTable,
     validation: can.Can.Validation,
@@ -2531,6 +2539,10 @@ fn appendPublishedEntrypointRoots(
                 checked_types,
                 top_level_values,
                 top_level_procedure_bindings,
+                callable_eval_templates,
+                entry_wrappers,
+                template_root_evidence,
+                platform_solutions,
             );
         },
         .type_module,
@@ -2550,6 +2562,10 @@ fn appendExposedAppProcedureRoots(
     checked_types: *const CheckedTypePublication,
     top_level_values: *const TopLevelValueTable,
     top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
 ) Allocator.Error!void {
     const module_env = module.moduleEnvConst();
     // `exports` is canonicalization's exact app-header `provides` inventory.
@@ -2567,6 +2583,15 @@ fn appendExposedAppProcedureRoots(
             .procedure_binding => |binding| binding,
             .const_ref => continue,
         };
+        if (!appProcedureRootIsInstantiated(
+            def_idx,
+            procedure_binding,
+            top_level_procedure_bindings,
+            callable_eval_templates,
+            entry_wrappers,
+            template_root_evidence,
+            platform_solutions,
+        )) continue;
         try appendRoot(requests, allocator, .{
             .module_idx = module.moduleIndex(),
             .kind = .runtime_entrypoint,
@@ -2578,6 +2603,29 @@ fn appendExposedAppProcedureRoots(
             .procedure_binding = procedure_binding,
         });
     }
+}
+
+/// Whether an app-provided procedure has an instantiation to root. A scheme
+/// whose codec requirements require instantiation has no template-root
+/// evidence; only a successful platform requirement on the definition supplies
+/// its instantiated root edge. Without one, nothing can instantiate the
+/// procedure, so it is not a root (design.md, the app runtime-entrypoint inventory).
+fn appProcedureRootIsInstantiated(
+    def_idx: CIR.Def.Idx,
+    procedure_binding: TopLevelProcedureBindingRef,
+    top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+    template_root_evidence: []const ?artifact_serialize.Span,
+    platform_solutions: []const ModuleEnv.PlatformRequirementSolution,
+) bool {
+    for (platform_solutions) |solution| {
+        if (solution.def == def_idx and solution.is_function and solution.outcome == .success) return true;
+    }
+    const template_ref = procedureTemplateForTopLevelBinding(top_level_procedure_bindings, procedure_binding) orelse
+        aliasBindingWrapperTemplate(procedure_binding, top_level_procedure_bindings, callable_eval_templates, entry_wrappers) orelse
+        return true;
+    return template_root_evidence[@backingInt(template_ref.template)] != null;
 }
 
 fn procedureTemplateForRootSource(
@@ -2667,6 +2715,16 @@ fn aliasRootWrapperTemplate(
     entry_wrappers: *const EntryWrapperTable,
 ) ?canonical.ProcedureTemplateRef {
     const binding_ref = request.procedure_binding orelse return null;
+    return aliasBindingWrapperTemplate(binding_ref, top_level_procedure_bindings, callable_eval_templates, entry_wrappers);
+}
+
+/// The entry wrapper template of a procedure binding that is an exact alias.
+fn aliasBindingWrapperTemplate(
+    binding_ref: TopLevelProcedureBindingRef,
+    top_level_procedure_bindings: *const TopLevelProcedureBindingTable,
+    callable_eval_templates: *const CallableEvalTemplateTable,
+    entry_wrappers: *const EntryWrapperTable,
+) ?canonical.ProcedureTemplateRef {
     return switch (top_level_procedure_bindings.get(binding_ref).body) {
         .callable_eval_template => |template_id| blk: {
             const template = callable_eval_templates.templates.items()[@backingInt(template_id)];

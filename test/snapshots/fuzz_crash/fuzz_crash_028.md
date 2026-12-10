@@ -228,6 +228,7 @@ UNDECLARED TYPE - fuzz_crash_028.md:95:21:95:27
 VAR NAME MISSING `$` - fuzz_crash_028.md:98:6:98:12
 NAME NOT IN SCOPE - fuzz_crash_028.md:99:9:99:13
 NAME NOT IN SCOPE - fuzz_crash_028.md:107:1:107:3
+DUPLICATE DEFINITION - fuzz_crash_028.md:114:1:114:2
 NAME NOT IN SCOPE - fuzz_crash_028.md:116:1:116:3
 NAME NOT IN SCOPE - fuzz_crash_028.md:119:11:119:15
 NAME NOT IN SCOPE - fuzz_crash_028.md:120:22:120:24
@@ -1726,6 +1727,27 @@ DECLARATION HAS NO VALUE - fuzz_crash_028.md:144:1:144:13
 			(line-break)
 			(source-region (file "fuzz_crash_028.md") (start 107 1) (end 107 3) (annotation error) (line-text "nc("))))
 	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 114 1) (end 114 2))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "t")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "fuzz_crash_028.md") (start 114 1) (end 114 2) (annotation error) (line-text "t = ["))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "t")
+			(reflow " was already defined in ")
+			(source-location
+				(file "fuzz_crash_028.md")
+				(line 144)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "fuzz_crash_028.md") (start 144 1) (end 144 13) (annotation dim) (line-text "t : V((a,c))"))))
+	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
 		(region (start 116 1) (end 116 3))
@@ -3023,7 +3045,7 @@ EndOfFile,
 							(p-assign (ident "#interp_0"))
 							(e-lookup-local
 								(p-assign (ident "world"))))
-						(e-interpolation (constraint-fn-var 1075) (dispatcher-var 282)
+						(e-interpolation (constraint-fn-var 1076) (dispatcher-var 282)
 							(first
 								(e-literal (string "H, ")))
 							(parts
@@ -3091,18 +3113,18 @@ EndOfFile,
 										(e-if
 											(if-branches
 												(if-branch
-													(e-dispatch-call (method "is_lt") (constraint-fn-var 1146)
+													(e-dispatch-call (method "is_lt") (constraint-fn-var 1147)
 														(receiver
-															(e-dispatch-call (method "plus") (constraint-fn-var 1144)
+															(e-dispatch-call (method "plus") (constraint-fn-var 1145)
 																(receiver
 																	(e-num (value "13")))
 																(args
 																	(e-num (value "2")))))
 														(args
 															(e-num (value "5"))))
-													(e-dispatch-call (method "is_gte") (constraint-fn-var 1149)
+													(e-dispatch-call (method "is_gte") (constraint-fn-var 1150)
 														(receiver
-															(e-dispatch-call (method "minus") (constraint-fn-var 1147)
+															(e-dispatch-call (method "minus") (constraint-fn-var 1148)
 																(receiver
 																	(e-num (value "10")))
 																(args
@@ -3117,11 +3139,11 @@ EndOfFile,
 											(builtin)
 											(e-tag (name "True")))))
 								(if-else
-									(e-dispatch-call (method "is_lte") (constraint-fn-var 1159)
+									(e-dispatch-call (method "is_lte") (constraint-fn-var 1160)
 										(receiver
 											(e-num (value "12")))
 										(args
-											(e-dispatch-call (method "div_by") (constraint-fn-var 1157)
+											(e-dispatch-call (method "div_by") (constraint-fn-var 1158)
 												(receiver
 													(e-num (value "3")))
 												(args
