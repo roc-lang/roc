@@ -332,25 +332,80 @@ pub const PolymorphicValueAnnotation = struct {
     writes_named_variable: bool,
 };
 
-/// A top-level value definition performs effects while initializing.
+/// The operation that makes checked code effectful, which effect
+/// diagnostics name and highlight. When code holds several, it is the one
+/// that starts first in the source (`earlier`).
+pub const EffectCause = struct {
+    kind: Kind,
+    region: base.Region,
+
+    pub const Kind = enum(u8) {
+        /// A call of an effectful function, including a method call and an
+        /// operator or literal whose method is effectful.
+        effectful_call,
+        /// A `for!` loop, which pulls each item with an effectful `next!`.
+        stream_for_loop,
+    };
+
+    /// Of two causes, the one that starts first in the source; a cause
+    /// nested in another at the same start (a call that is the receiver of
+    /// an outer call) ends first and is the one evaluated first.
+    pub fn earlier(a: ?EffectCause, b: ?EffectCause) ?EffectCause {
+        const x = a orelse return b;
+        const y = b orelse return a;
+        if (y.region.start.offset != x.region.start.offset) {
+            return if (y.region.start.offset < x.region.start.offset) y else x;
+        }
+        return if (y.region.end.offset < x.region.end.offset) y else x;
+    }
+};
+
+/// A top-level value definition calls an effectful function or runs a `for!`
+/// loop while initializing.
 pub const EffectfulTopLevel = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An explicitly selected interactive expression performs an effect even
-/// though its value must be produced during compile-time finalization.
+/// An explicitly selected interactive expression is effectful even though
+/// its value must be produced during compile-time finalization.
 pub const EffectfulComptimeExpression = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
-/// An expect expression performs effects while evaluating its condition.
+/// An expect expression is effectful while evaluating its condition.
 pub const EffectfulExpect = struct {
     region: base.Region,
+    cause: EffectCause,
 };
 
 /// Warning for an effectful function binding whose name does not end in `!`.
 pub const EffectfulFunctionName = struct {
     region: base.Region,
+    cause: FunctionEffectCause,
+};
+
+/// Why a function binding is effectful.
+pub const FunctionEffectCause = union(enum) {
+    /// Its body performs this effectful operation.
+    body: EffectCause,
+    /// It is a hosted function, which the host provides.
+    hosted,
+};
+
+/// Diagnostic-only provenance for a type mismatch whose actual value is a
+/// function written in place (a lambda) with an effectful body, so the
+/// report can show what makes it effectful when a pure function was
+/// expected.
+pub const EffectfulBody = struct {
+    cause: EffectCause,
+    /// Set when the expected type is this function's own annotation: the
+    /// region of the annotation's type.
+    annotation_region: ?base.Region,
+    /// Whether the annotated binding's name lacks the trailing `!` an
+    /// effectful function's name needs.
+    name_lacks_bang: bool,
 };
 
 // comptime errors //
@@ -581,6 +636,7 @@ pub const UnsetOfDefaultedField = struct {
 pub const EffectfulDefaultValue = struct {
     region: base.Region,
     field_name: Ident.Idx,
+    cause: EffectCause,
 };
 
 /// A `??` default whose check constrained one of the declaration's type
@@ -801,6 +857,8 @@ pub const TypeMismatch = struct {
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
     tag_tail_closing: ?TagTailClosing = null,
+    /// Set when the actual value is a lambda whose body is effectful.
+    effectful_body: ?EffectfulBody = null,
 };
 
 /// A `match` that closed an inferred tag row to the tags its branches name.

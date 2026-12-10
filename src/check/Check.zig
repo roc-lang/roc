@@ -39,6 +39,7 @@ const PatternRefutability = can.PatternRefutability;
 const Allocator = std.mem.Allocator;
 const Ident = base.Ident;
 const Region = base.Region;
+const EffectCause = problem.EffectCause;
 const DeferredConstraintCheck = unifier.DeferredConstraintCheck;
 const StaticDispatchConstraint = types_mod.StaticDispatchConstraint;
 const LiteralDispatchPlan = can.NodeStore.LiteralDispatchPlan;
@@ -82,12 +83,16 @@ const ExpectEffectSlot = struct {
     region: Region,
     /// The condition the effect makes erroneous.
     body: CIR.Expr.Idx,
-    effectful: bool = false,
+    /// What makes the condition effectful, if anything does.
+    cause: ?EffectCause = null,
 };
 
 const ExpectDispatchWatcher = struct {
     slot: ExpectEffectSlotId,
     fn_var: Var,
+    /// The dispatching operation, which is the effect's cause when its
+    /// selected method turns out effectful.
+    region: Region,
 };
 
 /// Transient checker input carrying the platform root's requirement surface:
@@ -1795,15 +1800,24 @@ useless_match_parts: std.AutoHashMapUnmanaged(UselessMatchPart, void) = .empty,
 /// rows they reach are settled; a walk when the lambda finishes would miss
 /// row parts that later relations split off.
 matching_lambda_params: std.ArrayListUnmanaged(CIR.Pattern.Span) = .empty,
-/// Lambdas whose bodies actually perform effects. This records direct checker
-/// output so binding-name diagnostics do not infer effectfulness from
-/// annotations that only make a pure body have an effectful function type.
-effectful_lambda_bodies: collections.DenseMap(CIR.Expr.Idx, void),
+/// Lambdas whose bodies are effectful, each with its body's effect cause.
+/// This records direct checker output so binding-name diagnostics do not
+/// infer effectfulness from annotations that only make a pure body have an
+/// effectful function type.
+effectful_lambda_bodies: collections.DenseMap(CIR.Expr.Idx, EffectCause),
+/// Lambdas whose bodies' effects depended on callees still unresolved when
+/// the lambda finished checking: each lambda's range of
+/// `lambda_effect_dependencies`. The body is effectful once one of them is,
+/// and that dependency's call is the cause.
+pending_lambda_effects: collections.DenseMap(CIR.Expr.Idx, LambdaEffectDependencies),
+lambda_effect_dependencies: std.ArrayListUnmanaged(LambdaEffectDependency) = .empty,
 /// Directed function-effect dependencies accumulated for the lambda body
 /// currently being checked. Each active lambda owns the suffix beginning at
 /// its matching frame start; nested lambda dependencies are copied into the
 /// nested function type and removed before returning to the parent body.
 pending_function_effect_dependencies: std.ArrayListUnmanaged(Var) = .empty,
+/// The call each entry of `pending_function_effect_dependencies` comes from.
+pending_function_effect_dependency_calls: std.ArrayListUnmanaged(Region) = .empty,
 function_effect_dependency_frame_starts: std.ArrayListUnmanaged(usize) = .empty,
 /// Active function frames below this offset belong to a forcing definition.
 function_effect_dependency_scope_start: usize = 0,
@@ -2316,7 +2330,10 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .useless_match_parts = .keyed,
     .matching_lambda_params = .settled,
     .effectful_lambda_bodies = .keyed,
+    .pending_lambda_effects = .keyed,
+    .lambda_effect_dependencies = .settled,
     .pending_function_effect_dependencies = .frame_partitioned,
+    .pending_function_effect_dependency_calls = .frame_partitioned,
     .function_effect_dependency_frame_starts = .frame_stack,
     .function_effect_dependency_scope_start = .lexical,
     .function_effect_resolution = .scratch,
@@ -4479,7 +4496,7 @@ const HoistFrameGuard = struct {
     expr: CIR.Expr.Idx,
     active: bool = true,
 
-    fn finish(self: *HoistFrameGuard, does_fx: bool) Allocator.Error!void {
+    fn finish(self: *HoistFrameGuard, does_fx: Fx) Allocator.Error!void {
         try self.checker.finishHoistFrame(self.expr, does_fx);
         self.active = false;
     }
@@ -5120,7 +5137,8 @@ fn initAssumePrepared(
         .literal_defaulting_joined_receivers = collections.DenseMap(Var, void).init(gpa),
         .alt_pattern_baseline = std.AutoHashMap(u32, MatchAltBaselineEntry).init(gpa),
         .alt_pattern_current = std.AutoHashMap(u32, CIR.Pattern.Idx).init(gpa),
-        .effectful_lambda_bodies = collections.DenseMap(CIR.Expr.Idx, void).init(gpa),
+        .effectful_lambda_bodies = collections.DenseMap(CIR.Expr.Idx, EffectCause).init(gpa),
+        .pending_lambda_effects = collections.DenseMap(CIR.Expr.Idx, LambdaEffectDependencies).init(gpa),
         .function_effect_resolution = effect_solver.Solver.init(gpa),
         .where_method_use_record_by_fn_var = rehydrated_where_method_uses,
     };
@@ -6943,7 +6961,7 @@ fn abortHoistFrame(self: *Self, expr: CIR.Expr.Idx) void {
     self.last_hoist_result = null;
 }
 
-fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: bool) Allocator.Error!void {
+fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: Fx) Allocator.Error!void {
     if (self.hoist_frames.items.len == 0) {
         base.invariant("check invariant violated: finishing the hoist frame of expression {d} but no hoist frame is open", .{@backingInt(expr)});
     }
@@ -6952,7 +6970,7 @@ fn finishHoistFrame(self: *Self, expr: CIR.Expr.Idx, does_fx: bool) Allocator.Er
     if (frame.expr != expr) {
         base.invariant("check invariant violated: finishing the hoist frame of expression {d} but the innermost hoist frame belongs to expression {d}", .{ @backingInt(expr), @backingInt(frame.expr) });
     }
-    if (does_fx) frame.has_observable_effect = true;
+    if (does_fx.isEffectful()) frame.has_observable_effect = true;
 
     const semantically_eligible = frame.eligible();
     // Allocate before committing selected roots, preserving finish's atomicity
@@ -21461,10 +21479,11 @@ fn reportPolymorphicExecutableRootResults(self: *Self) std.mem.Allocator.Error!v
 
 fn rejectEffectfulCompileTimeExecutableRoots(self: *Self) Allocator.Error!void {
     for (self.compile_time_executable_roots.items) |root| {
-        if (!try self.lambdaBodyIsEffectful(root.lambda)) continue;
+        const cause = try self.lambdaBodyEffectCause(root.lambda) orelse continue;
 
         _ = try self.problems.appendProblem(.{ .effectful_comptime_expression = .{
             .region = self.cir.store.getExprRegion(root.body),
+            .cause = cause,
         } });
         try self.markErroneousValueExpr(root.body);
     }
@@ -21496,7 +21515,7 @@ fn reportPolymorphicValueProblem(
 
 fn recordCurrentExpectDispatchWatcher(self: *Self, fn_var: Var) Allocator.Error!void {
     const slot = self.current_expect_effect_slot orelse return;
-    try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = fn_var });
+    try self.expect_dispatch_effect_watchers.append(self.gpa, .{ .slot = slot, .fn_var = fn_var, .region = self.getRegionAt(fn_var) });
 }
 
 /// Record a committed successful dispatch edge. Expect watchers are resolved
@@ -21530,15 +21549,17 @@ fn finalizeExpectEffectSlots(self: *Self) Allocator.Error!void {
             const fn_root = self.types.resolveVar(watcher.fn_var).var_;
             if (!successful_roots.contains(fn_root)) continue;
             if (try self.functionEffectStateHelp(fn_root) == .effectful) {
-                self.expect_effect_slots.items[@backingInt(watcher.slot)].effectful = true;
+                const slot = &self.expect_effect_slots.items[@backingInt(watcher.slot)];
+                slot.cause = EffectCause.earlier(slot.cause, .{ .kind = .effectful_call, .region = watcher.region });
             }
         }
     }
 
     for (self.expect_effect_slots.items) |slot| {
-        if (!slot.effectful) continue;
+        const cause = slot.cause orelse continue;
         _ = try self.problems.appendProblem(.{ .effectful_expect = .{
             .region = slot.region,
+            .cause = cause,
         } });
         // The diagnostic owns the failure, so the condition becomes the
         // checked runtime error every checker-owned problem leaves behind.
@@ -21606,16 +21627,17 @@ fn functionEffectStateHelp(self: *Self, var_: Var) Allocator.Error!FunctionEffec
 
 /// Calls retain unresolved effect formulas until their dispatch and arguments
 /// settle. Creating a callback value contributes no effect to its caller.
-fn recordCallEffect(self: *Self, function_var: Var) Allocator.Error!bool {
+/// `call_region` is the call's own region, the effect's cause.
+fn recordCallEffect(self: *Self, function_var: Var, call_region: Region) Allocator.Error!Fx {
     switch (try self.functionEffectState(function_var)) {
-        .pure => return false,
+        .pure => return .none,
         .effectful => {
             self.markCurrentHoistObservableEffect();
-            return true;
+            return .effectfulCall(call_region);
         },
         .unresolved => {
-            try self.recordCurrentFunctionEffectDependency(function_var);
-            return false;
+            try self.recordCurrentFunctionEffectDependency(function_var, call_region);
+            return .none;
         },
     }
 }
@@ -21624,17 +21646,19 @@ fn recordCallEffect(self: *Self, function_var: Var) Allocator.Error!bool {
 /// on the copy's effect dependencies, not on the copy: nothing else holds
 /// the copy, so its own effect-polymorphic kind is never made effectful,
 /// and calling it is effectful exactly when a dependency is.
-fn recordFreshCalleeEffectDependencies(self: *Self, function_var: Var) Allocator.Error!void {
+fn recordFreshCalleeEffectDependencies(self: *Self, function_var: Var, call_region: Region) Allocator.Error!void {
     switch (self.types.resolveVar(function_var).desc.content) {
         .structure => |flat| switch (flat) {
-            .fn_unbound => |func| for (self.types.sliceVars(func.effect_deps)) |dep| try self.recordCurrentFunctionEffectDependency(dep),
-            .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => try self.recordCurrentFunctionEffectDependency(function_var),
+            .fn_unbound => |func| for (self.types.sliceVars(func.effect_deps)) |dep| try self.recordCurrentFunctionEffectDependency(dep, call_region),
+            .fn_pure, .fn_effectful, .record, .tuple, .nominal_type, .empty_record, .tag_union, .empty_tag_union => try self.recordCurrentFunctionEffectDependency(function_var, call_region),
         },
-        .flex, .rigid, .alias, .field_presence, .err => try self.recordCurrentFunctionEffectDependency(function_var),
+        .flex, .rigid, .alias, .field_presence, .err => try self.recordCurrentFunctionEffectDependency(function_var, call_region),
     }
 }
 
-fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var) Allocator.Error!void {
+/// `call_region` is the region of the call the dependency comes from, the
+/// body's effect cause if the dependency turns out effectful.
+fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var, call_region: Region) Allocator.Error!void {
     if (self.function_effect_dependency_frame_starts.items.len == self.function_effect_dependency_scope_start) return;
     // The unifier rewrites a dependency in place when a pure function type
     // demands it, which needs the dependency to already have a function shape.
@@ -21643,6 +21667,7 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var) Allocat
     // Each call contributes one edge. Repeated calls may share a target; keeping
     // those edges is linear in source calls and needs no mutable-root index.
     try self.pending_function_effect_dependencies.append(self.gpa, root);
+    try self.pending_function_effect_dependency_calls.append(self.gpa, call_region);
 }
 
 /// A dispatch can be evaluated as one module-level constant only when checking
@@ -21753,24 +21778,51 @@ fn localProcedureTargetPattern(self: *Self, env: *const ModuleEnv, binding: Modu
     return null;
 }
 
-fn exprHasEffectfulFunctionBody(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!bool {
+/// Why the function `expr_idx` defines is effectful, or null when it is not
+/// a function or its body is pure.
+fn exprFunctionEffectCause(self: *Self, expr_idx: CIR.Expr.Idx) Allocator.Error!?problem.FunctionEffectCause {
     const expr_kind = self.cir.store.exprKind(expr_idx);
-    const expr = self.cir.store.exprAs(expr_idx, .e_closure);
-    if (expr_kind == .e_lambda) return self.lambdaBodyIsEffectful(expr_idx);
-    if (expr_kind == .e_closure) return self.lambdaBodyIsEffectful(expr.?.lambda_idx);
-    return expr_kind == .e_hosted_lambda;
+    if (expr_kind == .e_hosted_lambda) return .hosted;
+    const lambda_idx = if (expr_kind == .e_lambda)
+        expr_idx
+    else if (self.cir.store.exprAs(expr_idx, .e_closure)) |closure|
+        closure.lambda_idx
+    else
+        return null;
+    const cause = try self.lambdaBodyEffectCause(lambda_idx) orelse return null;
+    return .{ .body = cause };
 }
 
-fn lambdaBodyIsEffectful(self: *Self, lambda_idx: CIR.Expr.Idx) Allocator.Error!bool {
-    if (self.effectful_lambda_bodies.contains(lambda_idx)) return true;
-    const resolved = self.types.resolveVar(ModuleEnv.varFrom(lambda_idx));
-    const func = resolved.desc.content.unwrapFunc() orelse return false;
+/// What makes a checked lambda's body effectful, or null when it is pure.
+/// A body whose effects depended on callees unresolved when it finished
+/// checking is effectful once one of those callees is, and its call is then
+/// the cause.
+fn lambdaBodyEffectCause(self: *Self, lambda_idx: CIR.Expr.Idx) Allocator.Error!?EffectCause {
+    if (self.effectful_lambda_bodies.get(lambda_idx)) |cause| return cause;
+    const pending = self.pending_lambda_effects.get(lambda_idx) orelse return null;
     self.function_effect_resolution.reset();
-    for (self.types.sliceVars(func.effect_deps)) |dep| {
-        if (try self.functionEffectStateHelp(dep) == .effectful) return true;
+    var fx: Fx = .none;
+    for (self.lambda_effect_dependencies.items[pending.start..][0..pending.len]) |entry| {
+        const candidate = Fx.effectfulCall(entry.call_region);
+        if (fx.cause != null and std.meta.eql(fx.with(candidate), fx)) continue;
+        if (try self.functionEffectStateHelp(entry.dependency) == .effectful) fx = fx.with(candidate);
     }
-    return false;
+    return fx.cause;
 }
+
+/// A dependency of a checked lambda's body on a callee whose effect was
+/// unresolved when the lambda finished checking.
+const LambdaEffectDependency = struct {
+    dependency: Var,
+    /// The call the dependency comes from.
+    call_region: Region,
+};
+
+/// A lambda's range of `lambda_effect_dependencies`.
+const LambdaEffectDependencies = struct {
+    start: u32,
+    len: u32,
+};
 
 /// Whether `def_idx` belongs to a binding group that is still on the check
 /// stack—mid-check, or checked but suspended at its boundary, so its
@@ -21845,10 +21897,11 @@ fn checkEffectfulFunctionName(self: *Self, pattern_idx: CIR.Pattern.Idx, expr_id
     if (self.erroneous_value_exprs.contains(expr_idx)) return;
     const ident = self.getPatternIdent(pattern_idx) orelse return;
     if (ident.attributes.effectful) return;
-    if (!try self.exprHasEffectfulFunctionBody(expr_idx)) return;
+    const cause = try self.exprFunctionEffectCause(expr_idx) orelse return;
 
     _ = try self.problems.appendProblem(.{ .effectful_function_name = .{
         .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pattern_idx)),
+        .cause = cause,
     } });
 }
 
@@ -23060,7 +23113,7 @@ fn beginDef(self: *Self, state: *DefActivity, env: *Env) std.mem.Allocator.Error
     return .{ .push = .{ .expr = try self.newExprKernelActivity(&.{ .expr = def.expr, .expected = def_expectation, .function_owner = def.expr }) } };
 }
 
-fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std.mem.Allocator.Error!void {
+fn finishDef(self: *Self, state: *DefActivity, def_does_fx: Fx, env: *Env) std.mem.Allocator.Error!void {
     const def_idx = state.def_idx;
     const def = self.cir.store.getDef(def_idx);
     const def_var = ModuleEnv.varFrom(def_idx);
@@ -23142,9 +23195,10 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     // erroneous below. Never poison `expr_var`'s solved class: it may be
     // shared with another binding or an imported/builtin nominal type
     // (design.md "Every Rejection Is Explicit Recovery").
-    if (def_does_fx) {
+    if (def_does_fx.cause) |cause| {
         _ = try self.problems.appendProblem(.{ .effectful_top_level = .{
             .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(def.expr)),
+            .cause = cause,
         } });
         try self.markErroneousValueExpr(def.expr);
     }
@@ -23154,7 +23208,7 @@ fn finishDef(self: *Self, state: *DefActivity, def_does_fx: bool, env: *Env) std
     // erroneous at the use. The value is still evaluated once, for its
     // effects, by a root of its own (`recordValuelessTopLevelValue`). An
     // effectful value is rejected instead, and never evaluated at compile time.
-    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx and
+    const value_always_crashes = applied_annotation == null and platform_required == null and !def_does_fx.isEffectful() and
         self.patternNodeTag(def.pattern) == .pattern_identifier and
         !def_is_function and
         try self.exprAlwaysCrashes(def.expr, .erroneous_values_crash);
@@ -24531,12 +24585,12 @@ const CheckActivity = union(enum) {
 
 const CheckActivityResult = union(enum) {
     none,
-    /// Whether a checked expression performs effects.
-    does_fx: bool,
+    /// What makes a checked expression effectful, if anything does.
+    does_fx: Fx,
     /// Whether an early annotated use replayed against pending requirements.
     replayed: bool,
 
-    fn doesFx(result: CheckActivityResult) bool {
+    fn doesFx(result: CheckActivityResult) Fx {
         return switch (result) {
             .does_fx => |does_fx| does_fx,
             .none, .replayed => unreachable, // callers read doesFx only from a finished expression activity, which completes with .does_fx
@@ -33315,7 +33369,7 @@ const ExprCheckFrame = struct {
         self.active = false;
     }
 
-    fn finishHoistFrame(self: *ExprCheckFrame, checker: *Self, does_fx: bool) Allocator.Error!void {
+    fn finishHoistFrame(self: *ExprCheckFrame, checker: *Self, does_fx: Fx) Allocator.Error!void {
         std.debug.assert(self.hoist_frame_open);
         try checker.finishHoistFrame(self.expr_idx, does_fx);
         self.hoist_frame_open = false;
@@ -33326,7 +33380,7 @@ const ExprCheckFrame = struct {
     /// Finish the frame up to its group's generalization boundary, when it is
     /// one; `.boundary` means the boundary must run before
     /// `finishAfterBoundary` completes the frame.
-    fn finishBeforeBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: bool) std.mem.Allocator.Error!FinishProgress {
+    fn finishBeforeBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: Fx) std.mem.Allocator.Error!FinishProgress {
 
         // Check if we have an annotation
         if (self.mb_anno_vars) |anno_vars| {
@@ -33338,6 +33392,10 @@ const ExprCheckFrame = struct {
                 try checker.runUnify(anno_vars.anno_var, self.expr_var, env, &unifyOptionsForContext(anno_vars.context, .write_no_report))
             else
                 try checker.unifyInContext(anno_vars.anno_var, self.expr_var, env, anno_vars.context);
+            try checker.noteEffectfulBodyMismatch(annotation_result, self.expr_idx, .{
+                .annotation = self.annotation,
+                .binding_pattern = self.binding_pattern,
+            });
             if (!annotation_result.isEstablished()) {
                 // Suppression by an erroneous annotation does not establish
                 // the relation either; its executable value must be retired.
@@ -33462,7 +33520,7 @@ const ExprCheckFrame = struct {
     }
 
     /// Complete a frame whose group's generalization boundary has run.
-    fn finishAfterBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: bool) std.mem.Allocator.Error!void {
+    fn finishAfterBoundary(self: *ExprCheckFrame, checker: *Self, env: *Env, does_fx: Fx) std.mem.Allocator.Error!void {
         try self.generalize(checker, env);
         try self.finishHoistFrame(checker, does_fx);
         self.deinit(checker, env);
@@ -33652,7 +33710,7 @@ fn beginExprCheckFrame(
     self.checking_binding_rhs_pattern = null;
 }
 
-fn checkExpr(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected) std.mem.Allocator.Error!bool {
+fn checkExpr(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected) std.mem.Allocator.Error!Fx {
     return self.checkExprWithFunctionOwner(expr_idx, env, expected, expr_idx);
 }
 
@@ -33673,12 +33731,44 @@ const ExprChildRequest = struct {
 /// checking and cleanup are complete and it wrote no request.
 const ExprStep = enum { child, done };
 
+/// What checking an expression found about its effects: the operation that
+/// makes it effectful, or none when it is pure. When it holds several
+/// effectful operations, the cause is the one that starts first in the source.
+const Fx = struct {
+    cause: ?EffectCause = null,
+
+    const none: Fx = .{};
+
+    fn effectfulCall(region: Region) Fx {
+        return .{ .cause = .{ .kind = .effectful_call, .region = region } };
+    }
+
+    fn isEffectful(self: Fx) bool {
+        return self.cause != null;
+    }
+
+    /// The effects of evaluating both `self` and `other`.
+    fn with(self: Fx, other: Fx) Fx {
+        return .{ .cause = EffectCause.earlier(self.cause, other.cause) };
+    }
+};
+
+/// A `for!` loop's own effect: each item is pulled with the effectful
+/// `next!`. The cause is the loop's header, from `for!` through the iterable.
+fn streamForLoopFx(self: *const Self, loop: *const ForLoopCheck) Fx {
+    std.debug.assert(loop.kind == .stream);
+    return .{ .cause = .{ .kind = .stream_for_loop, .region = .{
+        .start = loop.loop_region.start,
+        .end = self.cir.store.getExprRegion(loop.iterable).end,
+    } } };
+}
+
 /// A suspended expression: its checker frame plus the resumable state of the
 /// expression-specific checking that remains after its current child.
 const ExprTask = struct {
     frame: ExprCheckFrame,
     function_owner: CIR.Expr.Idx,
-    does_fx: bool = false,
+    does_fx: Fx = .none,
     state: ExprTaskState,
 };
 
@@ -33734,15 +33824,15 @@ const ExprTaskState = union(enum) {
 const ExprKernelActivity = struct {
     tasks: std.ArrayList(ExprTask) = .empty,
     next: ?ExprChildRequest,
-    child_does_fx: ?bool = null,
+    child_does_fx: ?Fx = null,
     /// A finished frame suspended at its group's generalization boundary.
-    finishing: ?struct { frame: ExprCheckFrame, does_fx: bool } = null,
+    finishing: ?struct { frame: ExprCheckFrame, does_fx: Fx } = null,
     /// The suspended frame's boundary root. The boundary activity borrows it;
     /// this kernel stays suspended until that activity completes.
     boundary_root: BoundaryRoot = undefined,
 };
 
-fn checkExprWithFunctionOwner(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected, function_owner: CIR.Expr.Idx) std.mem.Allocator.Error!bool {
+fn checkExprWithFunctionOwner(self: *Self, expr_idx: CIR.Expr.Idx, env: *Env, expected: *const Expected, function_owner: CIR.Expr.Idx) std.mem.Allocator.Error!Fx {
     const trace = tracy.trace(@src());
     defer trace.end();
     return (try self.runCheckActivities(.{ .expr = try self.newExprKernelActivity(&.{
@@ -33795,7 +33885,7 @@ fn stepExprKernel(self: *Self, state: *ExprKernelActivity, env: *Env) std.mem.Al
                 const task_index = state.tasks.items.len;
                 const task = try state.tasks.addOne(self.gpa);
                 task.function_owner = owner;
-                task.does_fx = false;
+                task.does_fx = .none;
                 task.state = task_state;
                 self.beginExprCheckFrame(&task.frame, expr_idx, expr, env, &request.expected) catch |err| {
                     std.debug.assert(state.tasks.items.len == task_index + 1);
@@ -33857,7 +33947,7 @@ fn stepExprKernel(self: *Self, state: *ExprKernelActivity, env: *Env) std.mem.Al
 
 /// Finish a checked expression's frame; a frame at its group's generalization
 /// boundary suspends until the boundary activity completes.
-fn finishExprFrame(self: *Self, state: *ExprKernelActivity, frame: *ExprCheckFrame, env: *Env, does_fx: bool) std.mem.Allocator.Error!?CheckActivityStep {
+fn finishExprFrame(self: *Self, state: *ExprKernelActivity, frame: *ExprCheckFrame, env: *Env, does_fx: Fx) std.mem.Allocator.Error!?CheckActivityStep {
     const previous_relation = try self.enterRelation(.of(.value, frame.expr_idx, 0));
     const finish = try frame.finishBeforeBoundary(self, env, does_fx);
     try self.leaveRelation(previous_relation);
@@ -33953,7 +34043,7 @@ fn exprTaskState(expr: CIR.Expr) ?ExprTaskState {
 /// `child_request` and returns `.child`, or returns `.done` once the
 /// expression's own checking and cleanup are complete; the kernel then
 /// finishes its frame.
-fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     if (child_does_fx) |does_fx| {
         switch (task.state) {
             // These kinds consume their children's effects themselves.
@@ -33980,7 +34070,7 @@ fn resumeExprTask(self: *Self, task: *ExprTask, env: *Env, child_does_fx: ?bool,
             .type_dispatch_call,
             .return_,
             .run_low_level,
-            => task.does_fx = does_fx or task.does_fx,
+            => task.does_fx = task.does_fx.with(does_fx),
         }
     }
     return switch (task.state) {
@@ -34118,7 +34208,7 @@ const SingleChildCheck = struct {
 
 /// Check an expression that has no child expressions. Its frame has begun;
 /// the kernel finishes it.
-fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected, env: *Env) std.mem.Allocator.Error!bool {
+fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected, env: *Env) std.mem.Allocator.Error!Fx {
     const expr_idx = frame.expr_idx;
     const expr = frame.expr;
     const expr_region = frame.expr_region;
@@ -34141,7 +34231,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
                 },
                 .empty_list, .zero_argument_tag => try self.takeLiteralRulePart(expr_var, part, env),
             }
-            return false;
+            return .none;
         }
     }
 
@@ -34768,7 +34858,7 @@ fn checkLeafExpr(self: *Self, frame: *ExprCheckFrame, expected: *const Expected,
     }
 
     // A leaf expression performs no effects of its own.
-    return false;
+    return .none;
 }
 
 // str //
@@ -35702,7 +35792,7 @@ const BlockCheck = struct {
     saved_call_position: CallPositionFlags = undefined,
 };
 
-fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_var = frame.expr_var;
     const nested_expected = &frame.nested_expected;
@@ -35723,7 +35813,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         .statements => {},
         .final_expr => {
             self.restoreCallPosition(state.saved_call_position);
-            task.does_fx = child_does_fx.? or task.does_fx;
+            task.does_fx = task.does_fx.with(child_does_fx.?);
 
             // If the block diverges (has a return/crash), use a flex var for
             // the block's type since the final expression is unreachable
@@ -35753,7 +35843,7 @@ fn resumeBlockCheck(self: *Self, task: *ExprTask, slot: *?*BlockCheck, env: *Env
         try self.stepBlockStatements(&state.statements, block.stmts, env, child_request);
     if (statement_step == .child) return .child;
 
-    task.does_fx = state.statements.does_fx or task.does_fx;
+    task.does_fx = task.does_fx.with(state.statements.does_fx);
 
     // Check the final expression
     state.phase = .final_expr;
@@ -35789,7 +35879,7 @@ fn releaseBlockCheck(self: *Self, state: *BlockCheck) void {
 const BlockStatementsCheck = struct {
     /// The expectation the block's statements were requested with.
     expected: Expected,
-    does_fx: bool = false,
+    does_fx: Fx = .none,
     diverges: bool = false,
     offset: u32 = 0,
     current: ?StatementCheck = null,
@@ -35899,8 +35989,8 @@ fn stepBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CI
 /// expression it was suspended on: a requirement such a relation makes
 /// concrete takes its failure owner from `instantiation_source_expr`, and a
 /// rejection retires that expression alone rather than the whole block.
-fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
-    state.does_fx = child_does_fx or state.does_fx;
+fn resumeBlockStatements(self: *Self, state: *BlockStatementsCheck, statements: CIR.Statement.Span, env: *Env, child_does_fx: Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+    state.does_fx = state.does_fx.with(child_does_fx);
     const step = step: {
         const block_source_expr = self.instantiation_source_expr;
         defer self.instantiation_source_expr = block_source_expr;
@@ -36252,7 +36342,7 @@ fn startStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *S
 
 /// Continue a statement after its child expression. Writes the next child to
 /// `child_request`; `.done` when the statement is fully checked.
-fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *StatementCheck, env: *Env, child_does_fx: bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *StatementCheck, env: *Env, child_does_fx: Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const stmt_idx = statement.stmt_idx;
     const stmt = statement.stmt;
     const stmt_var = ModuleEnv.varFrom(stmt_idx);
@@ -36456,9 +36546,11 @@ fn resumeStatement(self: *Self, block_state: *BlockStatementsCheck, statement: *
         .s_for => {
             if (try self.resumeForLoop(&statement.kind.for_, &statement.statement_expected, env, child_request) == .child) return .child;
             self.assertLoopBodyHasNoFinalExpr(statement.kind.for_.body);
-            // Every `for!` pulls its items with the effectful `next!`.
-            if (statement.kind.for_.kind == .stream) block_state.does_fx = true;
             const for_region = self.cir.store.getStatementRegion(stmt_idx);
+            // Every `for!` pulls its items with the effectful `next!`.
+            if (statement.kind.for_.kind == .stream) {
+                block_state.does_fx = block_state.does_fx.with(self.streamForLoopFx(&statement.kind.for_));
+            }
             const empty_rec = try self.freshFromContent(.{ .structure = .empty_record }, env, for_region);
             _ = try self.unify(stmt_var, empty_rec, env);
             return .done;
@@ -36768,13 +36860,13 @@ fn resumeForLoop(self: *Self, state: *ForLoopCheck, expected: *const Expected, e
     return .child;
 }
 
-fn resumeForExprCheck(self: *Self, task: *ExprTask, state: *ForLoopCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeForExprCheck(self: *Self, task: *ExprTask, state: *ForLoopCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     if (child_does_fx) |does_fx| {
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
         if (try self.resumeForLoop(state, &frame.nested_expected.forStatement(), env, child_request) == .child) return .child;
         // Every `for!` pulls its items with the effectful `next!`.
-        if (state.kind == .stream) task.does_fx = true;
+        if (state.kind == .stream) task.does_fx = task.does_fx.with(self.streamForLoopFx(state));
 
         // A loop body only includes statements, so each of its expressions
         // was checked as a statement, and the loop evaluates to {}.
@@ -36820,8 +36912,8 @@ fn beginExpectBody(self: *Self, expect_region: Region, body: CIR.Expr.Idx) std.m
     return .{ .slot = slot, .saved_slot = saved_slot };
 }
 
-fn finishExpectBody(self: *Self, scope: ExpectBodyScope, does_fx: bool) void {
-    self.expect_effect_slots.items[@backingInt(scope.slot)].effectful = does_fx;
+fn finishExpectBody(self: *Self, scope: ExpectBodyScope, does_fx: Fx) void {
+    self.expect_effect_slots.items[@backingInt(scope.slot)].cause = does_fx.cause;
     self.current_expect_effect_slot = scope.saved_slot;
 }
 
@@ -36835,7 +36927,7 @@ fn checkExpectBody(
     env: *Env,
     expected: *const Expected,
     expect_region: Region,
-) std.mem.Allocator.Error!bool {
+) std.mem.Allocator.Error!Fx {
     const scope = try self.beginExpectBody(expect_region, body);
     errdefer self.abortExpectBody(scope);
     const does_fx = try self.checkExpr(body, env, &expectBodyExpected(expected));
@@ -36851,13 +36943,13 @@ fn abortExpectCheck(self: *Self, state: ExpectCheck) void {
     if (state.scope) |scope| self.abortExpectBody(scope);
 }
 
-fn resumeExpectCheck(self: *Self, task: *ExprTask, state: *ExpectCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeExpectCheck(self: *Self, task: *ExprTask, state: *ExpectCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expect = frame.expr.e_expect;
     if (child_does_fx) |expect_does_fx| {
         self.finishExpectBody(state.scope.?, expect_does_fx);
         state.scope = null;
-        task.does_fx = expect_does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(expect_does_fx);
 
         _ = try self.checkBoolOperand(expect.body, frame.expr_region, .expect, env);
 
@@ -36885,7 +36977,7 @@ const LambdaCheck = struct {
     match_tag_patterns_start: usize = 0,
 };
 
-fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const expr_var = frame.expr_var;
@@ -36944,15 +37036,17 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
         // unifying with an annotation; only genuinely unresolved formulas
         // remain attached to an unbound function type.
         const effect_dependencies_start = state.effect_dependencies_start.?;
-        var body_is_effectful = body_does_fx;
-        if (!body_is_effectful) {
-            for (self.pending_function_effect_dependencies.items[effect_dependencies_start..]) |dependency| {
-                if (try self.functionEffectState(dependency) == .effectful) {
-                    body_is_effectful = true;
-                    break;
-                }
-            }
+        const dependencies = self.pending_function_effect_dependencies.items[effect_dependencies_start..];
+        const dependency_calls = self.pending_function_effect_dependency_calls.items[effect_dependencies_start..];
+        var body_fx = body_does_fx;
+        for (dependencies, dependency_calls) |dependency, call_region| {
+            // Only a call that starts before the cause found so far can
+            // become the cause, so no other dependency needs resolving.
+            const candidate = Fx.effectfulCall(call_region);
+            if (body_fx.cause != null and std.meta.eql(body_fx.with(candidate), body_fx)) continue;
+            if (try self.functionEffectState(dependency) == .effectful) body_fx = body_fx.with(candidate);
         }
+        const body_is_effectful = body_fx.isEffectful();
 
         // A body that matches tag patterns may match its parameters' values,
         // which come from callers the module may not see, so their rows count
@@ -36964,7 +37058,16 @@ fn resumeLambdaCheck(self: *Self, task: *ExprTask, state: *LambdaCheck, env: *En
         }
 
         // Create the function type
-        if (body_is_effectful) try self.effectful_lambda_bodies.put(expr_idx, {});
+        if (body_fx.cause) |cause| {
+            try self.effectful_lambda_bodies.put(expr_idx, cause);
+        } else if (dependencies.len != 0) {
+            const start: u32 = @intCast(self.lambda_effect_dependencies.items.len);
+            try self.lambda_effect_dependencies.ensureUnusedCapacity(self.gpa, dependencies.len);
+            for (dependencies, dependency_calls) |dependency, call_region| {
+                self.lambda_effect_dependencies.appendAssumeCapacity(.{ .dependency = dependency, .call_region = call_region });
+            }
+            try self.pending_lambda_effects.put(expr_idx, .{ .start = start, .len = @intCast(dependencies.len) });
+        }
         const arg_vars_top = try self.pushLambdaArgVars(lambda.args);
         const func_content = blk: {
             defer self.scratch_vars.clearFrom(arg_vars_top);
@@ -37174,6 +37277,7 @@ fn releaseLambdaCheck(self: *Self, state: *LambdaCheck) void {
             base.invariant("type checker invariant violated: closing the function-effect frame starting at {d} but the innermost function-effect frame starts at {d}", .{ effect_dependencies_start, popped });
         }
         self.pending_function_effect_dependencies.shrinkRetainingCapacity(effect_dependencies_start);
+        self.pending_function_effect_dependency_calls.shrinkRetainingCapacity(effect_dependencies_start);
         state.effect_dependencies_start = null;
     }
     if (state.return_frame_pushed) {
@@ -37224,7 +37328,7 @@ fn abortClosureCheck(self: *Self, state: ClosureCheck) void {
     if (state.saved_call_position) |saved| self.restoreCallPosition(saved);
 }
 
-fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const closure = frame.expr.e_closure;
@@ -37232,7 +37336,7 @@ fn resumeClosureCheck(self: *Self, task: *ExprTask, state: *ClosureCheck, env: *
     if (child_does_fx) |does_fx| {
         self.restoreCallPosition(state.saved_call_position.?);
         state.saved_call_position = null;
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
 
         // The inner lambda owns generalization, while every source lookup
         // names the closure wrapper. Register that explicit source-level
@@ -37478,6 +37582,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                             .region = expr_region,
                         }, env);
                     }
+                    try self.noteEffectfulBodyMismatch(arg_result, checked_arg_idx, .{});
                 }
             }
             state.arg_index += 1;
@@ -37562,12 +37667,12 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     switch (call_effect_state) {
         .effectful => {
             callee_effectful = true;
-            task.does_fx = true;
+            task.does_fx = task.does_fx.with(.effectfulCall(frame.expr_region));
         },
         .unresolved => if (state.callee_scheme != null and !in_flight_recursive)
-            try self.recordFreshCalleeEffectDependencies(func_var)
+            try self.recordFreshCalleeEffectDependencies(func_var, frame.expr_region)
         else
-            try self.recordCurrentFunctionEffectDependency(func_var),
+            try self.recordCurrentFunctionEffectDependency(func_var, frame.expr_region),
         .pure => if (callee_effectful) self.markCurrentHoistObservableEffect(),
     }
 
@@ -38116,7 +38221,7 @@ fn resumeMethodCallCheck(self: *Self, task: *ExprTask, state: *MethodCallCheck, 
             );
         }
         // A closed method is a pure function: the call has no effect.
-        if (!state.closed) task.does_fx = try self.recordCallEffect(constraint_fn_var) or task.does_fx;
+        if (!state.closed) task.does_fx = task.does_fx.with(try self.recordCallEffect(constraint_fn_var, frame.expr_region));
     }
     return .done;
 }
@@ -38150,7 +38255,7 @@ fn resumeDispatchCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck, 
     }
     _ = try self.retireCallLikeExprWithErroneousOperands(expr_idx, expr_var, arg_expr_idxs);
 
-    task.does_fx = try self.recordCallEffect(method_call.constraint_fn_var) or task.does_fx;
+    task.does_fx = task.does_fx.with(try self.recordCallEffect(method_call.constraint_fn_var, frame.expr_region));
     return .done;
 }
 
@@ -38267,7 +38372,7 @@ fn resumeTypeMethodCallCheck(self: *Self, task: *ExprTask, state: *OperandsCheck
             method_call.args,
             constraint_fn_var,
         );
-        task.does_fx = try self.recordCallEffect(constraint_fn_var) or task.does_fx;
+        task.does_fx = task.does_fx.with(try self.recordCallEffect(constraint_fn_var, frame.expr_region));
     }
     return .done;
 }
@@ -38290,7 +38395,7 @@ fn resumeTypeDispatchCallCheck(self: *Self, task: *ExprTask, state: *OperandsChe
     }
     _ = try self.retireCallLikeExprWithErroneousOperands(frame.expr_idx, frame.expr_var, arg_expr_idxs);
 
-    task.does_fx = try self.recordCallEffect(method_call.constraint_fn_var) or task.does_fx;
+    task.does_fx = task.does_fx.with(try self.recordCallEffect(method_call.constraint_fn_var, frame.expr_region));
     return .done;
 }
 
@@ -38319,7 +38424,7 @@ fn resumeDbgCheck(self: *Self, task: *ExprTask, state: *SingleChildCheck, env: *
         child_request.* = .{ .expr = frame.expr.e_dbg.expr, .expected = frame.nested_expected.forStatement() };
         return .child;
     }
-    task.does_fx = false;
+    task.does_fx = .none;
     // `dbg` inspects its operand's value, so an erroneous operand retires it
     // as it retires any other consumer of an operand's value (Erroneous Call
     // Operand Retirement): the runtime error evaluates the operand, which
@@ -38446,7 +38551,7 @@ fn requestIfChild(self: *Self, child_request: *?ExprChildRequest, state: *IfChec
     return .child;
 }
 
-fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const if_ = frame.expr.e_if;
     const if_expr_idx = frame.expr_idx;
@@ -38468,7 +38573,7 @@ fn resumeIfCheck(self: *Self, task: *ExprTask, state: *IfCheck, env: *Env, child
     if (child_does_fx) |does_fx| {
         self.restoreCallPosition(state.saved_call_position.?);
         state.saved_call_position = null;
-        task.does_fx = does_fx or task.does_fx;
+        task.does_fx = task.does_fx.with(does_fx);
     }
 
     while (true) {
@@ -38711,7 +38816,7 @@ fn abortMatchCheck(self: *Self, state: *MatchCheck) void {
     if (state.mismatch_scope) |scope| self.endHoistLexicalScope(scope);
 }
 
-fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env, child_does_fx: ?bool, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
+fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env, child_does_fx: ?Fx, child_request: *?ExprChildRequest) std.mem.Allocator.Error!ExprStep {
     const frame = &task.frame;
     const expr_idx = frame.expr_idx;
     const expr_region = frame.expr_region;
@@ -38722,7 +38827,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
     const cond_var = ModuleEnv.varFrom(match.cond);
     const branch_idxs = self.cir.store.sliceMatchBranches(match.branches);
 
-    if (child_does_fx) |does_fx| task.does_fx = does_fx or task.does_fx;
+    if (child_does_fx) |does_fx| task.does_fx = task.does_fx.with(does_fx);
 
     switch (state.phase) {
         .start => {
@@ -45894,10 +45999,11 @@ fn checkPendingDefaults(self: *Self, env: *Env) std.mem.Allocator.Error!void {
         // construction site that omits the field—running effects at those
         // unpredictable points is rejected here, after callee effects have
         // resolved.
-        if (default_does_fx) {
+        if (default_does_fx.cause) |cause| {
             _ = try self.problems.appendProblem(.{ .effectful_default_value = .{
                 .region = self.cir.store.getNodeRegion(ModuleEnv.nodeIdxFrom(pending.default_expr)),
                 .field_name = pending.field_name,
+                .cause = cause,
             } });
             // Diagnostic recovery after the reported problem: record the
             // rejection explicitly (see `rejected_default_exprs`), so the
@@ -52129,6 +52235,48 @@ fn refineAnnotatedBodyMismatch(self: *Self, body_result: unifier.Result, body: C
 
 /// A rejected annotated-body relation against a platform requirement reports
 /// the requirement's return, not the whole requirement.
+/// What a type mismatch's expected type is, for `noteEffectfulBodyMismatch`.
+const EffectfulBodyExpectation = struct {
+    /// The annotation the expected type comes from, when it is the value's
+    /// own annotation.
+    annotation: ?CIR.Annotation.Idx = null,
+    /// The binding the annotated value is the right-hand side of.
+    binding_pattern: ?CIR.Pattern.Idx = null,
+};
+
+/// Give a type mismatch whose actual value is a lambda with an effectful body
+/// that body's effect cause, so its report can show what makes the function
+/// effectful when a pure one was expected.
+fn noteEffectfulBodyMismatch(
+    self: *Self,
+    result: unifier.Result,
+    actual_expr: CIR.Expr.Idx,
+    expectation: EffectfulBodyExpectation,
+) Allocator.Error!void {
+    const problem_idx = switch (result) {
+        .problem => |idx| idx,
+        .unified, .suppressed_by_error, .mismatch => return,
+    };
+    const problem_entry = &self.problems.problems.items[@backingInt(problem_idx)];
+    if (problem_entry.* != .type_mismatch) return;
+    const cause = switch (try self.exprFunctionEffectCause(actual_expr) orelse return) {
+        .body => |cause| cause,
+        .hosted => return,
+    };
+    const name_lacks_bang = if (expectation.binding_pattern) |pattern_idx|
+        if (self.getPatternIdent(pattern_idx)) |ident| !ident.attributes.effectful else false
+    else
+        false;
+    problem_entry.type_mismatch.effectful_body = .{
+        .cause = cause,
+        .annotation_region = if (expectation.annotation) |annotation_idx|
+            self.cir.store.getTypeAnnoRegion(self.cir.store.getAnnotation(annotation_idx).anno)
+        else
+            null,
+        .name_lacks_bang = name_lacks_bang,
+    };
+}
+
 fn refinePlatformRequirementReturnContext(self: *Self, body_result: unifier.Result) void {
     if (!body_result.isProblem()) return;
     std.debug.assert(body_result == .problem);
@@ -64483,7 +64631,7 @@ fn stepDerivedMethodCall(self: *Self, task: *ExprTask, state: *CallCheck, env: *
     );
     if (try self.varIsEffectfulFunction(constraint_fn_var)) {
         self.markCurrentHoistObservableEffect();
-        task.does_fx = true;
+        task.does_fx = task.does_fx.with(.effectfulCall(frame.expr_region));
     }
     return .done;
 }
@@ -69108,6 +69256,7 @@ test "every checker frame stack and frame's own storage is checked for balance" 
         .hoist_frames,
         .function_effect_dependency_frame_starts,
         .pending_function_effect_dependencies,
+        .pending_function_effect_dependency_calls,
         .local_procedure_candidate_stack,
         .type_decl_generation_frames,
     }) |field| {
