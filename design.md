@@ -11740,8 +11740,12 @@ destination, and `local.dyn == null and local.product == .none`):
 2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
    pure total non-mutating non-refcount-observing low-levels (backed by
    `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
-   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
-   preserving ARC static uniqueness on refcounted containers;
+   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`)
+   whose results are non-refcounted. Two reads of one refcounted field stay
+   separate bindings: ARC decides each one's ownership on its own, so a read
+   that only borrows the field (`List.len`) never shares a binding with a
+   read that takes it out of its dying container (`List.set`), which would
+   make the shared binding owned and retained at the read;
 3. struct-field and tag discriminant/payload beta-reduction;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
