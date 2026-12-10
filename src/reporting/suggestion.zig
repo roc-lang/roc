@@ -9,14 +9,15 @@ const Allocator = std.mem.Allocator;
 /// distance (insertions, deletions, substitutions, and swaps of adjacent
 /// characters), and a candidate is close enough when that distance is at
 /// most a third of `written`'s length, or 1 for names shorter than 6
-/// characters. Ties go to the earlier candidate.
+/// characters, and the edits keep at least one character of the shorter of
+/// the two (so `b` never suggests `a`). Ties go to the earlier candidate.
 pub fn closestCandidate(allocator: Allocator, written: []const u8, candidates: []const []const u8) Allocator.Error!?usize {
     const max_distance = @max(1, written.len / 3);
     var best: ?usize = null;
     var best_distance: usize = max_distance + 1;
     for (candidates, 0..) |candidate, index| {
         const distance = try editDistance(allocator, written, candidate);
-        if (distance < best_distance) {
+        if (distance < best_distance and distance < @min(written.len, candidate.len)) {
             best = index;
             best_distance = distance;
         }
@@ -71,4 +72,8 @@ test "closestCandidate suggests only likely misspellings" {
     try std.testing.expectEqual(@as(?usize, 1), try closestCandidate(gpa, "interpeter", &levels));
     try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "less_nice", &levels));
     try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "x", &levels));
+    const short = [_][]const u8{ "a", "up", "t" };
+    try std.testing.expectEqual(@as(?usize, 1), try closestCandidate(gpa, "upp", &short));
+    try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "b", &short));
+    try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "nt", &short));
 }

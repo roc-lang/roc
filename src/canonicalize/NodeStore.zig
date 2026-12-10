@@ -458,7 +458,7 @@ const copied_diagnostic_shapes = [_]DiagnosticShape{
     .{ .cir = "range_op_chained", .tag = .diag_range_op_chained, .payload = null, .names = &.{} },
     .{ .cir = "ident_already_in_scope", .tag = .diag_ident_already_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "provided_value_is_required", .tag = .diag_provided_value_is_required, .payload = "diag_single_ident", .names = &.{"ident"} },
-    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_single_ident", .names = &.{"ident"} },
+    .{ .cir = "ident_not_in_scope", .tag = .diag_ident_not_in_scope, .payload = "diag_two_idents", .names = &.{ "ident", "suggestion" } },
     .{ .cir = "read_uninitialized_var", .tag = .diag_read_uninitialized_var, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "self_referential_definition", .tag = .diag_self_referential_definition, .payload = "diag_single_ident", .names = &.{"ident"} },
     .{ .cir = "circular_value_definition", .tag = .diag_circular_value_definition, .payload = "diag_single_ident", .names = &.{"ident"} },

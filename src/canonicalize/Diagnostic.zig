@@ -87,6 +87,8 @@ pub const Diagnostic = union(enum) {
     },
     ident_not_in_scope: struct {
         ident: Ident.Idx,
+        /// The resolvable name `ident` most likely misspells, or `NONE`.
+        suggestion: Ident.Idx,
         region: Region,
     },
     read_uninitialized_var: struct {
