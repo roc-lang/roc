@@ -395,6 +395,16 @@ jobs:
           key: zig-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.zig.zon') }}
           restore-keys: |
             zig-deps-${{ runner.os }}-${{ runner.arch }}-
+      - name: DIAGNOSTIC windows arm64 cpu detection
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' | Format-List *
+          foreach ($k in 'CP 4000','CP 4020','CP 4030','CP 4031') { $v = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0').$k; if ($null -ne $v) { '{0} = 0x{1:X16}' -f $k, [uint64]$v } else { "$k missing" } }
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);'
+          "PF_ARM_V8_CRYPTO (30) = $([W.K]::IsProcessorFeaturePresent(30))"
+          "PF_ARM_NEON (19) = $([W.K]::IsProcessorFeaturePresent(19))"
+          zig targets | Select-String -Pattern 'native' -Context 0,400 | Out-String -Width 400 | Select-Object -First 1
       - name: build roc + release test binaries
         uses: ./.github/actions/flaky-retry
         with:
