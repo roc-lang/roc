@@ -1966,7 +1966,7 @@ pub const StaticDescs = struct {
                 var next: u32 = 0;
                 for (to_fields) |to_field| {
                     if (to_field.padding) continue;
-                    const source = self.sourceField(from_fields, to_field, to_shape == .tuple);
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple);
                     const base_offset = next * field_layout.size;
                     writeU32(@constCast(self.exports.items[entries].bytes), base_offset + field_layout.of(.to_offset), to_field.offset);
                     const plan = if (source) |found| blk: {
@@ -2106,7 +2106,7 @@ pub const StaticDescs = struct {
                 for (to_fields) |to_field| {
                     if (to_field.padding) continue;
                     to_count += 1;
-                    const source = self.sourceField(from_fields, to_field, to_shape == .tuple) orelse return false;
+                    const source = sourceField(from_fields, to_field, to_shape == .tuple) orelse return false;
                     if (source.offset != to_field.offset) return false;
                     if (!try self.alikeAt(.{ .from = source.key, .to = to_field.key }, depth + 1, lowest)) return false;
                 }
@@ -2154,8 +2154,7 @@ pub const StaticDescs = struct {
     /// The source field a destination field of a record or tuple plan reads:
     /// a record's field of the same name, or a tuple's element at the same
     /// position.
-    fn sourceField(self: *const StaticDescs, from_fields: []const FieldShape, to_field: FieldShape, tuple: bool) ?FieldShape {
-        _ = self;
+    fn sourceField(from_fields: []const FieldShape, to_field: FieldShape, tuple: bool) ?FieldShape {
         for (from_fields) |candidate| {
             if (candidate.padding) continue;
             const same = if (tuple) candidate.field_index == to_field.field_index else candidate.name.? == to_field.name.?;
