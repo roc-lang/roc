@@ -87,7 +87,8 @@ requires a higher version of the same package than the application specifies, th
 chain of dependencies involved, rather than a silent upgrade.
 
 The `roc bump` command compares a package's public API against a previous version, and reports whether
-the changes require a major, minor, or patch version bump.
+the changes require a major, minor, or patch version bump. If the previous version's source no longer
+compiles, its API can't be compared, so `roc bump` requires a major version bump.
 
 URLs without a version number don't participate in this process; each one is treated as a separate package.
 

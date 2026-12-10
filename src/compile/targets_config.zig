@@ -242,7 +242,7 @@ pub const InvalidTargetPathDiagnostic = struct {
         );
         defer allocator.free(headline);
 
-        var report = try reporting.Report.init(allocator, "Invalid Target Path", headline, .runtime_error);
+        var report = try reporting.Report.init(allocator, "Invalid Target Path", headline, .runtime_error, .source);
         errdefer report.deinit();
         try report.document.addReflowingTextWithBackticks(
             "Paths in a platform's `targets` section must be relative paths that stay inside the platform directory, so they cannot be absolute, start with a drive letter or network share, or contain `..` components.",
@@ -354,7 +354,7 @@ pub const InvalidTargetEntryDiagnostic = struct {
         };
         defer allocator.free(headline);
 
-        var report = try reporting.Report.init(allocator, "Invalid Target Configuration", headline, .runtime_error);
+        var report = try reporting.Report.init(allocator, "Invalid Target Configuration", headline, .runtime_error, .source);
         errdefer report.deinit();
         switch (self.problem) {
             .unknown_field => try report.document.addReflowingTextWithBackticks(

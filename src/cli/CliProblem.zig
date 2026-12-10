@@ -649,14 +649,14 @@ fn createInvalidArgumentsReport(allocator: Allocator, problem: cli_args.ArgProbl
 fn createMissingFlagValueReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "No value was supplied for the {s} flag.", .{info.flag});
     defer allocator.free(headline);
-    return Report.init(allocator, "Missing Flag Value", headline, .fatal);
+    return Report.init(allocator, "Missing Flag Value", headline, .fatal, .build);
 }
 
 fn createUnexpectedArgumentReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const separator = if (info.cmd.len == 0) "" else " ";
     const headline = try std.fmt.allocPrint(allocator, "roc{s}{s} received an unexpected argument: `{s}`.", .{ separator, info.cmd, info.arg });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unexpected Argument", headline, .fatal);
+    var report = try Report.init(allocator, "Unexpected Argument", headline, .fatal, .build);
 
     const help_hint = try std.fmt.allocPrint(allocator, "Run `roc{s}{s} --help` to see the arguments it accepts.", .{ separator, info.cmd });
     defer allocator.free(help_hint);
@@ -672,7 +672,7 @@ fn createUnknownFlagReport(allocator: Allocator, info: anytype) Allocator.Error!
     const flag = info.arg[0 .. std.mem.findScalar(u8, info.arg, '=') orelse info.arg.len];
     const headline = try std.fmt.allocPrint(allocator, "roc{s}{s} does not have a `{s}` flag.", .{ separator, info.cmd, flag });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unknown Flag", headline, .fatal);
+    var report = try Report.init(allocator, "Unknown Flag", headline, .fatal, .build);
 
     if (info.suggestion) |suggestion| {
         try report.document.addText("Did you mean `");
@@ -700,7 +700,7 @@ fn createUnknownFlagReport(allocator: Allocator, info: anytype) Allocator.Error!
 fn createShorthandRequiresRunReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "`{s}` looks like an installed shorthand, and running one requires the `run` subcommand.", .{info.name});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Shorthand Requires Run", headline, .fatal);
+    var report = try Report.init(allocator, "Shorthand Requires Run", headline, .fatal, .build);
 
     const run_hint = try std.fmt.allocPrint(allocator, "To run the installed shorthand, use: roc run {s}", .{info.name});
     defer allocator.free(run_hint);
@@ -716,7 +716,7 @@ fn createShorthandRequiresRunReport(allocator: Allocator, info: anytype) Allocat
 fn createInvalidFlagValueReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "`{s}` is not a valid value for the {s} flag.", .{ info.value, info.flag });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Invalid Flag Value", headline, .fatal);
+    var report = try Report.init(allocator, "Invalid Flag Value", headline, .fatal, .build);
 
     switch (info.expected) {
         .stated => |sentence| try report.document.addText(sentence),
@@ -764,7 +764,7 @@ fn createInvalidFlagValueReport(allocator: Allocator, info: anytype) Allocator.E
 fn createFileNotFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "I could not find the {s}.", .{info.context.description()});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "File Not Found", headline, .fatal);
+    var report = try Report.init(allocator, "File Not Found", headline, .fatal, .build);
 
     try report.document.addText("    ");
     try report.document.addAnnotated(info.path, .path);
@@ -785,7 +785,7 @@ fn createPathErrorNameReport(
     severity: reporting.Severity,
     err_name: []const u8,
 ) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, title, before, path, after, severity);
+    var report = try Report.initWithPath(allocator, title, before, path, after, severity, .build);
 
     try report.document.addText("Error: ");
     try report.document.addText(err_name);
@@ -805,7 +805,7 @@ fn createErrorNameReport(
 ) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, headline_fmt, headline_args);
     defer allocator.free(headline);
-    var report = try Report.init(allocator, title, headline, severity);
+    var report = try Report.init(allocator, title, headline, severity, .build);
 
     try report.document.addText("Error: ");
     try report.document.addText(err_name);
@@ -991,7 +991,7 @@ fn createDirectoryCreateFailedReport(allocator: Allocator, info: anytype) Alloca
 }
 
 fn createWasmHostParameterLimitReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Too Many Wasm Parameters", "A platform function has more wasm parameters than an engine will load.", .runtime_error);
+    var report = try Report.init(allocator, "Too Many Wasm Parameters", "A platform function has more wasm parameters than an engine will load.", .runtime_error, .build);
 
     try report.document.addText(switch (info.direction) {
         .provided_to_host => "The platform provides ",
@@ -1007,7 +1007,7 @@ fn createWasmHostParameterLimitReport(allocator: Allocator, info: anytype) Alloc
 }
 
 fn createDirectoryNotFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Directory Not Found", "The directory does not exist.", .runtime_error);
+    var report = try Report.init(allocator, "Directory Not Found", "The directory does not exist.", .runtime_error, .build);
 
     try report.document.addText("    ");
     try report.document.addAnnotated(info.path, .path);
@@ -1020,7 +1020,7 @@ fn createTempDirFailedReport(allocator: Allocator, info: anytype) Allocator.Erro
 }
 
 fn createCacheDirUnavailableReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Cache Directory Unavailable", "The cache directory is not available.", .runtime_error);
+    var report = try Report.init(allocator, "Cache Directory Unavailable", "The cache directory is not available.", .runtime_error, .build);
 
     try report.document.addText("Reason: ");
     try report.document.addText(info.reason);
@@ -1029,7 +1029,7 @@ fn createCacheDirUnavailableReport(allocator: Allocator, info: anytype) Allocato
 }
 
 fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "No Platform Found", "The app file ", info.app_path, " does not specify a platform.", .fatal);
+    var report = try Report.initWithPath(allocator, "No Platform Found", "The app file ", info.app_path, " does not specify a platform.", .fatal, .build);
 
     try report.document.addText("Add a platform to your app header, for example:");
     try report.document.addLineBreak();
@@ -1041,7 +1041,7 @@ fn createNoPlatformFoundReport(allocator: Allocator, info: anytype) Allocator.Er
 }
 
 fn createPlatformRequiresAppReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Platform Requires an App", "The platform file ", info.platform_path, " declares app requirements, so it cannot be built by itself.", .fatal);
+    var report = try Report.initWithPath(allocator, "Platform Requires an App", "The platform file ", info.platform_path, " declares app requirements, so it cannot be built by itself.", .fatal, .build);
 
     try report.document.addText("Build an app that uses this platform, or use `roc glue` to generate its host interface.");
 
@@ -1049,7 +1049,7 @@ fn createPlatformRequiresAppReport(allocator: Allocator, info: anytype) Allocato
 }
 
 fn createPlatformSourceNotFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Platform Source Not Found", "Could not find the platform source file.", .runtime_error);
+    var report = try Report.init(allocator, "Platform Source Not Found", "Could not find the platform source file.", .runtime_error, .build);
 
     try report.document.addText("Platform path: ");
     try report.document.addAnnotated(info.platform_path, .path);
@@ -1065,7 +1065,7 @@ fn createPlatformSourceNotFoundReport(allocator: Allocator, info: anytype) Alloc
 }
 
 fn createMissingPlatformModuleReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Missing Platform Module", "The platform at ", info.platform_path, ".", .runtime_error);
+    var report = try Report.initWithPath(allocator, "Missing Platform Module", "The platform at ", info.platform_path, ".", .runtime_error, .build);
 
     try report.document.addText("is missing the required module: ");
     try report.document.addAnnotated(info.module_name, .emphasized);
@@ -1076,7 +1076,7 @@ fn createMissingPlatformModuleReport(allocator: Allocator, info: anytype) Alloca
 fn createMissingTypeInModuleReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "Module {s} does not expose a type named {s}.", .{ info.module_name, info.type_name });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Missing Type In Module", headline, .runtime_error);
+    var report = try Report.init(allocator, "Missing Type In Module", headline, .runtime_error, .build);
 
     try report.document.addText("Platform modules must expose a type with the same name as the module.");
 
@@ -1084,7 +1084,7 @@ fn createMissingTypeInModuleReport(allocator: Allocator, info: anytype) Allocato
 }
 
 fn createCircularPlatformDependencyReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Circular Platform Dependency", "A circular dependency was detected in the platform modules.", .runtime_error);
+    var report = try Report.init(allocator, "Circular Platform Dependency", "A circular dependency was detected in the platform modules.", .runtime_error, .build);
 
     for (info.module_chain) |mod| {
         try report.document.addText("    ");
@@ -1097,7 +1097,7 @@ fn createCircularPlatformDependencyReport(allocator: Allocator, info: anytype) A
 }
 
 fn createInvalidAppHeaderReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Invalid App Header", "The file ", info.app_path, " does not have a valid app header with a platform declaration.", .runtime_error);
+    var report = try Report.initWithPath(allocator, "Invalid App Header", "The file ", info.app_path, " does not have a valid app header with a platform declaration.", .runtime_error, .build);
 
     try report.document.addText("Expected an app header like:");
     try report.document.addLineBreaks(2);
@@ -1113,7 +1113,7 @@ fn createInvalidAppHeaderReport(allocator: Allocator, info: anytype) Allocator.E
 }
 
 fn createBuildNotSupportedForHeaderlessReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Build Not Supported", "The file ", info.app_path, " is a headerless app, which uses a simple builtin platform.", .fatal);
+    var report = try Report.initWithPath(allocator, "Build Not Supported", "The file ", info.app_path, " is a headerless app, which uses a simple builtin platform.", .fatal, .build);
 
     try report.document.addText("designed for tutorials and cannot be compiled to a standalone executable.");
     try report.document.addLineBreaks(2);
@@ -1135,7 +1135,7 @@ fn createBuildNotSupportedForHeaderlessReport(allocator: Allocator, info: anytyp
 fn createUnsupportedDefaultPlatformTargetReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The builtin platform cannot build executables for {s}.", .{info.target});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unsupported Default Platform Target", headline, .fatal);
+    var report = try Report.init(allocator, "Unsupported Default Platform Target", headline, .fatal, .build);
 
     try report.document.addText(
         "OpenBSD requires its system C runtime for process startup and kernel calls. " ++
@@ -1149,7 +1149,7 @@ fn createUnsupportedDefaultPlatformTargetReport(allocator: Allocator, info: anyt
 fn createUnsupportedOptLevelReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The optimization mode {s} is not implemented for {s} yet.", .{ info.opt, info.command });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Optimization Mode Not Implemented", headline, .fatal);
+    var report = try Report.init(allocator, "Optimization Mode Not Implemented", headline, .fatal, .build);
 
     try report.document.addText("Use ");
     try report.document.addAnnotated("--opt=dev", .emphasized);
@@ -1167,7 +1167,7 @@ fn createWasmMaximumMemoryTooLargeReport(allocator: Allocator, info: anytype) Al
         .{ info.target, info.maximum_memory, info.limit },
     );
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Invalid Target Configuration", headline, .fatal);
+    var report = try Report.init(allocator, "Invalid Target Configuration", headline, .fatal, .build);
     errdefer report.deinit();
 
     const explanation = try std.fmt.allocPrint(
@@ -1182,7 +1182,7 @@ fn createWasmMaximumMemoryTooLargeReport(allocator: Allocator, info: anytype) Al
 }
 
 fn createCompilationFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Compilation Failed", "Compilation of ", info.path, " failed.", .fatal);
+    var report = try Report.initWithPath(allocator, "Compilation Failed", "Compilation of ", info.path, " failed.", .fatal, .build);
 
     var buf: [32]u8 = undefined;
     const count_str = std.fmt.bufPrint(&buf, "{}", .{info.error_count}) catch "?";
@@ -1200,7 +1200,7 @@ fn createUnreportedErrorReport(allocator: Allocator, info: anytype) Allocator.Er
         .{info.err_name},
     );
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unreported Error", headline, .fatal);
+    var report = try Report.init(allocator, "Unreported Error", headline, .fatal, .build);
 
     try report.document.addText(
         "This is a bug in the compiler: whatever failed should have explained itself. " ++
@@ -1213,7 +1213,7 @@ fn createUnreportedErrorReport(allocator: Allocator, info: anytype) Allocator.Er
 fn createMissingHostSymbolsReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The platform's host inputs for target {s} do not define these symbols the application references.", .{info.target});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Missing Host Symbols", headline, .fatal);
+    var report = try Report.init(allocator, "Missing Host Symbols", headline, .fatal, .build);
 
     for (info.symbols) |symbol| {
         try report.document.addLineBreak();
@@ -1233,7 +1233,7 @@ fn createMissingHostSymbolsReport(allocator: Allocator, info: anytype) Allocator
 fn createProvidedValueTooLargeReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The value the application provides to the host as {s} is {d} bytes, and a dev executable for target {s} keeps room for at most {d} bytes per provided value.", .{ info.symbol, info.size, info.target, info.limit });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Provided Value Too Large", headline, .fatal);
+    var report = try Report.init(allocator, "Provided Value Too Large", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("A dev build places each value named in the platform header's ");
     try report.document.addAnnotated("provides", .emphasized);
@@ -1248,7 +1248,7 @@ fn createProvidedValueTooLargeReport(allocator: Allocator, info: anytype) Alloca
 fn createDevProgramTooLargeReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The application's code and data are too large for a dev executable for target {s}, which keeps them within 2 GiB of the host.", .{info.target});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Dev Program Too Large", headline, .fatal);
+    var report = try Report.init(allocator, "Dev Program Too Large", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("Build with ");
     try report.document.addAnnotated("--opt=size", .emphasized);
@@ -1261,7 +1261,7 @@ fn createDevProgramTooLargeReport(allocator: Allocator, info: anytype) Allocator
 fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The wasm module for target {s} would have {d} {s}, and WebAssembly engines reject a module with more than {d}.", .{ info.target, info.count, info.what, info.limit });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Wasm Module Too Large", headline, .fatal);
+    var report = try Report.init(allocator, "Wasm Module Too Large", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("Build with ");
     try report.document.addAnnotated("--opt=size", .emphasized);
@@ -1272,7 +1272,7 @@ fn createWasmEngineLimitReport(allocator: Allocator, info: anytype) Allocator.Er
 fn createWasmExportsUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The platform's exports for target {s} name these symbols, and neither the host nor the application defines them.", .{info.target});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Undefined Wasm Exports", headline, .fatal);
+    var report = try Report.init(allocator, "Undefined Wasm Exports", headline, .fatal, .build);
     for (info.symbols) |symbol| {
         try report.document.addLineBreak();
         try report.document.addText("    ");
@@ -1288,7 +1288,7 @@ fn createWasmExportsUndefinedReport(allocator: Allocator, info: anytype) Allocat
 fn createWasmSymbolsUndefinedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The wasm program for target {s} needs these symbols, and nothing that may define them does.", .{info.target});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Undefined Wasm Symbols", headline, .fatal);
+    var report = try Report.init(allocator, "Undefined Wasm Symbols", headline, .fatal, .build);
     for (info.symbols) |symbol| {
         try report.document.addLineBreak();
         try report.document.addText("    ");
@@ -1315,7 +1315,7 @@ fn createWasmSymbolsUndefinedReport(allocator: Allocator, info: anytype) Allocat
 fn createWasmImportConflictReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The wasm program for target {s} imports {s} from its embedder with two different signatures.", .{ info.target, info.symbol });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Conflicting Wasm Imports", headline, .fatal);
+    var report = try Report.init(allocator, "Conflicting Wasm Imports", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("Every declaration of a function the embedder provides must agree on its parameters and results.");
     return report;
@@ -1324,7 +1324,7 @@ fn createWasmImportConflictReport(allocator: Allocator, info: anytype) Allocator
 fn createWasmMemoryLayoutReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The wasm memory configuration for target {s} does not fit the program: {s} (needs {d}, configured {d}).", .{ info.target, info.what, info.needed, info.configured });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Wasm Memory Configuration", headline, .fatal);
+    var report = try Report.init(allocator, "Wasm Memory Configuration", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("Adjust the memory and stack settings in the platform header's ");
     try report.document.addAnnotated("targets", .emphasized);
@@ -1335,7 +1335,7 @@ fn createWasmMemoryLayoutReport(allocator: Allocator, info: anytype) Allocator.E
 fn createWasmHostUnsupportedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "A dev build cannot link the platform's wasm host for target {s}: {s}.", .{ info.target, info.reason });
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unsupported Wasm Host", headline, .fatal);
+    var report = try Report.init(allocator, "Unsupported Wasm Host", headline, .fatal, .build);
     try report.document.addLineBreaks(2);
     try report.document.addText("Build with ");
     try report.document.addAnnotated("--no-cache", .emphasized);
@@ -1346,7 +1346,7 @@ fn createWasmHostUnsupportedReport(allocator: Allocator, info: anytype) Allocato
 fn createUndefinedCompilerSymbolsReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The {s} link needed these symbols, which only the Roc compiler defines, and nothing defined them.", .{info.target_format});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Compiler Bug", headline, .fatal);
+    var report = try Report.init(allocator, "Compiler Bug", headline, .fatal, .build);
 
     for (info.symbols) |symbol| {
         try report.document.addLineBreak();
@@ -1379,7 +1379,7 @@ fn createShimGenerationFailedReport(allocator: Allocator, info: anytype) Allocat
 fn createInvalidUrlReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The URL is invalid: {s}.", .{info.url});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Invalid URL", headline, .runtime_error);
+    var report = try Report.init(allocator, "Invalid URL", headline, .runtime_error, .build);
 
     try report.document.addText("Reason: ");
     try report.document.addText(info.reason);
@@ -1388,7 +1388,7 @@ fn createInvalidUrlReport(allocator: Allocator, info: anytype) Allocator.Error!R
 }
 
 fn createBumpFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, info.title, "roc bump failed.", .runtime_error);
+    var report = try Report.init(allocator, info.title, "roc bump failed.", .runtime_error, .build);
 
     try report.document.addText(info.message);
 
@@ -1558,7 +1558,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
     else
         try std.fmt.allocPrint(allocator, "Failed to download from {s}.", .{info.url});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Download Failed", headline, .runtime_error);
+    var report = try Report.init(allocator, "Download Failed", headline, .runtime_error, .build);
 
     if (is_invalid_hash) {
         try report.document.addText("The url contains an invalid hash.");
@@ -1594,7 +1594,7 @@ fn createDownloadFailedReport(allocator: Allocator, info: anytype) Allocator.Err
 fn createPackageCacheErrorReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "Error with cached package {s}.", .{info.package});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Package Cache Error", headline, .runtime_error);
+    var report = try Report.init(allocator, "Package Cache Error", headline, .runtime_error, .build);
 
     try report.document.addText("Reason: ");
     try report.document.addText(info.reason);
@@ -1605,7 +1605,7 @@ fn createPackageCacheErrorReport(allocator: Allocator, info: anytype) Allocator.
 fn createInvalidShorthandReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "`{s}` is not a valid shorthand name.", .{info.name});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Invalid Shorthand", headline, .runtime_error);
+    var report = try Report.init(allocator, "Invalid Shorthand", headline, .runtime_error, .build);
 
     try report.document.addText("A shorthand starts with a lowercase letter, followed by lowercase letters, digits, or underscores. The name `roc` and Windows reserved device names such as `con` and `nul` are not allowed on any OS.");
     try report.document.addLineBreaks(2);
@@ -1620,7 +1620,7 @@ fn createInvalidShorthandReport(allocator: Allocator, info: anytype) Allocator.E
 fn createShorthandConflictReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "`{s}` is already installed from a different URL.", .{info.name});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Shorthand Conflict", headline, .runtime_error);
+    var report = try Report.init(allocator, "Shorthand Conflict", headline, .runtime_error, .build);
 
     try report.document.addText("Currently installed from:");
     try report.document.addLineBreak();
@@ -1640,7 +1640,7 @@ fn createShorthandConflictReport(allocator: Allocator, info: anytype) Allocator.
 fn createUnknownShorthandReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "Nothing is installed under the name `{s}` for this compiler version.", .{info.name});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unknown Shorthand", headline, .runtime_error);
+    var report = try Report.init(allocator, "Unknown Shorthand", headline, .runtime_error, .build);
 
     const install_hint = try std.fmt.allocPrint(allocator, "To install something under that name, run: roc install {s} <URL>", .{info.name});
     defer allocator.free(install_hint);
@@ -1656,7 +1656,7 @@ fn createUnknownShorthandReport(allocator: Allocator, info: anytype) Allocator.E
 fn createInstallEntryCorruptReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The installation under `{s}` is corrupt or incomplete.", .{info.name});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Corrupt Installation", headline, .runtime_error);
+    var report = try Report.init(allocator, "Corrupt Installation", headline, .runtime_error, .build);
 
     try report.document.addText("    ");
     try report.document.addAnnotated(info.path, .path);
@@ -1672,7 +1672,7 @@ fn createInstallEntryCorruptReport(allocator: Allocator, info: anytype) Allocato
 }
 
 fn createInstallDirUnavailableReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.init(allocator, "Install Directory Unavailable", "I could not determine the install directory.", .runtime_error);
+    var report = try Report.init(allocator, "Install Directory Unavailable", "I could not determine the install directory.", .runtime_error, .build);
 
     try report.document.addText("Reason: ");
     try report.document.addText(info.reason);
@@ -1685,7 +1685,7 @@ fn createInstallDirUnavailableReport(allocator: Allocator, info: anytype) Alloca
 fn createInstallBundleMissingMainReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "The bundle downloaded from {s} has no main.roc at its root.", .{info.url});
     defer allocator.free(headline);
-    var report = try Report.init(allocator, "Invalid Bundle", headline, .runtime_error);
+    var report = try Report.init(allocator, "Invalid Bundle", headline, .runtime_error, .build);
 
     try report.document.addText("I looked for:");
     try report.document.addLineBreak();
@@ -1708,7 +1708,7 @@ fn createChildProcessSpawnFailedReport(allocator: Allocator, info: anytype) Allo
 fn createChildProcessFailedReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "Process {s} exited with code {d}.", .{ info.command, info.exit_code });
     defer allocator.free(headline);
-    const report = try Report.init(allocator, "Process Failed", headline, .runtime_error);
+    const report = try Report.init(allocator, "Process Failed", headline, .runtime_error, .build);
 
     return report;
 }
@@ -1716,7 +1716,7 @@ fn createChildProcessFailedReport(allocator: Allocator, info: anytype) Allocator
 fn createChildProcessSignaledReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
     const headline = try std.fmt.allocPrint(allocator, "Process {s} was terminated by signal {d}.", .{ info.command, info.signal });
     defer allocator.free(headline);
-    const report = try Report.init(allocator, "Process Signaled", headline, .runtime_error);
+    const report = try Report.init(allocator, "Process Signaled", headline, .runtime_error, .build);
 
     return report;
 }
@@ -1730,7 +1730,7 @@ fn createSharedMemoryFailedReport(allocator: Allocator, info: anytype) Allocator
 }
 
 fn createExpectedAppHeaderReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Expected App Header", "Expected an app header in ", info.path, ".", .runtime_error);
+    var report = try Report.initWithPath(allocator, "Expected App Header", "Expected an app header in ", info.path, ".", .runtime_error, .build);
 
     try report.document.addText("but found: ");
     try report.document.addAnnotated(info.found, .emphasized);
@@ -1751,7 +1751,7 @@ fn createExpectedAppHeaderReport(allocator: Allocator, info: anytype) Allocator.
 }
 
 fn createExpectedPlatformStringReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "Expected Platform String", "Expected a platform string in the app header of ", info.path, ".", .runtime_error);
+    var report = try Report.initWithPath(allocator, "Expected Platform String", "Expected a platform string in the app header of ", info.path, ".", .runtime_error, .build);
 
     try report.document.addText("Example:");
     try report.document.addLineBreak();
@@ -1767,7 +1767,7 @@ fn createModuleInitFailedReport(allocator: Allocator, info: anytype) Allocator.E
 }
 
 fn createNoExportsFoundReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    var report = try Report.initWithPath(allocator, "No Exports Found", "No exports were found in ", info.path, ".", .runtime_error);
+    var report = try Report.initWithPath(allocator, "No Exports Found", "No exports were found in ", info.path, ".", .runtime_error, .build);
 
     try report.document.addText("Ensure the module exports at least one definition.");
 

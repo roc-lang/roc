@@ -584,7 +584,7 @@ pub const ReportBuilder = struct {
         expected_snapshot: SnapshotContentIdx,
         hints: []const []const Doc,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         if (self.method_conflict) |conflict| {
             const operator: ?[]const u8 = if (conflict.from_operator) self.getOperatorForMethod(conflict.method_name) else null;
@@ -751,7 +751,7 @@ pub const ReportBuilder = struct {
         actual_snapshot: SnapshotContentIdx,
         hints: []const []const Doc,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(title, self, &report, &report.headline);
 
@@ -786,7 +786,7 @@ pub const ReportBuilder = struct {
         title: []const Doc,
         hints: []const []const Doc,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(title, self, &report, &report.headline);
 
@@ -1873,7 +1873,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a `?` whose early return does not match the function body
     fn buildTryOperatorReport(self: *Self, types: TypePair, actual_region: Region, ctx: Context.TryReturnContext) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("This"),
@@ -2006,7 +2006,7 @@ pub const ReportBuilder = struct {
         actual_region: Region,
         ctx: Context.FnCallNonFunctionContext,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Not A Function", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Not A Function", "", .runtime_error, .source);
         errdefer report.deinit();
         if (ctx.fn_name) |fn_name| {
             try D.renderSliceInto(&.{
@@ -2057,7 +2057,7 @@ pub const ReportBuilder = struct {
             }
         };
 
-        var report = try Report.init(self.gpa, title, "", .runtime_error);
+        var report = try Report.init(self.gpa, title, "", .runtime_error, .source);
         errdefer report.deinit();
         if (ctx.fn_name) |fn_name| {
             try D.renderSliceInto(&.{
@@ -2172,7 +2172,7 @@ pub const ReportBuilder = struct {
         types: TypePair,
         ctx: Context.FnCallArgsConflictContext,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
 
         // Each operand is named by at most two fragments.
@@ -2260,7 +2260,7 @@ pub const ReportBuilder = struct {
         types: TypePair,
         actual_region: Region,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Invalid Nominal Tag", "I'm having trouble with this nominal tag.", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid Nominal Tag", "I'm having trouble with this nominal tag.", .runtime_error, .source);
         errdefer report.deinit();
 
         // Create actual tag str
@@ -2348,7 +2348,7 @@ pub const ReportBuilder = struct {
         headline: []const u8,
         found_intro: []const u8,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, title, headline, .runtime_error);
+        var report = try Report.init(self.gpa, title, headline, .runtime_error, .source);
         errdefer report.deinit();
 
         try self.addSourceRegionOf(&report.document, actual_region, .error_highlight);
@@ -2459,7 +2459,7 @@ pub const ReportBuilder = struct {
         else
             data.type_name;
 
-        var report = try Report.init(self.gpa, title, "", .runtime_error);
+        var report = try Report.init(self.gpa, title, "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The type"),
@@ -2489,7 +2489,7 @@ pub const ReportBuilder = struct {
         else
             data.type_name;
 
-        var report = try Report.init(self.gpa, "Recursive Alias", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Recursive Alias", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The type alias"),
@@ -2518,7 +2518,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: NotAWhereAlias,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Not a Where Alias", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Not a Where Alias", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("A where clause can only name a where alias, but"),
@@ -2544,7 +2544,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: WhereAliasInTypePosition,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Where Alias Used as a Type", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Where Alias Used as a Type", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.ident(data.name).withAnnotation(.type_variable),
@@ -2568,7 +2568,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: RecursiveWhereAlias,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Recursive Where Alias", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Recursive Where Alias", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The where alias"),
@@ -2589,7 +2589,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for a where constraint whose receiver is not owned by this annotation.
     fn buildRedundantOpenTagUnionReport(self: *Self, data: RedundantOpenTagUnion) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Redundant Open Tag Union", "This tag union has an explicit `..`, but it is already implicitly open.", .warning);
+        var report = try Report.init(self.gpa, "Redundant Open Tag Union", "This tag union has an explicit `..`, but it is already implicitly open.", .warning, .source);
         errdefer report.deinit();
 
         try self.addSourceWarningRegion(&report, data.region);
@@ -2609,7 +2609,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: WhereClauseReceiverNotIntroduced,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Unbound Where Receiver", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Unbound Where Receiver", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The type variable"),
@@ -2635,7 +2635,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: WhereRequirementNotFunction,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Where Requirement Not A Function", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Where Requirement Not A Function", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("This"),
@@ -2718,7 +2718,7 @@ pub const ReportBuilder = struct {
             .copied = data.copied,
         })) |report| return report;
 
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
         if (data.owner_region != null and data.origin == .where_clause) {
             try self.renderOwnedObligationMissingMethodHeadline(&report, data.method_name);
@@ -2798,7 +2798,7 @@ pub const ReportBuilder = struct {
     ) Allocator.Error!Report {
         const is_eq = data.method_name.eql(self.can_ir.idents.is_eq);
         const is_hash = data.method_name.eql(self.can_ir.idents.to_hash);
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
         const row_kind_text = switch (annotated_row.kind) {
             .tag_union => "a tag union with",
@@ -2963,7 +2963,7 @@ pub const ReportBuilder = struct {
         const is_from_binop = data.origin == .desugared_binop;
         const mb_operator = self.getOperatorForMethod(data.method_name);
 
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
         if (is_from_binop and mb_operator != null) {
             try D.renderSliceInto(&.{
@@ -3112,7 +3112,7 @@ pub const ReportBuilder = struct {
             .structure, .alias, .recursive, .err => null,
         };
 
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
 
         var subject_buffer: [4]Doc = undefined;
@@ -3209,7 +3209,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: LocalValueMethod,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Method Is a Local Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Method Is a Local Value", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.ident(data.method_name).withAnnotation(.inline_code),
@@ -3242,7 +3242,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: RecursiveDispatch,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Recursive Dispatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Recursive Dispatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The type requirements for"),
@@ -3339,7 +3339,7 @@ pub const ReportBuilder = struct {
         data: LiteralMismatch,
     ) Allocator.Error!Report {
         if (data.copied) |copied| {
-            var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a string literal in the definition it uses to have a non-string type.", .runtime_error);
+            var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a string literal in the definition it uses to have a non-string type.", .runtime_error, .source);
             errdefer report.deinit();
             try self.addCopiedLiteralHighlights(&report, copied, data.string_literal_region, "The string literal is here:");
             try self.addDeterminedType(&report, data.dispatcher_snapshot);
@@ -3347,7 +3347,7 @@ pub const ReportBuilder = struct {
             return report;
         }
 
-        var report = try Report.init(self.gpa, "Type Mismatch", "This string literal is being used where a non-string type is needed.", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "This string literal is being used where a non-string type is needed.", .runtime_error, .source);
         errdefer report.deinit();
 
         const literal_region = data.string_literal_region orelse data.dispatcher_region;
@@ -3395,7 +3395,7 @@ pub const ReportBuilder = struct {
         data: LiteralMismatch,
     ) Allocator.Error!Report {
         if (data.copied) |copied| {
-            var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a number in the definition it uses to have a non-number type.", .runtime_error);
+            var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a number in the definition it uses to have a non-number type.", .runtime_error, .source);
             errdefer report.deinit();
             try self.addCopiedLiteralHighlights(&report, copied, data.num_literal.?.region, "The number is here:");
             try self.addDeterminedType(&report, data.dispatcher_snapshot);
@@ -3403,7 +3403,7 @@ pub const ReportBuilder = struct {
             return report;
         }
 
-        var report = try Report.init(self.gpa, "Type Mismatch", "This number is being used where a non-number type is needed.", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "This number is being used where a non-number type is needed.", .runtime_error, .source);
         errdefer report.deinit();
 
         const snapshot_str = try report.addOwnedString(try self.getFormattedString(data.dispatcher_snapshot));
@@ -3547,7 +3547,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: InvalidNumericLiteral,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Invalid Number", "This number literal does not fit in the inferred type.", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid Number", "This number literal does not fit in the inferred type.", .runtime_error, .source);
         errdefer report.deinit();
 
         const expected_type = try report.addOwnedString(try self.getFormattedString(data.expected_type));
@@ -3568,7 +3568,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: TupleAccessNeedsAnnotation,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Ambiguous Tuple Access", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Ambiguous Tuple Access", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const field_text = try std.fmt.allocPrint(self.gpa, ".{d}", .{data.elem_index});
@@ -3595,7 +3595,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: InvalidTupleAccess,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Invalid Tuple Access", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid Tuple Access", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const message = switch (data.reason) {
@@ -3633,7 +3633,7 @@ pub const ReportBuilder = struct {
             .quote, .interpolation => "Nothing in this definition's type determines the type of this string literal, so it was given the default type",
         };
 
-        var report = try Report.init(self.gpa, "Literal Defaulted", "", .warning);
+        var report = try Report.init(self.gpa, "Literal Defaulted", "", .warning, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes(intro),
@@ -3662,7 +3662,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: TypeDoesNotSupportEquality,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Does Not Support Equality", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Does Not Support Equality", "", .runtime_error, .source);
         errdefer report.deinit();
         if (data.owner_region != null and data.origin == .where_clause) {
             try D.renderSliceInto(&.{
@@ -3721,7 +3721,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: TypeDoesNotSupportMap,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Does Not Support Map", "This type does not have an unambiguous direct tag payload for compiler-derived mapping.", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Does Not Support Map", "This type does not have an unambiguous direct tag payload for compiler-derived mapping.", .runtime_error, .source);
         errdefer report.deinit();
 
         try self.addConstraintFailureHighlight(&report, data.owner_region, data.fn_region);
@@ -3749,7 +3749,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: UndeterminedCodecType,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The compiler derives"),
@@ -3786,7 +3786,7 @@ pub const ReportBuilder = struct {
             .string_literal_shared_with_number, .number_literal_shared_with_string => return self.buildUndeterminedSharedLiteralType(data),
         }
 
-        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Method", "", .runtime_error, .source);
         errdefer report.deinit();
         const subject: []const u8 = switch (data.subject) {
             .number_literal => "This number's type never resolved to a concrete type, so it has no",
@@ -3872,7 +3872,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: UndeterminedType,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         const headline: []const u8 = switch (data.subject) {
             .string_literal_shared_with_number => "This string literal must have the same type as a number literal, and nothing in this program determines a type that can be both.",
@@ -3907,7 +3907,7 @@ pub const ReportBuilder = struct {
         tie: problem_mod.InterpolationTie,
         leaf: TypePair,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
 
         if (tie.interpolation_region) |interpolation_region| {
@@ -4006,7 +4006,7 @@ pub const ReportBuilder = struct {
         const best_suggestion = self.typo_suggestions.items[0];
 
         // Create report directly and render dynamic suggestions inline
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("This record does not have a field named"),
@@ -4108,7 +4108,7 @@ pub const ReportBuilder = struct {
         actual_region: Region,
         fdm: diff.FieldDefaultMismatch,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Incompatible Defaults", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Incompatible Defaults", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4173,7 +4173,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: problem_mod.DefaultConstrainsTypeParameter,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Default Constrains A Type Parameter", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Default Constrains A Type Parameter", "", .runtime_error, .source);
         errdefer report.deinit();
 
         if (data.method_name) |method_name| {
@@ -4217,7 +4217,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: EffectfulDefaultValue,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Effectful Default Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Effectful Default Value", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4237,7 +4237,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: RecursiveDefaultValue,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Recursive Default Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Recursive Default Value", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4257,7 +4257,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: CircularValueDefinition,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Circular Value Definition", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Circular Value Definition", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_ident = try report.addOwnedString(self.can_ir.getIdent(data.ident));
@@ -4275,7 +4275,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: OptionalAccessOfRequiredField,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Optional Access Of Required Field", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Optional Access Of Required Field", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4307,7 +4307,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: DerivedParserErrorRow,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Parser Error Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Parser Error Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4340,7 +4340,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: DerivedCodecOpenRecord,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Record Fields Not Known", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Record Fields Not Known", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const action = switch (data.direction) {
@@ -4397,7 +4397,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: problem_mod.UnsetOfRequiredField,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Unset Of Required Field", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Unset Of Required Field", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4422,7 +4422,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: problem_mod.UnsetOfDefaultedField,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Unset Of Defaulted Field", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Unset Of Defaulted Field", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -4449,7 +4449,7 @@ pub const ReportBuilder = struct {
         field_name: Ident.Idx,
         source_region: Region,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Type Mismatch", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The"),
@@ -4756,7 +4756,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: CannotAccessOpaqueNominal,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Cannot Use Opaque Nominal Type", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Cannot Use Opaque Nominal Type", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("You're attempting to create an instance of"),
@@ -4786,7 +4786,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: AliasNamesNoNominalType,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Expected Nominal Type", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Expected Nominal Type", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("You are using the type"),
@@ -4813,7 +4813,7 @@ pub const ReportBuilder = struct {
         self: *Self,
         data: NominalTypeResolutionFailed,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compiler Bug", "An internal compiler error occurred while checking this nominal type usage.", .runtime_error);
+        var report = try Report.init(self.gpa, "Compiler Bug", "An internal compiler error occurred while checking this nominal type usage.", .runtime_error, .build);
         errdefer report.deinit();
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
@@ -5179,7 +5179,7 @@ pub const ReportBuilder = struct {
         else
             data.type_name;
 
-        var report = try Report.init(self.gpa, "Invalid Recursive Type", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid Recursive Type", "", .runtime_error, .source);
         errdefer report.deinit();
 
         switch (data.kind) {
@@ -5254,7 +5254,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildInfiniteTypeReport(self: *Self, data: VarWithSnapshot) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Infinite Type", "I am inferring a weird self-referential type.", .runtime_error);
+        var report = try Report.init(self.gpa, "Infinite Type", "I am inferring a weird self-referential type.", .runtime_error, .source);
         errdefer report.deinit();
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
@@ -5280,7 +5280,7 @@ pub const ReportBuilder = struct {
             .tag_union => .{ "Conflicting Tag", "tag", "payloads", "A tag union has each tag once, so every occurrence of a tag must have the same payload." },
             .record => .{ "Conflicting Field", "field", "types", "A record has each field once, so every occurrence of a field must have the same type." },
         };
-        var report = try Report.init(self.gpa, title, "", .runtime_error);
+        var report = try Report.init(self.gpa, title, "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The"),
@@ -5325,7 +5325,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildAnonymousRecursionReport(self: *Self, data: VarWithSnapshot) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Anonymous Recursion", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Anonymous Recursion", "", .runtime_error, .source);
         errdefer report.deinit();
         if (data.def_name) |def_name| {
             try D.renderSliceInto(&.{
@@ -5365,7 +5365,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildLocalTypeEscapeReport(self: *Self, data: LocalTypeEscape) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Local Type Escapes", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Local Type Escapes", "", .runtime_error, .source);
         errdefer report.deinit();
         const subject: D = if (data.def_name) |def_name| D.ident(def_name).withAnnotation(.inline_code) else D.bytes("this definition");
         if (data.owner_name) |owner_name| {
@@ -5462,7 +5462,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildPolymorphicValueReport(self: *Self, data: VarWithSnapshot) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Polymorphic Value", "This top-level value still has an unresolved polymorphic type.", .runtime_error);
+        var report = try Report.init(self.gpa, "Polymorphic Value", "This top-level value still has an unresolved polymorphic type.", .runtime_error, .source);
         errdefer report.deinit();
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
@@ -5481,7 +5481,7 @@ pub const ReportBuilder = struct {
 
     fn buildPlatformHostedSection(self: *Self, data: PlatformHostedSection) Allocator.Error!Report {
         const name = self.problems.getExtraString(data.name);
-        var report = try Report.init(self.gpa, "Invalid Hosted Section", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid Hosted Section", "", .runtime_error, .source);
         errdefer report.deinit();
         switch (data.reason) {
             .function_not_in_section => try D.renderSliceInto(&.{
@@ -5547,7 +5547,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildPlatformDefNotFound(self: *Self, data: PlatformDefNotFound) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Missing Platform Required Definition", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Missing Platform Required Definition", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The platform expects your"),
@@ -5597,7 +5597,7 @@ pub const ReportBuilder = struct {
         region: Region,
         details: []const D,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, title, headline, severity);
+        var report = try Report.init(self.gpa, title, headline, severity, .source);
         errdefer report.deinit();
 
         try self.addSourceHighlightRegion(&report, region);
@@ -5646,7 +5646,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildPolymorphicProvidedFunctionReport(self: *Self, data: problem_mod.PolymorphicProvidedFunction) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Polymorphic Provided Function", "A function provided to the host cannot have type variables.", .runtime_error);
+        var report = try Report.init(self.gpa, "Polymorphic Provided Function", "A function provided to the host cannot have type variables.", .runtime_error, .source);
         errdefer report.deinit();
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         try report.document.addLineBreaks(2);
@@ -5701,7 +5701,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulFunctionNameReport(self: *Self, data: EffectfulFunctionName) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Effectful Function Name", "This function performs an effect, so its name must end in `!`.", .warning);
+        var report = try Report.init(self.gpa, "Effectful Function Name", "This function performs an effect, so its name must end in `!`.", .warning, .source);
         errdefer report.deinit();
 
         try self.addSourceWarningRegion(&report, data.region);
@@ -6177,7 +6177,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildHostedWhereRequirementReport(self: *Self, data: HostedWhereRequirement) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Hosted Function In Where Clause", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Hosted Function In Where Clause", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.ident(data.dispatcher_name).withAnnotation(.inline_code),
@@ -6209,7 +6209,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildCapturingMethodReport(self: *Self, data: CapturingMethod) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Method Captures a Local Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Method Captures a Local Value", "", .runtime_error, .source);
         errdefer report.deinit();
 
         if (data.referenced_name.eql(data.captured_name)) {
@@ -6247,7 +6247,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildDerivedMethodValueUseReport(self: *Self, data: DerivedMethodValueUse) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Derived Method Used As Value", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Derived Method Used As Value", "", .runtime_error, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -6266,7 +6266,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildUnsupportedGeneratedMethodReport(self: *Self, data: UnsupportedGeneratedMethod) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Unsupported Generated Method", "", .warning);
+        var report = try Report.init(self.gpa, "Unsupported Generated Method", "", .warning, .source);
         errdefer report.deinit();
 
         try D.renderSliceInto(&.{
@@ -6304,6 +6304,7 @@ pub const ReportBuilder = struct {
             if (data.called) "Associated Function Not Found" else "Associated Constant Not Found",
             "",
             .runtime_error,
+            .source,
         );
         errdefer report.deinit();
 
@@ -6331,7 +6332,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildPolymorphicValueAnnotationReport(self: *Self, data: PolymorphicValueAnnotation) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Value Is Not Polymorphic", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Value Is Not Polymorphic", "", .runtime_error, .source);
         errdefer report.deinit();
 
         const name_text: ?[]const u8 = if (data.name_region) |name_region|
@@ -6491,7 +6492,7 @@ pub const ReportBuilder = struct {
     /// Build a report for a literal that its type's compile-time conversion
     /// (`from_numeral` or `from_quote`) rejected.
     fn buildComptimeInvalidLiteralReport(self: *Self, data: anytype, title: []const u8, headline: []const u8) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, title, headline, .runtime_error);
+        var report = try Report.init(self.gpa, title, headline, .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_message = try report.addOwnedString(
@@ -6524,7 +6525,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildComptimeInvalidInterpolationReport(self: *Self, data: ComptimeInvalidInterpolation) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Invalid String Interpolation", "The from_interpolation implementation for this string interpolation's type rejected it.", .runtime_error);
+        var report = try Report.init(self.gpa, "Invalid String Interpolation", "The from_interpolation implementation for this string interpolation's type rejected it.", .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_message = try report.addOwnedString(
@@ -6562,7 +6563,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildComptimeCrashReport(self: *Self, data: ComptimeCrash) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Crash", "This definition crashed during compile-time evaluation.", .runtime_error);
+        var report = try Report.init(self.gpa, "Compile Time Crash", "This definition crashed during compile-time evaluation.", .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_message = try report.addOwnedString(
@@ -6606,7 +6607,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for compile-time expect failure
     fn buildComptimeExpectFailedReport(self: *Self, data: ComptimeExpectFailed) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Expect Failed", "This expect failed during compile-time evaluation.", .runtime_error);
+        var report = try Report.init(self.gpa, "Compile Time Expect Failed", "This expect failed during compile-time evaluation.", .runtime_error, .source);
         errdefer report.deinit();
         const owned_message = try report.addOwnedString(
             self.problems.getExtraString(data.message),
@@ -6644,7 +6645,7 @@ pub const ReportBuilder = struct {
 
     /// Build a report for compile-time evaluation error
     fn buildComptimeEvalErrorReport(self: *Self, data: ComptimeEvalError) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Compile Time Eval Error", "This definition could not be evaluated at compile time.", .runtime_error);
+        var report = try Report.init(self.gpa, "Compile Time Eval Error", "This definition could not be evaluated at compile time.", .runtime_error, .source);
         errdefer report.deinit();
 
         const owned_error_name = try report.addOwnedString(
@@ -6665,7 +6666,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildNonExhaustiveMatchReport(self: *Self, data: NonExhaustiveMatch) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Non Exhaustive Match", "This match expression doesn't cover all possible cases.", .runtime_error);
+        var report = try Report.init(self.gpa, "Non Exhaustive Match", "This match expression doesn't cover all possible cases.", .runtime_error, .source);
         errdefer report.deinit();
 
         // Add source region highlighting
@@ -6712,7 +6713,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildNonExhaustiveDestructureReport(self: *Self, data: NonExhaustiveDestructure) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Non Exhaustive Destructure", "This destructuring pattern doesn't cover all possible cases.", .runtime_error);
+        var report = try Report.init(self.gpa, "Non Exhaustive Destructure", "This destructuring pattern doesn't cover all possible cases.", .runtime_error, .source);
         errdefer report.deinit();
 
         try self.addSourceHighlightRegion(&report, self.can_ir.store.getPatternRegion(data.pattern));
@@ -6846,7 +6847,7 @@ pub const ReportBuilder = struct {
     ) Allocator.Error!Report {
         const store = &self.can_ir.store;
 
-        var report = try Report.init(self.gpa, title, "", .warning);
+        var report = try Report.init(self.gpa, title, "", .warning, .source);
         errdefer report.deinit();
         if (part.alternativeIndex()) |alternative_index| {
             try D.renderSliceInto(&.{
@@ -6877,7 +6878,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildMatchAltBinderMissingReport(self: *Self, data: MatchAltBinderMissing) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Name Not Bound In Every Alternative", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Name Not Bound In Every Alternative", "", .runtime_error, .source);
         errdefer report.deinit();
         try D.renderSliceInto(&.{
             D.bytes("The"),
@@ -6906,7 +6907,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildDiscardedVarUpdateReport(self: *Self, data: DiscardedVarUpdate) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Discarded Var Update", "", .warning);
+        var report = try Report.init(self.gpa, "Discarded Var Update", "", .warning, .source);
         errdefer report.deinit();
         const var_name = D.ident(data.var_ident).withAnnotation(.inline_code);
         try D.renderSliceInto(&.{
@@ -6947,7 +6948,7 @@ pub const ReportBuilder = struct {
     }
 
     fn buildComptimeConditionReport(self: *Self, data: ComptimeCondition) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Unconditional Condition", "", .warning);
+        var report = try Report.init(self.gpa, "Unconditional Condition", "", .warning, .source);
         errdefer report.deinit();
 
         const noun = switch (data.kind) {

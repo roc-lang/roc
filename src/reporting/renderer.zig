@@ -1566,7 +1566,7 @@ test "report source selection uses only top-level source blocks and explicit foc
 test "issue 13070: focused report location and carets use the pattern inside its context" {
     // https://github.com/roc-lang/roc/issues/13070
     // The excerpt starts at `match`, but the diagnostic belongs to `Gren`.
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These can never match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(.{
         .line_text = "    match color {\n        Red => \"red\"\n        Gren => \"green\"\n    }",
@@ -1622,7 +1622,7 @@ test "terminal source locations are relative to the configured working directory
         var config = ReportingConfig.initColorTerminal();
         config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error);
+        var report = try Report.init(gpa, "Type Mismatch", "The types do not match.", .runtime_error, .source);
         defer report.deinit();
         const region = @import("base").RegionInfo{
             .start_line_idx = 0,
@@ -1666,7 +1666,7 @@ test "focused primary and secondary snippets preserve all underlines and row ind
         \\}
         \\
     ;
-    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error);
+    var report = try Report.init(testing.allocator, "Type Mismatch", "These patterns cannot match.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceCodeWithUnderlines(display, &underlines);
     try report.document.addText("Another occurrence.");
@@ -1688,7 +1688,7 @@ test "every target shows annotated paths relative to the working directory" {
         var config = initial;
         config.source_path_base = canonicalTestPathBase(base);
         config.color_preference = .never;
-        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal);
+        var report = try Report.initWithPath(gpa, "File Not Found", "I could not find the file ", path, ".", .fatal, .build);
         defer report.deinit();
         try report.document.addText("Searched in ");
         try report.document.addAnnotated(path, .path);
@@ -1767,7 +1767,7 @@ test "bidi controls are visible in every diagnostic target" {
     for (bidi.controls) |control| {
         const text = try std.mem.concat(gpa, u8, &.{ "before ", control.utf8, " after." });
         defer gpa.free(text);
-        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error);
+        var report = try Report.init(gpa, "Bidi Test", text, .runtime_error, .source);
         defer report.deinit();
         try report.document.addText(text);
         try report.document.addRaw(text);

@@ -4009,7 +4009,7 @@ fn truncateTypeLabel(rendered: []const u8) []const u8 {
 test "bidi diagnostic range uses original UTF-16 source positions" {
     const source = "# \u{1F642} \u{5D0}\u{5D1}\u{202E}\n";
     const start = std.mem.find(u8, source, "\u{202E}").?;
-    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error);
+    var report = try reporting.Report.init(std.testing.allocator, "Bidi Test", "A control is forbidden.", .runtime_error, .source);
     defer report.deinit();
     try report.document.addSourceRegion(.{
         .start_line_idx = 0,
