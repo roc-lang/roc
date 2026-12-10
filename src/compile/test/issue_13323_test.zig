@@ -49,13 +49,37 @@ var measured_block: usize = 0;
 fn measure(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    const store = &lowered.lir_result.store;
+    const roots = lowered.lir_result.root_procs.items;
+    const entrypoints = try allocator.alloc(llvm_codegen.MonoLlvmCodeGen.Entrypoint, roots.len);
+    defer allocator.free(entrypoints);
+    const names = try allocator.alloc([]u8, roots.len);
+    defer allocator.free(names);
+    var built: usize = 0;
+    defer for (names[0..built]) |name| allocator.free(name);
+    defer for (entrypoints[0..built]) |entrypoint| allocator.free(entrypoint.arg_layouts);
+    for (roots, entrypoints, names, 0..) |root, *entrypoint, *name, i| {
+        name.* = try std.fmt.allocPrint(allocator, "issue_13323_root_{d}", .{i});
+        errdefer allocator.free(name.*);
+        entrypoint.* = .{
+            .symbol_name = name.*,
+            .proc = root,
+            .arg_layouts = try eval.InspectedRun.mainProcArgLayouts(allocator, store, root),
+            .ret_layout = store.getProcSpec(root).ret_layout,
+        };
+        built += 1;
+    }
+
     var bitcode = generate: {
-        var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, builtin.target);
+        var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(allocator, store, builtin.target);
         defer codegen.deinit();
         codegen.layout_store = &lowered.lir_result.layouts;
-        break :generate codegen.generateEntrypointModule("issue_13323", &.{}) catch |err| switch (err) {
+        break :generate codegen.generateEntrypointModule("issue_13323", entrypoints) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.TestUnexpectedResult,
+            else => {
+                std.debug.print("LLVM module generation failed: {t}\n", .{err});
+                return error.TestUnexpectedResult;
+            },
         };
     };
     defer bitcode.deinit();
@@ -70,17 +94,32 @@ fn measure(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLi
 
     var compile_options = eval.InspectedRun.llvmCompileOptions(allocator, lowered.target_usize, .O3) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TestUnexpectedResult,
+        else => {
+            std.debug.print("LLVM compile options failed: {t}\n", .{err});
+            return error.TestUnexpectedResult;
+        },
     };
     defer compile_options.deinit(allocator);
     compile_options.options.codegen_ir_path = ir_path_z.ptr;
+    var diagnostic = llvm_compile.compile.Diagnostic.init(allocator);
+    defer diagnostic.deinit();
+    compile_options.options.diagnostic = &diagnostic;
     const object = llvm_compile.compileBitcodeModulesToObject(allocator, io, &.{bitcode.bitcode}, compile_options.options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.TestUnexpectedResult,
+        else => {
+            std.debug.print("LLVM compile failed: {t}: {s}\n", .{ err, diagnostic.message orelse "" });
+            return error.TestUnexpectedResult;
+        },
     };
     allocator.free(object);
 
-    const ir = tmp.dir.readFileAlloc(io, "codegen.ll", allocator, .unlimited) catch return error.TestUnexpectedResult;
+    const ir = tmp.dir.readFileAlloc(io, "codegen.ll", allocator, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.debug.print("reading the code generation IR failed: {t}\n", .{err});
+            return error.TestUnexpectedResult;
+        },
+    };
     defer allocator.free(ir);
     measured_block = longestBlock(ir);
 }
