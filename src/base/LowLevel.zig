@@ -118,9 +118,8 @@ pub const LowLevel = enum(u16) {
     list_clear,
     list_map_prepare_reuse,
     /// Whether `List.map` may write its output into the prepared list's
-    /// allocation. Its last operand is `typeOnlyOperands`' output list, whose
-    /// item type is the one the in-place loop writes: the transform's result
-    /// type is that of a reference that may never be called.
+    /// allocation. Its second operand is `typeOnlyOperands`' output list,
+    /// whose item type is the one the in-place loop writes.
     list_map_can_reuse,
     /// Retypes the prepared list to the output list's type, which its
     /// type-only second operand has.
@@ -945,7 +944,7 @@ pub const LowLevel = enum(u16) {
     /// layouts of its operands and result, so every specialization of its
     /// wrapper whose closed request types commit the same layouts emits the
     /// same procedure. An operation whose lowering reads a solved type (for
-    /// example `list_map_can_reuse`, which relates its transform's function
+    /// example `list_map_can_reuse`, which reads its type-only output list's
     /// type) or program-wide lowering state (`dict_pseudo_seed`) is not a
     /// member, and neither is any operation whose meaning depends on anything
     /// but its operands' runtime representation.

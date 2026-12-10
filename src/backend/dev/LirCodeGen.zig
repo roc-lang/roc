@@ -2366,8 +2366,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     return self.emitValueLocal(GuardedList.at(args, 0));
                 },
                 .list_map_can_reuse => {
-                    // list_map_can_reuse(list, transform) -> U8; only the list is inspected.
-                    std.debug.assert(args.len == 2);
+                    // list_map_can_reuse(list) -> U8
+                    std.debug.assert(args.len == 1);
                     // On a width where the element layouts are not
                     // interchangeable, the in-place branch is statically dead;
                     // resolve to a constant 0 so the runtime check never runs.

@@ -4671,7 +4671,7 @@ Builtin :: [].{
 			# Read only for its type, the returned list's, which the reuse check
 			# compares with the input's and the retyped buffer takes.
 			output = []
-			match list_map_can_reuse(prepared_list, transform, output) {
+			match list_map_can_reuse(prepared_list, output) {
 				1 => {
 					length = prepared_list.len()
 					var $out = list_map_cast_unsafe(prepared_list, output)
@@ -4929,7 +4929,7 @@ Builtin :: [].{
 			# Read only for its type, the returned list's, which the reuse check
 			# compares with the input's and the retyped buffer takes.
 			output = []
-			match list_map_can_reuse(prepared, transform, output) {
+			match list_map_can_reuse(prepared, output) {
 				1 => {
 					# Each Ok value goes into the lowest emptied slot, so the kept
 					# values stay in order and the slots past them hold nothing to
@@ -4986,7 +4986,7 @@ Builtin :: [].{
 			# Read only for its type, the returned list's, which the reuse check
 			# compares with the input's and the retyped buffer takes.
 			output = []
-			match list_map_can_reuse(prepared, transform, output) {
+			match list_map_can_reuse(prepared, output) {
 				1 => {
 					# Each Err value goes into the lowest emptied slot, as in
 					# List.keep_oks.
@@ -28187,11 +28187,8 @@ list_map_prepare_reuse : List(input) -> List(input)
 # interchangeable, which lets lowering drop the in-place branch entirely.
 # The output list is never evaluated: its type is the returned list's, so its
 # item is the one the in-place loop writes.
-# The transform relates its parameter to the input's items; its result type is
-# not compared, so a transform that wraps the written item (as keep_oks's does)
-# may be passed.
 # Note: success is U8 (0 = false, 1 = true) since Bool is not available at top level
-list_map_can_reuse : List(input), (input -> _transformed), List(output) -> U8
+list_map_can_reuse : List(input), List(output) -> U8
 
 # Implemented by the compiler. Retypes a unique, non-slice list in place so
 # List.map can overwrite its items without allocating a new list. Must only

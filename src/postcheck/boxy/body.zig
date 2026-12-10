@@ -122,8 +122,8 @@ pub const Task = union(enum) {
     /// in presence slots: the types its scheme takes and the arguments'.
     finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId },
     finish_erased_call: struct { fn_ty: TypeId, arg_count: u32, result: TypeId },
-    /// `type_only_types` are the types of the operation's type-only operands,
-    /// which are never evaluated.
+    /// `type_only_types` are the types of the operation's type-only
+    /// operands (`LowLevel.typeOnlyOperands`), which have no values.
     finish_low_level: struct { op: LIR.LowLevel, arg_count: u32, result: TypeId, arg_types: []const TypeId = &.{}, type_only_types: []const TypeId = &.{} },
     /// Return to the enclosing expression's source region.
     restore_region: base.Region,
@@ -4151,10 +4151,17 @@ pub const Builder = struct {
             .method_eq => try self.lowerDispatch(expr_id, self.bodies().dispatchPlan(raw) orelse invariant("a method equality had no checked plan")),
             .type_dispatch_call => try self.lowerDispatch(expr_id, self.bodies().dispatchPlan(raw) orelse invariant("a type dispatch call had no checked plan")),
             .run_low_level => |run_ll| {
-                const args = run_ll.args[0 .. run_ll.args.len - run_ll.op.typeOnlyOperands()];
-                const all_types = try self.program.arena.allocator().alloc(TypeId, run_ll.args.len);
-                for (run_ll.args, all_types) |arg, *arg_ty| arg_ty.* = try self.valueType(arg);
-                try self.push(.{ .finish_low_level = .{ .op = run_ll.op, .arg_count = @intCast(args.len), .result = try self.exprType(expr_id), .arg_types = all_types[0..args.len], .type_only_types = all_types[args.len..] } });
+                const runtime_count = run_ll.args.len - run_ll.op.typeOnlyOperands();
+                const args = run_ll.args[0..runtime_count];
+                const operand_types = try self.program.arena.allocator().alloc(TypeId, run_ll.args.len);
+                for (run_ll.args, operand_types) |arg, *arg_ty| arg_ty.* = try self.valueType(arg);
+                try self.push(.{ .finish_low_level = .{
+                    .op = run_ll.op,
+                    .arg_count = @intCast(args.len),
+                    .result = try self.exprType(expr_id),
+                    .arg_types = operand_types[0..runtime_count],
+                    .type_only_types = operand_types[runtime_count..],
+                } });
                 try self.pushExprsReversed(args);
             },
             // An empty literal at a record type of optional fields builds
@@ -9665,13 +9672,16 @@ pub const Builder = struct {
         try self.emitLowLevelCall(op, args, result_ty, arg_types, type_only_types);
     }
 
-    /// `type_only_types` are the types of the operation's type-only
-    /// operands, which `args` leaves out.
+    /// `type_only_types` are the types of `op`'s type-only operands
+    /// (`LowLevel.typeOnlyOperands`), which `args` leaves out.
     fn emitLowLevelCall(self: *Builder, op: LIR.LowLevel, args: []const LocalId, result_ty: TypeId, arg_types: []const TypeId, type_only_types: []const TypeId) Allocator.Error!void {
         const store = &self.program.store;
         var open = !store.isClosed(result_ty);
         for (arg_types) |arg_ty| open = open or !store.isClosed(arg_ty);
-        if (op == .list_map_can_reuse) return try self.pushValue(try self.listMapCanReuse(args, arg_types, type_only_types, result_ty));
+        if (op == .list_map_can_reuse) {
+            if (arg_types.len != 1 or type_only_types.len != 1) invariant("list_map_can_reuse takes a list and a type-only output list");
+            return try self.pushValue(try self.listMapCanReuse(args, arg_types[0], type_only_types[0], result_ty));
+        }
         if (op == .list_prefetched) {
             // The result is the list itself, so it is the argument; the
             // hint is a separate statement that borrows it.
@@ -9803,8 +9813,8 @@ pub const Builder = struct {
         for (call.args, arg_types) |arg, *ty| ty.* = try self.valueType(arg);
         const answer: u8 = switch (op) {
             .list_map_can_reuse => blk: {
-                if (arg_types.len != 3) invariant("list_map_can_reuse's wrapper takes a list, a transform, and the output list");
-                const decision = try self.listMapInterchangeable(arg_types[0], arg_types[2]);
+                if (arg_types.len != 2) invariant("list_map_can_reuse takes a list and a type-only output list");
+                const decision = try self.listMapInterchangeable(arg_types[0], arg_types[1]);
                 if (decision.open) return null;
                 break :blk if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) 0 else return null;
             },
@@ -9830,13 +9840,12 @@ pub const Builder = struct {
         return null;
     }
 
-    /// Per pointer width, whether a list transform over a list of type
-    /// `input_list` whose output list has type `output_list` may reuse its
-    /// input's allocation: never when the optimization is disabled or an
+    /// Per pointer width, whether a `List.map` from a list of type
+    /// `input_list` to its returned list, of type `output_list`, may reuse
+    /// its input's allocation: never when the optimization is disabled or an
     /// element type is open (`open`: no committed layout to compare where
     /// this body is lowered), otherwise when the element layouts are
-    /// interchangeable on that width. The output list's items are the ones
-    /// written, which the transform's result may only wrap (`List.keep_oks`).
+    /// interchangeable on that width.
     fn listMapInterchangeable(self: *Builder, input_list: TypeId, output_list: TypeId) Allocator.Error!struct { widths: layout.WidthValues(bool), output_elem: ?layout.Idx, open: bool = false } {
         const none = layout.WidthValues(bool).both(false, false);
         if (!self.program.list_in_place_map) return .{ .widths = none, .output_elem = null };
@@ -9847,7 +9856,7 @@ pub const Builder = struct {
         };
         const out_elem = switch (store.get(try self.structuralType(output_list))) {
             .list => |elem| elem,
-            .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("list_map_can_reuse's output operand is not a List"),
+            .primitive, .empty_record, .record, .tuple, .tag_union, .box, .nominal, .function, .variable => invariant("list_map_can_reuse's output list operand is not a List"),
         };
         if (!try self.closed(in_elem) or !try self.closed(out_elem)) return .{ .widths = none, .output_elem = null, .open = true };
         const layouts = &self.program.result.layouts;
@@ -9864,10 +9873,10 @@ pub const Builder = struct {
     /// same rule `.lss` applies), per pointer width, before the runtime
     /// uniqueness check decides. Elements of open types have no committed
     /// layout to compare, so their lists are never reused.
-    pub fn listMapCanReuse(self: *Builder, args: []const LocalId, arg_types: []const TypeId, type_only_types: []const TypeId, result_ty: TypeId) Allocator.Error!LocalId {
-        if (args.len != 2 or type_only_types.len != 1) invariant("list_map_can_reuse takes a list, a transform, and the type-only output list");
+    pub fn listMapCanReuse(self: *Builder, args: []const LocalId, input_list: TypeId, output_list: TypeId, result_ty: TypeId) Allocator.Error!LocalId {
+        if (args.len != 1) invariant("list_map_can_reuse takes one runtime operand, the list");
         const target = try self.localOf(result_ty, .frame);
-        const decision = try self.listMapInterchangeable(arg_types[0], type_only_types[0]);
+        const decision = try self.listMapInterchangeable(input_list, output_list);
         if (!decision.widths.get(.u32) and !decision.widths.get(.u64)) {
             try self.emitLinear(.{ .assign_literal = .{ .target = target, .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } }, .next = undefined } });
             return target;

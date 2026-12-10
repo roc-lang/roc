@@ -46,6 +46,8 @@ pub const HostSplice = struct {
     data: std.ArrayList(CodeExcerpt.DataItem) = .empty,
     /// Each carried data item's index in `data`, by name.
     data_names: std.StringHashMap(u32),
+    /// Counts carried data items examined to resolve relocation targets.
+    test_target_reads: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
     /// Each data item's offset in the mapping once `link` has laid it out.
     data_offsets: std.StringHashMap(usize),
     /// Hosted functions spliced code calls, by name, with the stub's code
@@ -84,6 +86,11 @@ pub const HostSplice = struct {
             .data_offsets = std.StringHashMap(usize).init(allocator),
             .hosted_stubs = std.StringHashMap(usize).init(allocator),
         };
+    }
+
+    fn targetItem(self: *HostSplice, index: usize) *const CodeExcerpt.DataItem {
+        if (builtin.is_test) self.test_target_reads += 1;
+        return &self.data.items[index];
     }
 
     /// Reserve the program's static data at the end of the mapping, laid
@@ -388,7 +395,7 @@ const Binder = struct {
         if (self.code_symbols.get(name)) |offset| return self.image_base + offset;
         if (self.splice.data_offsets.get(name)) |offset| {
             const index = self.splice.data_names.get(name) orelse unreachable; // link keys data_offsets by data items, and addDataItems names every data item in data_names
-            return self.image_base + offset + self.splice.data.items[index].symbol_offset;
+            return self.image_base + offset + self.splice.targetItem(index).symbol_offset;
         }
         if (self.externalFunction(name)) |target| {
             const index = self.stub_targets.getIndex(target) orelse return null;
@@ -700,8 +707,7 @@ test "a linked image outlives its released carried data" {
 }
 
 test "linking many data items resolves each pointer through its target's own symbol offset" {
-    // Every item points at the next one. Finding a target by scanning all
-    // items makes linking quadratic, which at this count runs for minutes.
+    // Every item points at the next one, including the last back to the first.
     if (comptime host_isa == null) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var store = lir.LirStore.init(allocator);
@@ -714,7 +720,7 @@ test "linking many data items resolves each pointer through its target's own sym
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const count = 100_000;
+    const count = 256;
     const items = try arena.allocator().alloc(CodeExcerpt.DataItem, count);
     const names = try arena.allocator().alloc([]const u8, count);
     for (names, 0..) |*name, index| name.* = try std.fmt.allocPrint(arena.allocator(), "test_item_{d}", .{index});
@@ -738,6 +744,7 @@ test "linking many data items resolves each pointer through its target's own sym
     try codegen.finishImage();
     var executable = try splice.link(&codegen);
     defer executable.deinit();
+    try std.testing.expectEqual(count, splice.test_target_reads);
     const base_address = @intFromPtr(executable.memory.ptr);
     for (names, 0..) |name, index| {
         const offset = splice.data_offsets.get(name).?;
