@@ -37,25 +37,25 @@ make_glue = |types_list| {
 # =============================================================================
 
 type_id_to_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64 -> Str
-type_id_to_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id| {
+type_id_to_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id| {
 	# A zero-sized value has no host representation.
 	if type_table.is_zero_sized(type_id) {
 		return "void"
 	}
 
 	type_repr = type_table.get(type_id)
-	type_repr_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, type_repr)
+	type_repr_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, type_repr)
 }
 
 type_repr_to_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64, TypeRepr -> Str
-type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, type_repr| {
+type_repr_to_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, type_repr| {
 	match type_repr {
 		RocBool => "bool"
 		RocBox(inner_id) =>
 			match type_table.get(inner_id) {
 				RocUnknown(_) => "RocBox"
 				_ => {
-					inner_c = type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, inner_id)
+					inner_c = type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, inner_id)
 					if inner_c == "void*" or inner_c == "RocBox" or type_table.is_zero_sized(inner_id) {
 						"RocBox"
 					} else {
@@ -100,9 +100,9 @@ type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, prefe
 			if rec.name == "" {
 				"void*"
 			} else {
-				record_struct_name(type_table, duplicate_record_names, type_id, rec)
+				record_struct_name(type_table, record_name_dups, type_id, rec)
 			}
-		RocTagUnion(tu) => resolve_tag_union_type_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, tu)
+		RocTagUnion(tu) => resolve_tag_union_type_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, tu)
 		# A function stored inside a value is one erased-callable allocation,
 		# exactly like `Box(fn)`.
 		RocErasedCallable(_) => "RocErasedCallable"
@@ -111,9 +111,9 @@ type_repr_to_c = |type_table, duplicate_record_names, duplicate_tag_names, prefe
 }
 
 resolve_tag_union_type_c : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, U64, TagUnionRepr -> Str
-resolve_tag_union_type_c = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, type_id, tu|
+resolve_tag_union_type_c = |type_table, record_name_dups, duplicate_tag_names, preferred_names, type_id, tu|
 	match type_table.single_variant_payload(type_id, tu) {
-		SinglePayload(payload_id) => type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, payload_id)
+		SinglePayload(payload_id) => type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, payload_id)
 		SinglePayloadStruct(_) => tag_union_struct_name(type_table, preferred_names, duplicate_tag_names, type_id, tu)
 		SingleNoPayload => "void"
 		NotSingleVariant =>
@@ -255,7 +255,7 @@ tag_constants_c = |tag_names|
 	TypeNamePlan.member_idents(tag_names, name_to_struct_name, "_")
 
 c_record_field_decl : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, Str, AbiFieldLayout, AbiWidth, Bool -> Str
-c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members| {
+c_record_field_decl = |type_table, record_name_dups, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members| {
 	if field.is_padding {
 		field_name = name_to_c_field_ident(field.name)
 
@@ -263,7 +263,7 @@ c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, 
 		"    uint8_t ${field_name}[${U64.to_str(AbiFieldLayout.size(field, width))}];\n"
 	} else {
 		field_name = member_name
-		c_type = type_id_to_c(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, field.type_id)
+		c_type = type_id_to_c(type_table, record_name_dups, duplicate_tag_names, preferred_names, field.type_id)
 		if wrap_vector_members {
 			"    union { ${c_type} value; uint8_t bytes[${U64.to_str(AbiFieldLayout.size(field, width))}]; } ${field_name};\n"
 		} else {
@@ -275,7 +275,7 @@ c_record_field_decl = |type_table, duplicate_record_names, duplicate_tag_names, 
 ## Fields arrive in committed layout order (valid at both pointer widths);
 ## only per-width padding byte counts differ between the two renderings.
 c_record_fields_decl : TypeTable, List(Str), List(Str), TypeNamePlan.PreferredNames, TypeNamePlan.MemberIdents, List(AbiFieldLayout), AbiWidth, Bool -> Str
-c_record_fields_decl = |type_table, duplicate_record_names, duplicate_tag_names, preferred_names, field_idents, fields, width, wrap_vector_members| {
+c_record_fields_decl = |type_table, record_name_dups, duplicate_tag_names, preferred_names, field_idents, fields, width, wrap_vector_members| {
 	var $field_strs = ""
 	var $member_index = 0
 	for field in fields {
@@ -290,7 +290,7 @@ c_record_fields_decl = |type_table, duplicate_record_names, duplicate_tag_names,
 
 		# A zero-sized field occupies no storage, and C has no zero-sized member.
 		if !field.is_zero_sized() {
-			$field_strs = Str.concat($field_strs, c_record_field_decl(type_table, duplicate_record_names, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members))
+			$field_strs = Str.concat($field_strs, c_record_field_decl(type_table, record_name_dups, duplicate_tag_names, preferred_names, member_name, field, width, wrap_vector_members))
 		}
 	}
 	$field_strs

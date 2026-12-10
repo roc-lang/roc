@@ -241,7 +241,8 @@ fn llvmInvariantFmt(comptime fmt: []const u8, args: anytype) noreturn {
 }
 
 /// Statement budget for a proc with no loop to be inlined everywhere: a
-/// checked wrapper around one operation.
+/// checked wrapper around one operation, counted with its always-inline
+/// callees expanded.
 const max_wrapper_inline_stmts: usize = 32;
 /// Statement budget for a loop-free, call-free leaf proc to be inlined
 /// everywhere.
@@ -4181,25 +4182,26 @@ pub const MonoLlvmCodeGen = struct {
     /// each expand into a compare-and-branch pair, looks far larger to it
     /// than its LIR is. Two shapes are inlined everywhere, because their
     /// per-call cost in their callers' loops exceeds the work they do: a
-    /// wrapper (no loop, few statements of its own) and a leaf (moderate
-    /// size, no loop, no calls). Larger, looping, or runtime-calling bodies
-    /// remain ordinary calls, so LLVM can simplify them before deciding
-    /// whether to duplicate them into their callers. That is a speed policy:
-    /// a size build selects nothing and leaves every decision to LLVM's size
-    /// cost model, and an unoptimized build selects nothing because it inlines
-    /// nothing.
+    /// wrapper (no loop, few statements) and a leaf (moderate size, no loop,
+    /// no calls). Larger, looping, or runtime-calling bodies remain ordinary
+    /// calls, so LLVM can simplify them before deciding whether to duplicate
+    /// them into their callers. That is a speed policy: a size build selects
+    /// nothing and leaves every decision to LLVM's size cost model, and an
+    /// unoptimized build selects nothing because it inlines nothing.
     ///
-    /// A leaf is judged by the body it has once its always-inline callees
-    /// are expanded into it, which is the body LLVM emits: it calls nothing
-    /// only when it emits no runtime, builtin, RC, erased, dynamic, or
-    /// diagnostic calls and every proc it calls is inlined everywhere and
-    /// calls nothing itself; it is loop-free only when neither it nor any
-    /// always-inline callee contains a loop; and its size counts a copy of
-    /// each such callee at each of its call sites. A helper is a leaf whether
-    /// an earlier stage inlined its callees into it or this selection does,
-    /// and a leaf's every call site duplicates at most `max_leaf_inline_stmts`
-    /// statements of expanded body either way. A proc on a cycle of direct
-    /// calls always keeps a call, so it is never a leaf.
+    /// Both are judged by the body a proc has once its always-inline callees
+    /// are expanded into it, which is the body LLVM emits. Its size counts a
+    /// copy of each such callee at each of its call sites, so every call site
+    /// of a wrapper duplicates at most `max_wrapper_inline_stmts` statements
+    /// and every call site of a leaf at most `max_leaf_inline_stmts`, and a
+    /// chain of small procs that each call the next several times does not
+    /// expand into exponentially many copies. It is loop-free only when
+    /// neither it nor any always-inline callee contains a loop. A leaf calls
+    /// nothing only when it emits no runtime, builtin, RC, erased, dynamic,
+    /// or diagnostic calls and every proc it calls is inlined everywhere and
+    /// calls nothing itself. A helper is a leaf whether an earlier stage
+    /// inlined its callees into it or this selection does. A proc on a cycle
+    /// of direct calls always keeps a call, so it is never a leaf.
     fn computeInlineEverywhere(self: *MonoLlvmCodeGen, procs: []const LirProcSpec, entrypoints: []const Entrypoint) Error!void {
         self.inline_everywhere.clearRetainingCapacity();
         try self.inline_everywhere.appendNTimes(self.allocator, false, procs.len);
@@ -4288,7 +4290,11 @@ pub const MonoLlvmCodeGen = struct {
                 _ = stack.pop();
                 const expansion = &expansions[finished];
                 expansion.state = .done;
-                const wrapper = shape.count <= max_wrapper_inline_stmts and !shape.has_loop;
+                // A wrapper, like a leaf, is judged by its expanded body, so
+                // each of its call sites duplicates at most
+                // `max_wrapper_inline_stmts` statements even when it calls
+                // always-inline callees several times.
+                const wrapper = expansion.size <= max_wrapper_inline_stmts and !expansion.has_loop;
                 // An application entry's single ABI-wrapper caller can inline
                 // it after simplification. Forcing transitive leaves in early
                 // pessimizes that code; retain the original direct-leaf rule.
@@ -15623,10 +15629,11 @@ pub const MonoLlvmCodeGen = struct {
 
         switch (self.target.os.tag) {
             .linux, .freebsd, .netbsd => {},
-            // Without a system call ABI to inline, the line goes through the
-            // `roc_default_echo_line` the default platform's runtime exports.
-            .macos, .windows => return false,
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
+            // Without a system call ABI to inline (OpenBSD only lets libc make
+            // system calls), the line goes through the `roc_default_echo_line`
+            // the default platform's runtime exports.
+            .macos, .windows, .openbsd => return false,
+            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
         if (arg_ptrs.len != 1 or arg_layouts.len != 1 or arg_layouts[0] != .str or ret_layout != .zst) {
             return error.CompilationFailed;
@@ -15667,8 +15674,8 @@ pub const MonoLlvmCodeGen = struct {
         switch (self.target.os.tag) {
             .linux => try self.emitLinuxWriteStdout(ptr, len),
             .freebsd, .netbsd => try self.emitX86_64WriteStdout(ptr, len, 4),
-            .macos, .windows => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
-            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .openbsd, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
+            .macos, .windows, .openbsd => unreachable, // emitDefaultPlatformHostedCall leaves these to the hosted call
+            .freestanding, .wiiu, .@"switch", .gba, .psx, .tios, .ashetos, .other, .contiki, .fuchsia, .hermit, .managarm, .haiku, .hurd, .illumos, .plan9, .rtems, .serenity, .dragonfly, .driverkit, .ios, .maccatalyst, .tvos, .visionos, .watchos, .uefi, .@"3ds", .ps3, .ps4, .ps5, .psp, .vita, .emscripten, .wasi, .amdhsa, .amdpal, .cuda, .mesa3d, .nvcl, .opencl, .opengl, .vulkan => return error.CompilationFailed,
         }
     }
 
@@ -15684,19 +15691,26 @@ pub const MonoLlvmCodeGen = struct {
 
     /// Write to stdout with the x86-64 `syscall` instruction; `write_syscall`
     /// is the target OS's `write` syscall number.
+    ///
+    /// The constraints cover what any of the kernels changes across the
+    /// instruction. Linux changes only `%rcx` and `%r11`. FreeBSD also zeroes
+    /// `%r8`-`%r10`, NetBSD returns a second value in `%rdx`, and both set
+    /// the carry flag on failure. `%rdx` also carries the length, so it is an
+    /// output as well as an input.
     fn emitX86_64WriteStdout(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, len: LlvmBuilder.Value, write_syscall: u64) Error!void {
         if (self.target.cpu.arch != .x86_64) return error.CompilationFailed;
 
         const builder, const wip = try self.builderAndWip();
         const usize_ty = self.ptrSizedIntType();
-        const fn_ty = builder.fnType(.i64, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
+        const ret_ty = builder.structType(.normal, &.{ .i64, .i64 }) catch return error.OutOfMemory;
+        const fn_ty = builder.fnType(ret_ty, &.{ .i64, .i64, try self.ptrType(), usize_ty }, .normal) catch return error.OutOfMemory;
 
         _ = wip.callAsm(
             .none,
             fn_ty,
             .{ .sideeffect = true },
             builder.string("syscall") catch return error.OutOfMemory,
-            builder.string("={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}") catch return error.OutOfMemory,
+            builder.string("={rax},={rdx},{rax},{rdi},{rsi},{rdx},~{rcx},~{r8},~{r9},~{r10},~{r11},~{dirflag},~{fpsr},~{flags},~{memory}") catch return error.OutOfMemory,
             &.{
                 builder.intValue(.i64, write_syscall) catch return error.OutOfMemory,
                 builder.intValue(.i64, 1) catch return error.OutOfMemory,
@@ -17689,6 +17703,28 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
             return self.procWithLayout(arg, .str, ll_stmt, &.{res});
         }
 
+        /// `|s| { _ = callee(s); callee(s) }`, with `str` argument and result:
+        /// a few statements of its own that expand to two copies of `callee`.
+        fn callsTwice(self: *@This(), callee: LirProcSpecId) Allocator.Error!LirProcSpecId {
+            const arg = try self.store.addLocal(.{ .layout_idx = .str });
+            const first = try self.store.addLocal(.{ .layout_idx = .str });
+            const second = try self.store.addLocal(.{ .layout_idx = .str });
+            const ret_stmt = try self.store.addCFStmt(.{ .ret = .{ .value = second } }, .test_fixture);
+            const second_call = try self.store.addCFStmt(.{ .assign_call = .{
+                .target = second,
+                .proc = callee,
+                .args = try self.store.addLocalSpan(&.{arg}),
+                .next = ret_stmt,
+            } }, .test_fixture);
+            const first_call = try self.store.addCFStmt(.{ .assign_call = .{
+                .target = first,
+                .proc = callee,
+                .args = try self.store.addLocalSpan(&.{arg}),
+                .next = second_call,
+            } }, .test_fixture);
+            return self.procWithLayout(arg, .str, first_call, &.{ first, second });
+        }
+
         /// Straight-line body past `max_wrapper_inline_stmts` so only the leaf
         /// rule can select it. Optionally calls `callee`, runs an inline
         /// low-level, runs a runtime-calling low-level, or runs a `decref`.
@@ -17833,6 +17869,14 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     // caller calling it inherits the runtime call and is NOT a call-free leaf.
     const runtime_wrapper = try fixture.runtimeWrapper(.str_to_utf8);
     const over_runtime_wrapper = try fixture.straightLineOverWrapperBudget(runtime_wrapper, false, null, false);
+    // Issue #13325: each level is small on its own, but expands to two copies
+    // of the level below: 2 statements, then 7, 17 and 37, past the wrapper
+    // budget. A level that stays a call is not expanded into its callers.
+    var doubling_chain: [4]LirProcSpecId = undefined;
+    doubling_chain[0] = runtime_wrapper;
+    for (doubling_chain[1..], doubling_chain[0 .. doubling_chain.len - 1]) |*level, below| {
+        level.* = try fixture.callsTwice(below);
+    }
 
     var codegen = MonoLlvmCodeGen.init(gpa, &store);
     defer codegen.deinit();
@@ -17854,6 +17898,9 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
     try std.testing.expect(!codegen.inlineEverywhere(calling_decref));
     try std.testing.expect(codegen.inlineEverywhere(runtime_wrapper));
     try std.testing.expect(!codegen.inlineEverywhere(over_runtime_wrapper));
+    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[1]));
+    try std.testing.expect(codegen.inlineEverywhere(doubling_chain[2]));
+    try std.testing.expect(!codegen.inlineEverywhere(doubling_chain[3]));
 
     const entrypoints = [_]MonoLlvmCodeGen.Entrypoint{
         .{ .symbol_name = "arbitrary_export", .proc = over_leaf, .arg_layouts = &.{.i64}, .ret_layout = .i64 },
