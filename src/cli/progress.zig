@@ -61,7 +61,7 @@ pub const max_subphase_rows = max_subphases;
 // frontend checking work, and compile-time evaluation work.
 const max_counter_groups: usize = 2 * 18 + 8;
 /// The most counters one counter group holds.
-pub const max_counters_per_group: usize = 42;
+pub const max_counters_per_group: usize = 43;
 /// Rows in the ranked timing list printed after the phases.
 const max_ranked_timings: usize = 10;
 /// Bytes reserved for copies of the ranked rows' names, which the caller's

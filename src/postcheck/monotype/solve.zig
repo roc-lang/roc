@@ -498,6 +498,9 @@ pub const InterfaceConstraints = struct {
         /// A capture's hole positions by class, when it has enough holes to
         /// index; emptied after each capture with its pages kept.
         hole_positions: collections.DenseMapUnmanaged(NodeId, u32) = .empty,
+        /// A request capture's open-node shapes, emptied after each capture
+        /// with its capacity kept.
+        merge_shapes: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
         pub fn init(allocator: Allocator) CaptureScratch {
             return .{
@@ -526,6 +529,7 @@ pub const InterfaceConstraints = struct {
             self.retained_sealed.deinit();
             self.retained_sealed_types.deinit();
             self.hole_positions.deinit(allocator);
+            self.merge_shapes.deinit(allocator);
             self.nodes.deinit(allocator);
             self.open_nodes.deinit(allocator);
             self.kinds.deinit(allocator);
@@ -672,17 +676,25 @@ pub const InterfaceConstraints = struct {
         };
     }
 
-    /// An open node's variant and component count.
+    /// A hash of a mergeable node's variant and labels, which equal nodes
+    /// share.
     fn shallowShape(content: InstNode) u64 {
-        const count: usize = switch (content) {
-            .record => |record| record.fields.len,
-            .tag_union => |row| row.tags.len,
-            .tuple => |items| items.len,
-            .func => |func| func.args.len,
-            .named => |named| named.args.len,
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .empty_tag_union, .empty_record, .erased, .zst, .hole => 0,
-        };
-        return (@as(u64, @backingInt(std.meta.activeTag(content))) << 32) | count;
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(&.{@backingInt(std.meta.activeTag(content))});
+        switch (content) {
+            .record => |record| for (record.fields) |field| {
+                std.hash.autoHash(&hasher, field.name);
+                std.hash.autoHash(&hasher, std.meta.activeTag(field.kind));
+            },
+            .tag_union => |row| for (row.tags) |tag| {
+                std.hash.autoHash(&hasher, tag.name);
+                std.hash.autoHash(&hasher, tag.payloads.len);
+            },
+            .tuple => |items| std.hash.autoHash(&hasher, items.len),
+            .list, .box, .empty_record, .empty_tag_union, .zst => {},
+            .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => unreachable, // mergeableStructure admits none of these
+        }
+        return hasher.final();
     }
 
     /// The same constraints with structurally equal open classes given one
@@ -692,17 +704,20 @@ pub const InterfaceConstraints = struct {
     /// interface's identity does not depend on which equal copies a graph
     /// happened to join. Nodes on a cycle keep their own ids.
     fn mergeEqualStructure(self: InterfaceConstraints, graph: *InstGraph, allocator: Allocator) Allocator.Error!InterfaceConstraints {
+        // Equal nodes have the same shallow shape, so without two candidates
+        // of one shape nothing can merge.
+        const shapes = &graph.capture_scratch.merge_shapes;
+        defer shapes.clearRetainingCapacity();
+        const shape_repeats = for (self.open_nodes) |open| {
+            if (!mergeableStructure(open)) continue;
+            if ((try shapes.getOrPut(graph.allocator, shallowShape(open.content))).found_existing) break true;
+        } else false;
+        if (!shape_repeats) return self;
+        graph.countDiagnostic("request_capture_merge_scans");
+
         var arena_state = std.heap.ArenaAllocator.init(graph.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        // Equal nodes have the same variant and component count, so without
-        // two candidates of one such shape nothing can merge.
-        var shapes: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        const shape_repeats = for (self.open_nodes) |open| {
-            if (!mergeableStructure(open)) continue;
-            if ((try shapes.getOrPut(arena, shallowShape(open.content))).found_existing) break true;
-        } else false;
-        if (!shape_repeats) return self;
         const node_count = self.nodes.len;
 
         // Each node's successors: the nodes its content references, the
@@ -793,6 +808,7 @@ pub const InterfaceConstraints = struct {
                         if (entry.found_existing) {
                             representative[node] = entry.value_ptr.*;
                             merged = true;
+                            graph.countDiagnostic("request_capture_nodes_merged");
                         } else {
                             entry.value_ptr.* = node;
                         }
@@ -1960,6 +1976,10 @@ pub const GraphDiagnostics = struct {
     /// This must remain zero: rekeying cannot make lookup cost depend on the
     /// graph's history of root migrations.
     nominal_backing_tombstone_deletions: u64 = 0,
+    /// Request captures whose open nodes repeated a shape, so equal
+    /// structure was looked for, and the open nodes merged into an equal one.
+    request_capture_merge_scans: u64 = 0,
+    request_capture_nodes_merged: u64 = 0,
     /// Union-find resolutions across all graph operations: the broadest
     /// deterministic proxy for total solver work.
     union_find_resolutions: u64 = 0,
