@@ -162,11 +162,6 @@ pub fn roc_desc_build_record(desc: *const TypeDesc, dst: ?[*]u8, count: u32, fie
     compiled.buildRecord(desc, valuePtr(dst), items([*]const u8, count, fields), ops());
 }
 
-/// The C-ABI form of `compiled.projectRecord`.
-pub fn roc_desc_project_record(base_desc: *const TypeDesc, base: ?[*]u8, desc: *const TypeDesc, dst: ?[*]u8, plan: [*]const u32) callconv(.c) void {
-    compiled.projectRecord(base_desc, valuePtr(base), desc, valuePtr(dst), plan, ops());
-}
-
 /// The C-ABI form of `compiled.updateRecord`.
 pub fn roc_desc_update_record(base_desc: *const TypeDesc, base: ?[*]u8, desc: *const TypeDesc, dst: ?[*]u8, plan: [*]const u32, count: u32, values: ?[*]const [*]const u8) callconv(.c) void {
     compiled.updateRecord(base_desc, valuePtr(base), desc, valuePtr(dst), plan, items([*]const u8, count, values), ops());

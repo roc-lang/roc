@@ -128,8 +128,6 @@ pub const Task = union(enum) {
     /// Return to the enclosing expression's source region.
     restore_region: base.Region,
     finish_record: ExprId,
-    /// Read the rest of an open-row update's base before its fields' values.
-    update_rest: ExprId,
     finish_tuple: ExprId,
     finish_tag: ExprId,
     /// `finish_tag` at the type of the nominal the tag constructs.
@@ -640,9 +638,6 @@ pub const Builder = struct {
     /// innermost last.
     type_descs: collections.DenseMapUnmanaged(TypeId, LocalId) = .empty,
     product_shapes: collections.DenseMapUnmanaged(TypeId, LIR.StmtRowId(LIR.ProductShape)) = .empty,
-    /// The rest of each open-row record update's base being lowered, read by
-    /// `update_rest` and consumed by `finishRecord`.
-    update_rests: std.AutoHashMapUnmanaged(ExprId, LocalId) = .empty,
     /// Some shape in `product_shapes` marks a field boxable.
     has_boxable_shape: bool = false,
 
@@ -873,7 +868,6 @@ pub const Builder = struct {
         self.root_thunks.deinit(self.allocator);
         self.type_descs.deinit(self.allocator);
         self.product_shapes.deinit(self.allocator);
-        self.update_rests.deinit(self.allocator);
         self.constant_slots.deinit(self.allocator);
         self.static_parts.deinit(self.allocator);
         self.recipes.deinit();
@@ -1010,9 +1004,9 @@ pub const Builder = struct {
             mark.* = @intFromBool(is_boxable);
             if (is_boxable) any_boxable = true;
         }
-        // The rest is a record of its own, copied out of the value.
+        // The rest is the record's own bytes, never in a box of its own.
         if (rest != null) boxable[named.len] = 0;
-        const positions: []const LocalId = if (rest) |rest_ty| try self.openRowPositions(structural, rest_ty) else &.{};
+        const positions: []const LocalId = if (rest != null) try self.openRowPositions(structural) else &.{};
         defer self.allocator.free(positions);
         const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{}, positions);
         if (any_boxable) self.has_boxable_shape = true;
@@ -1044,10 +1038,13 @@ pub const Builder = struct {
             }
         }
         for (components, field_layouts[leading..], descriptors[leading..], leading..) |component, *field_layout, *descriptor, index| {
-            const field = if (try self.closed(component)) try self.program.layouts.layoutOf(component) else try self.program.result.layouts.dynamicLayout();
+            // An open row's rest is the record's own bytes, which its
+            // descriptor, the last position, reads.
+            const rest = positions.len != 0 and index + 1 == count;
+            const field = if (!rest and try self.closed(component)) try self.program.layouts.layoutOf(component) else try self.program.result.layouts.dynamicLayout();
             field_layout.* = @backingInt(field);
             slots[index + 1] = slots[index] + self.program.result.layouts.ownershipSlotCount(field);
-            descriptor.* = try self.descOf(component);
+            descriptor.* = if (rest) positions[positions.len - 1] else try self.descOf(component);
         }
         return try self.store.addStmtRow(LIR.ProductShape, .{
             .layouts = try self.store.addU32Span(field_layouts),
@@ -1058,11 +1055,11 @@ pub const Builder = struct {
         });
     }
 
-    /// The positions of the open row's record `ty` whose remainder is
-    /// `rest`: each named field's descriptor position, then the plan that
-    /// projects the rest (`LIR.ProductShape.positions`). They are read at
-    /// entry, as the shape's descriptors are.
-    fn openRowPositions(self: *Builder, ty: TypeId, rest: TypeId) Allocator.Error![]LocalId {
+    /// The positions of the open row's record `ty`: each named field's
+    /// descriptor position, then the descriptor of its rest, the record's
+    /// own with those fields as padding (`LIR.ProductShape.positions`).
+    /// They are read at entry, as the shape's descriptors are.
+    fn openRowPositions(self: *Builder, ty: TypeId) Allocator.Error![]LocalId {
         const record = switch (self.program.store.get(ty)) {
             .record => |record| record,
             .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("an open row's shape is asked of a type that is not a record"),
@@ -1070,6 +1067,9 @@ pub const Builder = struct {
         const fields = self.program.store.fieldSpan(record.fields);
         const positions = try self.allocator.alloc(LocalId, fields.len + 1);
         errdefer self.allocator.free(positions);
+        const names = try self.allocator.alloc(types.NameId, fields.len);
+        defer self.allocator.free(names);
+        for (fields, names) |field, *name| name.* = field.name;
         for (fields, positions[0..fields.len]) |field, *position| {
             position.* = switch (try self.fieldIndex(ty, field.name)) {
                 .local => |local| local,
@@ -1080,10 +1080,9 @@ pub const Builder = struct {
                 },
             };
         }
-        positions[fields.len] = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
-            .base = try self.descWord(ty),
-            .result = try self.descWord(rest),
-            .names = &.{},
+        positions[fields.len] = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .rest_desc = .{
+            .desc = try self.descWord(ty),
+            .names = names,
         } }) });
         return positions;
     }
@@ -1973,7 +1972,7 @@ pub const Builder = struct {
             .static => return false,
             .recipe => |id| switch (self.recipes.get(self.recipes.resolve(id))) {
                 .input => |input| if (input != index) return false,
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
             },
         };
         return true;
@@ -2009,7 +2008,7 @@ pub const Builder = struct {
             // This worker's own table is the hidden argument it holds.
             .scope_table => |levels| if (levels == 0) self.table_local orelse invariant("a worker without a type table read its own table") else try self.slotLocal(id),
             .inherited => try self.slotLocal(id),
-            .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => if (try self.readsInputs(id))
+            .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => if (try self.readsInputs(id))
                 try self.slotLocal(id)
             else
                 try self.staticWordLocal(try self.foldWord(id)),
@@ -2049,7 +2048,7 @@ pub const Builder = struct {
             switch (recipe) {
                 .input, .inherited, .scope_table => break :walk true,
                 .desc => |desc| if (!self.program.store.isClosed(desc.ty)) break :walk true,
-                .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+                .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
             }
             operands.clearRetainingCapacity();
             try Tables.appendOperands(self.allocator, &operands, recipe);
@@ -2081,7 +2080,7 @@ pub const Builder = struct {
         try self.slots.append(self.allocator, id);
         const local = try self.closedLocal(switch (self.recipes.get(id)) {
             .callable => try self.erasedLayout(),
-            .desc, .args_desc, .table, .scope_table, .update_plan, .adapt_plan, .names_block => .opaque_ptr,
+            .desc, .args_desc, .table, .scope_table, .update_plan, .rest_desc, .adapt_plan, .names_block => .opaque_ptr,
             // A descriptor, or a dictionary's or literal argument's callable.
             .inherited => |index| if (index < self.layout.inherited.descs) .opaque_ptr else try self.erasedLayout(),
             .tag_index, .field_index => .u32,
@@ -2188,7 +2187,7 @@ pub const Builder = struct {
         const table_word: u32 = switch (self.recipes.get(id)) {
             .input => |index| index,
             .scope_table => invariant("a descriptor demand named a scope table"),
-            .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => if (try self.readsInputs(id)) blk: {
+            .inherited, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => if (try self.readsInputs(id)) blk: {
                 const position = std.mem.findScalar(Tables.RecipeId, self.slots.items, id) orelse invariant("a demanded descriptor recipe has no slot of its worker's table");
                 break :blk self.program.inputCount(self.worker_id) + @as(u32, @intCast(position));
             } else return try self.program.static_descs.demandWord(try self.foldWord(id), op),
@@ -3698,7 +3697,6 @@ pub const Builder = struct {
             .finish_low_level => |ll| try self.finishLowLevel(ll.op, ll.arg_count, ll.result, ll.arg_types, ll.type_only_types),
             .restore_region => |region| self.region = region,
             .finish_record => |expr| try self.finishRecord(expr),
-            .update_rest => |expr| try self.updateRest(expr),
             .restore => |restore| try self.restoreStep(restore.source, restore.node, restore.ty, restore.root),
             .restore_callable_eval => |eval| {
                 const owner = self.program.module(eval.module);
@@ -4225,10 +4223,7 @@ pub const Builder = struct {
                     try self.push(.{ .expr = self.bodies().recordFieldValue(record.fields[index]) });
                 }
                 // An update evaluates its base first.
-                if (record.ext) |base_expr| {
-                    try self.push(.{ .update_rest = expr_id });
-                    try self.push(.{ .expr = base_expr });
-                }
+                if (record.ext) |base_expr| try self.push(.{ .expr = base_expr });
             },
             .tuple => |items| {
                 try self.push(.{ .finish_tuple = expr_id });
@@ -4992,7 +4987,7 @@ pub const Builder = struct {
                 .input => |index| index,
                 // A literal argument of the creator's scope is read through
                 // its table, like any other word of it.
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return try self.materialize(word),
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return try self.materialize(word),
             },
         };
         const table = self.table_local orelse invariant("a worker without a type table read a literal argument");
@@ -7054,7 +7049,7 @@ pub const Builder = struct {
             };
             switch (self.recipes.get(self.recipes.resolve(named))) {
                 .input => |input| if (input != index) return false,
-                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => return false,
+                .inherited, .scope_table, .desc, .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => return false,
             }
         }
         return true;
@@ -10339,31 +10334,6 @@ pub const Builder = struct {
 
     // -- Aggregates --
 
-    /// Copy the rest of an open-row record update's shaped base (the fields
-    /// its row does not name) out of it before the update's values are
-    /// evaluated: the copy reads the base whole, so reading it first leaves
-    /// each named field's last read to the values and the update, which can
-    /// take it from a dying base (design.md "Resources Over Layouts").
-    pub fn updateRest(self: *Builder, expr_id: ExprId) Allocator.Error!void {
-        const ext = self.bodies().exprDataOf(expr_id, .record).ext orelse invariant("a record update has no base");
-        const base_value = self.popValue();
-        try self.pushValue(base_value);
-        const record_ty = switch (self.program.store.get(try self.structuralType(try self.exprType(expr_id)))) {
-            .record => |value| value,
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return,
-        };
-        if (record_ty.ext == .none or self.store.getLocal(base_value).product == .none) return;
-        const base_ty = try self.valueType(ext);
-        const base_record = switch (self.program.store.get(try self.structuralType(base_ty))) {
-            .record => |value| value,
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record update's base is not a record"),
-        };
-        const rest_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
-        const rest = try self.localOf(rest_ty, .frame);
-        try self.emitAdapt(rest, base_value, base_ty, rest_ty);
-        try self.update_rests.put(self.allocator, expr_id, rest);
-    }
-
     pub fn finishRecord(self: *Builder, expr_id: ExprId) Allocator.Error!void {
         const record: @FieldType(bodies_mod.ExprData, "record") = switch (self.bodies().exprDataKind(expr_id)) {
             .record => self.bodies().exprDataOf(expr_id, .record),
@@ -10431,12 +10401,13 @@ pub const Builder = struct {
                 }
                 var base_ty = try self.valueType(record.ext.?);
                 var base_local = base_value;
+                var base_desc: ?LocalId = null;
                 // A base whose shape enumerates its row reads each field its
-                // row names that the update keeps, and builds from the rest
-                // of the record `updateRest` read before the update's values,
-                // so the update holds no field the base keeps (design.md
-                // "Resources Over Layouts").
-                if (self.update_rests.fetchRemove(expr_id)) |entry| {
+                // row names that the update keeps, and builds from the rest of
+                // the record, so the update holds no field the base keeps
+                // (design.md "Resources Over Layouts").
+                const base_product = self.store.getLocal(base_value).product;
+                if (base_product != .none) {
                     const base_structural = try self.structuralType(base_ty);
                     const base_record = switch (self.program.store.get(base_structural)) {
                         .record => |value| value,
@@ -10452,8 +10423,15 @@ pub const Builder = struct {
                         try names.append(self.allocator, field.name);
                         try updated.append(self.allocator, try self.readField(base_structural, base_value, @intCast(index), try self.program.layouts.fieldStorage(field)));
                     }
-                    base_local = entry.value;
-                    base_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
+                    // The rest is the base's own bytes, which its descriptor
+                    // reads with the fields the row names as padding, so the
+                    // plan reads the base's other fields where the base has them.
+                    const rest_desc = collections.GuardedList.at(self.store.getLocalSpan(self.store.stmtRow(base_product).descriptors), @intCast(base_fields.len));
+                    const rest = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = rest_desc, .storage = .frame } });
+                    try self.emitLinear(.{ .assign_ref = .{ .target = rest, .op = LIR.RefOp.field(base_value, @intCast(base_fields.len)), .next = undefined } });
+                    base_local = rest;
+                    base_desc = rest_desc;
+                    base_ty = base_structural;
                 }
                 const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
                     .base = try self.descWord(base_ty),
@@ -10463,7 +10441,7 @@ pub const Builder = struct {
                 const result = try self.localOf(ty, .frame);
                 try self.emitDyn(result, .{ .record_update = .{
                     .base = base_local,
-                    .base_desc = try self.descOf(base_ty),
+                    .base_desc = base_desc orelse try self.descOf(base_ty),
                     .desc = try self.descOf(ty),
                     .plan = plan,
                     .values = try self.store.addLocalSpan(updated.items),

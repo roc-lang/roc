@@ -3638,17 +3638,12 @@ fn planProcLocals(self: *Self, frame_locals: ProcLocalSpan, root: CFStmtId) Allo
         const local = GuardedList.at(locals, i);
         const dyn = self.localDyn(local) orelse continue;
         try self.dyn_descriptors.put(dyn.desc, {});
-        // A field read of an open row's record reads its field's position,
-        // or the projection plan and descriptor of its rest
-        // (`LIR.ProductShape.positions`).
+        // A field read of an open row's record reads its field's position or
+        // its rest's descriptor (`LIR.ProductShape.positions`).
         const product = self.store.getLocal(local).product;
         if (product == .none) continue;
-        const shape = self.store.stmtRow(product);
-        const positions = self.store.getLocalSpan(shape.positions);
-        if (positions.len == 0) continue;
+        const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
         for (0..positions.len) |position_index| try self.dyn_descriptors.put(GuardedList.at(positions, position_index), {});
-        const descriptors = self.store.getLocalSpan(shape.descriptors);
-        try self.dyn_descriptors.put(GuardedList.at(descriptors, descriptors.len - 1), {});
     }
     const indexes = &self.stack_plan_indexes;
     var plan = indexes.takePlan();
@@ -8416,17 +8411,15 @@ fn generateCFStmtNode(self: *Self, work: *std.ArrayList(StmtWork), wa: Allocator
                             try self.emitBoxyRuntimeCall(.field_release_box);
                         }
                     },
-                    .rest => |rest| {
-                        // The rest of an open row's record
-                        // (`LIR.ProductShape.positions`).
-                        const t = try self.dynTarget(assign.target);
-                        try self.emitProcLocal(self.localDyn(assign.op.source).?.desc);
-                        try self.emitBytesAddress(assign.op.source);
-                        try self.emitProcLocal(rest.desc);
-                        try self.emitTargetAddress(t);
-                        try self.emitProcLocal(rest.plan);
-                        try self.emitBoxyRuntimeCall(.project_record);
-                        try self.finishTarget(assign.target, t);
+                    .rest => {
+                        // The rest of an open row's record is the record's
+                        // own bytes (`LIR.ProductShape.positions`).
+                        if (self.localDyn(assign.target).?.storage == .view) {
+                            try self.emitViewBaseAddress(assign.op.source);
+                        } else {
+                            try self.emitBytesAddress(assign.op.source);
+                        }
+                        try self.bindComponentAddress(assign.target);
                     },
                 }
             } else if (assign.op.kind == .tag_payload_struct and self.localDyn(assign.op.source) != null) {

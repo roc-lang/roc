@@ -187,39 +187,6 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
     if (end != record.size) @memset(dst[end..record.size], 0);
 }
 
-/// Move into `dst`, the record `desc` describes, the fields of the record
-/// `base` (described by `base_desc`) the update plan `plan` names for each
-/// of them: a take of the rest of an open row's record. The rest's own
-/// descriptor can store a field in a recursion box where `base` stores it
-/// inline, or the reverse, so each field moves into the slot `desc` gives
-/// it: a value leaving a box releases that box as `fieldReleaseBox` does,
-/// and one entering a box gets a box of its own. The value's own reference
-/// counts move unchanged (design.md "Resources Over Layouts").
-pub fn projectRecord(base_desc: *const TypeDesc, base: [*]u8, desc: *const TypeDesc, dst: [*]u8, plan: [*]const u32, ops: *RocOps) void {
-    const record = recordOf(desc, ops);
-    const base_fields = recordOf(base_desc, ops).fields();
-    var end: u32 = 0;
-    for (record.fields(), 0..) |*field, slot| {
-        if (field.is_padding != 0) continue;
-        if (end != field.offset) @memset(dst[end..field.offset], 0);
-        end = field.offset + field.desc.size;
-        const entry = plan[slot];
-        if (entry & desc_mod.update_value_flag != 0 or entry >= base_fields.len) invariant(ops, "a record projection's plan names a field past its base's fields");
-        const source = &base_fields[entry];
-        const source_slot = base + source.offset;
-        const source_boxed = source.desc.kind == .recursive_box;
-        if (source_boxed == (field.desc.kind == .recursive_box)) {
-            walk.copyBytes(dst + field.offset, source_slot, field.desc.size);
-        } else if (source_boxed) {
-            walk.copyBytes(dst + field.offset, componentAddr(source.desc, source_slot), field.desc.size);
-            releaseSlotBox(source.desc, source_slot, ops);
-        } else {
-            writeComponent(field.desc, dst + field.offset, source_slot, ops);
-        }
-    }
-    if (end != record.size) @memset(dst[end..record.size], 0);
-}
-
 /// Write to the component slot `to` describes, at `dst`, a value of its own
 /// sharing the value in the component slot `from` describes, at `src`. A
 /// record's descriptor stores a field in a recursion box where the record

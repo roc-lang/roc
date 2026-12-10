@@ -111,9 +111,6 @@ pub const ProductFields = struct {
         desc: ?LIR.LocalId = null,
         /// The field's stored slot can be a recursion box (`ProductShape.boxable`).
         boxable: bool = false,
-        /// The field is an open row's rest, which a read copies into a record
-        /// of its own (`ProductShape.positions`).
-        projected: bool = false,
     };
 
     pub fn of(store: *const LirStore, layouts: *const layout_mod.Store, local: LIR.LocalId) ?ProductFields {
@@ -133,7 +130,6 @@ pub const ProductFields = struct {
             .layout = @fromBackingInt(@intCast(GuardedList.at(self.store.getU32Span(shape.layouts), index))),
             .desc = GuardedList.at(self.store.getLocalSpan(shape.descriptors), index),
             .boxable = shape.boxable.len != 0 and GuardedList.at(self.store.getU32Span(shape.boxable), index) != 0,
-            .projected = shape.positions.len != 0 and index + 1 == shape.layouts.len,
         };
         const field = self.layouts.getStructInfo(self.layouts.getLayout(self.layout_idx)).fields.get(index);
         return .{ .index = field.index, .layout = field.layout, .is_padding = field.is_padding };

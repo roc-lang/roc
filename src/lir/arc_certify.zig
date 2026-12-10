@@ -6390,25 +6390,11 @@ const Certifier = struct {
         }
     }
 
-    /// An open row's rest is read only by a take: its projection moves the
-    /// rest's fields out of its record into storage of the target's own,
-    /// boxing or unboxing each as the rest's own descriptor stores it.
-    fn requireProjectedTake(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
-        if (op.kind != .field or self.store.getLocal(op.source).product == .none) return;
-        if (!arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).projected) return;
-        const own_storage = if (self.store.getLocal(target).dyn) |dyn| dyn.storage != .view else false;
-        if (extra.take_kind == .take and own_storage) return;
-        self.diag.context_local = op.source;
-        self.diag.context_proc = self.current_proc;
-        return self.fail("read of the rest of open-row record {d} is not a take into storage of its own", .{@backingInt(op.source)});
-    }
-
     /// A take releases the slot it leaves exactly when that slot is boxable
     /// (a field its source's product shape marks, or a `payload_boxable` tag
     /// payload), and then moves the value into storage of the target's own:
     /// the slot's box does not outlive the take.
     fn requireBoxReleaseStamp(self: *Certifier, target: LIR.LocalId, op: LIR.RefOp, extra: LIR.RefExtra) CertifyError!void {
-        try self.requireProjectedTake(target, op, extra);
         const boxable = switch (op.kind) {
             .field => self.store.getLocal(op.source).product != .none and
                 arc_dismantle.ProductFields.of(self.store, self.layouts, op.source).?.at(op.index).boxable,

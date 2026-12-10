@@ -18058,22 +18058,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.callBoxyRuntime(&builder, "roc_desc_field_release_box");
         }
 
-        /// The rest of the open row's record `record` into `target`
-        /// (`LIR.ProductShape.positions`).
-        fn generateDynProjectRecord(self: *Self, target: LocalId, record: LocalId, plan: LocalId, desc: LocalId) Allocator.Error!void {
-            try self.spillAllVectorLocals();
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            const dst = try self.dynTarget(target);
-            try self.addWordArg(&builder, self.localDyn(record).?.desc);
-            try self.addBytesArg(&builder, record);
-            try self.addWordArg(&builder, desc);
-            try addTargetArg(&builder, dst);
-            try self.addWordArg(&builder, plan);
-            try self.callBoxyRuntime(&builder, "roc_desc_project_record");
-            try self.finishTarget(target, dst);
-        }
-
         /// `generateDynFieldReleaseBox` for a tag union's only payload.
         fn generateDynTagPayloadReleaseBox(self: *Self, tag_union: LocalId) Allocator.Error!void {
             try self.spillAllVectorLocals();
@@ -18108,16 +18092,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     try self.ensureStableLocationForLocal(pinned);
                 }
                 // A field read of an open row's record reads its field's
-                // position, or the projection plan and descriptor of its
-                // rest (`LIR.ProductShape.positions`).
+                // position or its rest's descriptor
+                // (`LIR.ProductShape.positions`).
                 const product = self.store.getLocal(local).product;
                 if (product == .none) continue;
-                const shape = self.store.stmtRow(product);
-                const positions = self.store.getLocalSpan(shape.positions);
-                if (positions.len == 0) continue;
-                const descriptors = self.store.getLocalSpan(shape.descriptors);
-                for (0..positions.len + 1) |position_index| {
-                    const pinned = if (position_index < positions.len) GuardedList.at(positions, position_index) else GuardedList.at(descriptors, descriptors.len - 1);
+                const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
+                for (0..positions.len) |position_index| {
+                    const pinned = GuardedList.at(positions, position_index);
                     if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
                     try self.ensureStableLocationForLocal(pinned);
                 }
@@ -21114,7 +21095,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                                         try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = field_index } });
                                         if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynFieldReleaseBox(assign.op.source, field_index);
                                     },
-                                    .rest => |rest| try self.generateDynProjectRecord(assign.target, assign.op.source, rest.plan, rest.desc),
+                                    .rest => {
+                                        const address = try self.allocTempGeneral();
+                                        defer self.codegen.freeGeneral(address);
+                                        try self.emitBytesAddress(assign.op.source, address);
+                                        try self.bindComponentAddressIn(assign.target, address);
+                                    },
                                 }
                             } else if (assign.op.kind == .tag_payload_struct and self.localDyn(assign.op.source) != null) {
                                 try self.generateDyn(assign.target, .{ .tag_payload_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .payload_index = 0 } });

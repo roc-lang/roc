@@ -2499,12 +2499,7 @@ pub const Interpreter = struct {
                                     boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), try self.indexAt(frame, field_index), &self.roc_ops);
                                 }
                             },
-                            .rest => |rest| {
-                                const dst = try self.targetStorage(frame, assign.target);
-                                const plan: [*]const u32 = @ptrCast(try self.planAt(frame, u32, rest.plan));
-                                boxy.compiled.projectRecord(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), try self.descAt(frame, rest.desc), dst, plan, &self.roc_ops);
-                                try self.finishResultStorage(frame, current, assign.target, dst);
-                            },
+                            .rest => try self.setComponentTarget(frame, current, assign.target, try self.localBytes(frame, assign.op.source)),
                         }
                         current = assign.next;
                         continue;

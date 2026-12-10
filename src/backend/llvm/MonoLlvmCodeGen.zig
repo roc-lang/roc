@@ -5298,19 +5298,9 @@ pub const MonoLlvmCodeGen = struct {
         if (op.kind == .field and self.localDyn(op.source) != null) {
             switch (self.store.dynFieldAccess(op.source, op.index)) {
                 .index => |field_index| return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = field_index } }),
-                .rest => |rest| {
-                    // The rest of an open row's record
-                    // (`LIR.ProductShape.positions`).
-                    const ptr_ty = try self.ptrType();
-                    _ = try self.callBoxyRuntime("roc_desc_project_record", .void, &.{ ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty }, &.{
-                        try self.wordValue(self.localDyn(op.source).?.desc),
-                        try self.bytesAddress(op.source),
-                        try self.wordValue(rest.desc),
-                        try self.targetAddress(target),
-                        try self.wordValue(rest.plan),
-                    });
-                    return;
-                },
+                // The rest of an open row's record is the record's own bytes
+                // (`LIR.ProductShape.positions`).
+                .rest => return self.bindComponentAddress(target, try self.bytesAddress(op.source)),
             }
         }
         if (op.kind == .tag_payload_struct and self.localDyn(op.source) != null) {

@@ -27891,28 +27891,34 @@ field expands into its concrete slots. An unknown type has no enumerated
 product shape and remains opaque.
 
 An open row's record has a field in its shape for each field its row names
-and one last field for the rest of the record: a record of the row's
-remaining fields, of the row variable's type. Its positions
+and one last field for the rest of the record. Its positions
 (`ProductShape.positions`), read at entry like its descriptors, address
 each named field by the descriptor position its instantiation gives it and
-project the rest by an update plan (`roc_desc_project_record`). A named
-field leaves the record by a take like any other field. The rest is never
-read by lowering: its own descriptor can store a field in a recursion box
-where the record stores it inline, or the reverse, so a projection that
-shared the record's units could need a box no unit owns. Only ARC reads the
-rest, by a take that releases it residually: the projection moves each
-field into the slot the rest's descriptor gives it, releasing a box the
-value leaves as a boxable field's take does and boxing a value that enters
-one. Lowering binds a rest by `adapt`, which copies it by plan, and reads
-it before any named field of the same record, so a named field's last read
-is its own and a dying record still gives it up by a take. An update of
-such a record builds from that rest and the named fields it keeps. A
-`..rest` pattern of the record's own structure (an update of `rest` that
-replaces the fields the pattern names gives it their types) binds the
-record itself, never a copy that would retain the named fields twice.
+end with the rest's descriptor: the record's own descriptor with the fields
+the row names as padding (the `rest_desc` recipe). The rest is the record's
+own bytes, so a read of it copies or views those bytes and its descriptor
+reads exactly the record's remaining fields, each stored as the record
+stores it, never moved between a recursion box and an inline slot. The
+rest is one dynamic field like any other: ARC takes it, retains it, or
+releases it residually through that descriptor, and a named field leaves
+the record by a take while the rest stays one unit. An update of such a
+record reads the named fields it keeps and the rest, and builds from the
+rest by a plan over the record's own fields, so a dying record gives its
+fields to the update instead of retaining each of them.
+
+A `..rest` pattern binds a record of the row's remaining fields of its own
+type, which `adapt` copies out of the record: its descriptor can box a
+field the record stores inline, or the reverse, and the plan moves the
+value out of or into the box (`AdaptKind.unbox`, `AdaptKind.rebox`). The
+copy reads the record whole, so lowering reads it before any named field of
+the same record, leaving each named field's last read its own. A `..rest`
+pattern of the record's own structure (an update of `rest` that replaces
+the fields the pattern names gives it their types) binds the record itself,
+never a copy that would retain the named fields twice.
 `{ ..r, items: r.items.append(x) }` and
 `|{ items, ..rest }, x| { ..rest, items: items.append(x) }` on unannotated
-parameters thus append in place.
+parameters thus append in place. An update copies a kept field between two
+records that box it differently the same way (`compiled.shareComponent`).
 
 A substitution can put a recursion box around a field. A field read opens
 the box and yields the field's value, so the value is not all its slot

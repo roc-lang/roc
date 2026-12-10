@@ -8506,12 +8506,11 @@ const Inserter = struct {
             var coverage: SlotCoverage = .{};
             self.residualCoverage(container, residual_mask, field.layout, first, &coverage);
             if (!coverage.residual) continue;
-            // A boxable field leaves its slot when it is taken, and a
-            // projected rest is copied out of its record, so the temporary
-            // of either holds the value in storage of its own.
+            // A boxable field leaves its slot when it is taken, so its
+            // temporary holds the value in storage of its own.
             const temp = try self.store.addLocal(.{
                 .layout_idx = field.layout,
-                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = if (field.boxable or field.projected) .frame else .view } else null,
+                .dyn = if (self.layouts.getLayout(field.layout).tag == .dynamic) .{ .desc = field.desc.?, .storage = if (field.boxable) .frame else .view } else null,
             });
             try self.dismantle_temps.append(self.lane_allocator, temp);
             const read_op: LIR.RefOp = LIR.RefOp.field(source, @intCast(field.index));
