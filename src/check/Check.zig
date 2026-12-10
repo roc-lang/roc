@@ -60748,14 +60748,6 @@ fn satisfyDerivedCodecForShape(
     // output-position openness collapses first—including rows inside a
     // nominal's args (eg a Dict key union). See closeTagRowsForDerivation.
     if (try self.deferCodecWithInferredTagRows(deferred, constraint, env)) return .done;
-    // The derivation instantiates the codec method of every nested nominal it
-    // reaches. One of them that this module has not checked yet is a dispatch
-    // target like any other: the obligation waits for it exactly as an
-    // ordinary dispatch to it would.
-    if (try self.derivedCodecUncheckedTarget(direction, deferred.var_)) |target_def_idx| {
-        try self.deferDispatchObligationForUncheckedTarget(deferred, constraint, target_def_idx, env);
-        return .redeferred;
-    }
     if (direction == .encode and anonymous and self.encoderForConstraintEncodingVar(constraint) == null) {
         try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
         return .done;
@@ -60772,8 +60764,11 @@ fn satisfyDerivedCodecForShape(
         );
     };
     switch (support) {
-        .supported => if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
-            try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+        .supported => {
+            if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
+            if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
+                try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            }
         },
         .unresolved => {
             if (!is_numeric_default_pass or try self.deferredHasPendingOpenLiteral(direction, deferred)) {
@@ -60793,6 +60788,7 @@ fn satisfyDerivedCodecForShape(
             } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
+                if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
             } else {
                 try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
@@ -60801,6 +60797,23 @@ fn satisfyDerivedCodecForShape(
         .unsupported => return .unsupported,
     }
     return .done;
+}
+
+/// Whether a derived codec about to be generated for `deferred`'s receiver
+/// waits instead. The derivation instantiates the codec method of every nested
+/// nominal it reaches; one that this module has not checked yet is a dispatch
+/// target like any other, so the obligation waits for it exactly as an
+/// ordinary dispatch to it would.
+fn waitForDerivedCodecTarget(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    deferred: DeferredConstraintCheck,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+) Allocator.Error!bool {
+    const target_def_idx = (try self.derivedCodecUncheckedTarget(direction, deferred.var_)) orelse return false;
+    try self.deferDispatchObligationForUncheckedTarget(deferred, constraint, target_def_idx, env);
+    return true;
 }
 
 /// The first codec method of this module, unchecked and unannotated, that a

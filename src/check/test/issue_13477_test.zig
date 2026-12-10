@@ -82,3 +82,16 @@ test "issue 13477: a custom encoder_for checks cleanly when the nominal type is 
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "issue 13477: a generic parse helper used before the custom parser_for it reaches checks cleanly" {
+    var env = try TestEnv.init("Repro", "Repro :: [].{}\n\n" ++
+        \\parse_any = |text| Json.parse(text).map_err(|_| Corrupt)
+        \\
+        \\parse : Str -> Try({ member : Member }, [Corrupt])
+        \\parse = |text| parse_any(text)
+        \\
+        \\
+    ++ member_decl ++ "\n");
+    defer env.deinit();
+    try env.assertNoErrors();
+}
