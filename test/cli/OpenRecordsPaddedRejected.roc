@@ -10,14 +10,14 @@ OpenRecordsPaddedRejected :: [].{}
 
 Row := { columns : U64, _ : U32, values : U64 }.{
 	total : Row -> U64
-	total = |row| row.columns + row.values
+	total = |rec| rec.columns + rec.values
 }
 
 Tagged := { columns : U64, _ : U32, label : Str ?? "none" }
 
 Holder := {}.{
 	take : Holder, Row -> U64
-	take = |_, row| row.total()
+	take = |_, rec| rec.total()
 }
 
 holder : Holder
