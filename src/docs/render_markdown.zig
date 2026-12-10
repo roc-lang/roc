@@ -1585,7 +1585,6 @@ test "links inside a heading render as their label, since the heading is itself 
         .is_index = false,
     };
     try expectBody(gpa, &article, "<h2 id=\"see-records-here\"><a href=\"#see-records-here\" class=\"heading-link\">See records Here</a></h2>");
-
 }
 
 test "renderDocComment converts the rest of the Markdown block set" {
