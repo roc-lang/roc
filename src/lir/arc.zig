@@ -7894,7 +7894,7 @@ const Inserter = struct {
             const reads = &graph.nodes.items[node_index].reads;
             switch (current) {
                 .assign_ref => |assign| {
-                    if (!self.solution.isRepresentationAlias(assign.target) and !self.readsOnlyInlineScalar(assign)) {
+                    if (!self.solution.isRepresentationAlias(assign.target) and !arc_solve.readsOnlyInlineRepresentation(self.store, self.layouts, assign.op, assign.target)) {
                         try self.noteLivenessUseRefOp(reads, assign.op);
                     }
                 },
@@ -8635,21 +8635,6 @@ const Inserter = struct {
             .host_drop => arcInvariant("ARC RC statement carried a host-shaped drop adapter"),
             .decref_queued => arcInvariant("ARC RC statement carried a queued drop helper"),
         };
-    }
-
-    /// A field read that yields no refcounted data, out of a product held in
-    /// its own inline storage (a concrete struct, or a dynamic product in
-    /// independent frame storage rather than a view into its container),
-    /// copies bytes of that representation only. It needs neither the
-    /// product's units nor those of the place the product borrows from, so
-    /// it does not extend their liveness. The certifier admits the same
-    /// reads (`isInlineProductRepresentation`).
-    fn readsOnlyInlineScalar(self: *const Inserter, assign: anytype) bool {
-        if (assign.op.kind != .field) return false;
-        if (self.localContainsRefcounted(assign.target)) return false;
-        const source = self.store.getLocal(assign.op.source);
-        return self.layouts.getLayout(source.layout_idx).tag == .struct_ or
-            (source.product != .none and source.dyn.?.storage != .view);
     }
 
     fn isClosedList(self: *const Inserter, local: LIR.LocalId) bool {

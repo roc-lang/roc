@@ -721,6 +721,26 @@ pub fn computeLocalContainsRefcounted(
     return contains;
 }
 
+/// Whether a product local is held in its own inline storage: a concrete
+/// struct, or a dynamic product in independent frame storage rather than a
+/// view into its container. Its bytes stay readable after its units leave.
+pub fn isInlineProduct(store: *const LirStore, layouts: *const layout_mod.Store, local_id: LIR.LocalId) bool {
+    const local = store.getLocal(local_id);
+    return layouts.getLayout(local.layout_idx).tag == .struct_ or
+        (local.product != .none and local.dyn.?.storage != .view);
+}
+
+/// A field read that yields no refcounted data, out of an inline product,
+/// copies bytes of the product's saved representation only. Like a
+/// representation-only low-level operand, it needs neither the product's
+/// units nor those of the place the product borrows from. The certifier
+/// admits the same reads (`isInlineProductRepresentation`).
+pub fn readsOnlyInlineRepresentation(store: *const LirStore, layouts: *const layout_mod.Store, op: LIR.RefOp, target: LIR.LocalId) bool {
+    if (op.kind != .field) return false;
+    if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return false;
+    return isInlineProduct(store, layouts, op.source);
+}
+
 /// Whether each local can lead to a counted allocation: it holds one, or it is
 /// the address of memory that does. Host visibility flows through exactly
 /// these; an address itself is never counted.
@@ -2145,8 +2165,11 @@ fn appendPublishedOutcomes(
 
 /// Allocation demand over the already-lifted occurrence inventory. Each local
 /// enters the worklist once, and pure alias edges are followed once. Only
-/// independently copied list descriptors qualify; projections still require
-/// their container at the read, and call/join boundaries keep their contracts.
+/// independently copied list descriptors and struct representations qualify:
+/// a struct alias read only for fields holding no refcounted data
+/// (`readsOnlyInlineRepresentation`) records no allocation demand. Other
+/// projections still require their container at the read, and call/join
+/// boundaries keep their contracts.
 fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.Store) SolveError!std.bit_set.DynamicBitSetUnmanaged {
     const allocator = solver.allocator;
     const domain = solver.domain;
@@ -2164,6 +2187,9 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         const source_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx);
         if ((target_layout.tag == .list or target_layout.tag == .list_of_zst) and
             (source_layout.tag == .list or source_layout.tag == .list_of_zst)) aliases.set(target);
+        // A struct alias whose every use reads only scalar fields copies the
+        // struct's inline bytes and needs none of its units.
+        if (target_layout.tag == .struct_ and source_layout.tag == .struct_) aliases.set(target);
     }
     const Seed = struct {
         fn add(s: *const Solver, bits: *std.bit_set.DynamicBitSetUnmanaged, queue: *std.ArrayList(u32), local: LIR.LocalId) SolveError!void {
@@ -3280,7 +3306,9 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 },
                 inline .field, .tag_payload, .tag_payload_struct => {
                     try liftVisibilityLink(solver, assign.target, assign.op.source);
-                    try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                    if (!readsOnlyInlineRepresentation(store, solver.layouts, assign.op, assign.target)) {
+                        try solver.unique_facts.append(allocator, .{ .read = assign.op.source });
+                    }
                 },
                 .discriminant => {
                     try solver.unique_facts.append(allocator, .{ .read = assign.op.source });

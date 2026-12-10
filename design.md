@@ -28039,9 +28039,11 @@ their saved values.
 A field read that yields no refcounted data, out of a product held in its own
 inline storage (a concrete struct, or a dynamic product in independent frame
 storage rather than a view into its container), is the same kind of read: it
-copies bytes of the product's saved representation. It does not extend the
-liveness of the product's units, nor of the place the product borrows from.
-So `props = state.props` followed by a call consuming `state` and a later read
+copies bytes of the product's saved representation. It records no allocation
+demand and does not extend the liveness of the product's units, nor of the
+place the product borrows from. A pure alias of a concrete struct whose every
+use is such a read is a representation alias, exactly as a list descriptor
+alias is. So `props = state.props` followed by a call consuming `state` and a later read
 of `props.wide` hands `state` to the call without a retain, and the callee
 updates its lists in place. A read of a refcounted field still needs the unit
 live.
