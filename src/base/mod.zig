@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 pub const annotation_positions = @import("annotation_positions.zig");
 
 pub const SExprTree = @import("SExprTree.zig");
+pub const structural_observe = @import("structural_observe.zig");
 pub const TextRankCache = @import("TextRankCache.zig");
 pub const Ident = @import("Ident.zig");
 pub const Region = @import("Region.zig");
@@ -255,6 +256,7 @@ test "base tests" {
     std.testing.refAllDecls(@import("Scratch.zig"));
     std.testing.refAllDecls(@import("state_discipline.zig"));
     std.testing.refAllDecls(@import("SExprTree.zig"));
+    std.testing.refAllDecls(@import("structural_observe.zig"));
     std.testing.refAllDecls(@import("SerialStringInterner.zig"));
     std.testing.refAllDecls(@import("SmallStringInterner.zig"));
     std.testing.refAllDecls(@import("SpecializationStrategy.zig"));

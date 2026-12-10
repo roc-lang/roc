@@ -22,6 +22,7 @@ const match_tree = @import("match_tree.zig");
 const Mono = @import("monotype/ast.zig");
 const Lifted = @import("monotype_lifted/ast.zig");
 const IrExport = @import("monotype_lifted/ir_export.zig");
+const LiftedObserve = @import("monotype_lifted/observe.zig");
 const SolvedInline = @import("solved_inline.zig");
 const proc_identity = @import("proc_identity.zig");
 const Solved = @import("lambda_solved/ast.zig");
@@ -229,6 +230,9 @@ pub fn runBorrowed(
     var lambda_set_export: IrExport.LambdaSetExport = .{};
     defer lambda_set_export.deinit();
     if (IrExport.LambdaSetExport.enabled()) lowerer.lambda_set_export = &lambda_set_export;
+    var lambda_set_observe: LiftedObserve.LambdaSetCollector = .{};
+    defer lambda_set_observe.deinit();
+    if (LiftedObserve.LambdaSetCollector.enabled()) lowerer.lambda_set_observe = &lambda_set_observe;
     lowerer.source_digests = source_digests;
     lowerer.layout_keyed_source_digests = layout_keyed_source_digests;
 
@@ -245,6 +249,7 @@ pub fn runBorrowed(
     try lowerer.writeRuntimeSchemas();
     lowerer.result.finishExpectSites();
     if (lowerer.lambda_set_export) |sets| try sets.flush(allocator, &solved.lifted);
+    if (lowerer.lambda_set_observe) |obs| try obs.flush(allocator, &solved.lifted);
     verifyNoCaptureFreePacks(&lowerer.result.store);
     return lowerer.finish();
 }
@@ -837,6 +842,7 @@ const Lowerer = struct {
     /// Where value calls record their callable variants, when
     /// `ROC_LAMBDA_SET_EXPORT` is set. Shared with every body worker.
     lambda_set_export: ?*IrExport.LambdaSetExport = null,
+    lambda_set_observe: ?*LiftedObserve.LambdaSetCollector = null,
     allocator: std.mem.Allocator,
     solved: *const Solved.Program,
     solved_types: SolvedType.Store.View,
@@ -8892,6 +8898,7 @@ const Lowerer = struct {
         const callee_ty = try self.lowerExprContextTy(callee_expr);
         const content = self.types.get(callee_ty);
         if (self.lambda_set_export) |sets| try self.recordLambdaSet(sets, callee_expr, content);
+        if (self.lambda_set_observe) |obs| try self.recordLambdaSetObserve(obs, callee_expr, content);
         if (content == .callable) {
             self.noteErasedOwnerAmbiguous(target);
             // Branch lowering can lower argument types that append more variants to
@@ -8926,6 +8933,20 @@ const Lowerer = struct {
             try sets.recordFinite(callee_expr, members);
         } else if (content == .erased_fn) {
             try sets.recordErased(callee_expr);
+        }
+    }
+
+    fn recordLambdaSetObserve(self: *Lowerer, obs: *LiftedObserve.LambdaSetCollector, callee_expr: Lifted.ExprId, content: Type.Content) Common.LowerError!void {
+        if (content == .callable) {
+            const variants = self.types.fnVariantSpan(content.callable);
+            const members = try self.allocator.alloc(Lifted.FnId, variants.len);
+            defer self.allocator.free(members);
+            for (members, 0..) |*member, index| {
+                member.* = self.fn_specs.items[@backingInt(GuardedList.at(variants, index).target)].source;
+            }
+            try obs.recordFinite(callee_expr, members);
+        } else if (content == .erased_fn) {
+            try obs.recordErased(callee_expr);
         }
     }
 

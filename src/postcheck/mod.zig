@@ -21,6 +21,7 @@ pub const MonotypeLifted = struct {
     pub const Lift = @import("monotype_lifted/lift.zig");
     pub const SpecConstr = @import("monotype_lifted/spec_constr.zig");
     pub const IrExport = @import("monotype_lifted/ir_export.zig");
+    pub const Observe = @import("monotype_lifted/observe.zig");
     pub const OwnCaptures = @import("monotype_lifted/own_captures.zig");
 };
 /// Lifted IR with lambda-set relationships solved in the type store.
@@ -70,6 +71,7 @@ test "postcheck declarations are referenced" {
     std.testing.refAllDecls(@import("monotype_lifted/sequenced.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/spec_constr.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/ir_export.zig"));
+    std.testing.refAllDecls(@import("monotype_lifted/observe.zig"));
     std.testing.refAllDecls(@import("monotype_lifted/inline_crossing.zig"));
     std.testing.refAllDecls(@import("lambda_solved/ast.zig"));
     std.testing.refAllDecls(@import("lambda_solved/instances.zig"));

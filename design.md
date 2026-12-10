@@ -35587,6 +35587,22 @@ traces show which part an edit changed; it hashes the parts separately,
 which costs more than the digests themselves, so the work trace leaves it
 out.
 
+`ROC_OBSERVE` appends self-describing structural observation frames
+(`base.structural_observe`) to the named file. Its value is either `<path>`
+(observe all points) or `<filter>@<path>`, where `<filter>` is a
+comma-separated list of exact point names or trailing-`*` prefixes (for
+example `lir.final,lifted.*@/tmp/trace.obs`). Supported points are
+`lifted.after_lift`, `lifted.after_spec_constr`, `lambda_sets.solved`,
+`lir.checkpoint`, `lir.pass`, `range.round`, and `lir.final`. Each unique
+schema is emitted once per process as `(roc-schema 1 ...)` keyed by its
+SHA-256 hash, and subsequent frames emit compact `(roc-obs 1 ...)` records
+referencing that hash alongside `(meta (run <id>) (stage <ordinal>))`
+correlation metadata. Schemas and payloads are derived from Zig type
+reflection plus small per-stage storage resolvers, so IR changes require no
+updates to the serializer and carry no compatibility guarantees across compiler
+revisions. This variable uses the same developer-only gate and is omitted from
+release compilers.
+
 
 
 ## Integer SIMD Builtins

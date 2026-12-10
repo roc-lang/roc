@@ -159,6 +159,7 @@ const LowerModuleOptions = struct {
     list_in_place_map: bool = false,
     spec_constr_clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining = .all_calls,
     imports: []const helpers.ModuleSource = &.{},
+    structural_sink: ?*lir.CheckedPipeline.StructuralSink = null,
 };
 
 fn lowerModuleWithOptions(
@@ -217,6 +218,7 @@ fn lowerModuleWithOptions(
             .list_in_place_map = options.list_in_place_map,
             .tag_reachability = options.tag_reachability,
             .spec_constr_clone_inlining = options.spec_constr_clone_inlining,
+            .structural_sink = options.structural_sink,
         },
     );
     errdefer lowered.deinit();
@@ -17101,4 +17103,48 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
+}
+
+test "structural observation emits self-describing Lifted IR and final LIR frames" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Shape : [Circle(U64), Rect({ w : U64, h : U64 })]
+        \\
+        \\area : Shape -> U64
+        \\area = |s| match s {
+        \\    Circle(r) => r * r * 3
+        \\    Rect({ w, h }) => w * h
+        \\}
+        \\
+        \\scale_all : List(Shape), U64 -> List(U64)
+        \\scale_all = |shapes, k| List.map(shapes, |s| area(s) + k)
+        \\
+        \\main : U64
+        \\main = {
+        \\    xs = [Circle(4), Rect({ w: 3, h: 5 })]
+        \\    List.fold(scale_all(xs, 2), 0, |acc, v| acc + v)
+        \\}
+    ;
+
+    var sink = lir.CheckedPipeline.StructuralSink.init(allocator);
+    defer sink.deinit();
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers, .{
+        .structural_sink = &sink,
+    });
+    defer lowered.deinit(allocator);
+
+    const stream = sink.stream.out.items;
+    // Two distinct schemas (Lifted IR + LIR), deduplicated across three emitted observations.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stream, "(roc-schema 1"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, stream, "(roc-obs 1"));
+    try std.testing.expect(std.mem.find(u8, stream, "(point \"lifted.after_lift\")") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(point \"lifted.after_spec_constr\")") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(point \"lir.final\")") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(meta (run ") != null);
+    try std.testing.expect(std.mem.find(u8, stream, "(debug_name ") != null);
+    // No unstable compiler-generated anonymous struct names or raw LocalIdentity bitfields leak.
+    try std.testing.expect(std.mem.find(u8, stream, "__struct_") == null);
+    try std.testing.expect(std.mem.find(u8, stream, "binder_raw") == null);
+    try std.testing.expect(std.mem.find(u8, stream, "LocalIdentityView") != null);
 }

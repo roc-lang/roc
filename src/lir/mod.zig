@@ -18,6 +18,8 @@ pub const Hosted = core.Hosted;
 pub const Program = core.Program;
 /// Operand and ownership facts of `dyn` statements.
 pub const DynOps = core.DynOps;
+/// Generic structural observation adapter for LIR.
+pub const Observe = core.Observe;
 /// Public checked-module-to-LIR lowering entrypoint.
 pub const CheckedPipeline = @import("checked_pipeline.zig");
 /// One module's closed exports lowered as a program of their own.
