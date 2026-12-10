@@ -10849,6 +10849,96 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
     }
+    try self.retireExprsReachingRejectedCycles(rejected.items);
+}
+
+/// Every expression whose checked type reaches a cycle variable that
+/// `rejectSettledInfiniteTypes` made `.err` is erroneous: the `.err` type
+/// alone is no recovery, since post-check lowering instantiates expression
+/// types (design.md "Every Rejection Is Explicit Recovery"). No binding root's
+/// type reaches such a cycle, so no binder carries it; the expressions that
+/// do become runtime errors in the erroneous-value sweep, and an enclosing
+/// expression whose own type is error-free evaluates them as its operands.
+fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem.Allocator.Error!void {
+    if (rejected.len == 0) return;
+    const Reach = enum(u8) { in_progress, reaches, free };
+    var memo = collections.DenseMap(Var, Reach).init(self.gpa);
+    defer memo.deinit();
+    for (rejected) |var_| try memo.put(self.types.resolveVar(var_).var_, .reaches);
+
+    const stack = &self.type_visit_stack;
+    const stack_base = stack.items.len;
+    defer stack.items.len = stack_base;
+    var children: std.ArrayListUnmanaged(Var) = .empty;
+    defer children.deinit(self.gpa);
+
+    for (self.cir.store.nodes.field(.tag)[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
+        if (!isExprNodeTag(tag)) continue;
+        const expr_var: Var = @fromBackingInt(@intCast(node_slot));
+        // A post-order walk: a variable is pushed again beneath its children
+        // and decided once they are. Every cycle through structure was just
+        // rejected, so a variable reached while in progress closes no cycle
+        // and adds nothing.
+        try stack.append(self.gpa, expr_var);
+        while (stack.items.len > stack_base) {
+            const resolved = self.types.resolveVar(stack.items[stack.items.len - 1]).var_;
+            const entry = try memo.getOrPut(resolved);
+            children.clearRetainingCapacity();
+            try self.appendStructuralTypeChildren(resolved, &children);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .in_progress;
+                try stack.appendSlice(self.gpa, children.items);
+                continue;
+            }
+            _ = stack.pop();
+            if (entry.value_ptr.* != .in_progress) continue;
+            var reaches = false;
+            for (children.items) |child| {
+                if (memo.get(self.types.resolveVar(child).var_) == .reaches) reaches = true;
+            }
+            memo.getPtr(resolved).?.* = if (reaches) .reaches else .free;
+        }
+        if (memo.get(self.types.resolveVar(expr_var).var_) == .reaches) {
+            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_slot));
+            if (self.cir.store.exprKind(expr_idx) != .e_runtime_error) try self.markErroneousValueExpr(expr_idx);
+        }
+    }
+}
+
+/// The variables a type's structure reaches in one step: an alias's backing
+/// and args, a nominal's args, a function's args and result, a record's
+/// fields and extension, a tuple's items, and a tag union's payloads and
+/// extension.
+fn appendStructuralTypeChildren(self: *Self, var_: Var, out: *std.ArrayListUnmanaged(Var)) std.mem.Allocator.Error!void {
+    switch (self.types.resolveVar(var_).desc.content) {
+        .flex, .rigid, .field_presence, .err => {},
+        .alias => |alias| {
+            try out.append(self.gpa, self.types.getAliasBackingVar(alias));
+            try out.appendSlice(self.gpa, self.types.sliceAliasArgs(alias));
+        },
+        .structure => |flat_type| switch (flat_type) {
+            .tuple => |tuple| try out.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+            .nominal_type => |nominal| try out.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal)),
+            .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                try out.appendSlice(self.gpa, self.types.sliceVars(func.args));
+                try out.append(self.gpa, func.ret);
+            },
+            .record => |record| {
+                for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                    try out.append(self.gpa, presence.typeVar());
+                    if (presence.presenceVar()) |presence_var| try out.append(self.gpa, presence_var);
+                }
+                try out.append(self.gpa, record.ext);
+            },
+            .tag_union => |tag_union| {
+                for (self.types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                    try out.appendSlice(self.gpa, self.types.sliceVars(tag_args));
+                }
+                try out.append(self.gpa, tag_union.ext);
+            },
+            .empty_record, .empty_tag_union => {},
+        },
+    }
 }
 
 /// One type variable flowing into another through a recorded scheme use

@@ -18,3 +18,16 @@ test "issue 13691: matching on a match whose branch has an erroneous type lowers
         \\main! = |{}| 0
     , .{ .allow_user_errors = true });
 }
+
+test "issue 13691: a lambda whose parameter type is infinite lowers" {
+    try harness.expectLowersToLirWithOptions(
+        \\xs : List(Str)
+        \\xs = List.map([], |v| {
+        \\    _ = v(v)
+        \\    "x"
+        \\})
+        \\
+        \\main! : {} => I32
+        \\main! = |{}| 0
+    , .{ .allow_user_errors = true });
+}

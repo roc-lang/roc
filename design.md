@@ -15221,7 +15221,14 @@ the occurs check, which follows the same edges, and the tightest root whose
 type reaches a cycle reports it by name and becomes `.err`. A cycle no
 rejected root's type reaches, such as one in a lambda passed straight to a
 call, is reported at the output root whose walk found it, and one of the
-cycle's variables becomes `.err` after every report has its snapshot.
+cycle's variables becomes `.err` after every report has its snapshot. Every
+expression whose type then reaches that variable is erroneous and becomes a
+runtime error (`retireExprsReachingRejectedCycles`), since the `.err` type
+alone is no recovery (Every Rejection Is Explicit Recovery): in
+`match [] { [a, .. as rest] => rest.append({ r1: a }) }` the list, the
+`match` and its branch value are retired, and a `match` on that `match`
+sees a scrutinee that only crashes. An enclosing expression whose own type
+stays error-free is kept.
 A dispatch this module resolved to a definition the check rejected was
 selected while that definition still had its inferred type, so it succeeded
 then; it is rejected now at the expression that owns it, with no report of
