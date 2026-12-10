@@ -6875,11 +6875,7 @@ const Lowerer = struct {
     }
 
     /// Lowers one branch of an `if`/`match` value join whose parameter is
-    /// `target`; `jump` is the branch's jump to that join. A struct result
-    /// holding refcounted fields is computed into a branch-local and written
-    /// to the parameter by an explicit `initialize_join_param`, the definition
-    /// form that lets ARC take the fields of the dying joined record instead
-    /// of retaining each one and releasing the record whole.
+    /// `target`; `jump` is the branch's jump to that join.
     fn valueJoinBranchTask(
         self: *Lowerer,
         where: LowerSite,
@@ -6888,9 +6884,28 @@ const Lowerer = struct {
         result_ty: Type.TypeId,
         jump: LIR.CFStmtId,
     ) Common.LowerError!LowerTask {
+        const branch = try self.valueJoinBranchWrite(where, target, result_ty, jump);
+        return exprTask(where, branch.target, body, result_ty, branch.next);
+    }
+
+    /// Where one branch of a value join whose parameter is `target` computes
+    /// its value, and the statement that follows that computation; `jump` is
+    /// the branch's jump to the join. A struct result holding refcounted
+    /// fields is computed into a branch-local and written to the parameter by
+    /// an explicit `initialize_join_param`, the definition form that lets ARC
+    /// take the fields of the dying joined record instead of retaining each
+    /// one and releasing the record whole. Any other result is computed
+    /// straight into the parameter.
+    fn valueJoinBranchWrite(
+        self: *Lowerer,
+        where: LowerSite,
+        target: LIR.LocalId,
+        result_ty: Type.TypeId,
+        jump: LIR.CFStmtId,
+    ) Common.LowerError!struct { target: LIR.LocalId, next: LIR.CFStmtId } {
         const target_layout = self.result.layouts.getLayout(self.result.store.getLocal(target).layout_idx);
         if (target_layout.tag != .struct_ or !self.result.layouts.layoutContainsRefcounted(target_layout)) {
-            return exprTask(where, target, body, result_ty, jump);
+            return .{ .target = target, .next = jump };
         }
         const branch_value = try self.addTemp(result_ty);
         self.noteErasedOwnerDefinition(target, null);
@@ -6900,7 +6915,7 @@ const Lowerer = struct {
             .mode = .initialize_join_param,
             .next = jump,
         } }, where.glue());
-        return exprTask(where, branch_value, body, result_ty, initialize);
+        return .{ .target = branch_value, .next = initialize };
     }
 
     /// Lowers one branch of an `if`/`match` whose result goes to `target`.
@@ -8999,8 +9014,9 @@ const Lowerer = struct {
             frame.index -= 1;
             const variant = task.variants[frame.index];
             const variant_index: layout.VariantIndex = @intCast(frame.index);
-            const branch_done = try self.joinJump(task.where, task.done.id);
-            return .{ .call = try self.callableVariantCallTask(task.where, task.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch_done) };
+            // Each variant's call is a branch of the call's value join.
+            const branch = try self.valueJoinBranchWrite(task.where, task.target, task.result_ty, try self.joinJump(task.where, task.done.id));
+            return .{ .call = try self.callableVariantCallTask(task.where, branch.target, task.result_ty, task.callee, variant, variant_index, task.args, task.prelowered, branch.next) };
         }
         frame.cursor = 2;
         const dispatch = try self.callableVariantDispatch(task.where, task.callee, task.bodies);
