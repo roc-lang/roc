@@ -15228,7 +15228,12 @@ alone is no recovery (Every Rejection Is Explicit Recovery): in
 `match [] { [a, .. as rest] => rest.append({ r1: a }) }` the list, the
 `match` and its branch value are retired, and a `match` on that `match`
 sees a scrutinee that only crashes. An enclosing expression whose own type
-stays error-free is kept.
+stays error-free is kept. A read of a name is never retired this way: no
+binding root's type reaches the cycle, a pattern binder whose type does is
+bound by a lambda, scrutinee or iterable that is retired, and a generalized
+binding whose instance reaches it (`pick` in `pick(dbg 41, Z, dbg 42)`) is
+a valid value whose divergent consumer skips it, so `dbg 41` still runs
+before the retired operand crashes.
 A dispatch this module resolved to a definition the check rejected was
 selected while that definition still had its inferred type, so it succeeded
 then; it is rejected now at the expression that owns it, with no report of

@@ -10904,9 +10904,83 @@ fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem
         }
         if (memo.get(self.types.resolveVar(expr_var).var_) == .reaches) {
             const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_slot));
-            if (self.cir.store.exprKind(expr_idx) != .e_runtime_error) try self.markErroneousValueExpr(expr_idx);
+            if (exprKindIsRetiredForRejectedCycle(self.cir.store.exprKind(expr_idx))) try self.markErroneousValueExpr(expr_idx);
         }
     }
+}
+
+/// Whether an expression of this kind whose type reaches a rejected cycle is
+/// retired by `retireExprsReachingRejectedCycles`. A read of a name is not:
+/// its value is its binding's value, and no binding root's type reaches the
+/// cycle. A pattern binder whose type reaches it is bound by a lambda, match
+/// scrutinee or loop iterable whose type reaches it too and which is retired,
+/// so the read never runs; a read of a generalized binding whose instance
+/// reaches it is a valid value, consumed alongside the operand that does
+/// reach it, and a divergent consumer skips evaluating a name read.
+fn exprKindIsRetiredForRejectedCycle(kind: CIR.Expr.Kind) bool {
+    return switch (kind) {
+        .e_lookup_local,
+        .e_lookup_external,
+        .e_deferred_import_ref,
+        .e_lookup_associated_local,
+        .e_lookup_associated,
+        .e_lookup_associated_resolved,
+        .e_lookup_required,
+        .e_runtime_error,
+        => false,
+        .e_call,
+        .e_method_call,
+        .e_dispatch_call,
+        .e_type_method_call,
+        .e_type_dispatch_call,
+        .e_run_low_level,
+        .e_interpolation,
+        .e_binop,
+        .e_unary_minus,
+        .e_structural_eq,
+        .e_method_eq,
+        .e_structural_hash,
+        .e_str,
+        .e_list,
+        .e_tuple,
+        .e_tag,
+        .e_nominal,
+        .e_nominal_external,
+        .e_record,
+        .e_field_access,
+        .e_tuple_access,
+        .e_for,
+        .e_dbg,
+        .e_num,
+        .e_frac_f32,
+        .e_frac_f64,
+        .e_dec,
+        .e_dec_small,
+        .e_num_from_numeral,
+        .e_typed_int,
+        .e_typed_frac,
+        .e_typed_num_from_numeral,
+        .e_str_segment,
+        .e_bytes_literal,
+        .e_empty_list,
+        .e_match,
+        .e_if,
+        .e_empty_record,
+        .e_block,
+        .e_zero_argument_tag,
+        .e_closure,
+        .e_lambda,
+        .e_crash,
+        .e_expect_err,
+        .e_expect,
+        .e_ellipsis,
+        .e_anno_only,
+        .e_derived_method,
+        .e_return,
+        .e_break,
+        .e_hosted_lambda,
+        => true,
+    };
 }
 
 /// The variables a type's structure reaches in one step: an alias's backing
