@@ -34,7 +34,7 @@ REDUNDANT PATTERN - match_redundant_exact_numeral.md:4:5:4:10
 		(document
 			(source-region (file "match_redundant_exact_numeral.md") (start 4 5) (end 4 10) (annotation warning) (line-text "    1e-40 => 2"))
 			(line-break)
-			(reflow "This pattern can never match because earlier patterns already cover all the values it would match."))))
+			(reflow "Earlier branches already handle every case covered by this branch, so it will never run."))))
 ~~~
 # TOKENS
 ~~~zig
