@@ -158,7 +158,7 @@ make_glue = |types_list| {
 }
 ```
 
-Each `File` has a `name`, which is a path relative to the output directory, and a `content`. If `make_glue` returns an `Err`, `roc glue` prints its message and writes no files.
+Each `File` has a `name`, which is the name of the file to create in the output directory, and a `content`. If `make_glue` returns an `Err`, `roc glue` prints its message and writes no files.
 
 Besides the hosted functions, the input includes the platform's provided functions and a table describing every type that crosses the boundary: its structure (record fields, tag union variants, and so on), its exact size, alignment, and field offsets on the target, and how to increment and decrement its reference counts. The modules the `glue` platform exposes are in [`src/glue/platform/`](https://github.com/roc-lang/roc/tree/main/src/glue/platform), and the three included glue specs show how to use them. `DebugGlue.roc` in the same directory as those specs prints its whole input with [`dbg`](statements#dbg) and writes nothing, which is a quick way to see what a glue spec receives.
 
