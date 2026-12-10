@@ -69,6 +69,9 @@ pub const State = struct {
     /// exhaustiveness; null where no branch matching is a plain runtime
     /// error.
     comptime_failure: ?ComptimeFailure = null,
+    /// Whether the reuse allocation is unconsumed after the scrutinee,
+    /// where every branch body starts (`Builder.reuse_available`).
+    reuse_start: bool,
 
     /// The type of each occurrence local.
     occ_types: collections.DenseMapUnmanaged(LocalId, TypeId) = .empty,

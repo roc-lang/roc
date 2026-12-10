@@ -3674,9 +3674,11 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements of its own, and a leaf, a moderate
-loop-free body that emits no calls. A leaf is judged by the body LLVM emits
-for it, with its always-inline callees expanded: it emits no calls only when
+loop-free body of a few statements, and a leaf, a moderate loop-free body
+that emits no calls. Both are judged by the body LLVM emits, with always-inline
+callees expanded, so a chain of small procedures that each call the next
+several times is not a chain of wrappers: each call site of a wrapper
+duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
 every procedure it calls is always-inline and emits no calls itself; it is
@@ -4477,7 +4479,12 @@ An app's runtime-entrypoint inventory is exactly the value definitions selected
 by its header `provides` list. The module-wide exposed-item table is broader: it
 also contains associated methods exported for imported method lookup. Checked
 root construction consumes the explicit header export-definition span and must
-not treat that broader public-API table as an entrypoint list.
+not treat that broader public-API table as an entrypoint list. A provided
+procedure whose scheme has codec requirements that require instantiation has no
+template-root evidence, so it is a root only when a successful platform
+requirement on it supplies the instantiated root edge. Otherwise nothing
+instantiates it (an unused provided `Json.parse` wrapper, or a `main!` whose
+requirement failed checking), and it is not a root.
 
 A platform header's hosted section is the complete list of functions the host
 supplies, and it is what gives each one its linker symbol and its host dispatch
@@ -11665,7 +11672,11 @@ literal crash, reading nothing but its arguments. A direct call and a
 low-level operation are one operation each, and so is one indirect call of a
 callable read from an argument or from a field or tuple item of one, such as
 `Iter.next`'s `(iterator.step)()`. A callable computed by another call, or a
-call after a statement, is not one operation.
+call after a statement, is not one operation. Anywhere in the body, guard and
+operands included, a wrapper calls at most one procedure whose body the
+compiler does not provide (`FnTemplate.provided_low_level`). Substituting a
+provided body adds one low-level operation, but a wrapper that calls another
+wrapper twice would double its copies at every level of a chain of them.
 
 Under `.wrappers_and_source_single_use`, how many callers a whole program has
 plays no part. Checking outputs, per module, the procedure templates its
@@ -19588,7 +19599,14 @@ field from its source offset to its destination offset through the field's
 plan, or rebuilds a list's items or a box's payload by its item's plan.
 Matching fields and tags by name, a joined row's label by name and payload
 count, and Bool's tags by `False` and `True` happen once, when the plan is
-built; the runtime follows offsets and discriminants only. A pair of
+built; the runtime follows offsets and discriminants only. Two descriptors
+represent their values alike when the plan between them would only copy,
+keep each record field at its own offset, and keep each variant's
+discriminant: then the pair's plan is one copy, which retains the value's
+storage rather than rebuilding every list and box it reaches. Two types that
+differ only where no value is stored, such as a phantom type argument's row,
+are alike. Alikeness is the greatest relation closed under those rules, so a
+recursive pair is assumed alike while its components are decided. A pair of
 descriptors has one plan node, reserved before its components' plans, so a
 recursive type's plan reaches itself. A plan entry for a source variant the
 destination lacks, or a node for two kinds no conversion joins, records that
@@ -20027,27 +20045,42 @@ overwrite the captures that later reads still view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
-direct calls reach (`Worker.direct`); the call is in result position, which
-is the body's root, a block's final expression, an `if` or `match` branch,
-or a part of a record, tuple, tag or nominal value in result position; and
-the call's result holds exactly one erased-callable slot (`erasedResultSlots`,
-the test `result_reuse` uses). The call then targets the callee's reuse
-variant for the allocation's kind (`WorkerKey.lambda.reuse`: a dynamic
-capture record, or a closed capture layout), which takes the allocation as
-its last argument, named by `LirProcSpec.erased_reuse_arg`, and consumes it
-as an erased worker consumes its own: its first packing of that kind repacks
-it, and otherwise ARC releases it as an owned argument. The variant's
-procedure identity names the kind, and a closed layout by its layout content
+direct calls reach (`Worker.direct`), or a top-level procedure, including a
+local procedure checking promoted to one, whose template worker this
+lowering defines rather than imports; the call is in result
+position, which is the body's root, a block's final expression, an `if` or
+`match` branch, or a part of a record, tuple, tag or nominal value in result
+position; and the call's result holds exactly one erased-callable slot
+(`erasedResultSlots`, the test `result_reuse` uses). The call then targets the
+callee's reuse variant for the allocation's kind (`WorkerKey.lambda.reuse`, or
+`WorkerKey.template.reuse` for a top-level procedure: a dynamic capture record,
+or a closed capture layout), which takes the allocation as its last argument,
+named by `LirProcSpec.erased_reuse_arg`, and consumes it as an erased worker
+consumes its own: its first packing of that kind repacks it, and otherwise ARC
+releases it as an owned argument. The variant's procedure identity names the
+original's identity and the kind, and a closed layout by its layout content
 digest, so it is the same in every lowering. A variant's lambdas are its
 original's (`Program.reuseOriginal`), since the variant's body is the
 original's body with one more argument. `List.iter`'s step thunk builds the
-next step by calling its local `make` in result position, so each step
-repacks the allocation of the step before it, and a `for` loop over a list
-allocates one step closure, not one per item. A template worker is not
-handed an allocation: the captures of the step that calls it, such as the
-iterator an adapter's step wraps, stay shared with the allocation until the
-template's packing repacks it, so the wrapped iterator is not unique when it
-is stepped and allocates anyway.
+next step by calling its local `make` in result position, so each step repacks
+the allocation of the step before it, and a `for` loop over a list allocates
+one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
+such as `Iter.map`, build their next step by calling themselves in result
+position, a call of a top-level procedure of their own module, so a loop over
+a uniquely owned chain of them allocates a constant number of step closures.
+An imported procedure is not handed an allocation: another module's object
+defines its workers without seeing this caller.
+
+The reuse argument is unconsumed or consumed per control-flow path, as
+lowering emits the body. Every branch of an `if` or `match` starts from the
+availability where its construct's branches start: after the condition or
+scrutinee, which run before every branch. What follows the construct's join
+finds the argument unconsumed only when every branch reaching the join left
+it so, and what follows a loop only when the loop body's end and every
+`break` left it so. A `match` guard consumes nothing, since a guard that
+fails continues to other branches. So an adapter whose step builds the next
+step in several branches, such as `keep_if`'s `One` and `Skip`, hands the
+allocation on in each of them.
 
 An erased call passes its arguments as one record in the uniform ABI. When the
 call's argument types are closed, that record has a static layout; when they
@@ -31255,8 +31288,13 @@ entry that names the reuse argument as its owner ("Constraints Per Statement
 Form"), so a repack or release of the transferred allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
-direct call of a local procedure, whose reuse variant takes it as an owned
-last argument ("Function Values" under `.boxy`).
+direct call of a local procedure, or of a top-level procedure this lowering
+defines, whose reuse variant takes it as an owned last argument ("Function
+Values" under `.boxy`). A variant's body is its original's, so the two share
+one type table, which every table recipe names by the original
+(`Program.reuseOriginal`): the variant's body demands exactly its original's
+recipes, a call of either at the caller's own inputs passes the caller's own
+table, and no encoding names a variant.
 
 ARC, not lowering, decides each call's transfer: an erased call transfers its
 closure's unit exactly when that unit dies at the call (the callee consumes
