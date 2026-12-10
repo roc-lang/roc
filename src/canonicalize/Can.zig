@@ -20827,8 +20827,6 @@ const ScopeBindingLookup = struct {
     scope_idx: u32,
 };
 
-/// Find an identifier and report whether reaching its declaration crossed a
-/// function boundary. The scope stack is the single source of truth for both.
 /// Where the binding of `ident` that a binding introduced in the current scope
 /// shadows is written, if it shadows one. The nearest enclosing declaration is
 /// preferred over a binding from an outer scope: a declaration of an enclosing
@@ -20853,6 +20851,8 @@ fn shadowedValueRegion(self: *Self, ident: Ident.Idx, outer_binding: ?ScopeBindi
     return self.env.store.getPatternRegion(binding.pattern_idx);
 }
 
+/// Find an identifier and report whether reaching its declaration crossed a
+/// function boundary. The scope stack is the single source of truth for both.
 fn scopeFindBinding(
     self: *Self,
     comptime item_kind: Scope.ItemKind,

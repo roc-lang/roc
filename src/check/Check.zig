@@ -60819,8 +60819,8 @@ fn waitForDerivedCodecTarget(
 /// The first codec method of this module, unchecked and unannotated, that a
 /// derived codec for `root` reaches: the declared `parser_for` or
 /// `encoder_for` of a nominal nested in the shape, through record fields, tag
-/// payloads, tuple elements, nominal arguments and the backing of every
-/// nominal of this module whose codec the compiler generates.
+/// payloads, tuple elements, builtin container payloads, and the arguments and
+/// backing of every nominal whose codec the compiler generates.
 ///
 /// Static dispatch is type-directed, so the check order does not place such
 /// a method before the definitions whose codecs reach it, and the derivation
@@ -60854,31 +60854,40 @@ fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, ro
                 },
                 .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
                 .nominal_type => |nominal| {
-                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                    // The derivation walks into the payloads of builtin
+                    // containers, and every other builtin's codec is checked.
+                    if (nominal.originIsBuiltin()) {
+                        try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                        continue;
+                    }
                     const owner_env, const owner_is_this_module = self.ownerEnvForOriginModule(
                         nominal.origin_module,
                         nominal.sourceDeclOptional(),
-                        nominal.originIsBuiltin(),
+                        false,
                         "derived codec target",
                     );
-                    // Another module's methods are all checked, and its
-                    // backings name this module's types only through the
-                    // arguments queued above.
-                    if (!owner_is_this_module) continue;
                     const method = self.lookupStaticDispatchMethodBinding(
                         owner_env,
                         nominal.sourceDeclOptional(),
                         self.cir,
                         method_name,
                     ) orelse continue;
-                    if (isGeneratedStructuralCodecMethodBinding(method, kind)) {
-                        const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
-                        if (std.mem.indexOfScalar(types_mod.NominalDecl.Idx, walked_backings.items, decl_idx) != null) continue;
-                        try walked_backings.append(self.gpa, decl_idx);
-                        try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
-                    } else if (self.uncheckedLocalDispatchTarget(method)) |def_idx| {
-                        return def_idx;
+                    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) {
+                        // A declared codec's requirements on the type's
+                        // arguments are ordinary dispatch obligations of its
+                        // instantiation, which wait on their own targets.
+                        if (self.uncheckedLocalDispatchTarget(method)) |def_idx| return def_idx;
+                        continue;
                     }
+                    // The derivation walks the backing with these arguments
+                    // substituted. Another module's backing names this
+                    // module's types only through them.
+                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                    if (!owner_is_this_module) continue;
+                    const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
+                    if (std.mem.indexOfScalar(types_mod.NominalDecl.Idx, walked_backings.items, decl_idx) != null) continue;
+                    try walked_backings.append(self.gpa, decl_idx);
+                    try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
                 },
                 .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
             },
