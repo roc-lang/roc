@@ -27904,8 +27904,12 @@ while the rest stays one unit. An update of such a record reads the named
 fields it keeps and the rest, and builds its result from them, so a dying
 record gives its fields to the update instead of retaining each of them; a
 `..rest` pattern whose type is exactly the row's remainder binds the rest
-field. `{ ..r, items: r.items.append(x) }` on an unannotated parameter thus
-appends in place.
+field. A `..rest` pattern of the record's own structure (an update of `rest`
+that replaces the fields the pattern names gives it their types) binds the
+record itself, never a copy that would retain the named fields twice.
+`{ ..r, items: r.items.append(x) }` and
+`|{ items, ..rest }, x| { ..rest, items: items.append(x) }` on unannotated
+parameters thus append in place.
 
 A substitution can put a recursion box around a field. A field read opens
 the box and yields the field's value, so the value is not all its slot
