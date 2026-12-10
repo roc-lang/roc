@@ -8568,7 +8568,7 @@ test "hoist frame finish leaves child candidates unchanged when selection alloca
     });
     state.checker.gpa = failing_allocator.allocator();
 
-    try std.testing.expectError(error.OutOfMemory, guard.finish(false));
+    try std.testing.expectError(error.OutOfMemory, guard.finish(.none));
     try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(child_expr, state.checker.hoist_expr_candidates.items[0]);
@@ -8576,7 +8576,7 @@ test "hoist frame finish leaves child candidates unchanged when selection alloca
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_selected_exprs.count());
 
     state.checker.gpa = std.testing.allocator;
-    try guard.finish(false);
+    try guard.finish(.none);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(@as(usize, 1), state.checker.selected_hoisted_roots.items.len);
@@ -8602,7 +8602,7 @@ test "fresh expected context suppresses hoist selection by default" {
     try state.checker.hoist_expr_candidates.append(std.testing.allocator, child_expr);
     state.checker.markCurrentHoistRuntimeDependency();
 
-    try guard.finish(false);
+    try guard.finish(.none);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_frames.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.hoist_expr_candidates.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.checker.selected_hoisted_roots.items.len);
@@ -8636,7 +8636,7 @@ test "hoist frame finish is atomic when child flush precedes deferred dependency
         });
         state.checker.gpa = failing_allocator.allocator();
 
-        guard.finish(false) catch |err| switch (err) {
+        guard.finish(.none) catch |err| switch (err) {
             error.OutOfMemory => {
                 if (fail_index > 0) saw_late_oom = true;
                 try std.testing.expectEqual(@as(usize, 1), state.checker.hoist_frames.items.len);
