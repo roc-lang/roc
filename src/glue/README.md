@@ -496,5 +496,5 @@ ROC_C_GLUE
 Downstream CI can then run:
 
 ```sh
-roc glue "$ROC_RUST_GLUE" ./platform/main.roc --output-dir ./platform
+roc glue "$ROC_RUST_GLUE" ./platform ./platform/main.roc
 ```

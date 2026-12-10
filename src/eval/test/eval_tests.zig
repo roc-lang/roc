@@ -1835,6 +1835,47 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 3.0, 4.0, 5.0, 6.0], [1.0, 2.0, 5.0, 6.0], [1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [])" },
     },
+    // List.keep_oks and List.keep_errs write a unique list's kept values into
+    // its own slots when the input and kept items share a layout. Each kept
+    // value moves down in order; a dropped value is released as it is
+    // rejected, and the emptied slots past the kept ones are cut off.
+    .{
+        .name = "inspect: List.keep_oks in place keeps order",
+        .source = "List.keep_oks(List.concat([1, 2, 3], [4, 5, 6]), |x| if x != 2 and x != 5 { Ok(x * 10) } else { Err({}) })",
+        .expected = .{ .inspect_str = "[10.0, 30.0, 40.0, 60.0]" },
+    },
+    .{
+        .name = "inspect: List.keep_errs in place keeps every and no item",
+        .source = "(List.keep_errs(List.concat([1, 2], [3]), |x| Err(x + 1)), List.keep_errs(List.concat([1, 2], [3]), |x| Ok(x)))",
+        .expected = .{ .inspect_str = "([2.0, 3.0, 4.0], [])" },
+    },
+    .{
+        .name = "inspect: List.keep_oks and List.keep_errs in place over unique lists of heap strings",
+        .source =
+        \\{
+        \\    words = || List.concat([Str.repeat("x", 30), Str.repeat("y", 30)], [Str.repeat("z", 30)])
+        \\    pick = |s| if Str.starts_with(s, "y") { Err(Str.concat(s, "!")) } else { Ok(Str.concat(s, "?")) }
+        \\    (List.keep_oks(words(), pick), List.keep_errs(words(), pick))
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx?\", \"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzz?\"], [\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy!\"])" },
+    },
+    .{
+        .name = "inspect: List.keep_oks leaves shared string list unchanged",
+        .source =
+        \\{
+        \\    a = List.concat([Str.repeat("x", 30)], [Str.repeat("y", 30)])
+        \\    b = List.keep_oks(a, |s| if Str.starts_with(s, "y") { Ok(s) } else { Err(s) })
+        \\    (a, b)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "([\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"], [\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"])" },
+    },
+    .{
+        .name = "inspect: List.keep_oks over unique seamless slice",
+        .source = "List.keep_oks(List.sublist(List.concat([1, 2], [3, 4]), { start: 1, len: 3 }), |x| if x != 3 { Ok(x) } else { Err(x) })",
+        .expected = .{ .inspect_str = "[2.0, 4.0]" },
+    },
     // List.keep_while and List.keep_until return a prefix of their input, so an
     // item after the first rejected one is dropped even if it would be kept.
     .{

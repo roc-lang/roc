@@ -3542,9 +3542,9 @@ fn bindAssociatedMemberNames(
     var entry_idx = active_scope.value_entry_start;
     while (entry_idx < entries_end) : (entry_idx += 1) {
         const entry = self.active_decl_value_entries.items[entry_idx];
-        const member_region = self.parserValueDeclNameRegion(entry.decl_idx);
+        const member_region = try self.parserValueDeclNameRegion(entry.decl_idx, entry.ident);
 
-        if (self.associatedMemberShadowedRegion(entry, block_scope_idx)) |original_region| {
+        if (try self.associatedMemberShadowedRegion(entry, block_scope_idx)) |original_region| {
             if (!self.parserDeclAuthorizesDerivedMethod(entry.decl_idx)) try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = entry.ident,
                 .region = member_region,
@@ -3584,7 +3584,7 @@ fn associatedMemberShadowedRegion(
     self: *Self,
     entry: ActiveDeclValueEntry,
     block_scope_idx: usize,
-) ?Region {
+) std.mem.Allocator.Error!?Region {
     const outer_binding = self.scopeBindings(.ident).innermostBinding(entry.ident);
     if (outer_binding) |binding| std.debug.assert(binding.scope < block_scope_idx);
 
@@ -3595,7 +3595,7 @@ fn associatedMemberShadowedRegion(
         else
             true;
         if (decl_is_nearest) {
-            return self.parserValueDeclNameRegion(previous.decl_idx);
+            return try self.parserValueDeclNameRegion(previous.decl_idx, previous.ident);
         }
     }
 
@@ -3603,15 +3603,58 @@ fn associatedMemberShadowedRegion(
     return self.env.store.getPatternRegion(binding.value);
 }
 
-/// The region of the name a parser value declaration binds: its pattern when it
-/// has one, otherwise the whole declaration.
-fn parserValueDeclNameRegion(self: *Self, decl_idx: AST.DeclIndex.DeclIdx) Region {
+/// The region of the name `ident` that a parser value declaration binds: the
+/// name within its pattern when it has one, otherwise the whole declaration.
+fn parserValueDeclNameRegion(self: *Self, decl_idx: AST.DeclIndex.DeclIdx, ident: Ident.Idx) std.mem.Allocator.Error!Region {
     const decl = self.parse_ir.decl_index.decls.items[@backingInt(decl_idx)];
-    if (decl.pattern.get()) |ast_pattern| {
-        const pattern_idx: AST.Pattern.Idx = @fromBackingInt(ast_pattern);
-        return self.parse_ir.tokenizedRegionToRegion(self.parse_ir.store.getPattern(pattern_idx).to_tokenized_region());
+    const root: AST.Pattern.Idx = @fromBackingInt(decl.pattern.get() orelse return self.parserDeclRegion(decl));
+
+    const root_pattern = self.parse_ir.store.getPattern(root);
+    if (root_pattern == .ident) return self.parse_ir.tokenizedRegionToRegion(root_pattern.to_tokenized_region());
+
+    // A destructuring declaration binds each of its names somewhere inside
+    // its pattern. The walk is an explicit worklist (zero-recursion policy).
+    var pending = std.ArrayListUnmanaged(AST.Pattern.Idx).empty;
+    defer pending.deinit(self.env.gpa);
+    try pending.append(self.env.gpa, root);
+    while (pending.pop()) |pattern_idx| {
+        const pattern = self.parse_ir.store.getPattern(pattern_idx);
+        const name_tok: Token.Idx = switch (pattern) {
+            .ident => |p| p.ident_tok,
+            .as => |p| blk: {
+                try pending.append(self.env.gpa, p.pattern);
+                break :blk p.name;
+            },
+            .record => |p| {
+                for (self.parse_ir.store.patternRecordFieldSlice(p.fields)) |field_idx| {
+                    const field = self.parse_ir.store.getPatternRecordField(field_idx);
+                    if (field.value) |value| {
+                        try pending.append(self.env.gpa, value);
+                    } else if (field.name) |field_name_tok| {
+                        if (self.tokenNamesIdent(field_name_tok, ident)) return self.parse_ir.tokens.resolve(field_name_tok);
+                    }
+                }
+                continue;
+            },
+            .list_rest => |p| p.name orelse continue,
+            .tag => |p| {
+                try pending.appendSlice(self.env.gpa, self.parse_ir.store.patternSlice(p.args));
+                continue;
+            },
+            inline .list, .tuple => |p| {
+                try pending.appendSlice(self.env.gpa, self.parse_ir.store.patternSlice(p.patterns));
+                continue;
+            },
+            .var_ident, .alternatives, .int, .frac, .typed_int, .typed_frac, .string, .single_quote, .underscore, .malformed => continue,
+        };
+        if (self.tokenNamesIdent(name_tok, ident)) return self.parse_ir.tokens.resolve(name_tok);
     }
-    return self.parserDeclRegion(decl);
+    return self.parse_ir.tokenizedRegionToRegion(root_pattern.to_tokenized_region());
+}
+
+fn tokenNamesIdent(self: *const Self, tok: Token.Idx, ident: Ident.Idx) bool {
+    const tok_ident = self.parse_ir.tokens.resolveIdentifier(tok) orelse return false;
+    return tok_ident.eql(ident);
 }
 
 fn exitAssociatedBlockState(self: *Self, state: *AssociatedItemsState) void {
@@ -5562,8 +5605,7 @@ fn createAnnotationPattern(
     // Introduce the identifier to scope so it can be referenced
     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident, new_pattern_idx, true)) {
         .success => {},
-        .shadowing_warning => |shadowed_pattern_idx| {
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+        .shadowing_warning => |original_region| {
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident,
                 .region = region,
@@ -6003,12 +6045,12 @@ fn bindDestructuredName(self: *Self, ident: Ident.Idx, region: Region) std.mem.A
     const pattern_idx = try self.env.addPattern(Pattern{ .assign = .{ .ident = ident } }, region);
     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident, pattern_idx, true)) {
         .success => try self.warnAboutBindingName(ident, region, .immutable),
-        .shadowing_warning => |shadowed_pattern_idx| {
+        .shadowing_warning => |original_region| {
             try self.warnAboutBindingName(ident, region, .immutable);
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident,
                 .region = region,
-                .original_region = self.env.store.getPatternRegion(shadowed_pattern_idx),
+                .original_region = original_region,
             } });
         },
         .top_level_var_error => unreachable, // an `.assign` pattern is not a var pattern
@@ -8115,8 +8157,7 @@ fn createFileImportDef(
         const new_pattern_idx = try self.env.addPattern(pattern, region);
         switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, name_ident, new_pattern_idx, true)) {
             .success => {},
-            .shadowing_warning => |shadowed_pattern_idx| {
-                const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+            .shadowing_warning => |original_region| {
                 try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                     .ident = name_ident,
                     .region = region,
@@ -16286,9 +16327,8 @@ fn introduceStringPatternCapture(
 
     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
         .success => try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable),
-        .shadowing_warning => |shadowed_pattern_idx| {
+        .shadowing_warning => |original_region| {
             try self.warnAboutBindingName(ident_idx, self.parse_ir.tokens.resolve(token), .immutable);
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident_idx,
                 .region = region,
@@ -17867,9 +17907,8 @@ fn canonicalizePatternInGroup(
                         // Use is_declaration=false so scopeIntroduceInternal can detect var reassignments
                         switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, false)) {
                             .success => try self.warnAboutBindingName(ident_idx, region, .immutable),
-                            .shadowing_warning => |shadowed_pattern_idx| {
+                            .shadowing_warning => |original_region| {
                                 try self.warnAboutBindingName(ident_idx, region, .immutable);
-                                const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                                 try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                     .ident = ident_idx,
                                     .region = region,
@@ -18261,9 +18300,8 @@ fn canonicalizePatternInGroup(
                 if (duplicate_binder == null and adopted_binder == null) {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, field_name_ident, assign_pattern_idx, true)) {
                         .success => try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable),
-                        .shadowing_warning => |shadowed_pattern_idx| {
+                        .shadowing_warning => |original_region| {
                             try self.warnAboutBindingName(field_name_ident, field_name_region, .immutable);
-                            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = field_name_ident,
                                 .region = field_region,
@@ -18434,9 +18472,8 @@ fn canonicalizePatternInGroup(
                         } else {
                             switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, assign_idx, true)) {
                                 .success => try self.warnAboutBindingName(ident_idx, name_region, .immutable),
-                                .shadowing_warning => |shadowed_pattern_idx| {
+                                .shadowing_warning => |original_region| {
                                     try self.warnAboutBindingName(ident_idx, name_region, .immutable);
-                                    const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                                     try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                         .ident = ident_idx,
                                         .region = name_region,
@@ -18551,9 +18588,8 @@ fn canonicalizePatternInGroup(
                 } else {
                     switch (try self.scopeIntroduceInternal(self.env.gpa, .ident, ident_idx, pattern_idx, true)) {
                         .success => try self.warnAboutBindingName(ident_idx, name_region, .immutable),
-                        .shadowing_warning => |shadowed_pattern_idx| {
+                        .shadowing_warning => |original_region| {
                             try self.warnAboutBindingName(ident_idx, name_region, .immutable);
-                            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
                             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                                 .ident = ident_idx,
                                 .region = state.region,
@@ -18706,8 +18742,7 @@ fn scopeIntroduceVar(
 
     switch (result) {
         .success => return pattern_idx,
-        .shadowing_warning => |shadowed_pattern_idx| {
-            const original_region = self.env.store.getPatternRegion(shadowed_pattern_idx);
+        .shadowing_warning => |original_region| {
             try self.env.pushDiagnostic(Diagnostic{ .shadowing_warning = .{
                 .ident = ident_idx,
                 .region = region,
@@ -20837,6 +20872,30 @@ const ScopeBindingLookup = struct {
     scope_idx: u32,
 };
 
+/// Where the binding of `ident` that a binding introduced in the current scope
+/// shadows is written, if it shadows one. The nearest enclosing declaration is
+/// preferred over a binding from an outer scope: a declaration of an enclosing
+/// scope that is visible ahead of itself (a top-level value written later in
+/// the file) is shadowed exactly as if it had already been reached, and a
+/// binding of a not-yet-canonicalized declaration's name can be a forward
+/// reference whose region is the reference site. A declaration of the current
+/// scope itself is the binding being introduced, or a duplicate of it.
+fn shadowedValueRegion(self: *Self, ident: Ident.Idx, outer_binding: ?ScopeBindingLookup) std.mem.Allocator.Error!?Region {
+    const current_scope = self.scopes.items.len - 1;
+    if (self.active_decl_values.get(ident)) |entry_idx| {
+        const entry = self.active_decl_value_entries.items[entry_idx];
+        const decl_is_nearest = if (outer_binding) |binding|
+            entry.binding.canonical_scope >= binding.scope_idx
+        else
+            true;
+        if (entry.binding.canonical_scope < current_scope and decl_is_nearest) {
+            return try self.parserValueDeclNameRegion(entry.decl_idx, ident);
+        }
+    }
+    const binding = outer_binding orelse return null;
+    return self.env.store.getPatternRegion(binding.pattern_idx);
+}
+
 /// Find an identifier and report whether reaching its declaration crossed a
 /// function boundary. The scope stack is the single source of truth for both.
 fn scopeFindBinding(
@@ -20945,7 +21004,17 @@ pub fn scopeIntroduceInternal(
         // Regular shadowing case - produce warning but still introduce
         try self.putScopeBinding(gpa, item_kind, self.scopes.items.len - 1, ident_idx, pattern_idx);
 
-        return Scope.IntroduceResult{ .shadowing_warning = existing };
+        return Scope.IntroduceResult{ .shadowing_warning = switch (item_kind) {
+            .ident => (try self.shadowedValueRegion(ident_idx, existing_binding)).?,
+            .alias => self.env.store.getPatternRegion(existing),
+        } };
+    }
+
+    if (item_kind == .ident) {
+        if (try self.shadowedValueRegion(ident_idx, null)) |shadowed_region| {
+            try self.putScopeBinding(gpa, item_kind, self.scopes.items.len - 1, ident_idx, pattern_idx);
+            return Scope.IntroduceResult{ .shadowing_warning = shadowed_region };
+        }
     }
 
     // No conflicts, introduce successfully
