@@ -1095,6 +1095,10 @@ const Unifier = struct {
             if (b.word.requiresTagRow()) try self.checkTagRowKind(a);
             if (a.word.requiresRecordRow()) try self.checkRecordRowKind(b);
             if (b.word.requiresRecordRow()) try self.checkRecordRowKind(a);
+            // An uncommitted record tail is a record row too, and a literal's
+            // type is never one.
+            if (a.word.flags().uncommitted_record_tail and b.word.kind == .flex and self.isLiteralType(b)) return error.TypeMismatch;
+            if (b.word.flags().uncommitted_record_tail and a.word.kind == .flex and self.isLiteralType(a)) return error.TypeMismatch;
 
             // A deferred requirement callable is linked to its copy before
             // anything relates it.
