@@ -811,6 +811,7 @@ const CustomCase = enum {
     glue_rust_box_payload_alignment,
     glue_rust_returned_list_elements,
     glue_rust_payload_free_tag_union_names,
+    glue_one_tag_heap_payload_alias,
     glue_zig_bang_record_fields,
     glue_zig_keyword_tag_names,
     glue_package_nominal_api_alias,
@@ -2899,6 +2900,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "glue regression: RustGlue decrefs non-refcounted boxed payloads with payload alignment", .body = .{ .custom = .glue_rust_box_payload_alignment } },
     .{ .id = 0, .suite = .glue, .name = "issue 10451: RustGlue releases list elements returned from a provided entrypoint", .body = .{ .custom = .glue_rust_returned_list_elements } },
     .{ .id = 0, .suite = .glue, .name = "issue 11197: generated Rust names only declared types for a payload-free tag union", .body = .{ .custom = .glue_rust_payload_free_tag_union_names } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13569: glue aliases a one-tag union to its List or Box payload, not the element", .body = .{ .custom = .glue_one_tag_heap_payload_alias } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: ZigGlue quotes bang record fields", .body = .{ .custom = .glue_zig_bang_record_fields } },
     .{ .id = 0, .suite = .glue, .name = "issue 11196: ZigGlue emits parseable Zig for tags named after Zig keywords", .body = .{ .custom = .glue_zig_keyword_tag_names } },
     .{ .id = 0, .suite = .glue, .name = "issue 9865: RustGlue does not panic for package nominal record API alias", .body = .{ .custom = .glue_package_nominal_api_alias } },
@@ -7664,6 +7666,7 @@ fn runCustomCase(
         .glue_rust_box_payload_alignment => customGlueRustBoxPayloadAlignment(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_returned_list_elements => customGlueRustReturnedListElements(io, allocator, &env, &timer, timeout_ms),
         .glue_rust_payload_free_tag_union_names => customGlueRustPayloadFreeTagUnionNames(io, allocator, &env, &timer, timeout_ms),
+        .glue_one_tag_heap_payload_alias => customGlueOneTagHeapPayloadAlias(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_bang_record_fields => customGlueZigBangRecordFieldNames(io, allocator, &env, &timer, timeout_ms),
         .glue_zig_keyword_tag_names => customGlueZigKeywordTagNames(io, allocator, &env, &timer, timeout_ms),
         .glue_package_nominal_api_alias => customGluePackageNominalApiAlias(io, allocator, &env, &timer, timeout_ms),
@@ -23231,6 +23234,22 @@ fn customGlueRustPayloadFreeTagUnionNames(io: std.Io, allocator: Allocator, env:
         return customFailure(allocator, timer, "generated Rust file reads a `tag` field on fieldless enum {s}", .{union_type});
     }
     return null;
+}
+
+fn customGlueOneTagHeapPayloadAlias(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // A one-tag union whose payload is a List or Box is represented by that
+    // List or Box, so its aliases name the List or Box, never the element.
+    return checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/one-tag-heap-payload/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{
+            "pub type Answer = RocListWith<Frame, false>;",
+            "pub type AnswerFrames = RocListWith<Frame, false>;",
+            "pub type Boxed = *mut Frame;",
+            "pub type BoxedFramed = *mut Frame;",
+        },
+        .absent = &.{ "pub type Answer = Frame;", "pub type AnswerFrames = Frame;", "pub type Boxed = Frame;", "pub type BoxedFramed = Frame;" },
+    });
 }
 
 fn customGlueRustReturnedListElements(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {

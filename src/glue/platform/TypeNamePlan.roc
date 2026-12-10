@@ -348,6 +348,7 @@ TypeNamePlan := { table : TypeTable }.{
 				$state,
 				planner.table,
 				root.type_id,
+				Reached,
 				root.alias_base,
 				root.module_base,
 				[],
@@ -475,8 +476,13 @@ TypeNamePlan := { table : TypeTable }.{
 		}
 	}
 
-	collect_aliases_for_type_id : { entries : List(AliasPlan), seen_aliases : List(Str) }, TypeTable, U64, Str, Str, List(U64) -> { entries : List(AliasPlan), seen_aliases : List(Str) }
-	collect_aliases_for_type_id = |state, type_table, type_id, alias_base, module_base, visited_type_ids| {
+	## Which type an alias reached at `type_id` names. A List or Box is the
+	## type its path denotes, so an alias found through its element names the
+	## List or Box, never the element.
+	AliasTarget := [Reached, Container(U64)]
+
+	collect_aliases_for_type_id : { entries : List(AliasPlan), seen_aliases : List(Str) }, TypeTable, U64, AliasTarget, Str, Str, List(U64) -> { entries : List(AliasPlan), seen_aliases : List(Str) }
+	collect_aliases_for_type_id = |state, type_table, type_id, target, alias_base, module_base, visited_type_ids| {
 		if List.contains(visited_type_ids, type_id) {
 			return state
 		}
@@ -487,12 +493,17 @@ TypeNamePlan := { table : TypeTable }.{
 		}
 
 		next_visited = visited_type_ids.append(type_id)
+		(target_id, container_target) =
+			match target {
+				Reached => (type_id, Container(type_id))
+				Container(container_id) => (container_id, target)
+			}
 
 		type_repr = type_table.get(type_id)
 		match type_repr {
 			RocRecord(rec) =>
 				if rec.name != "" {
-					add_alias(state, alias_base, type_id, PlainAlias)
+					add_alias(state, alias_base, target_id, PlainAlias)
 				} else {
 					state
 				}
@@ -503,18 +514,20 @@ TypeNamePlan := { table : TypeTable }.{
 							state,
 							type_table,
 							payload_id,
+							target,
 							alias_base,
 							module_base,
 							next_visited,
 						)
 					SinglePayloadStruct(tag_layout) => {
 						child_base = "${alias_base}${RocName.capitalize_first(tag_layout.name)}"
-						var $next = add_alias(state, alias_base, type_id, PlainAlias)
+						var $next = add_alias(state, alias_base, target_id, PlainAlias)
 						for payload_id in tag_layout.payload {
 							$next = collect_aliases_for_type_id(
 								$next,
 								type_table,
 								payload_id,
+								Reached,
 								child_base,
 								module_base,
 								next_visited,
@@ -525,13 +538,17 @@ TypeNamePlan := { table : TypeTable }.{
 					SingleNoPayload => state
 					NotSingleVariant =>
 						if tu.name != "" {
+							# `Result` and `IOErr` aliases name the union itself, as its
+							# preferred name does, wherever it is reached.
 							with_union_alias =
 								if tu.name == "Try" {
 									add_alias(state, "${alias_base}Result", type_id, TagUnionAlias)
 								} else if tu.name == "IOErr" {
 									add_alias(state, "${module_base}IOErr", type_id, TagUnionAlias)
-								} else {
+								} else if target_id == type_id {
 									add_alias(state, alias_base, type_id, TagUnionAlias)
+								} else {
+									add_alias(state, alias_base, target_id, PlainAlias)
 								}
 
 							var $next = with_union_alias
@@ -542,6 +559,7 @@ TypeNamePlan := { table : TypeTable }.{
 										$next,
 										type_table,
 										payload_id,
+										Reached,
 										child_base,
 										module_base,
 										next_visited,
@@ -553,8 +571,8 @@ TypeNamePlan := { table : TypeTable }.{
 							state
 						}
 				}
-			RocList(elem_id) => collect_aliases_for_type_id(state, type_table, elem_id, alias_base, module_base, next_visited)
-			RocBox(inner_id) => collect_aliases_for_type_id(state, type_table, inner_id, alias_base, module_base, next_visited)
+			RocList(elem_id) => collect_aliases_for_type_id(state, type_table, elem_id, container_target, alias_base, module_base, next_visited)
+			RocBox(inner_id) => collect_aliases_for_type_id(state, type_table, inner_id, container_target, alias_base, module_base, next_visited)
 			_ => state
 		}
 	}
