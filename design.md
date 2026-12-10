@@ -27882,13 +27882,30 @@ into the earlier place. One place under a recursive box therefore stands for
 every unrolled occurrence, which matches the typing rule below that nested
 modes are uniform through an owning rc.
 
-A dynamic local normally carries one opaque owned unit. For a closed-row
-record or tuple, Boxy lowering also emits its checked product shape:
-the fields' layouts and descriptor locals. This is ownership data,
-not a memory layout: field addresses and representation sizes still come
-from runtime descriptors. A dynamic field occupies one ownership slot;
-a concrete struct field expands into its concrete slots. An open row or an
-unknown type has no enumerated product shape and remains opaque.
+A dynamic local normally carries one opaque owned unit. For a record or
+tuple, Boxy lowering also emits its checked product shape: the fields'
+layouts and descriptor locals. This is ownership data, not a memory layout:
+field addresses and representation sizes still come from runtime
+descriptors. A dynamic field occupies one ownership slot; a concrete struct
+field expands into its concrete slots. An unknown type has no enumerated
+product shape and remains opaque.
+
+An open row's record has a field in its shape for each field its row names
+and one last field for the rest of the record: a record of the row's
+remaining fields, of the row variable's type. Its positions
+(`ProductShape.positions`), read at entry like its descriptors, address
+each named field by the descriptor position its instantiation gives it and
+project the rest by an update plan (`roc_desc_project_record`), which copies
+the remaining fields' bytes into a record of the rest's own and, like every
+generic field read, retains nothing. The rest is therefore one dynamic field
+like any other: ARC takes it, retains it, or releases it residually through
+the rest's own descriptor, and a named field leaves the record by a take
+while the rest stays one unit. An update of such a record reads the named
+fields it keeps and the rest, and builds its result from them, so a dying
+record gives its fields to the update instead of retaining each of them; a
+`..rest` pattern whose type is exactly the row's remainder binds the rest
+field. `{ ..r, items: r.items.append(x) }` on an unannotated parameter thus
+appends in place.
 
 A substitution can put a recursion box around a field. A field read opens
 the box and yields the field's value, so the value is not all its slot
@@ -27902,12 +27919,13 @@ product's descriptor (`roc_desc_field_release_box`). A slot that is a
 recursion box holding the last reference frees its allocation without
 releasing the value that left; one that other holders share gives the moved
 value a reference of its own and drops the slot's reference to the box; a
-slot that is the value itself holds nothing further. A boxable field is one
-ownership slot and never an ownership-complete field read of its product, so
-its unit leaves only by a stamped take, and ARC releases a boxable field it
-does not take by taking it into a frame temporary and releasing that. A
-boxable field whose committed layout is a struct would spread over several
-slots of one box, so a product holding one has no shape.
+slot that is the value itself holds nothing further. A boxable field is
+never an ownership-complete field read of its product, so its units leave
+only by a stamped take, and ARC releases a boxable field it does not take by
+taking it into a frame temporary and releasing that. A boxable field whose
+committed layout is a struct spreads over several slots of one box, so its
+read is never a view of its product's slots: ARC moves it, retains it, or
+releases it whole, and never one of its slots through the box.
 
 A dynamic tag union has no enumerated shape, but each of its payload reads
 names the variant it reads: the read sits under the arm that matched the tag,
@@ -28974,6 +28992,15 @@ adapt to the owned position as to any other, retaining an argument they keep
 and moving one that dies. A position that lends a borrowed return, or holds a
 demand hole, keeps its borrowed mode, and a pinned signature is never
 changed.
+
+A field a borrowed parameter's read carries to the procedure's borrowed
+return is an owned-only take of that field: the owned variant owns its
+return, so the field leaves a dying argument there instead of being retained
+by the caller. Its benefit is a field take's, so the variant is mandatory and
+forwards through callers like any other, and a generic
+`items_of = |{ first: _, items }| items` hands a dying record's list to an
+append in place in every emission, not only under general mode
+specialization. The base keeps its borrowed lending signature.
 
 A worker callable from another module additionally commits owned parameter positions for which
 dismantle analysis proved an owned-only field-take benefit, including benefits

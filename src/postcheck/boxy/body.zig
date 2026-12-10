@@ -977,15 +977,19 @@ pub const Builder = struct {
     /// Preserve checked product ownership without inventing a byte layout.
     /// The row is shared by locals of this type in this worker. Descriptors
     /// are already prepared at entry; ARC never discovers types or offsets.
+    /// An open row's record has a field per field its row names and a last
+    /// field holding the rest of the record (`LIR.ProductShape.positions`).
     fn productShape(self: *Builder, ty: TypeId) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
         if (self.product_shapes.get(ty)) |shape| return shape;
         const structural = try self.structuralType(ty);
-        switch (self.program.store.get(structural)) {
-            .record => |record| if (record.ext != .none) return .none,
-            .tuple => {},
+        const rest: ?TypeId = switch (self.program.store.get(structural)) {
+            .record => |record| record.ext.get(),
+            .tuple => null,
             .primitive, .empty_record, .tag_union, .list, .box, .nominal, .function, .variable => return .none,
-        }
-        const components = try self.structComponentTypes(structural);
+        };
+        const named = try self.structComponentTypes(structural);
+        defer self.allocator.free(named);
+        const components = if (rest) |rest_ty| try std.mem.concat(self.allocator, TypeId, &.{ named, &.{rest_ty} }) else try self.allocator.dupe(TypeId, named);
         defer self.allocator.free(components);
         // A field whose slot some instantiation stores in a recursion box
         // is marked boxable: a field read opens the box, so a take of the
@@ -995,12 +999,16 @@ pub const Builder = struct {
         const boxable = try self.allocator.alloc(u32, components.len);
         defer self.allocator.free(boxable);
         var any_boxable = false;
-        for (components, boxable) |component, *mark| {
+        for (named, boxable[0..named.len]) |component, *mark| {
             const is_boxable = !try self.program.layouts.alwaysInlineComponent(component);
             mark.* = @intFromBool(is_boxable);
             if (is_boxable) any_boxable = true;
         }
-        const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{});
+        // The rest is a record of its own, copied out of the value.
+        if (rest != null) boxable[named.len] = 0;
+        const positions: []const LocalId = if (rest) |rest_ty| try self.openRowPositions(structural, rest_ty) else &.{};
+        defer self.allocator.free(positions);
+        const shape = try self.productShapeFields(0, components, if (any_boxable) boxable else &.{}, positions);
         if (any_boxable) self.has_boxable_shape = true;
         try self.product_shapes.put(self.allocator, ty, shape);
         return shape;
@@ -1009,7 +1017,7 @@ pub const Builder = struct {
     /// Ownership fields of a complete product, in field-index order. Leading
     /// ABI words are opaque, non-owning fields; offsets still come from the
     /// producer's record descriptor, never from this ownership row.
-    fn productShapeFields(self: *Builder, leading: usize, components: []const TypeId, boxable: []const u32) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
+    fn productShapeFields(self: *Builder, leading: usize, components: []const TypeId, boxable: []const u32, positions: []const LocalId) Allocator.Error!LIR.StmtRowId(LIR.ProductShape) {
         const count = leading + components.len;
         const field_layouts = try self.allocator.alloc(u32, count);
         defer self.allocator.free(field_layouts);
@@ -1040,7 +1048,38 @@ pub const Builder = struct {
             .slots = try self.store.addU32Span(slots),
             .descriptors = try self.store.addLocalSpan(descriptors),
             .boxable = try self.store.addU32Span(boxable),
+            .positions = try self.store.addLocalSpan(positions),
         });
+    }
+
+    /// The positions of the open row's record `ty` whose remainder is
+    /// `rest`: each named field's descriptor position, then the plan that
+    /// projects the rest (`LIR.ProductShape.positions`). They are read at
+    /// entry, as the shape's descriptors are.
+    fn openRowPositions(self: *Builder, ty: TypeId, rest: TypeId) Allocator.Error![]LocalId {
+        const record = switch (self.program.store.get(ty)) {
+            .record => |record| record,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("an open row's shape is asked of a type that is not a record"),
+        };
+        const fields = self.program.store.fieldSpan(record.fields);
+        const positions = try self.allocator.alloc(LocalId, fields.len + 1);
+        errdefer self.allocator.free(positions);
+        for (fields, positions[0..fields.len]) |field, *position| {
+            position.* = switch (try self.fieldIndex(ty, field.name)) {
+                .local => |local| local,
+                .immediate => |value| blk: {
+                    const local = try self.closedLocal(.u32);
+                    try self.emitEntry(.{ .assign_literal = .{ .target = local, .value = .{ .i64_literal = .{ .value = value, .layout_idx = .u32 } }, .next = undefined } });
+                    break :blk local;
+                },
+            };
+        }
+        positions[fields.len] = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
+            .base = try self.descWord(ty),
+            .result = try self.descWord(rest),
+            .names = &.{},
+        } }) });
+        return positions;
     }
 
     /// Whether values of `ty` have one committed layout (see
@@ -1643,6 +1682,34 @@ pub const Builder = struct {
     /// `desc` describes.
     pub fn namesIn(self: *Builder, desc: Word) Allocator.Error!LocalId {
         return try self.materialize(.{ .recipe = try self.recipes.intern(.{ .names_block = .{ .desc = desc } }) });
+    }
+
+    /// The field index of the rest of `source`'s record when its shape has
+    /// one (`LIR.ProductShape.positions`) and `ty` is exactly that rest: the
+    /// row's tail itself or a fieldless record over it.
+    pub fn recordRestField(self: *Builder, ty: TypeId, source: LocalId, source_ty: TypeId) Allocator.Error!?u32 {
+        if (self.store.getLocal(source).product == .none) return null;
+        const record = switch (self.program.store.get(try self.structuralType(source_ty))) {
+            .record => |record| record,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => return null,
+        };
+        const rest = record.ext.get() orelse return null;
+        const exact = ty == rest or switch (self.program.store.get(ty)) {
+            .record => |rest_record| rest_record.fields.len == 0 and rest_record.ext.get() == rest,
+            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => false,
+        };
+        if (!exact) return null;
+        return @intCast(self.program.store.fieldSpan(record.fields).len);
+    }
+
+    /// Bind `target`, of type `to`, to the rest of record `src`, of type
+    /// `from`: the shape's rest field when `recordRestField` finds one, and
+    /// otherwise the fields `adapt` moves by its plan.
+    pub fn emitRecordRest(self: *Builder, target: LocalId, src: LocalId, from: TypeId, to: TypeId) Allocator.Error!void {
+        if (try self.recordRestField(to, src, from)) |index| {
+            return self.readFieldInto(target, from, src, index, to);
+        }
+        try self.emitAdapt(target, src, from, to);
     }
 
     /// Convert `src`, of type `from`, into `target`, of type `to`, by their
@@ -2851,7 +2918,7 @@ pub const Builder = struct {
         try self.beginTable(table);
         const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
         try self.emitEntry(.{ .assign_ref = .{ .target = desc_hole, .op = LIR.RefOp.local(full_desc), .next = undefined } });
-        const product = try self.productShapeFields(1, worker.params, &.{});
+        const product = try self.productShapeFields(1, worker.params, &.{}, &.{});
         self.store.getLocalPtr(record).product = product;
         return record;
     }
@@ -3367,7 +3434,7 @@ pub const Builder = struct {
     pub fn argsRecordLocal(self: *Builder, params: []const TypeId, storage: LIR.DynStorage) Allocator.Error!LocalId {
         if (try self.allClosed(params)) return self.closedLocal(try self.argsRecordLayout(params));
         const desc = try self.argsRecordDesc(params);
-        const product = try self.productShapeFields(0, params, &.{});
+        const product = try self.productShapeFields(0, params, &.{}, &.{});
         return self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = storage }, .product = product });
     }
 
@@ -6914,7 +6981,7 @@ pub const Builder = struct {
             return self.pushValue(try self.adaptValue(target, ret, result_ty));
         }
         const desc = try self.argsDesc(@intCast(words.len), try self.descWords(params));
-        const product = try self.productShapeFields(words.len, params, &.{});
+        const product = try self.productShapeFields(words.len, params, &.{}, &.{});
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .frame }, .product = product });
         const fields = try std.mem.concat(self.allocator, LocalId, &.{ words, args });
         defer self.allocator.free(fields);
@@ -10343,7 +10410,32 @@ pub const Builder = struct {
                     try names.append(self.allocator, field.name);
                     try updated.append(self.allocator, local);
                 }
-                const base_ty = try self.valueType(record.ext.?);
+                var base_ty = try self.valueType(record.ext.?);
+                var base_local = base_value;
+                // A base whose shape enumerates its row reads each field its
+                // row names that the update keeps, and the rest of the
+                // record as a record of its own, so the update holds no field
+                // the base keeps (design.md "Resources Over Layouts").
+                if (self.store.getLocal(base_value).product != .none) {
+                    const base_structural = try self.structuralType(base_ty);
+                    const base_record = switch (self.program.store.get(base_structural)) {
+                        .record => |value| value,
+                        .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => invariant("a record update's base is not a record"),
+                    };
+                    const rest_ty = base_record.ext.get() orelse invariant("an open row's record update has a closed base");
+                    const base_fields = try self.allocator.dupe(types.Field, self.program.store.fieldSpan(base_record.fields));
+                    defer self.allocator.free(base_fields);
+                    for (fields, ordered) |field, value| {
+                        if (value != .none) continue;
+                        const index = for (base_fields, 0..) |candidate, index| {
+                            if (candidate.name == field.name) break index;
+                        } else continue;
+                        try names.append(self.allocator, field.name);
+                        try updated.append(self.allocator, try self.readField(base_structural, base_value, @intCast(index), try self.program.layouts.fieldStorage(field)));
+                    }
+                    base_local = try self.readField(base_structural, base_value, @intCast(base_fields.len), rest_ty);
+                    base_ty = rest_ty;
+                }
                 const plan = try self.materialize(.{ .recipe = try self.recipes.intern(.{ .update_plan = .{
                     .base = try self.descWord(base_ty),
                     .result = try self.descWord(ty),
@@ -10351,7 +10443,7 @@ pub const Builder = struct {
                 } }) });
                 const result = try self.localOf(ty, .frame);
                 try self.emitDyn(result, .{ .record_update = .{
-                    .base = base_value,
+                    .base = base_local,
                     .base_desc = try self.descOf(base_ty),
                     .desc = try self.descOf(ty),
                     .plan = plan,
@@ -10841,7 +10933,7 @@ pub const Builder = struct {
                                 // not name, read by name.
                                 const rest_ty = try self.patternType(rest);
                                 const rest_value = try self.localOf(rest_ty, .frame);
-                                try self.emitAdapt(rest_value, item.value, item.ty, rest_ty);
+                                try self.emitRecordRest(rest_value, item.value, item.ty, rest_ty);
                                 try pending.append(self.allocator, .{ .pattern = rest, .value = rest_value, .ty = rest_ty });
                                 continue;
                             },

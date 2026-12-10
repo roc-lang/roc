@@ -187,6 +187,26 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
     if (end != record.size) @memset(dst[end..record.size], 0);
 }
 
+/// Copy into `dst`, the record `desc` describes, the fields of the record
+/// `base` (described by `base_desc`) the update plan `plan` names for each
+/// of them: the bytes of the rest of an open row's record. This copies
+/// representation only; compiled code supplies every reference count change
+/// (design.md "Resources Over Layouts").
+pub fn projectRecord(base_desc: *const TypeDesc, base: [*]const u8, desc: *const TypeDesc, dst: [*]u8, plan: [*]const u32, ops: *RocOps) void {
+    const record = recordOf(desc, ops);
+    const base_fields = recordOf(base_desc, ops).fields();
+    var end: u32 = 0;
+    for (record.fields(), 0..) |*field, slot| {
+        if (field.is_padding != 0) continue;
+        if (end != field.offset) @memset(dst[end..field.offset], 0);
+        end = field.offset + field.desc.size;
+        const entry = plan[slot];
+        if (entry & desc_mod.update_value_flag != 0 or entry >= base_fields.len) invariant(ops, "a record projection's plan names a field past its base's fields");
+        walk.copyBytes(dst + field.offset, base + base_fields[entry].offset, field.desc.size);
+    }
+    if (end != record.size) @memset(dst[end..record.size], 0);
+}
+
 /// Build the record `desc` describes at `dst` from the record `base`
 /// (described by `base_desc`) by the update plan `plan`
 /// (`desc.update_value_flag`): each field the plan gives a value takes that

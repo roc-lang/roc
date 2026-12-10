@@ -1617,9 +1617,11 @@ pub const StaticDescs = struct {
         for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
         if (self.update_plans.get(key.items)) |existing| return existing;
 
+        // An open row's rest can be empty: its projection copies nothing.
         const result_fields = switch (self.store.get(result_record)) {
             .record => |record| try self.allocator.dupe(types.Field, self.store.fieldSpan(record.fields)),
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
+            .empty_record => try self.allocator.alloc(types.Field, 0),
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
         };
         defer self.allocator.free(result_fields);
         const result_order = try self.memoryOrder(result_record);

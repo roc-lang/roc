@@ -18048,14 +18048,30 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Release the slot a stamped field take left
         /// (`LIR.RefExtra.releases_recursion_box`).
-        fn generateDynFieldReleaseBox(self: *Self, record: LocalId, field_index: u32) Allocator.Error!void {
+        fn generateDynFieldReleaseBox(self: *Self, record: LocalId, field_index: LIR.DynIndex) Allocator.Error!void {
             try self.spillAllVectorLocals();
             var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
             defer builder.deinit();
             try self.addWordArg(&builder, self.localDyn(record).?.desc);
             try self.addBytesArg(&builder, record);
-            try builder.addImmArg(field_index);
+            try self.addIndexArg(&builder, field_index);
             try self.callBoxyRuntime(&builder, "roc_desc_field_release_box");
+        }
+
+        /// The rest of the open row's record `record` into `target`
+        /// (`LIR.ProductShape.positions`).
+        fn generateDynProjectRecord(self: *Self, target: LocalId, record: LocalId, plan: LocalId, desc: LocalId) Allocator.Error!void {
+            try self.spillAllVectorLocals();
+            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
+            defer builder.deinit();
+            const dst = try self.dynTarget(target);
+            try self.addWordArg(&builder, self.localDyn(record).?.desc);
+            try self.addBytesArg(&builder, record);
+            try self.addWordArg(&builder, desc);
+            try addTargetArg(&builder, dst);
+            try self.addWordArg(&builder, plan);
+            try self.callBoxyRuntime(&builder, "roc_desc_project_record");
+            try self.finishTarget(target, dst);
         }
 
         /// `generateDynFieldReleaseBox` for a tag union's only payload.
@@ -18088,6 +18104,16 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const local = GuardedList.at(locals, i);
                 const dyn = self.localDyn(local) orelse continue;
                 inline for (.{ local, dyn.desc }) |pinned| {
+                    if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
+                    try self.ensureStableLocationForLocal(pinned);
+                }
+                // A field read of an open row's record reads its field's
+                // position or projection plan (`LIR.ProductShape.positions`).
+                const product = self.store.getLocal(local).product;
+                if (product == .none) continue;
+                const positions = self.store.getLocalSpan(self.store.stmtRow(product).positions);
+                for (0..positions.len) |position_index| {
+                    const pinned = GuardedList.at(positions, position_index);
                     if (plan.localIndex(pinned)) |index| plan.values.items[index].mutable = true;
                     try self.ensureStableLocationForLocal(pinned);
                 }
@@ -21079,8 +21105,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         },
                         .assign_ref => |assign| {
                             if (assign.op.kind == .field and self.localDyn(assign.op.source) != null) {
-                                try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = .{ .immediate = assign.op.index } } });
-                                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynFieldReleaseBox(assign.op.source, assign.op.index);
+                                switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                                    .index => |field_index| {
+                                        try self.generateDyn(assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .field_index = field_index } });
+                                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynFieldReleaseBox(assign.op.source, field_index);
+                                    },
+                                    .rest => |rest| try self.generateDynProjectRecord(assign.target, assign.op.source, rest.plan, rest.desc),
+                                }
                             } else if (assign.op.kind == .tag_payload_struct and self.localDyn(assign.op.source) != null) {
                                 try self.generateDyn(assign.target, .{ .tag_payload_addr = .{ .base = assign.op.source, .desc = self.localDyn(assign.op.source).?.desc, .payload_index = 0 } });
                                 if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) try self.generateDynTagPayloadReleaseBox(assign.op.source);
