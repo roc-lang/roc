@@ -1,9 +1,12 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13806.
 //!
-//! Lowering a self-recursive generic function costs about the size of its
-//! body, so Monotype's union-find work grows linearly with the number of
-//! recursive calls in that body. Doubling the recursive calls should about
-//! double the work, not multiply it by eight.
+//! Lowering a self-recursive generic function relates each recursive call to
+//! the interface expansion already in progress, instead of expanding the
+//! function's body again for every call. Here `g` has one recursive call per
+//! variant of `Step(a)`, and each call's checked type carries its own copy of
+//! that `calls`-variant type, so the checked input itself grows with the
+//! square of `calls`. Monotype's union-find work must grow no faster than
+//! that input; expanding the body again per call made it grow with the cube.
 const std = @import("std");
 const postcheck = @import("postcheck");
 const harness = @import("lower_to_lir_harness.zig");
@@ -56,21 +59,22 @@ fn unionFindResolutions(app_body: []const u8) harness.LowerToLirHarnessError!u64
     return diagnostics.graph.union_find_resolutions;
 }
 
-test "issue 13806: lowering a self-recursive generic function grows linearly with its recursive calls" {
+test "issue 13806: lowering a self-recursive generic function grows no faster than its checked input" {
     const at_four = try unionFindResolutions(comptime app(4));
     const at_eight = try unionFindResolutions(comptime app(8));
     const at_sixteen = try unionFindResolutions(comptime app(16));
 
     try std.testing.expect(at_eight > at_four);
-    // Linear growth makes the second increase (8 -> 16 calls) about twice the
-    // first (4 -> 8 calls); quadratic growth makes it four times, cubic eight.
+    // Doubling `calls` makes the second increase (8 -> 16 calls) about four
+    // times the first (4 -> 8 calls) when the work is proportional to the
+    // checked input, and eight times when it grows with the cube.
     const first_increase = at_eight - at_four;
     const second_increase = at_sixteen -| at_eight;
-    if (second_increase > first_increase * 3) {
+    if (second_increase > first_increase * 5) {
         std.debug.print(
             "union-find resolutions: {d}, {d} and {d} at 4, 8 and 16 recursive calls\n",
             .{ at_four, at_eight, at_sixteen },
         );
-        return error.RecursiveFunctionLoweringGrewSuperlinearly;
+        return error.RecursiveFunctionLoweringGrewFasterThanItsInput;
     }
 }

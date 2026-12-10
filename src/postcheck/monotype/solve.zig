@@ -643,13 +643,321 @@ pub const InterfaceConstraints = struct {
             scratch.kinds = builder.kinds;
         }
         const captured_roots = try mapValue(&builder, []const NodeId, roots);
-        return .{
+        const captured: InterfaceConstraints = .{
             .roots = captured_roots,
             .nodes = try allocator.dupe(Node, builder.nodes.items),
             .open_nodes = try allocator.dupe(OpenNode, builder.open_nodes.items),
             .kinds = try allocator.dupe(Kind, builder.kinds.items),
         };
+        return try captured.mergeEqualStructure(graph, allocator);
     }
+
+    /// Whether an open node may share its id with an equal open node: plain
+    /// structure that carries no evidence of its own. Unifying two such
+    /// classes whose components are already the same ids adds no
+    /// constraint, so the interface is the same either way. A variable or
+    /// hole equals only itself; a function class carries its own request
+    /// interface; named instances may be related without being unified.
+    fn mergeableStructure(open: OpenNode) bool {
+        if (open.source != .none or open.constructor_evidence or open.related_group != .none or
+            open.private_backing or open.finished != .none) return false;
+        return switch (open.content) {
+            .list, .box, .tuple, .record, .tag_union, .empty_record, .empty_tag_union, .zst => true,
+            .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => false,
+        };
+    }
+
+    /// The same constraints with structurally equal open classes given one
+    /// id, renumbered in the order a capture reaches them. Classes a
+    /// relation built separately (each recursive call's own copy of a
+    /// payload type, say) then capture identically to one class, so the
+    /// interface's identity does not depend on which equal copies a graph
+    /// happened to join. Nodes on a cycle keep their own ids.
+    fn mergeEqualStructure(self: InterfaceConstraints, graph: *InstGraph, allocator: Allocator) Allocator.Error!InterfaceConstraints {
+        var candidates: usize = 0;
+        for (self.open_nodes) |open| {
+            if (mergeableStructure(open)) candidates += 1;
+        }
+        if (candidates < 2) return self;
+
+        var arena_state = std.heap.ArenaAllocator.init(graph.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const node_count = self.nodes.len;
+
+        // Each node's successors: the nodes its content references, the
+        // cells of the field kinds it references, and its source interface.
+        const edge_starts = try arena.alloc(u32, node_count + 1);
+        var edges: std.ArrayList(u32) = .empty;
+        var refs: std.ArrayList(Capture.CaptureItem) = .empty;
+        for (self.nodes, 0..) |node, index| {
+            edge_starts[index] = @intCast(edges.items.len);
+            const open = switch (node) {
+                .mono => continue,
+                .open => |open_index| self.open_nodes[open_index],
+            };
+            refs.clearRetainingCapacity();
+            try Capture.collectCaptureRefs(arena, InstNode, open.content, &refs);
+            for (refs.items) |item| switch (item) {
+                .node => |child| try edges.append(arena, @backingInt(child)),
+                .kind => |kind| if (self.kinds[@backingInt(kind)].cells) |cells| {
+                    try edges.append(arena, @backingInt(cells.slot));
+                    try edges.append(arena, @backingInt(cells.value));
+                },
+                .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
+            };
+            if (open.source.get()) |source| try edges.append(arena, @backingInt(source));
+        }
+        edge_starts[node_count] = @intCast(edges.items.len);
+
+        // Tarjan's components complete successors first, so a node outside
+        // any cycle is keyed after every node it references has its id.
+        const unvisited = std.math.maxInt(u32);
+        const order = try arena.alloc(u32, node_count);
+        @memset(order, unvisited);
+        const low = try arena.alloc(u32, node_count);
+        const on_stack = try arena.alloc(bool, node_count);
+        @memset(on_stack, false);
+        const self_loop = try arena.alloc(bool, node_count);
+        @memset(self_loop, false);
+        const representative = try arena.alloc(u32, node_count);
+        var component_stack: std.ArrayList(u32) = .empty;
+        const Visit = struct { node: u32, next: u32 };
+        var visits: std.ArrayList(Visit) = .empty;
+        var by_key: std.StringHashMapUnmanaged(u32) = .empty;
+        var next_order: u32 = 0;
+        var merged = false;
+        var key_context = MergeKeyContext{ .representative = representative, .allocator = arena };
+        for (0..node_count) |start| {
+            if (order[start] != unvisited) continue;
+            order[start] = next_order;
+            low[start] = next_order;
+            next_order += 1;
+            try component_stack.append(arena, @intCast(start));
+            on_stack[start] = true;
+            try visits.append(arena, .{ .node = @intCast(start), .next = edge_starts[start] });
+            while (visits.items.len != 0) {
+                const top = &visits.items[visits.items.len - 1];
+                const node = top.node;
+                if (top.next < edge_starts[node + 1]) {
+                    const successor = edges.items[top.next];
+                    top.next += 1;
+                    if (successor == node) self_loop[node] = true;
+                    if (order[successor] == unvisited) {
+                        order[successor] = next_order;
+                        low[successor] = next_order;
+                        next_order += 1;
+                        try component_stack.append(arena, successor);
+                        on_stack[successor] = true;
+                        try visits.append(arena, .{ .node = successor, .next = edge_starts[successor] });
+                    } else if (on_stack[successor]) {
+                        low[node] = @min(low[node], order[successor]);
+                    }
+                    continue;
+                }
+                _ = visits.pop();
+                if (visits.items.len != 0) {
+                    const parent = visits.items[visits.items.len - 1].node;
+                    low[parent] = @min(low[parent], low[node]);
+                }
+                if (low[node] != order[node]) continue;
+                const component_start = std.mem.lastIndexOfScalar(u32, component_stack.items, node).?;
+                const component = component_stack.items[component_start..];
+                for (component) |member| {
+                    on_stack[member] = false;
+                    representative[member] = member;
+                }
+                if (component.len == 1 and !self_loop[node]) {
+                    if (try self.mergeKey(graph, &key_context, node)) |key| {
+                        const entry = try by_key.getOrPut(arena, key);
+                        if (entry.found_existing) {
+                            representative[node] = entry.value_ptr.*;
+                            merged = true;
+                        } else {
+                            entry.value_ptr.* = node;
+                        }
+                    }
+                }
+                component_stack.items.len = component_start;
+            }
+        }
+        if (!merged) return self;
+        return try self.renumberFrom(allocator, arena, representative);
+    }
+
+    /// Maps a node's references to their representatives for its merge key.
+    const MergeKeyContext = struct {
+        representative: []const u32,
+        allocator: Allocator,
+
+        fn node(self: *MergeKeyContext, id: NodeId) Allocator.Error!NodeId {
+            return @fromBackingInt(self.representative[@backingInt(id)]);
+        }
+        fn kind(_: *MergeKeyContext, id: FieldKindId) Allocator.Error!FieldKindId {
+            return id;
+        }
+        fn scalar(_: *MergeKeyContext, comptime T: type, value: T) Allocator.Error!T {
+            return value;
+        }
+    };
+
+    /// The identity bytes of a mergeable open node's content over its
+    /// references' representatives, or null when the node keeps its own id.
+    fn mergeKey(self: InterfaceConstraints, graph: *InstGraph, context: *MergeKeyContext, node: u32) Allocator.Error!?[]const u8 {
+        const open = switch (self.nodes[node]) {
+            .mono => return null,
+            .open => |open_index| self.open_nodes[open_index],
+        };
+        if (!mergeableStructure(open)) return null;
+        return try mergeKeyBytes(graph, context, open.content);
+    }
+
+    fn mergeKeyBytes(graph: *InstGraph, context: *MergeKeyContext, content: InstNode) Allocator.Error![]const u8 {
+        const mapped = try mapValue(context, InstNode, content);
+        var writer = IdentityWriter{ .graph = graph };
+        defer {
+            writer.bytes.deinit(graph.allocator);
+            writer.leaves.deinit(graph.allocator);
+        }
+        try writer.write(InstNode, mapped);
+        return try context.allocator.dupe(u8, writer.bytes.items);
+    }
+
+    /// Rebuild the constraints over representatives, numbering nodes, field
+    /// kinds and related groups in exactly the order a capture assigns them:
+    /// nodes and kinds on first reach from the roots, depth first, a node's
+    /// source interface after its content, and groups as nodes finish.
+    fn renumberFrom(self: InterfaceConstraints, allocator: Allocator, arena: Allocator, representative: []const u32) Allocator.Error!InterfaceConstraints {
+        const unassigned = std.math.maxInt(u32);
+        const new_nodes = try arena.alloc(u32, self.nodes.len);
+        @memset(new_nodes, unassigned);
+        const new_kinds = try arena.alloc(u32, self.kinds.len);
+        @memset(new_kinds, unassigned);
+        const new_groups = try arena.alloc(u32, self.open_nodes.len);
+        @memset(new_groups, unassigned);
+        var group_count: u32 = 0;
+        var nodes: std.ArrayList(Node) = .empty;
+        var open_nodes: std.ArrayList(OpenNode) = .empty;
+        var kinds: std.ArrayList(Kind) = .empty;
+        // Old node and kind ids of each new id, mapped once every id is known.
+        var node_sources: std.ArrayList(u32) = .empty;
+        var kind_sources: std.ArrayList(u32) = .empty;
+
+        const Item = union(enum) { node: u32, kind: u32, source: u32 };
+        const Frame = struct { node: u32, items: std.ArrayList(Item), next: usize = 0, source_queued: bool = false };
+        var frames: std.ArrayList(Frame) = .empty;
+        var refs: std.ArrayList(Capture.CaptureItem) = .empty;
+
+        for (self.roots) |root| {
+            var pending: ?u32 = representative[@backingInt(root)];
+            while (true) {
+                if (pending) |raw_node| {
+                    pending = null;
+                    const node = representative[raw_node];
+                    if (new_nodes[node] == unassigned) {
+                        new_nodes[node] = @intCast(nodes.items.len);
+                        try node_sources.append(arena, node);
+                        switch (self.nodes[node]) {
+                            .mono => |ty| try nodes.append(arena, .{ .mono = ty }),
+                            .open => |open_index| {
+                                try nodes.append(arena, .{ .open = @intCast(open_nodes.items.len) });
+                                try open_nodes.append(arena, self.open_nodes[open_index]);
+                                refs.clearRetainingCapacity();
+                                try Capture.collectCaptureRefs(arena, InstNode, self.open_nodes[open_index].content, &refs);
+                                var items: std.ArrayList(Item) = .empty;
+                                for (refs.items) |item| try items.append(arena, switch (item) {
+                                    .node => |child| .{ .node = @backingInt(child) },
+                                    .kind => |kind| .{ .kind = @backingInt(kind) },
+                                    .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
+                                });
+                                try frames.append(arena, .{ .node = node, .items = items });
+                            },
+                        }
+                    }
+                }
+                if (frames.items.len == 0) break;
+                const top = &frames.items[frames.items.len - 1];
+                if (top.next == top.items.items.len) {
+                    const open = self.open_nodes[self.nodes[top.node].open];
+                    if (!top.source_queued) {
+                        top.source_queued = true;
+                        if (open.source.get()) |source| {
+                            try top.items.append(arena, .{ .source = @backingInt(source) });
+                            continue;
+                        }
+                    }
+                    if (open.related_group.get()) |group| {
+                        if (new_groups[group] == unassigned) {
+                            new_groups[group] = group_count;
+                            group_count += 1;
+                        }
+                    }
+                    _ = frames.pop();
+                    continue;
+                }
+                const item = top.items.items[top.next];
+                top.next += 1;
+                switch (item) {
+                    .node, .source => |child| pending = child,
+                    .kind => |kind| {
+                        if (new_kinds[kind] != unassigned) continue;
+                        new_kinds[kind] = @intCast(kinds.items.len);
+                        try kind_sources.append(arena, kind);
+                        try kinds.append(arena, self.kinds[kind]);
+                        if (self.kinds[kind].cells) |cells| {
+                            try top.items.insertSlice(arena, top.next, &.{
+                                .{ .node = @backingInt(cells.slot) },
+                                .{ .node = @backingInt(cells.value) },
+                            });
+                        }
+                    },
+                }
+            }
+        }
+
+        var context = RenumberContext{
+            .representative = representative,
+            .new_nodes = new_nodes,
+            .new_kinds = new_kinds,
+            .allocator = allocator,
+        };
+        const result_open = try allocator.alloc(OpenNode, open_nodes.items.len);
+        for (open_nodes.items, result_open) |open, *out| {
+            out.* = open;
+            out.content = try mapValue(&context, InstNode, open.content);
+            out.source = .of(if (open.source.get()) |source| try context.node(source) else null);
+            out.related_group = .of(if (open.related_group.get()) |group| new_groups[group] else null);
+        }
+        const result_kinds = try allocator.alloc(Kind, kinds.items.len);
+        for (kinds.items, result_kinds) |kind, *out| out.* = try mapValue(&context, Kind, kind);
+        const result_roots = try allocator.alloc(NodeId, self.roots.len);
+        for (self.roots, result_roots) |root, *out| out.* = try context.node(root);
+        std.debug.assert(node_sources.items.len == nodes.items.len and kind_sources.items.len == kinds.items.len);
+        return .{
+            .roots = result_roots,
+            .nodes = try allocator.dupe(Node, nodes.items),
+            .open_nodes = result_open,
+            .kinds = result_kinds,
+        };
+    }
+
+    /// Maps old ids to the renumbered ids of their representatives.
+    const RenumberContext = struct {
+        representative: []const u32,
+        new_nodes: []const u32,
+        new_kinds: []const u32,
+        allocator: Allocator,
+
+        fn node(self: *RenumberContext, id: NodeId) Allocator.Error!NodeId {
+            return @fromBackingInt(self.new_nodes[self.representative[@backingInt(id)]]);
+        }
+        fn kind(self: *RenumberContext, id: FieldKindId) Allocator.Error!FieldKindId {
+            return @fromBackingInt(self.new_kinds[@backingInt(id)]);
+        }
+        fn scalar(_: *RenumberContext, comptime T: type, value: T) Allocator.Error!T {
+            return value;
+        }
+    };
 
     /// The domain of constraints whose settled leaves and names already
     /// belong to the instantiating graph's stores.
@@ -13123,6 +13431,51 @@ test "interface request identity ignores the tag sorting memo" {
         identity.* = try captured.identity(graph);
     }
     try std.testing.expect(try ids[0].eql(ids[1], &types, &ns));
+}
+
+test "interface request identity gives structurally equal open classes one id" {
+    const allocator = std.testing.allocator;
+    var types = Type.Store.init(allocator);
+    defer types.deinit();
+    var ns = names.NameStore.init(allocator);
+    defer ns.deinit();
+    const graph = try InstGraph.create(allocator, &types, &ns);
+    defer graph.destroy();
+    const field = try ns.internRecordFieldLabel("inst");
+    const Build = struct {
+        fn record(g: *InstGraph, name: names.RecordFieldNameId, value: NodeId) Allocator.Error!NodeId {
+            return try g.newNode(.{ .record = .{
+                .fields = try g.arena().dupe(InstField, &.{.{ .name = name, .ty = value, .default = .none }}),
+                .ext = try g.newNode(.empty_record),
+            } });
+        }
+        fn func(g: *InstGraph, arg: NodeId, ret: NodeId) Allocator.Error!NodeId {
+            return try g.newNode(.{ .func = .{ .args = try g.arena().dupe(NodeId, &.{arg}), .ret = ret } });
+        }
+    };
+    const variable = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+
+    // One record class as both argument and result.
+    const shared_record = try Build.record(graph, field, variable);
+    const shared = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(graph, shared_record, shared_record)});
+    // Two equal record classes over the same variable.
+    const separate = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(
+        graph,
+        try Build.record(graph, field, variable),
+        try Build.record(graph, field, variable),
+    )});
+    try std.testing.expect(try (try shared.identity(graph)).eql(try separate.identity(graph), &types, &ns));
+    const replayed = (try graph.functionNodes((try separate.instantiate(graph))[0]));
+    try std.testing.expect(graph.sameClass(replayed.args[0], replayed.ret));
+
+    // Records over different variables stay distinct classes.
+    const other = try graph.newNode(.{ .unresolved = InstVariable.checkedVariable(null, null) });
+    const distinct = try InterfaceConstraints.captureRequest(graph, graph.arena(), &.{try Build.func(
+        graph,
+        try Build.record(graph, field, variable),
+        try Build.record(graph, field, other),
+    )});
+    try std.testing.expect(!try (try shared.identity(graph)).eql(try distinct.identity(graph), &types, &ns));
 }
 
 test "nominal joins after lifting another instance backing preserve structure in either order" {
