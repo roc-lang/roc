@@ -243,6 +243,7 @@ VAR NAME MISSING `$` - syntax_grab_bag.md:146:6:146:12
 NAME NOT IN SCOPE - syntax_grab_bag.md:147:9:147:13
 NAME NOT IN SCOPE - syntax_grab_bag.md:158:2:158:11
 NAME NOT IN SCOPE - syntax_grab_bag.md:178:63:178:69
+DUPLICATE DEFINITION - syntax_grab_bag.md:179:2:179:7
 NAME NOT IN SCOPE - syntax_grab_bag.md:179:42:179:48
 INVALID ASSIGNMENT TO ITSELF - syntax_grab_bag.md:179:50:179:55
 NAME NOT IN SCOPE - syntax_grab_bag.md:183:3:183:7

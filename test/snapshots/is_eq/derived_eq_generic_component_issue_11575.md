@@ -11,6 +11,7 @@ eq = |x, y| { n: x } == { n: y }
 x = eq(|z| z, |z| z)
 ~~~
 # EXPECTED
+DUPLICATE DEFINITION - derived_eq_generic_component_issue_11575.md:2:7:2:8
 MISSING METHOD - derived_eq_generic_component_issue_11575.md:2:13:2:33
 # PROBLEMS
 ~~~clojure

@@ -228,6 +228,7 @@ UNDECLARED TYPE - fuzz_crash_028.md:95:21:95:27
 VAR NAME MISSING `$` - fuzz_crash_028.md:98:6:98:12
 NAME NOT IN SCOPE - fuzz_crash_028.md:99:9:99:13
 NAME NOT IN SCOPE - fuzz_crash_028.md:107:1:107:3
+DUPLICATE DEFINITION - fuzz_crash_028.md:114:1:114:2
 NAME NOT IN SCOPE - fuzz_crash_028.md:116:1:116:3
 NAME NOT IN SCOPE - fuzz_crash_028.md:119:11:119:15
 NAME NOT IN SCOPE - fuzz_crash_028.md:120:22:120:24

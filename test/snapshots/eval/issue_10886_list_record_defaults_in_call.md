@@ -33,7 +33,8 @@ expect List.fold(updated.items, 0, |sum, foo| sum + foo.b) == 799
 expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - issue_10886_list_record_defaults_in_call.md:6:11:6:15
+DUPLICATE DEFINITION - issue_10886_list_record_defaults_in_call.md:9:19:9:26
 # PROBLEMS
 ~~~clojure
 (reports

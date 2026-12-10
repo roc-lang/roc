@@ -105,7 +105,7 @@ test "issue 13478: a shadowed later top-level definition is reported at its own 
 
     const diagnostics = try env.getDiagnostics();
     defer allocator.free(diagnostics);
-    const definition_start: u32 = @intCast(std.mem.indexOf(u8, source, "count = 5").?);
+    const definition_start: u32 = @intCast(std.mem.find(u8, source, "count = 5").?);
     var found = false;
     for (diagnostics) |diag| {
         if (diag != .shadowing_warning) continue;

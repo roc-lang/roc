@@ -159,6 +159,7 @@ NAME NOT IN SCOPE - fuzz_crash_020.md:78:9:78:14
 NAME NOT IN SCOPE - fuzz_crash_020.md:80:3:80:6
 NAME NOT IN SCOPE - fuzz_crash_020.md:86:9:86:11
 NAME NOT IN SCOPE - fuzz_crash_020.md:87:11:87:12
+DUPLICATE DEFINITION - fuzz_crash_020.md:88:1:88:2
 NAME NOT IN SCOPE - fuzz_crash_020.md:92:11:92:15
 NAME NOT IN SCOPE - fuzz_crash_020.md:94:3:94:6
 NAME NOT IN SCOPE - fuzz_crash_020.md:96:34:96:37

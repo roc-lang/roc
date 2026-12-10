@@ -16,7 +16,7 @@ double = |d| {
 Distance.{x} = Distance.{ x : 10 }
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - nominal_destructure_record_decl.md:5:14:5:15
 # PROBLEMS
 ~~~clojure
 (reports

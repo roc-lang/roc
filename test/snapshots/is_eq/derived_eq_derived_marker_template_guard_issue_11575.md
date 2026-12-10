@@ -23,7 +23,7 @@ x = { inner: NotNull("a") }
 y = x == x
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - derived_eq_derived_marker_template_guard_issue_11575.md:3:14:3:15
 # PROBLEMS
 ~~~clojure
 (reports

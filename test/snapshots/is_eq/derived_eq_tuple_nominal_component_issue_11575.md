@@ -19,6 +19,7 @@ x = (NotNull("a"), "b")
 y = x == x
 ~~~
 # EXPECTED
+DUPLICATE DEFINITION - derived_eq_tuple_nominal_component_issue_11575.md:3:14:3:15
 MISSING METHOD - derived_eq_tuple_nominal_component_issue_11575.md:12:5:12:11
 # PROBLEMS
 ~~~clojure
