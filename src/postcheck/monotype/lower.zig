@@ -21980,13 +21980,11 @@ const BodyDraftStore = struct {
     /// An expression's copied data, taking what it reads from a shared store
     /// from `tape` (`recordCopiedExprData`).
     fn copyExprData(
-        self: *const BodyDraftStore,
         ids: *const FinalIdOffsets,
         static_data_ids: []const Common.StaticDataId,
         data: DraftExprData,
         tape: *BodyRowCopy.Tape,
     ) Ast.ExprData {
-        _ = self;
         return switch (data) {
             .local => |local| .{ .local = ids.local(local) },
             .unit => .unit,
@@ -22654,7 +22652,7 @@ const BodyRowCopy = struct {
         for (draft.exprs.items, 0..) |expr, index| {
             if (!ids.retained(.exprs, index)) continue;
             const ty = expr_tape.nextType();
-            const data = draft.copyExprData(&ids, self.static_data_ids, expr.data, &expr_tape);
+            const data = BodyDraftStore.copyExprData(&ids, self.static_data_ids, expr.data, &expr_tape);
             const loc = ids.sourceLoc(draft.expr_locs.items[index]);
             const region = draft.expr_regions.items[index];
             var row = Ast.Expr{ .ty = ty, .data = data };
@@ -75687,15 +75685,12 @@ test "body draft static data candidates use ordered commit ids" {
     const allocator = std.testing.allocator;
     var program = Ast.Program.init(allocator);
     defer program.deinit();
-    var draft = BodyDraftStore.init(allocator);
-    defer draft.deinit();
-
     const draft_static: DraftStaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(0))));
     const draft_runtime: DraftExprId = @fromBackingInt(@intCast(@as(u32, @intCast(0))));
     const committed_static: Common.StaticDataId = @fromBackingInt(@intCast(@as(u32, @intCast(17))));
     const ids = BodyDraftStore.finalIdOffsets(&program);
     var tape = BodyRowCopy.Tape{ .items = &.{} };
-    const sealed = draft.copyExprData(
+    const sealed = BodyDraftStore.copyExprData(
         &ids,
         &.{committed_static},
         .{ .static_data_candidate = .{
