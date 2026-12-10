@@ -811,25 +811,25 @@ pub const Writer = struct {
         const nodes = self.store_nodes.items[frame.nodes_start..][0..frame.requests_len];
         const capture_types = self.store_capture_types.items[frame.capture_types_start..][0..frame.slots.len];
         switch (frame.finish) {
-            .list => |list| self.store.fill(list.node, .{ .list = .{ .items = .{ .nodes = nodes }, .capacity = list.capacity } }),
-            .box => |node| self.store.fill(node, .{ .box = nodes[0] }),
-            .tuple => |node| self.store.fill(node, .{ .tuple = nodes }),
-            .record => |node| self.store.fill(node, .{ .record = nodes }),
-            .nominal => |nominal| self.store.fill(nominal.node, .{ .nominal = .{
+            .list => |list| try self.store.fill(list.node, .{ .list = .{ .items = .{ .nodes = nodes }, .capacity = list.capacity } }),
+            .box => |node| try self.store.fill(node, .{ .box = nodes[0] }),
+            .tuple => |node| try self.store.fill(node, .{ .tuple = nodes }),
+            .record => |node| try self.store.fill(node, .{ .record = nodes }),
+            .nominal => |nominal| try self.store.fill(nominal.node, .{ .nominal = .{
                 .named_type = self.constPlan(nominal.plan).named.named_type,
                 .backing = nodes[0],
             } }),
             .tag => |tag| {
                 const tag_name = try self.store.allocator.dupe(u8, tag.name);
                 defer self.store.allocator.free(tag_name);
-                self.store.fill(tag.node, .{ .tag = .{
+                try self.store.fill(tag.node, .{ .tag = .{
                     .tag_name = tag_name,
                     .payloads = nodes,
                 } });
             },
             .boxy_fn => |function| {
                 defer self.allocator.free(function.recipe);
-                self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
+                try self.store.fill(function.node, .{ .boxy_fn = .{ .recipe = try self.storeBytes(function.recipe), .captures = nodes } });
             },
             .fn_value => |fn_value| {
                 const captures = try self.store.allocator.alloc(const_store.ConstCapture, frame.slots.len);
@@ -849,7 +849,7 @@ pub const Writer = struct {
                     .evidence_frame_head = template.evidence_frame_head.get(),
                 });
                 if (fn_value.node) |node| {
-                    self.store.fill(node, .{ .fn_value = fn_id });
+                    try self.store.fill(node, .{ .fn_value = fn_id });
                     return null;
                 }
                 return fn_id;

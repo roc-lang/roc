@@ -2809,7 +2809,7 @@ test "ConstStore: exact function capture back-edge survives serialization" {
         .evidence_frames = &evidence_frames,
         .evidence_frame_head = 0,
     });
-    store.fill(fn_node, .{ .fn_value = fn_id });
+    try store.fill(fn_node, .{ .fn_value = fn_id });
     try store.verifyComplete();
 
     var arena = base.SingleThreadArena.init(gpa);
