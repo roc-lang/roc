@@ -10,7 +10,8 @@ const Allocator = std.mem.Allocator;
 /// and a candidate is close enough when that distance is at most a third of
 /// `written`'s length, or 1 for names shorter than 6 characters, and the edits
 /// keep at least one character of the shorter of the two (so `b` never
-/// suggests `a`). Ties go to the earlier candidate.
+/// suggests `a`). A candidate spelled exactly like `written` is never
+/// suggested. Ties go to the earlier candidate.
 pub fn Closest(comptime Value: type) type {
     return struct {
         const Self = @This();
@@ -38,13 +39,15 @@ pub fn Closest(comptime Value: type) type {
 
         /// Offer `candidate`, which `value` stands for.
         pub fn consider(self: *Self, candidate: []const u8, value: Value) void {
+            // Nothing beats a single edit, since an exact match never wins.
+            if (self.best_distance == 1) return;
             // The distance is at least the difference in length, so most
             // candidates are ruled out without computing it.
             const longer = @max(self.written.len, candidate.len);
             const shorter = @min(self.written.len, candidate.len);
             if (longer - shorter >= self.best_distance) return;
             const distance = boundedDistance(self.rows, self.written, candidate, self.best_distance);
-            if (distance < self.best_distance and distance < shorter) {
+            if (distance > 0 and distance < self.best_distance and distance < shorter) {
                 self.best = value;
                 self.best_distance = distance;
             }
@@ -139,6 +142,8 @@ test "closestCandidate suggests only likely misspellings" {
     try std.testing.expectEqual(@as(?usize, 1), try closestCandidate(gpa, "upp", &short));
     try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "b", &short));
     try std.testing.expectEqual(@as(?usize, null), try closestCandidate(gpa, "nt", &short));
+    const with_exact = [_][]const u8{ "upp", "up" };
+    try std.testing.expectEqual(@as(?usize, 1), try closestCandidate(gpa, "upp", &with_exact));
 }
 
 test "boundedDistance agrees with the full distance below its limit" {
