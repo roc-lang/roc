@@ -96,7 +96,8 @@ const speed_options: harness.LirLoweringOptions = .{
     .prove_ranges = true,
 };
 
-/// A function definition in textual IR, with its name as it appears after `@`.
+/// A function definition in textual IR, with its name as it appears after `@`
+/// (quoted on targets whose symbols need it, such as Mach-O's `"\01_roc__…"`).
 const Function = struct { name: []const u8, signature: []const u8, body: []const u8 };
 
 /// The only fast-convention Roc procedure in `ir` that calls itself.
@@ -115,7 +116,7 @@ fn findSelfRecursiveProc(ir: []const u8) ?Function {
             .body = rest[body_start..body_end],
         };
         rest = rest[body_end..];
-        if (!std.mem.endsWith(u8, function.name, ".fast")) continue;
+        if (!std.mem.endsWith(u8, std.mem.trim(u8, function.name, "\""), ".fast")) continue;
         var buf: [256]u8 = undefined;
         const pattern = std.fmt.bufPrint(&buf, "@{s}(", .{function.name}) catch continue;
         if (std.mem.count(u8, function.body, pattern) == 0) continue;
@@ -161,10 +162,20 @@ fn isBracketed(body: []const u8, slot: []const u8, what: []const u8) error{TestU
 fn expectHeldOutSlotsHaveLifetimes(
     lowered: *const lir.CheckedPipeline.LoweredProgram,
 ) harness.LowerToLirHarnessError!void {
+    // The host, plus a Mach-O target whose quoted symbol names every host
+    // checks too.
+    const mach_o = std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos }) catch return error.TestUnexpectedResult;
+    for ([_]std.Target{ builtin.target, mach_o }) |target| try expectHeldOutSlotsHaveLifetimesFor(lowered, target);
+}
+
+fn expectHeldOutSlotsHaveLifetimesFor(
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+    target: std.Target,
+) harness.LowerToLirHarnessError!void {
     var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
         std.testing.allocator,
         &lowered.lir_result.store,
-        builtin.target,
+        target,
     );
     defer codegen.deinit();
     codegen.layout_store = &lowered.lir_result.layouts;
@@ -204,7 +215,8 @@ fn expectHeldOutSlotsHaveLifetimes(
         }
         // `Out.make(t, …)`'s result in the `Branch` arm: an `Out` slot another
         // procedure fills, whose fields `walk` reads piecewise afterwards.
-        const call = std.mem.find(u8, line, "call fastcc void @roc__") orelse continue;
+        const call = std.mem.find(u8, line, "call fastcc void @") orelse continue;
+        if (std.mem.find(u8, line[call..], "roc__") == null) continue;
         if (std.mem.find(u8, line, self_call) != null) continue;
         const paren = call + (std.mem.findScalar(u8, line[call..], '(') orelse continue);
         var args = std.mem.splitSequence(u8, line[paren + 1 ..], ", ");
