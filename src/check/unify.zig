@@ -1603,6 +1603,9 @@ const Unifier = struct {
             switch (current.word.kind) {
                 .flex, .rigid => {
                     if (current.word.requiresTagRow()) return error.TypeMismatch;
+                    // A literal's type is a number or a string, never a
+                    // record.
+                    if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;
                     // A transparent alias keeps its own spelling. The
                     // obligation must reach its backing's independent uses.
                     if (other.word.kind == .alias) try self.types_store.unifierRequireRecordRow(current.var_);
@@ -1614,6 +1617,17 @@ const Unifier = struct {
             }
         }
         return error.TypeMismatch;
+    }
+
+    /// Whether a flex class is the still-undetermined type of a literal: it
+    /// carries a literal marker or a literal conversion requirement.
+    fn isLiteralType(self: *Self, flex: ResolvedVarWord) bool {
+        if (flex.word.literal() != .none) return true;
+        const constraints = self.types_store.flexAt(flex.desc_idx).constraints;
+        for (self.types_store.sliceStaticDispatchConstraints(constraints)) |constraint| {
+            if (constraint.origin.literalKind() != null) return true;
+        }
+        return false;
     }
 
     /// The bounded extension a row reaches along its extension chain, so that
