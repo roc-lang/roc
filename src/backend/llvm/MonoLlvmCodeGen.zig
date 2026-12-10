@@ -6093,7 +6093,9 @@ pub const MonoLlvmCodeGen = struct {
     /// The byte width of the one store that writes a tag union's discriminant
     /// at `offset` together with the padding after it: the widest aligned
     /// power of two, up to 8 bytes and the union's alignment, that ends
-    /// within the union. The discriminant follows every payload, so the bytes
+    /// within the union. 8 bytes is the widest field other than a 128-bit
+    /// number, so a wider store could join two 8-byte fields of another
+    /// variant into one piece. The discriminant follows every payload, so the bytes
     /// after it are padding. Written separately, a 1-byte discriminant and
     /// its 1-, 2- and 4-byte padding stores split the slot into byte-sized
     /// pieces for SROA, and a wider field of another variant or of a value

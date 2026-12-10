@@ -10888,13 +10888,12 @@ fn customDefaultPlatformLinuxDisassembly(
     return null;
 }
 
-/// Repro for https://github.com/roc-lang/roc/issues/13209: the same
-/// `Iter.custom` loop over a list, left early with `break` in one program and
-/// with `?` in the other. In the `break` program LLVM keeps the iterator's
-/// state in registers, so its loops store nothing to the stack. The `?`
-/// program's loops must not store more to the stack than the `break`
-/// program's: the early-exit edge alone must not keep the iterator's state in
-/// memory on every item.
+/// The same `Iter.custom` loop over a list, left early with `break` in one
+/// program and with `?` in the other. In the `break` program LLVM keeps the
+/// iterator's state in registers, so its Roc loops store nothing to the
+/// stack. The `?` program's loops must not store more to the stack than the
+/// `break` program's: the early-exit edge alone must not keep the iterator's
+/// state in memory on every item.
 fn issue13209App(comptime exit_body: []const u8) []const u8 {
     return
     \\source : List(U64) -> Iter(U64)
@@ -10947,18 +10946,17 @@ const issue_13209_try_app = issue13209App(
     \\
 );
 
-/// The number of distinct instructions in the disassembly that store to the
-/// stack frame (`mov`/`vmov` whose destination is `(%rsp)` or `(%rbp)`) and lie
-/// inside a loop, where a loop is the address range from a branch's target up
-/// to a branch that jumps backwards to it within the same function.
+/// The number of instructions in the disassembly that store to the stack
+/// frame (`mov`/`vmov` whose destination is `(%rsp)` or `(%rbp)`) and lie on
+/// a cycle of their function's control flow, so they can run more than once
+/// per call. Control flows from an instruction to the next one unless it is
+/// an unconditional jump, a return or a trap, and from a jump to its target.
 fn countLoopStackStores(allocator: Allocator, objdump_stdout: []const u8) CliRunnerError!usize {
-    const Insn = struct { addr: u64, store: bool, target_label: ?[]const u8 };
+    const Insn = struct { store: bool, falls_through: bool, target_label: ?[]const u8 };
     var insns: std.ArrayListUnmanaged(Insn) = .empty;
     defer insns.deinit(allocator);
-    var labels: std.StringHashMapUnmanaged(u64) = .empty;
+    var labels: std.StringHashMapUnmanaged(usize) = .empty;
     defer labels.deinit(allocator);
-    var pending_labels: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer pending_labels.deinit(allocator);
 
     var total: usize = 0;
     var lines = std.mem.splitScalar(u8, objdump_stdout, '\n');
@@ -10968,37 +10966,19 @@ fn countLoopStackStores(allocator: Allocator, objdump_stdout: []const u8) CliRun
         const line = std.mem.trim(u8, raw, " \t\r");
         const is_function_header = line.len > 0 and isHexDigit(line[0]) and std.mem.endsWith(u8, line, ">:") and std.mem.findScalar(u8, line, ' ') != null;
         if (maybe_line == null or is_function_header) {
-            // Close the previous function: mark every instruction inside a
-            // backward branch's range.
-            var in_loop = try allocator.alloc(bool, insns.items.len);
-            defer allocator.free(in_loop);
-            @memset(in_loop, false);
-            for (insns.items, 0..) |insn, branch_index| {
-                const label = insn.target_label orelse continue;
-                const target = labels.get(label) orelse continue;
-                if (target > insn.addr) continue;
-                for (insns.items[0 .. branch_index + 1], 0..) |candidate, index| {
-                    if (candidate.addr >= target) in_loop[index] = true;
-                }
-            }
-            for (insns.items, in_loop) |insn, inside| {
-                if (inside and insn.store) total += 1;
-            }
+            total += try countStoresOnCycles(allocator, insns.items, &labels);
             insns.clearRetainingCapacity();
             labels.clearRetainingCapacity();
-            pending_labels.clearRetainingCapacity();
             if (maybe_line == null) break;
             continue;
         }
         if (line.len > 2 and line[0] == '<' and std.mem.endsWith(u8, line, ">:")) {
-            try pending_labels.append(allocator, line[1 .. line.len - 2]);
+            try labels.put(allocator, line[1 .. line.len - 2], insns.items.len);
             continue;
         }
         if (line.len == 0 or !isHexDigit(line[0])) continue;
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-        const addr = std.fmt.parseInt(u64, line[0..colon], 16) catch continue;
-        for (pending_labels.items) |label| try labels.put(allocator, label, addr);
-        pending_labels.clearRetainingCapacity();
+        _ = std.fmt.parseInt(u64, line[0..colon], 16) catch continue;
 
         var instruction = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
         if (std.mem.findScalar(u8, instruction, '#')) |comment| {
@@ -11015,7 +10995,91 @@ fn countLoopStackStores(allocator: Allocator, objdump_stdout: []const u8) CliRun
                 if (std.mem.findScalarPos(u8, operands, open, '>')) |close| target_label = operands[open + 1 .. close];
             }
         }
-        try insns.append(allocator, .{ .addr = addr, .store = store, .target_label = target_label });
+        const ends_flow = std.mem.startsWith(u8, mnemonic, "jmp") or std.mem.startsWith(u8, mnemonic, "ret") or std.mem.eql(u8, mnemonic, "ud2");
+        try insns.append(allocator, .{ .store = store, .falls_through = !ends_flow, .target_label = target_label });
+    }
+    return total;
+}
+
+/// The stores among `insns` (one function) that lie in a strongly connected
+/// component of its control flow with a cycle, found with Tarjan's algorithm.
+fn countStoresOnCycles(allocator: Allocator, insns: anytype, labels: *const std.StringHashMapUnmanaged(usize)) CliRunnerError!usize {
+    const n = insns.len;
+    if (n == 0) return 0;
+    const unvisited = std.math.maxInt(usize);
+    const index = try allocator.alloc(usize, n);
+    defer allocator.free(index);
+    const low = try allocator.alloc(usize, n);
+    defer allocator.free(low);
+    const on_stack = try allocator.alloc(bool, n);
+    defer allocator.free(on_stack);
+    @memset(index, unvisited);
+    @memset(on_stack, false);
+    var stack: std.ArrayListUnmanaged(usize) = .empty;
+    defer stack.deinit(allocator);
+    const Frame = struct { node: usize, next_edge: u2 };
+    var work: std.ArrayListUnmanaged(Frame) = .empty;
+    defer work.deinit(allocator);
+
+    const successor = struct {
+        fn get(items: @TypeOf(insns), label_map: *const std.StringHashMapUnmanaged(usize), node: usize, edge: u2) ?usize {
+            return switch (edge) {
+                0 => if (items[node].falls_through and node + 1 < items.len) node + 1 else null,
+                1 => if (items[node].target_label) |label| label_map.get(label) else null,
+                else => null,
+            };
+        }
+    }.get;
+
+    var next_index: usize = 0;
+    var total: usize = 0;
+    for (0..n) |root| {
+        if (index[root] != unvisited) continue;
+        try work.append(allocator, .{ .node = root, .next_edge = 0 });
+        index[root] = next_index;
+        low[root] = next_index;
+        next_index += 1;
+        try stack.append(allocator, root);
+        on_stack[root] = true;
+        while (work.items.len > 0) {
+            const frame = &work.items[work.items.len - 1];
+            const node = frame.node;
+            if (frame.next_edge < 2) {
+                const edge = frame.next_edge;
+                frame.next_edge += 1;
+                const next = successor(insns, labels, node, edge) orelse continue;
+                if (index[next] == unvisited) {
+                    index[next] = next_index;
+                    low[next] = next_index;
+                    next_index += 1;
+                    try stack.append(allocator, next);
+                    on_stack[next] = true;
+                    try work.append(allocator, .{ .node = next, .next_edge = 0 });
+                } else if (on_stack[next]) {
+                    low[node] = @min(low[node], index[next]);
+                }
+                continue;
+            }
+            _ = work.pop();
+            if (work.items.len > 0) {
+                const parent = work.items[work.items.len - 1].node;
+                low[parent] = @min(low[parent], low[node]);
+            }
+            if (low[node] != index[node]) continue;
+            const component_start = std.mem.findScalarLast(usize, stack.items, node).?;
+            const members = stack.items[component_start..];
+            var cyclic = members.len > 1;
+            if (!cyclic) {
+                for (0..2) |edge| {
+                    if (successor(insns, labels, node, @intCast(edge)) == node) cyclic = true;
+                }
+            }
+            for (members) |member| {
+                on_stack[member] = false;
+                if (cyclic and insns[member].store) total += 1;
+            }
+            stack.shrinkRetainingCapacity(component_start);
+        }
     }
     return total;
 }
