@@ -15224,7 +15224,12 @@ call, is reported at the output root whose walk found it, and one of the
 cycle's variables becomes `.err` after every report has its snapshot. Every
 expression whose type then reaches that variable is erroneous and becomes a
 runtime error (`retireExprsReachingRejectedCycles`), since the `.err` type
-alone is no recovery (Every Rejection Is Explicit Recovery): in
+alone is no recovery (Every Rejection Is Explicit Recovery). The settled
+walk finds those expressions as it goes: it marks each variable on its path
+when that path closes a cycle or reaches a marked variable, and records every
+expression whose type is marked once its seed is walked, so the rejection
+examines only that worklist, and a module without a cycle does no extra work.
+In
 `match [] { [a, .. as rest] => rest.append({ r1: a }) }` the list, the
 `match` and its branch value are retired, and a `match` on that `match`
 sees a scrutinee that only crashes. An enclosing expression whose own type

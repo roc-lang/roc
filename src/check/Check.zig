@@ -9806,6 +9806,15 @@ const SettledWalk = struct {
     /// One entry per edge that closed a cycle through structure, which no
     /// type may have. Empty for a program without an infinite type.
     cycles: std.ArrayListUnmanaged(SettledCycle) = .empty,
+    /// Each variable whose structure reaches a cycle, allocated when the walk
+    /// closes its first cycle, so a program without one never has it. A
+    /// variable on the path is marked when a cycle closes or a marked variable
+    /// is reached beneath it, so every marked variable's ancestors on the path
+    /// are marked too, and a finished variable's mark is final.
+    reaches_cycle: ?std.DynamicBitSetUnmanaged = null,
+    /// Each expression seed whose type reaches a cycle: the expressions
+    /// `rejectSettledInfiniteTypes` may have to retire.
+    cycle_exprs: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
 
     fn init(gpa: Allocator, types: *const types_mod.Store) Allocator.Error!SettledWalk {
         const var_count: usize = @intCast(types.len());
@@ -9824,6 +9833,29 @@ const SettledWalk = struct {
         self.stack.deinit(gpa);
         self.cut_roots.deinit(gpa);
         self.cycles.deinit(gpa);
+        if (self.reaches_cycle) |*reaches_cycle| reaches_cycle.deinit(gpa);
+        self.cycle_exprs.deinit(gpa);
+    }
+
+    fn reachesCycle(self: *const SettledWalk, index: usize) bool {
+        const reaches_cycle = self.reaches_cycle orelse return false;
+        return reaches_cycle.isSet(index);
+    }
+
+    /// Mark every variable on the path as reaching a cycle, deepest first,
+    /// stopping at one already marked, whose ancestors are marked too.
+    fn markPathReachesCycle(self: *SettledWalk, gpa: Allocator) Allocator.Error!void {
+        if (self.reaches_cycle == null) {
+            self.reaches_cycle = try std.DynamicBitSetUnmanaged.initEmpty(gpa, self.visited.bit_length);
+        }
+        const reaches_cycle = &self.reaches_cycle.?;
+        var i = self.path.items.len;
+        while (i > 0) {
+            i -= 1;
+            const index: usize = @backingInt(self.path.items[i]);
+            if (reaches_cycle.isSet(index)) return;
+            reaches_cycle.set(index);
+        }
     }
 
     /// Finish the variables on the path deeper than `depth`.
@@ -9902,6 +9934,9 @@ fn walkSettledRoot(
         if (walk.visited.isSet(index)) {
             if (walk.in_progress.isSet(index)) {
                 try walk.cycles.append(self.gpa, .{ .head = resolved.var_, .origin = origin });
+                try walk.markPathReachesCycle(self.gpa);
+            } else if (walk.reachesCycle(index)) {
+                try walk.markPathReachesCycle(self.gpa);
             }
             continue;
         }
@@ -9985,6 +10020,48 @@ test "settled row reachability uses caller-owned scratch across all seeds" {
     try std.testing.expectEqual(shared_words, checker.closed_walk_seen.words.len);
     try std.testing.expectEqual(@as(usize, 0), walk.stack.items.len);
     try std.testing.expectEqual(@as(usize, 0), walk.cycles.items.len);
+}
+
+test "settled walk marks each root whose structure reaches a cycle, across seeds" {
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("SettledCycleReach", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    var owners: collections.DenseMapUnmanaged(Var, Var) = .empty;
+    defer owners.deinit(std.testing.allocator);
+
+    // `t = (t, t)` is infinite.
+    const element = try store.fresh();
+    const infinite = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ element, element }),
+    } } });
+    try store.union_(element, infinite, store.resolveVar(infinite).desc);
+    const free = try store.fresh();
+    const tuple = struct {
+        fn of(types: *types_mod.Store, a: Var, b: Var) !Var {
+            return types.freshFromContent(.{ .structure = .{ .tuple = .{ .elems = try types.appendVars(&.{ a, b }) } } });
+        }
+    }.of;
+    const first = try tuple(store, infinite, free);
+    const second = try tuple(store, free, infinite);
+    const unrelated = try tuple(store, free, free);
+
+    var walk = try SettledWalk.init(checker.gpa, store);
+    defer walk.deinit(checker.gpa);
+    try std.testing.expect(walk.reaches_cycle == null);
+    for ([_]Var{ first, second, unrelated }) |root| try checker.walkSettledRoot(root, &walk, &owners);
+    const reaches = struct {
+        fn at(w: *const SettledWalk, types: *types_mod.Store, var_: Var) bool {
+            return w.reachesCycle(@backingInt(types.resolveVar(var_).var_));
+        }
+    }.at;
+    try std.testing.expect(reaches(&walk, store, first));
+    try std.testing.expect(reaches(&walk, store, infinite));
+    // `second` reaches the cycle only through variables `first` finished.
+    try std.testing.expect(reaches(&walk, store, second));
+    try std.testing.expect(!reaches(&walk, store, free));
+    try std.testing.expect(!reaches(&walk, store, unrelated));
 }
 
 test "settled walk finds a cycle through structure and none through a method requirement" {
@@ -10222,7 +10299,18 @@ fn validateSettledValueRows(self: *Self, env: *Env, walk: *SettledWalk) std.mem.
 
     // Each seed's walk finishes before the next starts, so a row belongs to
     // the earliest source node whose type reaches it.
-    for (seeds.items) |seed| try self.walkSettledRoot(seed, walk, &semantic_row_roots);
+    const node_tags = self.cir.store.nodes.field(.tag);
+    for (seeds.items) |seed| {
+        try self.walkSettledRoot(seed, walk, &semantic_row_roots);
+        // The seed's walk finished it, so its mark is final. A node's type
+        // variable is the node's own index, so a seed below the node count
+        // whose node is an expression is that expression's type.
+        if (!walk.reachesCycle(@backingInt(self.types.resolveVar(seed).var_))) continue;
+        const slot: usize = @backingInt(seed);
+        if (slot >= CIR.Node.first_idx and slot < node_tags.len and isExprNodeTag(node_tags[slot])) {
+            try walk.cycle_exprs.append(self.gpa, @fromBackingInt(@intCast(slot)));
+        }
+    }
 
     var row_roots: std.ArrayListUnmanaged(Var) = .empty;
     defer row_roots.deinit(self.gpa);
@@ -10810,7 +10898,13 @@ fn nextTagRowPart(self: *Self, cursor: *Var) ?types_mod.Tag.SafeMultiList.Range 
 /// reaches (a lambda passed to a call, say), and is reported at the published
 /// root whose walk found it; one of its types becomes `.err`, after every
 /// report has its snapshot, so no checked type holds the cycle.
-fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_root: ?CIR.Expr.Idx, env: *Env) std.mem.Allocator.Error!void {
+fn rejectSettledInfiniteTypes(
+    self: *Self,
+    cycles: []const SettledCycle,
+    cycle_exprs: []const CIR.Expr.Idx,
+    repl_root: ?CIR.Expr.Idx,
+    env: *Env,
+) std.mem.Allocator.Error!void {
     if (cycles.len == 0) return;
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -10849,7 +10943,7 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     for (rejected.items) |var_| {
         try self.types.setVarContent(var_, .err);
     }
-    try self.retireExprsReachingRejectedCycles(rejected.items);
+    try self.retireExprsReachingRejectedCycles(rejected.items, cycle_exprs);
 }
 
 /// Every expression whose checked type reaches a cycle variable that
@@ -10860,7 +10954,12 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 /// itself such an expression. They become runtime errors in the
 /// erroneous-value sweep, and an enclosing expression whose own type is
 /// error-free evaluates them as its operands.
-fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem.Allocator.Error!void {
+///
+/// The settled walk recorded every expression whose type reaches any cycle
+/// as `cycle_exprs`; only the types of those are walked here, to keep the
+/// ones reaching a cycle this rejection made `.err`, rather than one reported
+/// at a binding root or broken by a rejected row.
+fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var, cycle_exprs: []const CIR.Expr.Idx) std.mem.Allocator.Error!void {
     if (rejected.len == 0) return;
     const Reach = enum(u8) { in_progress, reaches, free };
     var memo = collections.DenseMap(Var, Reach).init(self.gpa);
@@ -10873,9 +10972,9 @@ fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem
     var children: std.ArrayListUnmanaged(Var) = .empty;
     defer children.deinit(self.gpa);
 
-    for (self.cir.store.nodes.field(.tag)[CIR.Node.first_idx..], CIR.Node.first_idx..) |tag, node_slot| {
-        if (!isExprNodeTag(tag)) continue;
-        const expr_var: Var = @fromBackingInt(@intCast(node_slot));
+    for (cycle_exprs) |expr_idx| {
+        if (!exprKindIsRetiredForRejectedCycle(self.cir.store.exprKind(expr_idx))) continue;
+        const expr_var = ModuleEnv.varFrom(expr_idx);
         // A post-order walk: a variable is pushed again beneath its children
         // and decided once they are. Every cycle through structure was just
         // rejected, so a variable reached while in progress closes no cycle
@@ -10903,8 +11002,7 @@ fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem
             memo.getPtr(resolved).?.* = if (reaches) .reaches else .free;
         }
         if (memo.get(self.types.resolveVar(expr_var).var_) == .reaches) {
-            const expr_idx: CIR.Expr.Idx = @fromBackingInt(@intCast(node_slot));
-            if (exprKindIsRetiredForRejectedCycle(self.cir.store.exprKind(expr_idx))) try self.markErroneousValueExpr(expr_idx);
+            try self.markErroneousValueExpr(expr_idx);
         }
     }
 }
@@ -16523,7 +16621,7 @@ fn checkFileInternal(self: *Self, skip_numeric_defaults: bool) std.mem.Allocator
         var settled_walk = try SettledWalk.init(self.gpa, self.types);
         defer settled_walk.deinit(self.gpa);
         try self.validateSettledValueRows(&env, &settled_walk);
-        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, null, &env);
+        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, settled_walk.cycle_exprs.items, null, &env);
     }
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectEscapingLocalTypes();
@@ -22989,7 +23087,7 @@ pub fn checkExprRepl(self: *Self, expr_idx: CIR.Expr.Idx) std.mem.Allocator.Erro
         var settled_walk = try SettledWalk.init(self.gpa, self.types);
         defer settled_walk.deinit(self.gpa);
         try self.validateSettledValueRows(&env, &settled_walk);
-        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, expr_idx, &env);
+        try self.rejectSettledInfiniteTypes(settled_walk.cycles.items, settled_walk.cycle_exprs.items, expr_idx, &env);
     }
     try self.recheckNominalConstructorBackings(&env);
     try self.rejectPolymorphicRecursion();
