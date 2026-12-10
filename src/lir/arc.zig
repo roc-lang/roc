@@ -3524,22 +3524,25 @@ const Inserter = struct {
                 .assign_ref => |assign| {
                     const step = try self.nextArcPlanStep(segment.plan_index, segment.cursor);
                     const any_views = self.dismantles.views.count() != 0;
+                    // A representation alias carries its source's bytes, so
+                    // an alias of it records the shell of that source.
+                    const shell_source = if (assign.op.kind == .local) self.solution.representationSourceOf(assign.op.source) else assign.op.source;
                     if (any_views and assign.op.kind == .field and self.viewForEmission(assign.target) != null and self.isBindingBorrowed(assign.target)) {
                         // A view copies its container's representation,
                         // including slots already given away on this path.
                         step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.target);
                         step.residual_shell_view = .some(assign.target);
-                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(assign.op.source) != null and self.isBindingBorrowed(assign.op.source) and
-                        self.store.getLocal(assign.op.source).layout_idx == self.store.getLocal(assign.target).layout_idx)
+                    } else if (any_views and assign.op.kind == .local and self.viewForEmission(shell_source) != null and self.isBindingBorrowed(shell_source) and
+                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx)
                     {
-                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, assign.op.source);
-                        step.residual_shell_view = .some(assign.op.source);
+                        step.residual_shell_absent_mask = try self.viewShellAbsentMask(&segment.owned, shell_source);
+                        step.residual_shell_view = .some(shell_source);
                     } else if (assign.op.kind == .local and
-                        self.store.getLocal(assign.op.source).layout_idx == self.store.getLocal(assign.target).layout_idx and
-                        self.layouts.getLayout(self.store.getLocal(assign.op.source).layout_idx).tag == .struct_ and
-                        self.localContainsRefcounted(assign.op.source))
+                        self.store.getLocal(shell_source).layout_idx == self.store.getLocal(assign.target).layout_idx and
+                        self.layouts.getLayout(self.store.getLocal(shell_source).layout_idx).tag == .struct_ and
+                        self.localContainsRefcounted(shell_source))
                     {
-                        const source_unit = self.unitOf(assign.op.source);
+                        const source_unit = self.unitOf(shell_source);
                         if (self.dismantleFor(source_unit)) |container| {
                             if (segment.owned.contains(source_unit)) {
                                 step.residual_shell_absent_mask = container.full_mask & ~segment.owned.residualMask(source_unit);
@@ -3555,12 +3558,12 @@ const Inserter = struct {
                             // a representation-only struct even when no
                             // partial-field container domain was needed.
                             step.residual_shell_all_rc_fields_absent = true;
-                        } else if (self.isBindingBorrowed(assign.op.source)) {
+                        } else if (self.isBindingBorrowed(shell_source)) {
                             // A borrowed struct lives only as long as the
                             // ownership place it borrows from. Once that
                             // place's unit has left the path state, the
                             // borrow keeps only its inline representation.
-                            const place_unit = self.unitOf(self.ownershipPlaceLeader(assign.op.source));
+                            const place_unit = self.unitOf(self.ownershipPlaceLeader(shell_source));
                             if (!segment.owned.contains(place_unit) and !self.isBindingBorrowed(place_unit)) {
                                 step.residual_shell_all_rc_fields_absent = true;
                             }
@@ -11817,6 +11820,52 @@ test "RC scalar field read of a borrowed struct view does not keep its consumed 
     // representation only, so the record moves into the call with no retain.
     try testing.expectEqual(@as(usize, 0), f.countRc(record, .incref));
     try testing.expectEqual(@as(usize, 0), f.countRc(record, .decref));
+}
+
+test "RC struct aliases of a released payload field record an empty shell" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const inner_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const payload_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = inner_layout },
+        .{ .index = 1, .layout = .str },
+    });
+    const tag_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        payload_layout,
+    });
+    const tag = try f.local(tag_layout);
+    const view = try f.local(payload_layout);
+    const inner_view = try f.local(inner_layout);
+    const name_view = try f.local(.str);
+    const first_alias = try f.local(inner_layout);
+    const second_alias = try f.local(inner_layout);
+    const scalar = try f.local(.i64);
+    const sunk = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const consume_name = try f.assignCall(result, &.{ name_view, scalar }, ret);
+    const read_scalar = try f.assignRefField(scalar, second_alias, 1, consume_name);
+    const bind_second = try f.assignRefLocal(second_alias, first_alias, read_scalar);
+    const bind_first = try f.assignRefLocal(first_alias, inner_view, bind_second);
+    const consume_tag = try f.assignCall(sunk, &.{tag}, bind_first);
+    const read_name = try f.assignRefField(name_view, view, 1, consume_tag);
+    const read_inner = try f.assignRefField(inner_view, view, 0, read_name);
+    const project = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag, 1, 1),
+        .next = read_inner,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{tag}, project, .i64);
+    try f.run();
+
+    // The aliases, bound after the union moved into the call, hold only the
+    // field's inline representation, so the union moves with no retain.
+    try testing.expectEqual(@as(usize, 0), f.countRc(tag, .incref));
 }
 
 test "RC owned complete payload takes only the enclosing record slot" {

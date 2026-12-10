@@ -28036,17 +28036,17 @@ metadata reads of the copied descriptor require only that saved value. When
 assignment or loop rebinding replaces a list, existing descriptor copies keep
 their saved values.
 
-A field read that yields no refcounted data, out of a product held in its own
-inline storage (a concrete struct, or a dynamic product in independent frame
-storage rather than a view into its container), is the same kind of read: it
-copies bytes of the product's saved representation. It records no allocation
-demand and does not extend the liveness of the product's units, nor of the
-place the product borrows from. A pure alias of a concrete struct whose every
-use is such a read is a representation alias, exactly as a list descriptor
-alias is. So `props = state.props` followed by a call consuming `state` and a later read
-of `props.wide` hands `state` to the call without a retain, and the callee
-updates its lists in place. A read of a refcounted field still needs the unit
-live.
+A field read that yields no refcounted data, out of a concrete struct, is the
+same kind of read: it copies bytes of the struct's saved representation. It
+records no allocation demand and does not extend the liveness of the struct's
+units, nor of the place the struct borrows from. A pure alias of a concrete
+struct whose every use is such a read is a representation alias, exactly as a
+list descriptor alias is, and it carries its source's residual shell. So
+`props = state.props` followed by a call consuming `state` and a later read of
+`props.wide` hands `state` to the call without a retain, and the callee updates
+its lists in place. A read of a refcounted field still needs the unit live. A
+dynamic product's field reads stay ordinary reads, because releasing the
+product reads its descriptor local.
 
 The certifier independently permits metadata reads and descriptor copies from
 bound list representations after their units move or die. It preserves their

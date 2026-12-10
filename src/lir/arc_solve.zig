@@ -356,6 +356,23 @@ pub const Solution = struct {
         return index < self.representation_alias.capacity() and self.representation_alias.isSet(index);
     }
 
+    /// The binding whose representation `local` copies: `local` itself when
+    /// it is no representation alias, otherwise the first local down its
+    /// chain of representation aliases that is not one. A representation
+    /// alias holds the same bytes, including the same residual shell.
+    pub fn representationSourceOf(self: *const Solution, local: LIR.LocalId) LIR.LocalId {
+        var cursor = local;
+        var steps: usize = 0;
+        while (self.isRepresentationAlias(cursor)) {
+            const source = self.alias_source[@backingInt(cursor)].get() orelse
+                solveInvariant("ARC representation alias has no alias source");
+            cursor = @fromBackingInt(@intCast(source));
+            steps += 1;
+            if (steps > self.alias_source.len) solveInvariant("ARC alias-source chain contained a cycle");
+        }
+        return cursor;
+    }
+
     /// True when RC statements touching this local's value must use atomic
     /// count updates: the value may hold an allocation a host thread can
     /// also touch.
@@ -721,24 +738,17 @@ pub fn computeLocalContainsRefcounted(
     return contains;
 }
 
-/// Whether a product local is held in its own inline storage: a concrete
-/// struct, or a dynamic product in independent frame storage rather than a
-/// view into its container. Its bytes stay readable after its units leave.
-pub fn isInlineProduct(store: *const LirStore, layouts: *const layout_mod.Store, local_id: LIR.LocalId) bool {
-    const local = store.getLocal(local_id);
-    return layouts.getLayout(local.layout_idx).tag == .struct_ or
-        (local.product != .none and local.dyn.?.storage != .view);
-}
-
-/// A field read that yields no refcounted data, out of an inline product,
-/// copies bytes of the product's saved representation only. Like a
-/// representation-only low-level operand, it needs neither the product's
-/// units nor those of the place the product borrows from. The certifier
-/// admits the same reads (`isInlineProductRepresentation`).
+/// A field read that yields no refcounted data, out of a concrete struct,
+/// copies bytes of the struct's inline representation only. Like a
+/// representation-only low-level operand, it needs neither the struct's
+/// units nor those of the place the struct borrows from. The certifier
+/// admits the same reads (`isInlineProductRepresentation`). A dynamic
+/// product's field reads stay ordinary reads: releasing the product reads
+/// its descriptor local, so its release may not move above that binding.
 pub fn readsOnlyInlineRepresentation(store: *const LirStore, layouts: *const layout_mod.Store, op: LIR.RefOp, target: LIR.LocalId) bool {
     if (op.kind != .field) return false;
     if (layouts.layoutContainsRefcounted(layouts.getLayout(store.getLocal(target).layout_idx))) return false;
-    return isInlineProduct(store, layouts, op.source);
+    return layouts.getLayout(store.getLocal(op.source).layout_idx).tag == .struct_;
 }
 
 /// Whether each local can lead to a counted allocation: it holds one, or it is
