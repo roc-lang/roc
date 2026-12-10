@@ -332,6 +332,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/specialization_epoch_test.zig"));
     std.testing.refAllDecls(@import("test/range_prove_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13035_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13118_test.zig"));
     std.testing.refAllDecls(@import("test/list_prefetched_test.zig"));
     std.testing.refAllDecls(@import("test/parallel_fusion_test.zig"));
     std.testing.refAllDecls(@import("test/parallel_spec_constr_test.zig"));
@@ -358,6 +359,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/issue_13000_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13007_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13431_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13692_test.zig"));
     std.testing.refAllDecls(@import("test/derived_codec_signature_test.zig"));
     std.testing.refAllDecls(@import("test/import_cycle_checked_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13419_test.zig"));
