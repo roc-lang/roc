@@ -6251,6 +6251,8 @@ const Inserter = struct {
         // A borrowed operand's lifetime event belongs to its anchors: each
         // dies when no member of its group has a later use.
         try self.noteAnchorDeathIfUnused(owned, self.solution.leaderOf(local), next, collected);
+        // Only a borrowed binding has anchors beyond its leader.
+        if (!self.solution.isBorrowed(local)) return;
         for (self.solution.extraAnchorsOf(local)) |anchor| {
             try self.noteAnchorDeathIfUnused(owned, anchor, next, collected);
         }

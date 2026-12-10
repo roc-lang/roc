@@ -1359,7 +1359,9 @@ pub fn solveWithOptions(
     try collectAll(&solver);
     var representation_aliases = try solveRepresentationAliases(&solver, layouts);
     defer representation_aliases.deinit(allocator);
-    try solveParameterModes(&solver);
+    var param_graph = try ParamModeGraph.init(&solver);
+    defer param_graph.deinit(allocator);
+    try solveParameterModes(&solver, &param_graph);
 
     // Phase B: returns become borrowed when every returned value is a borrow
     // anchored on a borrowed parameter of this proc.
@@ -1376,12 +1378,13 @@ pub fn solveWithOptions(
     // Binding solve with the solved signatures: borrowed-return call results
     // become borrow-capable, and returned borrows of borrowed parameters
     // lose their return demand.
-    try updateDirectCallResultDefs(&solver);
-    {
-        const resolved = try resolveBindings(&solver);
-        binding.deinit(allocator);
-        binding = resolved;
-    }
+    const borrow_dependents = try borrowDependents(&solver);
+    defer allocator.free(borrow_dependents.starts);
+    defer allocator.free(borrow_dependents.targets);
+    var changed = std.ArrayList(u32).empty;
+    defer changed.deinit(allocator);
+    try updateDirectCallResultDefs(&solver, &changed);
+    try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
 
     // Merged borrows that a consumer would have to retain are demanded. A
     // demand can flip a parameter to owned, which can leave a borrowed
@@ -1390,20 +1393,21 @@ pub fn solveWithOptions(
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
-        while (try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows)) {
-            try solveParameterModes(&solver);
-            const resolved = try resolveBindings(&solver);
-            binding.deinit(allocator);
-            binding = resolved;
+        while (true) {
+            changed.clearRetainingCapacity();
+            try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, &changed);
+            if (changed.items.len == 0) break;
+            try propagateDemands(&solver, &param_graph, &changed);
+            try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
             if (try withdrawUnlentReturns(&solver, &binding)) {
-                try updateDirectCallResultDefs(&solver);
-                const rebound = try resolveBindings(&solver);
-                binding.deinit(allocator);
-                binding = rebound;
+                changed.clearRetainingCapacity();
+                try updateDirectCallResultDefs(&solver, &changed);
+                try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
             }
         }
     }
-    try demandDeadLenderBorrows(&solver, &binding);
+    try demandDeadLenderBorrows(&solver, &borrow_dependents, &binding);
+    try collectMergeLenders(&solver, &binding);
 
     // Allocation-level cleanup ends at this ownership-transfer boundary.
     // Later failures are handled exclusively by Solution.deinit.
@@ -2531,86 +2535,291 @@ fn resolveBindings(solver: *Solver) SolveError!BindingResult {
     result.leader = try allocator.alloc(u32, local_count);
     for (result.leader, 0..) |*entry, index| entry.* = @intCast(index);
     result.merge_lender = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
-    const borrowed = &result.borrowed;
+    try solveBindingRegion(solver, &result, null);
+    return result;
+}
 
-    // Each qualifying binding's lenders, flat.
-    const source_offsets = try allocator.alloc(u32, local_count + 1);
+/// Each binding's possible borrowers: the bindings whose definitions borrow
+/// through it under some solved return signature. A call result may borrow
+/// from any of its call's arguments, and every other definition is fixed
+/// once the facts are collected.
+fn borrowDependents(solver: *const Solver) SolveError!collections.csr.Csr {
+    const allocator = solver.allocator;
+    const local_count = solver.domain.arc_to_local.len;
+    const starts = try allocator.alloc(u32, local_count + 1);
+    errdefer allocator.free(starts);
+    @memset(starts, 0);
+    const Count = struct {
+        starts: []u32,
+        fn edge(self: @This(), source: u32, _: u32) void {
+            self.starts[source + 1] += 1;
+        }
+    };
+    try visitPossibleBorrows(solver, Count{ .starts = starts });
+    for (1..starts.len) |index| starts[index] += starts[index - 1];
+    const targets = try allocator.alloc(u32, starts[local_count]);
+    errdefer allocator.free(targets);
+    // Fill each source's row from its start, advancing `starts[source]` to
+    // its end, then shift the starts back.
+    const Fill = struct {
+        starts: []u32,
+        targets: []u32,
+        fn edge(self: @This(), source: u32, dependent: u32) void {
+            self.targets[self.starts[source]] = dependent;
+            self.starts[source] += 1;
+        }
+    };
+    try visitPossibleBorrows(solver, Fill{ .starts = starts, .targets = targets });
+    var index = local_count;
+    while (index > 0) : (index -= 1) starts[index] = starts[index - 1];
+    starts[0] = 0;
+    return .{ .starts = starts, .targets = targets };
+}
+
+/// Visits each edge from a source to a binding that may borrow through it
+/// under some solved return signature: the binding's definitions' sources,
+/// and every argument of a call that defines it.
+fn visitPossibleBorrows(solver: *const Solver, visitor: anytype) Allocator.Error!void {
+    var scratch = std.ArrayList(u32).empty;
+    defer scratch.deinit(solver.allocator);
+    for (0..solver.domain.arc_to_local.len) |index| {
+        scratch.clearRetainingCapacity();
+        try appendDefSources(solver, @intCast(index), &scratch);
+        for (scratch.items) |source| visitor.edge(source, @intCast(index));
+    }
+    for (solver.unique_calls.items) |call| {
+        const target = solver.domain.indexOf(call.target) orelse continue;
+        visitCallArgs(solver, call, target, visitor);
+    }
+    for (solver.join_defs.items) |def| {
+        const call = def.call.get() orelse continue;
+        visitCallArgs(solver, solver.unique_calls.items[call], def.param, visitor);
+    }
+}
+
+fn visitCallArgs(solver: *const Solver, call: UniqueCallFact, dependent: u32, visitor: anytype) void {
+    const args = solver.store.getLocalSpan(call.args);
+    for (0..GuardedList.borrowLen(args)) |position| {
+        const arg_index = solver.domain.indexOf(GuardedList.at(args, position)) orelse continue;
+        visitor.edge(arg_index, dependent);
+    }
+}
+
+/// Re-solves the bindings after the definitions or demands of `changed`
+/// changed (or a parameter among them changed mode): exactly those
+/// bindings and every binding that may borrow through them, transitively.
+/// A binding outside that closure reads only lenders outside it, so its
+/// solution stands.
+fn updateBindings(
+    solver: *Solver,
+    dependents: *const collections.csr.Csr,
+    binding: *BindingResult,
+    changed: []const u32,
+) SolveError!void {
+    if (changed.len == 0) return;
+    const allocator = solver.allocator;
+
+    var region: BindingRegion = .{};
+    defer region.deinit(allocator);
+    for (changed) |local| try region.add(allocator, local);
+    var next: usize = 0;
+    while (next < region.members.items.len) : (next += 1) {
+        const local = region.members.items[next];
+        for (dependents.targets[dependents.starts[local]..dependents.starts[local + 1]]) |dependent| {
+            try region.add(allocator, dependent);
+        }
+    }
+    try solveBindingRegion(solver, binding, &region);
+
+    if (builtin.mode == .debug) {
+        var independent = try resolveBindings(solver);
+        defer independent.deinit(allocator);
+        if (!binding.borrowed.eql(independent.borrowed) or
+            !std.mem.eql(u32, binding.leader, independent.leader))
+        {
+            solveInvariant("incremental binding update disagreed with independent solve");
+        }
+        for (0..binding.leader.len) |index| {
+            if (!std.mem.eql(u32, binding.extrasOf(@intCast(index)), independent.extrasOf(@intCast(index)))) {
+                solveInvariant("incremental binding update disagreed with independent solve");
+            }
+        }
+    }
+}
+
+/// The bindings an incremental binding solve re-solves, each at its slot.
+const BindingRegion = struct {
+    members: std.ArrayList(u32) = .empty,
+    slots: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    fn deinit(self: *BindingRegion, allocator: Allocator) void {
+        self.members.deinit(allocator);
+        self.slots.deinit(allocator);
+    }
+
+    fn add(self: *BindingRegion, allocator: Allocator, local: u32) Allocator.Error!void {
+        const entry = try self.slots.getOrPut(allocator, local);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = @intCast(self.members.items.len);
+        try self.members.append(allocator, local);
+    }
+};
+
+/// The anchors of the bindings a binding solve reads: each member's by its
+/// slot, and each lender outside the region's as `BindingResult` holds it.
+const SolveAnchors = struct {
+    region: ?*const BindingRegion,
+    by_slot: []AnchorSets.Ref,
+    outside: std.AutoHashMapUnmanaged(u32, AnchorSets.Ref) = .empty,
+
+    fn slotOf(self: *const SolveAnchors, local: u32) ?u32 {
+        const region = self.region orelse return local;
+        return region.slots.get(local);
+    }
+
+    fn get(self: *const SolveAnchors, local: u32) AnchorSets.Ref {
+        if (self.slotOf(local)) |slot| return self.by_slot[slot];
+        return self.outside.get(local) orelse solveInvariant("ARC binding solve read a lender with no anchors");
+    }
+
+    /// The anchors a binding lends to a borrow of it: a borrowed binding's
+    /// own anchors, or the owned binding itself.
+    fn lendSet(self: *const SolveAnchors, borrowed: *const std.bit_set.DynamicBitSetUnmanaged, lender: u32) AnchorSets.Ref {
+        return if (borrowed.isSet(lender)) self.get(lender) else AnchorSets.Ref.single(lender);
+    }
+};
+
+/// Solves bindings into `result`: every binding when `region` is null,
+/// otherwise the region's members, reading the bindings outside it as
+/// `result` already holds them. The region must hold every binding whose
+/// definitions may borrow through one of its members.
+fn solveBindingRegion(
+    solver: *Solver,
+    result: *BindingResult,
+    region: ?*const BindingRegion,
+) SolveError!void {
+    const allocator = solver.allocator;
+    const borrowed = &result.borrowed;
+    const member_count = if (region) |members| members.members.items.len else solver.domain.arc_to_local.len;
+    if (region) |members| {
+        for (members.members.items) |local| {
+            borrowed.unset(local);
+            result.leader[local] = local;
+            _ = result.extras.remove(local);
+        }
+    }
+
+    // Each qualifying member's lenders, flat by slot.
+    const source_offsets = try allocator.alloc(u32, member_count + 1);
     defer allocator.free(source_offsets);
     var sources = std.ArrayList(u32).empty;
     defer sources.deinit(allocator);
     source_offsets[0] = 0;
-    for (0..local_count) |index| {
-        const local: u32 = @intCast(index);
-        if (paramIsBorrowed(solver, local) or try appendBorrowSources(solver, local, &sources)) borrowed.set(index);
-        source_offsets[index + 1] = @intCast(sources.items.len);
+    for (0..member_count) |slot| {
+        const local = memberAt(region, slot);
+        if (paramIsBorrowed(solver, local) or try appendBorrowSources(solver, local, &sources)) borrowed.set(local);
+        source_offsets[slot + 1] = @intCast(sources.items.len);
     }
 
     // A binding with a lender that is owned and cannot anchor owns its
     // unit. It is itself bound once, so no binding lending from it changes.
-    for (0..local_count) |index| {
-        if (!borrowed.isSet(index) or paramIsBorrowed(solver, @intCast(index))) continue;
-        for (sources.items[source_offsets[index]..source_offsets[index + 1]]) |source| {
+    for (0..member_count) |slot| {
+        const local = memberAt(region, slot);
+        if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
+        for (sources.items[source_offsets[slot]..source_offsets[slot + 1]]) |source| {
             if (borrowed.isSet(source) or anchorCapable(solver, source)) continue;
-            borrowed.unset(index);
+            borrowed.unset(local);
             break;
         }
     }
 
-    const dependents = try collections.csr.transpose(allocator, source_offsets, sources.items);
+    var anchors: SolveAnchors = .{
+        .region = region,
+        .by_slot = try allocator.alloc(AnchorSets.Ref, member_count),
+    };
+    defer allocator.free(anchors.by_slot);
+    defer anchors.outside.deinit(allocator);
+
+    // The members borrowing from each member, by slot.
+    const dependents = dependents: {
+        if (region == null) break :dependents try collections.csr.transpose(allocator, source_offsets, sources.items);
+        const lender_offsets = try allocator.alloc(u32, member_count + 1);
+        defer allocator.free(lender_offsets);
+        var lender_slots = std.ArrayList(u32).empty;
+        defer lender_slots.deinit(allocator);
+        lender_offsets[0] = 0;
+        for (0..member_count) |slot| {
+            for (sources.items[source_offsets[slot]..source_offsets[slot + 1]]) |source| {
+                const lender_slot = anchors.slotOf(source) orelse continue;
+                try lender_slots.append(allocator, lender_slot);
+            }
+            lender_offsets[slot + 1] = @intCast(lender_slots.items.len);
+        }
+        break :dependents try collections.csr.transpose(allocator, lender_offsets, lender_slots.items);
+    };
     defer allocator.free(dependents.starts);
     defer allocator.free(dependents.targets);
 
     var sets: AnchorSets = .{};
     defer sets.deinit(allocator);
-    const anchors = try allocator.alloc(AnchorSets.Ref, local_count);
-    defer allocator.free(anchors);
-    var queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    var queued = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, member_count);
     defer queued.deinit(allocator);
     var work = std.ArrayList(u32).empty;
     defer work.deinit(allocator);
     while (true) {
         sets.reset();
-        @memset(anchors, .empty);
-        var index = local_count;
-        while (index > 0) {
-            index -= 1;
-            if (!borrowed.isSet(index)) continue;
-            if (paramIsBorrowed(solver, @intCast(index))) {
-                anchors[index] = AnchorSets.Ref.single(@intCast(index));
+        @memset(anchors.by_slot, .empty);
+        // Lenders outside the region keep the anchors `result` holds.
+        if (region != null) {
+            anchors.outside.clearRetainingCapacity();
+            for (sources.items) |lender| {
+                if (anchors.slotOf(lender) != null or !borrowed.isSet(lender)) continue;
+                const entry = try anchors.outside.getOrPut(allocator, lender);
+                if (entry.found_existing) continue;
+                entry.value_ptr.* = try heldAnchors(solver, result, &sets, lender);
+            }
+        }
+        var slot = member_count;
+        while (slot > 0) {
+            slot -= 1;
+            const local = memberAt(region, slot);
+            if (!borrowed.isSet(local)) continue;
+            if (paramIsBorrowed(solver, local)) {
+                anchors.by_slot[slot] = AnchorSets.Ref.single(local);
                 continue;
             }
-            queued.set(index);
-            try work.append(allocator, @intCast(index));
+            queued.set(slot);
+            try work.append(allocator, @intCast(slot));
         }
-        while (work.pop()) |local| {
-            queued.unset(local);
-            const lenders = sources.items[source_offsets[local]..source_offsets[local + 1]];
+        while (work.pop()) |current| {
+            queued.unset(current);
+            const lenders = sources.items[source_offsets[current]..source_offsets[current + 1]];
             const updated: AnchorSets.Ref = if (lenders.len == 1)
-                lendSet(borrowed, anchors, lenders[0])
+                anchors.lendSet(borrowed, lenders[0])
             else updated: {
                 sets.scratch.clearRetainingCapacity();
                 for (lenders) |lender| {
                     var single: [1]u32 = undefined;
-                    try sets.scratch.appendSlice(allocator, sets.members(lendSet(borrowed, anchors, lender), &single));
+                    try sets.scratch.appendSlice(allocator, sets.members(anchors.lendSet(borrowed, lender), &single));
                 }
                 break :updated try sets.internScratch(allocator);
             };
-            if (sets.eql(updated, anchors[local])) continue;
-            anchors[local] = updated;
-            for (dependents.targets[dependents.starts[local]..dependents.starts[local + 1]]) |dependent| {
-                if (!borrowed.isSet(dependent) or queued.isSet(dependent)) continue;
+            if (sets.eql(updated, anchors.by_slot[current])) continue;
+            anchors.by_slot[current] = updated;
+            for (dependents.targets[dependents.starts[current]..dependents.starts[current + 1]]) |dependent| {
+                if (!borrowed.isSet(memberAt(region, dependent)) or queued.isSet(dependent)) continue;
                 queued.set(dependent);
                 try work.append(allocator, dependent);
             }
         }
 
         var owned_any = false;
-        var join_params = solver.join_param.iterator(.{});
-        while (join_params.next()) |param| {
-            if (!borrowed.isSet(param)) continue;
+        for (0..member_count) |param_slot| {
+            const param = memberAt(region, param_slot);
+            if (!solver.join_param.isSet(param) or !borrowed.isSet(param)) continue;
             var single: [1]u32 = undefined;
-            for (sets.members(anchors[param], &single)) |anchor| {
-                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, @intCast(param))) continue;
+            for (sets.members(anchors.by_slot[param_slot], &single)) |anchor| {
+                if (paramIsBorrowed(solver, anchor) or anchorBoundOutsideJoin(solver, anchor, param)) continue;
                 borrowed.unset(param);
                 owned_any = true;
                 break;
@@ -2619,54 +2828,87 @@ fn resolveBindings(solver: *Solver) SolveError!BindingResult {
         if (!owned_any) break;
     }
 
-    for (0..local_count) |index| {
-        if (!borrowed.isSet(index) or paramIsBorrowed(solver, @intCast(index))) continue;
+    for (0..member_count) |slot| {
+        const local = memberAt(region, slot);
+        if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
         var single: [1]u32 = undefined;
-        const members = sets.members(anchors[index], &single);
-        if (members.len == 0) continue;
-        var primary = members[0];
-        for (members) |anchor| {
+        const held = sets.members(anchors.by_slot[slot], &single);
+        if (held.len == 0) continue;
+        var primary = held[0];
+        for (held) |anchor| {
             if (!paramIsBorrowed(solver, anchor)) {
                 primary = anchor;
                 break;
             }
         }
-        result.leader[index] = primary;
-        if (members.len == 1) continue;
+        result.leader[local] = primary;
+        if (held.len == 1) continue;
         const start: u32 = @intCast(result.extra_items.items.len);
-        for (members) |anchor| {
+        for (held) |anchor| {
             if (anchor != primary) try result.extra_items.append(allocator, anchor);
         }
-        try result.extras.put(allocator, @intCast(index), .{ .start = start, .len = @intCast(members.len - 1) });
+        try result.extras.put(allocator, local, .{ .start = start, .len = @intCast(held.len - 1) });
     }
-
-    // The lenders a borrowed merge reads through, down to its anchors.
-    for (0..local_count) |index| {
-        if (!borrowed.isSet(index)) continue;
-        const merges = solver.join_param.isSet(index) or solver.defs[index] == .borrow_many;
-        if (!merges) continue;
-        for (sources.items[source_offsets[index]..source_offsets[index + 1]]) |source| {
-            if (result.merge_lender.isSet(source)) continue;
-            result.merge_lender.set(source);
-            try work.append(allocator, source);
-        }
-    }
-    while (work.pop()) |local| {
-        if (!borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
-        for (sources.items[source_offsets[local]..source_offsets[local + 1]]) |source| {
-            if (result.merge_lender.isSet(source)) continue;
-            result.merge_lender.set(source);
-            try work.append(allocator, source);
-        }
-    }
-
-    return result;
 }
 
-/// The anchors a binding lends to a borrow of it: a borrowed binding's own
-/// anchors, or the owned binding itself.
-fn lendSet(borrowed: *const std.bit_set.DynamicBitSetUnmanaged, anchors: []const AnchorSets.Ref, lender: u32) AnchorSets.Ref {
-    return if (borrowed.isSet(lender)) anchors[lender] else AnchorSets.Ref.single(lender);
+/// The binding at `slot`: the region's member there, or the binding with
+/// that index when the solve covers every binding.
+fn memberAt(region: ?*const BindingRegion, slot: usize) u32 {
+    const members = region orelse return @intCast(slot);
+    return members.members.items[slot];
+}
+
+/// The anchors `result` holds for a borrowed binding, interned into `sets`.
+fn heldAnchors(solver: *const Solver, result: *const BindingResult, sets: *AnchorSets, local: u32) Allocator.Error!AnchorSets.Ref {
+    if (paramIsBorrowed(solver, local)) return AnchorSets.Ref.single(local);
+    const leader = result.leader[local];
+    if (leader == local) return .empty;
+    const extras = result.extrasOf(local);
+    if (extras.len == 0) return AnchorSets.Ref.single(leader);
+    sets.scratch.clearRetainingCapacity();
+    try sets.scratch.append(solver.allocator, leader);
+    try sets.scratch.appendSlice(solver.allocator, extras);
+    return sets.internScratch(solver.allocator);
+}
+
+/// Marks every local a borrowed join parameter or several-lender call
+/// result borrows through: its definitions' lenders and their lender chains
+/// down to the anchors.
+fn collectMergeLenders(solver: *const Solver, binding: *BindingResult) Allocator.Error!void {
+    const allocator = solver.allocator;
+    var sources = std.ArrayList(u32).empty;
+    defer sources.deinit(allocator);
+    var work = std.ArrayList(u32).empty;
+    defer work.deinit(allocator);
+    var merges = binding.borrowed.iterator(.{});
+    while (merges.next()) |index| {
+        const local: u32 = @intCast(index);
+        if (paramIsBorrowed(solver, local)) continue;
+        if (!solver.join_param.isSet(local) and solver.defs[local] != .borrow_many) continue;
+        try markMergeLenders(solver, binding, local, &sources, &work);
+    }
+    while (work.pop()) |local| {
+        if (!binding.borrowed.isSet(local) or paramIsBorrowed(solver, local)) continue;
+        try markMergeLenders(solver, binding, local, &sources, &work);
+    }
+}
+
+/// Marks the lenders of the borrowed binding `local` as merge lenders and
+/// queues each newly marked one.
+fn markMergeLenders(
+    solver: *const Solver,
+    result: *BindingResult,
+    local: u32,
+    scratch: *std.ArrayList(u32),
+    work: *std.ArrayList(u32),
+) Allocator.Error!void {
+    scratch.clearRetainingCapacity();
+    _ = try appendBorrowSources(solver, local, scratch);
+    for (scratch.items) |source| {
+        if (result.merge_lender.isSet(source)) continue;
+        result.merge_lender.set(source);
+        try work.append(solver.allocator, source);
+    }
 }
 
 /// Builds the exact lifetime boundary facts for recursive tail calls after
@@ -3234,52 +3476,83 @@ fn joinParamWrite(solver: *const Solver, fact: BindingFact) ?JoinParamWrite {
 /// A work item is one newly demanded local. Ownership-flow adjacency supplies
 /// its source demands; a parameter that flips owned supplies the exact caller
 /// arguments that depend on that signature bit.
-fn solveParameterModes(solver: *Solver) SolveError!void {
+/// The demand edges of the parameter-mode solve, built once from the
+/// collected facts. Each tracked callee parameter position names the caller
+/// arguments it demands when it becomes owned, and each local names the
+/// locals its ownership flows from.
+const ParamModeGraph = struct {
+    offsets: []u32,
+    edges: []u32,
+    flow_offsets: []u32,
+    flow_sources: []u32,
+
     // Compact the collected edge facts into dense offsets. This preserves
     // exact dependency lookup without one allocation-capable list object for
     // every possible proc/parameter pair.
-    const key_count = solver.sigs.len * arc_sig.tracked_param_count;
-    const offsets = try solver.allocator.alloc(u32, key_count + 1);
-    defer solver.allocator.free(offsets);
-    @memset(offsets, 0);
-    for (solver.param_uses.items) |use| offsets[use.key + 1] += 1;
-    for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
+    fn init(solver: *const Solver) SolveError!ParamModeGraph {
+        const allocator = solver.allocator;
+        const key_count = solver.sigs.len * arc_sig.tracked_param_count;
+        const offsets = try allocator.alloc(u32, key_count + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        for (solver.param_uses.items) |use| offsets[use.key + 1] += 1;
+        for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
 
-    const edges = try solver.allocator.alloc(u32, solver.param_uses.items.len);
-    defer solver.allocator.free(edges);
-    const fill = try solver.allocator.dupe(u32, offsets[0..key_count]);
-    defer solver.allocator.free(fill);
-    for (solver.param_uses.items) |use| {
-        edges[fill[use.key]] = use.argument;
-        fill[use.key] += 1;
+        const edges = try allocator.alloc(u32, solver.param_uses.items.len);
+        errdefer allocator.free(edges);
+        const fill = try allocator.dupe(u32, offsets[0..key_count]);
+        defer allocator.free(fill);
+        for (solver.param_uses.items) |use| {
+            edges[fill[use.key]] = use.argument;
+            fill[use.key] += 1;
+        }
+
+        // Ownership-flow edges are separate from value aliases: a slice can
+        // transfer its input's unit while changing the list descriptor.
+        const local_count = solver.demand.len;
+        const flow_offsets = try allocator.alloc(u32, local_count + 1);
+        errdefer allocator.free(flow_offsets);
+        @memset(flow_offsets, 0);
+        for (solver.binding_facts.items) |fact| {
+            const flow = bindingOwnershipFlow(solver, fact) orelse continue;
+            const target = solver.domain.indexOf(flow.target) orelse continue;
+            if (solver.domain.indexOf(flow.source) == null) continue;
+            flow_offsets[target + 1] += 1;
+        }
+        for (1..flow_offsets.len) |index| flow_offsets[index] += flow_offsets[index - 1];
+        const flow_sources = try allocator.alloc(u32, flow_offsets[local_count]);
+        errdefer allocator.free(flow_sources);
+        const flow_fill = try allocator.dupe(u32, flow_offsets[0..local_count]);
+        defer allocator.free(flow_fill);
+        for (solver.binding_facts.items) |fact| {
+            const flow = bindingOwnershipFlow(solver, fact) orelse continue;
+            const target = solver.domain.indexOf(flow.target) orelse continue;
+            const source = solver.domain.indexOf(flow.source) orelse continue;
+            flow_sources[flow_fill[target]] = source;
+            flow_fill[target] += 1;
+        }
+        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
     }
 
-    // Ownership-flow edges are separate from value aliases: a slice can
-    // transfer its input's unit while changing the list descriptor.
+    fn deinit(self: *ParamModeGraph, allocator: Allocator) void {
+        allocator.free(self.offsets);
+        allocator.free(self.edges);
+        allocator.free(self.flow_offsets);
+        allocator.free(self.flow_sources);
+    }
+};
+
+/// Solves the parameter modes from every demand the collected facts imply.
+fn solveParameterModes(solver: *Solver, graph: *const ParamModeGraph) SolveError!void {
     const local_count = solver.demand.len;
-    const flow_offsets = try solver.allocator.alloc(u32, local_count + 1);
-    defer solver.allocator.free(flow_offsets);
-    @memset(flow_offsets, 0);
     var consuming_results = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
     defer consuming_results.deinit(solver.allocator);
     for (solver.binding_facts.items) |fact| {
+        if (fact != .consuming_result) continue;
         const flow = bindingOwnershipFlow(solver, fact) orelse continue;
         const target = solver.domain.indexOf(flow.target) orelse continue;
         if (solver.domain.indexOf(flow.source) == null) continue;
-        flow_offsets[target + 1] += 1;
-        if (fact == .consuming_result) consuming_results.set(target);
-    }
-    for (1..flow_offsets.len) |index| flow_offsets[index] += flow_offsets[index - 1];
-    const flow_sources = try solver.allocator.alloc(u32, flow_offsets[local_count]);
-    defer solver.allocator.free(flow_sources);
-    const flow_fill = try solver.allocator.dupe(u32, flow_offsets[0..local_count]);
-    defer solver.allocator.free(flow_fill);
-    for (solver.binding_facts.items) |fact| {
-        const flow = bindingOwnershipFlow(solver, fact) orelse continue;
-        const target = solver.domain.indexOf(flow.target) orelse continue;
-        const source = solver.domain.indexOf(flow.source) orelse continue;
-        flow_sources[flow_fill[target]] = source;
-        flow_fill[target] += 1;
+        consuming_results.set(target);
     }
 
     // A returned truncation must transfer ownership too: lending its input
@@ -3329,30 +3602,40 @@ fn solveParameterModes(solver: *Solver) SolveError!void {
         }
     }
 
-    var work = std.ArrayList(u32).empty;
-    defer work.deinit(solver.allocator);
+    var demanded = std.ArrayList(u32).empty;
+    defer demanded.deinit(solver.allocator);
     for (0..local_count) |local_index| {
         if (solver.demand[local_index] or multiBoundOwned(solver, @intCast(local_index))) {
             solver.demand[local_index] = true;
-            try work.append(solver.allocator, @intCast(local_index));
+            try demanded.append(solver.allocator, @intCast(local_index));
         }
     }
+    try propagateDemands(solver, graph, &demanded);
+}
+
+/// Flips the parameters the demanded locals require owned and demands what
+/// each flip and each demanded local's ownership flow reach, to a fixpoint.
+/// Every local in `demanded` is already demanded; each local this demands
+/// is appended to it.
+fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *std.ArrayList(u32)) SolveError!void {
     var changed_params = std.ArrayList(u32).empty;
     defer changed_params.deinit(solver.allocator);
-    while (work.pop()) |local| {
+    var next: usize = 0;
+    while (next < demanded.items.len) : (next += 1) {
+        const local = demanded.items[next];
         changed_params.clearRetainingCapacity();
         try flipParamIfRequired(solver, local, &changed_params);
         for (changed_params.items) |key| {
-            for (edges[offsets[key]..offsets[key + 1]]) |arg| {
+            for (graph.edges[graph.offsets[key]..graph.offsets[key + 1]]) |arg| {
                 if (solver.demand[arg]) continue;
                 solver.demand[arg] = true;
-                try work.append(solver.allocator, arg);
+                try demanded.append(solver.allocator, arg);
             }
         }
-        for (flow_sources[flow_offsets[local]..flow_offsets[local + 1]]) |source| {
+        for (graph.flow_sources[graph.flow_offsets[local]..graph.flow_offsets[local + 1]]) |source| {
             if (solver.demand[source]) continue;
             solver.demand[source] = true;
-            try work.append(solver.allocator, source);
+            try demanded.append(solver.allocator, source);
         }
     }
 }
@@ -3412,14 +3695,14 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 ///
 /// A demand can flip a parameter to owned, which can make another proc's
 /// return owned in turn, so the caller settles the demands to a fixpoint.
-/// Returns whether any binding was newly demanded.
+/// Appends each newly demanded binding to `demanded`.
 fn demandConsumedMergedBorrows(
     solver: *Solver,
     binding: *const BindingResult,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
-) SolveError!bool {
+    demanded: *std.ArrayList(u32),
+) SolveError!void {
     const allocator = solver.allocator;
-    var demanded = false;
     var visited = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.demand.len);
     defer visited.deinit(allocator);
     var work = std.ArrayList(u32).empty;
@@ -3428,7 +3711,7 @@ fn demandConsumedMergedBorrows(
     while (merged.next()) |index| {
         if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
         solver.demand[index] = true;
-        demanded = true;
+        try demanded.append(allocator, @intCast(index));
     }
     for (0..solver.store.procSpecCount()) |proc_index| {
         if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
@@ -3446,12 +3729,11 @@ fn demandConsumedMergedBorrows(
         if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
         if (merged_borrows.isSet(source)) {
             solver.demand[source] = true;
-            demanded = true;
+            try demanded.append(allocator, source);
             continue;
         }
         try appendDefSources(solver, source, &work);
     }
-    return demanded;
 }
 
 /// Turns each borrowed return whose returned values no longer all borrow
@@ -3491,16 +3773,18 @@ fn withdrawUnlentReturns(solver: *Solver, binding: *const BindingResult) SolveEr
 /// readers from its lender's place, which can leave another borrow of that
 /// place outliving the rest of it in turn, so the demands are settled to a
 /// fixpoint.
-fn demandDeadLenderBorrows(solver: *Solver, binding: *BindingResult) SolveError!void {
+fn demandDeadLenderBorrows(solver: *Solver, dependents: *const collections.csr.Csr, binding: *BindingResult) SolveError!void {
     if (solver.lender_borrows.items.len == 0) return;
     const allocator = solver.allocator;
+    var demanded = std.ArrayList(u32).empty;
+    defer demanded.deinit(allocator);
     while (true) {
         var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
         defer places.deinit(allocator);
         var order: ?UseOrder = null;
         defer if (order) |*active| active.deinit();
         var order_proc: u32 = 0;
-        var demanded = false;
+        demanded.clearRetainingCapacity();
         for (solver.lender_borrows.items) |slice| {
             const target = solver.domain.indexOf(slice.flow.target) orelse continue;
             if (solver.demand[target] or !binding.borrowed.isSet(target)) continue;
@@ -3520,18 +3804,19 @@ fn demandDeadLenderBorrows(solver: *Solver, binding: *BindingResult) SolveError!
             // lender, which is already owned, so no signature changes and a
             // lender read after the slice is retained for it.
             solver.demand[target] = true;
+            try demanded.append(allocator, target);
             var cursor = solver.domain.indexOf(slice.flow.source).?;
             while (true) {
-                solver.demand[cursor] = true;
+                if (!solver.demand[cursor]) {
+                    solver.demand[cursor] = true;
+                    try demanded.append(allocator, cursor);
+                }
                 if (cursor == lender) break;
                 cursor = solver.alias_source[cursor].get().?;
             }
-            demanded = true;
         }
-        if (!demanded) return;
-        const resolved = try resolveBindings(solver);
-        binding.deinit(allocator);
-        binding.* = resolved;
+        if (demanded.items.len == 0) return;
+        try updateBindings(solver, dependents, binding, demanded.items);
     }
 }
 
@@ -3635,20 +3920,29 @@ fn flipParamIfRequired(solver: *Solver, local_index: u32, work: *std.ArrayList(u
 /// A call whose callee returns a borrow borrows from every refcounted
 /// argument the return's lender mask names, and is immortal when it names
 /// none. Multi-bound targets other than join parameters stay `.multi` under
-/// every return signature.
-fn updateDirectCallResultDefs(solver: *Solver) SolveError!void {
+/// every return signature. Appends each local whose definition changed: a
+/// call's target, or the join parameter a changed join definition writes.
+fn updateDirectCallResultDefs(solver: *Solver, changed: *std.ArrayList(u32)) SolveError!void {
     for (solver.unique_calls.items) |call| {
         const target = solver.domain.indexOf(call.target) orelse continue;
         if (solver.defs[target] == .multi) continue;
-        solver.defs[target] = try callResultDef(solver, call);
+        const updated = try callResultDef(solver, call, solver.defs[target]);
+        if (std.meta.eql(updated, solver.defs[target])) continue;
+        solver.defs[target] = updated;
+        try changed.append(solver.allocator, target);
     }
     for (solver.join_defs.items) |*def| {
         const call = def.call.get() orelse continue;
-        def.kind = try callResultDef(solver, solver.unique_calls.items[call]);
+        const updated = try callResultDef(solver, solver.unique_calls.items[call], def.kind);
+        if (std.meta.eql(updated, def.kind)) continue;
+        def.kind = updated;
+        if (changed.getLastOrNull() != def.param) try changed.append(solver.allocator, def.param);
     }
 }
 
-fn callResultDef(solver: *Solver, call: UniqueCallFact) SolveError!DefKind {
+/// The definition a call's result has under its callee's current return
+/// signature: `current` itself when that is already it.
+fn callResultDef(solver: *Solver, call: UniqueCallFact, current: DefKind) SolveError!DefKind {
     const callee_sig = solver.sigs[@backingInt(call.callee)];
     if (callee_sig.ret_mode != .borrowed) return .fresh;
     const args = solver.store.getLocalSpan(call.args);
@@ -3668,7 +3962,16 @@ fn callResultDef(solver: *Solver, call: UniqueCallFact) SolveError!DefKind {
             solver.many_sources.shrinkRetainingCapacity(start);
             return .{ .borrow_capable = source };
         },
-        else => return .{ .borrow_many = .{ .start = start, .len = len } },
+        else => {
+            if (current == .borrow_many) {
+                const range = current.borrow_many;
+                if (std.mem.eql(u32, solver.many_sources.items[range.start..][0..range.len], solver.many_sources.items[start..])) {
+                    solver.many_sources.shrinkRetainingCapacity(start);
+                    return current;
+                }
+            }
+            return .{ .borrow_many = .{ .start = start, .len = len } };
+        },
     }
 }
 
