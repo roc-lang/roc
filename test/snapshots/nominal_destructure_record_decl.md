@@ -16,9 +16,32 @@ double = |d| {
 Distance.{x} = Distance.{ x : 10 }
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - nominal_destructure_record_decl.md:5:14:5:15
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 5 14) (end 5 15))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "x")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "nominal_destructure_record_decl.md") (start 5 14) (end 5 15) (annotation error) (line-text "\t\tDistance.({x}) = d"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "x")
+			(reflow " was already defined in ")
+			(source-location
+				(file "nominal_destructure_record_decl.md")
+				(line 9)
+				(column 11))
+			(reflow ".")
+			(line-break)
+			(source-region (file "nominal_destructure_record_decl.md") (start 9 11) (end 9 12) (annotation dim) (line-text "Distance.{x} = Distance.{ x : 10 }")))))
+~~~
 # TOKENS
 ~~~zig
 UpperIdent,OpColonEqual,OpenCurly,LowerIdent,OpColon,UpperIdent,CloseCurly,
@@ -100,7 +123,7 @@ Distance.{ x } = Distance.{ x: 10 }
 										(p-assign (ident "x")))))))
 					(e-lookup-local
 						(p-assign (ident "d"))))
-				(e-dispatch-call (method "times") (constraint-fn-var 250)
+				(e-dispatch-call (method "times") (constraint-fn-var 251)
 					(receiver
 						(e-lookup-local
 							(p-assign (ident "x"))))
