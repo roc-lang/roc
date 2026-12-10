@@ -4477,7 +4477,12 @@ An app's runtime-entrypoint inventory is exactly the value definitions selected
 by its header `provides` list. The module-wide exposed-item table is broader: it
 also contains associated methods exported for imported method lookup. Checked
 root construction consumes the explicit header export-definition span and must
-not treat that broader public-API table as an entrypoint list.
+not treat that broader public-API table as an entrypoint list. A provided
+procedure whose scheme has codec requirements that require instantiation has no
+template-root evidence, so it is a root only when a successful platform
+requirement on it supplies the instantiated root edge. Otherwise nothing
+instantiates it (an unused provided `Json.parse` wrapper, or a `main!` whose
+requirement failed checking), and it is not a root.
 
 A platform header's hosted section is the complete list of functions the host
 supplies, and it is what gives each one its linker symbol and its host dispatch
