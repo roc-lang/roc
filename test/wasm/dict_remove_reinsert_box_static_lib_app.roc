@@ -2,8 +2,8 @@ app [main!] { pf: platform "./static-lib-platform/main.roc" }
 
 # A dictionary held only by one box is moved into `edit` and back out. Once
 # inserting key 0 has established capacity, removing it and inserting it again
-# reuses the dictionary's lists, so each round allocates only the new entry's
-# `path`: with a single holder, reinserting never copies the live entry set.
+# reuses the dictionary's lists, so each round allocates nothing beyond `edit`'s
+# boxes: with a single holder, reinserting never copies the live entry set.
 Entry : { path : List(U32), previous : U64, next : U64 }
 
 Handle : Box(Dict(U64, Entry))
