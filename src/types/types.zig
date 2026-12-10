@@ -2170,6 +2170,11 @@ test "a descriptor word keeps every flag its kind holds at once" {
     }
 }
 
+test "a rigid keeps its tag-row requirement at the bit every other non-flex kind does" {
+    const FlagBits = Descriptor.FlagBits;
+    try std.testing.expectEqual(@bitOffsetOf(FlagBits.OtherBits, "requires_tag_row"), @bitOffsetOf(FlagBits.RigidBits, "requires_tag_row"));
+}
+
 test "a write's flags keep only those the new kind holds" {
     var flags: DescriptorFlags = .{};
     inline for (@typeInfo(DescriptorFlags).@"struct".field_names) |field_name| {
