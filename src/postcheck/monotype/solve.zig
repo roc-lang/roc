@@ -649,7 +649,12 @@ pub const InterfaceConstraints = struct {
             .open_nodes = try allocator.dupe(OpenNode, builder.open_nodes.items),
             .kinds = try allocator.dupe(Kind, builder.kinds.items),
         };
-        return try captured.mergeEqualStructure(graph, allocator);
+        return switch (finished_witnesses) {
+            // A request's identity is a replay key, so equal requests must
+            // capture identically.
+            .omit => try captured.mergeEqualStructure(graph, allocator),
+            .record => captured,
+        };
     }
 
     /// Whether an open node may share its id with an equal open node: plain
@@ -667,6 +672,19 @@ pub const InterfaceConstraints = struct {
         };
     }
 
+    /// An open node's variant and component count.
+    fn shallowShape(content: InstNode) u64 {
+        const count: usize = switch (content) {
+            .record => |record| record.fields.len,
+            .tag_union => |row| row.tags.len,
+            .tuple => |items| items.len,
+            .func => |func| func.args.len,
+            .named => |named| named.args.len,
+            .redirect, .leaf, .unresolved, .primitive, .list, .box, .empty_tag_union, .empty_record, .erased, .zst, .hole => 0,
+        };
+        return (@as(u64, @backingInt(std.meta.activeTag(content))) << 32) | count;
+    }
+
     /// The same constraints with structurally equal open classes given one
     /// id, renumbered in the order a capture reaches them. Classes a
     /// relation built separately (each recursive call's own copy of a
@@ -674,15 +692,17 @@ pub const InterfaceConstraints = struct {
     /// interface's identity does not depend on which equal copies a graph
     /// happened to join. Nodes on a cycle keep their own ids.
     fn mergeEqualStructure(self: InterfaceConstraints, graph: *InstGraph, allocator: Allocator) Allocator.Error!InterfaceConstraints {
-        var candidates: usize = 0;
-        for (self.open_nodes) |open| {
-            if (mergeableStructure(open)) candidates += 1;
-        }
-        if (candidates < 2) return self;
-
         var arena_state = std.heap.ArenaAllocator.init(graph.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        // Equal nodes have the same variant and component count, so without
+        // two candidates of one such shape nothing can merge.
+        var shapes: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        const shape_repeats = for (self.open_nodes) |open| {
+            if (!mergeableStructure(open)) continue;
+            if ((try shapes.getOrPut(arena, shallowShape(open.content))).found_existing) break true;
+        } else false;
+        if (!shape_repeats) return self;
         const node_count = self.nodes.len;
 
         // Each node's successors: the nodes its content references, the
