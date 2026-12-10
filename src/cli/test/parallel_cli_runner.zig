@@ -637,6 +637,7 @@ const CustomCase = enum {
     generated_graph_200_5,
     issue_11133_llvm_emit_scaling,
     list_builtin_inlined,
+    issue_13209_try_exit_loop_state_in_registers,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
     default_platform_build_arm64glibc,
@@ -4309,6 +4310,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc check generated module graph handles many symbols per file", .body = .{ .custom = .generated_graph_2_100 } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check generated module graph handles many imported files", .body = .{ .custom = .generated_graph_200_5 } },
     .{ .id = 0, .suite = .subcommands, .name = "list builtins inline in native --opt=speed build", .body = .{ .custom = .list_builtin_inlined } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13209: an Iter.custom loop left with ? keeps its state off the stack as one left with break does", .body = .{ .custom = .issue_13209_try_exit_loop_state_in_registers } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64musl matches direct write assembly", .skip = .{ .always = "TODO: direct-write default-platform codegen" }, .body = .{ .custom = .default_platform_linux_disassembly } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform x64glibc succeeds", .body = .{ .custom = .default_platform_build_x64glibc } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build default platform arm64glibc succeeds", .body = .{ .custom = .default_platform_build_arm64glibc } },
@@ -7466,6 +7468,7 @@ fn runCustomCase(
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
         .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
+        .issue_13209_try_exit_loop_state_in_registers => customIssue13209TryExitLoopState(io, allocator, &env, &timer, timeout_ms),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
         .default_platform_build_arm64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .arm64glibc),
@@ -10882,6 +10885,204 @@ fn customDefaultPlatformLinuxDisassembly(
         );
     }
 
+    return null;
+}
+
+/// Repro for https://github.com/roc-lang/roc/issues/13209: the same
+/// `Iter.custom` loop over a list, left early with `break` in one program and
+/// with `?` in the other. In the `break` program LLVM keeps the iterator's
+/// state in registers, so its loops store nothing to the stack. The `?`
+/// program's loops must not store more to the stack than the `break`
+/// program's: the early-exit edge alone must not keep the iterator's state in
+/// memory on every item.
+fn issue13209App(comptime exit_body: []const u8) []const u8 {
+    return
+    \\source : List(U64) -> Iter(U64)
+    \\source = |items|
+    \\    Iter.custom(
+    \\        0.U64,
+    \\        Ok(items.len()),
+    \\        |i| match items.get(i) {
+    \\            Ok(x) => Ok((x, i + 1))
+    \\            Err(_) => Err(NoMore)
+    \\        },
+    \\    )
+    \\
+    \\check : U64 -> Try(U64, [TooBig])
+    \\check = |x| if x > 0xFFFFFFFF { Err(TooBig) } else { Ok(x) }
+    \\
+    \\total : List(U64) -> Try(U64, [TooBig])
+    \\total = |items| {
+    \\    var $acc = 0.U64
+    \\    for x in source(items) {
+    \\
+    ++ exit_body ++
+        \\    }
+        \\    Ok($acc)
+        \\}
+        \\
+        \\main! = |args| {
+        \\    items = args.map(|a| Str.count_utf8_bytes(a))
+        \\    match total(items) {
+        \\        Ok(t) => echo!(if t > 3 "big" else "small")
+        \\        Err(TooBig) => echo!("too big")
+        \\    }
+        \\    Ok({})
+        \\}
+        \\
+    ;
+}
+
+const issue_13209_break_app = issue13209App(
+    \\        if x > 0xFFFFFFFF {
+    \\            break
+    \\        }
+    \\        $acc = $acc + x
+    \\
+);
+
+const issue_13209_try_app = issue13209App(
+    \\        v = check(x)?
+    \\        $acc = $acc + v
+    \\
+);
+
+/// The number of distinct instructions in the disassembly that store to the
+/// stack frame (`mov`/`vmov` whose destination is `(%rsp)` or `(%rbp)`) and lie
+/// inside a loop, where a loop is the address range from a branch's target up
+/// to a branch that jumps backwards to it within the same function.
+fn countLoopStackStores(allocator: Allocator, objdump_stdout: []const u8) CliRunnerError!usize {
+    const Insn = struct { addr: u64, store: bool, target_label: ?[]const u8 };
+    var insns: std.ArrayListUnmanaged(Insn) = .empty;
+    defer insns.deinit(allocator);
+    var labels: std.StringHashMapUnmanaged(u64) = .empty;
+    defer labels.deinit(allocator);
+    var pending_labels: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer pending_labels.deinit(allocator);
+
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, objdump_stdout, '\n');
+    while (true) {
+        const maybe_line = lines.next();
+        const raw = maybe_line orelse "";
+        const line = std.mem.trim(u8, raw, " \t\r");
+        const is_function_header = line.len > 0 and isHexDigit(line[0]) and std.mem.endsWith(u8, line, ">:") and std.mem.findScalar(u8, line, ' ') != null;
+        if (maybe_line == null or is_function_header) {
+            // Close the previous function: mark every instruction inside a
+            // backward branch's range.
+            var in_loop = try allocator.alloc(bool, insns.items.len);
+            defer allocator.free(in_loop);
+            @memset(in_loop, false);
+            for (insns.items, 0..) |insn, branch_index| {
+                const label = insn.target_label orelse continue;
+                const target = labels.get(label) orelse continue;
+                if (target > insn.addr) continue;
+                for (insns.items[0 .. branch_index + 1], 0..) |candidate, index| {
+                    if (candidate.addr >= target) in_loop[index] = true;
+                }
+            }
+            for (insns.items, in_loop) |insn, inside| {
+                if (inside and insn.store) total += 1;
+            }
+            insns.clearRetainingCapacity();
+            labels.clearRetainingCapacity();
+            pending_labels.clearRetainingCapacity();
+            if (maybe_line == null) break;
+            continue;
+        }
+        if (line.len > 2 and line[0] == '<' and std.mem.endsWith(u8, line, ">:")) {
+            try pending_labels.append(allocator, line[1 .. line.len - 2]);
+            continue;
+        }
+        if (line.len == 0 or !isHexDigit(line[0])) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const addr = std.fmt.parseInt(u64, line[0..colon], 16) catch continue;
+        for (pending_labels.items) |label| try labels.put(allocator, label, addr);
+        pending_labels.clearRetainingCapacity();
+
+        var instruction = std.mem.trim(u8, line[colon + 1 ..], " \t\r");
+        if (std.mem.findScalar(u8, instruction, '#')) |comment| {
+            instruction = std.mem.trim(u8, instruction[0..comment], " \t\r");
+        }
+        var parts = std.mem.tokenizeAny(u8, instruction, " \t");
+        const mnemonic = parts.next() orelse continue;
+        const operands = std.mem.trim(u8, parts.rest(), " \t");
+        const is_mov = std.mem.startsWith(u8, mnemonic, "mov") or std.mem.startsWith(u8, mnemonic, "vmov");
+        const store = is_mov and (std.mem.endsWith(u8, operands, "(%rsp)") or std.mem.endsWith(u8, operands, "(%rbp)"));
+        var target_label: ?[]const u8 = null;
+        if (mnemonic[0] == 'j') {
+            if (std.mem.findScalar(u8, operands, '<')) |open| {
+                if (std.mem.findScalarPos(u8, operands, open, '>')) |close| target_label = operands[open + 1 .. close];
+            }
+        }
+        try insns.append(allocator, .{ .addr = addr, .store = store, .target_label = target_label });
+    }
+    return total;
+}
+
+fn issue13209LoopStackStores(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    name: []const u8,
+    file_name: []const u8,
+    source: []const u8,
+) union(enum) { count: usize, result: TestResult } {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, file_name }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate app path: {}", .{err}) };
+    const output_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, name }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err}) };
+    const out_arg = outputArg(allocator, output_path) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to allocate output arg: {}", .{err}) };
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = source }) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to write app: {}", .{err}) };
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "build", "--opt=speed", "--no-cache", "--target=x64musl", out_arg },
+        .roc_file = app_path,
+        .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+    })) |failure| return .{ .result = failure };
+
+    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return .{ .result = timeoutFailure(allocator, timer, .run, "case timeout exhausted before llvm-objdump started") };
+    const objdump_result = runLlvmObjdump(io, allocator, env, output_path, child_timeout_ms) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "llvm-objdump spawn error: {}", .{err}) };
+    const objdump = objdump_result orelse
+        return .{ .result = .{ .status = .skip, .phase = .run, .duration_ns = timer.read(), .run_ns = timer.read(), .message = "llvm-objdump unavailable on this Linux runner" } };
+    if (checkToolRun(allocator, objdump)) |message| return .{ .result = failureFromRun(allocator, timer, objdump, message) };
+    const count = countLoopStackStores(allocator, objdump.stdout) catch |err|
+        return .{ .result = customInfraFailure(allocator, timer, "failed to read llvm-objdump output: {}", .{err}) };
+    return .{ .count = count };
+}
+
+fn customIssue13209TryExitLoopState(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    if (builtin.os.tag != .linux) {
+        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "x64musl disassembly assertion runs only on Linux CI hosts" };
+    }
+    const with_break = switch (issue13209LoopStackStores(io, allocator, env, timer, timeout_ms, "issue_13209_break", "issue_13209_break.roc", issue_13209_break_app)) {
+        .count => |count| count,
+        .result => |result| return result,
+    };
+    const with_try = switch (issue13209LoopStackStores(io, allocator, env, timer, timeout_ms, "issue_13209_try", "issue_13209_try.roc", issue_13209_try_app)) {
+        .count => |count| count,
+        .result => |result| return result,
+    };
+    if (with_try > with_break) {
+        return customFailure(
+            allocator,
+            timer,
+            "an Iter.custom loop left with `?` stores to the stack in its loops {d} times, the same loop left with `break` {d} times",
+            .{ with_try, with_break },
+        );
+    }
     return null;
 }
 
