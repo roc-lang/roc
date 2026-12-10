@@ -16,6 +16,27 @@ MISSING METHOD - derived_eq_tag_union_generic_component_issue_11575.md:2:13:2:31
 ~~~clojure
 (reports
 	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 2 7) (end 2 8))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "x")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "derived_eq_tag_union_generic_component_issue_11575.md") (start 2 7) (end 2 8) (annotation error) (line-text "eq = |x, y| Some(x) == Some(y)"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "x")
+			(reflow " was already defined in ")
+			(source-location
+				(file "derived_eq_tag_union_generic_component_issue_11575.md")
+				(line 4)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "derived_eq_tag_union_generic_component_issue_11575.md") (start 4 1) (end 4 2) (annotation dim) (line-text "x = eq(|z| z, |z| z)"))))
+	(report
 		(severity runtime_error)
 		(title "Missing Method")
 		(region (start 2 13) (end 2 31))
@@ -129,7 +150,7 @@ NO CHANGE
 				(ty-lookup (name "Bool") (builtin)))))
 	(d-let
 		(p-assign (ident "x"))
-		(e-call (constraint-fn-var 246)
+		(e-call (constraint-fn-var 247)
 			(e-lookup-local
 				(p-assign (ident "eq")))
 			(e-lambda

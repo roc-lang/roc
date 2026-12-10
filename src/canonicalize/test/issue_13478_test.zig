@@ -65,3 +65,66 @@ test "issue 13478: a block member's parameter shadowing an earlier top-level def
     ;
     try std.testing.expectEqual(@as(usize, 1), try countShadowingWarnings(source, "count"));
 }
+
+test "issue 13478: a top-level function's parameter shadowing a later top-level definition is reported" {
+    const source =
+        \\twice = |count| count * 2
+        \\
+        \\count = 5
+        \\
+        \\expect twice(count) == 10
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try countShadowingWarnings(source, "count"));
+}
+
+test "issue 13478: a shadowed later top-level definition is reported at its own name, not at an earlier reference to it" {
+    const source =
+        \\five = |_| count
+        \\
+        \\twice = |count| count * 2
+        \\
+        \\count = 5
+        \\
+        \\expect twice(five({})) == 10
+    ;
+    const allocator = std.testing.allocator;
+    var builtin_ctx = try BuiltinTestContext.init(allocator);
+    defer builtin_ctx.deinit();
+
+    var env = try ModuleEnv.init(allocator, source);
+    defer env.deinit();
+    try env.initCIRFields("Test");
+
+    const ast = try parse.file(allocator, &env.common);
+    defer ast.deinit();
+
+    const roc_ctx = CoreCtx.testing(allocator, allocator);
+    var can = try Can.initModule(roc_ctx, &env, ast, builtin_ctx.canInitContext());
+    defer can.deinit();
+    try can.canonicalizeFile();
+
+    const diagnostics = try env.getDiagnostics();
+    defer allocator.free(diagnostics);
+    const definition_start: u32 = @intCast(std.mem.indexOf(u8, source, "count = 5").?);
+    var found = false;
+    for (diagnostics) |diag| {
+        if (diag != .shadowing_warning) continue;
+        try std.testing.expectEqualStrings("count", env.getIdent(diag.shadowing_warning.ident));
+        try std.testing.expectEqual(definition_start, diag.shadowing_warning.original_region.start.offset);
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "issue 13478: a parameter does not shadow a block-local definition written after it" {
+    const source =
+        \\result = {
+        \\    twice = |count| count * 2
+        \\    count = 5
+        \\    twice(count)
+        \\}
+        \\
+        \\expect result == 10
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try countShadowingWarnings(source, "count"));
+}

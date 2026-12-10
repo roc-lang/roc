@@ -36,3 +36,49 @@ test "issue 13477: custom parser_for checks cleanly when the nominal type is dec
     defer env.deinit();
     try env.assertNoErrors();
 }
+
+test "issue 13477: a custom parser_for reached through a list checks cleanly when declared after its use" {
+    var env = try TestEnv.init("Repro", "Repro :: [].{}\n\n" ++
+        \\parse : Str -> Try(List(Member), [Corrupt])
+        \\parse = |text| Json.parse(text).map_err(|_| Corrupt)
+        \\
+        \\
+    ++ member_decl ++ "\n");
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "issue 13477: a custom parser_for reached through a generated parser checks cleanly when declared after its use" {
+    var env = try TestEnv.init("Repro", "Repro :: [].{}\n\n" ++
+        \\parse : Str -> Try(Wrapper, [Corrupt])
+        \\parse = |text| Json.parse(text).map_err(|_| Corrupt)
+        \\
+        \\Wrapper := { member : Member }.{
+        \\    parser_for : _
+        \\}
+        \\
+        \\
+    ++ member_decl ++ "\n");
+    defer env.deinit();
+    try env.assertNoErrors();
+}
+
+test "issue 13477: a custom encoder_for checks cleanly when the nominal type is declared after its use" {
+    var env = try TestEnv.init("Repro",
+        \\Repro :: [].{}
+        \\
+        \\render : Member -> Str
+        \\render = |member| Json.to_str({ member })
+        \\
+        \\Member := [Text(Str), NotText].{
+        \\    encoder_for = |encoding| |member, state|
+        \\        match member {
+        \\            Text(text) => Str.encoder_for(encoding)(text, state)
+        \\            NotText => Str.encoder_for(encoding)("", state)
+        \\        }
+        \\}
+        \\
+    );
+    defer env.deinit();
+    try env.assertNoErrors();
+}

@@ -673,6 +673,27 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 87 11) (end 87 12) (annotation error) (line-text "\ti= \"H, ${d}\""))))
 	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 88 1) (end 88 2))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "t")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "fuzz_crash_019.md") (start 88 1) (end 88 2) (annotation error) (line-text "t = ["))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "t")
+			(reflow " was already defined in ")
+			(source-location
+				(file "fuzz_crash_019.md")
+				(line 116)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "fuzz_crash_019.md") (start 116 1) (end 116 13) (annotation dim) (line-text "t : V((a,c))"))))
+	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
 		(region (start 92 11) (end 92 15))
