@@ -23240,15 +23240,24 @@ fn customGlueOneTagHeapPayloadAlias(io: std.Io, allocator: Allocator, env: *cons
     // A one-tag union whose payload is a List or Box is represented by that
     // List or Box, so its aliases name the List or Box, never the element.
     return checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/one-tag-heap-payload/main.roc", .{
-        .zig = &.{},
-        .c = &.{},
+        .zig = &.{
+            "pub const Answer = RocListWith(Frame, false);",
+            "pub const AnswerFrames = RocListWith(Frame, false);",
+            "pub const Boxed = *Frame;",
+            "pub const BoxedFramed = *Frame;",
+        },
+        .c = &.{
+            "typedef RocList Answer;",
+            "typedef RocList AnswerFrames;",
+            "typedef Frame* Boxed;",
+            "typedef Frame* BoxedFramed;",
+        },
         .rust = &.{
             "pub type Answer = RocListWith<Frame, false>;",
             "pub type AnswerFrames = RocListWith<Frame, false>;",
             "pub type Boxed = *mut Frame;",
             "pub type BoxedFramed = *mut Frame;",
         },
-        .absent = &.{ "pub type Answer = Frame;", "pub type AnswerFrames = Frame;", "pub type Boxed = Frame;", "pub type BoxedFramed = Frame;" },
     });
 }
 
