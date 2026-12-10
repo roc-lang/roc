@@ -259,6 +259,22 @@ test "registered recovery survives a stack overflow on a worker thread" {
     try testCrashInChildProcess("thread-recovered-stack-overflow", "recovered from stack overflow on worker thread", 0);
 }
 
+/// What the crash helper's exit handler writes if exit-time cleanup runs.
+pub const atexit_ran_message_for_test = "exit handler ran\n";
+
+test "crash handlers end the process without running exit handlers" {
+    // Exit-time cleanup is not async-signal-safe, so a crash report must end
+    // the process with `_exit`, never libc `exit`. Windows ends the process
+    // through its own exception path.
+    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) {
+        return error.SkipZigTest;
+    }
+
+    try testCrashInChildProcess("atexit-stack-overflow", "overflowed its stack memory", 134);
+    try testCrashInChildProcess("atexit-thread-stack-overflow", "overflowed its stack memory", 134);
+    try testCrashInChildProcess("atexit-high-access-violation", "Segmentation fault", 139);
+}
+
 const StackOverflowTestError = std.process.RunError || error{ TestUnexpectedResult, SkipZigTest };
 
 fn testCrashInChildProcess(mode: []const u8, expected: []const u8, expected_code: u8) StackOverflowTestError!void {
@@ -279,6 +295,10 @@ fn testCrashInChildProcess(mode: []const u8, expected: []const u8, expected_code
     defer allocator.free(result.stderr);
 
     try verifyHandlerOutput(result.term, result.stderr, expected, expected_code);
+    if (std.mem.find(u8, result.stderr, atexit_ran_message_for_test) != null) {
+        std.debug.print("Stderr: {s}\n", .{result.stderr});
+        return error.TestUnexpectedResult;
+    }
 }
 
 fn verifyHandlerOutput(term: std.process.Child.Term, stderr_output: []const u8, expected: []const u8, expected_code: u8) StackOverflowTestError!void {

@@ -319,6 +319,34 @@ test "scalar layouts digest stably and distinctly" {
     try testing.expect(!digestsEqual(try digests.get(.str), try digests.get(.u64)));
 }
 
+// Every allocation `Digests.get` makes, including the memo's sparse page for
+// a newly digested layout, must surface as `error.OutOfMemory` when it fails,
+// never as a violated compiler invariant.
+test "layout digests report allocation failure at every allocation" {
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .u64);
+    defer store.deinit();
+
+    var reference = Digests.init(testing.allocator, &store);
+    defer reference.deinit();
+    const expected = try reference.get(.u8);
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var digests = Digests.init(failing.allocator(), &store);
+        defer digests.deinit();
+        if (digests.get(.u8)) |digest| {
+            try testing.expect(digestsEqual(expected, digest));
+            try testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.has_induced_failure);
+        }
+    }
+}
+
 test "layout digests do not depend on commit order" {
     const testing = std.testing;
     const StructField = layout_mod.StructField;
