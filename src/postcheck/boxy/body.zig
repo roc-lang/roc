@@ -120,7 +120,9 @@ pub const Task = union(enum) {
     /// Pop the arguments of a call to `callee` and call it.
     /// `adapt` is set for a callee storing record fields of its signature
     /// in presence slots: the types its scheme takes and the arguments'.
-    finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId },
+    /// `hand_on` marks a call in result position of a promoted local
+    /// procedure, which may receive the body's reuse allocation.
+    finish_call: struct { callee: WorkerId, hidden: []Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result: TypeId, hand_on: bool = false },
     finish_erased_call: struct { fn_ty: TypeId, arg_count: u32, result: TypeId },
     /// `type_only_types` are the types of the operation's type-only
     /// operands (`LowLevel.typeOnlyOperands`), which have no values.
@@ -155,6 +157,13 @@ pub const Task = union(enum) {
     bind_guard_versions: []const GuardVersion,
     /// Rebind a merge's binders to its join's parameters.
     enter_merge: MergeId,
+    /// Set whether the reuse allocation is unconsumed where the branch
+    /// lowered next starts (`Builder.reuse_available`).
+    set_reuse_available: bool,
+    /// Continue after an `if` or `match` join: the reuse allocation is
+    /// unconsumed there only if every branch reaching it left it so
+    /// (`Builder.reuse_at_joins`).
+    reuse_after_join: LIR.JoinPointId,
     /// Pop a loop condition: enter the body or leave the loop.
     loop_test: struct { body: ExprId, head: LIR.JoinPointId, exit: LIR.JoinPointId },
     end_loop,
@@ -329,9 +338,10 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(JoinInfo) == 8);
 }
 
-/// A loop being lowered: its exit join, and whether anything leaves through
-/// it (a failed condition, or a break).
-pub const LoopExit = struct { join: LIR.JoinPointId, reached: bool };
+/// A loop being lowered: its exit join, whether anything leaves through it
+/// (a failed condition, or a break), and whether every break so far left
+/// the reuse allocation unconsumed (`Builder.reuse_available`).
+pub const LoopExit = struct { join: LIR.JoinPointId, reached: bool, breaks_leave_reuse: bool = true };
 
 /// A value a pattern tests, with the value's type.
 pub const PatternItem = struct { pattern: PatternId, value: LocalId, ty: TypeId };
@@ -748,6 +758,12 @@ pub const Builder = struct {
     /// it; `reuse_available` says none has yet.
     reuse_arg: ?LocalId = null,
     reuse_available: bool = false,
+    /// For the join of each `if` and `match` whose value the body reads,
+    /// whether every branch that has jumped to it so far left the reuse
+    /// allocation unconsumed. Each branch starts from the availability its
+    /// construct's branches start with, so a branch that consumes the
+    /// allocation takes it from no other path.
+    reuse_at_joins: collections.DenseMapUnmanaged(LIR.JoinPointId, bool) = .empty,
     /// What the transferred allocation holds, which is what this worker's
     /// own function value holds: a dynamic capture record with its
     /// capacity, which a dynamic packing repacks, or the closed capture
@@ -773,14 +789,14 @@ pub const Builder = struct {
     /// `callee.*` whose result `ret` holds exactly one erased-callable
     /// slot: `callee.*` becomes the callee's variant that receives an
     /// allocation of this body's reuse kind as its last argument, which is
-    /// returned. Only a local procedure only direct calls reach has such
-    /// variants.
+    /// returned. Only a local procedure only direct calls reach, or a
+    /// top-level procedure's template this lowering defines, has such
+    /// variants (`Program.takesReuse`).
     pub fn handOnReuse(self: *Builder, hand_on: bool, callee: *WorkerId, ret: TypeId) Allocator.Error!?LocalId {
         if (!hand_on or !self.reuse_available or self.emitting_entry or self.reuse_kind == .none) return null;
-        const worker = self.program.worker(callee.*).*;
-        if (worker.key != .lambda or !worker.direct) return null;
+        if (!self.program.takesReuse(callee.*)) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
-        callee.* = try self.program.directReuseVariant(callee.*, self.reuse_kind);
+        callee.* = try self.program.reuseVariant(callee.*, self.reuse_kind);
         self.reuse_available = false;
         return self.reuse_arg;
     }
@@ -889,6 +905,7 @@ pub const Builder = struct {
         self.value_destinations.deinit(self.allocator);
         self.tail_exprs.deinit(self.allocator);
         self.result_exprs.deinit(self.allocator);
+        self.reuse_at_joins.deinit(self.allocator);
         self.tail_calls.deinit();
         self.merges.deinit(self.allocator);
         self.loops.deinit(self.allocator);
@@ -1954,14 +1971,26 @@ pub const Builder = struct {
     /// The word of `callee`'s type table at the inputs `inputs`.
     pub fn tableWord(self: *Builder, callee: WorkerId, inputs: []const Word) Allocator.Error!Word {
         if (std.debug.runtime_safety and self.program.inputCount(callee) != inputs.len) invariant("a type table's inputs differ from its worker's");
+        // A reuse variant's body is its original's body, so the two share
+        // one table, which every recipe names by the original
+        // (`Program.reuseOriginal`): a variant's body demands exactly its
+        // original's recipes, and an encoding never names a variant.
+        const owner = self.program.reuseOriginal(callee);
         // This worker's table at its own inputs, in order, is the table it
         // holds, so a call of itself at its own instantiation passes that
         // table along unchanged (design.md "Tail Return Continuations").
-        if (callee == self.worker_id and self.table_local != null and self.isOwnInputs(inputs)) {
+        if (self.isSelf(callee) and self.table_local != null and self.isOwnInputs(inputs)) {
             return .{ .recipe = try self.recipes.intern(.{ .scope_table = 0 }) };
         }
         try self.program.demandBody(callee);
-        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = callee, .inputs = inputs } }) };
+        if (owner != callee) try self.program.demandBody(owner);
+        return .{ .recipe = try self.recipes.intern(.{ .table = .{ .worker = owner, .inputs = inputs } }) };
+    }
+
+    /// Whether `callee` is this worker or shares its table: a reuse variant
+    /// and its original (`Program.reuseOriginal`) are one body.
+    fn isSelf(self: *Builder, callee: WorkerId) bool {
+        return self.program.reuseOriginal(callee) == self.program.reuseOriginal(self.worker_id);
     }
 
     /// Whether `inputs` are this worker's own table inputs, each read from
@@ -2235,6 +2264,11 @@ pub const Builder = struct {
         for (params, worker.params) |*param, param_ty| param.* = try self.localOf(param_ty, .param);
         try args.appendSlice(self.allocator, params);
         if (self.table_local) |table| try args.append(self.allocator, table);
+        // A reuse variant (`Program.reuseVariant`) takes the handed-on
+        // allocation last.
+        const reuse_kind = worker.key.template.reuse;
+        const reuse_param: ?LocalId = if (reuse_kind != .none) try self.beginReuseArg(reuse_kind) else null;
+        if (reuse_param) |param| try args.append(self.allocator, param);
         var ret_layout: layout.Idx = undefined;
         if (try self.closed(worker.ret)) {
             ret_layout = try self.program.layouts.layoutOf(worker.ret);
@@ -2354,6 +2388,7 @@ pub const Builder = struct {
         self.tail_calls.instance_start = params.len;
         defer self.tail_calls.loop_params = &.{};
         try self.finishProc(entry, body_start, args.items, ret_layout);
+        if (reuse_param) |param| self.store.getProcSpecPtr(self.currentWorker().proc).erased_reuse_arg = .of(param);
     }
 
     /// The body of a generic hosted worker: a direct call of the extern at
@@ -3637,11 +3672,20 @@ pub const Builder = struct {
                     try self.emitTerminal(.{ .ret = .{ .value = value } });
                 }
             },
-            .jump => |join| try self.emitJump(join, self.popValue()),
+            .jump => |join| {
+                // A branch with no open hole has ended (a crash, return or
+                // break) and never reaches the join.
+                if (self.hole != null) if (self.reuse_at_joins.getPtr(join)) |left| {
+                    left.* = left.* and self.reuse_available;
+                };
+                try self.emitJump(join, self.popValue());
+            },
             .jump_without_value => |join| try self.emitJump(join, null),
             .restore_merge => |merge| try self.restoreMerge(merge),
             .bind_guard_versions => |versions| for (versions) |version| try self.binders.put(self.allocator, version.binder, version.local),
             .enter_merge => |merge| try self.enterMerge(merge),
+            .set_reuse_available => |available| self.reuse_available = available,
+            .reuse_after_join => |join| self.reuse_available = self.reuse_at_joins.get(join) orelse invariant("an if or match join has no recorded reuse availability"),
             .loop_test => |loop| try self.loopTest(loop.body, loop.head, loop.exit),
             .fill_recursive_slots => |pattern| try self.fillRecursiveSlots(pattern),
             .rejected_for => |plan_id| {
@@ -3687,11 +3731,15 @@ pub const Builder = struct {
                 // A loop nothing leaves never reaches what follows it.
                 const loop = self.loops.pop().?;
                 if (!loop.reached) try self.emitTerminal(.runtime_error);
+                // What follows is reached from the loop's head, whose
+                // availability the body's end bounds, and from its breaks.
+                self.reuse_available = self.reuse_available and loop.breaks_leave_reuse;
             },
             .for_start => |for_| try self.forStart(for_.loop, for_.pattern, for_.body, for_.plan),
             .numeral_arg => |arg| try self.pushValue(try self.numeralArgument(arg.literal, arg.ty)),
             .finish_call => |call| {
                 defer self.allocator.free(call.hidden);
+                self.hand_on_armed = call.hand_on;
                 try self.finishCall(call.callee, call.hidden, call.bound, call.arg_types, call.ret, call.result);
             },
             .finish_low_level => |ll| try self.finishLowLevel(ll.op, ll.arg_count, ll.result, ll.arg_types, ll.type_only_types),
@@ -4321,8 +4369,10 @@ pub const Builder = struct {
                 const after = try self.declareMergeJoin(join, result, merge);
                 for (if_.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().ifBranch(branch).body, result);
                 try self.value_destinations.put(self.allocator, if_.final_else, result);
+                try self.reuse_at_joins.put(self.allocator, join, true);
                 try self.push(.{ .push_value = result });
                 if (merge) |m| try self.push(.{ .enter_merge = m });
+                try self.push(.{ .reuse_after_join = join });
                 try self.push(.{ .resume_at = after });
                 try self.push(.{ .if_test = .{ .expr = expr_id, .index = 0, .join = join, .merge = merge } });
                 try self.push(.{ .expr = first_cond });
@@ -4399,6 +4449,7 @@ pub const Builder = struct {
                 if (self.loops.items.len == 0) invariant("a break outside every loop reached Boxy lowering");
                 const loop = &self.loops.items[self.loops.items.len - 1];
                 loop.reached = true;
+                loop.breaks_leave_reuse = loop.breaks_leave_reuse and self.reuse_available;
                 try self.emitJump(loop.join, null);
                 try self.push(.{ .unreachable_value = try self.exprType(expr_id) });
             },
@@ -7037,10 +7088,10 @@ pub const Builder = struct {
     }
 
     /// Whether the table of worker `callee` at `inputs` is this worker's own
-    /// table: `callee` is this worker, and each input is the same input of
-    /// this worker's table.
+    /// table: `callee` is this worker or the procedure it varies (`isSelf`),
+    /// and each input is the same input of this worker's table.
     fn isOwnTable(self: *Builder, callee: WorkerId, inputs: []const Word) bool {
-        if (callee != self.worker_id or self.table_local == null) return false;
+        if (!self.isSelf(callee) or self.table_local == null) return false;
         if (inputs.len != self.program.inputCount(callee)) return false;
         for (inputs, 0..) |word, index| {
             const named = switch (word) {
@@ -7736,7 +7787,23 @@ pub const Builder = struct {
             .primitive, .empty_record, .record, .tuple, .tag_union, .list, .box, .nominal, .variable => invariant("a called value's type is not a function type"),
         };
         if (arg_types.len != call.args.len) invariant("a call's argument count differs from its callable type");
-        try self.push(.{ .finish_call = .{ .callee = callee.target(), .hidden = instance.hidden, .bound = instance.bound, .arg_types = arg_types, .ret = instance.ret, .result = try self.exprType(expr_id) } });
+        // A call of a top-level procedure in result position, including a
+        // local procedure checking promoted to one, may hand on the reuse
+        // allocation as a call of a local procedure does.
+        const top_level = if (resolved) |id| switch (self.resolvedRef(id).ref) {
+            .top_level_proc, .promoted_top_level_proc => true,
+            .imported_proc, .hosted_proc, .platform_required_proc => false,
+            .local_proc, .local_param, .local_value, .pattern_binder, .local_mutable_version, .platform_required_const, .top_level_const, .imported_const, .selected_hoisted_const, .platform_required_checked_error, .platform_required_declaration => invariant("a direct call's target is no procedure"),
+        } else false;
+        try self.push(.{ .finish_call = .{
+            .callee = callee.target(),
+            .hidden = instance.hidden,
+            .bound = instance.bound,
+            .arg_types = arg_types,
+            .ret = instance.ret,
+            .result = try self.exprType(expr_id),
+            .hand_on = top_level and self.result_exprs.contains(expr_id),
+        } });
         try self.pushExprsReversed(call.args);
     }
 
@@ -9387,6 +9454,8 @@ pub const Builder = struct {
     pub fn finishCall(self: *Builder, callee: WorkerId, hidden_words: []const Word, bound: []const TypeId, arg_types: []const TypeId, ret: TypeId, result_ty: TypeId) Allocator.Error!void {
         const explicit = try self.popValues(@intCast(arg_types.len));
         defer self.allocator.free(explicit);
+        const hand_on = self.hand_on_armed;
+        self.hand_on_armed = false;
         // Checking identifies compiler-provided operations explicitly. Emit
         // that operation at its checked instantiation, using the same path
         // as the wrapper's own body, rather than calling the wrapper.
@@ -9408,12 +9477,18 @@ pub const Builder = struct {
         // its integer list worker for that type, whose inputs are the
         // generic worker's.
         const direct = try self.program.directCallTarget(callee, bound);
+        // A top-level procedure's call in result position hands this body's
+        // unconsumed reuse allocation to the variant receiving it.
+        var target_worker = direct;
+        const reuse = try self.handOnReuse(hand_on, &target_worker, ret);
         // The callee's one hidden argument: its type table at the hidden
         // words.
-        const args = try self.callArgs(explicit, direct, hidden_words);
+        const call_args = try self.callArgs(explicit, target_worker, hidden_words);
+        defer self.allocator.free(call_args);
+        const args = if (reuse) |local| try std.mem.concat(self.allocator, LocalId, &.{ call_args, &.{local} }) else try self.allocator.dupe(LocalId, call_args);
         defer self.allocator.free(args);
         const target = try self.localOf(ret, .frame);
-        const proc = self.program.worker(direct).proc;
+        const proc = self.program.worker(target_worker).proc;
         try self.emitLinear(.{ .assign_call = .{ .target = target, .proc = proc, .args = try self.store.addLocalSpan(args), .next = undefined } });
         try self.pushValue(try self.adaptValue(target, ret, result_ty));
     }
@@ -10623,8 +10698,10 @@ pub const Builder = struct {
         const cond = self.popValue();
         const holes = try self.emitBoolSwitch(cond);
         // The condition runs before either side, so each side starts from the
-        // binder values it leaves, not those the construct started with.
+        // binder values and the reuse availability it leaves, not those the
+        // construct started with.
         if (merge) |m| self.markMergeStart(m);
+        const reuse_start = self.reuse_available;
         // Pushed in reverse execution order: the then-branch runs first, then
         // the else side continues at its own hole.
         if (index + 1 < if_.branches.len) {
@@ -10635,6 +10712,7 @@ pub const Builder = struct {
             try self.push(.{ .expr = if_.final_else });
         }
         if (merge) |m| try self.push(.{ .restore_merge = m });
+        try self.push(.{ .set_reuse_available = reuse_start });
         try self.push(.{ .resume_at = holes.otherwise });
         try self.pushBranchEnd(join);
         try self.push(.{ .expr = self.bodies().ifBranch(if_.branches[index]).body });
@@ -10667,6 +10745,7 @@ pub const Builder = struct {
             .merge = null,
             .remainder = undefined,
             .comptime_failure = try self.comptimeMatchFailure(expr_id, match),
+            .reuse_start = self.reuse_available,
         };
         if (tail) {
             // Each branch returns; nothing reads the construct's own value,
@@ -10680,8 +10759,10 @@ pub const Builder = struct {
             state.merge = try self.beginMerge(merge_binders, .joined);
             const after = try self.declareMergeJoin(state.done, result, state.merge);
             for (match.branches) |branch| try self.value_destinations.put(self.allocator, self.bodies().matchBranch(branch).value, result);
+            try self.reuse_at_joins.put(self.allocator, state.done, true);
             try self.push(.{ .push_value = result });
             if (state.merge) |m| try self.push(.{ .enter_merge = m });
+            try self.push(.{ .reuse_after_join = state.done });
             try self.push(.{ .resume_at = after });
         }
         if (state.merge) |m| try self.reserveGuardVersions(state, match, m);
@@ -10754,6 +10835,7 @@ pub const Builder = struct {
                     // A guarded body starts from the versions its guard leaves.
                     if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
+                    try self.push(.{ .set_reuse_available = state.reuse_start });
                     try self.push(.{ .resume_at = body_hole });
                 },
                 .guard => |guard| {
@@ -10762,6 +10844,10 @@ pub const Builder = struct {
                     try self.push(.{ .match_guard_done = .{ .cond = guard.cond, .next = guard.next, .versions = state.guard_versions.get(guard.guard) orelse &.{} } });
                     try self.push(.{ .expr = guard.guard });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
+                    // A guard that fails continues to other branches, which
+                    // start from the availability the match starts with, so
+                    // a guard never consumes the reuse allocation.
+                    try self.push(.{ .set_reuse_available = false });
                     try self.push(.{ .resume_at = guard_hole });
                 },
                 .literal_guard => |guard| {
@@ -11423,6 +11509,7 @@ pub const Builder = struct {
                 if (self.loops.items.len == 0) invariant("a break outside every loop reached Boxy lowering");
                 const loop = &self.loops.items[self.loops.items.len - 1];
                 loop.reached = true;
+                loop.breaks_leave_reuse = loop.breaks_leave_reuse and self.reuse_available;
                 try self.emitJump(loop.join, null);
             },
             .expr => |expr| {
