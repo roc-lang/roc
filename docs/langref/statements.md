@@ -37,13 +37,23 @@ You can use [pattern matching](pattern-matching) in assignments to do things lik
 (x, y) = (1.1, 2.2)
 ```
 
-The pattern you use here must be [exhaustive](pattern-matching#exhaustiveness). For example, the following would give an exhaustiveness error because it doesn't specify what to do if `list.first()` returned an `Err` instead of `Ok`:
+The pattern you use here must be [exhaustive](pattern-matching#exhaustiveness). For example, the following gives an exhaustiveness error because it doesn't specify what to do if `list.first()` returns an `Err` instead of `Ok`:
 
 ```roc
-Ok(item) = list.first()
+first_item : List(U64) -> U64
+first_item = |list| {
+    Ok(item) = list.first() # ERROR! list might be empty.
+    item
+}
 ```
 
 If you can't write an exhaustive pattern-match, you can use [`match`](pattern-matching#match) instead of an assignment.
+
+The exception is a value that's [computed at compile time](compile-time#patterns-on-compile-time-values). The compiler already knows that value, so the pattern only has to match it:
+
+```roc
+Ok(first_prime) = List.first([2, 3, 5, 7]) # Allowed, because the list isn't empty.
+```
 
 ### [Assignment Order](#assignment-order) {#assignment-order}
 
