@@ -2045,6 +2045,21 @@ pub const Instantiator = struct {
         return &self.store.static_dispatch_constraints.items()[frame.fresh_start + frame.cons_idx];
     }
 
+    /// Whether `var_` resolves to a type constructor rather than a leaf.
+    ///
+    /// A copied requirement is a new obligation of the copied receiver, and
+    /// dispatch resolves each obligation at its own callable. So a structural
+    /// callable root is always copied, even when nothing below it is
+    /// generalized (`d.config : {} -> Str`); its children follow ordinary
+    /// sharing. A leaf callable that is not generalized is a variable of an
+    /// enclosing scope, which every copy must keep naming.
+    fn isStructuralVar(self: *const Self, var_: Var) bool {
+        return switch (self.store.resolveVarWord(var_).word.kind) {
+            .alias, .record, .tuple, .nominal_type, .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .tag_union, .empty_tag_union => true,
+            .flex, .rigid, .field_presence, .err => false,
+        };
+    }
+
     fn stepFlexLike(self: *Self, frame: *FlexLikeFrame) std.mem.Allocator.Error!bool {
         const machine = self.scratch();
         while (true) {
@@ -2074,7 +2089,7 @@ pub const Instantiator = struct {
                         base.invariant("an instantiation reached a deferred requirement callable before its use linked it", .{});
                     }
                     self.current_reach = .nested;
-                    if (!try self.requestVar(constraint.fn_var, false)) return false;
+                    if (!try self.requestVar(constraint.fn_var, self.isStructuralVar(constraint.fn_var))) return false;
                 },
                 .await_fn => {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
