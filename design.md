@@ -31085,6 +31085,16 @@ update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
 
+`List.keep_if` compacts a unique list with the same two moves: an item the
+predicate rejects is moved out and released at once, and each kept item moves
+down into the lowest emptied slot. That leaves the slots past the kept ones
+holding only moved-from bytes, so `list_set_len_unsafe` cuts the length
+without releasing anything, keeping the capacity. `List.keep_oks` and
+`List.keep_errs` do the same through `List.map`'s retyping protocol when the
+input and kept items' layouts are interchangeable. `List.keep_if_try` swaps
+kept items down instead: it can stop at an `Err`, and a swap leaves every slot
+holding a live item, so the list is released like any other on that path.
+
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
 rather than once per item, so a proof would remove one count read per map.
