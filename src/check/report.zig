@@ -4245,8 +4245,12 @@ pub const ReportBuilder = struct {
         }, self, &report, &report.headline);
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
-        try self.appendEffectCause(&report, data.cause, .error_highlight);
-        try report.document.addLineBreaks(2);
+        if (data.cause.region.eq(data.region)) {
+            try report.document.addLineBreak();
+        } else {
+            try self.appendEffectCause(&report, data.cause, .error_highlight);
+            try report.document.addLineBreaks(2);
+        }
         try report.document.addReflowingText("A default is filled in by the compiler wherever construction omits the field, so it would run at unpredictable times. Compute the value in an effectful function first, then pass it explicitly.");
 
         return report;
@@ -5728,7 +5732,8 @@ pub const ReportBuilder = struct {
         return self.buildEffectCauseReport("Effectful Expect", headline, data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
     }
 
-    /// A report on `region` that also shows its effect's cause, then `advice`.
+    /// A report on `region` that also shows its effect's cause, unless the
+    /// cause is all of `region`, then `advice`.
     fn buildEffectCauseReport(
         self: *Self,
         title: []const u8,
@@ -5741,7 +5746,7 @@ pub const ReportBuilder = struct {
         errdefer report.deinit();
 
         try self.addSourceHighlightRegion(&report, region);
-        try self.appendEffectCause(&report, cause, .error_highlight);
+        if (!cause.region.eq(region)) try self.appendEffectCause(&report, cause, .error_highlight);
 
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{D.bytes(advice)}, self, &report);

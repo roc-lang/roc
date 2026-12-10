@@ -95,11 +95,11 @@ DEFAULT CONSTRAINS A TYPE PARAMETER - record_default_expressions.md:25:33:25:34
 			(reflow " ")
 			(annotated code "a")
 			(reflow " ")
-			(reflow "field performs effects, but a field default must be pure."))
+			(reflow "field calls an effectful function, but a field default must be pure."))
 		(document
 			(source-region (file "record_default_expressions.md") (start 20 26) (end 20 34) (annotation error) (line-text "BadEffect := { a : U8 ?? eff!({}) }"))
 			(line-break)
-			(reflow "A default is filled in by the compiler wherever construction omits the field, so running effects here would happen at unpredictable times. Compute the value with an effectful function first, then pass it explicitly.")))
+			(reflow "A default is filled in by the compiler wherever construction omits the field, so it would run at unpredictable times. Compute the value in an effectful function first, then pass it explicitly.")))
 	(report
 		(severity runtime_error)
 		(title "Default Constrains A Type Parameter")

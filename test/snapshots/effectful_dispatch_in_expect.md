@@ -25,9 +25,14 @@ EFFECTFUL EXPECT - effectful_dispatch_in_expect.md:6:1:9:2
 		(title "Effectful Expect")
 		(region (start 6 1) (end 9 2))
 		(headline
-			(reflow "This expect performs an effect while evaluating its condition."))
+			(reflow "This expect calls an effectful function while evaluating its condition."))
 		(document
 			(source-region (file "effectful_dispatch_in_expect.md") (start 6 1) (end 9 2) (annotation error) (line-text "expect {\n\ttask = Task.Task\n\ttask.run!()\n}"))
+			(line-break)
+			(line-break)
+			(reflow "It calls an effectful function here:")
+			(line-break)
+			(source-region (file "effectful_dispatch_in_expect.md") (start 8 2) (end 8 13) (annotation error) (line-text "\ttask.run!()"))
 			(line-break)
 			(line-break)
 			(reflow "Keep expect conditions pure, and test effectful behavior from a function body instead."))))

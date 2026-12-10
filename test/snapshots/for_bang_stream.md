@@ -44,7 +44,7 @@ top_level = {
 }
 ~~~
 # EXPECTED
-TYPE MISMATCH - for_bang_stream.md:14:12:14:15
+EFFECTFUL FUNCTION ANNOTATED AS PURE - for_bang_stream.md:14:12:14:15
 MISSING METHOD - for_bang_stream.md:25:14:25:15
 EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 # PROBLEMS
@@ -52,14 +52,32 @@ EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 (reports
 	(report
 		(severity runtime_error)
-		(title "Type Mismatch")
+		(title "Effectful Function Annotated As Pure")
 		(region (start 14 12) (end 14 15))
 		(headline
-			(reflow "This expression is used in an unexpected way."))
+			(reflow "This function is annotated as pure, but its body runs a `for!` loop."))
 		(document
 			(source-region (file "for_bang_stream.md") (start 14 12) (end 14 15) (annotation error) (line-text "pure_sum = |s| {"))
 			(line-break)
-			(reflow "It has the type:")
+			(line-break)
+			(reflow "The annotation uses")
+			(reflow " ")
+			(annotated code "->")
+			(reflow ", which means pure:")
+			(line-break)
+			(source-region (file "for_bang_stream.md") (start 13 12) (end 13 30) (annotation error) (line-text "pure_sum : Stream(U64) -> U64"))
+			(line-break)
+			(line-break)
+			(reflow "It runs a")
+			(reflow " ")
+			(annotated code "for!")
+			(reflow " ")
+			(reflow "loop here:")
+			(line-break)
+			(source-region (file "for_bang_stream.md") (start 16 5) (end 16 16) (annotation error) (line-text "    for! n in s {"))
+			(line-break)
+			(line-break)
+			(reflow "Its type is:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
@@ -77,9 +95,19 @@ EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 			(annotation-end)
 			(line-break)
 			(line-break)
-			(annotated emphasis "Hint:")
+			(reflow "If it's meant to be effectful, use")
 			(reflow " ")
-			(reflow "This function is effectful, but a pure function is expected.")))
+			(annotated code "=>")
+			(reflow " ")
+			(reflow "instead of")
+			(reflow " ")
+			(annotated code "->")
+			(reflow " ")
+			(reflow "before its return type in its annotation, and add")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "to the end of its name.")))
 	(report
 		(severity runtime_error)
 		(title "Missing Method")
@@ -129,12 +157,21 @@ EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 		(title "Effectful Top Level Value")
 		(region (start 31 13) (end 37 2))
 		(headline
-			(reflow "This top-level definition performs an effect while initializing."))
+			(reflow "This top-level definition runs a `for!` loop while initializing."))
 		(document
 			(source-region (file "for_bang_stream.md") (start 31 13) (end 37 2) (annotation error) (line-text "top_level = {\n    var $total = 0\n    for! n in [1.U64, 2].iter() {\n        $total = $total + n\n    }\n    $total\n}"))
 			(line-break)
 			(line-break)
-			(reflow "Move the effect into a function body so it runs when the function is called."))))
+			(reflow "It runs a")
+			(reflow " ")
+			(annotated code "for!")
+			(reflow " ")
+			(reflow "loop here:")
+			(line-break)
+			(source-region (file "for_bang_stream.md") (start 33 5) (end 33 32) (annotation error) (line-text "    for! n in [1.U64, 2].iter() {"))
+			(line-break)
+			(line-break)
+			(reflow "Move the loop into a function body so it runs when the function is called."))))
 ~~~
 # TOKENS
 ~~~zig
