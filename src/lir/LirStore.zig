@@ -9,7 +9,6 @@ const layout = @import("layout");
 const lir_defs = @import("LIR.zig");
 const TailCallBuilder = @import("tail_call_builder.zig");
 const CheckedArithmetic = @import("checked_arithmetic.zig");
-const ConstantOperands = @import("constant_operands.zig");
 
 const Allocator = std.mem.Allocator;
 pub const GuardedList = collections.GuardedList;
@@ -2339,14 +2338,15 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
         .assign_literal => |assign| switch (assign.value) {
             .static_data, .bytes_literal => self.shapes.static_literal = true,
             .str_literal => self.shapes.str_literal = true,
-            .i64_literal, .i128_literal, .f64_literal, .f32_literal, .dec_literal, .proc_ref => {},
+            .i128_literal, .dec_literal => self.shapes.wide_literal = true,
+            .i64_literal, .f64_literal, .f32_literal, .proc_ref => {},
         },
         .assign_low_level => |assign| {
             if (assign.op == .box_box) self.shapes.box_box = true;
             if (CheckedArithmetic.isFamily(assign.op)) self.shapes.checked_arithmetic = true;
             if (assign.op == .num_div_by_checked or assign.op == .num_div_trunc_by_checked or assign.op == .num_rem_by_checked or assign.op == .num_mod_by_checked) self.shapes.checked_division = true;
             if (assign.op == .simd_concat_shift_bytes) self.shapes.simd_concat_shift = true;
-            if (ConstantOperands.isCandidateOp(assign.op)) self.shapes.literal_operand_arithmetic = true;
+            if (isLiteralOperandCandidate(assign.op)) self.shapes.literal_operand_arithmetic = true;
             if (assign.op == .num_is_eq or assign.op == .num_is_lt or assign.op == .num_is_lte or assign.op == .num_is_gt or assign.op == .num_is_gte) {
                 const args = self.getLocalSpan(assign.args);
                 if (GuardedList.borrowLen(args) != 0) {
@@ -3447,4 +3447,23 @@ test "dynamic product metadata survives statement row compaction" {
     // Repeated compaction preserves sharing and the already-renumbered id.
     try store.compactCFStmts(&reachable);
     try std.testing.expectEqual(moved, store.getLocal(value).product);
+}
+
+/// Whether `op` is a 128-bit division, remainder or modulo, or a Dec
+/// multiplication, which the constant-operand pass (`constant_operands.zig`)
+/// rewrites when an operand is a literal.
+pub fn isLiteralOperandCandidate(op: lir_defs.LowLevel) bool {
+    return switch (op) {
+        .num_div_by,
+        .num_div_by_checked,
+        .num_div_trunc_by,
+        .num_div_trunc_by_checked,
+        .num_rem_by,
+        .num_rem_by_checked,
+        .num_mod_by,
+        .num_mod_by_checked,
+        .dec_mul,
+        => true,
+        else => false,
+    };
 }

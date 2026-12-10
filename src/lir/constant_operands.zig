@@ -47,31 +47,16 @@ const LowLevel = LIR.LowLevel;
 /// Allocation failure raised while rewriting.
 pub const ResourceError = Allocator.Error;
 
-/// Whether `op` is one this pass may rewrite, before looking at its
-/// operands. `LirStore.noteStmtShapes` records procedures holding one.
-pub fn isCandidateOp(op: LowLevel) bool {
-    return switch (op) {
-        .num_div_by,
-        .num_div_by_checked,
-        .num_div_trunc_by,
-        .num_div_trunc_by_checked,
-        .num_rem_by,
-        .num_rem_by_checked,
-        .num_mod_by,
-        .num_mod_by_checked,
-        .dec_mul,
-        => true,
-        else => false,
-    };
-}
-
 /// Rewrite every admitted procedure in the store.
 pub fn run(store: *LirStore) ResourceError!void {
     var pass = Pass.init(store);
     defer pass.deinit();
     for (0..store.procSpecCount()) |proc_index| {
         const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
-        const admitted = store.getProcSpecImmediate(proc_id).shapes.literal_operand_arithmetic;
+        // A rewrite needs a candidate operation and a 128-bit or Dec literal
+        // defined in the same procedure.
+        const shapes = store.getProcSpecImmediate(proc_id).shapes;
+        const admitted = shapes.literal_operand_arithmetic and shapes.wide_literal;
         if (!admitted and builtin.mode != .debug) continue;
         const rewrote = try pass.rewriteProc(proc_id);
         if (rewrote and !admitted) base.invariant("{s}", .{"constant-operand pass rewrote a procedure whose shapes excluded it"});
@@ -86,14 +71,11 @@ const Pass = struct {
     /// The value each literal-defined local holds: a 128-bit integer's value
     /// or a Dec's attos.
     literals: collections.DenseMap(LocalId, i128),
-    /// `target = source` copies, resolved into `literals` once every
-    /// definition is counted.
-    copies: std.ArrayList(Copy),
+    /// The source of each `target = source` copy.
+    copy_sources: collections.DenseMap(LocalId, LocalId),
     candidates: std.ArrayList(CFStmtId),
     /// Locals added to the procedure, in creation order.
     fresh: std.ArrayList(LocalId),
-
-    const Copy = struct { target: LocalId, source: LocalId };
 
     fn init(store: *LirStore) Pass {
         return .{
@@ -101,7 +83,7 @@ const Pass = struct {
             .allocator = store.allocator,
             .definitions = collections.DenseMap(LocalId, u32).init(store.allocator),
             .literals = collections.DenseMap(LocalId, i128).init(store.allocator),
-            .copies = .empty,
+            .copy_sources = collections.DenseMap(LocalId, LocalId).init(store.allocator),
             .candidates = .empty,
             .fresh = .empty,
         };
@@ -110,7 +92,7 @@ const Pass = struct {
     fn deinit(self: *Pass) void {
         self.definitions.deinit();
         self.literals.deinit();
-        self.copies.deinit(self.allocator);
+        self.copy_sources.deinit();
         self.candidates.deinit(self.allocator);
         self.fresh.deinit(self.allocator);
     }
@@ -125,18 +107,30 @@ const Pass = struct {
     }
 
     /// The literal `local` holds at every read: its one definition assigns
-    /// a literal, directly or through copies. A literal assigned by one of
-    /// several definitions is not.
+    /// a literal, directly or through copies of the same layout, each the
+    /// one definition of its target. A literal assigned by one of several
+    /// definitions is not.
     fn literalOf(self: *const Pass, local: LocalId) ?i128 {
-        if (!self.definedOnce(local)) return null;
-        return self.literals.get(local);
+        const layout_idx = self.store.getLocal(local).layout_idx;
+        var current = local;
+        // A chain longer than the number of copies revisits a local, so it
+        // is a cycle of copies, which holds no literal.
+        var remaining = self.copy_sources.count();
+        while (true) {
+            if (!self.definedOnce(current)) return null;
+            if (self.literals.get(current)) |value| return value;
+            const source = self.copy_sources.get(current) orelse return null;
+            if (remaining == 0 or self.store.getLocal(source).layout_idx != layout_idx) return null;
+            remaining -= 1;
+            current = source;
+        }
     }
 
     fn rewriteProc(self: *Pass, proc_id: LIR.LirProcSpecId) ResourceError!bool {
         const body = body_clone.rewritableProcBody(self.store, proc_id) orelse return false;
         self.definitions.clearRetainingCapacity();
         self.literals.clearRetainingCapacity();
-        self.copies.clearRetainingCapacity();
+        self.copy_sources.clearRetainingCapacity();
         self.candidates.clearRetainingCapacity();
         self.fresh.clearRetainingCapacity();
 
@@ -153,30 +147,15 @@ const Pass = struct {
                     try self.literals.put(assign.target, value);
                 },
                 .assign_ref => |assign| if (assign.op.kind == .local) {
-                    try self.copies.append(self.allocator, .{ .target = assign.target, .source = assign.op.source });
+                    try self.copy_sources.put(assign.target, assign.op.source);
                 },
-                .assign_low_level => |assign| if (isCandidateOp(assign.op)) {
+                .assign_low_level => |assign| if (LirStore.isLiteralOperandCandidate(assign.op)) {
                     try self.candidates.append(self.allocator, stmt_id);
                 },
                 else => {},
             }
         }
         if (self.candidates.items.len == 0) return false;
-
-        // A copy defined once of a literal-holding local holds that literal.
-        // Each round resolves at least one more link of every chain, and a
-        // round that resolves nothing ends the search.
-        var resolved_any = true;
-        while (resolved_any) {
-            resolved_any = false;
-            for (self.copies.items) |copy| {
-                if (self.literals.contains(copy.target) or !self.definedOnce(copy.target)) continue;
-                const value = self.literalOf(copy.source) orelse continue;
-                if (self.store.getLocal(copy.target).layout_idx != self.store.getLocal(copy.source).layout_idx) continue;
-                try self.literals.put(copy.target, value);
-                resolved_any = true;
-            }
-        }
 
         var rewrote = false;
         for (self.candidates.items) |stmt_id| {
@@ -255,7 +234,7 @@ const Pass = struct {
                 else
                     try lowering.signedDivisionByConstant(kind, lhs, rhs, divisor);
             },
-            else => unreachable, // only isCandidateOp operations are collected
+            else => unreachable, // only isLiteralOperandCandidate operations are collected
         };
         try lowering.commit(stmt_id, assign.target, result, assign.next);
         return true;
@@ -497,9 +476,9 @@ const Lowering = struct {
             .literal, .copy, .crash_if => false,
         } else false;
         if (retargeted) {
-            const fresh = &self.pass.fresh;
-            std.debug.assert(fresh.items[fresh.items.len - 1] == result);
-            fresh.items.len -= 1;
+            const fresh_locals = &self.pass.fresh;
+            std.debug.assert(fresh_locals.items[fresh_locals.items.len - 1] == result);
+            fresh_locals.items.len -= 1;
         } else {
             try self.steps.append(allocator, .{ .copy = .{ .target = target, .source = result } });
         }

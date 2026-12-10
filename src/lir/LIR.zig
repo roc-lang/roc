@@ -2001,9 +2001,12 @@ pub const ProcShapes = packed struct(u32) {
     /// A function value packing, which may be built in its frame.
     erased_pack: bool = false,
     /// A 128-bit division, remainder or modulo, or a Dec multiplication,
-    /// whose operand may be a literal (`ConstantOperands.isCandidateOp`).
+    /// whose operand may be a literal (`LirStore.isLiteralOperandCandidate`).
     literal_operand_arithmetic: bool = false,
-    reserved: u13 = 0,
+    /// A 128-bit integer or Dec literal, which such an operation may take as
+    /// an operand.
+    wide_literal: bool = false,
+    reserved: u12 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
