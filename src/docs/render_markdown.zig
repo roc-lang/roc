@@ -293,26 +293,35 @@ pub const DocCommentRefs = struct {
     ctx: *const anyopaque,
     /// Called for a `[` that did not parse as a `[label](url)` link. Returns
     /// the index just past the reference it rendered, or null to leave the
-    /// bracket as literal text.
-    render: *const fn (ctx: *const anyopaque, w: Writer, text: []const u8, start: usize) RenderError!?usize,
+    /// bracket as literal text. `linked` is false inside a heading, which is
+    /// itself a link to its own anchor and so cannot contain another link:
+    /// the reference then renders as its label alone.
+    render: *const fn (ctx: *const anyopaque, w: Writer, text: []const u8, start: usize, linked: bool) RenderError!?usize,
 };
 
 const RenderCtx = struct {
     w: Writer,
     gpa: Allocator,
     articles: []const Article,
-    /// Assigns each heading its anchor id. Null for doc comments, whose
-    /// headings get no ids.
-    slugger: ?*Slugger,
+    /// Assigns each heading its anchor id. Shared by everything rendered onto
+    /// one page, so ids stay unique across the page.
+    slugger: *Slugger,
+    /// Prepended (with a `-` separator) to every auto-generated heading id.
+    /// A doc comment's headings are scoped to the entry it documents, so the
+    /// same heading text under two entries gets two stable ids.
+    heading_id_prefix: []const u8 = "",
+    /// True while rendering a heading's text, which is wrapped in a link to
+    /// the heading's own anchor. HTML forbids nested links, so links inside
+    /// the heading render as their label alone.
+    in_heading_link: bool = false,
     /// Written before every block-level element, so the generated HTML nests
     /// under whatever chrome the caller has already opened.
     block_indent: []const u8 = "            ",
     /// Non-null when rendering a Roc doc comment rather than a langref
     /// article. Besides supplying the shorthand-reference hook, it selects the
     /// doc-comment behavior for the two constructs the flavors disagree on:
-    /// link URLs pass through unrewritten, and headings get no `id` (a module
-    /// page's anchors belong to the doc entries, and the same heading text
-    /// recurs across entries).
+    /// link URLs pass through unrewritten, and a level-1 heading is not taken
+    /// as the page title.
     doc_comment: ?DocCommentRefs = null,
     /// Relative path from the current page to the `langref/` directory, used to
     /// build links to other articles. Empty for the README landing page (served
@@ -406,6 +415,8 @@ pub fn renderDocComment(
     doc: []const u8,
     block_indent: []const u8,
     refs: DocCommentRefs,
+    slugger: *Slugger,
+    heading_id_prefix: []const u8,
 ) RenderError!void {
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(gpa);
@@ -415,7 +426,8 @@ pub fn renderDocComment(
         .w = w,
         .gpa = gpa,
         .articles = &.{},
-        .slugger = null,
+        .slugger = slugger,
+        .heading_id_prefix = heading_id_prefix,
         .block_indent = block_indent,
         .doc_comment = refs,
     };
@@ -535,33 +547,35 @@ fn renderHeading(rctx: *RenderCtx, level: u8, text: []const u8, explicit_id: ?[]
     const w = rctx.w;
     const tag: [2]u8 = .{ 'h', '0' + level };
 
+    // An explicit `{#id}` attribute wins; otherwise derive a GitHub-style slug
+    // from the heading text. Either way the id is recorded with the slugger so
+    // later auto-generated slugs don't collide with it.
+    var owned_slug: ?[]u8 = null;
+    defer if (owned_slug) |slug| rctx.gpa.free(slug);
+    const id: []const u8 = if (explicit_id) |eid| blk: {
+        try rctx.slugger.reserve(eid);
+        break :blk eid;
+    } else blk: {
+        const plain = try plainText(rctx.gpa, text);
+        defer rctx.gpa.free(plain);
+        const slug = try rctx.slugger.makePrefixedSlug(rctx.heading_id_prefix, plain);
+        owned_slug = slug;
+        break :blk slug;
+    };
+
+    // Every heading links to its own anchor, so readers can copy a deep link
+    // to any section.
     try rctx.indent("<");
     try w.writeAll(&tag);
-    if (rctx.doc_comment == null) {
-        // An explicit `{#id}` attribute wins; otherwise derive a GitHub-style
-        // slug from the heading text. Either way the id is recorded with the
-        // slugger so later auto-generated slugs don't collide with it.
-        const slugger = rctx.slugger.?;
-        var owned_slug: ?[]u8 = null;
-        defer if (owned_slug) |s| rctx.gpa.free(s);
-        const id: []const u8 = if (explicit_id) |eid| blk: {
-            try slugger.reserve(eid);
-            break :blk eid;
-        } else blk: {
-            const plain = try plainText(rctx.gpa, text);
-            defer rctx.gpa.free(plain);
-            const slug = try slugger.makeSlug(plain);
-            owned_slug = slug;
-            break :blk slug;
-        };
-
-        try w.writeAll(" id=\"");
-        try reporting.writeEscapedHtml(w, id);
-        try w.writeAll("\"");
-    }
-    try w.writeAll(">");
+    try w.writeAll(" id=\"");
+    try reporting.writeEscapedHtml(w, id);
+    try w.writeAll("\"><a href=\"#");
+    try reporting.writeEscapedHtml(w, id);
+    try w.writeAll("\" class=\"heading-link\">");
+    rctx.in_heading_link = true;
+    defer rctx.in_heading_link = false;
     try renderInline(rctx, text);
-    try w.writeAll("</");
+    try w.writeAll("</a></");
     try w.writeAll(&tag);
     try w.writeAll(">\n");
 }
@@ -758,11 +772,15 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
             '[' => {
                 if (parseLink(text, i)) |link| {
                     try reporting.writeEscapedHtml(w, text[plain_start..i]);
-                    try w.writeAll("<a href=\"");
-                    try writeLinkHref(rctx, link.url);
-                    try w.writeAll("\">");
-                    try renderInline(rctx, link.label);
-                    try w.writeAll("</a>");
+                    if (rctx.in_heading_link) {
+                        try renderInline(rctx, link.label);
+                    } else {
+                        try w.writeAll("<a href=\"");
+                        try writeLinkHref(rctx, link.url);
+                        try w.writeAll("\">");
+                        try renderInline(rctx, link.label);
+                        try w.writeAll("</a>");
+                    }
                     i = link.end;
                     plain_start = i;
                 } else if (rctx.doc_comment) |refs| {
@@ -771,7 +789,7 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                     // `[` itself for the next flush when the hook declines.
                     try reporting.writeEscapedHtml(w, text[plain_start..i]);
                     plain_start = i;
-                    if (try refs.render(refs.ctx, w, text, i)) |end| {
+                    if (try refs.render(refs.ctx, w, text, i, !rctx.in_heading_link)) |end| {
                         i = end;
                         plain_start = i;
                     } else {
@@ -1155,15 +1173,15 @@ fn listItemInfo(line: []const u8) ?ListItem {
 
 /// Generates GitHub-style heading anchor slugs, appending `-1`, `-2`, … to
 /// disambiguate repeated slugs within a single document.
-const Slugger = struct {
+pub const Slugger = struct {
     gpa: Allocator,
     occurrences: std.StringHashMapUnmanaged(u32) = .empty,
 
-    fn init(gpa: Allocator) Slugger {
+    pub fn init(gpa: Allocator) Slugger {
         return .{ .gpa = gpa };
     }
 
-    fn deinit(self: *Slugger) void {
+    pub fn deinit(self: *Slugger) void {
         var it = self.occurrences.keyIterator();
         while (it.next()) |key| {
             self.gpa.free(key.*);
@@ -1173,7 +1191,17 @@ const Slugger = struct {
 
     /// Returns an owned slug for `plain`. Caller frees.
     fn makeSlug(self: *Slugger, plain: []const u8) Allocator.Error![]u8 {
-        const base = try slugify(self.gpa, plain);
+        return self.makePrefixedSlug("", plain);
+    }
+
+    /// Returns an owned slug for `plain`, preceded by `prefix` and a `-` when
+    /// `prefix` is non-empty. The prefix is used verbatim. Caller frees.
+    fn makePrefixedSlug(self: *Slugger, prefix: []const u8, plain: []const u8) Allocator.Error![]u8 {
+        const slug = try slugify(self.gpa, plain);
+        const base = if (prefix.len == 0) slug else blk: {
+            defer self.gpa.free(slug);
+            break :blk try std.fmt.allocPrint(self.gpa, "{s}-{s}", .{ prefix, slug });
+        };
         defer self.gpa.free(base);
 
         var result = try self.gpa.dupe(u8, base);
@@ -1203,9 +1231,10 @@ const Slugger = struct {
         return result;
     }
 
-    /// Records an author-provided explicit id as seen, so a later
+    /// Records an id as taken (an author-provided explicit id, or an id the
+    /// page assigns to something other than a heading), so a later
     /// auto-generated slug that would match it gets disambiguated instead.
-    fn reserve(self: *Slugger, id: []const u8) Allocator.Error!void {
+    pub fn reserve(self: *Slugger, id: []const u8) Allocator.Error!void {
         const gop = try self.occurrences.getOrPut(self.gpa, id);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.gpa.dupe(u8, id);
@@ -1367,7 +1396,7 @@ test "renderArticleBody produces titled, anchored output" {
         .is_index = false,
     };
     try expectBody(gpa, &article, "<h1 class=\"module-name langref-title\">Title</h1>");
-    try expectBody(gpa, &article, "<h2 id=\"a-section\">A Section</h2>");
+    try expectBody(gpa, &article, "<h2 id=\"a-section\"><a href=\"#a-section\" class=\"heading-link\">A Section</a></h2>");
     try expectBody(gpa, &article, "<em>world</em>");
     try expectBody(gpa, &article, "<li>one</li>");
     // The first H1 is rendered as the page title, not duplicated in the body.
@@ -1484,26 +1513,32 @@ test "renderArticleBody renders a pipe table" {
 /// Stands in for `render_html.zig`'s shorthand-ref hook: renders `[Label]` as
 /// a bare link so the doc-comment tests can check that block constructs reach
 /// the hook, without pulling in a whole `RenderContext`.
-fn testShorthandRef(_: *const anyopaque, w: Writer, text: []const u8, start: usize) RenderError!?usize {
+fn testShorthandRef(_: *const anyopaque, w: Writer, text: []const u8, start: usize, linked: bool) RenderError!?usize {
     const close = std.mem.findScalarPos(u8, text, start, ']') orelse return null;
     const label = text[start + 1 .. close];
     if (label.len == 0 or std.mem.findScalar(u8, label, ' ') != null) return null;
-    try w.writeAll("<a href=\"#");
+    if (linked) {
+        try w.writeAll("<a href=\"#");
+        try reporting.writeEscapedHtml(w, label);
+        try w.writeAll("\">");
+    }
+    try w.writeAll("<code>");
     try reporting.writeEscapedHtml(w, label);
-    try w.writeAll("\"><code>");
-    try reporting.writeEscapedHtml(w, label);
-    try w.writeAll("</code></a>");
+    try w.writeAll("</code>");
+    if (linked) try w.writeAll("</a>");
     return close + 1;
 }
 
 fn renderDocCommentForTest(gpa: Allocator, doc: []const u8) Allocator.Error![]u8 {
     var aw = std.Io.Writer.Allocating.init(gpa);
     errdefer aw.deinit();
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
     renderDocComment(&aw.writer, gpa, doc, "", .{
         .ctx = undefined, // testShorthandRef needs no context
 
         .render = testShorthandRef,
-    }) catch |err| switch (err) {
+    }, &slugger, "List.map") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => unreachable, // Allocating writer only fails on OOM
     };
@@ -1529,17 +1564,28 @@ test "renderDocComment converts ATX headings" {
         \\It allocates once.
     ;
     try expectDocComment(gpa, doc, "<p>Run the given function on each item.</p>");
-    try expectDocComment(gpa, doc, "<h2>Performance Details</h2>");
+    // A doc comment's heading ids are scoped to the entry it documents, since
+    // the same heading text recurs across a module's entries.
+    try expectDocComment(gpa, doc, "<h2 id=\"List.map-performance-details\"><a href=\"#List.map-performance-details\" class=\"heading-link\">Performance Details</a></h2>");
     try expectDocComment(gpa, doc, "<p>It allocates once.</p>");
 
-    // Doc-comment headings carry no id: a module page's anchors belong to its
-    // doc entries, and the same heading text recurs across them.
-    const html = try renderDocCommentForTest(gpa, doc);
-    defer gpa.free(html);
-    try testing.expect(std.mem.find(u8, html, "id=") == null);
-
     // A level-1 heading is not swallowed as a title the way an article's is.
-    try expectDocComment(gpa, "# Top\n\nbody\n", "<h1>Top</h1>");
+    try expectDocComment(gpa, "# Top\n\nbody\n", "<h1 id=\"List.map-top\"><a href=\"#List.map-top\" class=\"heading-link\">Top</a></h1>");
+}
+
+test "links inside a heading render as their label, since the heading is itself a link" {
+    const gpa = testing.allocator;
+    const md =
+        "# T\n\n## See [records](records.md) Here\n";
+    const article = Article{
+        .slug = "t",
+        .title = "T",
+        .source_path = "",
+        .markdown = md,
+        .is_index = false,
+    };
+    try expectBody(gpa, &article, "<h2 id=\"see-records-here\"><a href=\"#see-records-here\" class=\"heading-link\">See records Here</a></h2>");
+
 }
 
 test "renderDocComment converts the rest of the Markdown block set" {
@@ -1562,7 +1608,9 @@ test "renderDocComment passes link URLs through and hands brackets to the hook" 
 
     // Shorthand refs reach the hook from inside every block construct, not
     // just paragraphs.
-    try expectDocComment(gpa, "## See [List.keep_if]\n", "<h2>See <a href=\"#List.keep_if\"><code>List.keep_if</code></a></h2>");
+    // Inside a heading, which links to its own anchor, the hook renders the
+    // label without a link of its own.
+    try expectDocComment(gpa, "## See [List.keep_if]\n", "class=\"heading-link\">See <code>List.keep_if</code></a></h2>");
     try expectDocComment(gpa, "- see [Str.reserve]\n", "<li>see <a href=\"#Str.reserve\"><code>Str.reserve</code></a></li>");
 
     // A bracket the hook declines stays literal text.
@@ -1581,4 +1629,57 @@ test "bidi controls render as visible text in documentation" {
     const start = output.written().len;
     try reporting.writeEscapedHtml(&output.writer, "שלום مرحبا");
     try std.testing.expectEqualStrings("שלום مرحبا", output.written()[start..]);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13743
+// Every h2–h6 section heading in a langref article must link to its own
+// anchor, not only the ones the Markdown source wraps in `[…](#id)` by hand.
+test "renderArticleBody links every section heading to its own anchor" {
+    const gpa = testing.allocator;
+    const md =
+        "# Numbers\n\n" ++
+        "## Number Literals\n\nbody\n\n" ++
+        "### Type Suffixes\n\nbody\n\n" ++
+        "#### Top-level `expect`\n\nbody\n\n" ++
+        "##### Performance\n\nbody\n\n" ++
+        "###### Deep Heading\n\nbody\n";
+    const article = Article{
+        .slug = "numbers",
+        .title = "Numbers",
+        .source_path = "",
+        .markdown = md,
+        .is_index = false,
+    };
+
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try renderArticleBody(&aw.writer, gpa, &[_]Article{}, &article, "");
+    const html = aw.written();
+
+    var headings_seen: usize = 0;
+    var level: u8 = '2';
+    while (level <= '6') : (level += 1) {
+        const open = [_]u8{ '<', 'h', level };
+        const close = [_]u8{ '<', '/', 'h', level, '>' };
+        const start = std.mem.find(u8, html, &open) orelse {
+            std.debug.print("no <h{c}> in:\n{s}\n", .{ level, html });
+            return error.TestUnexpectedResult;
+        };
+        const end = start + (std.mem.find(u8, html[start..], &close) orelse return error.TestUnexpectedResult);
+        const heading = html[start..end];
+
+        const id_attr = "id=\"";
+        const id_start = (std.mem.find(u8, heading, id_attr) orelse return error.TestUnexpectedResult) + id_attr.len;
+        const id_len = std.mem.findScalar(u8, heading[id_start..], '"') orelse return error.TestUnexpectedResult;
+        const id = heading[id_start..][0..id_len];
+
+        const href = try std.fmt.allocPrint(gpa, "href=\"#{s}\"", .{id});
+        defer gpa.free(href);
+        if (std.mem.find(u8, heading, href) == null) {
+            std.debug.print("heading is not a link to its own anchor (#{s}):\n{s}</h{c}>\n", .{ id, heading, level });
+            return error.TestUnexpectedResult;
+        }
+        headings_seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 5), headings_seen);
 }

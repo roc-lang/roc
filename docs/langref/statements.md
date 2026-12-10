@@ -3,7 +3,7 @@
 Statements are run as soon as they are encountered at runtime.
 They do not [evaluate](expressions#evaluation) to a [value](expressions#values).
 
-## [`=` (assignment)](#assignment) {#assignment}
+## `=` (assignment) {#assignment}
 
 An _assignment statement_ gives a name to a [value](expressions#values) inside the current scope.
 
@@ -13,7 +13,7 @@ answer = 42
 
 The name an assignment gives must be a valid Roc [lowercase name](naming#lowercase-names).
 
-### [Type Annotations](#type-annotations) {#type-annotations}
+### Type Annotations {#type-annotations}
 
 You can put a [type annotation](types#type-annotations) on the line before an assignment,
 using the same name followed by `:` and a type:
@@ -29,7 +29,7 @@ compile-time error if the value doesn't have that type, which is useful both as
 documentation and for getting errors reported where you meant something to be a certain type,
 rather than wherever the mismatch happens to show up later.
 
-### [Pattern matching in assignments](#assignment-patterns) {#assignment-patterns}
+### Pattern matching in assignments {#assignment-patterns}
 
 You can use [pattern matching](pattern-matching) in assignments to do things like destructuring:
 
@@ -45,7 +45,7 @@ Ok(item) = list.first()
 
 If you can't write an exhaustive pattern-match, you can use [`match`](pattern-matching#match) instead of an assignment.
 
-### [Assignment Order](#assignment-order) {#assignment-order}
+### Assignment Order {#assignment-order}
 
 Assignments inside expressions can only reference names that were assigned earlier in scope.
 For example, this would be an error:
@@ -67,7 +67,7 @@ x = y + 1
 y = 5
 ```
 
-### [Assignment Cycles](#assignment-cycles) {#assignment-cycles}
+### Assignment Cycles {#assignment-cycles}
 
 Top-level assignments can only mutually reference each other if they are all assigning to functions.
 This gives an error at compile time:
@@ -86,7 +86,7 @@ x = |arg| if arg >= 1 { y(arg + 1) } else { 0 }
 y = |arg| if arg <= 9 { x(arg + 1) } else { 0 }
 ```
 
-### [Reassignment with `var`](#reassignment) {#reassignment}
+### Reassignment with `var` {#reassignment}
 
 Reassigning to an existing name is only allowed when the name was declared with
 [`var`](naming#var-keyword). This is allowed:
@@ -143,7 +143,7 @@ for name in names {
 }
 ```
 
-## [`import`](#import) {#import}
+## `import` {#import}
 
 The `import` statement imports a [type](types) into scope from a [type module](modules#type-modules).
 
@@ -154,7 +154,7 @@ import json.Parser
 
 See [`import` statements](modules#import-statements) for details on how imports work.
 
-### [`import` with `exposing`](#import-exposing) {#import-exposing}
+### `import` with `exposing` {#import-exposing}
 
 Adding `exposing` and a list of names to an `import` brings those associated items of the
 imported type into scope directly, so they can be used without the type's name in front:
@@ -167,7 +167,7 @@ red_str = to_str(Red) # instead of Color.to_str(Red)
 
 The type itself is still imported as usual, so `Color.to_str` also continues to work.
 
-### [Renaming Imports with `as`](#renaming-imports) {#renaming-imports}
+### Renaming Imports with `as` {#renaming-imports}
 
 Adding `as` and an [uppercase name](naming#uppercase-names) to an `import` makes the imported type
 available under that name instead of its original name:
@@ -181,7 +181,7 @@ parser : JsonParser
 This is useful when two imported types would otherwise have the same name, or when a name is
 long and used often.
 
-### [Importing non-Roc files](#importing-non-roc-files) {#importing-non-roc-files}
+### Importing non-Roc files {#importing-non-roc-files}
 
 An `import` can also bring the contents of an arbitrary file into scope, by giving the file's path
 as a string, then `as`, then a name and a type:
@@ -202,7 +202,7 @@ The type must be either `Str` or `List(U8)`:
 
 It's a compile-time error if the file can't be found.
 
-## [`dbg`](#dbg) {#dbg}
+## `dbg` {#dbg}
 
 The `dbg` statement prints the value of an expression, for debugging purposes:
 
@@ -226,7 +226,7 @@ program runs. `dbg` statements that run at runtime print their output each time 
 `dbg` is intended for temporary debugging, so building an optimized program (which is what `roc build`
 does by default) gives a warning for each `dbg` statement it contains.
 
-## [`expect`](#expect) {#expect}
+## `expect` {#expect}
 
 The `expect` statement states that a [`Bool`](../Bool) expression should evaluate to `True`.
 It can be used for tests, and for checking assumptions at runtime.
@@ -297,7 +297,7 @@ Inline `expect`s are for catching bugs during development, so they are omitted f
 builds (such as the default for `roc build`). As such, programs should never depend on
 an `expect` running.
 
-### [Control flow and variables inside `expect`](#expect-control-flow) {#expect-control-flow}
+### Control flow and variables inside `expect` {#expect-control-flow}
 
 Since programs should never depend on an `expect` running, an `expect` cannot change where
 the program goes next. These give a compile error when used directly inside an `expect`:
@@ -345,7 +345,7 @@ withdraw = |balance, amount| {
 }
 ```
 
-## [`return`](#return) {#return}
+## `return` {#return}
 
 The `return` statement immediately exits a function, returning the given value.
 
@@ -373,15 +373,15 @@ my_func = |arg| {
 }
 ```
 
-## [`break`](#break) {#break}
+## `break` {#break}
 
 The `break` statement immediately exits the innermost `for` or `while` loop. See [loops](loops#break-statement) for details.
 
-## [`continue`](#continue) {#continue}
+## `continue` {#continue}
 
 ⚠️ `continue` is planned for after 0.1.0 and has not been implemented yet. It is intended to skip to the next iteration of a `for` or `while` loop.
 
-## [`crash`](#crash) {#crash}
+## `crash` {#crash}
 
 A `crash` statement crashes the running application. All code following the `crash`
 becomes unreachable and will not be executed. Code written after a `crash` in the same
@@ -398,7 +398,7 @@ if some_condition {
 What happens after a `crash` is determined by the platform. Some may gracefully recover
 and have some way of continuing the process, but others may terminate the process immediately.
 
-## [Block Statements](#block-statements) {#block-statements}
+## Block Statements {#block-statements}
 
 A _block statement_ is a group of statements which has its own scope, so
 anything [assigned](#assignment) in it can't be accessed outside the block.
