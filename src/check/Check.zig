@@ -9523,6 +9523,9 @@ fn appendTypeMismatch(
     try unifier.poisonMethodConflictReceivers(&unify_env);
     try self.noteInterpolationTie(problem_idx);
     try self.refineMethodTypeMismatch(problem_idx);
+    if (self.exprAtVar(actual)) |actual_expr| {
+        try self.noteEffectfulBodyMismatch(.{ .problem = problem_idx }, actual_expr, .{});
+    }
     return problem_idx;
 }
 
@@ -37582,7 +37585,6 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
                             .region = expr_region,
                         }, env);
                     }
-                    try self.noteEffectfulBodyMismatch(arg_result, checked_arg_idx, .{});
                 }
             }
             state.arg_index += 1;

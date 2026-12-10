@@ -109,3 +109,20 @@ test "issue 13599: an effectful lambda passed where a pure function is expected 
     // `echo!(name)` occupies line 3, columns 9 through 19.
     try test_env.assertOneTypeProblemAlsoHighlightsWithin(.{ .line = 3, .start_column = 9, .end_column = 20 });
 }
+
+test "issue 13599: an effectful lambda passed to a method where a pure function is expected highlights the effectful call" {
+    const source =
+        \\main! = |_| {
+        \\    _names = ["Roc"].map(|name| {
+        \\        echo!(name)
+        \\        name
+        \\    })
+        \\    Ok({})
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", source);
+    defer test_env.deinit();
+    try test_env.assertOneTypeProblemMsgContains("Type Mismatch", "It calls an effectful function here:");
+    // `echo!(name)` occupies line 3, columns 9 through 19.
+    try test_env.assertOneTypeProblemAlsoHighlightsWithin(.{ .line = 3, .start_column = 9, .end_column = 20 });
+}
