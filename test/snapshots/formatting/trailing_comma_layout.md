@@ -126,9 +126,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 32 2) (end 32 5) (annotation error) (line-text "\ttwo"))))
 	(report
@@ -140,9 +140,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 35 31) (end 35 34) (annotation error) (line-text "expanded_lambda_ident = |one, two,| one"))))
 	(report
@@ -154,9 +154,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "one")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_one")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 36 26) (end 36 29) (annotation error) (line-text "expanded_lambda_block = |one, two,| {}"))))
 	(report
@@ -168,9 +168,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 36 31) (end 36 34) (annotation error) (line-text "expanded_lambda_block = |one, two,| {}"))))
 	(report
@@ -182,9 +182,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 37 30) (end 37 33) (annotation error) (line-text "expanded_lambda_list = |one, two,| [one]"))))
 	(report
@@ -196,9 +196,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "one")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_one")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 39 27) (end 39 30) (annotation error) (line-text "expanded_lambda_nested = |one, two,| |value| value"))))
 	(report
@@ -210,9 +210,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 39 32) (end 39 35) (annotation error) (line-text "expanded_lambda_nested = |one, two,| |value| value"))))
 	(report
@@ -224,9 +224,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "two")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_two")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 59 4) (end 59 7) (annotation error) (line-text "\t\t\ttwo"))))
 	(report
@@ -238,9 +238,9 @@ MOD NOT FOUND - trailing_comma_layout.md:1:1:4:2
 			(annotated symbol-unqualified "one")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_one")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "trailing_comma_layout.md") (start 61 16) (end 61 19) (annotation error) (line-text "\t\tExpandedPair(one, two,) => two"))))
 	(report

@@ -517,9 +517,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "lue")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_lue")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 52 11) (end 52 14) (annotation error) (line-text "\tmatch a {lue  {"))))
 	(report
@@ -544,9 +544,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "er")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_er")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 57 2) (end 57 4) (annotation error) (line-text "\ter #ent"))))
 	(report
@@ -571,9 +571,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "est")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_est")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 60 12) (end 60 15) (annotation error) (line-text "\t\t[1, 2, 3,est]123"))))
 	(report
@@ -938,9 +938,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "w")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_w")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 76 2) (end 76 3) (annotation error) (line-text "\tw = \"d\""))))
 	(report
@@ -952,9 +952,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "i")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_i")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 87 2) (end 87 3) (annotation error) (line-text "\ti= \"H, ${d}\""))))
 	(report
@@ -966,9 +966,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "rd")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rd")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 96 2) (end 96 4) (annotation error) (line-text "\trd = { foo: 123, bar: \"H\", baz: tag, qux: Ok(world),ned }"))))
 	(report
@@ -980,9 +980,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "t")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_t")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 97 2) (end 97 3) (annotation error) (line-text "\tt = (123, \"World\", tag, O, (nd, t), [1, 2, 3])"))))
 	(report

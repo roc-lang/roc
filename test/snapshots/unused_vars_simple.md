@@ -42,9 +42,9 @@ UNDERSCORE VARIABLE USED - unused_vars_simple.md:7:28:7:34
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "unused_vars_simple.md") (start 4 19) (end 4 20) (annotation error) (line-text "unused_regular = |x| 42"))))
 	(report

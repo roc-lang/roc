@@ -41,9 +41,9 @@ TYPE MISMATCH - lambda_multi_arg_mismatch.md:11:5:11:12
 			(annotated symbol-unqualified "x3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 3 25) (end 3 27) (annotation error) (line-text "multi_arg_fn = |x1, x2, x3, x4, x5, x6, x7, x8| "))))
 	(report
@@ -55,9 +55,9 @@ TYPE MISMATCH - lambda_multi_arg_mismatch.md:11:5:11:12
 			(annotated symbol-unqualified "x5")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x5")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 3 33) (end 3 35) (annotation error) (line-text "multi_arg_fn = |x1, x2, x3, x4, x5, x6, x7, x8| "))))
 	(report
@@ -69,9 +69,9 @@ TYPE MISMATCH - lambda_multi_arg_mismatch.md:11:5:11:12
 			(annotated symbol-unqualified "x7")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x7")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "lambda_multi_arg_mismatch.md") (start 3 41) (end 3 43) (annotation error) (line-text "multi_arg_fn = |x1, x2, x3, x4, x5, x6, x7, x8| "))))
 	(report

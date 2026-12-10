@@ -78,9 +78,9 @@ UNUSED VARIABLE - list_patterns.md:3:15:3:19
 			(annotated symbol-unqualified "first")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_first")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_patterns.md") (start 3 6) (end 3 11) (annotation error) (line-text "    [first, ..rest] => 0 # invalid rest pattern should error"))))
 	(report
@@ -92,9 +92,9 @@ UNUSED VARIABLE - list_patterns.md:3:15:3:19
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_patterns.md") (start 3 15) (end 3 19) (annotation error) (line-text "    [first, ..rest] => 0 # invalid rest pattern should error")))))
 ~~~

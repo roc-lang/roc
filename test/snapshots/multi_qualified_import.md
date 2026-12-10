@@ -139,9 +139,9 @@ MOD NOT FOUND - multi_qualified_import.md:3:16:3:23
 			(annotated symbol-unqualified "encoder")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_encoder")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "multi_qualified_import.md") (start 8 12) (end 8 19) (annotation error) (line-text "process = |encoder| \"processing\""))))
 	(report

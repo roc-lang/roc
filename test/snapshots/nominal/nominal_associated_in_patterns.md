@@ -39,9 +39,9 @@ UNUSED VARIABLE - nominal_associated_in_patterns.md:6:18:6:21
 			(annotated symbol-unqualified "res")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_res")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "nominal_associated_in_patterns.md") (start 6 18) (end 6 21) (annotation error) (line-text "handleSuccess = |res| \"success\"")))))
 ~~~

@@ -94,9 +94,9 @@ MISSING METHOD - Color.md:48:32:48:38
 			(annotated symbol-unqualified "is_char_in_hex_range")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_is_char_in_hex_range")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "Color.md") (start 21 5) (end 21 25) (annotation error) (line-text "    is_char_in_hex_range = |b| (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F')"))))
 	(report
