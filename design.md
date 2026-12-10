@@ -6849,12 +6849,23 @@ record, the empty record, or an alias of one. The checker marks it
 binder, at each annotated record's extension, and at an alias's record row
 tail, and the unifier checks the kind before relating the class to anything
 (`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
-(`requires_tag_row`). A use that would make it anything else (`r + 1`,
-`r == "x"`, `r(0)`, a number pattern matched against `r`, `[r, "x"]`) is a
-Type Mismatch at that use. The mark rides the class: copies carry it, a merge
-keeps it while the class is a flex or rigid, and an uncommitted record tail
-drops it, being a record row already. A tag row and a record row are never the
-same class.
+(`requires_tag_row`). A literal's type (a flex carrying a literal marker or a
+literal conversion requirement) is a number or a string, never a record row,
+so it is refused too, and so is a literal meeting an uncommitted record tail.
+A use that would make it anything else (`r + 1`, `r == "x"`, `r(0)`, a number
+pattern matched against `r`, `[r, "x"]`) is a Type Mismatch at that use, as
+the same use of a whole record is. A method call on it (`r.foo()`) is a
+requirement decided by the record the caller supplies, as for any open record
+(Methods On Open Rows).
+
+The mark rides the class: copies carry it, a merge keeps it while the class is
+a flex or rigid, and an uncommitted record tail drops it, being a record row
+already. A rigid relates to no structure, so within its definition it needs no
+check; only its copies, which are flexes, are checked against what they meet.
+A flex is never both a record row and a tag row. A rigid an annotation writes
+as both a record's and a tag union's `..` holds both marks, the checker
+rejects the tag row once at the annotation (`validateSettledValueRows`), and
+its copies are record rows.
 
 Every consumer after checking reads a record's extension chain as ending in a
 record row (Boxy's record conversion, dispatch evidence's row walk), so a

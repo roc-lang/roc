@@ -429,11 +429,14 @@ pub const Descriptor = struct {
             };
         };
 
-        /// The bits a rigid has: which kind of row it must stay.
+        /// The bits a rigid has: which kinds of row it must stay. A rigid
+        /// holds no structure mark, so the record-row requirement takes the
+        /// first of their bits and the tag-row requirement keeps the bit
+        /// every other kind has it at.
         pub const RigidBits = packed struct(u5) {
-            requires_tag_row: bool = false,
             requires_record_row: bool = false,
             _unused: u3 = 0,
+            requires_tag_row: bool = false,
         };
 
         /// The bits every kind but a flex or rigid has.
