@@ -1732,6 +1732,10 @@ pub const CFStmt = union(enum) {
         /// One per field in checked field order; none when the target's
         /// layout is zero-sized, which stores no field.
         fields: LocalSpan,
+        /// Set by ARC when the aggregate is a borrow of its single
+        /// refcounted operand: it holds no unit, and the operand keeps its
+        /// own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     assign_tag: struct {
@@ -1739,6 +1743,9 @@ pub const CFStmt = union(enum) {
         variant_index: u32,
         discriminant: u32,
         payload: ?LocalId,
+        /// Set by ARC when the tag is a borrow of its refcounted payload: it
+        /// holds no unit, and the payload keeps its own.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     store_struct: struct {

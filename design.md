@@ -28177,6 +28177,28 @@ branches.
   immortal values). Every binding derived from a multi-anchor borrow
   inherits the whole anchor set.
 
+Borrowing a single-unit aggregate or a join parameter (a *merged borrow*) is
+an option, never an obligation, and the solver takes it only where it costs
+nothing. Owning one moves its sources' units into it, so a consumer can take
+the unit that a borrow would have to retain. A merged borrow is therefore
+demanded, and owned with a demand on each source exactly as before these
+rules, when:
+
+- a demanded binding borrows through it, directly or through other borrowed
+  bindings (a consumed value read out of the aggregate's payload, say);
+- a procedure whose return is owned returns it, or a borrowed binding that
+  borrows through it;
+- its single lender is an owned local whose place is not read after some
+  read of the aggregate, the dead-lender rule that slices follow: the borrow
+  would keep the lender alive past its own last use, where an owned
+  aggregate takes the lender's unit, which a call can then hand to an owned
+  variant;
+- no lender qualifies, so it resolves owned anyway.
+
+A demand can flip a parameter to owned and so make another procedure's
+return owned in turn, so the solver settles these demands to a fixpoint
+before it decides which returns borrow.
+
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an
 anchor's release waits for all of them. Writes into a borrowed join
@@ -28188,9 +28210,9 @@ may-alias query uses that test. The solver records one primary anchor per
 binding as its liveness-group leader and the rest of a multi-anchor set
 beside it; single-anchor bindings carry no extra data. The certifier
 checks these borrows independently: an immortal value is live forever and is
-exempt from the leak check, a single-unit aggregate shares its operand's
-value, and a borrowed join parameter's name takes the union of its arrivals'
-lenders.
+exempt from the leak check, a borrowed single-unit aggregate holds no unit
+and names its operand as its lender, and a borrowed join parameter's name
+takes the union of its arrivals' lenders.
 
 The solver runs three equation groups to their least fixed points, in order,
 following the paper's Figure 8 adapted to LIR vocabulary:
