@@ -999,7 +999,19 @@ fn elementsHighlightWithin(elements: []const reporting.DocumentElement, within: 
                 if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true;
             },
             .vertical_stack, .horizontal_concat => |children| if (elementsHighlightWithin(children, within)) return true,
-            else => {},
+            .text,
+            .annotated,
+            .line_break,
+            .indent,
+            .space,
+            .horizontal_rule,
+            .annotation_start,
+            .annotation_end,
+            .raw,
+            .reflowing_text,
+            .link,
+            .source_location,
+            => {},
         }
     }
     return false;
