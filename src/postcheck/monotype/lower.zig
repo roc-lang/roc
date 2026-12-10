@@ -65639,7 +65639,9 @@ const BodyContext = struct {
                 expansion.marked = false;
             },
             .def => |*def| {
-                if (def.unmarked) D.expansionStack(self).putAssumeCapacity(def.value_ty, {});
+                // Every task above this one already released its marks, so
+                // re-marking fits where this task's own mark was.
+                if (def.unmarked) D.expansionStack(self).putInReservedPage(def.value_ty, {});
                 def.unmarked = false;
             },
             .tag_union => |*tag_union| {
@@ -65804,7 +65806,7 @@ const BodyContext = struct {
                     .ret = try self.draftTypeCell(ctx.result_ty),
                 });
                 try cache.put(address, .{ .ready = def.def_id });
-                D.expansionStack(self).putAssumeCapacity(def.value_ty, {});
+                D.expansionStack(self).putInReservedPage(def.value_ty, {});
                 def.unmarked = false;
                 return .{ .done = .{ .def = def.def_id } };
             },

@@ -1634,7 +1634,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 if (undo.was_bound) {
                     // A replacement never removed the key, so replay cannot allocate.
                     std.debug.assert(self.local_locations.contains(undo.key));
-                    self.local_locations.putAssumeCapacity(undo.key, undo.prev);
+                    self.local_locations.putInReservedPage(undo.key, undo.prev);
                 } else {
                     const removed = self.local_locations.remove(undo.key);
                     std.debug.assert(removed);

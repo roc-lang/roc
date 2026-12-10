@@ -4531,6 +4531,9 @@ const Subst = struct {
         }
     }
 
+    /// Undo changes newest first. A key restored to its previous value was
+    /// in its map when that change was recorded, so its page exists, and the
+    /// later changes already undone leave the dense columns the room it had.
     fn restore(self: *Subst, start: usize) void {
         var index = self.changes.items.len;
         while (index > start) {
@@ -4539,21 +4542,21 @@ const Subst = struct {
             switch (change.key) {
                 .local => |local| {
                     if (change.previous) |previous| {
-                        self.exact.putAssumeCapacity(local, previous);
+                        self.exact.putInReservedPage(local, previous);
                     } else {
                         _ = self.exact.remove(local);
                     }
                 },
                 .binder => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_subst.putAssumeCapacity(slot, previous);
+                        self.binder_subst.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_subst.remove(slot);
                     }
                 },
                 .alias => |slot| {
                     if (change.previous) |previous| {
-                        self.binder_aliases.putAssumeCapacity(slot, previous);
+                        self.binder_aliases.putInReservedPage(slot, previous);
                     } else {
                         _ = self.binder_aliases.remove(slot);
                     }

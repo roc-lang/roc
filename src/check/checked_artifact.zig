@@ -19790,7 +19790,7 @@ fn nestedProcScopeMap(
     errdefer by_checked_expr.deinit();
     try by_checked_expr.ensureTotalCapacity(@intCast(scopes.len));
     for (scopes, 0..) |scope, raw_scope| {
-        const entry = by_checked_expr.getOrPutAssumeCapacity(scope.checked_expr);
+        const entry = try by_checked_expr.getOrPut(scope.checked_expr);
         if (entry.found_existing) {
             checkedArtifactInvariant("checked expression owned more than one generalized dispatch scope", .{});
         }

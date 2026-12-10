@@ -103,7 +103,7 @@ pub const Digests = struct {
 
         try self.memo.ensureUnusedCapacity(self.order.items.len);
         for (self.order.items, 0..) |layout_idx, node| {
-            self.memo.putAssumeCapacity(layout_idx, self.reduction.digest(@intCast(node)));
+            try self.memo.put(layout_idx, self.reduction.digest(@intCast(node)));
         }
         return self.memo.get(idx).?;
     }

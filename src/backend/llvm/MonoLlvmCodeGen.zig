@@ -10024,7 +10024,7 @@ pub const MonoLlvmCodeGen = struct {
         if (capture.pending_rc_count != 0 and capture.pending_rc_atomicity != atomicity) return error.CompilationFailed;
         capture.pending_rc_count = std.math.add(u32, capture.pending_rc_count, count) catch return error.OutOfMemory;
         capture.pending_rc_atomicity = atomicity;
-        self.deferred_str_captures.putAssumeCapacity(local, capture);
+        self.deferred_str_captures.putInReservedPage(local, capture);
     }
 
     fn offsetPtrValue(self: *MonoLlvmCodeGen, ptr: LlvmBuilder.Value, offset: LlvmBuilder.Value) Error!LlvmBuilder.Value {

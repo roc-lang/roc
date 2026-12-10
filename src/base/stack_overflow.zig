@@ -85,7 +85,7 @@ fn handleStackOverflow() noreturn {
         // POSIX: use raw write for signal-safety
         _ = std.c.write(posix.STDERR_FILENO, message.ptr, message.len);
         if (!interpreting_roc_program) writeIceContext();
-        std.process.exit(134);
+        signal_handler.exitFromFaultHandler(134);
     } else {
         // WASI fallback
         std.process.exit(134);
@@ -116,7 +116,7 @@ fn handleArithmeticError() noreturn {
     } else if (comptime builtin.os.tag != .freestanding) {
         _ = std.c.write(posix.STDERR_FILENO, ARITHMETIC_ERROR_MESSAGE.ptr, ARITHMETIC_ERROR_MESSAGE.len);
         writeIceContext();
-        std.process.exit(136); // 128 + 8 (SIGFPE)
+        signal_handler.exitFromFaultHandler(136); // 128 + 8 (SIGFPE)
     } else {
         std.process.exit(136);
     }
@@ -177,7 +177,7 @@ fn handleAccessViolation(fault_addr: usize, context: signal_handler.AccessViolat
         }
         const report_msg = "\n" ++ ISSUE_REPORT_MESSAGE;
         _ = std.c.write(posix.STDERR_FILENO, report_msg.ptr, report_msg.len);
-        std.process.exit(139);
+        signal_handler.exitFromFaultHandler(139);
     }
 }
 
