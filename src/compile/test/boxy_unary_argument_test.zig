@@ -1,5 +1,5 @@
 //! Unary erased calls use independent argument storage directly, while
-//! borrowed views and multiple arguments still need a complete packed block.
+//! multiple arguments still need a complete packed block.
 const std = @import("std");
 const collections = @import("collections");
 const lir = @import("lir");
@@ -135,15 +135,15 @@ test "boxy worker reads the composite parameter and result descriptor once from 
     }
 }
 
-test "boxy unary argument blocks preserve views and omit independent packing" {
+test "boxy unary argument blocks pass taken fields directly and omit independent packing" {
     for ([_]@import("base").target.TargetUsize{ .u32, .u64 }) |width| {
         try harness.expectLirInspectionWithOptions(
             \\made = |f, x| f({ value: x })
-            \\viewed = |f, x| match x { Wrap(value) => f(value) }
+            \\viewed = |f, x| f(x.value)
             \\pair = |f, x, y| f(x, y)
             \\main! = |args| {
             \\    echo!(Str.inspect(made(|x| x, args)))
-            \\    echo!(Str.inspect(viewed(|x| x, Wrap(args))))
+            \\    echo!(Str.inspect(viewed(|x| x, { value: args })))
             \\    echo!(Str.inspect(pair(|x, y| { x, y }, args, args)))
             \\    Ok({})
             \\}
@@ -178,18 +178,19 @@ fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLi
                     constructed = stmt.dyn.target;
                     const fields = store.getLocalSpan(record.fields);
                     try std.testing.expectEqual(@as(usize, if (matched == 2) 2 else 1), fields.len);
-                    if (matched == 1) try std.testing.expectEqual(lir.LIR.DynStorage.view, (store.localDyn(collections.GuardedList.at(fields, 0)) orelse return error.TestUnexpectedResult).storage);
                 },
                 .call_erased => |call| {
                     calls += 1;
-                    try std.testing.expectEqual((constructed orelse return error.TestUnexpectedResult), call.args.?);
+                    // The field taken from the dying argument is independent
+                    // storage, passed without a block.
+                    if (matched != 1) try std.testing.expectEqual((constructed orelse return error.TestUnexpectedResult), call.args.?);
                     try std.testing.expectEqual(lir.LIR.DynStorage.frame, (store.localDyn(call.args.?) orelse return error.TestUnexpectedResult).storage);
                 },
                 .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .closure, .view, .adapt => {},
             };
             try lir.BodyClone.appendSuccessors(store, &work, id, std.testing.allocator);
         }
-        try std.testing.expectEqual(@as(usize, 1), records);
+        try std.testing.expectEqual(@as(usize, if (matched == 1) 0 else 1), records);
         try std.testing.expectEqual(@as(usize, 1), calls);
     }
     for (found) |present| try std.testing.expect(present);

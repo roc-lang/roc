@@ -1115,11 +1115,13 @@ pub const StaticDescs = struct {
     /// is the record's own bytes, so its descriptor reads exactly the
     /// record's remaining fields, each stored as the record stores it.
     pub fn restDescriptor(self: *StaticDescs, word: CaptureWord, names: []const NameId) Allocator.Error!ExportIndex {
-        const ty: TypeId, const scope: ScopeId = switch (word) {
+        const described: TypeId, const scope: ScopeId = switch (word) {
             .desc => |ty| .{ ty, .none },
             .scoped_desc => |scoped| .{ scoped.ty, scoped.scope },
             .callable, .table, .node, .zero, .int => types.invariant("a rest descriptor's record word is not a descriptor"),
         };
+        // A nominal over a record stores its backing record's bytes.
+        const ty = try self.peelNominals(described);
         if (self.store.get(ty) != .record) types.invariant("a rest descriptor's record is not a record");
         var key: std.ArrayList(u8) = .empty;
         defer key.deinit(self.allocator);
