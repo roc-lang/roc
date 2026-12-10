@@ -10856,9 +10856,10 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 /// `rejectSettledInfiniteTypes` made `.err` is erroneous: the `.err` type
 /// alone is no recovery, since post-check lowering instantiates expression
 /// types (design.md "Every Rejection Is Explicit Recovery"). No binding root's
-/// type reaches such a cycle, so no binder carries it; the expressions that
-/// do become runtime errors in the erroneous-value sweep, and an enclosing
-/// expression whose own type is error-free evaluates them as its operands.
+/// type reaches such a cycle, and every use of a binder whose type does is
+/// itself such an expression. They become runtime errors in the
+/// erroneous-value sweep, and an enclosing expression whose own type is
+/// error-free evaluates them as its operands.
 fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem.Allocator.Error!void {
     if (rejected.len == 0) return;
     const Reach = enum(u8) { in_progress, reaches, free };
@@ -10883,6 +10884,10 @@ fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem
         while (stack.items.len > stack_base) {
             const resolved = self.types.resolveVar(stack.items[stack.items.len - 1]).var_;
             const entry = try memo.getOrPut(resolved);
+            if (entry.found_existing and entry.value_ptr.* != .in_progress) {
+                _ = stack.pop();
+                continue;
+            }
             children.clearRetainingCapacity();
             try self.appendStructuralTypeChildren(resolved, &children);
             if (!entry.found_existing) {
@@ -10891,7 +10896,6 @@ fn retireExprsReachingRejectedCycles(self: *Self, rejected: []const Var) std.mem
                 continue;
             }
             _ = stack.pop();
-            if (entry.value_ptr.* != .in_progress) continue;
             var reaches = false;
             for (children.items) |child| {
                 if (memo.get(self.types.resolveVar(child).var_) == .reaches) reaches = true;
