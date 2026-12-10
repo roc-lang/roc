@@ -3,8 +3,12 @@
 //! arms are each of those or a literal crash, and it reads nothing but its
 //! arguments. A direct call, a low-level operation and one indirect call of
 //! a callable read from an argument (or from a field or tuple item of one)
-//! are each one operation. Inlining it at a call never grows the program, so every stage
-//! that inlines direct calls admits it.
+//! are each one operation. Anywhere in it, including its guard and its
+//! operands, it makes at most one call to a procedure whose body the
+//! compiler does not provide (`FnTemplate.provided_low_level`): substituting
+//! a provided body adds one low-level operation, while a second call to an
+//! arbitrary procedure would let a chain of wrappers multiply their copies at
+//! every level. Every stage that inlines direct calls admits it.
 
 const std = @import("std");
 const collections = @import("collections");
@@ -236,7 +240,50 @@ pub fn isInlineableWrapperBody(allocator: Allocator, program: *const Ast.Program
             .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => return false,
         }
     }
+    // Only a body whose shape qualifies has its calls counted, so the full
+    // walk visits nothing but small pure expressions.
+    return callsAtMostOneProcedure(allocator, program, root);
+}
+
+/// Whether `root` makes at most one call, direct or indirect, to a procedure
+/// whose body the compiler does not provide. Substituting a wrapper copies
+/// every call in it, so a wrapper making two such calls to another wrapper
+/// doubles that wrapper's copies, and a chain of them grows exponentially
+/// with its depth. Every subexpression counts, so they are walked in any
+/// order on a work stack.
+fn callsAtMostOneProcedure(allocator: Allocator, program: *const Ast.Program, root: Ast.ExprId) Allocator.Error!bool {
+    var stack: std.ArrayList(Ast.ExprChild) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, .{ .expr = root });
+    var calls: usize = 0;
+    while (stack.pop()) |child| {
+        const expr_id = switch (child) {
+            .expr => |expr_id| expr_id,
+            .stmt => |stmt_id| {
+                try Ast.appendStmtChildren(allocator, program, stmt_id, &stack);
+                continue;
+            },
+        };
+        const counts = switch (program.getExpr(expr_id).data) {
+            .call_proc => |call| !calleeIsProvided(program, Ast.localDirectCallee(call)),
+            .call_value => true,
+            .local, .unit, .@"unreachable", .int_lit, .frac_f32_lit, .frac_f64_lit, .dec_lit, .str_lit, .bytes_lit, .static_data_candidate, .comptime_value, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .lambda, .def_ref, .fn_def, .fn_ref, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .uninitialized_payload, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .loop_, .break_, .continue_, .join_point, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => false,
+        };
+        if (counts) {
+            calls += 1;
+            if (calls > 1) return false;
+        }
+        try Ast.appendChildren(allocator, program, expr_id, &stack);
+    }
     return true;
+}
+
+/// Whether a direct call's callee is a template whose body the compiler
+/// provides: one low-level operation on its arguments.
+fn calleeIsProvided(program: *const Ast.Program, direct_callee: ?Ast.FnId) bool {
+    const callee = direct_callee orelse return false;
+    const template = program.getFn(callee).source orelse return false;
+    return template.provided_low_level != .none;
 }
 
 /// Whether `root` is a local, or a field or tuple item read from one.
