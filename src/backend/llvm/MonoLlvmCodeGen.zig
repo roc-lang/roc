@@ -13803,7 +13803,25 @@ pub const MonoLlvmCodeGen = struct {
         const struct_plan = switch (self.layouts().rcHelperPlan(helper_key)) {
             .noop => return false,
             .struct_ => |struct_plan| struct_plan,
-            else => return true,
+            .str_incref,
+            .str_decref,
+            .str_free,
+            .list_incref,
+            .list_decref,
+            .list_free,
+            .list_decref_queued,
+            .list_free_queued,
+            .box_incref,
+            .box_decref,
+            .box_free,
+            .box_decref_queued,
+            .box_free_queued,
+            .erased_callable_incref,
+            .erased_callable_decref,
+            .erased_callable_free,
+            .tag_union,
+            .closure,
+            => return true,
         };
         const field_count = self.layouts().rcHelperStructFieldCount(struct_plan);
         var i: u32 = 0;
@@ -13893,7 +13911,26 @@ pub const MonoLlvmCodeGen = struct {
         }
         const struct_plan = switch (self.layouts().rcHelperPlan(helper_key)) {
             .struct_ => |struct_plan| struct_plan,
-            else => return self.emitRcHelperCall(helper_key, atomicity, ptr, count_value),
+            .noop,
+            .str_incref,
+            .str_decref,
+            .str_free,
+            .list_incref,
+            .list_decref,
+            .list_free,
+            .list_decref_queued,
+            .list_free_queued,
+            .box_incref,
+            .box_decref,
+            .box_free,
+            .box_decref_queued,
+            .box_free_queued,
+            .erased_callable_incref,
+            .erased_callable_decref,
+            .erased_callable_free,
+            .tag_union,
+            .closure,
+            => return self.emitRcHelperCall(helper_key, atomicity, ptr, count_value),
         };
         const field_count = self.layouts().rcHelperStructFieldCount(struct_plan);
         var i: u32 = 0;
