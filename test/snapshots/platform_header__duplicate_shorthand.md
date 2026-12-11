@@ -28,6 +28,7 @@ DUPLICATE PACKAGE SHORTHAND - platform_header__duplicate_shorthand.md:4:35:4:55
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "{ json: \"../json/main.roc\", json_old: \"../json_old/main.roc\" }")

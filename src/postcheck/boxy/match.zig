@@ -656,10 +656,10 @@ pub const Ctx = struct {
     }
 
     /// The fields of `source` a record pattern does not name, as the rest
-    /// record of type `ty` (`adapt` moves them by its plan).
+    /// record of type `ty` (`Builder.emitRecordRest`).
     pub fn readRecordRest(self: Ctx, dest: LIR.LocalId, ty: types.TypeId, source: LIR.LocalId, source_ty: types.TypeId, next: LIR.CFStmtId) Allocator.Error!LIR.CFStmtId {
         const start = try self.b.beginBackward();
-        try self.b.emitAdapt(dest, source, source_ty, ty);
+        try self.b.emitRecordRest(dest, source, source_ty, ty);
         return try self.b.endBackward(start, next);
     }
 

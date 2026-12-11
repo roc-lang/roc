@@ -250,6 +250,7 @@ test "check tests" {
     std.testing.refAllDecls(@import("test/issue_13197_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13363_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13477_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13602_test.zig"));
     std.testing.refAllDecls(@import("test/issue_13657_test.zig"));
 
     // Cross-module monomorphization tests

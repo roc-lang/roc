@@ -2995,6 +2995,7 @@ pub fn BodyCloner(comptime Rewriter: type) type {
                 .slots = shape.slots,
                 .descriptors = try self.mapLocalSpan(shape.descriptors),
                 .boxable = shape.boxable,
+                .positions = try self.mapLocalSpan(shape.positions),
             });
             try self.product_map.put(self.allocator, old, mapped);
             return mapped;
