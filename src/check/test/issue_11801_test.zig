@@ -259,7 +259,7 @@ test "issue 11801: concrete dispatch replay keys each call's own argument types"
     const source =
         \\Cnt := [Cnt(I64)].{
         \\  pair_with : Cnt, b -> (Cnt, b)
-        \\  pair_with = |c, x| (c, x)
+        \\  pair_with = |left, right| (left, right)
         \\}
         \\
         \\c = Cnt.Cnt(0.I64)
@@ -420,7 +420,7 @@ test "issue 11801: a type error in one replayed use leaves the uses sharing its 
     const source =
         \\Cnt := [Cnt(I64)].{
         \\  pair_with : Cnt, b -> (Cnt, b)
-        \\  pair_with = |c, x| (c, x)
+        \\  pair_with = |left, right| (left, right)
         \\}
         \\
         \\mk = |a, _| a.pair_with(5.U8)
@@ -586,7 +586,7 @@ test "issue 11801: a same-target reach answered while a minted name is unfinishe
     const source =
         \\Wrap(a) := [W(a)].{
         \\  step : Wrap(a) -> Wrap(a) where [a.bump : a -> a]
-        \\  step = |Wrap.W(x)| Wrap.W(x.bump())
+        \\  step = |Wrap.W(inner)| Wrap.W(inner.bump())
         \\}
         \\
         \\Cnt := [Cnt(I64)].{

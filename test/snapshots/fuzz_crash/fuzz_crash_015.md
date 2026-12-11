@@ -179,7 +179,7 @@ UNEXPECTED STATEMENT - fuzz_crash_015.md:4:1:4:3
 Int,NoSpaceDotInt,
 Int,
 Int,NoSpaceDotInt,
-Int,
+MalformedNumberMisplacedSeparator,
 EndOfFile,
 ~~~
 # PARSE
