@@ -17173,7 +17173,8 @@ fn issue12868OptimizedIr(allocator: Allocator, source: []const u8) TestError![]u
 }
 
 /// The number of `llvm.memcpy` calls of at least `min_bytes` in the module's
-/// one self-recursive function.
+/// one self-recursive function. LLVM writes textual IR with the host's text
+/// line endings, so each line drops a trailing carriage return.
 fn issue12868RecursiveFunctionCopies(ir: []const u8, min_bytes: u64) TestError!usize {
     var lines = std.mem.splitScalar(u8, ir, '\n');
     var name: []const u8 = "";
@@ -17182,7 +17183,8 @@ fn issue12868RecursiveFunctionCopies(ir: []const u8, min_bytes: u64) TestError!u
     var copies: usize = 0;
     var recursive = false;
     var found: ?usize = null;
-    while (lines.next()) |line| {
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (std.mem.startsWith(u8, line, "define ")) {
             const at = std.mem.findScalar(u8, line, '@') orelse return error.TestUnexpectedResult;
             const paren = std.mem.findScalarPos(u8, line, at, '(') orelse return error.TestUnexpectedResult;
