@@ -45,3 +45,24 @@ test "issue 13425: failed later column after a string pattern continues with lat
         \\
     , "1");
 }
+
+test "issue 13425: failed guard between a string literal and an overlapping capture pattern" {
+    try expectInspected(
+        \\f : Str, U64 -> U64
+        \\f = |s, k| match s {
+        \\    "ab" if k == 0 => 1
+        \\    "a${_}" => 2
+        \\    _ => 3
+        \\}
+        \\
+        \\g : Str, U64 -> U64
+        \\g = |s, k| match s {
+        \\    "a${_}" if k == 0 => 1
+        \\    "ab" => 2
+        \\    _ => 3
+        \\}
+        \\
+        \\main = (f("ab", 1), g("ab", 1), f("ab", 0), g("ac", 1))
+        \\
+    , "(2, 2, 1, 3)");
+}

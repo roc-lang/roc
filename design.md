@@ -26594,6 +26594,15 @@ whichever strategy lowered the root; every other failed test ends in a
 `crash` with the message `pattern match failed`, so both strategies report
 the same crash.
 
+String shapes overlap (`"ab"` matches both `"a${_}"` and `"${_}b"`), and a
+`str_match_set` takes only its first matching arm. A string row that can still
+fail after its string test passes (its guard, another column, or a refutable
+capture) therefore ends its test group whenever a later row of the group could
+match the same string with another shape, and the rows after it test again in
+the next group. Rows of one shape share an arm and retry each other in source
+order, and two different string literals never match the same string, so
+neither needs a split.
+
 A `str_match_set` tries its arms in order, and a backend may decide any group
 of arms together when the outcome equals trying them in order. The LLVM
 backend does so for each maximal run of exact arms, the arms that match one

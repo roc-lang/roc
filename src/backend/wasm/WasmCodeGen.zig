@@ -17551,7 +17551,14 @@ fn generateStrMatchWithSource(self: *Self, source: StrMatchSourceShape, str_matc
         matched,
     );
 
+    // Each capture's bounds wait in scratch locals until the whole arm has
+    // matched: a capture local is initialized only on the match edge, so its
+    // storage may be shared with a value live on the miss edge.
     const steps = self.store.getStrMatchSteps(str_match.steps);
+    const capture_starts = self.allocator.alloc(u32, steps.len) catch return error.OutOfMemory;
+    defer self.allocator.free(capture_starts);
+    const capture_ends = self.allocator.alloc(u32, steps.len) catch return error.OutOfMemory;
+    defer self.allocator.free(capture_ends);
     for (0..steps.len) |step_index| {
         const step = GuardedList.at(steps, step_index);
         const delimiter = self.store.getStringLiteral(step.delimiter);
@@ -17563,9 +17570,10 @@ fn generateStrMatchWithSource(self: *Self, source: StrMatchSourceShape, str_matc
             const capture_start = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
             try self.emitLocalGet(cursor);
             try self.emitLocalSet(capture_start);
+            capture_starts[step_index] = capture_start;
 
             if (is_tail_final_step) {
-                try self.emitStrMatchCapture(step.capture, source, capture_start, source.len);
+                capture_ends[step_index] = source.len;
                 try self.emitLocalGet(source.len);
                 try self.emitLocalSet(cursor);
             } else {
@@ -17583,6 +17591,7 @@ fn generateStrMatchWithSource(self: *Self, source: StrMatchSourceShape, str_matc
                     try self.emitOps(.{Op.i32_ne});
                     try self.emitLocalSet(found);
                 } else try self.emitStrMatchFindDelimiter(source.bytes, source.len, cursor, delimiter, found_pos, found);
+                capture_ends[step_index] = found_pos;
 
                 try self.emitLocalGet(found);
                 self.currentCode().append(self.allocator, Op.i32_eqz) catch return error.OutOfMemory;
@@ -17592,7 +17601,6 @@ fn generateStrMatchWithSource(self: *Self, source: StrMatchSourceShape, str_matc
                 }
                 self.currentCode().append(self.allocator, Op.@"else") catch return error.OutOfMemory;
                 {
-                    try self.emitStrMatchCapture(step.capture, source, capture_start, found_pos);
                     try self.emitLocalGet(found_pos);
                     try self.emitI32Const(@intCast(delimiter.len));
                     self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
@@ -17620,6 +17628,19 @@ fn generateStrMatchWithSource(self: *Self, source: StrMatchSourceShape, str_matc
             self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
         },
         .tail => {},
+    }
+
+    const any_view = for (0..steps.len) |step_index| {
+        if (GuardedList.at(steps, step_index).capture == .view) break true;
+    } else false;
+    if (any_view) {
+        try self.emitLocalGet(matched);
+        try self.emitVoidIf();
+        for (0..steps.len) |step_index| {
+            const step = GuardedList.at(steps, step_index);
+            try self.emitStrMatchCapture(step.capture, source, capture_starts[step_index], capture_ends[step_index]);
+        }
+        self.currentCode().append(self.allocator, Op.end) catch return error.OutOfMemory;
     }
 
     return matched;
