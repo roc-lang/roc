@@ -2559,6 +2559,42 @@ pub const Program = struct {
         return id;
     }
 
+    /// The tag row `row` with every tag of the tag row `other` that it does
+    /// not list. A tag of one label and arity in both is one tag (design.md
+    /// "Row Union Normalization"), as `rewriteType` reads a row whose
+    /// remainder repeats a tag the row names.
+    pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
+        const own = switch (self.store.get(row)) {
+            .tag_union => |tag_union| tag_union,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a row variable's residual is not a tag row"),
+        };
+        const extra = switch (self.store.get(other)) {
+            .tag_union => |tag_union| tag_union,
+            // A caller's own row variable lists no tag.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a row variable's checked instance is not a tag row"),
+        };
+        const own_tags = self.store.tagSpan(own.tags);
+        const extra_tags = self.store.tagSpan(extra.tags);
+        var tags: std.ArrayList(types.TagInput) = .empty;
+        defer tags.deinit(self.allocator);
+        for (extra_tags) |tag| {
+            const listed = for (own_tags) |known| {
+                if (known.name == tag.name and known.payloads.len == tag.payloads.len) break true;
+            } else false;
+            if (!listed) try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        }
+        if (tags.items.len == 0) return row;
+        for (own_tags) |tag| try tags.append(self.allocator, .{ .name = tag.name, .payloads = self.store.span(tag.payloads) });
+        const store = &self.store;
+        std.mem.sort(types.TagInput, tags.items, store, struct {
+            fn lessThan(s: *types.Store, a: types.TagInput, b: types.TagInput) bool {
+                return s.nameLessThan(a.name, b.name);
+            }
+        }.lessThan);
+        return try self.store.intern(.{ .tag_union = .{ .tags = tags.items, .ext = own.ext } });
+    }
+
     /// Bool's tags: the tag union `[False, True]` it is.
     pub fn boolUnion(self: *Program) Allocator.Error!TypeId {
         return try self.store.intern(.{ .tag_union = .{ .tags = &.{

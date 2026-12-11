@@ -13424,6 +13424,19 @@ defaults` in `type_checking_integration.zig` pins the accepted side, and
 `issue 10763 - a stored call result is monomorphic` pins that two wrong
 arguments of one call are each reported.
 
+Once every argument has related, the dispatch requirements those relations
+determined settle before the call's result relates to anything around it, as
+a method call's own dispatch settles at the call. An instantiated callee's
+requirement learns its receiver from an argument, and its result row can be
+the residual tail of the callee's composed `?` row (Try Return-Row
+Composition), which may list a tag the composed row's heads list too. Relating
+the call's result to an annotation or a closed parameter first would split the
+row's tags between heads and tail as if the tail could not hold the heads'
+tags, and the method would then be refused a tag the annotation lists. Only a
+call whose own check queued a deferred relation drains the queue. Pinned by
+`src/check/test/issue_13467_test.zig` and
+`test/echo/issue_13467_method_error_row_under_annotation.roc`.
+
 ### Polarity: Output-Position Tag Unions Are Implicitly Open
 
 Every type annotation is walked with a POLARITY: the root is positive
@@ -14319,7 +14332,13 @@ reach (Sealed Result Rows). An open row of a generic body stays dynamic: its
 descriptor is a type table word whose recipe names its explicit tags and its
 row variable, and an instantiation fixes the row variable to the residual of
 the actual row (the actual row's tags the open row does not name), so the
-word's layout is the actual row's committed layout. A `where` result
+word's layout is the actual row's committed layout. The variable also takes
+every tag of its checked instance (the call's scheme-use substitution): a
+composed `?` row's tail can be a method's error row that repeats a tag the
+open row names (Row Union Normalization), and the variable's other
+occurrences, such as that method's requirement, carry the repeated tag.
+Substituting such a binding into the open row lists the repeated tag once, so
+the word's layout is still the actual row's. A `where` result
 opened per use is such an open row. A ground value that flows into an
 open-row destination of a generic body is re-tagged by tag name into the
 layout of the destination's descriptor (Row Coercion Primitive).

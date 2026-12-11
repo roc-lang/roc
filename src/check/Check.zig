@@ -37289,6 +37289,10 @@ const CallCheck = struct {
     shape_result: unifier.Result = undefined,
     arg_index: u32 = 0,
     arg_relation_failed: bool = false,
+    /// The length of the deferred dispatch queue when the call's check
+    /// began. Relating an argument to an instantiated callee's parameter
+    /// queues each dispatch requirement whose receiver it determines.
+    deferred_at_start: usize = 0,
 };
 
 /// The diagnostic context of the relation between a call's argument and its
@@ -37341,6 +37345,7 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
             self.direct_callee_expr = call.func;
             self.direct_callee_scheme = null;
             state.uses_start = @intCast(self.use_instances.items.len);
+            state.deferred_at_start = env.deferred_static_dispatch_constraints.len();
             state.phase = .func;
             child_request.* = .{ .expr = call.func, .expected = child_expected };
             return .child;
@@ -37540,6 +37545,15 @@ fn resumeCallCheck(self: *Self, task: *ExprTask, state: *CallCheck, env: *Env, c
     }
 
     _ = try self.unify(expr_var, state.shape_func.ret, env);
+
+    // The callee's instantiated dispatch requirements settle once the
+    // arguments that determine their receivers are related, and before the
+    // call's result relates to anything around it, as a method call's own
+    // dispatch does. A requirement's result row can be the residual tail of
+    // the callee's composed `?` row, which may repeat tags its heads list
+    // (design.md "Try Return-Row Composition"); relating the result first
+    // would split those tags as if the tail could not hold them.
+    if (env.deferred_static_dispatch_constraints.len() > state.deferred_at_start) try self.checkStaticDispatchConstraints(env, false);
 
     // A callee the call shape rejected for being no function (such as a
     // rigid variable, which the rejected owned relation leaves as it was)
