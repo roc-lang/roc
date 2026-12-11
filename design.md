@@ -31481,6 +31481,16 @@ Which loops get a slot:
   inputs get none; the loop's step closure is then a heap allocation, as is
   every inner iterator of an adapter chain.
 
+Every Builtin producer and adapter builds its result as a record literal of
+the nominal, its step closure a lambda that is the value of a block
+(`step: { || ... }`). A lambda that supplies a block's value is not
+generalized on its own (Value Bindings Generalize By Expression), so the step
+closure's result has the field's closed tag union, whose layout is fixed in the
+worker, and as a part of the result's value it is the packing that consumes the
+slot. A lambda written directly as the field would generalize at its
+construction edge over its tag union's extension, and a Boxy worker would build
+each step's result through its type table.
+
 The safety of a frame slot rests on who builds iterators. User code builds one
 only through `Iter.custom` or `Stream.custom`, whose step calls `advance(seed)`
 and only then builds the next step closure; every other producer and adapter is
