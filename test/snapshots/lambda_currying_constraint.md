@@ -215,7 +215,7 @@ NO CHANGE
 		(e-lambda
 			(args
 				(p-assign (ident "n")))
-			(e-call (constraint-fn-var 297)
+			(e-call (constraint-fn-var 299)
 				(e-lookup-local
 					(p-assign (ident "applyTwice")))
 				(e-lambda
