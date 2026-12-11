@@ -30633,12 +30633,15 @@ thread rely on it. Single-thread releases use plain loads and stores and
 follow the same decrement-then-decide shape, so the compiled helpers, the
 interpreter, and the dynamic-value walker share one definition.
 
-A uniqueness check that gates an in-place update reads the count with a
-relaxed atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
+A uniqueness check that gates an in-place update reads the count with an
+acquire atomic load, in the builtins (`loadRefcountForUniqueness`) and in the
 checks backends emit inline. Another thread holding a reference may be
-decrementing the count during the read. A result of one means no other
-thread holds a reference, and the release ordering of that thread's
-decrement has already placed its accesses before the update.
+decrementing the count during the read. A result of one means every other
+thread has released its reference, and the acquire load synchronizes with
+those releasing decrements, so the accesses those threads made through their
+references happen before the update. A relaxed load would observe the count
+without that edge, leaving the other thread's reads racing with the update.
+On x86 the acquire load is a plain load.
 
 The concurrent-release tests in `src/builtins/atomic_rc_test.zig` run in the
 builtins module tests and, under ThreadSanitizer, in

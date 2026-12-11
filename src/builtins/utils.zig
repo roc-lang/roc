@@ -868,11 +868,13 @@ pub fn isUnique(
 
 /// Reads a count to decide whether its allocation is uniquely owned. Another
 /// thread holding a reference may be decrementing the count during this
-/// read, so the read is atomic. It needs no ordering: a result of one means
-/// no other thread holds a reference, and that decrement's release ordering
-/// has already placed the other thread's accesses before it.
+/// read, so the read is atomic. It uses acquire ordering: a result of one
+/// means every other thread has released its reference, and the read
+/// synchronizes with those releasing decrements, so the accesses those
+/// threads made through their references happen before whatever the caller
+/// does with the allocation next, such as writing it in place.
 pub inline fn loadRefcountForUniqueness(refcount_ptr: *const isize) isize {
-    return @atomicLoad(isize, refcount_ptr, .monotonic);
+    return @atomicLoad(isize, refcount_ptr, .acquire);
 }
 
 /// Checks if a reference count value indicates a unique reference (equals 1)
