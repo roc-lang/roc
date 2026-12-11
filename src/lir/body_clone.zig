@@ -1724,16 +1724,15 @@ fn markStrMatchDefinitions(store: *const LirStore, defined: anytype, span: LIR.S
     };
 }
 
-/// Whether every local in `chain` has exactly one read across the proc.
+/// Whether every local in `chain` has exactly one read in `reads`, the
+/// read counts of the procedure's reachable statements.
 ///
 /// This is the soundness guard for fusing a call with the statement that
 /// consumes its result: the result is aliased or consumed exactly once, each
 /// alias feeds the next link exactly once, and the final value is the matched
 /// consumer's only reader. Any extra read means the fusion would orphan a
 /// still-live local, so both fusion passes must ask exactly this question.
-pub fn chainIsSingleUse(store: *LirStore, proc_body: CFStmtId, chain: []const LocalId) Allocator.Error!bool {
-    var reads = try countReachableReads(store, proc_body);
-    defer reads.deinit();
+pub fn chainIsSingleUse(reads: *const ReadCounts, chain: []const LocalId) bool {
     for (chain) |local| {
         if (reads.get(local) != 1) return false;
     }
@@ -1985,6 +1984,14 @@ pub fn cloneCallVariant(
 /// The fusion drops the call-result local and the aliases between it and the
 /// consumer, so it fires only when every one of those locals has exactly
 /// one read in the procedure (`chainIsSingleUse`).
+///
+/// The read counts are taken once per procedure, at its first match, and
+/// stay exact for every later query in that procedure. A fusion replaces
+/// the call in place: the fused call reads the call's arguments and the
+/// consumer's leading argument, exactly as the call and the consumer did,
+/// and the chain's alias statements and the consumer drop out. The only
+/// counts that change are the fused chain's own locals, and no later query
+/// asks about them: every later chain starts at a different call's result.
 pub fn CallResultFusion(comptime Spec: type) type {
     return struct {
         const Self = @This();
@@ -2003,6 +2010,7 @@ pub fn CallResultFusion(comptime Spec: type) type {
         store: *LirStore,
         state: Spec.State,
         variants: std.AutoHashMap(Spec.VariantKey, LIR.LirProcSpecId),
+        scratch: AnalysisScratch,
 
         /// Rewrite every admitted procedure in the store.
         pub fn run(store: *LirStore, state: Spec.State) Allocator.Error!void {
@@ -2010,8 +2018,10 @@ pub fn CallResultFusion(comptime Spec: type) type {
                 .store = store,
                 .state = state,
                 .variants = std.AutoHashMap(Spec.VariantKey, LIR.LirProcSpecId).init(store.allocator),
+                .scratch = AnalysisScratch.init(store.allocator),
             };
             defer pass.variants.deinit();
+            defer pass.scratch.deinit();
 
             const proc_count = store.procSpecCount();
             for (0..proc_count) |proc_index| {
@@ -2025,16 +2035,18 @@ pub fn CallResultFusion(comptime Spec: type) type {
 
         fn transformProc(self: *Self, proc_id: LIR.LirProcSpecId) Allocator.Error!bool {
             const body = rewritableProcBody(self.store, proc_id) orelse return false;
-            var stmts = try ReachableStmts.init(self.store, body);
+            var stmts = try ReachableStmts.initWithScratch(self.store, body, &self.scratch);
             defer stmts.deinit();
+            var reads: ?ReadCounts = null;
+            defer if (reads) |*counts| counts.deinit();
             var rewrote = false;
             while (try stmts.next()) |stmt_id| {
-                if (try self.rewriteAt(body, stmt_id)) rewrote = true;
+                if (try self.rewriteAt(body, &reads, stmt_id)) rewrote = true;
             }
             return rewrote;
         }
 
-        fn rewriteAt(self: *Self, proc_body: CFStmtId, call_stmt_id: CFStmtId) Allocator.Error!bool {
+        fn rewriteAt(self: *Self, proc_body: CFStmtId, reads: *?ReadCounts, call_stmt_id: CFStmtId) Allocator.Error!bool {
             const call_stmt_node = self.store.getCFStmtImmediate(call_stmt_id);
             if (call_stmt_node.* != .assign_call) return false;
             const call = call_stmt_node.assign_call;
@@ -2051,7 +2063,8 @@ pub fn CallResultFusion(comptime Spec: type) type {
             const forwarded = try forwardLocalAliasChainInto(self.store, self.store.allocator, call.target, call.next, &chain);
             const consumer = Spec.match(self.state, self.store, call, result_layout, forwarded) orelse return false;
 
-            if (!try chainIsSingleUse(self.store, proc_body, chain.items)) return false;
+            if (reads.* == null) reads.* = try countReachableReadsWithScratch(self.store, proc_body, &self.scratch);
+            if (!chainIsSingleUse(&reads.*.?, chain.items)) return false;
 
             const variant_proc = try self.variant(consumer.key);
 
@@ -3188,6 +3201,12 @@ test "subtree clone bridges renamed parameters before an external join" {
     try testing.expectEqual(external_id, store.getCFStmtImmediate(bridge.next).jump.target);
 }
 
+fn testChainIsSingleUse(store: *LirStore, proc_body: CFStmtId, chain: []const LocalId) Allocator.Error!bool {
+    var reads = try countReachableReads(store, proc_body);
+    defer reads.deinit();
+    return chainIsSingleUse(&reads, chain);
+}
+
 test "chainIsSingleUse rejects an extra read of any link" {
     // The soundness guard both fusion passes depend on: a chain link read more
     // than once means the fusion would orphan a still-live local. Each case
@@ -3208,7 +3227,7 @@ test "chainIsSingleUse rejects an extra read of any link" {
     } }, .test_fixture);
 
     // `a` is read once (by the alias) and `b` once (by the return).
-    try std.testing.expect(try chainIsSingleUse(&store, alias, &.{ a, b }));
+    try std.testing.expect(try testChainIsSingleUse(&store, alias, &.{ a, b }));
 
     // A second read of the head link refuses the chain.
     const extra_head = try store.addCFStmt(.{ .assign_ref = .{
@@ -3216,7 +3235,7 @@ test "chainIsSingleUse rejects an extra read of any link" {
         .op = .local(a),
         .next = alias,
     } }, .test_fixture);
-    try std.testing.expect(!try chainIsSingleUse(&store, extra_head, &.{ a, b }));
+    try std.testing.expect(!try testChainIsSingleUse(&store, extra_head, &.{ a, b }));
 
     // A second read of the tail link refuses it just the same.
     const extra_tail = try store.addCFStmt(.{ .assign_ref = .{
@@ -3224,11 +3243,11 @@ test "chainIsSingleUse rejects an extra read of any link" {
         .op = .local(b),
         .next = alias,
     } }, .test_fixture);
-    try std.testing.expect(!try chainIsSingleUse(&store, extra_tail, &.{ a, b }));
+    try std.testing.expect(!try testChainIsSingleUse(&store, extra_tail, &.{ a, b }));
 
     // A local with no reads at all is not "exactly one" either.
     const unread = try store.addLocal(.{ .layout_idx = .str });
-    try std.testing.expect(!try chainIsSingleUse(&store, alias, &.{unread}));
+    try std.testing.expect(!try testChainIsSingleUse(&store, alias, &.{unread}));
 }
 
 test "rewritableProcBody refuses procs whose body is not the compiler's to clone" {
