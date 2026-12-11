@@ -81,11 +81,11 @@ test "issue 13565: a plain record lacking a row requirement's method is reported
 test "issue 13565: a body encodes a record whose row requires an encoder" {
     try std.testing.expectEqual(@as(usize, 0), try checkErrors("E.roc",
         \\E := [E].{
-        \\    encode : { id : Str, ..rest } -> Str where [rest.encoder_for : JsonEncoding -> (rest, JsonEncodeState -> Try(JsonEncodeState, []))]
+        \\    encode : { id : Str, ..rest } -> Str where [rest.Json.Encodable([])]
         \\    encode = |r| Json.to_str(r)
         \\}
         \\
-        \\expect E.encode({ id: "a", n: 1 }) == "{\"id\":\"a\",\"n\":1}"
+        \\expect E.encode({ id: "a", n: 1.U8 }) == "{\"id\":\"a\",\"n\":1}"
         \\
     ));
 }

@@ -2614,6 +2614,9 @@ const InstantiatedSchemeDispatchRequirement = struct {
     scheme_receiver_var: Var,
     receiver_var: Var,
     scheme_fn_var: Var,
+    /// The scheme's value a row variable's requirement is about, when it is
+    /// one.
+    scheme_value: ?Var,
     constraint: StaticDispatchConstraint,
     deferred_generated_codec: bool,
     structural_origin: StructuralSchemeRequirementOrigin,
@@ -2647,6 +2650,13 @@ comptime {
 }
 
 /// The first and last candidates of one owner's chain.
+/// The type a scheme requirement candidate's codec is derived for: its
+/// receiver, or for a requirement a row variable holds, the record or tag
+/// union it is about (design.md "Methods On Open Rows").
+fn schemeCandidateCodecReceiver(candidate: SchemeRequirementCandidate) Var {
+    return candidate.constraint.openRowValue() orelse candidate.receiver_var;
+}
+
 const SchemeRequirementCandidateChain = struct {
     first: u32,
     last: u32,
@@ -3364,6 +3374,7 @@ fn copySchemeDispatchRequirement(
         .scheme_receiver_var = requirement.receiver_var,
         .receiver_var = receiver_var,
         .scheme_fn_var = requirement.constraint.fn_var,
+        .scheme_value = requirement.constraint.openRowValue(),
         .constraint = constraint,
         .deferred_generated_codec = requirement.deferred_generated_codec,
         .structural_origin = self.substitutedStructuralOrigin(requirement.structural_origin, instantiator.var_map),
@@ -3390,6 +3401,10 @@ fn appendSchemeRequirementEvidencePairs(
         try self.scratch_evidence_pairs.append(self.gpa, .{
             .old_var = @backingInt(self.types.resolveVar(requirement.scheme_fn_var).var_),
             .fresh_var = @backingInt(self.types.resolveVar(requirement.constraint.fn_var).var_),
+        });
+        if (requirement.scheme_value) |scheme_value| try self.scratch_evidence_pairs.append(self.gpa, .{
+            .old_var = @backingInt(self.types.resolveVar(scheme_value).var_),
+            .fresh_var = @backingInt(self.types.resolveVar(requirement.constraint.openRowValue().?).var_),
         });
     }
 }
@@ -13926,6 +13941,16 @@ inline fn registerInstantiatedVar(
                     .old_var = @backingInt(old_fn_root),
                     .fresh_var = @backingInt(fresh_fn_var),
                 });
+                // A row variable's requirement is about a record or tag union,
+                // which is no identity, so its copy is paired here with the
+                // callable's.
+                if (old_constraint.openRowValue()) |value| {
+                    const old_value_root = self.types.resolveVar(value).var_;
+                    if (var_map.get(old_value_root)) |fresh_value| try self.scratch_evidence_pairs.append(self.gpa, .{
+                        .old_var = @backingInt(old_value_root),
+                        .fresh_var = @backingInt(fresh_value),
+                    });
+                }
             }
         }
     }
@@ -23889,7 +23914,8 @@ fn staticDispatchConstraintsOf(content: types_mod.Content) StaticDispatchConstra
 
 /// Capture, from the instantiation just performed into `var_map`, this use's
 /// copy of every predeclared identity slot followed by the copy of every
-/// slot's static-dispatch callable, in slot and constraint order.
+/// slot's static-dispatch callable, each followed by the copy of the value a
+/// row variable's requirement is about, in slot and constraint order.
 fn appendPredeclaredUseFreshVars(self: *Self, annotation_idx: CIR.Annotation.Idx) Allocator.Error!VarRange {
     const predeclared = try self.predeclaredSchemeSlots(annotation_idx);
     const start: u32 = @intCast(self.predeclared_use_fresh_vars.items.len);
@@ -23906,6 +23932,11 @@ fn appendPredeclaredUseFreshVars(self: *Self, annotation_idx: CIR.Annotation.Idx
             const fresh_fn = self.var_map.get(fn_root) orelse
                 base.invariant("type checker invariant violated: predeclared scheme instantiation did not copy a slot's dispatch callable", .{});
             try self.predeclared_use_fresh_vars.append(self.gpa, fresh_fn);
+            if (constraint.openRowValue()) |value| {
+                const fresh_value = self.var_map.get(self.types.resolveVar(value).var_) orelse
+                    base.invariant("type checker invariant violated: predeclared scheme instantiation did not copy a row requirement's value", .{});
+                try self.predeclared_use_fresh_vars.append(self.gpa, fresh_value);
+            }
         }
     }
     return .{
@@ -23941,8 +23972,10 @@ fn appendPredeclaredUsePairs(self: *Self, annotation_idx: CIR.Annotation.Idx, us
             staticDispatchConstraintsOf(self.types.resolveVar(predeclared_var).desc.content),
         );
         if (predeclared_constraints.len == 0) continue;
-        const fresh_fns = use_copies[fresh_fn_index..][0..predeclared_constraints.len];
-        fresh_fn_index += predeclared_constraints.len;
+        var copies_len: usize = 0;
+        for (predeclared_constraints) |constraint| copies_len += if (constraint.openRowValue() == null) 1 else 2;
+        const fresh_copies = use_copies[fresh_fn_index..][0..copies_len];
+        fresh_fn_index += copies_len;
         const body_content = self.types.resolveVar(body_var).desc.content;
         // Only a where-clause variable carries callables in a predeclared
         // scheme, and the body's copy of it stays rigid unless the body was
@@ -23953,12 +23986,22 @@ fn appendPredeclaredUsePairs(self: *Self, annotation_idx: CIR.Annotation.Idx, us
         if (body_constraints.len != predeclared_constraints.len) {
             base.invariant("type checker invariant violated: predeclared scheme and body annotation carry different where-clause callables", .{});
         }
-        for (body_constraints, fresh_fns) |body_constraint, fresh_fn| {
+        var copy_index: usize = 0;
+        for (body_constraints) |body_constraint| {
             try self.scratch_evidence_pairs.append(self.gpa, .{
                 .old_var = @backingInt(self.types.resolveVar(body_constraint.fn_var).var_),
-                .fresh_var = @backingInt(fresh_fn),
+                .fresh_var = @backingInt(fresh_copies[copy_index]),
             });
+            copy_index += 1;
+            if (body_constraint.openRowValue()) |value| {
+                try self.scratch_evidence_pairs.append(self.gpa, .{
+                    .old_var = @backingInt(self.types.resolveVar(value).var_),
+                    .fresh_var = @backingInt(fresh_copies[copy_index]),
+                });
+                copy_index += 1;
+            }
         }
+        std.debug.assert(copy_index == fresh_copies.len);
     }
     std.debug.assert(fresh_fn_index == use_copies.len);
 }
@@ -49594,7 +49637,7 @@ fn schemeCandidateUsesGeneratedCodec(
     if (!is_codec) return false;
 
     // An alias's methods are those of the type its backing chain ends in.
-    const resolved = self.types.resolveThroughAliases(candidate.receiver_var);
+    const resolved = self.types.resolveThroughAliases(schemeCandidateCodecReceiver(candidate));
     return switch (resolved.desc.content) {
         .structure => |structure| switch (structure) {
             .nominal_type => |nominal| blk: {
@@ -49656,15 +49699,15 @@ fn schemeCandidateIsUnresolvedGeneratedCodec(
     if (!self.schemeCandidateUsesGeneratedCodec(candidate)) return false;
 
     const shape_support = if (candidate.constraint.fn_name.eql(self.cir.idents.parser_for)) blk: {
-        break :blk try self.derivedCodecShapeSupport(.parse, .{ .shape = candidate.receiver_var });
+        break :blk try self.derivedCodecShapeSupport(.parse, .{ .shape = schemeCandidateCodecReceiver(candidate) });
     } else if (candidate.constraint.fn_name.eql(self.cir.idents.encoder_for)) blk: {
         if (self.encoderForConstraintEncodingVar(candidate.constraint) == null) return false;
-        break :blk try self.derivedCodecShapeSupport(.encode, .{ .shape = candidate.receiver_var });
+        break :blk try self.derivedCodecShapeSupport(.encode, .{ .shape = schemeCandidateCodecReceiver(candidate) });
     } else return false;
     const support = combineDerivedSupport(shape_support, self.generatedCodecFormatSupport(candidate.constraint));
 
     return support == .unresolved and
-        !self.schemeCodecReceiverHasOpenOuterRow(candidate.receiver_var);
+        !self.schemeCodecReceiverHasOpenOuterRow(schemeCandidateCodecReceiver(candidate));
 }
 
 /// Whether a later use of a scheme can still change what `var_` denotes: a
@@ -49835,8 +49878,9 @@ fn captureSchemeDispatchRequirements(
                     }
                     interface_collected = true;
                 }
+                const codec_receiver = schemeCandidateCodecReceiver(candidate);
                 codec_relation_vars.clearRetainingCapacity();
-                try self.collectReachableVars(candidate.receiver_var, &codec_relation_vars);
+                try self.collectReachableVars(codec_receiver, &codec_relation_vars);
                 if (boundary_codecs) |ready| {
                     if (final_codec and try self.codecInputsAreSettledAtBoundary(
                         candidate.constraint,
@@ -49846,8 +49890,8 @@ fn captureSchemeDispatchRequirements(
                         // The definition's own relation produces its
                         // constraints here, before its variables generalize.
                         try ready.append(self.gpa, .{
-                            .dispatcher_var = candidate.receiver_var,
-                            .constraint = candidate.constraint,
+                            .dispatcher_var = codec_receiver,
+                            .constraint = if (candidate.constraint.receiver == .open_row_value) candidate.constraint.onItsValue() else candidate.constraint,
                             .failure_expr = if (candidate.failure_expr.get()) |expr| .some(@backingInt(expr)) else .none,
                             .owner = .{ .recorded = self.currentGroupIndex() },
                         });
@@ -50068,7 +50112,7 @@ fn settleBoundaryLocalDerivedCodecRecords(
             next_candidate = candidate.next_of_owner;
             if (self.final_codec_dispatch_constraint_fns.get(candidate.constraint.fn_var) != .final) continue;
             shape_kinds.clearRetainingCapacity();
-            try self.collectDerivedCodecOpenRecordParts(candidate.receiver_var, null, &shape_kinds);
+            try self.collectDerivedCodecOpenRecordParts(schemeCandidateCodecReceiver(candidate), null, &shape_kinds);
             if (shape_kinds.items.len == 0) continue;
             if (!interface_collected) {
                 for (roots) |interface_root| try self.collectReachableVars(interface_root.interface, &interface_vars);
@@ -58115,7 +58159,9 @@ inline fn processDeferredDispatchEntryRelations(
     // type variable.
     var annotated_row_value: ?Var = null;
     if (self.annotatedOpenRowOf(deferred_constraint.var_)) |rigid_row| {
-        if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_)) {
+        if (self.relationsCallMethodsOn(deferred_constraint.constraints, deferred_constraint.var_) or
+            self.annotatedRowStatesRelations(rigid_row, deferred_constraint.constraints, deferred_constraint.var_))
+        {
             annotated_row_value = deferred_constraint.var_;
             deferred_constraint.var_ = rigid_row;
             deferred_constraint.region = self.queuedReceiverRegion(rigid_row);
@@ -60568,6 +60614,20 @@ fn relationsCallMethodsOn(self: *Self, range: StaticDispatchConstraint.SafeList.
         const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return false;
         const args = self.types.sliceVars(func.args);
         if (args.len == 0 or self.types.resolveVar(args[0]).var_ != receiver_root) return false;
+    }
+    return true;
+}
+
+/// Whether the annotated row variable `rigid_row` states, about `value`, a
+/// requirement for every relation in `range`: the annotation then answers
+/// them whatever their method's shape, a derivable method included, since a
+/// caller supplies the value and its method (design.md "Methods On Open
+/// Rows").
+fn annotatedRowStatesRelations(self: *Self, rigid_row: Var, range: StaticDispatchConstraint.SafeList.Range, value: Var) bool {
+    const stated = self.types.resolveVar(rigid_row).desc.content.rigid.constraints;
+    for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
+        if (constraint.origin.literalKind() != null) return false;
+        if (self.annotatedRowRequirementFor(stated, constraint.fn_name, value) == null) return false;
     }
     return true;
 }

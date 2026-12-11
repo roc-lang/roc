@@ -15727,7 +15727,12 @@ takes the format first. In the method's signature, `r` standing alone is the
 value, while a record or tag union that ends in `..r` still ends in the row
 variable: `r.merge : r, { id : U64, ..r } -> r` takes the value and a record
 with its fields. A body's method call on the value is held as such a
-requirement when its method takes the value as its first argument. A derived `map`, `map!`, parser
+requirement when its method takes the value as its first argument. When the
+annotation states a requirement of that method about that value, the
+annotation answers the call whatever its method's shape, a derivable one
+included: `encode : { id : Str, ..r } -> Str where [r.Json.Encodable([])]`
+encodes `r` with the encoder each caller supplies, a plain record's derived
+one or a nominal type's own. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
 where it is; a requirement such a derivation leaves on a row variable, about
