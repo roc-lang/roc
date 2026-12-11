@@ -2197,8 +2197,9 @@ fn solveRepresentationAliases(solver: *const Solver, layouts: *const layout_mod.
         const source_layout = layouts.getLayout(solver.store.getLocal(@fromBackingInt(@intCast(domain.localAt(source)))).layout_idx);
         if ((target_layout.tag == .list or target_layout.tag == .list_of_zst) and
             (source_layout.tag == .list or source_layout.tag == .list_of_zst)) aliases.set(target);
-        // A struct alias whose every use reads only scalar fields copies the
-        // struct's inline bytes and needs none of its units.
+        // A struct alias whose every use reads only fields holding no
+        // refcounted data copies the struct's inline bytes and needs none of
+        // its units.
         if (target_layout.tag == .struct_ and source_layout.tag == .struct_) aliases.set(target);
     }
     const Seed = struct {
