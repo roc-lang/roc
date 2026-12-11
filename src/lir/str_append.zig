@@ -669,7 +669,7 @@ const ByteCountingAllocator = struct {
 /// Bytes the pass allocates while rewriting one procedure made of
 /// `site_count` sequential `s = Str.concat(s, render(x))` statements, every
 /// one of which fuses.
-fn sequentialConcatFusionBytes(site_count: usize) !u64 {
+fn sequentialConcatFusionBytes(site_count: usize) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!u64 {
     var counting: ByteCountingAllocator = .{ .child = std.testing.allocator };
     const allocator = counting.allocator();
     var store = LirStore.init(allocator);
