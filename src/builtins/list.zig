@@ -60,10 +60,14 @@ pub const RocList = extern struct {
         return capacity << capacity_shift;
     }
 
-    /// The largest capacity a list of zero-sized items records. Such a list
-    /// holds no allocation, so its capacity is a count alone, bounded only by
-    /// what the capacity word encodes.
-    pub const max_zero_sized_capacity: usize = std.math.maxInt(usize) >> capacity_shift;
+    /// The largest capacity, and the largest length, a list of zero-sized
+    /// items records. Such a list holds no allocation, so its capacity is a
+    /// count alone, bounded only by what the capacity word encodes.
+    pub const max_zero_sized_capacity: usize = utils.maxCollectionLen(0);
+
+    comptime {
+        std.debug.assert(max_zero_sized_capacity == std.math.maxInt(usize) >> capacity_shift);
+    }
 
     pub inline fn encodeCapacity(capacity: usize) usize {
         return encodeCapacityGeneric(usize, capacity);
@@ -131,23 +135,26 @@ pub const RocList = extern struct {
     /// A list of `length` zero-sized items whose capacity is `capacity`, or
     /// `length` when that is larger. Such a list holds no allocation, so its
     /// data pointer is null and its capacity is a count alone, bounded by
-    /// `max_zero_sized_capacity`.
-    pub fn zeroSized(length: usize, capacity: u64) RocList {
-        const bounded: usize = @intCast(@min(capacity, max_zero_sized_capacity));
-        return .{ .bytes = null, .length = length, .capacity_or_alloc_ptr = encodeCapacity(@max(bounded, length)) };
+    /// `max_zero_sized_capacity`. A `length` above that bound crashes, as
+    /// any other collection too large for its capacity word does.
+    pub fn zeroSized(length: u64, capacity: u64, roc_ops: *RocOps) RocList {
+        if (length > max_zero_sized_capacity) utils.crashAllocationTooLarge(roc_ops);
+        const bounded: usize = @intCast(@min(@max(capacity, length), max_zero_sized_capacity));
+        return .{ .bytes = null, .length = @intCast(length), .capacity_or_alloc_ptr = encodeCapacity(bounded) };
     }
 
     /// The list of `length` zero-sized items an operation makes of this list
     /// in place, which keeps the capacity this list has.
-    pub fn zeroSizedKeeping(self: RocList, length: usize) RocList {
-        return zeroSized(length, self.getCapacity());
+    pub fn zeroSizedKeeping(self: RocList, length: u64, roc_ops: *RocOps) RocList {
+        return zeroSized(length, self.getCapacity(), roc_ops);
     }
 
     /// This list of zero-sized items with room for `spare` more, or the
     /// capacity it already has when that is larger.
     pub fn zeroSizedReserving(self: RocList, spare: u64) RocList {
         const wanted = @as(u64, @intCast(self.len())) +| spare;
-        return zeroSized(self.len(), @max(wanted, self.getCapacity()));
+        const bounded: usize = @intCast(@min(@max(wanted, self.getCapacity()), max_zero_sized_capacity));
+        return .{ .bytes = null, .length = self.len(), .capacity_or_alloc_ptr = encodeCapacity(bounded) };
     }
 
     pub fn fromSlice(
@@ -2437,6 +2444,20 @@ test "RocList capacity operations" {
     const capacity = list.getCapacity();
     try std.testing.expect(capacity >= list.len());
     try std.testing.expect(capacity >= 2);
+}
+
+test "RocList zeroSized holds the largest length its capacity word encodes" {
+    var test_env = TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+
+    const largest = RocList.max_zero_sized_capacity;
+    const list = RocList.zeroSized(largest, 0, test_env.getOps());
+    try std.testing.expectEqual(largest, list.len());
+    try std.testing.expectEqual(largest, list.getCapacity());
+
+    const reserved = list.zeroSizedReserving(std.math.maxInt(u64));
+    try std.testing.expectEqual(largest, reserved.len());
+    try std.testing.expectEqual(largest, reserved.getCapacity());
 }
 
 test "RocList equality operations" {

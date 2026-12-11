@@ -199,6 +199,24 @@ test "small alignments still keep the size prefix aligned" {
     dealloc(backing, ptr, 1);
 }
 
+// A length so large that adding the size prefix overflows `usize` cannot be
+// satisfied, so the allocation reports OOM (null) instead of wrapping to a
+// tiny allocation.
+test "alloc of a length whose size prefix overflows usize returns null" {
+    const backing = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(?*anyopaque, null), alloc(backing, std.math.maxInt(usize) - 8, 16));
+}
+
+test "realloc to a length whose size prefix overflows usize returns null and keeps the allocation" {
+    const backing = std.testing.allocator;
+
+    const ptr = alloc(backing, 8, 16).?;
+    try std.testing.expectEqual(@as(?*anyopaque, null), realloc(backing, ptr, std.math.maxInt(usize) - 8, 16));
+    try std.testing.expectEqual(@as(usize, 8 + 16), storedTotalSize(ptr));
+    dealloc(backing, ptr, 16);
+}
+
 const AccountingTestHost = struct {
     count: usize = 0,
     requested_bytes: usize = 0,

@@ -4230,10 +4230,10 @@ pub const Interpreter = struct {
         const elem_size = self.helper.sizeOf(elem_layout);
         const elem_locals = self.store.getLocalSpan(elems);
         if (elem_locals.len == 0) {
-            return self.rocListToValue(canonicalZstList(0), list_layout);
+            return self.rocListToValue(self.canonicalZstList(0), list_layout);
         }
         if (elem_size == 0) {
-            return self.rocListToValue(canonicalZstList(elem_locals.len), list_layout);
+            return self.rocListToValue(self.canonicalZstList(elem_locals.len), list_layout);
         }
 
         const total_elem_bytes = elem_size * elem_locals.len;
@@ -5058,8 +5058,8 @@ pub const Interpreter = struct {
     /// A list of `len` zero-sized items and no spare capacity. A list of
     /// zero-sized items holds no allocation, so its capacity is a count alone
     /// (design.md "Static Lists And Strings Keep Their Capacity").
-    fn canonicalZstList(len: usize) RocList {
-        return RocList.zeroSized(len, len);
+    fn canonicalZstList(self: *Interpreter, len: u64) RocList {
+        return RocList.zeroSized(len, len, &self.roc_ops);
     }
 
     fn zstSublistLen(size: usize, start_u64: u64, len_u64: u64) usize {
@@ -5611,7 +5611,7 @@ pub const Interpreter = struct {
                 const info = self.listElemInfo(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(@as(u64, list_val.len()) + 1, &self.roc_ops));
                 }
                 const result = builtins.list.listAppendUnsafe(
                     list_val,
@@ -5627,8 +5627,8 @@ pub const Interpreter = struct {
                 const list_a = self.listValue(list_elems, args[0]);
                 const list_b = self.listValue(list_elems, args[1]);
                 if (info.width == 0) {
-                    const total_len = list_a.len() + list_b.len();
-                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len));
+                    const total_len = @as(u64, list_a.len()) + list_b.len();
+                    break :blk self.listResult(ll, list_a.zeroSizedKeeping(total_len, &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5659,7 +5659,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(@as(u64, list_val.len()) +| count, &self.roc_ops));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5718,7 +5718,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 const count = args[2].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(@as(u64, list_val.len()) +| count, &self.roc_ops));
                 }
                 if (count == 0) {
                     break :blk self.listResult(ll, list_val);
@@ -5760,7 +5760,7 @@ pub const Interpreter = struct {
                 const src_val = self.listValue(list_elems, args[1]);
                 const count = args[3].read(u64);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + @as(usize, @intCast(count))));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(@as(u64, list_val.len()) +| count, &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5788,7 +5788,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len() + 1));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(@as(u64, list_val.len()) + 1, &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5816,7 +5816,7 @@ pub const Interpreter = struct {
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     // ZST elements: swap is a no-op on observable contents; length unchanged.
-                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len()));
+                    break :blk self.listResult(ll, list_val.zeroSizedKeeping(list_val.len(), &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5911,7 +5911,7 @@ pub const Interpreter = struct {
                 const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
                     const result_len = zstSublistLen(source_list.len(), start, len);
-                    break :blk self.listResult(ll, canonicalZstList(result_len));
+                    break :blk self.listResult(ll, self.canonicalZstList(result_len));
                 }
 
                 if (ll.op == .list_sublist_borrowed) {
@@ -5945,7 +5945,7 @@ pub const Interpreter = struct {
                     const len = source_list.len();
                     const drop_index = args[1].read(u64);
                     const result_len = if (drop_index >= @as(u64, @intCast(len))) len else len -| 1;
-                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(result_len));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(result_len, &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -5979,7 +5979,7 @@ pub const Interpreter = struct {
                 if (info.width == 0) {
                     // ZST element: list is unchanged, value field is zero-sized so we don't write to it.
                     const source_list = self.listValue(list_elems, args[0]);
-                    const unchanged = source_list.zeroSizedKeeping(source_list.len());
+                    const unchanged = source_list.zeroSizedKeeping(source_list.len(), &self.roc_ops);
                     @memcpy(val.offset(list_field_off).ptr[0..@sizeOf(RocList)], std.mem.asBytes(&unchanged));
                     break :blk val;
                 }
@@ -6029,7 +6029,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 if (info.width == 0) {
                     const source_list = self.listValue(list_elems, args[0]);
-                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(source_list.len()));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(source_list.len(), &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -6072,7 +6072,7 @@ pub const Interpreter = struct {
                 const result_elems = listElemSource(ll, ll.ret_layout);
                 const info = self.listElemInfo(result_elems);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, RocList.zeroSized(0, args[0].read(u64)));
+                    break :blk self.listResult(ll, RocList.zeroSized(0, args[0].read(u64), &self.roc_ops));
                 }
                 const elems_rc = self.builtinListElemRc(result_elems);
                 var crash_boundary = self.enterCrashBoundary();
@@ -6096,7 +6096,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const source_list = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(0));
+                    break :blk self.listResult(ll, source_list.zeroSizedKeeping(0, &self.roc_ops));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -6119,7 +6119,7 @@ pub const Interpreter = struct {
                 const elems_rc = self.builtinListElemRc(list_elems);
                 const list_val = self.listValue(list_elems, args[0]);
                 if (info.width == 0) {
-                    break :blk self.listResult(ll, canonicalZstList(list_val.len()));
+                    break :blk self.listResult(ll, self.canonicalZstList(list_val.len()));
                 }
                 var crash_boundary = self.enterCrashBoundary();
                 defer crash_boundary.deinit();
@@ -7713,7 +7713,7 @@ pub const Interpreter = struct {
         const rl = self.listValue(list_elems, list_arg);
         const info = self.listElemInfo(list_elems);
         const elems_rc = self.builtinListElemRc(list_elems);
-        if (info.width == 0) return self.listResult(ll, rl.zeroSizedKeeping(rl.len()));
+        if (info.width == 0) return self.listResult(ll, rl.zeroSizedKeeping(rl.len(), &self.roc_ops));
         var crash_boundary = self.enterCrashBoundary();
         defer crash_boundary.deinit();
         if (crash_boundary.set() != 0) return self.crashError();
@@ -8742,9 +8742,9 @@ pub const Interpreter = struct {
                 const elem = try self.descAt(frame, l.elem_desc);
                 const elems = self.store.getLocalSpan(l.elems);
                 const list: RocList = if (elems.len == 0)
-                    canonicalZstList(0)
+                    self.canonicalZstList(0)
                 else if (elem.size == 0)
-                    canonicalZstList(elems.len)
+                    self.canonicalZstList(elems.len)
                 else blk: {
                     const data = try self.allocRocDataWithRc(elem.size * elems.len, elem.alignment, elem.containsRefcounted());
                     for (0..elems.len) |i| {

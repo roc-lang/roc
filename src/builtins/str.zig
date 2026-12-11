@@ -2029,7 +2029,9 @@ const REPLACEMENT_UTF8 = "\u{FFFD}";
 
 /// Lossy UTF-8 output of `bytes`, whose first ill-formed sequence starts at
 /// `first_error`. Returns the output length, and writes the output to `out`
-/// when it is given.
+/// when it is given. Each replacement can triple a byte, so the length
+/// saturates rather than wrapping; a saturated length is too large to
+/// allocate, so no output is ever written for it.
 fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     if (out) |o| @memcpy(o[0..first_error], bytes[0..first_error]);
     var written = first_error;
@@ -2037,12 +2039,12 @@ fn lossyUtf8(bytes: []const u8, first_error: usize, out: ?[]u8) usize {
     while (i < bytes.len) {
         i += lossyReplacedLen(bytes, i);
         if (out) |o| @memcpy(o[written..][0..REPLACEMENT_UTF8.len], REPLACEMENT_UTF8);
-        written += REPLACEMENT_UTF8.len;
+        written +|= REPLACEMENT_UTF8.len;
 
         const rest = bytes[i..];
         const valid_len = if (validateUtf8(rest)) |err| err.index else rest.len;
         if (out) |o| @memcpy(o[written..][0..valid_len], rest[0..valid_len]);
-        written += valid_len;
+        written +|= valid_len;
         i += valid_len;
     }
     return written;
@@ -2769,7 +2771,9 @@ pub fn strEscapeAndQuote(
         if (ch == '\\' or ch == '"') extra += 1;
     }
 
-    const result_len = slice.len + extra + 2;
+    // Saturating: a string of `"` and backslashes doubles, and a saturated
+    // length is too large to allocate.
+    const result_len = slice.len +| extra +| 2;
     const small_string_size = @sizeOf(RocStr);
 
     if (result_len < small_string_size) {

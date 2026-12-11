@@ -11399,9 +11399,26 @@ fn generateStoreAggregateValue(self: *Self, dest: ProcLocalId, value_layout: lay
 /// Generate a discriminant switch expression.
 /// Evaluates the tag union value, loads its discriminant, and generates
 /// cascading if/else branches indexed by discriminant value.
-/// The most a wasm32 capacity word encodes, which bounds the capacity a list
-/// of zero-width elements records.
+/// The most bytes, and the most elements, a wasm32 string or list holds:
+/// `builtins.utils.max_collection_size` for a 32-bit target.
+const max_wasm_collection_size: u32 = std.math.maxInt(i32);
+
+/// The most a wasm32 capacity word encodes, which bounds the capacity and the
+/// length a list of zero-width elements records.
 const max_zst_capacity: u32 = std.math.maxInt(u32) >> capacity_shift;
+
+comptime {
+    std.debug.assert(max_zst_capacity == max_wasm_collection_size);
+}
+
+/// Crash when the length a list of zero-width elements grows to, held in
+/// `len_local` as a u32 that has not wrapped, exceeds `max_zst_capacity`.
+fn emitCrashIfZstLenTooLarge(self: *Self, len_local: u32) Allocator.Error!void {
+    try self.emitLocalGet(len_local);
+    try self.emitI32Const(@bitCast(max_zst_capacity));
+    try self.emitOps(.{Op.i32_gt_u});
+    try self.emitCrashIfStackBool(builtins.utils.allocation_too_large_message);
+}
 
 /// Emit a list of zero-width elements with the length held in `len_local` and
 /// no spare capacity. Such a list owns no allocation, so its data pointer is
@@ -17680,6 +17697,7 @@ fn generateLLListAppend(self: *Self, args: anytype, ret_layout: layout.Idx) Allo
         try self.emitI32Const(1);
         try self.emitOps(.{Op.i32_add});
         const grown = try self.emitSetNewLocal(.i32);
+        try self.emitCrashIfZstLenTooLarge(grown);
         try self.emitZstListKeeping(list_ptr, grown);
         return;
     }
@@ -17735,6 +17753,7 @@ fn generateLLListPrepend(self: *Self, args: anytype, ret_layout: layout.Idx, uni
         try self.emitI32Const(1);
         self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
         const grown = try self.emitSetNewLocal(.i32);
+        try self.emitCrashIfZstLenTooLarge(grown);
         try self.emitZstListKeeping(list_ptr, grown);
         return;
     }
@@ -17945,6 +17964,7 @@ fn generateLLListConcat(self: *Self, args: anytype, ret_layout: layout.Idx, uniq
         try self.emitLocalGets(.{ a_len, b_len });
         self.currentCode().append(self.allocator, Op.i32_add) catch return error.OutOfMemory;
         try self.emitLocalSet(new_len);
+        try self.emitCrashIfZstLenTooLarge(new_len);
 
         // Zero-width elements have no bytes to join, so the result is the
         // first list grown in place by the length of the second.
@@ -18041,11 +18061,18 @@ fn generateLLListReverse(self: *Self, args: anytype, ret_layout: layout.Idx, uni
 /// Push a zero-width-element list whose length is the list at `list_ptr`'s
 /// length plus the i64 `count_local`.
 fn emitZstListGrownBy(self: *Self, list_ptr: u32, count_local: u32) Allocator.Error!void {
+    // A count above the limit crashes before it is cut to 32 bits; below it,
+    // the 32-bit sum of two in-limit values cannot wrap.
+    try self.emitLocalGet(count_local);
+    try self.emitI64Const(max_zst_capacity);
+    try self.emitOps(.{Op.i64_gt_u});
+    try self.emitCrashIfStackBool(builtins.utils.allocation_too_large_message);
     const len = self.storage.allocAnonymousLocal(.i32) catch return error.OutOfMemory;
     try self.emitLoadAt(list_ptr, .i32, list_len_offset);
     try self.emitLocalGet(count_local);
     try self.emitOps(.{ Op.i32_wrap_i64, Op.i32_add });
     try self.emitLocalSet(len);
+    try self.emitCrashIfZstLenTooLarge(len);
     try self.emitZstListKeeping(list_ptr, len);
 }
 
@@ -18091,10 +18118,10 @@ fn generateLLListWithCapacity(self: *Self, args: anytype, ret_layout: layout.Idx
 
     const elem_align = list_abi.elem_align;
 
-    // Crash on a capacity whose bytes plus header do not fit wasm32's address
-    // space, so the i32 arithmetic below cannot wrap to a smaller allocation.
-    const data_offset = rcAllocationLayout(elem_align, list_abi.elements_refcounted).data_offset;
-    const max_capacity = (std.math.maxInt(u32) - data_offset) / elem_size;
+    // Crash on a capacity larger than a wasm32 list holds
+    // (`builtins.utils.max_collection_size`), so the i32 arithmetic below
+    // cannot wrap to a smaller allocation and the capacity word encodes it.
+    const max_capacity = max_wasm_collection_size / elem_size;
     const cap64 = try self.emitU64ArgToNewLocal(GuardedList.at(args, 0));
     try self.emitLocalGet(cap64);
     try self.emitI64Const(max_capacity);

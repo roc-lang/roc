@@ -12271,7 +12271,7 @@ pub const MonoLlvmCodeGen = struct {
             const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
             const one = builder.intValue(self.ptrSizedIntType(), 1) catch return error.OutOfMemory;
             const new_len = wip.bin(.add, len, one, "") catch return error.OutOfMemory;
-            return self.storeZstListKeeping(target, GuardedList.at(args, 0), new_len);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), try self.checkedZstLen(new_len));
         }
         // The caller has discharged every check: the list uniquely owns an
         // allocation with a spare slot. The append is then a copy of the
@@ -12301,7 +12301,8 @@ pub const MonoLlvmCodeGen = struct {
         if (abi.elem_size == 0) {
             const lhs_len = try self.loadUsize(try self.offsetPtr(self.slot(lhs_local).ptr, self.rocListLenOffset()));
             const rhs_len = try self.loadUsize(try self.offsetPtr(self.slot(rhs_local).ptr, self.rocListLenOffset()));
-            return self.storeZstListKeeping(target, lhs_local, (self.wip orelse return error.CompilationFailed).bin(.add, lhs_len, rhs_len, "") catch return error.OutOfMemory);
+            const total = (self.wip orelse return error.CompilationFailed).bin(.add, lhs_len, rhs_len, "") catch return error.OutOfMemory;
+            return self.storeZstListKeeping(target, lhs_local, try self.checkedZstLen(total));
         }
         var call_args = try self.rocListArgs1(lhs_local);
         defer call_args.deinit(self.allocator);
@@ -12327,9 +12328,7 @@ pub const MonoLlvmCodeGen = struct {
         const abi = self.layouts().builtinListAbi(self.localLayout(target));
         if (abi.elem_size == 0) {
             // Zero-width elements: only the length grows.
-            const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 2), self.localLayout(GuardedList.at(args, 2))), self.ptrSizedIntType(), false);
-            const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), try self.zstGrownLen(GuardedList.at(args, 0), GuardedList.at(args, 2)));
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -12368,9 +12367,7 @@ pub const MonoLlvmCodeGen = struct {
         const abi = self.layouts().builtinListAbi(self.localLayout(target));
         if (abi.elem_size == 0) {
             // Zero-width elements: only the length grows.
-            const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 2), self.localLayout(GuardedList.at(args, 2))), self.ptrSizedIntType(), false);
-            const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), try self.zstGrownLen(GuardedList.at(args, 0), GuardedList.at(args, 2)));
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -12490,9 +12487,7 @@ pub const MonoLlvmCodeGen = struct {
         const abi = self.layouts().builtinListAbi(self.localLayout(target));
         if (abi.elem_size == 0) {
             // Zero-width elements: only the length grows.
-            const count = try self.coerceScalar(try self.loadLocalScalar(GuardedList.at(args, 3), self.localLayout(GuardedList.at(args, 3))), self.ptrSizedIntType(), false);
-            const len = try self.loadUsize(try self.offsetPtr(self.slot(GuardedList.at(args, 0)).ptr, self.rocListLenOffset()));
-            return self.storeZstListKeeping(target, GuardedList.at(args, 0), (self.wip orelse return error.CompilationFailed).bin(.add, len, count, "") catch return error.OutOfMemory);
+            return self.storeZstListKeeping(target, GuardedList.at(args, 0), try self.zstGrownLen(GuardedList.at(args, 0), GuardedList.at(args, 3)));
         }
         var call_args = try self.rocListArgs1(GuardedList.at(args, 0));
         defer call_args.deinit(self.allocator);
@@ -12549,11 +12544,44 @@ pub const MonoLlvmCodeGen = struct {
         return self.storeZstListWithCapacity(target, len, try self.loadZstListCapacity(source));
     }
 
+    /// The most a target capacity word encodes, which bounds both the
+    /// capacity and the length of a list of zero-sized items.
+    fn maxZstLen(self: *MonoLlvmCodeGen) u64 {
+        return (@as(u64, 1) << @intCast(self.target.ptrBitWidth() - RocList.capacity_shift)) - 1;
+    }
+
+    /// `len`, a target word counting zero-sized items that has not wrapped,
+    /// after a crash when it exceeds `maxZstLen`.
+    fn checkedZstLen(self: *MonoLlvmCodeGen, len: LlvmBuilder.Value) Error!LlvmBuilder.Value {
+        const builder, const wip = try self.builderAndWip();
+        const most = builder.intValue(self.ptrSizedIntType(), self.maxZstLen()) catch return error.OutOfMemory;
+        const over = wip.icmp(.ugt, len, most, "") catch return error.OutOfMemory;
+        try self.emitCrashIf(over, builtins.utils.allocation_too_large_message);
+        return len;
+    }
+
+    /// The length of the list of zero-sized items at `list_local` grown by
+    /// the `U64` count in `count_local`. A count within `maxZstLen` added to
+    /// a length within it cannot wrap, so the count is checked first.
+    fn zstGrownLen(self: *MonoLlvmCodeGen, list_local: LocalId, count_local: LocalId) Error!LlvmBuilder.Value {
+        const count = try self.coerceScalar(try self.loadLocalScalar(count_local, self.localLayout(count_local)), .i64, false);
+        {
+            const builder, const wip = try self.builderAndWip();
+            const most = builder.intValue(.i64, self.maxZstLen()) catch return error.OutOfMemory;
+            const over = wip.icmp(.ugt, count, most, "") catch return error.OutOfMemory;
+            try self.emitCrashIf(over, builtins.utils.allocation_too_large_message);
+        }
+        const count_word = try self.coerceScalar(count, self.ptrSizedIntType(), false);
+        const len = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListLenOffset()));
+        const wip = self.wip orelse return error.CompilationFailed;
+        return self.checkedZstLen(wip.bin(.add, len, count_word, "") catch return error.OutOfMemory);
+    }
+
     /// `count`, a `U64` number of zero-sized items, as a target word bounded
     /// by the most a capacity word encodes.
     fn boundZstCapacity(self: *MonoLlvmCodeGen, count: LlvmBuilder.Value) Error!LlvmBuilder.Value {
         const builder, const wip = try self.builderAndWip();
-        const most: u64 = (@as(u64, 1) << @intCast(self.target.ptrBitWidth() - RocList.capacity_shift)) - 1;
+        const most = self.maxZstLen();
         const most_value = builder.intValue(.i64, most) catch return error.OutOfMemory;
         const over = wip.icmp(.ugt, count, most_value, "") catch return error.OutOfMemory;
         const bounded = wip.select(.normal, over, most_value, count, "") catch return error.OutOfMemory;
@@ -12570,7 +12598,7 @@ pub const MonoLlvmCodeGen = struct {
             const len = try self.loadUsize(try self.offsetPtr(self.slot(list_local).ptr, self.rocListLenOffset()));
             const one = builder.intValue(self.ptrSizedIntType(), 1) catch return error.OutOfMemory;
             const grown = (self.wip orelse return error.CompilationFailed).bin(.add, len, one, "") catch return error.OutOfMemory;
-            return self.storeZstListKeeping(target, list_local, grown);
+            return self.storeZstListKeeping(target, list_local, try self.checkedZstLen(grown));
         }
         var call_args = try self.rocListArgs1(list_local);
         defer call_args.deinit(self.allocator);

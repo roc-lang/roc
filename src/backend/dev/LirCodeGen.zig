@@ -15731,13 +15731,24 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return result;
         }
 
+        /// Crash when the count in `count_reg` exceeds
+        /// `RocList.max_zero_sized_capacity`, the most a list of zero-width
+        /// items holds.
+        fn emitCrashIfZstLenTooLarge(self: *Self, count_reg: GeneralReg) Allocator.Error!void {
+            try self.emitCmpRegImm64(widths.wide64_width, count_reg, @intCast(RocList.max_zero_sized_capacity));
+            try self.emitCrashOnCond(condCode(.above), builtins.utils.allocation_too_large_message);
+        }
+
         /// Emit the list of zero-width items at `list_off` grown in place by
         /// the count at `count_at`.
         fn emitZstListGrownBy(self: *Self, list_off: i32, count_at: i32) Allocator.Error!ValueLocation {
             const len_reg, const count_reg = try self.allocTempGenerals(2);
             try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_off + list_len_offset);
             try self.emitLoad(widths.wide64_width, count_reg, frame_ptr, count_at);
+            // A count within the limit added to a length within it cannot wrap.
+            try self.emitCrashIfZstLenTooLarge(count_reg);
             try self.codegen.emitAdd(widths.wide64_width, len_reg, len_reg, count_reg);
+            try self.emitCrashIfZstLenTooLarge(len_reg);
             self.codegen.freeGeneral(count_reg);
             const result = try self.emitZstListKeeping(list_off, len_reg);
             self.codegen.freeGeneral(len_reg);
@@ -15750,6 +15761,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const len_reg = try self.allocTempGeneral();
             try self.emitLoad(widths.word_width, len_reg, frame_ptr, list_off + list_len_offset);
             try self.emitAddImm(widths.word_width, len_reg, len_reg, 1);
+            try self.emitCrashIfZstLenTooLarge(len_reg);
             const result = try self.emitZstListKeeping(list_off, len_reg);
             self.codegen.freeGeneral(len_reg);
             return result;

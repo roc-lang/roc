@@ -26,10 +26,11 @@ pub fn basePtr(ptr: *anyopaque, alignment: usize) [*]u8 {
 }
 
 /// Allocate `length` bytes aligned to `alignment` with the size prefix filled
-/// in, returning null on OOM.
+/// in, returning null on OOM. A `length` whose prefixed size overflows
+/// `usize` cannot be allocated, so it is OOM too.
 pub fn alloc(backing: std.mem.Allocator, length: usize, alignment: usize) ?*anyopaque {
     const size_storage_bytes = sizeStorageBytes(alignment);
-    const total_size = length + size_storage_bytes;
+    const total_size = std.math.add(usize, length, size_storage_bytes) catch return null;
 
     const base_ptr = backing.rawAlloc(total_size, backingAlignment(alignment), @returnAddress()) orelse
         return null;
@@ -52,12 +53,13 @@ pub fn dealloc(backing: std.mem.Allocator, ptr: *anyopaque, alignment: usize) vo
 }
 
 /// Reallocate the allocation at `ptr` to `new_length` bytes, returning null on
-/// OOM (in which case the old allocation stays live).
+/// OOM (in which case the old allocation stays live). A `new_length` whose
+/// prefixed size overflows `usize` is OOM.
 pub fn realloc(backing: std.mem.Allocator, ptr: *anyopaque, new_length: usize, alignment: usize) ?*anyopaque {
     const size_storage_bytes = sizeStorageBytes(alignment);
     const old_total_size = storedTotalSize(ptr);
     const old_base_ptr = basePtr(ptr, alignment);
-    const new_total_size = new_length + size_storage_bytes;
+    const new_total_size = std.math.add(usize, new_length, size_storage_bytes) catch return null;
 
     const new_base_ptr = backing.rawAlloc(new_total_size, backingAlignment(alignment), @returnAddress()) orelse
         return null;

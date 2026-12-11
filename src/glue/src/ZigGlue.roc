@@ -3144,7 +3144,11 @@ generate_default_allocators =
 	\\        const min_alignment: usize = @max(alignment, @alignOf(usize));
 	\\        const align_enum = std.mem.Alignment.fromByteUnits(min_alignment);
 	\\        const size_storage_bytes = min_alignment;
-	\\        const total_size = length + size_storage_bytes;
+	\\        // A length whose size prefix overflows `usize` cannot be allocated.
+	\\        const total_size = std.math.add(usize, length, size_storage_bytes) catch {
+	\\            env.roc_io.writeStderr("roc_alloc: out of memory\\n");
+	\\            env.roc_io.onFatal();
+	\\        };
 	\\
 	\\        const base_ptr = allocator.rawAlloc(total_size, align_enum, @returnAddress()) orelse {
 	\\            env.roc_io.writeStderr("roc_alloc: out of memory\\n");
@@ -3190,7 +3194,10 @@ generate_default_allocators =
 	\\        const old_base_ptr: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - size_storage_bytes);
 	\\
 	\\        // Allocate new block
-	\\        const new_total_size = new_length + size_storage_bytes;
+	\\        const new_total_size = std.math.add(usize, new_length, size_storage_bytes) catch {
+	\\            env.roc_io.writeStderr("roc_realloc: out of memory\\n");
+	\\            env.roc_io.onFatal();
+	\\        };
 	\\        const new_base_ptr = allocator.rawAlloc(new_total_size, align_enum, @returnAddress()) orelse {
 	\\            env.roc_io.writeStderr("roc_realloc: out of memory\\n");
 	\\            env.roc_io.onFatal();

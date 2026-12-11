@@ -120,8 +120,10 @@ pub fn Stack(comptime T: type, comptime inline_count: usize) type {
         }
 
         fn grow(self: *Self, ops: *RocOps) void {
+            // The capacity stays within `utils.maxCollectionLen`, so doubling it
+            // cannot overflow before the check.
             const new_capacity = self.capacity * 2;
-            const new_bytes = new_capacity * @sizeOf(T);
+            const new_bytes = utils.checkedByteCount(new_capacity, @sizeOf(T), ops);
             if (self.heap) |heap| {
                 self.heap = @ptrCast(@alignCast(ops.realloc(@ptrCast(heap), new_bytes, @alignOf(T))));
             } else {
