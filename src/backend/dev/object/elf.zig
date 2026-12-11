@@ -16,6 +16,10 @@ const DataRelocationKind = relocation_mod.DataRelocationKind;
 const object = @import("mod.zig");
 const DebugReloc = object.DebugReloc;
 const UnitImage = @import("../UnitImage.zig");
+const arm32 = @import("../arm32/mod.zig");
+const Dwarf = @import("../Dwarf.zig");
+const LineEntry = @import("../LirCodeGen.zig").LineEntry;
+const base = @import("base");
 
 /// ELF file header constants
 const ELF = struct {
@@ -1399,8 +1403,6 @@ test "elf object marks the stack non-executable with .note.GNU-stack" {
 /// DWARF for two procedures, the second starting at 16.
 fn writeSampleObject(arch: Architecture, output: *std.ArrayList(u8)) Allocator.Error!void {
     const gpa = std.testing.allocator;
-    const Dwarf = @import("../Dwarf.zig");
-    const base = @import("base");
 
     var writer = try ElfWriter.init(gpa, arch, .none);
     defer writer.deinit();
@@ -1432,7 +1434,7 @@ fn writeSampleObject(arch: Architecture, output: *std.ArrayList(u8)) Allocator.E
     try writer.addRodataRelocation(8, local, 4);
 
     const files = [_][]const u8{"main"};
-    const entries = [_]@import("../LirCodeGen.zig").LineEntry{
+    const entries = [_]LineEntry{
         .{ .offset = 0, .loc = .{ .file = .some(0), .line = 3, .column = 1 }, .region = base.Region.zero() },
     };
     const procs = [_]Dwarf.ProcEntry{
@@ -1458,7 +1460,7 @@ fn writeSampleObject(arch: Architecture, output: *std.ArrayList(u8)) Allocator.E
 /// `bl` and `movw r0`/`movt r0` holding their REL addends, as the arm32
 /// encoder writes a call through a relocation and a data address.
 fn arm32SampleCode() Allocator.Error![12]u8 {
-    var emit = @import("../arm32/mod.zig").LinuxEmit.init(std.testing.allocator);
+    var emit = arm32.LinuxEmit.init(std.testing.allocator);
     defer emit.deinit();
     try emit.bl(0);
     _ = try emit.pcRelAddress(.r0);
@@ -1616,7 +1618,7 @@ fn imageObjectOfArm32Writer() (Allocator.Error || UnitImage.BuildError)!void {
 }
 
 test "an arm32 ELF writer is never asked for a unit image" {
-    try @import("base").death_test.expectPanic("unit image asked of an arm32 object, which no image target is", imageObjectOfArm32Writer, .{});
+    try base.death_test.expectPanic("unit image asked of an arm32 object, which no image target is", imageObjectOfArm32Writer, .{});
 }
 
 test "arm32 object is EABI5 hard-float, marks .text as A32 and states its attributes" {
