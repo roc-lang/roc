@@ -11671,7 +11671,7 @@ const Lowerer = struct {
             return try self.l.patternMatchFailed(self.where);
         }
 
-        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId, _: ?LIR.LocalId) Common.LowerError!LIR.LocalId {
+        pub fn lirLocalForOcc(self: *const MatchTreeCtx, _: match_tree.Step, ty: Type.TypeId) Common.LowerError!LIR.LocalId {
             return try self.l.addTemp(ty);
         }
 

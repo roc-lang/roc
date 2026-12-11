@@ -119,8 +119,6 @@ pub const Step = union(enum) {
     /// The rest slice of a list pattern: everything between `front` fixed
     /// elements and `back` fixed elements.
     list_rest: struct { front: u32, back: u32 },
-    /// The backing value of a nominal pattern (PR 9849 boundary rules).
-    nominal_backing,
     /// Capture `index` of a string-set arm with the given shape key.
     str_capture: struct { shape: u32, index: u32 },
     /// The record minus the fields its record pattern destructures.
@@ -358,10 +356,9 @@ pub fn Compiler(comptime Ctx: type) type {
                     .list_elem_front => |i| .{ .parent = parent.idx(), .tag = 4, .a = i, .b = 0 },
                     .list_elem_back => |i| .{ .parent = parent.idx(), .tag = 5, .a = i, .b = 0 },
                     .list_rest => |r| .{ .parent = parent.idx(), .tag = 6, .a = r.front, .b = r.back },
-                    .nominal_backing => .{ .parent = parent.idx(), .tag = 7, .a = 0, .b = 0 },
-                    .str_capture => |c| .{ .parent = parent.idx(), .tag = 8, .a = c.shape, .b = c.index },
-                    .record_rest => .{ .parent = parent.idx(), .tag = 9, .a = 0, .b = 0 },
-                    .retype => |key| .{ .parent = parent.idx(), .tag = 10, .a = key, .b = 0 },
+                    .str_capture => |c| .{ .parent = parent.idx(), .tag = 7, .a = c.shape, .b = c.index },
+                    .record_rest => .{ .parent = parent.idx(), .tag = 8, .a = 0, .b = 0 },
+                    .retype => |key| .{ .parent = parent.idx(), .tag = 9, .a = key, .b = 0 },
                 };
             }
 
@@ -434,9 +431,11 @@ pub fn Compiler(comptime Ctx: type) type {
                         },
                         .record, .tuple => try pending.append(self.arena, .{ .field = .{ .occ = current.occ, .ty = current.ty, .pat = current.pat, .index = 0 } }),
                         .nominal => {
+                            // A nominal value is its backing value, so the
+                            // backing pattern tests the same occurrence as a
+                            // bare pattern on the nominal does.
                             const sub = try self.ctx.nominalInner(current.pat, current.ty);
-                            const child = try self.intern(current.occ, .nominal_backing, sub.ty);
-                            try pending.append(self.arena, .{ .pattern = .{ .occ = child, .ty = sub.ty, .pat = sub.pat } });
+                            try pending.append(self.arena, .{ .pattern = .{ .occ = current.occ, .ty = sub.ty, .pat = sub.pat } });
                         },
                         .list => {
                             const view = self.ctx.listView(current.pat);
@@ -1097,7 +1096,7 @@ pub fn Compiler(comptime Ctx: type) type {
         /// joinJump(JoinPointId) CFStmtId
         /// addExitJoin(id, body, remainder) CFStmtId      // empty params
         /// failTerminal() CFStmtId                        // per checker verdict
-        /// lirLocalForOcc(step: Step, ty, parent: ?LirLocal) LirLocal
+        /// lirLocalForOcc(step: Step, ty) LirLocal
         /// lirLocalDiscriminant/lirLocalU64() LirLocal
         /// isZstLirLocal(LirLocal) bool
         /// defineZst(target, next) CFStmtId
@@ -1109,7 +1108,6 @@ pub fn Compiler(comptime Ctx: type) type {
         /// readListElemFront(target, source, index, next) CFStmtId
         /// readListElemBack(target, source, len_local, back, next) CFStmtId
         /// readListRest(target, source, len_local, front, back, next) CFStmtId
-        /// readNominalBacking(target, backing_ty, source, nominal_ty, next) CFStmtId
         /// readRecordRest(target, rest_ty, source, record_ty, next) CFStmtId
         /// readRetype(target, ty, source, source_ty, next) CFStmtId
         /// tagNameTest(source, ty, pat, on_match, on_miss) CFStmtId
@@ -1447,7 +1445,6 @@ pub fn Compiler(comptime Ctx: type) type {
                         .tag_payload,
                         .callable_payload,
                         .list_elem_front,
-                        .nominal_backing,
                         .str_capture,
                         .record_rest,
                         .retype,
@@ -1504,7 +1501,7 @@ pub fn Compiler(comptime Ctx: type) type {
                         .list_elem_back => |j| return .{ .list_len = .{ .occ = entry.parent, .min_len = j } },
                         .list_rest => |r| return .{ .list_len = .{ .occ = entry.parent, .min_len = @as(u64, r.front) + r.back } },
                         .str_capture => |c| return .{ .str_arm = .{ .occ = entry.parent, .shape = c.shape } },
-                        .root, .field, .nominal_backing, .record_rest, .retype => walk = entry.parent,
+                        .root, .field, .record_rest, .retype => walk = entry.parent,
                     }
                 }
                 return .top;
@@ -1603,11 +1600,7 @@ pub fn Compiler(comptime Ctx: type) type {
                     // string arm, which registers them before entering the
                     // subtree; reaching here for one is a compiler bug.
                     std.debug.assert(entry.step != .str_capture);
-                    // Parents materialize before children (interning order),
-                    // so the parent's value local is already available for
-                    // layout-derived allocations (callable payloads).
-                    const parent = if (occ == .root) null else env.locals.get(entry.parent).?.value;
-                    locals.value = try self.ctx.lirLocalForOcc(entry.step, entry.ty, parent);
+                    locals.value = try self.ctx.lirLocalForOcc(entry.step, entry.ty);
                     try extractions.append(self.arena, .{ .occ = occ, .what = .value });
                 }
                 if (use.disc and locals.disc == null) {
@@ -1659,7 +1652,6 @@ pub fn Compiler(comptime Ctx: type) type {
                                 .list_elem_front => |index| try self.ctx.readListElemFront(target, parent, index, current),
                                 .list_elem_back => |back| try self.ctx.readListElemBack(target, parent, self.lenLocal(env, entry.parent), back, current),
                                 .list_rest => |r| try self.ctx.readListRest(target, parent, self.lenLocal(env, entry.parent), r.front, r.back, current),
-                                .nominal_backing => try self.ctx.readNominalBacking(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .record_rest => try self.ctx.readRecordRest(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .retype => try self.ctx.readRetype(target, entry.ty, parent, self.occEntry(entry.parent).ty, current),
                                 .str_capture => unreachable, // registered by the string arm
