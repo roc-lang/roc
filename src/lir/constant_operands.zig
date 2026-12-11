@@ -78,7 +78,7 @@ const Pass = struct {
     fresh: std.ArrayList(LocalId),
     /// Joins added to the procedure.
     fresh_joins: std.ArrayList(LIR.JoinPoint),
-    /// The procedure's lowest join-point id that no join uses.
+    /// A join-point id above every join the procedure lists or reaches.
     next_join: u32,
 
     fn init(store: *LirStore) Pass {
@@ -142,6 +142,10 @@ const Pass = struct {
         self.fresh.clearRetainingCapacity();
         self.fresh_joins.clearRetainingCapacity();
         self.next_join = 0;
+        const join_points = self.store.getJoinPointSpan(self.store.getProcSpecImmediate(proc_id).join_points);
+        for (0..GuardedList.borrowLen(join_points)) |index| {
+            self.next_join = @max(self.next_join, @backingInt(GuardedList.at(join_points, index).id) + 1);
+        }
 
         const args = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).args);
         for (0..GuardedList.borrowLen(args)) |index| try self.noteDefinition(GuardedList.at(args, index));
@@ -162,7 +166,34 @@ const Pass = struct {
                     try self.candidates.append(self.allocator, stmt_id);
                 },
                 .join => |join| self.next_join = @max(self.next_join, @backingInt(join.id) + 1),
-                else => {},
+                .init_uninitialized,
+                .assign_call,
+                .assign_call_erased,
+                .assign_packed_erased_fn,
+                .assign_list,
+                .assign_struct,
+                .assign_tag,
+                .store_struct,
+                .store_tag,
+                .set_local,
+                .debug,
+                .expect,
+                .expect_err,
+                .dyn,
+                .runtime_error,
+                .comptime_exhaustiveness_failed,
+                .incref,
+                .decref,
+                .decref_if_initialized,
+                .free,
+                .switch_stmt,
+                .switch_initialized_payload,
+                .str_match,
+                .str_match_set,
+                .jump,
+                .ret,
+                .crash,
+                => {},
             }
         }
         if (self.candidates.items.len == 0) return false;
@@ -205,10 +236,8 @@ const Pass = struct {
         return switch (value) {
             .i128_literal => |row| blk: {
                 const literal = self.store.stmtRow(row);
-                break :blk switch (literal.layout_idx) {
-                    .i128, .u128 => if (self.store.getLocal(target).layout_idx == literal.layout_idx) literal.value else null,
-                    else => null,
-                };
+                const wide = literal.layout_idx == .i128 or literal.layout_idx == .u128;
+                break :blk if (wide and self.store.getLocal(target).layout_idx == literal.layout_idx) literal.value else null;
             },
             .dec_literal => |attos| if (self.store.getLocal(target).layout_idx == .dec) attos else null,
             .i64_literal, .f64_literal, .f32_literal, .str_literal, .static_data, .bytes_literal, .proc_ref => null,
@@ -238,44 +267,27 @@ const Pass = struct {
 
         var lowering = Lowering.init(self, self.store.stmtOrigin(stmt_id));
         defer lowering.deinit();
-        const result = switch (assign.op) {
-            .dec_mul => {
-                if (target_layout != .dec) return false;
-                const x, const factor = if (self.decFactor(rhs)) |factor|
-                    .{ lhs, factor }
-                else if (self.decFactor(lhs)) |factor|
-                    .{ rhs, factor }
-                else
-                    return false;
-                try lowering.decMulByLiteral(stmt_id, assign, x, factor);
-                return true;
-            },
-            .num_div_by,
-            .num_div_by_checked,
-            .num_div_trunc_by,
-            .num_div_trunc_by_checked,
-            .num_rem_by,
-            .num_rem_by_checked,
-            .num_mod_by,
-            .num_mod_by_checked,
-            => blk: {
-                if (target_layout != .i128 and target_layout != .u128) return false;
-                if (self.store.getLocal(lhs).layout_idx != target_layout or self.store.getLocal(rhs).layout_idx != target_layout) return false;
-                const divisor = self.literalOf(rhs) orelse return false;
-                if (divisor == 0 or (target_layout == .i128 and divisor == -1)) return false;
-                const kind: DivisionKind = switch (assign.op) {
-                    .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked => .quotient,
-                    .num_rem_by, .num_rem_by_checked => .remainder,
-                    .num_mod_by, .num_mod_by_checked => .modulo,
-                    else => unreachable, // the enclosing prong lists exactly these operations
-                };
-                break :blk if (target_layout == .u128)
-                    try lowering.unsignedDivisionByConstant(kind, lhs, @bitCast(divisor))
-                else
-                    try lowering.signedDivisionByConstant(kind, lhs, rhs, divisor);
-            },
-            else => unreachable, // only isLiteralOperandCandidate operations are collected
-        };
+        if (assign.op == .dec_mul) {
+            if (target_layout != .dec) return false;
+            const x, const factor = if (self.decFactor(rhs)) |factor|
+                .{ lhs, factor }
+            else if (self.decFactor(lhs)) |factor|
+                .{ rhs, factor }
+            else
+                return false;
+            try lowering.decMulByLiteral(stmt_id, assign, x, factor);
+            return true;
+        }
+
+        if (target_layout != .i128 and target_layout != .u128) return false;
+        if (self.store.getLocal(lhs).layout_idx != target_layout or self.store.getLocal(rhs).layout_idx != target_layout) return false;
+        const divisor = self.literalOf(rhs) orelse return false;
+        if (divisor == 0 or (target_layout == .i128 and divisor == -1)) return false;
+        const kind = divisionKind(assign.op);
+        const result = if (target_layout == .u128)
+            try lowering.unsignedDivisionByConstant(kind, lhs, @bitCast(divisor))
+        else
+            try lowering.signedDivisionByConstant(kind, lhs, rhs, divisor);
         try lowering.commit(stmt_id, assign.target, result, assign.next);
         return true;
     }
@@ -318,6 +330,14 @@ const DecFactor = struct {
 
 const DivisionKind = enum { quotient, remainder, modulo };
 
+/// What a candidate operation other than `dec_mul` computes.
+fn divisionKind(op: LowLevel) DivisionKind {
+    if (op == .num_div_by or op == .num_div_by_checked or op == .num_div_trunc_by or op == .num_div_trunc_by_checked) return .quotient;
+    if (op == .num_rem_by or op == .num_rem_by_checked) return .remainder;
+    if (op == .num_mod_by or op == .num_mod_by_checked) return .modulo;
+    unreachable; // LirStore.isLiteralOperandCandidate admits only dec_mul and these divisions
+}
+
 /// One rewrite's statements, built in order and committed as a chain that
 /// replaces the rewritten statement.
 const Lowering = struct {
@@ -347,10 +367,10 @@ const Lowering = struct {
 
     fn literal(self: *Lowering, layout_idx: layout_mod.Idx, value: i128) ResourceError!LocalId {
         const target = try self.fresh(layout_idx);
-        const literal_value: LIR.LiteralValue = switch (layout_idx) {
-            .u8 => .{ .i64_literal = .{ .value = @intCast(value), .layout_idx = .u8 } },
-            else => .{ .i128_literal = try self.pass.store.addStmtRow(LIR.I128Literal, .{ .value = value, .layout_idx = layout_idx }) },
-        };
+        const literal_value: LIR.LiteralValue = if (layout_idx == .u8)
+            .{ .i64_literal = .{ .value = @intCast(value), .layout_idx = .u8 } }
+        else
+            .{ .i128_literal = try self.pass.store.addStmtRow(LIR.I128Literal, .{ .value = value, .layout_idx = layout_idx }) };
         try self.steps.append(self.pass.allocator, .{ .literal = .{ .target = target, .value = literal_value } });
         return target;
     }

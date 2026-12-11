@@ -3453,17 +3453,13 @@ test "dynamic product metadata survives statement row compaction" {
 /// multiplication, which the constant-operand pass (`constant_operands.zig`)
 /// rewrites when an operand is a literal.
 pub fn isLiteralOperandCandidate(op: lir_defs.LowLevel) bool {
-    return switch (op) {
-        .num_div_by,
-        .num_div_by_checked,
-        .num_div_trunc_by,
-        .num_div_trunc_by_checked,
-        .num_rem_by,
-        .num_rem_by_checked,
-        .num_mod_by,
-        .num_mod_by_checked,
-        .dec_mul,
-        => true,
-        else => false,
-    };
+    return op == .num_div_by or
+        op == .num_div_by_checked or
+        op == .num_div_trunc_by or
+        op == .num_div_trunc_by_checked or
+        op == .num_rem_by or
+        op == .num_rem_by_checked or
+        op == .num_mod_by or
+        op == .num_mod_by_checked or
+        op == .dec_mul;
 }

@@ -27153,13 +27153,12 @@ nothing else.
 
 A division, remainder, or modulo of an `I128` or `U128` by a constant `d`
 other than 0 and, for `I128`, -1 becomes a multiply-high by a precomputed
-reciprocal and shifts (`src/lir/division_by_constant.zig`, the 128-bit form of
-the reciprocal LLVM uses for 64-bit divisors). A signed operation divides the
+reciprocal and shifts (`src/lir/division_by_constant.zig`). A signed operation divides the
 magnitudes and restores the sign the operation specifies with masks, without
 branches. The divisors 0 and -1 keep the general operation, which decides
 division by zero and the one quotient, `lowest // -1`, that does not fit. The
 multiply-high is one LIR operation, `u128_mul_high`, which every backend
-implements from four 64-by-64-bit products.
+computes inline.
 
 A Dec multiplication by a literal `±m / 10^k` (its digits with trailing zeros
 removed) is `|x| * m / 10^k` truncated toward zero, with the result's sign:

@@ -138,11 +138,12 @@ fn inspectArithmetic(store: *const lir.LirStore, _: *const @import("layout").Sto
         const assign = stmt.assign_low_level;
         if (assign.op == .u128_mul_high) lowered_arithmetic.multiply_high = true;
         const result_layout = store.getLocal(assign.target).layout_idx;
-        const general = switch (assign.op) {
-            .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked => result_layout == .i128 or result_layout == .u128,
-            .dec_mul => !cold_branches.contains(@fromBackingInt(@intCast(index))),
-            else => false,
-        };
+        const general = if (assign.op == .dec_mul)
+            !cold_branches.contains(@fromBackingInt(@intCast(index)))
+        else if (lir.LirStore.isLiteralOperandCandidate(assign.op))
+            result_layout == .i128 or result_layout == .u128
+        else
+            false;
         if (general and lowered_arithmetic.general == null) lowered_arithmetic.general = assign.op;
     }
 }
