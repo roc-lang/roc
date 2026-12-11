@@ -1382,10 +1382,10 @@ pub fn roc_builtins_erased_callable_decref_single_thread(payload_ptr: ?[*]u8) ca
 }
 
 /// Make the frame storage at `data_ptr` an empty loop step slot with room
-/// for `capacity` capture bytes, the first `capture_prefix` of them the
-/// hot-reload header (design.md "Loop Step Slots").
-pub fn roc_builtins_erased_callable_slot_init(data_ptr: [*]u8, capacity: usize, capture_prefix: usize) callconv(.c) void {
-    erased_callable.initSlot(data_ptr, capacity, capture_prefix);
+/// for `capacity` capture bytes, hot-reload header included (design.md
+/// "Loop Step Slots").
+pub fn roc_builtins_erased_callable_slot_init(data_ptr: [*]u8, capacity: usize) callconv(.c) void {
+    erased_callable.initSlot(data_ptr, capacity);
 }
 
 /// Repack a consumed boxed erased callable allocation for a same-layout

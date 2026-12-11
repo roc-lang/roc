@@ -13392,10 +13392,9 @@ pub const MonoLlvmCodeGen = struct {
                     "step_slot",
                 );
                 const data = try self.offsetPtr(storage, prefix);
-                _ = try self.callBuiltin(.erased_callable_slot_init, .void, &.{ ptr_ty, self.ptrSizedIntType(), self.ptrSizedIntType() }, &.{
+                _ = try self.callBuiltin(.erased_callable_slot_init, .void, &.{ ptr_ty, self.ptrSizedIntType() }, &.{
                     data,
                     builder.intValue(self.ptrSizedIntType(), step_slot.capacity) catch return error.OutOfMemory,
-                    builder.intValue(self.ptrSizedIntType(), 0) catch return error.OutOfMemory,
                 });
                 try self.bindWord(target, data);
             },

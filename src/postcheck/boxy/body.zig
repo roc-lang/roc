@@ -2114,7 +2114,10 @@ pub const Builder = struct {
             const recipe = self.recipes.get(id);
             switch (recipe) {
                 .input, .inherited, .scope_table => break :walk true,
-                .desc => |desc| if (!self.program.store.isClosed(desc.ty)) break :walk true,
+                // A descriptor that substitutes no inputs (a stored one) is
+                // its type as it is, whose variables occur only where its
+                // representation ignores them.
+                .desc => |desc| if (desc.substitute_inputs and !self.program.store.isClosed(desc.ty)) break :walk true,
                 .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
             }
             operands.clearRetainingCapacity();
@@ -11636,7 +11639,13 @@ pub const Builder = struct {
         // A loop over an iterable that is itself the iterator it steps hands
         // its step slot to the call producing the iterable (design.md "Loop
         // Step Slots").
-        const iterable_is_iterator = try self.convert(self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)].iterator_ty) == try self.exprType(iterable);
+        // An iterable of an erroneous type evaluates, then crashes before
+        // its iterator is produced.
+        const iterator_checked = self.view.view.static_dispatch_plans.iterator_for_plans.items()[@backingInt(plan_id)].iterator_ty;
+        const iterable_checked = self.bodies().exprType(iterable);
+        const iterable_is_iterator = !try self.program.hasError(self.module, iterator_checked) and
+            !try self.program.hasError(self.module, iterable_checked) and
+            try self.convert(iterator_checked) == try self.exprType(iterable);
         if (iterable_is_iterator) try self.step_slot_exprs.put(self.allocator, iterable, {});
         try self.push(.{ .unreachable_or_unit = {} });
         try self.push(.{ .for_start = .{ .loop = loop_node, .pattern = pattern, .body = body, .plan = plan_id, .iterable_is_iterator = iterable_is_iterator } });

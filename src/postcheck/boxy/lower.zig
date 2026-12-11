@@ -2827,8 +2827,8 @@ pub const Program = struct {
 
     /// Fill in each step slot's capacity (design.md "Loop Step Slots"): the
     /// most capture bytes any fill of its callee needs at the callee's table,
-    /// with the hot-reload header. Every worker is lowered and every table
-    /// filled.
+    /// with the hot-reload header, written into the `erased_slot` row in
+    /// place. Every worker is lowered and every table filled.
     pub fn fillStepSlots(self: *Program) Allocator.Error!void {
         var visiting: std.AutoHashMapUnmanaged(WorkerId, void) = .empty;
         defer visiting.deinit(self.allocator);
@@ -2840,12 +2840,7 @@ pub const Program = struct {
                 .word => invariant("a loop handed a step slot to a call whose table reads its inputs"),
             }, &visiting);
             const capacity: u32 = if (bytes == 0) 0 else self.result.erased_capture_prefix + bytes;
-            const dyn = store.getCFStmt(site.stmt).dyn;
-            try store.replaceCFStmt(site.stmt, .{ .dyn = .{
-                .target = dyn.target,
-                .data = try store.addStmtRow(LIR.DynOp, .{ .erased_slot = .{ .capacity = capacity } }),
-                .next = dyn.next,
-            } }, store.stmtOrigin(site.stmt));
+            store.replaceStmtRow(store.getCFStmt(site.stmt).dyn.data, .{ .erased_slot = .{ .capacity = capacity } });
         }
     }
 

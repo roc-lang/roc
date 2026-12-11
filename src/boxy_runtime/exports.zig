@@ -251,8 +251,12 @@ pub fn roc_desc_closure_reuse(
     const old = reuse orelse return roc_desc_closure(callable_fn, record, hot_reload_code_ref, hot_reload_drop, hot_reload_copy);
     const record_desc = captureRecordDesc(record);
     const prefix = hotReloadPrefix(hot_reload_drop);
-    const old_capture = erased.capturePtr(old) + prefix;
-    const capacity = readWord(old_capture + @sizeOf(usize));
+    // A loop step slot's room is its own capacity word (design.md "Loop Step
+    // Slots"), whatever it holds; a heap callable's is its record's.
+    const capacity = if (erased.isSlot(old))
+        erased.slotCapacity(old) -| prefix
+    else
+        readWord(erased.capturePtr(old) + prefix + @sizeOf(usize));
     if (record_desc.size <= capacity and (unique != 0 or erased.isUnique(old))) {
         const payload = erased.payloadPtr(old);
         if (payload.on_drop) |old_drop| old_drop(erased.capturePtr(old), ops());

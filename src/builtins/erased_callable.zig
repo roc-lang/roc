@@ -304,14 +304,12 @@ pub fn fits(data_ptr: [*]u8, capture_size: usize) bool {
 }
 
 /// Make the frame storage at `data_ptr` an empty loop step slot with room
-/// for `capacity` capture bytes, of which the first `capture_prefix` are the
-/// hot-reload header (design.md "Loop Step Slots"). The storage is laid out
-/// as a frame callable's: 16 bytes ending in the refcount word, then the
-/// erased-callable header and the capture. The slot holds one reference,
-/// owned by the loop, and nothing to drop; a dynamic packing reads its
-/// capacity from the capture record's second word, so that word holds the
-/// record capacity when there is room for it.
-pub fn initSlot(data_ptr: [*]u8, capacity: usize, capture_prefix: usize) void {
+/// for `capacity` capture bytes, hot-reload header included (design.md
+/// "Loop Step Slots"). The storage is laid out as a frame callable's: 16
+/// bytes ending in the refcount word, then the erased-callable header and
+/// the capture. The slot holds one reference, owned by the loop, and nothing
+/// to drop.
+pub fn initSlot(data_ptr: [*]u8, capacity: usize) void {
     @as(*usize, @ptrCast(@alignCast(data_ptr - payload_alignment))).* = capacity;
     refcountPtr(data_ptr).* = utils.REFCOUNT_SLOT_UNIQUE;
     payloadPtr(data_ptr).* = .{
@@ -320,9 +318,6 @@ pub fn initSlot(data_ptr: [*]u8, capacity: usize, capture_prefix: usize) void {
         .on_copy = null,
         .capture_size = capacity,
     };
-    if (capacity >= capture_prefix + 2 * @sizeOf(usize)) {
-        @as(*align(1) usize, @ptrCast(capturePtr(data_ptr) + capture_prefix + @sizeOf(usize))).* = capacity - capture_prefix;
-    }
 }
 
 /// The entry of a slot no packing has filled. The producer of a loop's
@@ -507,7 +502,7 @@ test "a loop step slot is repacked in place while it holds one reference and the
     const ops = test_env.getOps();
     var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
     const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
-    initSlot(slot, 8, 0);
+    initSlot(slot, 8);
     try std.testing.expect(isSlot(slot));
     try std.testing.expect(isUnique(slot));
     try std.testing.expect(!isFrame(slot, .atomic));
@@ -548,7 +543,7 @@ test "a loop step slot too small or shared for a capture repacks into a fresh al
     var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
     const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
 
-    initSlot(slot, 4, 0);
+    initSlot(slot, 4);
     var wide = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const moved = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &wide, wide.len, .Immutable, ops);
     try std.testing.expect(@intFromPtr(slot) != @intFromPtr(moved));
@@ -556,7 +551,7 @@ test "a loop step slot too small or shared for a capture repacks into a fresh al
     try std.testing.expectEqualSlices(u8, &wide, capturePtr(moved)[0..wide.len]);
     free(moved, ops);
 
-    initSlot(slot, 8, 0);
+    initSlot(slot, 8);
     incref(slot, 1, ops);
     var narrow = [_]u8{ 9, 10 };
     const copied = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &narrow, narrow.len, .Immutable, ops);

@@ -8664,7 +8664,7 @@ pub const Interpreter = struct {
             .frame_alloc => unreachable, // handled above
             .erased_slot => |slot| {
                 const data = frameCallableData(frame, stmt_id);
-                builtins.erased_callable.initSlot(data, erased_callable_context_capture_offset + slot.capacity, 0);
+                builtins.erased_callable.initSlot(data, erased_callable_context_capture_offset + slot.capacity);
                 try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
             },
             .table_entry => |entry| {

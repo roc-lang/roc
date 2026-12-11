@@ -9926,13 +9926,6 @@ fn generateDyn(self: *Self, target_or_null: ?ProcLocalId, op: LIR.DynOp) Allocat
             try self.emitLocalGet(payload_ptr);
             try self.emitI32Const(@intCast(slot.capacity));
             try self.emitStoreOpSized(.i32, 4, 12);
-            // A dynamic packing reads the record capacity from the capture's
-            // second word.
-            if (slot.capacity >= 2 * wasm_word_size) {
-                try self.emitLocalGet(payload_ptr);
-                try self.emitI32Const(@intCast(slot.capacity));
-                try self.emitStoreOpSized(.i32, 4, @intCast(wasm_erased_callable_capture_offset + wasm_word_size));
-            }
             try self.emitLocalGet(payload_ptr);
             try self.bindReturnedScalar(dst, .i32);
         },

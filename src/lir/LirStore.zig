@@ -2015,6 +2015,19 @@ pub fn addStmtRow(self: *Self, comptime T: type, row: T) Allocator.Error!lir_def
     return .fromPosition(@intCast(index));
 }
 
+/// Replace the out-of-line statement row `id` names, in place, so the
+/// statement naming it stays within its procedure's body chunk. Only a
+/// lowering that fixes a row's contents after its body is recorded uses it,
+/// before any pass reads the row (design.md "Loop Step Slots").
+pub fn replaceStmtRow(self: *Self, id: anytype, row: @TypeOf(id).Row) void {
+    const Id = @TypeOf(id);
+    comptime std.debug.assert(isStmtRowId(Id));
+    std.debug.assert(id != .none);
+    std.debug.assert(self.body_coordinator == null);
+    const column = comptime stmtRowColumn(Id.Row);
+    self.stmt_rows[column].getPtrImmediate(id.position()).* = row;
+}
+
 /// The out-of-line statement row `id` names, which must not be `none`.
 pub fn stmtRow(self: *const Self, id: anytype) @TypeOf(id).Row {
     const Id = @TypeOf(id);

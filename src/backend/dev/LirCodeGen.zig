@@ -18228,7 +18228,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const data_offset = storage + @as(i32, builtins.erased_callable.payload_alignment);
                     try builder.addLeaArg(frame_ptr, data_offset);
                     try builder.addImmArg(@intCast(slot.capacity));
-                    try builder.addImmArg(@intCast(self.erased_capture_prefix));
                     try self.callBuiltin(&builder, .erased_callable_slot_init);
                     const reg = try self.allocTempGeneral();
                     try self.emitAddPtrImmAny(reg, frame_ptr, data_offset);
