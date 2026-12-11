@@ -941,9 +941,10 @@ pub inline fn maxCollectionLen(element_width: usize) usize {
     return max_collection_size / @max(element_width, 1);
 }
 
-// Roc-controlled sizes must crash rather than wrap to a tiny allocation that
-// the next write overruns, or to a length its capacity word cannot encode.
-// `noinline` keeps the cold path out of callers.
+/// Crash for a collection too large to hold. Roc-controlled sizes must crash
+/// rather than wrap to a tiny allocation that the next write overruns, or to
+/// a length its capacity word cannot encode. `noinline` keeps the cold path
+/// out of callers.
 pub noinline fn crashAllocationTooLarge(roc_ops: *RocOps) noreturn {
     roc_ops.crash(allocation_too_large_message);
 }
