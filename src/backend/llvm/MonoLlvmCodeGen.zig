@@ -13392,7 +13392,7 @@ pub const MonoLlvmCodeGen = struct {
                     "step_slot",
                 );
                 const data = try self.offsetPtr(storage, prefix);
-                _ = try self.callBuiltin(.erased_callable_slot_init, .void, &.{ ptr_ty, self.ptrSizedIntType() }, &.{
+                try self.callBuiltinVoid(.erased_callable_slot_init, &.{ ptr_ty, self.ptrSizedIntType() }, &.{
                     data,
                     builder.intValue(self.ptrSizedIntType(), step_slot.capacity) catch return error.OutOfMemory,
                 });
