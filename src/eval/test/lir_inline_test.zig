@@ -7274,13 +7274,16 @@ test "iter alloc static: runtime-count map wrapping is a self-containing set beh
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 6);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 8);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
@@ -7314,13 +7317,16 @@ test "iter alloc static: recursive map wrapping is a self-containing set behind 
 
     var ordinary = try lowerModuleWithOptions(allocator, source, .none, .{ .tag_reachability = true });
     defer ordinary.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 2);
+    // `Iter.map` and the `Iter.custom` under the range each build their own
+    // result record, and each copy of them boxes the recursive step closure
+    // it stores.
+    try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 3);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "packed_erased_fn_count", 0);
 
     var optimized = try lowerModuleWithOptions(allocator, source, .wrappers, .{ .tag_reachability = true });
     defer optimized.deinit(allocator);
-    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 9);
+    try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "box_box_count", 14);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "erased_call_count", 0);
     try expectReachableProcShapeFieldEqual(allocator, &optimized.lowered, "packed_erased_fn_count", 0);
 }
