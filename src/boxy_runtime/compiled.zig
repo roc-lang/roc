@@ -260,7 +260,7 @@ pub fn buildTag(desc: *const TypeDesc, discriminant: u32, dst: [*]u8, payloads: 
 /// Write a list of the given items, which `elem` describes, to `dst`.
 pub fn buildList(elem: *const TypeDesc, dst: *RocList, elems: []const [*]const u8, ops: *RocOps) void {
     if (elems.len == 0 or elem.size == 0) {
-        dst.* = zstList(elems.len, ops);
+        dst.* = zstList(elems.len);
         return;
     }
     const data = utils.allocateWithRefcount(utils.checkedByteCount(elems.len, elem.size, ops), elem.alignment, elem.flags.contains_refcounted, ops);
@@ -368,7 +368,7 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                 const to_elem = node.to.?.child.?;
                 const len = source.len();
                 if (len == 0 or to_elem.size == 0) {
-                    target.* = zstList(len, ops);
+                    target.* = zstList(len);
                     continue;
                 }
                 const data = utils.allocateWithRefcount(utils.checkedByteCount(len, to_elem.size, ops), to_elem.alignment, to_elem.flags.contains_refcounted, ops);
@@ -478,8 +478,8 @@ pub const ListOpRequest = extern struct {
 };
 
 /// A list of `len` zero-sized items and no spare capacity.
-fn zstList(len: u64, ops: *RocOps) RocList {
-    return RocList.zeroSized(len, len, ops);
+fn zstList(len: usize) RocList {
+    return RocList.zeroSized(len, len);
 }
 
 fn zstSublistLen(size: usize, start: u64, len: u64) usize {
@@ -535,20 +535,20 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             walk.copyBytes(req.out, at, e.width);
         },
         .append_unsafe => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(@as(u64, a.len()) + 1, ops)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listAppendUnsafe(a, req.element, e.width, &walk.elemCopy)),
         .concat => {
             const b = req.list2.?.*;
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(@as(u64, a.len()) + b.len(), ops)
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + b.len(), ops))
             else
                 list.listConcat(a, b, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, mode(req.unique_args, 1), ops));
         },
         .append_range_within => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(@as(u64, a.len()) +| count, ops)
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else if (count == 0)
                 a
             else
@@ -564,7 +564,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_range_within_unsafe => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(@as(u64, a.len()) +| count, ops)
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else if (count == 0)
                 a
             else
@@ -573,12 +573,12 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .append_sublist => {
             const count = req.n[1];
             writeList(req.out, if (e.width == 0)
-                a.zeroSizedKeeping(@as(u64, a.len()) +| count, ops)
+                a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) +| count, ops))
             else
                 list.listAppendSublist(a, req.list2.?.*, req.n[0], count, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .prepend => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(@as(u64, a.len()) + 1, ops)
+            a.zeroSizedKeeping(RocList.checkedZeroSizedLen(@as(u64, a.len()) + 1, ops))
         else
             list.listPrepend(a, e.alignment, req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, &walk.elemCopy, ops)),
         .swap => writeList(req.out, if (e.width == 0)
@@ -601,14 +601,14 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             writeList(req.out, out);
         },
         .clear => writeList(req.out, if (e.width == 0)
-            a.zeroSizedKeeping(0, ops)
+            a.zeroSizedKeeping(0)
         else
             list.listClear(a, e.alignment, e.width, e.rc, e.context, e.dec, m0, ops)),
         .sublist, .sublist_borrowed => {
             const start = req.n[0];
             const len = req.n[1];
             if (e.width == 0) {
-                writeList(req.out, zstList(zstSublistLen(a.len(), start, len), ops));
+                writeList(req.out, zstList(zstSublistLen(a.len(), start, len)));
             } else if (req.op == .sublist_borrowed) {
                 writeList(req.out, list.listSublistBorrowed(a, e.width, start, len, e.rc, ops));
             } else {
@@ -618,7 +618,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
         .drop_at => {
             if (e.width == 0) {
                 const size = a.len();
-                writeList(req.out, a.zeroSizedKeeping(if (req.n[0] >= @as(u64, @intCast(size))) size else size -| 1, ops));
+                writeList(req.out, a.zeroSizedKeeping(if (req.n[0] >= @as(u64, @intCast(size))) size else size -| 1));
             } else {
                 writeList(req.out, list.listDropAt(a, e.alignment, e.width, e.rc, req.n[0], e.context, e.inc, e.context, e.dec, m0, ops));
             }
@@ -655,7 +655,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             writeList(req.out, list.listSet(a, e.alignment, req.n[0], req.element, e.width, e.rc, e.context, e.inc, e.context, e.dec, set_mode, &walk.elemCopy, ops));
         },
         .with_capacity => writeList(req.out, if (e.width == 0)
-            RocList.zeroSized(0, req.n[0], ops)
+            RocList.zeroSized(0, req.n[0])
         else
             list.listWithCapacity(req.n[0], e.alignment, e.width, e.rc, null, &list.rcNone, ops)),
         .reserve, .reserve_for_append => {
@@ -667,7 +667,7 @@ pub fn listOp(req: *const ListOpRequest, ops: *RocOps) void {
             writeList(req.out, reserve(a, e.alignment, req.n[0], e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops));
         },
         .release_excess_capacity => writeList(req.out, if (e.width == 0)
-            zstList(a.len(), ops)
+            zstList(a.len())
         else
             list.listReleaseExcessCapacity(a, e.alignment, e.width, e.rc, e.context, e.inc, e.context, e.dec, m0, ops)),
         .reverse => writeList(req.out, if (e.width == 0)

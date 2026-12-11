@@ -911,7 +911,7 @@ pub inline fn rcConstant(refcount: isize) bool {
 /// The step never exceeds `maxCollectionLen(element_width)`, so a collection
 /// close to that limit can still grow to it.
 pub inline fn geometricGrowth(old_capacity: usize, element_width: usize) usize {
-    std.debug.assert(old_capacity <= maxCollectionLen(element_width));
+    std.debug.assert(!collectionTooLarge(old_capacity, element_width));
     const step = if (element_width == 0)
         old_capacity
     else if (old_capacity == 0)
@@ -922,7 +922,7 @@ pub inline fn geometricGrowth(old_capacity: usize, element_width: usize) usize {
         old_capacity * 2
     else
         (old_capacity * 3 + 1) / 2;
-    return @min(step, maxCollectionLen(element_width));
+    return if (collectionTooLarge(step, element_width)) maxCollectionLen(element_width) else step;
 }
 
 /// Crash message for an allocation whose size does not fit the address space.
@@ -951,10 +951,10 @@ pub noinline fn crashAllocationTooLarge(roc_ops: *RocOps) noreturn {
 /// Returns `count * element_width`, or crashes if the collection would exceed
 /// `max_collection_size`.
 ///
-/// A comparison rather than `@mulWithOverflow`: the builtins are inlined as
-/// unoptimized bitcode, and LLVM cannot fold the intrinsic's `i1` flag once it
-/// is spilled, so the guard would survive even for constant sizes. The
-/// division folds away for a constant width.
+/// A widened product rather than `@mulWithOverflow`: the builtins are inlined
+/// as unoptimized bitcode, and LLVM cannot fold the intrinsic's `i1` flag once
+/// it is spilled, so the guard would survive even for constant sizes. The
+/// widened product is one multiply, and folds away for constant sizes.
 pub inline fn checkedByteCount(count: usize, element_width: usize, roc_ops: *RocOps) usize {
     if (collectionTooLarge(count, element_width)) crashAllocationTooLarge(roc_ops);
     return count * element_width;
@@ -964,9 +964,11 @@ pub inline fn checkedByteCount(count: usize, element_width: usize, roc_ops: *Roc
 /// exceed `max_collection_size`. Separate so tests can reach it without
 /// crashing.
 pub inline fn collectionTooLarge(count: usize, element_width: usize) bool {
-    return count > maxCollectionLen(element_width);
+    const Wide = @Int(.unsigned, 2 * @bitSizeOf(usize));
+    return @as(Wide, count) * @max(element_width, 1) > max_collection_size;
 }
 
+/// Allocates memory with space for a reference count, for C compatibility
 /// Thin wrapper around allocateWithRefcount that preserves the C calling convention
 pub fn allocateWithRefcountC(
     data_bytes: usize,
