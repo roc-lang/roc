@@ -6452,14 +6452,15 @@ const Inserter = struct {
         position: usize,
         callee_sig: arc_sig.RcSig,
     ) ResourceError!bool {
-        if (!try self.groupSharesOtherOperand(span, position)) return false;
         const locals = self.store.getLocalSpan(span);
         const local = GuardedList.at(locals, position);
-        if (self.ownership.isProjection(local)) return true;
+        if (self.ownership.isProjection(local)) return try self.groupSharesOtherOperand(span, position);
         const place = self.ownershipPlaceLeader(local);
-        for (0..GuardedList.borrowLen(locals)) |other| {
-            if (other == position) continue;
-            if (callee_sig.paramMode(other) != .borrowed) continue;
+        // Borrowed positions are always tracked, so only their bits are walked.
+        var borrowed = callee_sig.borrowed_params & ~(arc_sig.paramBit(position) orelse 0);
+        while (borrowed != 0) : (borrowed &= borrowed - 1) {
+            const other: usize = @ctz(borrowed);
+            if (other >= GuardedList.borrowLen(locals)) break;
             const borrower = GuardedList.at(locals, other);
             if (!self.localContainsRefcounted(borrower)) continue;
             if (self.ownershipPlaceLeader(borrower) == place) return true;
