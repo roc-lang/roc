@@ -25,6 +25,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Ast = std.zig.Ast;
 
 const usage = "usage: arm32-encoding-oracle <zig executable> <work directory> [--check]";
 
@@ -164,22 +165,54 @@ fn callName(entry: Entry, report: Report) ![]const u8 {
     return entry.call[0..paren];
 }
 
-/// The public methods of `Emit` that take `self: *Self` and emit bytes.
-fn emitterNames(gpa: Allocator, emit_source: []const u8) ![]const []const u8 {
+/// The public methods of the struct `Emit` returns that take `self: *Self`
+/// and emit bytes.
+fn emitterNames(gpa: Allocator, emit_source: []const u8, report: Report) ![]const []const u8 {
+    const source = try gpa.dupeSentinel(u8, emit_source, 0);
+    const tree = try Ast.parse(gpa, source, .{ .mode = .zig });
+    if (tree.errors.len != 0) return report.fail("{s} does not parse", .{emit_path});
+
     var names: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, emit_source, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimStart(u8, raw, " ");
-        if (!std.mem.startsWith(u8, line, "pub fn ")) continue;
-        const rest = line["pub fn ".len..];
-        const paren = std.mem.findScalar(u8, rest, '(') orelse continue;
-        if (!std.mem.startsWith(u8, rest[paren + 1 ..], "self: *Self")) continue;
-        const name = rest[0..paren];
+    var container_buffer: [2]Ast.Node.Index = undefined;
+    const container = try emitStruct(tree, &container_buffer, report);
+    for (container.ast.members) |member| {
+        if (tree.nodeTag(member) != .fn_decl) continue;
+        const proto_node, _ = tree.nodeData(member).node_and_node;
+        var proto_buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, proto_node) orelse unreachable;
+        if (proto.visib_token == null) continue;
+        var params = proto.iterate(&tree);
+        const self_param = params.next() orelse continue;
+        const param_name = self_param.name_token orelse continue;
+        const param_type = self_param.type_expr orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(param_name), "self") or !std.mem.eql(u8, tree.getNodeSource(param_type), "*Self")) continue;
+        const name = tree.tokenSlice(proto.name_token orelse unreachable);
         for (non_emitting) |skip| {
             if (std.mem.eql(u8, name, skip)) break;
         } else try names.append(gpa, name);
     }
     return names.items;
+}
+
+/// The `struct { ... }` that the top-level `fn Emit` returns.
+fn emitStruct(tree: Ast, buffer: *[2]Ast.Node.Index, report: Report) Failure!Ast.full.ContainerDecl {
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) continue;
+        const proto_node, const body = tree.nodeData(decl).node_and_node;
+        var proto_buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, proto_node) orelse unreachable;
+        const name_token = proto.name_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(name_token), "Emit")) continue;
+        var statement_buffer: [2]Ast.Node.Index = undefined;
+        const statements = tree.blockStatements(&statement_buffer, body) orelse break;
+        for (statements) |statement| {
+            if (tree.nodeTag(statement) != .@"return") continue;
+            const value = tree.nodeData(statement).opt_node.unwrap() orelse break;
+            return tree.fullContainerDecl(buffer, value) orelse break;
+        }
+        break;
+    }
+    return report.fail("{s} has no `fn Emit` that returns a `struct`", .{emit_path});
 }
 
 fn contains(names: []const []const u8, name: []const u8) bool {
@@ -191,7 +224,7 @@ fn contains(names: []const []const u8, name: []const u8) bool {
 
 /// Fail unless every emitter has an entry and every entry calls an emitter.
 fn checkCoverage(gpa: Allocator, emit_source: []const u8, entries: []const Entry, report: Report) !void {
-    const emitters = try emitterNames(gpa, emit_source);
+    const emitters = try emitterNames(gpa, emit_source, report);
     var called: std.ArrayList([]const u8) = .empty;
     for (entries) |entry| try called.append(gpa, try callName(entry, report));
 
@@ -437,7 +470,7 @@ fn render(gpa: Allocator, entries: []const Entry, report: Report) ![]const u8 {
     }
 
     const source = try gpa.dupeSentinel(u8, out.written(), 0);
-    var tree = try std.zig.Ast.parse(gpa, source, .{ .mode = .zig });
+    var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
     if (tree.errors.len != 0) return report.fail("the generated tests do not parse; check the Zig calls in {s}", .{source_path});
     return tree.renderAlloc(gpa);
 }
@@ -471,17 +504,80 @@ test "a line without a bar is rejected" {
     try std.testing.expectEqualStrings("ci/arm32_encoding_oracle.s:1: expected `asm | zig call`\n", messages.buffered());
 }
 
-test "emitters are the pub methods taking self: *Self" {
+/// A cut-down `Emit.zig`: a top-level `fn Emit` returning the emitter struct,
+/// with methods that are and are not emitters, one signature wrapped as
+/// `zig fmt` wraps a long one.
+const test_emit_source =
+    \\pub fn fitsImmediate(self: *Self) bool {}
+    \\pub fn Emit(comptime machine_abi: Abi) type {
+    \\    return struct {
+    \\        const Self = @This();
+    \\        pub fn init(allocator: std.mem.Allocator) Self {}
+    \\        pub fn deinit(self: *Self) void {}
+    \\        pub fn codeOffset(self: *const Self) u64 {}
+    \\        fn emit32(self: *Self, inst: u32) Allocator.Error!void {}
+    \\        pub fn movRegReg(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {}
+    \\        pub fn vmovFloatRegs(
+    \\            self: *Self,
+    \\            dst: FloatReg,
+    \\            src: FloatReg,
+    \\        ) Allocator.Error!void {}
+    \\        pub fn encodeMovwMovt(top: bool, dst: GeneralReg, imm: u16) u32 {}
+    \\    };
+    \\}
+;
+
+test "emitters are the pub methods of Emit's struct taking self: *Self" {
+    var buffer: [256]u8 = undefined;
+    var discard: Io.Writer = .fixed(&buffer);
+    const report: Report = .{ .writer = &discard };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const names = try emitterNames(arena.allocator(),
-        \\        pub fn init(allocator: std.mem.Allocator) Self {
-        \\        pub fn deinit(self: *Self) void {
-        \\        pub fn codeOffset(self: *const Self) u64 {
-        \\        fn emit32(self: *Self, inst: u32) Allocator.Error!void {
-        \\        pub fn movRegReg(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
-        \\        pub fn encodeMovwMovt(top: bool, dst: GeneralReg, imm: u16) u32 {
-    );
-    try std.testing.expectEqual(@as(usize, 1), names.len);
+    const names = try emitterNames(arena.allocator(), test_emit_source, report);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("movRegReg", names[0]);
+    try std.testing.expectEqualStrings("vmovFloatRegs", names[1]);
+}
+
+test "checkCoverage reports emitters without an entry and entries calling no emitter" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const instructions: []const []const u8 = &.{"mov r0, r1"};
+    for ([_]struct { calls: []const []const u8, message: []const u8 }{
+        .{ .calls = &.{"movRegReg(.r0, .r1)"}, .message = "arm32 Emit methods without an oracle entry: vmovFloatRegs\n" },
+        .{ .calls = &.{ "movRegReg(.r0, .r1)", "vmovFloatRegs(.d0, .d1)", "codeOffset()" }, .message = "oracle entries call unknown Emit methods: codeOffset\n" },
+    }) |case| {
+        var buffer: [256]u8 = undefined;
+        var messages: Io.Writer = .fixed(&buffer);
+        const report: Report = .{ .writer = &messages };
+        var entries: std.ArrayList(Entry) = .empty;
+        for (case.calls, 1..) |call, line| try entries.append(arena.allocator(), .{ .line = line, .instructions = instructions, .call = call });
+        try std.testing.expectError(error.Reported, checkCoverage(arena.allocator(), test_emit_source, entries.items, report));
+        try std.testing.expectEqualStrings(case.message, messages.buffered());
+    }
+}
+
+test "render numbers repeated test names and escapes backslashes and quotes" {
+    var buffer: [256]u8 = undefined;
+    var discard: Io.Writer = .fixed(&buffer);
+    const report: Report = .{ .writer = &discard };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const word = [4]u8{ 0x00, 0xf0, 0x20, 0xe3 };
+    const entries = [_]Entry{
+        .{ .line = 1, .instructions = &.{"nop"}, .call = "nop()", .bytes = &word },
+        .{ .line = 2, .instructions = &.{"nop"}, .call = "nop()", .bytes = &word },
+        .{ .line = 3, .instructions = &.{"nop @ \\ \"q\""}, .call = "nop()", .bytes = &word },
+    };
+    const generated = try render(arena.allocator(), &entries, report);
+    for ([_][]const u8{
+        "test \"arm32 encoding: nop\" {",
+        "test \"arm32 encoding: nop (2)\" {",
+        "test \"arm32 encoding: nop @ \\\\ \\\"q\\\"\" {",
+    }) |name| {
+        if (std.mem.find(u8, generated, name) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ name, generated });
+            return error.TestExpectedEqual;
+        }
+    }
 }

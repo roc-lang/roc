@@ -15,6 +15,10 @@
 //! `main` on the host, so its arm32 object would only print a stored value.
 //! An expression's procedures are compiled for arm32 and run there.
 //!
+//! It also runs the executable the arm32 link smoke tool linked
+//! (ci/arm32_link_smoke.zig), whatever the filter, and compares what it
+//! prints with the smoke's `expected_stdout`.
+//!
 //! The cases cover what a 4-byte word changes: list and string fields,
 //! lengths and copies, small and big strings, three-word arguments and
 //! results, heap pointers, integer arithmetic, compares and conversions at
@@ -24,7 +28,7 @@
 //!
 //!     zig build run-check-arm32-linked
 //!
-//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <work directory> [filter]
+//! Usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [filter]
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,7 +37,9 @@ const eval = @import("eval");
 const backend = @import("backend");
 const base = @import("base");
 
-const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <work directory> [filter]";
+const link_smoke = @import("arm32_link_smoke.zig");
+
+const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [filter]";
 
 const Case = struct {
     name: []const u8,
@@ -87,6 +93,19 @@ const cases = [_]Case{
     .{ .name = "a list grows on the heap", .source = "List.append(List.append([1.U8, 2], 3), 4)", .expected = "[1, 2, 3, 4]" },
     .{ .name = "a list of U64s", .source = "List.map([1.U64, 4_294_967_296, 3], |x| x * 2)", .expected = "[2, 8589934592, 6]" },
     .{ .name = "a list of strings", .source = "List.map([\"x\", Str.repeat(\"y\", 20)], |s| Str.concat(s, \"!\"))", .expected = "[\"x!\", \"yyyyyyyyyyyyyyyyyyyy!\"]" },
+    // The host gives a block of 64 KiB or more a guard page right after
+    // it, so growing a list past that faults if roc_realloc copies the new
+    // length instead of only the old block's bytes.
+    .{
+        .name = "a list grows past 128 KiB",
+        .source =
+        \\{
+        \\    grow = |list, n| if n == 0 list else grow(List.append(list, n), n - 1)
+        \\    List.len(grow([], 100_000.U64))
+        \\}
+        ,
+        .expected = "100000",
+    },
     .{ .name = "List.get", .source = "(List.get([10.U32, 20, 30], 1), List.get([10.U32], 5))", .expected = "(Ok(20), Err(OutOfBounds))" },
     // Records, tags, boxes and closures.
     .{ .name = "a record of mixed widths", .source = "{ a: 1.U8, b: 5_000_000_000.U64, c: \"s\" }", .expected = "{ a: 1, b: 5000000000, c: \"s\" }" },
@@ -146,12 +165,17 @@ const cases = [_]Case{
 };
 
 /// The C host: the allocator and failure functions the builtins call, and a
-/// `main` that calls the case and prints the `Str` it returns.
+/// `main` that calls the case and prints the `Str` it returns. The allocator
+/// puts a guard page right after each block of 64 KiB or more, so a read
+/// past such a block faults.
 const host_c =
     \\#include <stddef.h>
     \\#include <stdint.h>
     \\#include <stdio.h>
     \\#include <stdlib.h>
+    \\#include <string.h>
+    \\#include <sys/mman.h>
+    \\#include <unistd.h>
     \\
     \\typedef struct {
     \\    uint8_t *bytes;
@@ -165,28 +189,67 @@ const host_c =
     \\    return (value + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
     \\}
     \\
+    \\/* What sits just below each block roc_alloc returns. */
+    \\typedef struct {
+    \\    void *raw;
+    \\    size_t length;
+    \\    size_t mapped_size; /* 0 for a malloc block */
+    \\} BlockHeader;
+    \\
+    \\static BlockHeader *block_header(void *ptr) {
+    \\    return (BlockHeader *)ptr - 1;
+    \\}
+    \\
+    \\static void allocation_failed(void) {
+    \\    fputs("allocation failed\n", stderr);
+    \\    exit(3);
+    \\}
+    \\
+    \\/* A block of this many bytes or more gets its own mapping, with a
+    \\ * PROT_NONE guard page right after its end. A read past the block then
+    \\ * faults instead of reading the next mapping, which qemu-user places
+    \\ * right after it. */
+    \\#define GUARDED_BLOCK_MIN 65536u
+    \\
+    \\static void *alloc_guarded(size_t length, size_t alignment) {
+    \\    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    \\    size_t data_size = align_forward(sizeof(BlockHeader) + alignment - 1u + length, page);
+    \\    size_t mapped_size = data_size + page;
+    \\    uint8_t *raw = mmap(NULL, mapped_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    \\    if (raw == MAP_FAILED) allocation_failed();
+    \\    uint8_t *guard = raw + data_size;
+    \\    if (mprotect(guard, page, PROT_NONE) != 0) allocation_failed();
+    \\    void *aligned = (void *)((uintptr_t)(guard - length) & ~(uintptr_t)(alignment - 1u));
+    \\    *block_header(aligned) = (BlockHeader){ .raw = raw, .length = length, .mapped_size = mapped_size };
+    \\    return aligned;
+    \\}
+    \\
     \\void *roc_alloc(size_t length, size_t alignment) {
-    \\    uint8_t *raw = malloc(length + alignment - 1u + sizeof(void *));
-    \\    if (raw == NULL) {
-    \\        fputs("allocation failed\n", stderr);
-    \\        exit(3);
-    \\    }
-    \\    uintptr_t aligned = align_forward((uintptr_t)(raw + sizeof(void *)), alignment);
-    \\    ((void **)aligned)[-1] = raw;
-    \\    return (void *)aligned;
+    \\    if (alignment < _Alignof(BlockHeader)) alignment = _Alignof(BlockHeader);
+    \\    if (length >= GUARDED_BLOCK_MIN) return alloc_guarded(length, alignment);
+    \\    uint8_t *raw = malloc(length + alignment - 1u + sizeof(BlockHeader));
+    \\    if (raw == NULL) allocation_failed();
+    \\    void *aligned = (void *)align_forward((uintptr_t)(raw + sizeof(BlockHeader)), alignment);
+    \\    *block_header(aligned) = (BlockHeader){ .raw = raw, .length = length, .mapped_size = 0 };
+    \\    return aligned;
     \\}
     \\
     \\void roc_dealloc(void *ptr, size_t alignment) {
     \\    (void)alignment;
-    \\    if (ptr != NULL) free(((void **)ptr)[-1]);
+    \\    if (ptr == NULL) return;
+    \\    BlockHeader header = *block_header(ptr);
+    \\    if (header.mapped_size != 0) {
+    \\        munmap(header.raw, header.mapped_size);
+    \\    } else {
+    \\        free(header.raw);
+    \\    }
     \\}
     \\
     \\void *roc_realloc(void *ptr, size_t new_length, size_t alignment) {
     \\    void *new_ptr = roc_alloc(new_length, alignment);
     \\    if (ptr != NULL) {
-    \\        uint8_t *from = ptr;
-    \\        uint8_t *to = new_ptr;
-    \\        for (size_t i = 0; i < new_length; i++) to[i] = from[i];
+    \\        size_t old_length = block_header(ptr)->length;
+    \\        memcpy(new_ptr, ptr, old_length < new_length ? old_length : new_length);
     \\        roc_dealloc(ptr, alignment);
     \\    }
     \\    return new_ptr;
@@ -269,6 +332,7 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     const zig_exe = args.next() orelse return report.fail(usage, .{});
     const builtins_obj = args.next() orelse return report.fail(usage, .{});
     const boxy_runtime_obj = args.next() orelse return report.fail(usage, .{});
+    const link_smoke_exe = args.next() orelse return report.fail(usage, .{});
     const work_dir = args.next() orelse return report.fail(usage, .{});
     const filter = args.next();
     if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
@@ -283,6 +347,11 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
 
     var ran: usize = 0;
     var failed: usize = 0;
+    ran += 1;
+    runLinkSmoke(gpa, io, link_smoke_exe, report) catch |err| switch (err) {
+        error.Reported => failed += 1,
+        else => return err,
+    };
     for (cases, 0..) |case, index| {
         if (filter) |wanted| if (std.mem.find(u8, case.name, wanted) == null) continue;
         for ([_]base.SpecializationStrategy{ .lss, .boxy }) |strategy| {
@@ -304,6 +373,18 @@ fn requireQemu(gpa: Allocator, io: Io, report: Report) !void {
         else => return err,
     };
     if (result.term != .exited or result.term.exited != 0) return report.fail("qemu-arm-static --version failed:\n{s}", .{result.stderr});
+}
+
+/// Run the link smoke executable, which must exit 0 and print exactly
+/// `expected_stdout`.
+fn runLinkSmoke(gpa: Allocator, io: Io, exe_path: []const u8, report: Report) !void {
+    const result = try std.process.run(gpa, io, .{ .argv = &.{ "qemu-arm-static", "-cpu", "cortex-a9", exe_path } });
+    if (result.term != .exited or result.term.exited != 0) {
+        return report.fail("FAIL link smoke: the program ended with {any}:\n{s}", .{ result.term, result.stderr });
+    }
+    if (!std.mem.eql(u8, result.stdout, link_smoke.expected_stdout)) {
+        return report.fail("FAIL link smoke:\n  expected: {s}\n  printed:  {s}", .{ link_smoke.expected_stdout, result.stdout });
+    }
 }
 
 fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {

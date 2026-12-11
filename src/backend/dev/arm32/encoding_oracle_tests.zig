@@ -296,8 +296,8 @@ test "arm32 encoding: sxtb r4, r5" {
 test "arm32 encoding: sxth r10, r12" {
     try expectEncoding(E.sxthRegReg, .{ .r10, .r12 }, &.{0xe6bfa07c});
 }
-test "arm32 encoding: ubfx r0, r1, #3, #5" {
-    try expectEncoding(E.ubfx, .{ .r0, .r1, 3, 5 }, &.{0xe7e401d1});
+test "arm32 encoding: ubfx r8, r9, #3, #5" {
+    try expectEncoding(E.ubfx, .{ .r8, .r9, 3, 5 }, &.{0xe7e481d9});
 }
 test "arm32 encoding: ubfx r2, r3, #31, #1" {
     try expectEncoding(E.ubfx, .{ .r2, .r3, 31, 1 }, &.{0xe7e02fd3});
@@ -305,8 +305,8 @@ test "arm32 encoding: ubfx r2, r3, #31, #1" {
 test "arm32 encoding: sbfx r4, r5, #0, #32" {
     try expectEncoding(E.sbfx, .{ .r4, .r5, 0, 32 }, &.{0xe7bf4055});
 }
-test "arm32 encoding: sbfx r6, r7, #8, #8" {
-    try expectEncoding(E.sbfx, .{ .r6, .r7, 8, 8 }, &.{0xe7a76457});
+test "arm32 encoding: sbfx r10, r12, #8, #8" {
+    try expectEncoding(E.sbfx, .{ .r10, .r12, 8, 8 }, &.{0xe7a7a45c});
 }
 test "arm32 encoding: b .+16" {
     try expectEncoding(E.b, .{16}, &.{0xea000002});
