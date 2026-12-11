@@ -4693,12 +4693,6 @@ pub const Timing = struct {
     /// Roots the checked-value writer completed, which no evaluator ran
     /// (design.md "Value-Form Roots").
     roots_completed_directly: TimingCounter = .{},
-    /// Process footprint range observed at burst boundaries. Compile-time
-    /// evaluation runs as bursts interleaved with checking, so the progress
-    /// reporter cannot window-sample it; the brackets that already time each
-    /// burst fold a footprint reading at the same points.
-    mem_min: MemMinCounter = MemMinCounter.init(unsampled_mem_min),
-    mem_max: MemMaxCounter = .{},
     native_emission_mutex: std.atomic.Mutex = .unlocked,
     native_emission: NativeProcCompiler.Metrics = .{},
     /// Detailed step durations and work counts (`Step`, `Count`), recorded
@@ -4837,8 +4831,6 @@ pub const Timing = struct {
             .roots_declared = self.roots_declared.load(),
             .roots_evaluated = self.roots_evaluated.load(),
             .roots_completed_directly = self.roots_completed_directly.load(),
-            .mem_min = self.mem_min.load(),
-            .mem_max = self.mem_max.load(),
             .native_emission = self.native_emission,
             .steps_ns = loadAll(step_count, &self.steps_ns),
             .counts = loadAll(count_count, &self.counts),
@@ -4873,15 +4865,12 @@ pub const Timing = struct {
         self.roots_declared.add(snapshot_value.roots_declared);
         self.roots_evaluated.add(snapshot_value.roots_evaluated);
         self.roots_completed_directly.add(snapshot_value.roots_completed_directly);
-        self.mem_min.min(snapshot_value.mem_min);
-        self.mem_max.max(snapshot_value.mem_max);
         for (&self.steps_ns, snapshot_value.steps_ns) |*counter, value| counter.add(value);
         for (&self.counts, snapshot_value.counts) |*counter, value| counter.add(value);
         for (&self.roots_by_kind, snapshot_value.roots_by_kind) |*counter, value| counter.add(value);
     }
 
     fn start(self: *Timing) i64 {
-        self.sampleMemory();
         return nowNs(self.std_io);
     }
 
@@ -4896,27 +4885,18 @@ pub const Timing = struct {
         self.roots_evaluated.add(count);
     }
 
-    fn sampleMemory(self: *Timing) void {
-        const bytes = base.process_memory.currentBytes() orelse return;
-        self.mem_min.min(bytes);
-        self.mem_max.max(bytes);
-    }
-
     fn finishExecution(self: *Timing, started_ns: i64) void {
-        self.sampleMemory();
         const elapsed: u64 = @intCast(@max(0, nowNs(self.std_io) - started_ns));
         self.execution_ns.add(elapsed);
     }
 
     /// Add the time since `started_ns` to `counter`, one of the module
-    /// object loading steps, without the footprint reading a burst boundary
-    /// takes.
+    /// object loading steps.
     fn finishUnitStep(self: *Timing, started_ns: i64, counter: *TimingCounter) void {
         counter.add(@intCast(@max(0, nowNs(self.std_io) - started_ns)));
     }
 
     fn finish(self: *Timing, started_ns: i64, phase: TimingPhase) void {
-        self.sampleMemory();
         const elapsed_ns: u64 = @intCast(@max(0, nowNs(self.std_io) - started_ns));
         switch (phase) {
             .total => self.total_ns.add(elapsed_ns),
@@ -4928,13 +4908,7 @@ pub const Timing = struct {
     }
 };
 
-const MemMinCounter = base.ConcurrentU64;
-const MemMaxCounter = base.ConcurrentU64;
 const TimingCounter = base.ConcurrentU64;
-
-/// The `mem_min` before any footprint sample: above every footprint, so
-/// folding a sample in with `min` keeps the sample.
-pub const unsampled_mem_min: u64 = std.math.maxInt(u64);
 
 /// Immutable compile-time finalization timings for progress reporting.
 pub const TimingSnapshot = struct {
@@ -4952,9 +4926,6 @@ pub const TimingSnapshot = struct {
     roots_declared: u64 = 0,
     roots_evaluated: u64 = 0,
     roots_completed_directly: u64 = 0,
-    /// The smallest sampled process footprint, or `unsampled_mem_min`.
-    mem_min: u64 = unsampled_mem_min,
-    mem_max: u64 = 0,
     native_emission: NativeProcCompiler.Metrics = .{},
     steps_ns: [Timing.step_count]u64 = @splat(0),
     counts: [Timing.count_count]u64 = @splat(0),
@@ -4992,8 +4963,6 @@ test "shared lowering timing preserves full snapshots through aggregation" {
         .store_results_ns = 113,
         .unit_compose_ns = 117,
         .unit_load_ns = 119,
-        .mem_min = 127,
-        .mem_max = 131,
         .native_emission = .{ .tasks_submitted = 3, .procedures_emitted = 5, .procedures_reused = 7, .peak_inflight_fragments = 2 },
     };
     var first = Timing.init(std.testing.io);
@@ -5009,8 +4978,6 @@ test "shared lowering timing preserves full snapshots through aggregation" {
     const result = second.snapshot();
     try std.testing.expectEqualDeep(expected_lowering.snapshot(), result.lowering);
     try std.testing.expectEqual(@as(u64, 202), result.total_ns);
-    try std.testing.expectEqual(@as(u64, 127), result.mem_min);
-    try std.testing.expectEqual(@as(u64, 131), result.mem_max);
     try std.testing.expectEqual(@as(u64, 6), result.native_emission.tasks_submitted);
     try std.testing.expectEqual(@as(u64, 10), result.native_emission.procedures_emitted);
     try std.testing.expectEqual(@as(u64, 14), result.native_emission.procedures_reused);

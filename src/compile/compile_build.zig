@@ -242,7 +242,9 @@ pub const BuildEnv = struct {
     /// The lowering of the module objects a `.boxy` compile-time evaluation
     /// links against.
     boxy_object_lowering: ?@import("coordinator.zig").BoxyObjectLowering = null,
-    /// Let a caller declare a test plan from prepared artifacts before CTFE.
+    /// Leave `finishCheckedProgram` to the caller of `compileDiscovered`, so
+    /// it can declare a test plan from prepared artifacts first, or time and
+    /// sample finishing the checked program as a phase of its own.
     defer_post_check: bool = false,
     // Cache manager for compiled modules
     cache_manager: ?*CacheManager = null,

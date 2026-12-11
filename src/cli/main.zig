@@ -6662,8 +6662,7 @@ fn lowerDiscoveredLir(
     runtime_lowering.target.host_boundary_digests = true;
     build_env.setRuntimeLowering(runtime_lowering);
 
-    if (reporter) |r| r.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         if (reporter) |r| r.fail();
         _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
         return err;
@@ -6679,7 +6678,6 @@ fn lowerDiscoveredLir(
         if (reporter) |r| r.fail();
         return error.TypeCheckingFailed;
     }
-    if (reporter) |r| try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), r, build_env.getTimingInfo());
 
     const root_artifact = build_env.executableRootCheckedArtifact();
     const imported_artifacts = try build_env.collectImportedArtifactViews(ctx.gpa, root_artifact);
@@ -6884,8 +6882,7 @@ fn lowerRunUnits(
         lowering.link_reads_pieces = false;
     };
 
-    reporter.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         reporter.fail();
         _ = try renderDrainedBuildEnvReports(ctx, build_env, display_path);
         return err;
@@ -6899,7 +6896,6 @@ fn lowerRunUnits(
         reporter.fail();
         return error.TypeCheckingFailed;
     }
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), reporter, build_env.getTimingInfo());
 
     const root_artifact = build_env.executableRootCheckedArtifact();
     // A `provides` entry whose type is erroneous declares no host ABI, so no
@@ -10509,13 +10505,11 @@ fn typeCheckBuildCommand(
     build_env: *BuildEnv,
     reporter: *progress.Reporter,
 ) CliMainError!struct { CheckDiagnosticCounts, roc_target.TargetsConfig } {
-    reporter.begin("Type Checking");
-    build_env.compileDiscovered() catch |err| {
+    compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter) catch |err| {
         reporter.fail();
         try renderDiagnostics(ctx, build_env);
         return err;
     };
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), reporter, build_env.getTimingInfo());
 
     const diag = try build_env.renderDiagnostics(ctx.io.stderr(), ctx.reportConfig(.stderr));
     const total_warning_count = diag.warnings + try optimizedDbgWarningsForBuild(ctx, build_env, args.opt);
@@ -17726,7 +17720,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         // also handles modules that have no executable ownership anchor.
         build_env.setRuntimeLowering(runtime_config);
     }
-    build_env.finishCheckedProgram() catch |err| {
+    finishCheckedProgramPhase(ctx.arena, ctx.reportConfig(.stderr), &build_env, &reporter) catch |err| {
         _ = try build_env.renderDiagnostics(stderr, ctx.reportConfig(.stderr));
         return err;
     };
@@ -17737,7 +17731,6 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
         if (report.severity.isError()) diag.errors += 1 else diag.warnings += 1;
         reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(ctx.reportConfig(.stderr)), ctx.reportConfig(.stderr)) catch {};
     };
-    try finishFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, build_env.getTimingInfo());
     reporter.recordCounters("Test outcome admission", &.{
         .{ .name = "Checked dependency records", .count = test_plan.entries.len },
         .{ .name = "Roots reused from outcome files", .count = reused_roots },
@@ -19453,7 +19446,7 @@ test "typing reuse work counters display zero-duration hits without inference" {
     defer reporter.deinit();
     reporter.start();
     reporter.begin("Type Checking");
-    try finishFrontEndPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
+    try endCheckingPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
     reporter.finish();
     const output = buf.written();
     try std.testing.expect(std.mem.find(u8, output, "Type Inference") == null);
@@ -19594,7 +19587,6 @@ fn recordPostCheckLowering(
     reporter.recordCompletedWithBreakdown(
         aggregate_post_check_lowering_phase_name,
         postCheckLoweringTotalNs(snapshot),
-        .{},
         measuredSubTimings(&subs_buf, &postCheckLoweringBreakdown(snapshot)),
     );
     recordLoweringCounters(reporter, snapshot, strategy, "");
@@ -19674,7 +19666,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         };
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Lambda-Set Solving Detail", snapshot.lambda_solve_ns, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Lambda-Set Solving Detail", snapshot.lambda_solve_ns, measured);
     }
     {
         var rows: [Pipeline.BoxyTiming.step_count]progress.SubTiming = undefined;
@@ -19683,7 +19675,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         }
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Lowering Detail", snapshot.boxy_lowering_ns, measured);
         var counters: [Pipeline.BoxyTiming.worker_kind_count + 1]progress.Counter = undefined;
         inline for (@typeInfo(std.meta.Tag(postcheck.Boxy.Lower.WorkerKey)).@"enum".field_names, 0..) |name, index| {
             counters[index] = .{ .name = "Workers lowered: " ++ name, .count = snapshot.boxy_workers_by_kind[index] };
@@ -19706,7 +19698,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
         }
         var buf: [rows.len]progress.SubTiming = undefined;
         const measured = measuredSubTimings(&buf, &rows);
-        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Unit Steps (summed)", total, .{}, measured);
+        if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Boxy Unit Steps (summed)", total, measured);
     }
     if (!snapshot.units.isEmpty()) {
         var rows: [Pipeline.UnitRecords.capacity + 1]progress.TableRow = undefined;
@@ -19749,7 +19741,7 @@ fn recordChunkedBreakdown(reporter: *progress.Reporter, name: []const u8, contin
     var start: usize = 0;
     while (start < rows.len) {
         const end = @min(rows.len, start + progress.max_subphase_rows);
-        reporter.recordCompletedWithBreakdown(if (start == 0) name else continued, total_ns, .{}, rows[start..end]);
+        reporter.recordCompletedWithBreakdown(if (start == 0) name else continued, total_ns, rows[start..end]);
         start = end;
     }
 }
@@ -19812,8 +19804,8 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
             },
         };
     }
-    if (before_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "LIR Pass Steps", snapshot.lir_passes_ns, .{}, before[0..before_len]);
-    if (after_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Post-ARC Steps", after_total, .{}, after[0..after_len]);
+    if (before_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "LIR Pass Steps", snapshot.lir_passes_ns, before[0..before_len]);
+    if (after_len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "Post-ARC Steps", after_total, after[0..after_len]);
 }
 
 fn arcStepLabel(step: lir.CheckedPipeline.ArcTiming.Step) []const u8 {
@@ -19854,7 +19846,7 @@ fn recordArcDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeline.T
     }
     var buf: [rows.len]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &rows);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "ARC Detail", snapshot.arc_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown(prefix ++ "ARC Detail", snapshot.arc_ns, measured);
 }
 
 fn codegenStepLabel(step: lir.CheckedPipeline.CodegenStep) []const u8 {
@@ -19893,7 +19885,7 @@ fn recordCodegenDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
     var buf: [rows.len]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &rows);
     if (measured.len == 0) return;
-    reporter.recordCompletedWithBreakdown(prefix ++ "Unit Codegen Detail (summed)", snapshot.boxy_unit_codegen_ns, .{}, measured);
+    reporter.recordCompletedWithBreakdown(prefix ++ "Unit Codegen Detail (summed)", snapshot.boxy_unit_codegen_ns, measured);
     var counts: [Pipeline.codegen_count_count]progress.Counter = undefined;
     inline for (@typeInfo(Pipeline.CodegenCount).@"enum".field_names, 0..) |name, index| {
         counts[index] = .{ .name = name, .count = snapshot.codegen_counts[index] };
@@ -19955,7 +19947,6 @@ fn recordDevTestExecution(reporter: *progress.Reporter, timing: *const eval.test
     reporter.recordCompletedWithBreakdown(
         "Dev Codegen + Execution",
         total_ns,
-        .{},
         &devTestExecutionBreakdown(snapshot),
     );
     reporter.recordCounters("Test backend work", &.{
@@ -20529,21 +20520,51 @@ test "timings display every Monotype graph counter" {
     }
 }
 
-/// End the front-end phase. Whole-program finalization runs after every
-/// module is checked, inside the same call, so its wall time is reported as
-/// its own phase and excluded from Type Checking.
+/// The reporter phase that finishes the checked program: the shared
+/// program's lowering and its compile-time evaluation.
+const checked_program_phase_name = "Shared Lowering + Compile-Time Eval";
+
+/// Check the discovered modules, then finish the checked program, each as
+/// its own reporter phase. The reporter samples memory over each phase's own
+/// window, so a footprint peak while the checked program is finished is
+/// charged to that phase rather than to Type Checking.
+fn compileDiscoveredInPhases(
+    gpa: Allocator,
+    config: reporting.ReportingConfig,
+    build_env: *BuildEnv,
+    reporter: ?*progress.Reporter,
+) compile.build.CompileDiscoveredError!void {
+    build_env.defer_post_check = true;
+    if (reporter) |r| r.begin("Type Checking");
+    build_env.compileDiscovered() catch |err| {
+        if (reporter) |r| try endCheckingPhase(gpa, config, r, build_env.getTimingInfo());
+        return err;
+    };
+    try finishCheckedProgramPhase(gpa, config, build_env, reporter);
+}
+
+/// End the active Type Checking phase, then finish the checked program in a
+/// phase of its own.
+fn finishCheckedProgramPhase(
+    gpa: Allocator,
+    config: reporting.ReportingConfig,
+    build_env: *BuildEnv,
+    reporter: ?*progress.Reporter,
+) compile.build.CompileDiscoveredError!void {
+    if (reporter) |r| {
+        try endCheckingPhase(gpa, config, r, build_env.getTimingInfo());
+        r.begin(checked_program_phase_name);
+    }
+    defer if (reporter) |r| endCheckedProgramPhase(r, build_env.getTimingInfo());
+    try build_env.finishCheckedProgram();
+}
+
+/// End the active Type Checking phase with its front-end breakdown and record
+/// the checking detail `--timings` prints after the phases.
 /// Packages without a shorthand are labeled by their path, which is shown
 /// relative to `config`'s working directory.
-fn finishFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype) Allocator.Error!void {
-    return finishFrontEndPhaseExcluding(gpa, config, reporter, timing, 0);
-}
-
-fn finishCheckFrontEndPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, result: *const CheckResult) Allocator.Error!void {
-    try finishFrontEndPhase(gpa, config, reporter, result.timing);
-}
-
-fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype, extra_excluded_ns: u64) Allocator.Error!void {
-    reporter.endWithBreakdownExcluding(&frontEndBreakdown(timing), timing.program_finalization_ns + extra_excluded_ns);
+fn endCheckingPhase(gpa: Allocator, config: reporting.ReportingConfig, reporter: *progress.Reporter, timing: anytype) Allocator.Error!void {
+    reporter.endWithBreakdown(&frontEndBreakdown(timing));
     const slowest = timing.slowest_type_checks.slice();
     var names = std.heap.ArenaAllocator.init(gpa);
     defer names.deinit();
@@ -20561,27 +20582,26 @@ fn finishFrontEndPhaseExcluding(gpa: Allocator, config: reporting.ReportingConfi
         .{ .name = "Full checked-artifact hits", .count = timing.checking_work.artifact_hits },
         .{ .name = "Checked publications", .count = timing.checking_work.publications },
     });
+}
+
+/// End the active checked-program phase with the breakdown of its shared
+/// lowering and compile-time evaluation, then record their detail. The
+/// breakdown's rows are summed over interleaved programs, so only the
+/// phase's own row carries a memory range.
+fn endCheckedProgramPhase(reporter: *progress.Reporter, timing: anytype) void {
     const compile_time = timing.compile_time_evaluation;
-    if (timing.program_finalization_ns != 0) {
-        var subs_buf: [18]progress.SubTiming = undefined;
+    var subs_buf: [18]progress.SubTiming = undefined;
+    reporter.endWithParentBreakdown(measuredSubTimings(&subs_buf, &compileTimeEvaluationBreakdown(compile_time)));
+    // The shared program's Monotype sub-phases, as the runtime program's
+    // breakdown shows them.
+    if (compile_time.lowering.monotype_ns != 0) {
+        var monotype_buf: [monotype_breakdown_rows]progress.SubTiming = undefined;
+        const rows = postCheckLoweringBreakdown(compile_time.lowering);
         reporter.recordCompletedWithBreakdown(
-            "Shared Lowering + Compile-Time Eval",
-            timing.program_finalization_ns,
-            .{ .min = compile_time.mem_min, .max = compile_time.mem_max },
-            measuredSubTimings(&subs_buf, &compileTimeEvaluationBreakdown(compile_time)),
+            "Shared Monotype Lowering Detail",
+            compile_time.lowering.monotype_ns,
+            measuredSubTimings(&monotype_buf, rows[0..monotype_breakdown_rows]),
         );
-        // The shared program's Monotype sub-phases, as the runtime program's
-        // breakdown shows them.
-        if (compile_time.lowering.monotype_ns != 0) {
-            var monotype_buf: [monotype_breakdown_rows]progress.SubTiming = undefined;
-            const rows = postCheckLoweringBreakdown(compile_time.lowering);
-            reporter.recordCompletedWithBreakdown(
-                "Shared Monotype Lowering Detail",
-                compile_time.lowering.monotype_ns,
-                .{ .min = compile_time.mem_min, .max = compile_time.mem_max },
-                measuredSubTimings(&monotype_buf, rows[0..monotype_breakdown_rows]),
-            );
-        }
     }
     if (timing.program_finalization_ns != 0) recordCompileTimeDetail(reporter, timing.program_finalization_ns, compile_time);
     if (compile_time.roots_declared != 0 or compile_time.roots_completed_directly != 0) {
@@ -20612,7 +20632,7 @@ fn recordPublicationDetail(reporter: *progress.Reporter, work: compile.package.C
     }
     var buf: [PublicationTiming.step_count]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &steps);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Checked Publication Detail", work.publication_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Checked Publication Detail", work.publication_ns, measured);
 }
 
 fn publicationStepLabel(step: check.CheckedArtifact.PublicationTiming.Step) []const u8 {
@@ -20701,7 +20721,7 @@ fn recordCompileTimeDetail(reporter: *progress.Reporter, total_ns: u64, snapshot
     }
     var buf: [CtfeTiming.step_count]progress.SubTiming = undefined;
     const measured = measuredSubTimings(&buf, &steps);
-    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Compile-Time Eval Detail", total_ns, .{}, measured);
+    if (measured.len != 0) reporter.recordCompletedWithBreakdown("Compile-Time Eval Detail", total_ns, measured);
     const kind_count = CtfeTiming.root_kind_count;
     var counters: [CtfeTiming.count_count + kind_count]progress.Counter = undefined;
     inline for (@typeInfo(CtfeTiming.Count).@"enum".field_names, 0..) |name, index| {
@@ -20796,7 +20816,7 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
         reporter.begin("Type Checking");
         var slowest_type_checks: compile.package.SlowestTypeChecks = .{};
         slowest_type_checks.offer("pdf", "KernelFont", 7 * std.time.ns_per_ms);
-        try finishFrontEndPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, .{
+        const timing = .{
             .tokenize_parse_ns = @as(u64, 0),
             .canonicalize_ns = @as(u64, 0),
             .canonicalize_diagnostics_ns = @as(u64, 0),
@@ -20808,7 +20828,10 @@ test "shared lowering reporting preserves counters for runtime reuse and continu
             .compile_time_evaluation = shared_input,
             .compile_time_counters = shared_input,
             .slowest_type_checks = slowest_type_checks,
-        });
+        };
+        try endCheckingPhase(std.testing.allocator, reporting.ReportingConfig.initForTesting(), &reporter, timing);
+        reporter.begin(checked_program_phase_name);
+        endCheckedProgramPhase(&reporter, timing);
         var runtime = lir.CheckedPipeline.Timing.init(std.testing.io);
         if (case.runtime_continuation) runtime.addSnapshot(.{
             // Recorded counters must survive even when a duration is zero.
@@ -21234,6 +21257,7 @@ test "a check failure is carried only by a report of error severity" {
 /// Resolving dependencies can download packages, so it is reported as its own
 /// phase rather than as part of Type Checking.
 fn buildForCheckWithOptionalMain(
+    ctx: *CliCtx,
     build_env: *BuildEnv,
     filepath: []const u8,
     main_filepath: ?[]const u8,
@@ -21244,11 +21268,8 @@ fn buildForCheckWithOptionalMain(
         if (reporter) |r| r.end();
         return err;
     };
-    if (reporter) |r| {
-        r.end();
-        r.begin("Type Checking");
-    }
-    try build_env.compileDiscovered();
+    if (reporter) |r| r.end();
+    try compileDiscoveredInPhases(ctx.arena, ctx.reportConfig(.stderr), build_env, reporter);
 }
 
 /// Check a Roc file using BuildEnv and preserve the BuildEnv for further processing
@@ -21289,7 +21310,7 @@ fn checkFileWithBuildEnvPreserved(
     errdefer build_env.deinit();
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
-    buildForCheckWithOptionalMain(&build_env, filepath, main_filepath, reporter) catch |err| {
+    buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
         const drained = try drainReportedCheckFailure(&build_env, err);
         return CheckResultWithBuildEnv{
             .check_result = try collectCheckResult(ctx, &build_env, drained, true),
@@ -21341,7 +21362,7 @@ fn checkFileWithBuildEnv(
     defer build_env.deinit();
     applySyntheticDefaultAppMapping(&build_env, synthetic_default_app);
 
-    buildForCheckWithOptionalMain(&build_env, filepath, main_filepath, reporter) catch |err| {
+    buildForCheckWithOptionalMain(ctx, &build_env, filepath, main_filepath, reporter) catch |err| {
         const drained = try drainReportedCheckFailure(&build_env, err);
         return collectCheckResult(ctx, &build_env, drained, false);
     };
@@ -21622,12 +21643,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             };
             defer default_result.deinit(ctx.gpa);
             const check_result = &default_result.result_with_env.check_result;
-
-            if (builtin.target.cpu.arch == .wasm32) {
-                reporter.end();
-            } else {
-                try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, check_result);
-            }
             reporter.finish();
 
             try writeDefaultAppCheckWatchInputs(ctx, file_path, &default_result);
@@ -21656,12 +21671,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
         };
         defer result_with_env.deinit(ctx.gpa);
         const check_result = &result_with_env.check_result;
-
-        if (builtin.target.cpu.arch == .wasm32) {
-            reporter.end();
-        } else {
-            try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, check_result);
-        }
         reporter.finish();
 
         try writeWatchInputsFile(ctx, file_path, &result_with_env.build_env, extra_paths);
@@ -21694,12 +21703,6 @@ fn rocCheck(ctx: *CliCtx, args_in: cli_args.CheckArgs, arg0: []const u8) RocChec
             return handleProcessFileError(err, stderr, args.path);
         };
     defer check_result.deinit(ctx.gpa);
-
-    if (builtin.target.cpu.arch == .wasm32) {
-        reporter.end();
-    } else {
-        try finishCheckFrontEndPhase(ctx.arena, ctx.reportConfig(.stderr), &reporter, &check_result);
-    }
     reporter.finish();
 
     return finishRocCheck(ctx, args, stdout, stderr, timer_start_ns, &check_result);

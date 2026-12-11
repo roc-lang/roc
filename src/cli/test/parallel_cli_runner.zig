@@ -636,6 +636,7 @@ const CustomCase = enum {
     generated_graph_2_100,
     generated_graph_200_5,
     issue_11133_llvm_emit_scaling,
+    issue_13443_type_checking_rss_window,
     list_builtin_inlined,
     default_platform_linux_disassembly,
     default_platform_build_x64glibc,
@@ -3825,6 +3826,7 @@ const subcommand_cases = [_]CliCase{
     // the lists.
     .{ .id = 0, .suite = .subcommands, .name = "large constant string lists build in dev within the perf guard (boxy)", .backend = .dev, .timeout_ms = 120_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/cli/LargeConstantStringListsBuildTime.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "reached unreachable code" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "spec-constr re-cloning keeps the inline scope chain bounded", .backend = .speed, .timeout_ms = 60_000, .body = .{ .command = .{ .args = &.{ "build", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/SpecConstrInlineScopeRebaseGrowth.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "successfully building" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "overflowed its stack memory" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "segmentation fault" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13443: --timings attributes Shared Lowering + Compile-Time Eval RSS peaks to that phase, not Type Checking", .timeout_ms = 300_000, .body = .{ .custom = .issue_13443_type_checking_rss_window } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11133: LLVM Optimize + Emit stays proportional to procedure count", .backend = .speed, .timeout_ms = 600_000, .scheduling = .exclusive, .body = .{ .custom = .issue_11133_llvm_emit_scaling } },
     // Repro for https://github.com/roc-lang/roc/issues/11783: a Stream pipeline
     // must specialize like the equivalent List pipeline. When the bug is live,
@@ -7482,6 +7484,7 @@ fn runCustomCase(
         .generated_graph_2_100 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 2, .symbols_per_file = 100 }),
         .generated_graph_200_5 => customGeneratedModuleGraph(io, allocator, &env, &timer, timeout_ms, .{ .roc_file_count = 200, .symbols_per_file = 5 }),
         .issue_11133_llvm_emit_scaling => customIssue11133LlvmEmitScaling(io, allocator, &env, &timer, timeout_ms),
+        .issue_13443_type_checking_rss_window => customIssue13443TypeCheckingRssWindow(io, allocator, &env, &timer, timeout_ms),
         .list_builtin_inlined => customListBuiltinInlined(io, allocator, &env, &timer, timeout_ms),
         .default_platform_linux_disassembly => customDefaultPlatformLinuxDisassembly(io, allocator, &env, &timer, timeout_ms),
         .default_platform_build_x64glibc => customDefaultPlatformBuild(io, allocator, &env, &timer, timeout_ms, .x64glibc),
@@ -16861,6 +16864,68 @@ fn countModuleCacheFiles(io: std.Io, allocator: Allocator, cache_path: []const u
         if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".data")) count += 1;
     }
     return count;
+}
+
+/// The `--timings` rows whose sampled RSS ranges the issue 13443 repro compares.
+const type_checking_phase_name = "Type Checking";
+const shared_lowering_phase_name = "Shared Lowering + Compile-Time Eval";
+
+fn customIssue13443TypeCheckingRssWindow(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    // Repro for https://github.com/roc-lang/roc/issues/13443.
+    //
+    // The Type Checking row's RSS window covers only frontend checking and
+    // checked publication, which run before Shared Lowering + Compile-Time
+    // Eval. This app's footprint peaks inside Shared Boxy Lowering, so the
+    // Type Checking row's high RSS is at most the high RSS reported for
+    // Shared Lowering + Compile-Time Eval.
+    const child_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check started");
+    const args: []const []const u8 = &.{ "check", "--no-color", "--no-cache", "--timings" };
+    const result = runRocInEnv(io, allocator, env, args, "test/cli/Issue11072HooksChainBuildTime.roc", .relative, &.{}, null, child_timeout_ms) catch |err|
+        return customInfraFailure(allocator, timer, "roc check spawn error: {}", .{err});
+    if (checkCommandExpectation(allocator, result, .{ .args = args, .exit = .success })) |message| {
+        return failureFromRun(allocator, timer, result, message);
+    }
+
+    const type_checking_high = timingsRowHighRssMb(result.stderr, type_checking_phase_name) orelse
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(allocator, "roc check --timings reported no RSS for the \"{s}\" row", .{type_checking_phase_name}) catch "missing Type Checking RSS");
+    const shared_high = timingsRowHighRssMb(result.stderr, shared_lowering_phase_name) orelse
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(allocator, "roc check --timings reported no RSS for the \"{s}\" row", .{shared_lowering_phase_name}) catch "missing Shared Lowering RSS");
+
+    if (type_checking_high > shared_high) {
+        return failureFromRun(allocator, timer, result, std.fmt.allocPrint(
+            allocator,
+            "\"{s}\" reported a peak of {d}MB, above the {d}MB peak of \"{s}\"; the Shared Lowering peak is attributed to Type Checking",
+            .{ type_checking_phase_name, type_checking_high, shared_high, shared_lowering_phase_name },
+        ) catch "Type Checking RSS exceeds Shared Lowering RSS");
+    }
+    return null;
+}
+
+/// Reads the high end of a `--timings` phase row's `, RSS <low> - <high>` (or
+/// `, RSS <high>`) range, in whole megabytes.
+fn timingsRowHighRssMb(stderr: []const u8, phase_name: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        const name_at = std.mem.find(u8, line, phase_name) orelse continue;
+        const after_name = line[name_at + phase_name.len ..];
+        // Phase rows pad the name with spaces before the duration.
+        if (!std.mem.startsWith(u8, after_name, "  ")) continue;
+        const rss_at = std.mem.find(u8, after_name, ", RSS ") orelse return null;
+        const range = std.mem.trimEnd(u8, after_name[rss_at + ", RSS ".len ..], " \r");
+        const high = if (std.mem.findLast(u8, range, " - ")) |dash| range[dash + 3 ..] else range;
+        if (!std.mem.endsWith(u8, high, "MB")) return null;
+        const digits = high[0 .. high.len - 2];
+        const whole = digits[0 .. std.mem.findScalar(u8, digits, '.') orelse digits.len];
+        return std.fmt.parseInt(u64, whole, 10) catch null;
+    }
+    return null;
 }
 
 /// The `--timings` row that covers LLVM's optimization pipeline and object
