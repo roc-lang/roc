@@ -5813,7 +5813,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const op = narrowEnum(MultiplyOp, ll.op);
             const lhs_local = GuardedList.at(args, 0);
             const source_kind = self.requireSimdKind(self.localLayout(lhs_local));
-            const destination_kind = self.simdKindForLayout(ll.ret_layout) orelse source_kind;
+            const destination_kind = self.requireSimdKind(ll.ret_layout);
             const lhs = try self.acquireVectorLocal(lhs_local, source_kind, 0);
             defer self.releaseAcquiredVector(lhs);
             var protected = floatRegMask(lhs.reg);
@@ -35002,6 +35002,40 @@ test "vector spill residency is independent of scalar local count" {
     try std.testing.expectEqual(@as(?u32, null), codegen.vector_local_by_reg.get(vector_reg));
     try std.testing.expect((codegen.codegen.free_float & (@as(u32, 1) << @backingInt(vector_reg))) != 0);
     try std.testing.expect(codegen.local_locations.get(@backingInt(vector_local)).? == .stack);
+}
+
+/// Lowers a wrapping multiply of two U32x4 locals into a U64 result layout,
+/// which no SIMD multiply has.
+fn simdMultiplyIntoNonVector(comptime CodeGen: type, target_usize: base.target.TargetUsize) Allocator.Error!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, target_usize);
+    defer layout_store.deinit();
+    var codegen = try CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer codegen.deinit();
+
+    const lhs = try addLocal(&store, .u32x4);
+    const rhs = try addLocal(&store, .u32x4);
+    for ([_]LocalId{ lhs, rhs }) |local| {
+        const reg = codegen.allocVectorReg().?;
+        try codegen.setLocalLocation(@backingInt(local), .{ .vector_reg = .{ .reg = reg, .kind = .u32x4 } });
+        codegen.trackVectorLocal(@backingInt(local), reg);
+    }
+    const args = try store.addLocalSpan(&.{ lhs, rhs });
+    _ = try codegen.generateSimdMultiply(
+        .{ .op = lir.LowLevel.simd_mul_wrap, .ret_layout = layout.Idx.u64 },
+        store.getLocalSpan(args),
+    );
+}
+
+test "a SIMD multiply with a non-vector result is a violated invariant" {
+    if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    try base.death_test.expectPanic(
+        "SIMD operand or result has non-vector layout",
+        simdMultiplyIntoNonVector,
+        .{ HostLirCodeGen, base.target.TargetUsize.native },
+    );
 }
 
 test "proc params and mutable list cells use distinct stack slots" {
