@@ -1112,7 +1112,7 @@ const Discovery = struct {
             const a = try self.resolved(pair[0]);
             const b = try self.resolved(pair[1]);
             if (std.meta.eql(a, b)) continue;
-            if (std.meta.eql(self.provenClass(a), self.provenClass(b))) continue;
+            if (self.proven_equal.count() != 0 and std.meta.eql(self.provenClass(a), self.provenClass(b))) continue;
             const entry = try self.assumed.getOrPut(self.allocator, .{ a, b });
             if (entry.found_existing) continue;
             if (self.trial_depth != 0) try self.trial_assumed.append(self.allocator, .{ a, b });

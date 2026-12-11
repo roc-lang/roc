@@ -17103,19 +17103,21 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
     }
 }
 
-// Issue 13413: matching the members of one lambda held at several equivalent
-// instantiations must not repeat the equality work once per candidate pairing. Each list holds `n` closures of
-// `make`'s lambda, all at one instance, and `apply_all` is instantiated at all
-// three lists, so classifying its occurrences compares sets holding `n`
-// members of one lambda on each side. Doubling `n` must at most about double
+// Issue 13413: matching the members of one lambda held at several
+// instantiations must not repeat the equality work once per candidate
+// pairing. Each list holds `n` closures of `make`'s lambda, and `apply_all` is
+// instantiated at all three lists, so classifying its occurrences compares
+// sets holding `n` members of one lambda on each side. With `mixed`, the
+// closures alternate between two instances, capturing an `I64` or a `U8`, so
+// some candidate pairings are unequal. Doubling `n` must at most about double
 // the member trials and the type pairs compared; the second increase is at
 // most twice the first.
-fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize) ![]u8 {
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll(
-        \\make = |k| |x| x + k
+        \\make = |k| |x| if k.to_str() == "" 0 else x
         \\
         \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
         \\
@@ -17125,7 +17127,10 @@ fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize) ![]u8 {
     );
     for (0..3) |list| {
         try w.print("    fs{d} = [", .{list});
-        for (0..n) |i| try w.print("make({d}.I64), ", .{i + list});
+        for (0..n) |i| {
+            const suffix = if (mixed and i % 2 == 1) "U8" else "I64";
+            try w.print("make({d}.{s}), ", .{ i + list, suffix });
+        }
         try w.writeAll("]\n");
     }
     try w.writeAll(
@@ -17138,13 +17143,13 @@ fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize) ![]u8 {
     return out.toOwnedSlice();
 }
 
-test "lambda set instances: matching repeated equivalent members grows linearly" {
+fn expectMemberMatchingLinear(mixed: bool) !void {
     const allocator = std.testing.allocator;
     const sizes = [_]usize{ 8, 16, 32 };
     var trials: [sizes.len]usize = undefined;
     var pairs: [sizes.len]usize = undefined;
     for (sizes, 0..) |n, index| {
-        const source = try repeatedMemberSource(allocator, n);
+        const source = try repeatedMemberSource(allocator, n, mixed);
         defer allocator.free(source);
         var specialized: postcheck.LambdaSolved.Instances.Census = .{};
         _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
@@ -17157,4 +17162,12 @@ test "lambda set instances: matching repeated equivalent members grows linearly"
         std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
         return error.TestUnexpectedResult;
     }
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    try expectMemberMatchingLinear(false);
+}
+
+test "lambda set instances: matching members at two instances grows linearly" {
+    try expectMemberMatchingLinear(true);
 }
