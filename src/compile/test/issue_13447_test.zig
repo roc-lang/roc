@@ -88,7 +88,7 @@ fn inspect(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLi
     };
 }
 
-fn expectCorrectUnderBothStrategies(source: []const u8) !void {
+fn expectCorrectUnderBothStrategies(source: []const u8) harness.LowerToLirHarnessError!void {
     inline for (.{ base.SpecializationStrategy.lss, base.SpecializationStrategy.boxy }) |strategy| {
         try harness.runLoweredInspection(source, .{ .specialization_strategy = strategy }, inspect);
     }
