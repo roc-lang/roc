@@ -1,5 +1,8 @@
 platform "glue-one-tag-heap-payload"
-	requires {} { answer : U64 -> Answer, boxed : U64 -> Boxed }
+	requires {
+		answer : U64 -> Answer,
+		boxed : U64 -> Boxed
+	}
 	exposes []
 	packages {}
 	provides {
@@ -9,7 +12,9 @@ platform "glue-one-tag-heap-payload"
 	targets: {}
 
 Frame := { window : U64 }
+
 Answer := [Frames(List(Frame))]
+
 Boxed := [Framed(Box(Frame))]
 
 answer_for_host : U64 -> Answer
