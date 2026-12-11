@@ -14,6 +14,7 @@ const std = @import("std");
 pub const unbundle = @import("unbundle.zig");
 pub const download = @import("download.zig");
 pub const localhost = @import("localhost.zig");
+pub const tar = @import("tar.zig");
 
 /// Shared `.tar.zst` format constants, referenced by both `unbundle` and `bundle`.
 pub const format = @import("format.zig");
@@ -45,6 +46,7 @@ pub const downloadAndExtract = download.downloadAndExtract;
 test {
     const tests = @import("test_unbundle.zig");
     std.testing.refAllDecls(tests);
+    _ = tar;
 }
 
 // `base.url.isBase58Char` re-expresses `base58.base58_alphabet` as character

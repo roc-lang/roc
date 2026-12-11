@@ -11,6 +11,7 @@ const private_file_permissions: std.Io.Dir.Permissions = if (@hasDecl(std.Io.Dir
 const base58 = @import("base58");
 const zstd = std.compress.zstd;
 const format = @import("format.zig");
+const tar = @import("tar.zig");
 
 // Constants
 const TAR_EXTENSION = format.TAR_EXTENSION;
@@ -713,34 +714,13 @@ pub fn unbundleStream(
 
     var file_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
     var link_name_buffer: [MAX_PATH_BYTES]u8 = undefined;
-    var tar_iterator = std.tar.Iterator.init(decompress_reader.reader(), .{
-        .file_name_buffer = &file_name_buffer,
-        .link_name_buffer = &link_name_buffer,
-    });
+    var tar_reader = tar.Reader.init(decompress_reader.reader(), &file_name_buffer, &link_name_buffer);
 
     var data_extracted = false;
 
     while (true) {
-        const maybe_entry = tar_iterator.next() catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.InvalidCharacter,
-            error.OutOfMemory,
-            error.Overflow,
-            error.PaxInvalidAttributeEnd,
-            error.PaxNullInKeyword,
-            error.PaxNullInValue,
-            error.PaxSizeAttrOverflow,
-            error.ReadFailed,
-            error.StreamTooLong,
-            error.TarHeader,
-            error.TarHeaderChksum,
-            error.TarHeadersTooBig,
-            error.TarInsufficientBuffer,
-            error.TarNumericValueNegative,
-            error.TarNumericValueTooBig,
-            error.TarUnsupportedHeader,
-            error.UnexpectedEndOfStream,
-            => {
+        const maybe_entry = tar_reader.next() catch |err| switch (err) {
+            error.InvalidTarHeader, error.ReadFailed => {
                 if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
                 return error.InvalidTarHeader;
             },
@@ -767,7 +747,7 @@ pub fn unbundleStream(
                 // below and propagates OOM.
                 errdefer extract_writer.finishFile() catch {};
 
-                tar_iterator.streamRemaining(entry, file_writer) catch |err| {
+                tar_reader.streamContent(entry, file_writer) catch |err| {
                     if (decompress_reader.limitExceeded()) return error.ExpandedSizeLimitExceeded;
                     return err;
                 };

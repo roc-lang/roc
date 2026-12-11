@@ -9,6 +9,8 @@
 //! We're being intentionally strict here:
 //! - For IPv4: We only accept exactly 127.0.0.1 (not the full 127.0.0.0/8 range)
 //! - For IPv6: We only accept exactly ::1 (not other loopback addresses)
+//! - Every address "localhost" resolves to must be one of those, so no
+//!   resolution that also names another machine is accepted
 //!
 //! std.c.addrinfo / std.c.getaddrinfo dropped Windows support in Zig 0.16 (the
 //! `ws2_32.addrinfo` field was removed). On Windows we call ws2_32 directly with
@@ -18,10 +20,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// IPv4 loopback address 127.0.0.1 in network byte order (big-endian).
-pub const IPV4_LOOPBACK_BE: u32 = 0x7F000001;
-/// IPv4 loopback address 127.0.0.1 as stored on little-endian hosts.
-pub const IPV4_LOOPBACK_LE: u32 = 0x0100007F;
+/// IPv4 loopback address 127.0.0.1 as `sockaddr.in.addr` holds it: in network
+/// byte order, read as a native integer.
+const ipv4_loopback: u32 = std.mem.nativeToBig(u32, 0x7F000001);
 
 /// Address family of a successfully verified loopback resolution.
 pub const ResolvedFamily = enum { ip4, ip6 };
@@ -32,8 +33,8 @@ pub const Error = error{
     NetworkError,
 };
 
-/// Resolve "localhost" and verify the result is a loopback address.
-/// Returns which address family matched, or an error.
+/// Resolve "localhost" and verify that every address it resolves to is a
+/// loopback address. Returns the family of the first one, or an error.
 pub fn resolveLoopback() Error!ResolvedFamily {
     if (builtin.os.tag == .windows) {
         const ws2 = struct {
@@ -74,17 +75,21 @@ pub fn resolveLoopback() Error!ResolvedFamily {
         defer ws2.freeaddrinfo(result);
         if (result == null) return error.LocalhostWasNotLoopback;
 
+        var first: ?ResolvedFamily = null;
         var addr_it = result;
         while (addr_it) |addr| : (addr_it = addr.ai_next) {
-            if (addr.ai_family == AF_INET) {
+            const family: ResolvedFamily = if (addr.ai_family == AF_INET) blk: {
                 const sa: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr.ai_addr.?));
-                if (sa.addr == IPV4_LOOPBACK_BE or sa.addr == IPV4_LOOPBACK_LE) return .ip4;
-            } else if (addr.ai_family == AF_INET6) {
+                if (sa.addr != ipv4_loopback) return error.LocalhostWasNotLoopback;
+                break :blk .ip4;
+            } else if (addr.ai_family == AF_INET6) blk: {
                 const sa6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(addr.ai_addr.?));
-                if (isIp6Loopback(sa6.addr)) return .ip6;
-            }
+                if (!isIp6Loopback(sa6.addr)) return error.LocalhostWasNotLoopback;
+                break :blk .ip6;
+            } else return error.LocalhostWasNotLoopback;
+            if (first == null) first = family;
         }
-        return error.LocalhostWasNotLoopback;
+        return first orelse error.LocalhostWasNotLoopback;
     } else {
         const hints: std.c.addrinfo = .{
             .flags = @bitCast(@as(u32, 0)),
@@ -103,21 +108,25 @@ pub fn resolveLoopback() Error!ResolvedFamily {
         defer if (result) |r| std.c.freeaddrinfo(r);
         if (result == null) return error.LocalhostWasNotLoopback;
 
+        var first: ?ResolvedFamily = null;
         var addr_it = result;
         while (addr_it) |addr| : (addr_it = addr.next) {
-            if (addr.family == std.posix.AF.INET) {
+            const family: ResolvedFamily = if (addr.family == std.posix.AF.INET) blk: {
                 const sa: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr.addr));
-                if (sa.addr == IPV4_LOOPBACK_BE or sa.addr == IPV4_LOOPBACK_LE) return .ip4;
-            } else if (addr.family == std.posix.AF.INET6) {
+                if (sa.addr != ipv4_loopback) return error.LocalhostWasNotLoopback;
+                break :blk .ip4;
+            } else if (addr.family == std.posix.AF.INET6) blk: {
                 const sa6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(addr.addr));
-                if (isIp6Loopback(sa6.addr)) return .ip6;
-            }
+                if (!isIp6Loopback(sa6.addr)) return error.LocalhostWasNotLoopback;
+                break :blk .ip6;
+            } else return error.LocalhostWasNotLoopback;
+            if (first == null) first = family;
         }
-        return error.LocalhostWasNotLoopback;
+        return first orelse error.LocalhostWasNotLoopback;
     }
 }
 
-/// Resolve "localhost" and require at least one loopback result.
+/// Resolve "localhost" and require every result to be a loopback address.
 pub fn requireLoopback() Error!void {
     _ = try resolveLoopback();
 }

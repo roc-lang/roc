@@ -235,8 +235,12 @@ fn makeUrlId(url: []const u8, prefix_start: usize, prefix_end: usize, suffix_sta
 /// version may appear anywhere between the scheme and the hash—as its own
 /// path segment, a filename prefix, or embedded in a segment like
 /// "v1.9.0-rc2"—but at most once.
+///
+/// A package URL has no fragment: a client never sends one to the server, so
+/// a hash after `#` would name nothing the server returns.
 pub fn parseUrlPath(url: []const u8) error{ InvalidUrl, InvalidVersion, AmbiguousVersion, NoHashInUrl }!ParsedUrl {
     const url_id_start = schemeContentStart(url) orelse return error.InvalidUrl;
+    if (std.mem.findScalar(u8, url, '#') != null) return error.InvalidUrl;
     const last_slash = std.mem.findLast(u8, url, "/") orelse return error.NoHashInUrl;
     if (last_slash < url_id_start) return error.NoHashInUrl;
 
@@ -291,10 +295,16 @@ pub fn parseUrlPath(url: []const u8) error{ InvalidUrl, InvalidVersion, Ambiguou
 /// Rejects all other HTTP URLs for security, and HTTPS URLs whose host is a
 /// bracketed IP literal such as `[::1]`, which the HTTPS client cannot
 /// connect to (`https://localhost` reaches IPv6 loopback instead).
+///
+/// Every byte must be a printable ASCII character (RFC 3986 allows nothing
+/// else unencoded). A URL is written verbatim into an HTTP request line, where
+/// a space, CR or LF would end the line and let the URL inject request text.
+/// This also rejects NUL, which package group keys use to separate the URL
+/// spans around a version.
 pub fn isSafeUrl(url: []const u8) bool {
-    // Package group keys use NUL to separate the URL spans around a version.
-    // Reject it before a URL can enter resolution or reach a fetcher.
-    if (std.mem.findScalar(u8, url, 0) != null) return false;
+    for (url) |byte| {
+        if (byte <= ' ' or byte >= 0x7f) return false;
+    }
 
     const uri = std.Uri.parse(url) catch return false;
     const host = (uri.host orelse return false).percent_encoded;

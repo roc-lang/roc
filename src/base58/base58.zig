@@ -55,9 +55,13 @@ pub fn encode(src: [hash_bytes]u8, dest: *[base58_hash_bytes]u8) []u8 {
 }
 
 /// Decodes a base58-encoded string back into a 256-bit hash.
-/// Returns `InvalidBase58` if the input contains invalid characters or overflows.
+/// Returns `InvalidBase58` if the input contains invalid characters, overflows,
+/// or is not the one string `encode` produces for its value: empty, or with a
+/// leading '1' (a zero digit) before other digits. Each hash therefore has
+/// exactly one accepted spelling.
 pub fn decode(src: []const u8) error{InvalidBase58}![hash_bytes]u8 {
-    if (src.len > base58_hash_bytes) return error.InvalidBase58;
+    if (src.len == 0 or src.len > base58_hash_bytes) return error.InvalidBase58;
+    if (src.len > 1 and src[0] == base58_alphabet[0]) return error.InvalidBase58;
 
     var result: u256 = 0;
     for (src) |c| {
@@ -131,6 +135,10 @@ test "decode invalid" {
         "l",
         "!",
         "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFH", // first that doesn't fit in u256
+        "", // encode never produces an empty string
+        "11", // zero is spelled "1"
+        "12", // leading zero digit before others
+        "1JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG", // too long even though the value fits
     };
     for (invalid) |c| {
         try std.testing.expectError(error.InvalidBase58, decode(c));

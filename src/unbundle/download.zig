@@ -21,6 +21,12 @@ pub const MAX_REDIRECTS: usize = 3;
 
 /// Resolve and validate a redirect before the next connection is opened.
 /// The returned URI borrows memory from `allocator`.
+///
+/// The target must pass `base.url.isSafeUrl`. It need not name the hash: the
+/// hash comes from the package URL, so a server may redirect to any path,
+/// such as a presigned URL with a query. A redirect never downgrades HTTPS to
+/// plain HTTP, and never moves from another host to this machine, so a
+/// remote server cannot make the download reach a loopback service.
 pub fn resolveRedirect(allocator: Allocator, current: std.Uri, location: []const u8) DownloadError!std.Uri {
     const current_url = try std.fmt.allocPrint(allocator, "{f}", .{std.Uri.fmt(&current, .all)});
     const buffer = try allocator.alloc(u8, current_url.len + location.len + 1);
@@ -28,8 +34,21 @@ pub fn resolveRedirect(allocator: Allocator, current: std.Uri, location: []const
     var remaining = buffer;
     const next = current.resolveInPlace(location.len, &remaining) catch return error.InvalidUrl;
     const next_url = try std.fmt.allocPrint(allocator, "{f}", .{std.Uri.fmt(&next, .all)});
-    _ = try validateUrl(next_url);
+    if (!base.url.isSafeUrl(next_url)) return error.InvalidUrl;
+    if (std.mem.eql(u8, current.scheme, "https") and !std.mem.eql(u8, next.scheme, "https")) return error.InvalidUrl;
+    if (!isLoopbackHost(current) and isLoopbackHost(next)) return error.InvalidUrl;
     return next;
+}
+
+/// Whether `uri`, which must already have passed `base.url.isSafeUrl`, names
+/// this machine: the hosts `routeFor` sends to a loopback address.
+fn isLoopbackHost(uri: std.Uri) bool {
+    const host = switch (uri.host.?) {
+        .raw, .percent_encoded => |text| text,
+    };
+    return std.mem.eql(u8, host, "localhost") or
+        std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "[::1]");
 }
 
 /// How one request of a download reaches its server.
@@ -155,7 +174,8 @@ pub fn downloadAndExtract(
     // Download to a temp file with unique random suffix
     // Buffer size: . + hash(~44) + _ + random(16) + .tmp + null = ~70 bytes, use 96 for safety
     var temp_filename_buf: [96]u8 = undefined;
-    const temp_filename = try downloadToFile(allocator, io, url, extract_dir, base58_hash, &temp_filename_buf);
+    const max_body_bytes: ?u64 = if (options.max_expanded_bytes) |max| maxCompressedBytes(max) else null;
+    const temp_filename = try downloadToFile(allocator, io, url, extract_dir, base58_hash, &temp_filename_buf, max_body_bytes);
 
     // Open the downloaded file for reading
     var temp_file = extract_dir.openFile(io, temp_filename, .{}) catch {
@@ -189,10 +209,20 @@ pub fn downloadAndExtract(
     return expanded_bytes;
 }
 
+/// The largest a zstd frame can be when it decompresses to at most `expanded`
+/// bytes: zstd's own `ZSTD_COMPRESSBOUND`. A bundle is one frame, so a
+/// download longer than this cannot expand within `expanded` bytes.
+pub fn maxCompressedBytes(expanded: u64) u64 {
+    const block_size: u64 = 128 * 1024;
+    const small_input_margin = if (expanded < block_size) (block_size - expanded) >> 11 else 0;
+    return expanded +| (expanded >> 8) +| small_input_margin;
+}
+
 /// Download HTTP response body to a file with a unique random suffix.
 /// Creates a temp file with format: .{prefix}_{random16}.tmp
 /// Uses exclusive file creation to prevent race conditions between processes.
 /// Returns the actual filename created via the filename_out buffer.
+/// A body longer than `max_body_bytes` fails with ExpandedSizeLimitExceeded.
 fn downloadToFile(
     allocator: *std.mem.Allocator,
     io: std.Io,
@@ -200,6 +230,7 @@ fn downloadToFile(
     dir: std.Io.Dir,
     filename_prefix: []const u8,
     filename_out: []u8,
+    max_body_bytes: ?u64,
 ) DownloadError![]const u8 {
     // Proxy configuration must outlive the clients, so its arena is declared first.
     var proxy_arena = std.heap.ArenaAllocator.init(allocator.*);
@@ -276,9 +307,9 @@ fn downloadToFile(
         var redirects: usize = 0;
         while (true) {
             const next = switch (try routeFor(uri)) {
-                .loopback_http => |address| try getLoopbackHttp(allocator.*, io, address, redirect_arena.allocator(), uri, redirects, &file_writer.interface),
-                .loopback_https => try getHttps(allocator.*, &loopback_client, redirect_arena.allocator(), uri, redirects, &file_writer.interface),
-                .remote_https => try getHttps(allocator.*, &remote_client, redirect_arena.allocator(), uri, redirects, &file_writer.interface),
+                .loopback_http => |address| try getLoopbackHttp(io, address, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
+                .loopback_https => try getHttps(&loopback_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
+                .remote_https => try getHttps(&remote_client, redirect_arena.allocator(), uri, redirects, max_body_bytes, &file_writer.interface),
             };
             uri = next orelse break;
             redirects += 1;
@@ -303,31 +334,36 @@ fn downloadToFile(
 /// Request `uri` over HTTPS with the standard client, writing an OK body to
 /// `out`. Returns the validated next URI when the server redirects.
 fn getHttps(
-    allocator: Allocator,
     client: *std.http.Client,
     redirect_arena: Allocator,
     uri: std.Uri,
     redirects: usize,
+    max_body_bytes: ?u64,
     out: *std.Io.Writer,
 ) DownloadError!?std.Uri {
-    var request = client.request(.GET, uri, .{ .redirect_behavior = .unhandled }) catch return error.HttpError;
+    var request = client.request(.GET, uri, .{
+        .redirect_behavior = .unhandled,
+        // A bundle is already zstd-compressed, so a content coding would only
+        // add a second decompression.
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+    }) catch return error.HttpError;
     defer request.deinit();
     request.sendBodiless() catch return error.HttpError;
     var head_buffer: [16 * 1024]u8 = undefined;
     const response = request.receiveHead(&head_buffer) catch return error.HttpError;
-    return followResponse(allocator, redirect_arena, uri, redirects, response.head, &request.reader, out);
+    return followResponse(redirect_arena, uri, redirects, max_body_bytes, response.head, &request.reader, out);
 }
 
 /// Request `uri` over plain HTTP on a connection to exactly `address`, writing
 /// an OK body to `out`. Returns the validated next URI when the server
 /// redirects.
 fn getLoopbackHttp(
-    allocator: Allocator,
     io: std.Io,
     address: std.Io.net.IpAddress,
     redirect_arena: Allocator,
     uri: std.Uri,
     redirects: usize,
+    max_body_bytes: ?u64,
     out: *std.Io.Writer,
 ) DownloadError!?std.Uri {
     const stream = address.connect(io, .{ .mode = .stream }) catch return error.HttpError;
@@ -342,14 +378,14 @@ fn getLoopbackHttp(
     var reader: std.http.Reader = .{
         .in = &stream_reader.interface,
         .state = .ready,
-        // Populated by `bodyReaderDecompressing`.
+        // Populated by `bodyReader`.
         .interface = undefined,
         .max_head_len = read_buffer.len,
         .side = .response,
     };
     const head_bytes = reader.receiveHead() catch return error.HttpError;
     const head = std.http.Client.Response.Head.parse(head_bytes) catch return error.HttpError;
-    return followResponse(allocator, redirect_arena, uri, redirects, head, &reader, out);
+    return followResponse(redirect_arena, uri, redirects, max_body_bytes, head, &reader, out);
 }
 
 /// Write a GET request for `uri` whose one Host header is the URL's own
@@ -359,17 +395,19 @@ pub fn writeLoopbackRequest(w: *std.Io.Writer, uri: std.Uri) std.Io.Writer.Error
     try uri.writeToStream(w, .{ .path = true, .query = true });
     try w.writeAll(" HTTP/1.1\r\nhost: ");
     try uri.writeToStream(w, .{ .authority = true });
-    try w.writeAll("\r\nconnection: close\r\naccept-encoding: zstd, gzip, deflate\r\n\r\n");
+    try w.writeAll("\r\nconnection: close\r\naccept-encoding: identity\r\n\r\n");
     try w.flush();
 }
 
 /// Act on a received response head: resolve and validate a redirect, or
-/// stream an OK body (decoding its content encoding) to `out`.
+/// stream an OK body to `out`. The request asked for no content coding, so a
+/// response with one is refused. A body longer than `max_body_bytes` fails
+/// with ExpandedSizeLimitExceeded, whatever its Content-Length claims.
 fn followResponse(
-    allocator: Allocator,
     redirect_arena: Allocator,
     uri: std.Uri,
     redirects: usize,
+    max_body_bytes: ?u64,
     head: std.http.Client.Response.Head,
     reader: *std.http.Reader,
     out: *std.Io.Writer,
@@ -380,26 +418,26 @@ fn followResponse(
         return try resolveRedirect(redirect_arena, uri, location);
     }
     if (head.status != .ok) return error.HttpError;
+    if (head.content_encoding != .identity) return error.HttpError;
+    if (max_body_bytes) |max| {
+        if (head.content_length) |length| {
+            if (length > max) return error.ExpandedSizeLimitExceeded;
+        }
+    }
 
     var transfer_buffer: [64]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const decompress_len: usize = switch (head.content_encoding) {
-        .identity => 0,
-        .zstd => std.compress.zstd.default_window_len,
-        .deflate, .gzip => std.compress.flate.max_window_len,
-        .compress => return error.HttpError,
-    };
-    const decompress_buffer = try allocator.alloc(u8, decompress_len);
-    defer allocator.free(decompress_buffer);
-    const body = reader.bodyReaderDecompressing(
-        &transfer_buffer,
-        head.transfer_encoding,
-        head.content_length,
-        head.content_encoding,
-        &decompress,
-        decompress_buffer,
-    );
-    _ = body.streamRemaining(out) catch return error.HttpError;
+    const body = reader.bodyReader(&transfer_buffer, head.transfer_encoding, head.content_length);
+    var body_bytes: u64 = 0;
+    while (true) {
+        body_bytes += body.stream(out, .unlimited) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.HttpError,
+            error.WriteFailed => return error.FileError,
+        };
+        if (max_body_bytes) |max| {
+            if (body_bytes > max) return error.ExpandedSizeLimitExceeded;
+        }
+    }
     return null;
 }
 

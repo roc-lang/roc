@@ -11,6 +11,7 @@ const testing = std.testing;
 const unbundle = @import("unbundle.zig");
 const base58 = @import("base58");
 const test_support = @import("test_support.zig");
+const tar = @import("tar.zig");
 
 test "bundle links - symlink followed by a file creates only a regular file" {
     const bytes = try test_support.archive(testing.allocator, &.{
@@ -84,14 +85,11 @@ test "bundle links - hard links are rejected before a link is created" {
     var tar_reader = std.Io.Reader.fixed(bytes[12..]);
     var name_buffer: [1024]u8 = undefined;
     var link_buffer: [1024]u8 = undefined;
-    var iterator = std.tar.Iterator.init(&tar_reader, .{
-        .file_name_buffer = &name_buffer,
-        .link_name_buffer = &link_buffer,
-    });
+    var iterator = tar.Reader.init(&tar_reader, &name_buffer, &link_buffer);
     const target = (try iterator.next()).?;
     try testing.expectEqualStrings("target", target.name);
-    try testing.expectEqual(std.tar.FileKind.file, target.kind);
-    try testing.expectError(error.TarUnsupportedHeader, iterator.next());
+    try testing.expectEqual(tar.Kind.file, target.kind);
+    try testing.expectError(error.InvalidTarHeader, iterator.next());
 
     const hash = test_support.hash(bytes);
     var reader = std.Io.Reader.fixed(bytes);
@@ -437,7 +435,7 @@ test "pathHasUnbundleErr - special characters in filenames" {
 
 test "validateBase58Hash - edge cases" {
     // Exactly 32 characters (minimum valid)
-    const short_valid = "11111111111111111111111111111111";
+    const short_valid = "21111111111111111111111111111111";
     const result1 = try unbundle.validateBase58Hash(short_valid);
     try testing.expect(result1 != null);
 
@@ -447,9 +445,15 @@ test "validateBase58Hash - edge cases" {
     try testing.expect(result2 == null);
 
     // 45 characters (too long)
-    const too_long = "111111111111111111111111111111111111111111111";
+    const too_long = "211111111111111111111111111111111111111111111";
     const result3 = try unbundle.validateBase58Hash(too_long);
     try testing.expect(result3 == null);
+
+    // A leading '1' (zero digit) is not how the hash is spelled, so the same
+    // hash cannot be named a second way.
+    const non_canonical = "1" ++ "21111111111111111111111111111111";
+    const result4 = try unbundle.validateBase58Hash(non_canonical);
+    try testing.expect(result4 == null);
 }
 
 test "BufferExtractWriter - overwrite existing file" {
@@ -898,7 +902,7 @@ test "download writes a loopback request whose only Host header is the URL autho
         "GET /a/b.tar.zst?x=1 HTTP/1.1\r\n" ++
             "host: [::1]:8000\r\n" ++
             "connection: close\r\n" ++
-            "accept-encoding: zstd, gzip, deflate\r\n" ++
+            "accept-encoding: identity\r\n" ++
             "\r\n",
         writer.buffered(),
     );
