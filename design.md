@@ -6849,8 +6849,9 @@ rigid the annotation does not write after a record's `..` stands for any type
 its caller chooses, so `f : a -> a` whose body uses its argument as a record's
 rest is a Type Mismatch in `f`, not at its callers. The checker marks it
 (`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
-binder, at each annotated record's extension, and at an alias's record row
-tail, and the unifier checks the kind before relating the class to anything
+binder, at each annotated record's extension, at an alias's record row tail,
+and at each argument an annotation passes for a declaration's record row
+formal (`Wrap(b)` where `Wrap(r) := { a : I64, ..r }`), and the unifier checks the kind before relating the class to anything
 (`Unifier.checkRecordRowKind`), exactly as it checks a tag row's suffix
 (`requires_tag_row`). A literal's type (a flex carrying a literal marker or a
 literal conversion requirement) is a number or a string, never a record row,

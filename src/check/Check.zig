@@ -30303,6 +30303,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
                         const decl_arg_rigid = decl_arg_resolved.rigid;
 
                         try self.rigid_var_substitutions.put(self.gpa, decl_arg_rigid.name, anno_arg_var);
+                        try self.requireFormalRowKind(decl_arg_var, anno_arg_var);
                     }
 
                     // Then instantiate the variable, substituting the rigid
@@ -30401,6 +30402,7 @@ fn stepApplyAnnoGen(self: *Self, frame: *AnnoGenFrame, a: CIR.TypeAnno.Apply, in
         const decl_arg_rigid = decl_arg_resolved.rigid;
 
         try self.rigid_var_substitutions.put(self.gpa, decl_arg_rigid.name, anno_arg_var);
+        try self.requireFormalRowKind(decl_arg_var, anno_arg_var);
     }
 
     // Then instantiate the variable, substituting the rigid
@@ -30755,6 +30757,15 @@ fn whereAliasLocalDecl(self: *Self, alias_anno_idx: CIR.TypeAnno.Idx) ?CIR.State
         .s_runtime_error,
         => null,
     };
+}
+
+/// A type declaration's formal that it writes after a record's `..` stands
+/// for a record row, so the type an application passes for it must be one
+/// too (design.md "Record Row Variables").
+fn requireFormalRowKind(self: *Self, decl_arg_var: Var, anno_arg_var: Var) Allocator.Error!void {
+    if (self.types.resolveVar(decl_arg_var).desc.flags.requires_record_row) {
+        try self.types.requireRecordRow(anno_arg_var);
+    }
 }
 
 fn validateAliasRows(self: *Self, var_: Var, env: *Env, region: Region) Allocator.Error!bool {
