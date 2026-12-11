@@ -873,6 +873,9 @@ pub const Builder = struct {
         if (self.emitting_entry) return null;
         if (try self.program.converter().erasedResultSlots(ret) != .single) return null;
         const variant = try self.program.slotVariant(callee.*) orelse return null;
+        // A call of this worker at its own inputs reads the table this
+        // worker holds, which is known only at run time.
+        if (self.isSelf(variant) and self.table_local != null and self.isOwnInputs(inputs)) return null;
         const table = try self.slotTable(variant, inputs);
         switch (table) {
             .none, .static => {},
