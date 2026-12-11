@@ -153,15 +153,19 @@ const AppendRewriter = struct {
     /// first join onto the accumulator is this rewriter's, the second is the
     /// source's own.
     fn cloneJoinReturn(self: *AppendRewriter, cloner: anytype, s: anytype, origin: LIR.StmtOrigin) ResourceError!CFStmtId {
+        // Read both operands before cloning anything: the clone appends to
+        // `local_ids`, which `args` borrows.
         const args = cloner.store.getLocalSpan(s.args);
         if (args.len != 2) return try self.cloneRet(cloner, s.target, origin);
+        const left = GuardedList.at(args, 0);
+        const right = GuardedList.at(args, 1);
 
         const fused = fuseOrigin(origin);
         const first_append = try cloner.addTemp(.str);
         const final = try cloner.mapLocal(s.target);
         const ret_stmt = try cloner.store.addCFStmt(.{ .ret = .{ .value = final } }, fused);
-        const second = try joinInto(cloner, final, s.op, first_append, try cloner.mapLocal(GuardedList.at(args, 1)), fused, ret_stmt);
-        return try joinInto(cloner, first_append, self.op, self.accumulator, try cloner.mapLocal(GuardedList.at(args, 0)), fused, second);
+        const second = try joinInto(cloner, final, s.op, first_append, try cloner.mapLocal(right), fused, ret_stmt);
+        return try joinInto(cloner, first_append, self.op, self.accumulator, try cloner.mapLocal(left), fused, second);
     }
 
     fn joinInto(cloner: anytype, target: LocalId, op: LowLevelOp, left: LocalId, right: LocalId, origin: LIR.StmtOrigin, next: CFStmtId) ResourceError!CFStmtId {
