@@ -8576,6 +8576,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             try self.stack_alloca_slots.put(s.target, self.codegen.allocStackSlot(size));
                         }
                     },
+                    .dyn => |s| switch (self.store.stmtRow(s.data)) {
+                        // The 16-byte prefix ending in the refcount word, then
+                        // the payload with room for the slot's capacity.
+                        .erased_slot => |slot| {
+                            const size: u32 = @intCast(builtins.erased_callable.payload_alignment + builtins.erased_callable.payloadSize(slot.capacity));
+                            try self.stack_alloca_slots.put(s.target orelse unreachable, self.codegen.allocStackSlot(size)); // a slot statement always has a target
+                        },
+                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                    },
                     .assign_ref,
                     .assign_literal,
                     .assign_call,
@@ -8583,7 +8592,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .assign_list,
                     .assign_struct,
                     .assign_tag,
-                    .dyn,
                     .store_struct,
                     .store_tag,
                     .debug,
@@ -18215,6 +18223,20 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             defer builder.deinit();
             switch (op) {
                 .frame_alloc => unreachable, // handled above
+                .erased_slot => |slot| {
+                    const storage = self.stack_alloca_slots.get(dst_local) orelse unreachable; // the proc prescan reserves a slot for every step slot's target
+                    const data_offset = storage + @as(i32, builtins.erased_callable.payload_alignment);
+                    try builder.addLeaArg(frame_ptr, data_offset);
+                    try builder.addImmArg(@intCast(slot.capacity));
+                    try builder.addImmArg(@intCast(self.erased_capture_prefix));
+                    try self.callBuiltin(&builder, .erased_callable_slot_init);
+                    const reg = try self.allocTempGeneral();
+                    try self.emitAddPtrImmAny(reg, frame_ptr, data_offset);
+                    const out = self.codegen.allocStackSlot(8);
+                    try self.emitStore(widths.word_width, frame_ptr, out, reg);
+                    self.codegen.freeGeneral(reg);
+                    try self.bindAssignedLocal(dst_local, self.stackLocationForLayout(self.localLayout(dst_local), out));
+                },
                 .table_entry => |entry| {
                     const reg = try self.allocTempGeneral();
                     try self.emitLoad(widths.word_width, reg, frame_ptr, self.localSlot(entry.table));

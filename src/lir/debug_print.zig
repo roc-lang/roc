@@ -468,6 +468,7 @@ const Printer = struct {
                 if (call.drive != .none) try writer.print(" drive={s}", .{@tagName(call.drive)});
             },
             .table_entry => |entry| try writer.print(" #{d}", .{entry.index}),
+            .erased_slot => |slot| try writer.print(" capacity={d}", .{slot.capacity}),
             .field_addr => |field| switch (field.field_index) {
                 .immediate => |index| try writer.print(" #{d}", .{index}),
                 .local => {},

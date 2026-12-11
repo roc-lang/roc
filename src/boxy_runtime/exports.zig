@@ -253,7 +253,7 @@ pub fn roc_desc_closure_reuse(
     const prefix = hotReloadPrefix(hot_reload_drop);
     const old_capture = erased.capturePtr(old) + prefix;
     const capacity = readWord(old_capture + @sizeOf(usize));
-    if (record_desc.size <= capacity and (unique != 0 or builtins.utils.isUnique(old, ops()))) {
+    if (record_desc.size <= capacity and (unique != 0 or erased.isUnique(old))) {
         const payload = erased.payloadPtr(old);
         if (payload.on_drop) |old_drop| old_drop(erased.capturePtr(old), ops());
         writeClosure(old, callable_fn, record, record_desc, capacity, hot_reload_code_ref, hot_reload_drop, hot_reload_copy);

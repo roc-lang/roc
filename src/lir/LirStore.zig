@@ -2361,7 +2361,7 @@ pub fn noteStmtShapes(self: *Self, stmt: CFStmt) void {
             const row = self.stmtRow(dyn.data);
             if (row == .table_entry) self.shapes.static_literal = true;
             if (row == .call_erased) self.shapes.erased_call = true;
-            if (row == .closure) self.shapes.erased_pack = true;
+            if (row == .closure or row == .erased_slot) self.shapes.erased_pack = true;
         },
         .assign_call_erased => self.shapes.erased_call = true,
         .assign_packed_erased_fn => self.shapes.erased_pack = true,

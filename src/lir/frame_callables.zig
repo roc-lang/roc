@@ -422,6 +422,7 @@ pub fn classifyUse(store: *const LirStore, stmt_id: CFStmtId, local: LocalId) Us
             else
                 capturedUse(store, s.target orelse frameInvariant("a record with no target"), r.fields, local),
             .frame_alloc,
+            .erased_slot,
             .table_entry,
             .copy,
             .field_addr,

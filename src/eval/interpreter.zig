@@ -2340,6 +2340,12 @@ pub const Interpreter = struct {
         return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + capture_value_size);
     }
 
+    /// The bytes a loop step slot with room for `capacity` capture bytes
+    /// takes: an interpreter closure's capture follows its context.
+    fn frameSlotBytes(capacity: u32) usize {
+        return frame_callable_prefix + builtins.erased_callable.payloadSize(erased_callable_context_capture_offset + capacity);
+    }
+
     /// The bytes a frame closure whose capture record `desc` describes takes
     /// in the dynamic frame region, laid out as `allocInterpreterClosure`
     /// lays out a heap one, after the refcount prefix.
@@ -2357,9 +2363,11 @@ pub const Interpreter = struct {
         var walk = try lir.BodyClone.ReachableStmts.initWithAllocator(self.store, body, self.allocator);
         defer walk.deinit();
         while (try walk.next()) |stmt_id| {
-            const stmt = self.store.getCFStmt(stmt_id);
-            if (stmt != .assign_packed_erased_fn) continue;
-            if (self.store.stmtRow(stmt.assign_packed_erased_fn.data).frame) try packs.append(self.allocator, stmt_id);
+            switch (self.store.getCFStmt(stmt_id)) {
+                .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).frame) try packs.append(self.allocator, stmt_id),
+                .dyn => |dyn| if (self.store.stmtRow(dyn.data) == .erased_slot) try packs.append(self.allocator, stmt_id),
+                else => {},
+            }
         }
         std.mem.sort(CFStmtId, packs.items, {}, struct {
             fn lessThan(_: void, a: CFStmtId, b: CFStmtId) bool {
@@ -2448,7 +2456,11 @@ pub const Interpreter = struct {
             for (packs, frame_callables) |pack, *slot| {
                 storage_size = std.mem.alignForward(usize, storage_size, builtins.erased_callable.payload_alignment);
                 slot.* = .{ .stmt = pack, .offset = std.math.cast(u32, storage_size) orelse return error.OutOfMemory };
-                storage_size += self.frameCallableBytes(self.store.stmtRow(self.store.getCFStmtImmediate(pack).assign_packed_erased_fn.data));
+                storage_size += switch (self.store.getCFStmtImmediate(pack).*) {
+                    .assign_packed_erased_fn => |assign| self.frameCallableBytes(self.store.stmtRow(assign.data)),
+                    .dyn => |dyn| frameSlotBytes(self.store.stmtRow(dyn.data).erased_slot.capacity),
+                    else => unreachable, // `collectFramePackings` collects only frame packings and step slots
+                };
             }
         }
         entry.value_ptr.* = .{
@@ -3966,7 +3978,7 @@ pub const Interpreter = struct {
             const reuse_value = try self.getLocalChecked(frame, reuse_local);
             if (self.readBoxedDataPointer(reuse_value)) |reuse_ptr| {
                 if (builtins.erased_callable.payloadPtr(reuse_ptr).capture_size >= capture_size and
-                    (assign.reuse_unique or builtins.utils.isUnique(reuse_ptr, &self.roc_ops)))
+                    (assign.reuse_unique or builtins.erased_callable.isUnique(reuse_ptr)))
                 {
                     self.layoutRuntime().performErasedCallableFinalDrop(reuse_ptr, .decref, 1);
                     break :blk reuse_ptr;
@@ -6547,7 +6559,7 @@ pub const Interpreter = struct {
             .erased_capture_take => blk: {
                 const value = try self.evalErasedCaptureLoad(args[0], ll.ret_layout);
                 if (self.readBoxedDataPointer(args[1])) |owner| {
-                    if (builtins.utils.isUnique(owner, &self.roc_ops)) {
+                    if (builtins.erased_callable.isUnique(owner)) {
                         // Only the child units moved. The final drop of the
                         // context still releases its retained interpreter.
                         const payload = builtins.erased_callable.payloadPtr(owner);
@@ -8650,6 +8662,11 @@ pub const Interpreter = struct {
         const target = try self.requireDynTarget(target_or_null, op);
         switch (op) {
             .frame_alloc => unreachable, // handled above
+            .erased_slot => |slot| {
+                const data = frameCallableData(frame, stmt_id);
+                builtins.erased_callable.initSlot(data, erased_callable_context_capture_offset + slot.capacity, 0);
+                try self.setWordTarget(frame, stmt_id, target, @intFromPtr(data));
+            },
             .table_entry => |entry| {
                 const table: [*]const u8 = @ptrFromInt(try self.localWord(frame, entry.table));
                 const word = std.mem.readInt(usize, table[LIR.tableEntryOffset(entry.index, @sizeOf(usize))..][0..@sizeOf(usize)], builtin.cpu.arch.endian());
@@ -8848,7 +8865,7 @@ pub const Interpreter = struct {
                         const old_record = erasedCallableInterpreterCaptureValuePtr(old);
                         const capacity = @as(*align(1) const usize, @ptrCast(old_record + @sizeOf(usize))).*;
                         if (context.interpreter == self and context.drop_kind == @backingInt(ErasedCallableCaptureDrop.desc) and
-                            record_desc.size <= capacity and (c.reuse_unique or builtins.utils.isUnique(old, &self.roc_ops)))
+                            record_desc.size <= capacity and (c.reuse_unique or builtins.erased_callable.isUnique(old)))
                         {
                             boxy.walk.captureDrop(old_record, &self.roc_ops);
                             context.proc_id = @backingInt(c.proc);

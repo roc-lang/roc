@@ -4426,7 +4426,7 @@ pub const MonoLlvmCodeGen = struct {
                     // A dictionary's entry is called through the address
                     // its composition takes.
                     .dyn => |dyn_stmt| switch (self.store.stmtRow(dyn_stmt.data)) {
-                        .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
+                        .frame_alloc, .erased_slot, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
                     .init_uninitialized, .assign_ref, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
                 }
@@ -13381,6 +13381,24 @@ pub const MonoLlvmCodeGen = struct {
         const ptr_ty = try self.ptrType();
         switch (op) {
             .frame_alloc => unreachable, // handled above
+            .erased_slot => |step_slot| {
+                // The 16-byte prefix ending in the refcount word, then the
+                // payload. Generated code reserves no hot-reload header.
+                const prefix: u32 = builtins.erased_callable.payload_alignment;
+                const storage = try self.allocEntryBlockSlot(
+                    .i8,
+                    @intCast(prefix + builtins.erased_callable.payloadSizeFor(self.targetWordSize(), step_slot.capacity)),
+                    LlvmBuilder.Alignment.fromByteUnits(builtins.erased_callable.payload_alignment),
+                    "step_slot",
+                );
+                const data = try self.offsetPtr(storage, prefix);
+                _ = try self.callBuiltin(.erased_callable_slot_init, .void, &.{ ptr_ty, self.ptrSizedIntType(), self.ptrSizedIntType() }, &.{
+                    data,
+                    builder.intValue(self.ptrSizedIntType(), step_slot.capacity) catch return error.OutOfMemory,
+                    builder.intValue(self.ptrSizedIntType(), 0) catch return error.OutOfMemory,
+                });
+                try self.bindWord(target, data);
+            },
             .table_entry => |entry| {
                 const table = try self.wordValue(entry.table);
                 const word_ptr = try self.offsetPtr(table, lir.LIR.tableEntryOffset(entry.index, self.targetWordSize()));
