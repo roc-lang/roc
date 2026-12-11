@@ -6648,19 +6648,16 @@ test "issue 10991 optimized loops do not rebuild their iterators every element" 
             try std.testing.expectEqual(@as(usize, 0), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 0), try loopCarriedWrapperCount(&optimized.lowered));
         }
-        for ([_][]const u8{ "Builtin.Iter.custom", "iter_from_step" }) |name| {
-            try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, name));
-        }
+        try std.testing.expect(!try perElementProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.custom"));
 
         var ordinary = try lowerModuleWithOptions(allocator, case.source, .none, .{});
         defer ordinary.deinit(allocator);
-        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "iter_from_step"));
+        try std.testing.expectEqual(case.counted_loop, try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         try expectReachableProcShapeFieldEqual(allocator, &ordinary.lowered, "box_box_count", 0);
         if (case.counted_loop) {
             const constructions = try perElementConstructionSummary(allocator, &ordinary.lowered);
             try std.testing.expectEqual(@as(usize, 1), constructions.single_variant_tag_assign_count);
             try std.testing.expectEqual(@as(usize, 1), try loopCarriedWrapperCount(&ordinary.lowered));
-            try std.testing.expect(try perElementProcDebugName(allocator, &ordinary.lowered, "Builtin.Iter.custom"));
         }
     }
 }
@@ -8197,7 +8194,6 @@ test "static list iter_rev loop eliminates the public iterator boundary" {
     defer optimized.deinit(allocator);
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.List.iter_rev"));
-    try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "iter_from_step"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &optimized.lowered, "Builtin.Iter.next"));
 }
 
@@ -8245,12 +8241,12 @@ test "Dict and Set iteration inherit the minted list representation" {
     // What must not survive is the stepping machinery—a reachable `Iter.next`
     // would mean the loop is running against the public iterator boundary
     // instead of the minted representation.
-    for ([_][]const u8{ "Builtin.List.iter", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "Builtin.List.iter_rev", "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{ "Builtin.List.iter_rev", "Builtin.Iter.next" }) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8299,12 +8295,12 @@ test "closed Dict and Set receivers stay hoist roots and their loops call no ite
     var set_optimized = try lowerModuleWithProcDebugNames(allocator, set_source, .wrappers);
     defer set_optimized.deinit(allocator);
 
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &dict_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed dict: {s}\n", .{name});
         try std.testing.expect(!reachable);
     }
-    for ([_][]const u8{ "iter_from_step", "Builtin.Iter.next" }) |name| {
+    for ([_][]const u8{"Builtin.Iter.next"}) |name| {
         const reachable = try reachableProcDebugName(allocator, &set_optimized.lowered, name);
         if (reachable) std.debug.print("STILL REACHABLE closed set: {s}\n", .{name});
         try std.testing.expect(!reachable);
@@ -8383,9 +8379,7 @@ test "static list iter append loop eliminates public iter adapters but not the r
 
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.List.iter"));
     try std.testing.expect(!try reachableProcDebugName(allocator, &iter_optimized.lowered, "Builtin.Iter.append"));
-    // The branch-chosen iterator is built by the record constructor at
-    // runtime; it allocates nothing.
-    try std.testing.expect(try reachableProcDebugName(allocator, &iter_optimized.lowered, "iter_from_step"));
+    // The branch-chosen iterator allocates nothing.
     try expectReachableProcShapeFieldEqual(allocator, &iter_optimized.lowered, "box_box_count", 0);
     try std.testing.expect(!try reachableProcDebugName(allocator, &list_optimized.lowered, "Builtin.Iter.append"));
 }

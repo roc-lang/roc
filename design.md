@@ -25041,7 +25041,8 @@ plain source `for` loop binds nothing from it and simply continues with `rest`.
 `.boxy` lowering emits the same loop from the checked plan: it dispatches the
 plan's `iter` call once and its `next` call each round, as the plan resolves
 them, and matches the step's tag. It recognizes no iterator producer and no
-`next` implementation.
+`next` implementation. The call producing the loop's iterator receives the
+loop's step slot when it is a direct call ("Loop Step Slots").
 
 No `for` node exists after Monotype IR.
 
@@ -31424,6 +31425,76 @@ parallel insertion paths at any point:
    the low-level op table, the unique entries in `RcSig` and the
    specialization demand vector, check-free helper plans, and the certifier
    rule.
+
+### Loop Step Slots
+
+Under `.boxy` every closure is an erased callable, so an iterator's step
+closure would be a heap allocation. A `for` loop instead keeps the step closure
+of the iterator it creates in its own frame: a loop step slot. The loop's
+stepping then costs no allocation at all, because each step's successor
+iterator is built by the step's own erased worker, whose result-position call
+repacks the closure's allocation in place ("Destination-Passing Results and
+Allocation Reuse"), and that allocation is the slot.
+
+A slot is frame storage laid out as a frame callable's ("Frame Callables"):
+16 bytes ending in the refcount word, then the erased-callable header and the
+capture bytes. The word before the refcount holds the slot's capture capacity.
+The refcount word of a slot holding `k` references is `REFCOUNT_FRAME + k`, so
+a slot is never confused with a heap allocation or an immortal frame callable:
+an incref or decref of it adjusts the count, the last release runs the capture's
+drop callback and leaves the word at `REFCOUNT_FRAME`, and nothing frees it. A
+slot with one reference is unique for repacking, and a repack in place
+additionally requires the new capture to fit the capacity. A repack that does
+not fit, or of a shared slot, takes the ordinary fresh-allocation path.
+
+The LIR statement `dyn erased_slot { capacity }` initializes an empty slot
+holding one reference with no drop callback: the backend reserves the frame
+storage and calls the builtin `erased_callable_slot_init`. The loop owns that
+reference and transfers it, like any reuse argument, as the last argument of
+its producer's step slot variant.
+
+A step slot variant is a reuse variant (`ReuseKind.slot`) of a worker whose
+result is the builtin `Iter` or `Stream`. Unlike the other reuse kinds, a slot
+is consumed only by the packing of the closure that is the variant's result
+(`result_exprs`, through the result's nominal and record fields): that is the
+step closure, whatever its capture. A result-position direct call hands the
+slot on to its callee's step slot variant. Any other packing allocates as
+usual, and a body that consumes no slot releases it.
+
+Which loops get a slot:
+
+- A loop whose iterable is not an iterator hands the slot to the direct call
+  its plan's `iter` dispatch resolves to.
+- A loop whose iterable has the loop's iterator type (`s.iter_utf8()`) hands
+  the slot to the direct call producing the iterable.
+- A loop over an existing iterator value, a call through a dictionary or a
+  function value, and a call whose type table reads the caller's own table
+  inputs get none; the loop's step closure is then a heap allocation, as is
+  every inner iterator of an adapter chain.
+
+The safety of a frame slot rests on who builds iterators. User code builds one
+only through `Iter.custom` or `Stream.custom`, whose step calls `advance(seed)`
+and only then builds the next step closure; every other producer and adapter is
+Builtin code. No builtin step closure keeps a reference to itself past its
+step, so the slot never outlives the loop's frame.
+
+A slot's capacity is fixed when its loop is lowered, from the slot variant's
+fills (`SlotFill`): the byte size of each closed capture the variant's result
+packs, the size of each dynamic capture record through its descriptor, and
+each hand-on followed to its callee. A descriptor or hand-on that reads the
+callee's type table is resolved at the call's static table, so capacities are
+computed after every worker is lowered and every table filled
+(`Program.fillStepSlots`), which patches each loop's `erased_slot` statement in
+place. A capacity of zero, for a producer whose step closure is static data,
+reserves only the header. Another module's producer is reached through the
+fills its object publishes for each exported slot variant, with each hand-on
+flattened and each descriptor named by its path of table words from the
+variant's own table; a module defines a slot variant for every template whose
+result is an iterator, including its integer list workers.
+
+The interpreter reserves the slot in its frame and runs the same LIR; its
+dynamic repack path allocates a fresh callable, which the slot's semantics
+allow.
 
 ## Native aggregate copy emission
 

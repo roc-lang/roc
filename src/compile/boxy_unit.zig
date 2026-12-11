@@ -401,6 +401,7 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .nonescaping_fn_params = record.nonescaping_fn_params,
         .capture_reuse_fn_params = record.capture_reuse_fn_params,
         .table_needs = record.table_needs,
+        .slot_fills = record.slot_fills,
         .template = record.template,
         .visible = record.visible,
     });
@@ -416,7 +417,7 @@ pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.Lowered
         const identity = procs.getProcSpecImmediate(proc).identity;
         const boxy_export = lowered.lir_result.boxy_exports.get(identity) orelse
             base.invariant("an exported procedure has no export record of its unit", .{});
-        const interface = try interfaces.putProc(procs, proc, lowered.lir_result.boxy_table_needs.get(identity) orelse &.{}, boxy_export);
+        const interface = try interfaces.putProc(procs, proc, lowered.lir_result.boxy_table_needs.get(identity) orelse &.{}, lowered.lir_result.boxy_slot_fills.get(identity) orelse &.{}, boxy_export);
         record.* = .{
             .identity = procs.getProcSpecImmediate(proc).identity.bytes,
             .rc_borrowed_params = interface.rc_borrowed_params,
@@ -432,6 +433,7 @@ pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.Lowered
             .nonescaping_fn_params = interface.nonescaping_fn_params,
             .capture_reuse_fn_params = interface.capture_reuse_fn_params,
             .table_needs = interface.table_needs,
+            .slot_fills = interface.slot_fills,
             .template = interface.template,
             .visible = interface.visible,
         };

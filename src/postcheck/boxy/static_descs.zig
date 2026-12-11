@@ -77,6 +77,9 @@ pub const StaticDescs = struct {
     restricted_scopes: std.AutoHashMapUnmanaged(struct { scope: ScopeId, ty: TypeId }, ScopeId) = .empty,
     /// Each argument-record descriptor, by its words and element types.
     args_descs: std.StringHashMapUnmanaged(Reserved) = .empty,
+    /// The byte size of the record each argument-record descriptor
+    /// describes, by its node.
+    args_desc_sizes: std.AutoHashMapUnmanaged(ExportIndex, u32) = .empty,
     /// Each type table, by its worker and inputs.
     tables: std.StringHashMapUnmanaged(Reserved) = .empty,
     /// The tables reserved, in reservation order; those from `next_unfilled`
@@ -202,6 +205,7 @@ pub const StaticDescs = struct {
         freeKeys(self.allocator, &self.scope_ids);
         self.restricted_scopes.deinit(self.allocator);
         freeKeys(self.allocator, &self.args_descs);
+        self.args_desc_sizes.deinit(self.allocator);
         freeKeys(self.allocator, &self.tables);
         for (self.unfilled_tables.items) |unfilled| self.allocator.free(unfilled.inputs);
         self.unfilled_tables.deinit(self.allocator);
@@ -492,7 +496,14 @@ pub const StaticDescs = struct {
         const owned_key = try self.allocator.dupe(u8, key.items);
         errdefer self.allocator.free(owned_key);
         try self.args_descs.put(self.allocator, owned_key, reserved);
+        try self.args_desc_sizes.put(self.allocator, reserved.node, self.layouts.layouts.layoutSize(committed_layout));
         return reserved;
+    }
+
+    /// The byte size of the record the argument-record descriptor at `node`
+    /// describes.
+    pub fn argsDescSize(self: *const StaticDescs, node: ExportIndex) u32 {
+        return self.args_desc_sizes.get(node) orelse types.invariant("a step slot's capture descriptor is no argument-record descriptor");
     }
 
     /// The type table of `worker` at the inputs `inputs`, reserved on first

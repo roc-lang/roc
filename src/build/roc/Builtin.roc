@@ -2546,15 +2546,15 @@ Builtin :: [].{
 			make = |index| {
 				byte_count = Str.count_utf8_bytes(str)
 
-				iter_from_step(
-					Ok(byte_count - index),
-					||
+				Iter.{
+					len_if_known: Ok(byte_count - index),
+					step: ||
 						if index == byte_count {
 							Done
 						} else {
 							One({ item: str_get_utf8_byte_unsafe(str, index), rest: make(index + 1) })
 						},
-				)
+				}
 			}
 
 			make(0)
@@ -3208,9 +3208,9 @@ Builtin :: [].{
 		# `Ok(n)` is a promise: yielding more than n items crashes. Fewer is allowed.
 		custom : state, Try(U64, [Unknown]), (state -> Try((item, state), [NoMore])) -> Iter(item)
 		custom = |seed, known_len, advance|
-			iter_from_step(
-				known_len,
-				||
+			Iter.{
+				len_if_known: known_len,
+				step: ||
 					match advance(seed) {
 						Ok((item, next_seed)) =>
 							One({
@@ -3231,7 +3231,7 @@ Builtin :: [].{
 							})
 						Err(NoMore) => Done
 					},
-			)
+			}
 
 		iter : Iter(item) -> Iter(item)
 		iter = |self| self
@@ -3246,19 +3246,19 @@ Builtin :: [].{
 			# same iterator rather than the distinct `range_done` type, so the
 			# `rest` a consumer holds by value keeps one monomorphic type.
 			make = |pending|
-				iter_from_step(
-					if pending {
+				Iter.{
+					len_if_known: if pending {
 						Ok(1)
 					} else {
 						Ok(0)
 					},
-					||
+					step: ||
 						if pending {
 							One({ item, rest: make(Bool.False) })
 						} else {
 							Done
 						},
-				)
+				}
 
 			make(Bool.True)
 		}
@@ -3270,13 +3270,13 @@ Builtin :: [].{
 		## ```
 		prepended : Iter(item), item -> Iter(item)
 		prepended = |rest, item|
-			iter_from_step(
-				match rest.len_if_known {
+			Iter.{
+				len_if_known: match rest.len_if_known {
 					Ok(n) => Ok(n + 1)
 					Err(Unknown) => Err(Unknown)
 				},
-				|| One({ item, rest }),
-			)
+				step: || One({ item, rest }),
+			}
 
 		## Returns an iterator that yields all items from the first iterator,
 		## then all items from the second iterator.
@@ -3286,8 +3286,8 @@ Builtin :: [].{
 		concat : Iter(item), Iter(item) -> Iter(item)
 		concat = |first_iterator, second_iterator| {
 			make = |remaining_first, remaining_second|
-				iter_from_step(
-					match remaining_first.len_if_known {
+				Iter.{
+					len_if_known: match remaining_first.len_if_known {
 						Ok(first_len) => match remaining_second.len_if_known {
 							Ok(second_len) => if second_len > 18446744073709551615 - first_len {
 								Err(Unknown)
@@ -3298,7 +3298,7 @@ Builtin :: [].{
 						}
 						Err(Unknown) => Err(Unknown)
 					},
-					||
+					step: ||
 						# Once `remaining_first` is exhausted it is kept (not swapped
 						# for `range_done()`) so `make`'s inner-iterator argument keeps
 						# a single monomorphic type for the whole chain. An exhausted
@@ -3314,7 +3314,7 @@ Builtin :: [].{
 							Skip({ rest }) => Skip({ rest: make(rest, remaining_second) })
 							One({ item, rest }) => One({ item, rest: make(rest, remaining_second) })
 						},
-				)
+				}
 
 			make(first_iterator, second_iterator)
 		}
@@ -3330,8 +3330,8 @@ Builtin :: [].{
 		append : Iter(item), item -> Iter(item)
 		append = |iterator, last| {
 			make = |current, pending_last|
-				iter_from_step(
-					if pending_last {
+				Iter.{
+					len_if_known: if pending_last {
 						match current.len_if_known {
 							Ok(len) =>
 								if len == 18446744073709551615 {
@@ -3344,7 +3344,7 @@ Builtin :: [].{
 					} else {
 						Ok(0)
 					},
-					||
+					step: ||
 						if pending_last {
 							match Iter.next(current) {
 								Done => One({ item: last, rest: make(current, Bool.False) })
@@ -3354,7 +3354,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			make(iterator, Bool.True)
 		}
@@ -3383,15 +3383,15 @@ Builtin :: [].{
 		map = |iterator, transform|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						known_len,
-						||
+					Iter.{
+						len_if_known: known_len,
+						step: ||
 							match Iter.next(iterator) {
 								Done => Done
 								Skip({ rest }) => Skip({ rest: Iter.map(rest, transform) })
 								One({ item, rest }) => One({ item: transform(item), rest: Iter.map(rest, transform) })
 							},
-					)
+					}
 			}
 
 		## Returns an iterator that pairs each item with its position among the
@@ -3407,9 +3407,9 @@ Builtin :: [].{
 
 		keep_if : Iter(a), (a -> Bool) -> Iter(a)
 		keep_if = |iterator, predicate|
-			iter_from_step(
-				Err(Unknown),
-				||
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: ||
 					match Iter.next(iterator) {
 						Done => Done
 						Skip({ rest }) => Skip({ rest: Iter.keep_if(rest, predicate) })
@@ -3420,13 +3420,13 @@ Builtin :: [].{
 								Skip({ rest: Iter.keep_if(rest, predicate) })
 							}
 					},
-			)
+			}
 
 		drop_if : Iter(a), (a -> Bool) -> Iter(a)
 		drop_if = |iterator, predicate|
-			iter_from_step(
-				Err(Unknown),
-				||
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: ||
 					match Iter.next(iterator) {
 						Done => Done
 						Skip({ rest }) => Skip({ rest: Iter.drop_if(rest, predicate) })
@@ -3437,7 +3437,7 @@ Builtin :: [].{
 								One({ item, rest: Iter.drop_if(rest, predicate) })
 							}
 					},
-			)
+			}
 
 		## Run the given function on each item of an iterator, and return an
 		## iterator of the values it wrapped in `Ok`. Items the function maps
@@ -3450,9 +3450,9 @@ Builtin :: [].{
 		## ```
 		keep_oks : Iter(before), (before -> Try(after, _err)) -> Iter(after)
 		keep_oks = |iterator, transform|
-			iter_from_step(
-				Err(Unknown),
-				|| match Iter.next(iterator) {
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: || match Iter.next(iterator) {
 					Done => Done
 					Skip({ rest }) => Skip({ rest: Iter.keep_oks(rest, transform) })
 					One({ item, rest }) => match transform(item) {
@@ -3463,7 +3463,7 @@ Builtin :: [].{
 						Err(_) => Skip({ rest: Iter.keep_oks(rest, transform) })
 					}
 				},
-			)
+			}
 
 		## Run the given function on each item of an iterator, and return an
 		## iterator of the values it wrapped in `Err`. Items the function maps
@@ -3476,9 +3476,9 @@ Builtin :: [].{
 		## ```
 		keep_errs : Iter(before), (before -> Try(_ok, after)) -> Iter(after)
 		keep_errs = |iterator, transform|
-			iter_from_step(
-				Err(Unknown),
-				|| match Iter.next(iterator) {
+			Iter.{
+				len_if_known: Err(Unknown),
+				step: || match Iter.next(iterator) {
 					Done => Done
 					Skip({ rest }) => Skip({ rest: Iter.keep_errs(rest, transform) })
 					One({ item, rest }) => match transform(item) {
@@ -3489,7 +3489,7 @@ Builtin :: [].{
 						Ok(_) => Skip({ rest: Iter.keep_errs(rest, transform) })
 					}
 				},
-			)
+			}
 
 		fold : Iter(a), acc, (acc, a -> acc) -> acc
 		fold = |iterator, init, step| {
@@ -3615,8 +3615,8 @@ Builtin :: [].{
 		take_first = |iterator, n|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						match known_len {
+					Iter.{
+						len_if_known: match known_len {
 							Ok(len) => Ok(
 								if len < n {
 									len
@@ -3630,7 +3630,7 @@ Builtin :: [].{
 								Err(Unknown)
 							}
 						},
-						||
+						step: ||
 							if n == 0 {
 								Done
 							} else {
@@ -3640,7 +3640,7 @@ Builtin :: [].{
 									One({ item, rest }) => One({ item, rest: Iter.take_first(rest, n - 1) })
 								}
 							},
-					)
+					}
 			}
 
 		## Returns an iterator that skips the first `n` items of this iterator.
@@ -3654,8 +3654,8 @@ Builtin :: [].{
 		drop_first = |iterator, n|
 			match iterator {
 				{ len_if_known: known_len, .. } =>
-					iter_from_step(
-						match known_len {
+					Iter.{
+						len_if_known: match known_len {
 							Ok(len) => Ok(
 								if len < n {
 									0
@@ -3665,7 +3665,7 @@ Builtin :: [].{
 							)
 							Err(Unknown) => Err(Unknown)
 						},
-						||
+						step: ||
 							match Iter.next(iterator) {
 								Done => Done
 								Skip({ rest }) => Skip({ rest: Iter.drop_first(rest, n) })
@@ -3676,7 +3676,7 @@ Builtin :: [].{
 										Skip({ rest: Iter.drop_first(rest, n - 1) })
 									}
 							},
-					)
+					}
 			}
 
 		## Returns an iterator that yields the first item and then every `n`th item
@@ -3706,15 +3706,15 @@ Builtin :: [].{
 		## Carries the source's length forward so [Stream.collect!] can pre-size.
 		from_iter : Iter(item) -> Stream(item)
 		from_iter = |iterator|
-			stream_from_step(
-				Iter.len_if_known(iterator),
-				||
+			Stream.{
+				len_if_known: Iter.len_if_known(iterator),
+				step!: ||
 					match Iter.next(iterator) {
 						Done => Done
 						Skip({ rest }) => Skip({ rest: Stream.from_iter(rest) })
 						One({ item, rest }) => One({ item, rest: Stream.from_iter(rest) })
 					},
-			)
+			}
 
 		## Build a lazy, effectful stream from a seed; the effectful counterpart of [Iter.custom].
 		## Each pull runs `advance!` exactly once: `Ok((item, next_state))` yields `item` and
@@ -3728,9 +3728,9 @@ Builtin :: [].{
 		## resource is released rather than retained by the rest of the stream.
 		custom : state, Try(U64, [Unknown]), (state => Try((item, state), [NoMore])) -> Stream(item)
 		custom = |seed, known_len, advance!|
-			stream_from_step(
-				known_len,
-				||
+			Stream.{
+				len_if_known: known_len,
+				step!: ||
 					match advance!(seed) {
 						Ok((item, next_seed)) =>
 							One({
@@ -3749,7 +3749,7 @@ Builtin :: [].{
 							})
 						Err(NoMore) => Done
 					},
-			)
+			}
 
 		## Transform each item of this stream. The transform may run effects; because
 		## the stream's steps are already effectful, building the mapped stream stays
@@ -3758,15 +3758,15 @@ Builtin :: [].{
 		map = |source, transform!|
 			match source {
 				{ len_if_known: known_len, .. } =>
-					stream_from_step(
-						known_len,
-						||
+					Stream.{
+						len_if_known: known_len,
+						step!: ||
 							match Stream.next!(source) {
 								Done => Done
 								Skip({ rest }) => Skip({ rest: Stream.map(rest, transform!) })
 								One({ item, rest }) => One({ item: transform!(item), rest: Stream.map(rest, transform!) })
 							},
-					)
+					}
 			}
 
 		## Transform each item of this stream with an effectful function.
@@ -3783,9 +3783,9 @@ Builtin :: [].{
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		keep_if : Stream(a), (a => Bool) -> Stream(a)
 		keep_if = |source, predicate!|
-			stream_from_step(
-				Err(Unknown),
-				||
+			Stream.{
+				len_if_known: Err(Unknown),
+				step!: ||
 					match Stream.next!(source) {
 						Done => Done
 						Skip({ rest }) => Skip({ rest: Stream.keep_if(rest, predicate!) })
@@ -3796,15 +3796,15 @@ Builtin :: [].{
 								Skip({ rest: Stream.keep_if(rest, predicate!) })
 							}
 					},
-			)
+			}
 
 		## Returns a stream without the items for which `predicate!` returns `Bool.True`.
 		## The predicate may run effects; it runs once per item as the stream is driven.
 		drop_if : Stream(a), (a => Bool) -> Stream(a)
 		drop_if = |source, predicate!|
-			stream_from_step(
-				Err(Unknown),
-				||
+			Stream.{
+				len_if_known: Err(Unknown),
+				step!: ||
 					match Stream.next!(source) {
 						Done => Done
 						Skip({ rest }) => Skip({ rest: Stream.drop_if(rest, predicate!) })
@@ -3815,15 +3815,15 @@ Builtin :: [].{
 								One({ item, rest: Stream.drop_if(rest, predicate!) })
 							}
 					},
-			)
+			}
 
 		## Returns a stream that yields at most the first `n` items of this stream.
 		## Once `n` items have been yielded, the source is not pulled again.
 		take_first : Stream(item), U64 -> Stream(item)
 		take_first = |source, n|
 			match source {
-				{ len_if_known: known_len, .. } => stream_from_step(
-					match known_len {
+				{ len_if_known: known_len, .. } => Stream.{
+					len_if_known: match known_len {
 						Ok(len) => Ok(
 							if len < n {
 								len
@@ -3837,7 +3837,7 @@ Builtin :: [].{
 							Err(Unknown)
 						}
 					},
-					||
+					step!: ||
 						if n == 0 {
 							Done
 						} else {
@@ -3847,7 +3847,7 @@ Builtin :: [].{
 								One({ item, rest }) => One({ item, rest: Stream.take_first(rest, n - 1) })
 							}
 						},
-				)
+				}
 			}
 
 		## Returns a stream that skips the first `n` items of this stream. The skipped
@@ -3855,8 +3855,8 @@ Builtin :: [].{
 		drop_first : Stream(item), U64 -> Stream(item)
 		drop_first = |source, n|
 			match source {
-				{ len_if_known: known_len, .. } => stream_from_step(
-					match known_len {
+				{ len_if_known: known_len, .. } => Stream.{
+					len_if_known: match known_len {
 						Ok(len) => Ok(
 							if len < n {
 								0
@@ -3866,7 +3866,7 @@ Builtin :: [].{
 						)
 						Err(Unknown) => Err(Unknown)
 					},
-					||
+					step!: ||
 						match Stream.next!(source) {
 							Done => Done
 							Skip({ rest }) => Skip({ rest: Stream.drop_first(rest, n) })
@@ -3877,7 +3877,7 @@ Builtin :: [].{
 									Skip({ rest: Stream.drop_first(rest, n - 1) })
 								}
 						},
-				)
+				}
 			}
 
 		## Returns this stream unchanged. A `for!` loop calls `stream` on the value it
@@ -3986,15 +3986,15 @@ Builtin :: [].{
 			make = |index| {
 				length = List.len(list)
 
-				iter_from_step(
-					Ok(length - index),
-					||
+				Iter.{
+					len_if_known: Ok(length - index),
+					step: ||
 						if index == length {
 							Done
 						} else {
 							One({ item: list_get_unsafe(list, index), rest: make(index + 1) })
 						},
-				)
+				}
 			}
 
 			make(0)
@@ -4014,15 +4014,15 @@ Builtin :: [].{
 			# `remaining` is both the number of items still to yield and the index
 			# just past the next one, so the length stays exact as it counts down.
 			make = |remaining|
-				iter_from_step(
-					Ok(remaining),
-					||
+				Iter.{
+					len_if_known: Ok(remaining),
+					step: ||
 						if remaining == 0 {
 							Done
 						} else {
 							One({ item: list_get_unsafe(list, remaining - 1), rest: make(remaining - 1) })
 						},
-				)
+				}
 
 			make(List.len(list))
 		}
@@ -7987,13 +7987,13 @@ Builtin :: [].{
 			## ```
 			to : U8, U8 -> Iter(U8)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U8.to_u64(end) - U8.to_u64(start) + 1)
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -8009,7 +8009,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `U8` and ending with the other `U8` minus one.
 			## (Use [U8.to] instead to end with the other `U8` exactly, instead of minus one.)
@@ -8747,13 +8747,13 @@ Builtin :: [].{
 			## ```
 			to : I8, I8 -> Iter(I8)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I8.to_i64(end) - I8.to_i64(start) + 1))
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -8769,7 +8769,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `I8` and ending with the other `I8` minus one.
 			## (Use [I8.to] instead to end with the other `I8` exactly, instead of minus one.)
@@ -9575,13 +9575,13 @@ Builtin :: [].{
 			## ```
 			to : U16, U16 -> Iter(U16)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U16.to_u64(end) - U16.to_u64(start) + 1)
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -9597,7 +9597,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `U16` and ending with the other `U16` minus one.
 			## (Use [U16.to] instead to end with the other `U16` exactly, instead of minus one.)
@@ -10480,13 +10480,13 @@ Builtin :: [].{
 			## ```
 			to : I16, I16 -> Iter(I16)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I16.to_i64(end) - I16.to_i64(start) + 1))
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -10502,7 +10502,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `I16` and ending with the other `I16` minus one.
 			## (Use [I16.to] instead to end with the other `I16` exactly, instead of minus one.)
@@ -11324,13 +11324,13 @@ Builtin :: [].{
 			## ```
 			to : U32, U32 -> Iter(U32)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(U32.to_u64(end) - U32.to_u64(start) + 1)
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -11346,7 +11346,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `U32` and ending with the other `U32` minus one.
 			## (Use [U32.to] instead to end with the other `U32` exactly, instead of minus one.)
@@ -12263,13 +12263,13 @@ Builtin :: [].{
 			## ```
 			to : I32, I32 -> Iter(I32)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						Ok(I64.to_u64_wrap(I32.to_i64(end) - I32.to_i64(start) + 1))
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -12285,7 +12285,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `I32` and ending with the other `I32` minus one.
 			## (Use [I32.to] instead to end with the other `I32` exactly, instead of minus one.)
@@ -13149,8 +13149,8 @@ Builtin :: [].{
 			## ```
 			to : U64, U64 -> Iter(U64)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match U64.plus_try(end - start, 1) {
@@ -13158,7 +13158,7 @@ Builtin :: [].{
 							Err(Overflow) => Err(Unknown)
 						}
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -13174,7 +13174,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `U64` and ending with the other `U64` minus one.
 			## (Use [U64.to] instead to end with the other `U64` exactly, instead of minus one.)
@@ -14129,8 +14129,8 @@ Builtin :: [].{
 			## ```
 			to : I64, I64 -> Iter(I64)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match I64.minus_try(end, start) {
@@ -14141,7 +14141,7 @@ Builtin :: [].{
 							Err(Overflow) => Err(Unknown)
 						}
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -14157,7 +14157,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `I64` and ending with the other `I64` minus one.
 			## (Use [I64.to] instead to end with the other `I64` exactly, instead of minus one.)
@@ -15014,8 +15014,8 @@ Builtin :: [].{
 			## ```
 			to : U128, U128 -> Iter(U128)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match U128.to_u64_try(end - start) {
@@ -15026,7 +15026,7 @@ Builtin :: [].{
 							Err(OutOfRange) => Err(Unknown)
 						}
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -15042,7 +15042,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `U128` and ending with the other `U128` minus one.
 			## (Use [U128.to] instead to end with the other `U128` exactly, instead of minus one.)
@@ -16035,8 +16035,8 @@ Builtin :: [].{
 			## ```
 			to : I128, I128 -> Iter(I128)
 			to = |start, end|
-				iter_from_step(
-					if start > end {
+				Iter.{
+					len_if_known: if start > end {
 						Ok(0)
 					} else {
 						match I128.minus_try(end, start) {
@@ -16050,7 +16050,7 @@ Builtin :: [].{
 							Err(Overflow) => Err(Unknown)
 						}
 					},
-					||
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -16066,7 +16066,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of integers beginning with this `I128` and ending with the other `I128` minus one.
 			## (Use [I128.to] instead to end with the other `I128` exactly, instead of minus one.)
@@ -17618,9 +17618,9 @@ Builtin :: [].{
 			## ```
 			to : Dec, Dec -> Iter(Dec)
 			to = |start, end|
-				iter_from_step(
-					Err(Unknown),
-					||
+				Iter.{
+					len_if_known: Err(Unknown),
+					step: ||
 						if start <= end {
 							One({
 								item: start,
@@ -17636,7 +17636,7 @@ Builtin :: [].{
 						} else {
 							Done
 						},
-				)
+				}
 
 			## Iterator of decimals beginning with this `Dec` and ending with the
 			## other `Dec` minus one, stepping by `1.0`. (Use [Dec.to] instead to
@@ -27773,26 +27773,11 @@ range_iter_float = |current, upper, step, upper_bound, direction, len_if_known| 
 	)
 }
 
-iter_from_step : Try(U64, [Unknown]), (() -> [One({ item : item, rest : Iter(item) }), Skip({ rest : Iter(item) }), Done]) -> Iter(item)
-iter_from_step = |len_if_known, step| {
-	len_if_known,
-	step,
-}
-
-# The `Stream` counterpart of `iter_from_step`: every `Stream` source and
-# adapter builds its value through this one registered constructor, so Monotype
-# can give the result its exact minted representation.
-stream_from_step : Try(U64, [Unknown]), (() => [One({ item : item, rest : Stream(item) }), Skip({ rest : Stream(item) }), Done]) -> Stream(item)
-stream_from_step = |len_if_known, step!| {
-	len_if_known,
-	step!,
-}
-
 range_done : () -> Iter(item)
-range_done = || iter_from_step(
-	Ok(0),
-	|| Done,
-)
+range_done = || Iter.{
+	len_if_known: Ok(0),
+	step: || Done,
+}
 
 # The recursive worker behind `Iter.with_index`. It is a registered iterator
 # adapter (`static_dispatch_registry.zig`), so it must take the source iterator
@@ -27800,29 +27785,29 @@ range_done = || iter_from_step(
 # wrapper that seeds the counter.
 iter_with_index : Iter(a), U64 -> Iter((U64, a))
 iter_with_index = |src, index|
-	iter_from_step(
-		src.len_if_known,
-		||
+	Iter.{
+		len_if_known: src.len_if_known,
+		step: ||
 			match Iter.next(src) {
 				Done => Done
 				Skip({ rest }) => Skip({ rest: iter_with_index(rest, index) })
 				One({ item, rest }) => One({ item: (index, item), rest: iter_with_index(rest, index + 1) })
 			},
-	)
+	}
 
 # The recursive worker behind `Stream.with_index`; the public `with_index` is
 # the arity-1 wrapper that seeds the counter.
 stream_with_index : Stream(a), U64 -> Stream((U64, a))
 stream_with_index = |src, index|
-	stream_from_step(
-		Stream.len_if_known(src),
-		||
+	Stream.{
+		len_if_known: Stream.len_if_known(src),
+		step!: ||
 			match Stream.next!(src) {
 				Done => Done
 				Skip({ rest }) => Skip({ rest: stream_with_index(rest, index) })
 				One({ item, rest }) => One({ item: (index, item), rest: stream_with_index(rest, index + 1) })
 			},
-	)
+	}
 
 # The recursive worker behind `Iter.step_by`, carrying `(stride, pending)`: how
 # far apart yielded items are, and how many yielded items are still to be
@@ -27833,8 +27818,8 @@ stream_with_index = |src, index|
 # adapter takes the source iterator plus exactly one other argument.
 iter_step_by : Iter(item), (U64, U64) -> Iter(item)
 iter_step_by = |src, (stride, pending)|
-	iter_from_step(
-		match src.len_if_known {
+	Iter.{
+		len_if_known: match src.len_if_known {
 			Ok(len) => if stride == 0 or len <= pending {
 				Ok(0)
 			} else {
@@ -27846,7 +27831,7 @@ iter_step_by = |src, (stride, pending)|
 				Err(Unknown)
 			}
 		},
-		||
+		step: ||
 			if stride == 0 {
 				Done
 			} else {
@@ -27861,7 +27846,7 @@ iter_step_by = |src, (stride, pending)|
 						}
 				}
 			},
-	)
+	}
 
 ## The result of scanning a JSON string body; all fields are zero-copy slices.
 ## `after` is the text following the closing quote. The body is:

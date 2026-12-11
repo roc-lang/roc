@@ -24,7 +24,7 @@ const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 
 /// The entry format: bumped whenever `encode`'s layout changes.
-pub const format_version: u32 = 30;
+pub const format_version: u32 = 31;
 
 const magic = "RBXO";
 
@@ -155,6 +155,9 @@ pub const ExportRecord = struct {
     /// The worker's encoded needs list, for a worker that takes a type
     /// table (`LirProgram.Result.boxy_table_needs`); empty otherwise.
     table_needs: []const u8 = &.{},
+    /// For a step slot variant, how it fills a loop's step slot
+    /// (`LirProgram.Result.boxy_slot_fills`); empty otherwise.
+    slot_fills: []const u32 = &.{},
     /// For a template's worker: the template's position in its module's
     /// checked table, which a needs list naming the worker by identity
     /// resolves it to (`LirProgram.BoxyExport.template`). It locates the
@@ -187,7 +190,7 @@ pub fn exportRecordsDigest(allocator: Allocator, records: []const ExportRecord) 
         }
     }.lessThan);
     var hasher = base.Sha256.init(.{});
-    hasher.update("roc.boxy.export_records.v5");
+    hasher.update("roc.boxy.export_records.v6");
     for (sorted) |record| {
         hasher.update(&record.identity);
         inline for (.{ record.rc_borrowed_params, record.rc_ret_lenders, record.rc_read_only_params, record.rc_ret_unique_fields }) |word| hasher.update(std.mem.asBytes(&word));
@@ -203,6 +206,9 @@ pub fn exportRecordsDigest(allocator: Allocator, records: []const ExportRecord) 
         // An importer fills the worker's tables from its needs.
         hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.table_needs.len))));
         hasher.update(record.table_needs);
+        // An importer's loops size the step slots they hand the worker.
+        hasher.update(std.mem.asBytes(&@as(u32, @intCast(record.slot_fills.len))));
+        hasher.update(std.mem.sliceAsBytes(record.slot_fills));
     }
     return hasher.finalResult();
 }
@@ -326,6 +332,8 @@ pub fn encodeParts(allocator: Allocator, entry: Entry) Allocator.Error!Encoded {
         try appendU64(&bytes, allocator, record.capture_reuse_fn_params);
         try appendU32(&bytes, allocator, @intCast(record.table_needs.len));
         try bytes.appendSlice(allocator, record.table_needs);
+        try appendU32(&bytes, allocator, @intCast(record.slot_fills.len));
+        for (record.slot_fills) |word| try appendU32(&bytes, allocator, word);
         try appendU32(&bytes, allocator, @backingInt(record.template));
         try bytes.append(allocator, @intFromBool(record.visible));
     }
@@ -385,7 +393,7 @@ pub fn functionUnitKey(ordinary: Key) Key {
 /// The bytes of an export record with no return conditions, outcome rows or
 /// needs: its identity, four 64-bit masks, four flags, and its condition
 /// count, outcome-word count, needs length and template position.
-const min_export_record_size = 32 + 4 * @sizeOf(u64) + 4 + 4 * @sizeOf(u32);
+const min_export_record_size = 32 + 4 * @sizeOf(u64) + 4 + 5 * @sizeOf(u32);
 
 /// The bytes of an expect-site or test-root record: a digest and two words.
 const table_record_size = 32 + 2 * @sizeOf(u32);
@@ -437,6 +445,7 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         allocator.free(record.rc_ret_conditions);
         allocator.free(record.rc_outcomes);
         allocator.free(record.table_needs);
+        allocator.free(record.slot_fills);
     };
     for (exports) |*record| {
         const identity = try reader.take(32);
@@ -466,9 +475,16 @@ pub fn decodeView(allocator: Allocator, bytes: []const u8) DecodeError!Entry {
         record.capture_reuse_fn_params = try reader.word64();
         const needs_len = try reader.word32();
         const needs = try allocator.dupe(u8, try reader.take(needs_len));
+        errdefer allocator.free(needs);
+        const fill_count = try reader.word32();
+        if (fill_count > (bytes.len - reader.at) / @sizeOf(u32)) return error.InvalidEntry;
+        const fills = try allocator.alloc(u32, fill_count);
+        errdefer allocator.free(fills);
+        for (fills) |*word| word.* = try reader.word32();
         record.rc_ret_conditions = conditions;
         record.rc_outcomes = outcomes;
         record.table_needs = needs;
+        record.slot_fills = fills;
         record.template = @fromBackingInt(try reader.word32());
         record.visible = try reader.flag();
         decoded_exports += 1;
@@ -564,6 +580,7 @@ pub fn deinitEntryView(allocator: Allocator, entry: Entry) void {
         allocator.free(record.rc_ret_conditions);
         allocator.free(record.rc_outcomes);
         allocator.free(record.table_needs);
+        allocator.free(record.slot_fills);
     }
     allocator.free(entry.exports);
     freeSymbols(allocator, entry.hosted_symbols);

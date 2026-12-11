@@ -198,6 +198,10 @@ pub const ExportInterface = struct {
     /// For a worker that takes a type table: its encoded needs list
     /// (`StoredFn.encodeNeeds`), which an importer fills its tables from.
     table_needs: []const u8 = &.{},
+    /// For a step slot variant: how it fills a loop's step slot
+    /// (`Program.encodeSlotFills`), which an importer's loop sizes the slot
+    /// from (design.md "Loop Step Slots").
+    slot_fills: []const u32 = &.{},
     /// For a template's worker: its template's position in its module's
     /// checked table, which a needs list naming the worker by identity
     /// resolves it to (`LirProgram.BoxyExport.template`).
@@ -259,6 +263,7 @@ pub const ExportInterfaces = struct {
             owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, owned.rc_ret_conditions);
             owned.rc_outcomes = try self.arena.allocator().dupe(u32, owned.rc_outcomes);
             owned.table_needs = try self.arena.allocator().dupe(u8, owned.table_needs);
+            owned.slot_fills = try self.arena.allocator().dupe(u32, owned.slot_fills);
             try self.map.put(self.allocator, entry.key_ptr.*, owned);
         }
     }
@@ -271,13 +276,14 @@ pub const ExportInterfaces = struct {
         owned.rc_ret_conditions = try self.arena.allocator().dupe(u32, interface.rc_ret_conditions);
         owned.rc_outcomes = try self.arena.allocator().dupe(u32, interface.rc_outcomes);
         owned.table_needs = try self.arena.allocator().dupe(u8, interface.table_needs);
+        owned.slot_fills = try self.arena.allocator().dupe(u32, interface.slot_fills);
         try self.map.put(self.allocator, identity, owned);
     }
 
     /// Record the interface ARC solved for `proc` of `store`, with the
-    /// worker's encoded needs list `table_needs`, under the procedure's
-    /// identity, and return it.
-    pub fn putProc(self: *ExportInterfaces, store: *const lir_core.LirStore, proc: LIR.LirProcSpecId, table_needs: []const u8, boxy_export: LirProgram.BoxyExport) Allocator.Error!ExportInterface {
+    /// worker's encoded needs list `table_needs` and step slot fills
+    /// `slot_fills`, under the procedure's identity, and return it.
+    pub fn putProc(self: *ExportInterfaces, store: *const lir_core.LirStore, proc: LIR.LirProcSpecId, table_needs: []const u8, slot_fills: []const u32, boxy_export: LirProgram.BoxyExport) Allocator.Error!ExportInterface {
         const spec = store.getProcSpec(proc);
         const words = store.getU32Span(spec.rc_ret_conditions);
         self.mutex.lockUncancelable(self.io);
@@ -301,6 +307,7 @@ pub const ExportInterfaces = struct {
             .nonescaping_fn_params = spec.nonescaping_fn_params,
             .capture_reuse_fn_params = spec.capture_reuse_fn_params,
             .table_needs = try self.arena.allocator().dupe(u8, table_needs),
+            .slot_fills = try self.arena.allocator().dupe(u32, slot_fills),
             .template = boxy_export.template,
             .visible = boxy_export.visible,
         };
@@ -594,8 +601,33 @@ pub const RowNode = struct {
 /// a dynamic capture record with its capacity, which a dynamic packing
 /// repacks, or the closed capture layout `static`, which a packing of that
 /// same layout repacks (design.md "Destination-Passing Results and
-/// Allocation Reuse").
-pub const ReuseKind = union(enum) { none, dynamic, static: layout.Idx };
+/// Allocation Reuse"); or a `for` loop's step slot, which the packing of the
+/// result's step closure fills, whatever its capture (design.md "Loop Step
+/// Slots").
+pub const ReuseKind = union(enum) { none, dynamic, static: layout.Idx, slot };
+
+/// One way a step slot variant's body fills the slot a loop hands it
+/// (design.md "Loop Step Slots"): the capacity a loop gives the slot is the
+/// largest any of its callee's fills needs.
+pub const SlotFill = union(enum) {
+    /// A closed capture of this many bytes.
+    bytes: u32,
+    /// A dynamic capture record whose descriptor is word `word` of the table
+    /// reached from the worker's own table through the table words `tables`,
+    /// in order.
+    desc: struct { tables: []const u32 = &.{}, word: u32 },
+    /// Handed on to the slot variant `callee`, called with the table `table`.
+    via: struct { callee: WorkerId, table: SlotTable },
+};
+
+/// Where the table of a call that hands a step slot on is: none, word `word`
+/// of the caller's table, or the static table `static`.
+pub const SlotTable = union(enum) { none, word: u32, static: u32 };
+
+/// A step slot a loop hands to the slot variant `callee` called with the
+/// table `table`: the `erased_slot` statement `stmt`, whose capacity is
+/// filled in once every worker is lowered (`Program.fillStepSlots`).
+pub const StepSlotSite = struct { stmt: LIR.CFStmtId, callee: WorkerId, table: SlotTable };
 
 /// One worker: its procedure and the signature callers use.
 pub const Worker = struct {
@@ -692,6 +724,9 @@ pub const Worker = struct {
     /// For a worker with inputs (`Program.inputCount`), once lowered or
     /// imported: what each word of its type tables is (`tables.zig`).
     needs: ?Tables.Needs = null,
+    /// For a step slot variant, once lowered or imported: each way its body
+    /// fills the slot (`SlotFill`), in the program's arena.
+    slot_fills: std.ArrayList(SlotFill) = .empty,
 
     /// The bytes of the worker's procedure identity.
     pub fn identityBytes(self: *const Worker, program: *const Program) [32]u8 {
@@ -972,6 +1007,9 @@ pub const Program = struct {
     workers: std.ArrayList(Worker) = .empty,
     worker_ids: std.AutoHashMapUnmanaged(WorkerKey, WorkerId) = .empty,
     worklist: std.ArrayList(WorkerId) = .empty,
+    /// The step slots loops hand to slot variants, whose capacities are
+    /// filled in once every worker is lowered (`fillStepSlots`).
+    step_slots: std.ArrayList(StepSlotSite) = .empty,
     /// The table holding or inheriting the scope inputs of each static
     /// table asked about (`scopeOwnerTable`).
     scope_owner_tables: std.AutoHashMapUnmanaged(u32, u32) = .empty,
@@ -1290,6 +1328,7 @@ pub const Program = struct {
         switch (reuse) {
             .none => {},
             .dynamic => hasher.update("reuse.dynamic"),
+            .slot => hasher.update("reuse.slot"),
             .static => |static| {
                 hasher.update("reuse.static");
                 hasher.update(&(try self.layouts.layouts.contentDigest(static)));
@@ -1779,6 +1818,7 @@ pub const Program = struct {
         self.scope_owner_tables.deinit(self.allocator);
         self.scope_envs.deinit(self.allocator);
         self.worklist.deinit(self.allocator);
+        self.step_slots.deinit(self.allocator);
         self.type_contents.deinit(self.allocator);
         self.row_node_reads.deinit(self.allocator);
         self.scope_conversions.types.deinit(self.allocator);
@@ -2596,6 +2636,217 @@ pub const Program = struct {
         try self.worker_ids.put(self.allocator, key, id);
         try self.worklist.append(self.allocator, id);
         return id;
+    }
+
+    /// Whether worker `id`'s result is an iterator, `Iter` or `Stream`: the
+    /// value a `for` loop's iterable call produces.
+    pub fn returnsIterator(self: *Program, id: WorkerId) bool {
+        const ret = self.store.get(self.worker(id).ret);
+        if (ret != .nominal) return false;
+        const builtin = ret.nominal.builtin orelse return false;
+        return builtin == .iter or builtin == .stream;
+    }
+
+    /// The step slot variant of `callee` (design.md "Loop Step Slots"): the
+    /// variant receiving a loop's step slot as its last argument, which the
+    /// packing of its result's step closure fills. Null when it has none: a
+    /// worker `takesReuse` refuses, or an imported template whose object
+    /// publishes no such variant.
+    pub fn slotVariant(self: *Program, callee: WorkerId) Allocator.Error!?WorkerId {
+        const original = self.worker(callee).*;
+        if (!original.imported) {
+            if (!self.takesReuse(callee)) return null;
+            return try self.reuseVariant(callee, .slot);
+        }
+        var key = original.key;
+        switch (key) {
+            .template => |*template| template.reuse = .slot,
+            .lambda, .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return null,
+        }
+        if (self.worker_ids.get(key)) |existing| return existing;
+        const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
+        const identity = try self.workerIdentity(key);
+        const interface = unit.imports.get(identity) orelse return null;
+        // A variant whose body fills no slot takes none.
+        if (interface.slot_fills.len == 0) return null;
+        const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
+        var variant = original;
+        variant.key = key;
+        variant.proc = try self.addImportedProc(identity, original.module, .roc);
+        variant.needs = null;
+        variant.slot_fills = .empty;
+        variant.lowered = true;
+        variant.queued = true;
+        try self.workers.append(self.allocator, variant);
+        try self.worker_ids.put(self.allocator, key, id);
+        try self.declareImportedTemplateSignature(id);
+        // The slot follows the explicit arguments and the table.
+        const store = &self.result.store;
+        const declared = store.getLocalSpan(store.getProcSpecImmediate(variant.proc).args);
+        var args: std.ArrayList(LIR.LocalId) = .empty;
+        defer args.deinit(self.allocator);
+        for (0..collections.GuardedList.borrowLen(declared)) |index| try args.append(self.allocator, collections.GuardedList.at(declared, index));
+        try args.append(self.allocator, try store.addLocal(.{ .layout_idx = try self.result.layouts.insertErasedCallable() }));
+        store.getProcSpecPtr(variant.proc).args = try store.addLocalSpan(args.items);
+        self.bindImportedInterface(id);
+        try self.decodeSlotFills(id, interface.slot_fills);
+        return id;
+    }
+
+    /// The fills slot variant `id`'s object publishes (`encodeSlotFills`).
+    fn decodeSlotFills(self: *Program, id: WorkerId, words: []const u32) Allocator.Error!void {
+        const arena = self.arena.allocator();
+        var fills: std.ArrayList(SlotFill) = .empty;
+        var at: usize = 0;
+        while (at < words.len) {
+            switch (words[at]) {
+                0 => {
+                    try fills.append(arena, .{ .bytes = words[at + 1] });
+                    at += 2;
+                },
+                1 => {
+                    const count = words[at + 1];
+                    const tables = try arena.dupe(u32, words[at + 2 ..][0..count]);
+                    try fills.append(arena, .{ .desc = .{ .tables = tables, .word = words[at + 2 + count] } });
+                    at += 3 + count;
+                },
+                else => invariant("a published step slot fill has an unknown kind"),
+            }
+        }
+        self.worker(id).slot_fills = fills;
+    }
+
+    /// The fills of slot variant `id` as its object publishes them: each
+    /// hand-on followed to its callee's fills, a descriptor reached through
+    /// a table word as a path from the variant's own table, and one reached
+    /// through a static table as the size it is (`SlotFill`). Every worker
+    /// is lowered and every table filled. Caller frees.
+    pub fn encodeSlotFills(self: *Program, allocator: Allocator, id: WorkerId) Allocator.Error![]u32 {
+        var visiting: std.AutoHashMapUnmanaged(WorkerId, void) = .empty;
+        defer visiting.deinit(self.allocator);
+        var flat: std.ArrayList(SlotFill) = .empty;
+        defer flat.deinit(self.allocator);
+        try self.flatSlotFills(id, &visiting, &flat);
+        var words: std.ArrayList(u32) = .empty;
+        errdefer words.deinit(allocator);
+        for (flat.items) |fill| switch (fill) {
+            .bytes => |bytes| try words.appendSlice(allocator, &.{ 0, bytes }),
+            .desc => |desc| {
+                try words.appendSlice(allocator, &.{ 1, @intCast(desc.tables.len) });
+                try words.appendSlice(allocator, desc.tables);
+                try words.append(allocator, desc.word);
+            },
+            .via => unreachable, // `flatSlotFills` follows every hand-on
+        };
+        return try words.toOwnedSlice(allocator);
+    }
+
+    /// Append the fills of slot variant `id` to `out` with every hand-on
+    /// followed. A hand-on that reaches a variant already being followed
+    /// adds nothing: that variant's own fills are its path's.
+    fn flatSlotFills(self: *Program, id: WorkerId, visiting: *std.AutoHashMapUnmanaged(WorkerId, void), out: *std.ArrayList(SlotFill)) Allocator.Error!void {
+        if ((try visiting.getOrPut(self.allocator, id)).found_existing) return;
+        defer _ = visiting.remove(id);
+        var index: usize = 0;
+        while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
+            const fill = self.worker(id).slot_fills.items[index];
+            switch (fill) {
+                .bytes, .desc => try out.append(self.allocator, fill),
+                .via => |via| {
+                    var inner: std.ArrayList(SlotFill) = .empty;
+                    defer inner.deinit(self.allocator);
+                    try self.flatSlotFills(via.callee, visiting, &inner);
+                    for (inner.items) |inner_fill| switch (inner_fill) {
+                        .bytes => try out.append(self.allocator, inner_fill),
+                        .desc => |desc| switch (via.table) {
+                            .none => invariant("a slot variant without a table fills its slot through a descriptor"),
+                            .word => |word| try out.append(self.allocator, .{ .desc = .{
+                                .tables = try std.mem.concat(self.arena.allocator(), u32, &.{ &.{word}, desc.tables }),
+                                .word = desc.word,
+                            } }),
+                            .static => |table| try out.append(self.allocator, .{ .bytes = try self.slotDescBytes(table, desc.tables, desc.word) }),
+                        },
+                        .via => unreachable, // `flatSlotFills` follows every hand-on
+                    };
+                },
+            }
+        }
+    }
+
+    /// The bytes of the capture record whose descriptor is word `word` of
+    /// the table reached from the static table `table` through the table
+    /// words `tables`.
+    fn slotDescBytes(self: *Program, table: u32, tables: []const u32, word: u32) Allocator.Error!u32 {
+        var node = table;
+        for (tables) |index| node = switch (try self.tableWordAt(node, index)) {
+            .table => |next| next,
+            .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a step slot's table path reads a word that is no table"),
+        };
+        return switch (try self.tableWordAt(node, word)) {
+            .node => |desc| self.static_descs.argsDescSize(desc),
+            .desc, .scoped_desc, .callable, .table, .zero, .int => invariant("a step slot's capture descriptor word is no argument-record descriptor"),
+        };
+    }
+
+    /// Word `index` of the filled static table `table`, evaluated again
+    /// from its worker's needs at its inputs, as `fillTable` evaluated it.
+    fn tableWordAt(self: *Program, table: u32, index: u32) Allocator.Error!StaticDescs.CaptureWord {
+        const record = self.static_descs.tableRecord(table);
+        const needs = self.worker(record.worker).needs orelse invariant("a filled type table's worker has no needs");
+        if (index < needs.input_count) return record.inputs[index];
+        var evaluation = Tables.Evaluation.init(self, .{ .needs = &needs }, record.inputs, self.inputLayout(record.worker), .{ .table = table });
+        defer evaluation.deinit();
+        return try evaluation.word(needs.slots[index - needs.input_count]);
+    }
+
+    /// The capture bytes slot variant `id` called with the static table
+    /// `table` (null when it takes none) needs: the most any of its fills
+    /// needs, the hot-reload header excluded.
+    fn slotBytes(self: *Program, id: WorkerId, table: ?u32, visiting: *std.AutoHashMapUnmanaged(WorkerId, void)) Allocator.Error!u32 {
+        if ((try visiting.getOrPut(self.allocator, id)).found_existing) return 0;
+        defer _ = visiting.remove(id);
+        var most: u32 = 0;
+        var index: usize = 0;
+        while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
+            const bytes = switch (self.worker(id).slot_fills.items[index]) {
+                .bytes => |bytes| bytes,
+                .desc => |desc| try self.slotDescBytes(table orelse invariant("a slot variant without a table fills its slot through a descriptor"), desc.tables, desc.word),
+                .via => |via| try self.slotBytes(via.callee, switch (via.table) {
+                    .none => null,
+                    .word => |word| switch (try self.tableWordAt(table orelse invariant("a slot variant without a table hands its slot on through a table word"), word)) {
+                        .table => |next| next,
+                        .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a step slot's hand-on table word is no table"),
+                    },
+                    .static => |static| static,
+                }, visiting),
+            };
+            most = @max(most, bytes);
+        }
+        return most;
+    }
+
+    /// Fill in each step slot's capacity (design.md "Loop Step Slots"): the
+    /// most capture bytes any fill of its callee needs at the callee's table,
+    /// with the hot-reload header. Every worker is lowered and every table
+    /// filled.
+    pub fn fillStepSlots(self: *Program) Allocator.Error!void {
+        var visiting: std.AutoHashMapUnmanaged(WorkerId, void) = .empty;
+        defer visiting.deinit(self.allocator);
+        const store = &self.result.store;
+        for (self.step_slots.items) |site| {
+            const bytes = try self.slotBytes(site.callee, switch (site.table) {
+                .none => null,
+                .static => |table| table,
+                .word => invariant("a loop handed a step slot to a call whose table reads its inputs"),
+            }, &visiting);
+            const capacity: u32 = if (bytes == 0) 0 else self.result.erased_capture_prefix + bytes;
+            const dyn = store.getCFStmt(site.stmt).dyn;
+            try store.replaceCFStmt(site.stmt, .{ .dyn = .{
+                .target = dyn.target,
+                .data = try store.addStmtRow(LIR.DynOp, .{ .erased_slot = .{ .capacity = capacity } }),
+                .next = dyn.next,
+            } }, store.stmtOrigin(site.stmt));
+        }
     }
 
     /// Bool's tags: the tag union `[False, True]` it is.
@@ -5136,6 +5387,7 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
     }
 
     if (input.timing) |timing| step_started = timing.lap(step_started, .requests);
+    try program.fillStepSlots();
     // The worker's cross-unit ownership contract is independent of whether
     // this lowering produces separate objects or one program.
     if (program.moduleUnit() == null) {
@@ -5153,6 +5405,15 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
                 const bytes = try StoredFn.encodeNeeds(result_allocator, program, needs);
                 errdefer result_allocator.free(bytes);
                 try program.result.boxy_table_needs.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, bytes);
+            }
+            // An importer's loops size the step slots they hand it from its
+            // fills.
+            if (worker.key == .template and worker.key.template.reuse == .slot) {
+                const result_allocator = program.result.store.allocator;
+                const id = program.worker_ids.get(worker.key) orelse invariant("a lowered worker has no id");
+                const words = try program.encodeSlotFills(result_allocator, id);
+                errdefer result_allocator.free(words);
+                try program.result.boxy_slot_fills.put(result_allocator, program.result.store.getProcSpecImmediate(worker.proc).identity, words);
             }
         }
     }
@@ -5242,8 +5503,15 @@ fn seedUnitWorkers(program: *Program) Allocator.Error!void {
             // types name them by symbol (design.md "Pre-Specialized Integer
             // List Workers").
             if (try program.listItemSlot(worker) != null) {
-                for (std.enums.values(ListIntItem)) |item| _ = try program.listIntTemplateWorker(view.index, @fromBackingInt(@intCast(index)), item);
+                for (std.enums.values(ListIntItem)) |item| {
+                    const int_worker = try program.listIntTemplateWorker(view.index, @fromBackingInt(@intCast(index)), item);
+                    if (program.returnsIterator(int_worker)) _ = try program.reuseVariant(int_worker, .slot);
+                }
             }
+            // A template whose result is an iterator has a step slot variant,
+            // which an importer's loops hand their step slots to (design.md
+            // "Loop Step Slots").
+            if (program.returnsIterator(worker)) _ = try program.reuseVariant(worker, .slot);
         }
         for (view.view.method_registry.entries.items()) |entry| {
             const target = entry.target orelse continue;
@@ -5384,9 +5652,11 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         fn template(self: @This(), module_index: ModuleIndex, ref: checked_names.ProcedureTemplateRef) Allocator.Error!void {
             const owner = self.program.moduleByKey(.{ .bytes = ref.artifact.bytes });
             if (owner.index != module_index) return;
-            if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template } })) |id| try self.worker(id);
-            for (std.enums.values(ListIntItem)) |item| {
-                if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .binding = .{ .list_int = item } } })) |id| try self.worker(id);
+            for ([_]ReuseKind{ .none, .slot }) |reuse| {
+                if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .reuse = reuse } })) |id| try self.worker(id);
+                for (std.enums.values(ListIntItem)) |item| {
+                    if (self.program.worker_ids.get(.{ .template = .{ .module = module_index, .template = ref.template, .binding = .{ .list_int = item }, .reuse = reuse } })) |id| try self.worker(id);
+                }
             }
         }
 

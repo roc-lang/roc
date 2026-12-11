@@ -507,6 +507,10 @@ pub const Result = struct {
     /// type table, by its procedure's identity: what an importer fills the
     /// worker's tables from (`postcheck.Boxy.Tables`).
     boxy_table_needs: std.AutoHashMapUnmanaged(LIR.ProcIdentity, []const u8) = .empty,
+    /// The encoded fills of each exported `.boxy` step slot variant, by its
+    /// procedure's identity: how a loop that hands it a step slot sizes the
+    /// slot (design.md "Loop Step Slots").
+    boxy_slot_fills: std.AutoHashMapUnmanaged(LIR.ProcIdentity, []const u32) = .empty,
     /// What an importer resolves each exported `.boxy` worker to and whether
     /// it is importer-visible, by its procedure's identity
     /// (design.md "Caching Under `.boxy`").
@@ -576,6 +580,9 @@ pub const Result = struct {
         var needs = self.boxy_table_needs.valueIterator();
         while (needs.next()) |bytes| allocator.free(bytes.*);
         self.boxy_table_needs.deinit(allocator);
+        var fills = self.boxy_slot_fills.valueIterator();
+        while (fills.next()) |words| allocator.free(words.*);
+        self.boxy_slot_fills.deinit(allocator);
         self.boxy_exports.deinit(allocator);
         self.layouts.deinit();
         self.store.deinit();

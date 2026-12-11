@@ -186,7 +186,7 @@ test "an app's unit depends on the unit of a platform requirement type's module 
         defer if (unit.retained) |retained| retained.deinit();
         for (unit.lir_result.exported_procs.items) |proc| {
             const identity = unit.lir_result.store.getProcSpec(proc).identity;
-            _ = try interfaces.putProc(&unit.lir_result.store, proc, unit.lir_result.boxy_table_needs.get(identity) orelse &.{}, unit.lir_result.boxy_exports.get(identity).?);
+            _ = try interfaces.putProc(&unit.lir_result.store, proc, unit.lir_result.boxy_table_needs.get(identity) orelse &.{}, unit.lir_result.boxy_slot_fills.get(identity) orelse &.{}, unit.lir_result.boxy_exports.get(identity).?);
         }
     }
 }
