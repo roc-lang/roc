@@ -3099,10 +3099,11 @@ pub fn build(b: *std.Build) void {
 
     // The arm32 link smoke tool writes an object with the arm32 encoder and
     // ELF writer, links it with the build's own `zig cc`, and checks what the
-    // linker resolved. It does not run the executable. It also checks that
-    // the arm32 Boxy runtime object leaves nothing but `roc_*` undefined. The
-    // run sets `has_side_effects`, so every invocation reruns the check rather
-    // than reporting a cached pass.
+    // linker resolved. It does not run the executable; the arm32 linked tests
+    // below run it under qemu. It also checks that the arm32 Boxy runtime
+    // object leaves nothing but `roc_*` undefined. The run sets
+    // `has_side_effects`, so every invocation reruns the check rather than
+    // reporting a cached pass.
     const arm32_link_smoke_root = b.createModule(.{
         .root_source_file = b.path("ci/arm32_link_smoke.zig"),
         .target = hostToolTarget(b, .debug),
@@ -3118,7 +3119,7 @@ pub fn build(b: *std.Build) void {
     const run_arm32_link_smoke = b.addRunArtifact(arm32_link_smoke_exe);
     run_arm32_link_smoke.addArg(b.graph.zig_exe);
     run_arm32_link_smoke.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
-    _ = run_arm32_link_smoke.addOutputDirectoryArg("arm32-link-smoke");
+    const arm32_link_smoke_dir = run_arm32_link_smoke.addOutputDirectoryArg("arm32-link-smoke");
     run_arm32_link_smoke.has_side_effects = true;
     run_arm32_link_smoke.step.dependOn(&install_arm32_link_smoke.step);
     run_check_arm32_link_smoke_step.dependOn(&run_arm32_link_smoke.step);
@@ -3223,8 +3224,9 @@ pub fn build(b: *std.Build) void {
 
     // The arm32 linked tests compile small Roc programs for arm32musl, link
     // them with a C host, the arm32 builtins and the arm32 Boxy runtime, and
-    // run them under qemu-arm-static. The step needs qemu, so it stays out of
-    // the check list; CI builds the tool and runs it where qemu is installed.
+    // run them under qemu-arm-static, along with the executable the arm32
+    // link smoke tool linked. The step needs qemu, so it stays out of the
+    // check list; CI builds the tool and runs it where qemu is installed.
     const arm32_linked_root = b.createModule(.{
         .root_source_file = b.path("ci/arm32_linked_tests.zig"),
         .target = hostToolTarget(b, .debug),
@@ -3240,6 +3242,7 @@ pub fn build(b: *std.Build) void {
     run_arm32_linked.addArg(b.graph.zig_exe);
     run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
     run_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
+    run_arm32_linked.addFileArg(arm32_link_smoke_dir.path(b, "arm32_link_smoke"));
     _ = run_arm32_linked.addOutputDirectoryArg("arm32-linked-tests");
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
     run_arm32_linked.has_side_effects = true;

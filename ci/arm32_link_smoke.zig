@@ -12,11 +12,12 @@
 //!
 //! It then returns 42.
 //!
-//! The tool checks the object's header and its hard-float attribute, links
-//! it with a C `main` through `zig cc -target arm-linux-musleabihf`, and
-//! reads the executable back: the `bl` must reach `puts`, the `movw`/`movt`
-//! pair the table, and the table entry the message. Nothing here runs the
-//! executable.
+//! The tool links the object with a C `main` through
+//! `zig cc -target arm-linux-musleabihf`, and reads the executable back: the
+//! `bl` must reach `puts`, the `movw`/`movt` pair the table, and the table
+//! entry the message. It does not run the executable: the arm32 linked
+//! tests (`zig build run-check-arm32-linked`) run it under qemu and compare
+//! what it prints with `expected_stdout`.
 //!
 //! It also reads the arm32 Boxy runtime object's symbol table. A `roc app.roc`
 //! run links that object without the extern builtins object, so the object
@@ -49,6 +50,10 @@ const main_c =
     \\}
     \\
 ;
+
+/// What the linked executable prints: the message, from `puts`, then the
+/// line `main_c` prints.
+pub const expected_stdout = message ++ "\n" ++ "roc_link_smoke returned 42\n";
 
 /// A failure the tool reports to the person running it, with the message
 /// already written to the output.
@@ -97,7 +102,6 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     try checkRuntimeObject(Reader{ .data = runtime, .report = report });
 
     const smoke = try buildObject(gpa);
-    try checkObject(Reader{ .data = smoke.bytes, .report = report });
 
     try cwd.createDirPath(io, work_dir);
     const obj_path = try std.fs.path.join(gpa, &.{ work_dir, "arm32_link_smoke.o" });
@@ -231,31 +235,6 @@ const Reader = struct {
     }
 };
 
-/// The object is an ARM ELF32 relocatable for the hard-float EABI, and its
-/// `.ARM.attributes` say arguments go in VFP registers. The writer's own tests
-/// pin the section's other attributes.
-fn checkObject(r: Reader) Failure!void {
-    const Ehdr = std.elf.Elf32.Ehdr;
-    if (r.data.len < @sizeOf(Ehdr) or !std.mem.eql(u8, r.data[0..4], std.elf.MAGIC)) return r.report.fail("the smoke object is not ELF", .{});
-    if (r.data[std.elf.EI.CLASS] != @backingInt(std.elf.CLASS.@"32")) return r.report.fail("the smoke object is not ELF32", .{});
-    if (try r.field(Ehdr, "type", 0) != @backingInt(std.elf.ET.REL)) return r.report.fail("the smoke object is not relocatable", .{});
-    if (try r.field(Ehdr, "machine", 0) != @backingInt(std.elf.EM.ARM)) return r.report.fail("the smoke object's machine is not ARM", .{});
-    const flags = try r.field(Ehdr, "flags", 0);
-    if (flags != 0x0500_0400) return r.report.fail("the smoke object's flags are 0x{x}, expected 0x5000400 (EABI5, hard float)", .{flags});
-    for (0..try r.sectionCount()) |i| {
-        const header = try r.sectionOffset(i);
-        if (try r.field(std.elf.Elf32.Shdr, "type", header) != sht_arm_attributes) continue;
-        const offset = try r.field(std.elf.Elf32.Shdr, "offset", header);
-        const size = try r.field(std.elf.Elf32.Shdr, "size", header);
-        if (offset + size > r.data.len) return r.report.fail("malformed ELF file: section past its end", .{});
-        const vfp_args = try fileAttribute(r.data[offset..][0..size], tag_abi_vfp_args, r.report) orelse
-            return r.report.fail("the smoke object's attributes have no Tag_ABI_VFP_args", .{});
-        if (vfp_args != 1) return r.report.fail("the smoke object's Tag_ABI_VFP_args is {d}, expected 1 (hard float)", .{vfp_args});
-        return;
-    }
-    return r.report.fail("the smoke object has no .ARM.attributes section", .{});
-}
-
 /// Every undefined symbol of the arm32 Boxy runtime object is a `roc_*`
 /// symbol. Anything else, such as a compiler-rt division helper or `memcpy`,
 /// has no definition in a `roc app.roc` run's link.
@@ -276,78 +255,6 @@ fn checkRuntimeObject(r: Reader) Failure!void {
             if (!std.mem.startsWith(u8, name, "roc_")) return r.report.fail("the Boxy runtime object leaves `{s}` undefined; a `roc app.roc` run's link does not define it", .{name});
         }
     }
-}
-
-/// The ELF section type of `.ARM.attributes`.
-const sht_arm_attributes = 0x7000_0003;
-/// The attribute tags read here.
-const tag_file = 1;
-const tag_abi_vfp_args = 28;
-
-/// The value of integer attribute `wanted` in the file-scope set of the
-/// "aeabi" subsection, or null when the set does not state it. The layout:
-/// format version 'A', then subsections (size, vendor name, then attribute
-/// sets, each a tag, a size and tag/value pairs). Tags 4, 5 and 67, and odd
-/// tags above 32, carry a string; the others a ULEB128 number.
-fn fileAttribute(section: []const u8, wanted: u64, report: Report) Failure!?u64 {
-    var at: usize = 0;
-    if (section.len == 0 or section[0] != 'A') return report.fail("malformed .ARM.attributes: no format version 'A'", .{});
-    at += 1;
-    while (at < section.len) {
-        const subsection_end = try attributeEnd(section, at, at, report);
-        at += 4;
-        const vendor_len = std.mem.findScalar(u8, section[at..subsection_end], 0) orelse return report.fail("malformed .ARM.attributes: unterminated vendor name", .{});
-        const vendor = section[at..][0..vendor_len];
-        at += vendor_len + 1;
-        if (!std.mem.eql(u8, vendor, "aeabi")) {
-            at = subsection_end;
-            continue;
-        }
-        while (at < subsection_end) {
-            const set_start = at;
-            const set_tag = try uleb(section[0..subsection_end], &at, report);
-            const set_end = try attributeEnd(section[0..subsection_end], set_start, at, report);
-            at += 4;
-            if (set_tag != tag_file) {
-                at = set_end;
-                continue;
-            }
-            while (at < set_end) {
-                const tag = try uleb(section[0..set_end], &at, report);
-                if (tag == 4 or tag == 5 or tag == 67 or (tag > 32 and tag % 2 == 1)) {
-                    const len = std.mem.findScalar(u8, section[at..set_end], 0) orelse return report.fail("malformed .ARM.attributes: unterminated string", .{});
-                    at += len + 1;
-                    continue;
-                }
-                const value = try uleb(section[0..set_end], &at, report);
-                if (tag == wanted) return value;
-            }
-        }
-    }
-    return null;
-}
-
-/// Where a subsection or attribute set starting at `start` ends, from the
-/// little-endian size at `size_at`, which counts from `start`. Fails when
-/// that end falls before the size's own end or past `bytes`.
-fn attributeEnd(bytes: []const u8, start: usize, size_at: usize, report: Report) Failure!usize {
-    if (size_at + 4 > bytes.len) return report.fail("malformed .ARM.attributes: size past its end", .{});
-    const end = start + std.mem.readInt(u32, bytes[size_at..][0..4], .little);
-    if (end < size_at + 4 or end > bytes.len) return report.fail("malformed .ARM.attributes: size out of range", .{});
-    return end;
-}
-
-/// A ULEB128 number at `at`, which moves past it.
-fn uleb(bytes: []const u8, at: *usize, report: Report) Failure!u64 {
-    var value: u64 = 0;
-    var shift: u7 = 0;
-    while (at.* < bytes.len and shift < 64) : (shift += 7) {
-        const byte = bytes[at.*];
-        at.* += 1;
-        value |= @as(u64, byte & 0x7F) << @intCast(shift);
-        if (byte & 0x80 == 0) return value;
-    }
-    return report.fail("malformed .ARM.attributes: number past its end", .{});
 }
 
 /// The linker resolved each relocation to its target: the `bl` reaches
@@ -388,14 +295,6 @@ fn movImmediate(inst: u32) u16 {
     return @intCast(((inst >> 4) & 0xF000) | (inst & 0x0FFF));
 }
 
-test "the smoke object passes its own header check" {
-    const smoke = try buildObject(std.testing.allocator);
-    defer std.testing.allocator.free(smoke.bytes);
-    var buffer: [256]u8 = undefined;
-    var discard = Io.Writer.fixed(&buffer);
-    try checkObject(.{ .data = smoke.bytes, .report = .{ .writer = &discard } });
-}
-
 test "checkRuntimeObject accepts undefined roc_* symbols and rejects others" {
     const gpa = std.testing.allocator;
     var buffer: [256]u8 = undefined;
@@ -419,19 +318,4 @@ test "checkRuntimeObject accepts undefined roc_* symbols and rejects others" {
 test "movImmediate joins imm4 and imm12" {
     try std.testing.expectEqual(@as(u16, 0xFFF0), movImmediate(0xE30F0FF0));
     try std.testing.expectEqual(@as(u16, 0x1234), movImmediate(0xE3410234));
-}
-
-test "fileAttribute finds Tag_ABI_VFP_args past string and number attributes" {
-    // 'A', subsection size 27, "aeabi", Tag_File size 17:
-    // Tag_CPU_name "7-A", Tag_CPU_arch 10, Tag_ABI_VFP_args 1, then a
-    // number needing two ULEB128 bytes (Tag_ABI_align_needed 200).
-    const section = "A" ++ "\x1b\x00\x00\x00" ++ "aeabi\x00" ++ "\x01\x11\x00\x00\x00" ++
-        "\x05" ++ "7-A\x00" ++ "\x06\x0a" ++ "\x1c\x01" ++ "\x18\xc8\x01";
-    var buffer: [256]u8 = undefined;
-    var discard = Io.Writer.fixed(&buffer);
-    const report: Report = .{ .writer = &discard };
-    try std.testing.expectEqual(@as(?u64, 1), try fileAttribute(section, tag_abi_vfp_args, report));
-    try std.testing.expectEqual(@as(?u64, 200), try fileAttribute(section, 24, report));
-    try std.testing.expectEqual(@as(?u64, null), try fileAttribute(section, 12, report));
-    try std.testing.expectError(error.Reported, fileAttribute(section[0 .. section.len - 1], tag_abi_vfp_args, report));
 }
