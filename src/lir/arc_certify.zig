@@ -11891,6 +11891,63 @@ test "certify a discriminant equality prunes only the infeasible Boolean arm" {
     }
 }
 
+test "certify a discriminant equality against a literal defined before an enclosing switch prunes the infeasible arm" {
+    // Value numbering can leave one literal for several comparisons, defined
+    // before a switch whose arms compare against it. The literal is the only
+    // definition of its local, so the comparison in the arm is still decided:
+    // the arm that reads another variant's payload is infeasible.
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    const layout = try f.layouts.putTagUnion(&.{ .str, .str });
+    const tag = try f.local(layout);
+    const payload = try f.local(.str);
+    const flag = try f.local(.bool);
+    const disc = try f.local(.u8);
+    const zero = try f.local(.u8);
+    const eq = try f.local(.bool);
+    const other = try f.local(.str);
+    const result = try f.local(.i64);
+    const done = try f.assignI64(result, try f.ret(result));
+    const infeasible = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = other,
+        .op = .tagPayload(tag, 0, 1, 1),
+        .next = try f.decrefStmt(tag, layout, done),
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = eq,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = try f.decrefStmt(tag, layout, done) }}),
+        .default_branch = infeasible,
+    } }, .test_fixture);
+    const compare = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = eq,
+        .op = .num_is_eq,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.num_is_eq.rcEffect()),
+        .args = try f.store.addLocalSpan(&.{ disc, zero }),
+        .next = choose,
+    } }, .test_fixture);
+    const read = try f.store.addCFStmt(.{ .assign_ref = .{ .target = disc, .op = .discriminant(tag), .next = compare } }, .test_fixture);
+    const split = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = read }}),
+        .default_branch = try f.decrefStmt(tag, layout, done),
+    } }, .test_fixture);
+    const constant = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u8 } },
+        .next = split,
+    } }, .test_fixture);
+    const body = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = tag,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = payload,
+        .next = constant,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{ payload, flag }, body, .i64);
+    errdefer std.debug.print("{s}\n", .{f.diag.message()});
+    try f.certify();
+}
+
 test "certify dynamic product scalar reads preserve representation but not released payloads" {
     for ([_]LIR.DynStorage{ .param, .view }) |storage| {
         for ([_]bool{ false, true }) |read_rc| {

@@ -2915,6 +2915,52 @@ test "ScopedGvn respects soundness barriers: mutable locals, trapping ops, guard
     }
 }
 
+test "ScopedGvn keeps each read of a refcounted field its own read and still merges scalar field reads" {
+    // ARC decides for each read of a refcounted field whether it borrows the
+    // field or takes it from its dying container. A borrowed read for
+    // `list_len` and a later read that a consumer could take must stay two
+    // reads; merging them would leave only a borrow the consumer must retain.
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    const list_u64 = try layouts.insertList(.u64);
+    const rec_layout = try layouts.putCaptureStruct(&.{ list_u64, .u64 });
+    const out_layout = try layouts.putCaptureStruct(&.{ list_u64, .u64, .u64, .u64 });
+    const rec = try store.addLocal(.{ .layout_idx = rec_layout });
+    const a = try store.addLocal(.{ .layout_idx = list_u64 });
+    const n = try store.addLocal(.{ .layout_idx = .u64 });
+    const b = try store.addLocal(.{ .layout_idx = list_u64 });
+    const c = try store.addLocal(.{ .layout_idx = .u64 });
+    const d = try store.addLocal(.{ .layout_idx = .u64 });
+    const out = try store.addLocal(.{ .layout_idx = out_layout });
+
+    const ret_out = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+    const mk_out = try store.addCFStmt(.{ .assign_struct = .{ .target = out, .fields = try store.addLocalSpan(&.{ b, n, c, d }), .next = ret_out } }, .test_fixture);
+    const read_d = try store.addCFStmt(.{ .assign_ref = .{ .target = d, .op = LIR.RefOp.field(rec, 1), .next = mk_out } }, .test_fixture);
+    const read_c = try store.addCFStmt(.{ .assign_ref = .{ .target = c, .op = LIR.RefOp.field(rec, 1), .next = read_d } }, .test_fixture);
+    const read_b = try store.addCFStmt(.{ .assign_ref = .{ .target = b, .op = LIR.RefOp.field(rec, 0), .next = read_c } }, .test_fixture);
+    const len_a = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = n,
+        .op = .list_len,
+        .rc_effect = try store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try store.addLocalSpan(&.{a}),
+        .next = read_b,
+    } }, .test_fixture);
+    const read_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = LIR.RefOp.field(rec, 0), .next = len_a } }, .test_fixture);
+    _ = try addProc(&store, &.{rec}, &.{ rec, a, n, b, c, d, out }, &.{}, read_a, out_layout);
+
+    const stats = try run(testing.allocator, &store, &layouts, null);
+    try testing.expectEqual(@as(usize, 1), stats.gvn_hits);
+    const fields = store.getLocalSpan(store.getCFStmt(mk_out).assign_struct.fields);
+    try testing.expectEqual(b, GuardedList.at(fields, 0));
+    try testing.expectEqual(c, GuardedList.at(fields, 3));
+    const b_read = store.getCFStmt(read_b).assign_ref;
+    try testing.expectEqual(LIR.RefOp.Kind.field, b_read.op.kind);
+    try testing.expectEqual(rec, b_read.op.source);
+}
+
 test "ScopedGvn collapses uniform multi-jump join params and passes ARC certify" {
     var store = LirStore.init(testing.allocator);
     defer store.deinit();
