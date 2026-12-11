@@ -1062,6 +1062,11 @@ const Solver = struct {
     /// when the return signature is owned; allocation-transferring primitive
     /// results instead demand their input units so unique capacity survives.
     demand: []bool,
+    /// The demanded locals whose every demand reached them through a join
+    /// parameter's ownership flow (`propagateDemands`). Such a demand moves
+    /// units between the procedure's own locals but never makes a parameter
+    /// owned: a jump retains a borrowed parameter's value, as it always has.
+    join_demand: std.bit_set.DynamicBitSetUnmanaged = .{},
     /// Source local of each pure same-value alias (`.local`,
     /// `.list_reinterpret`, `.nominal`), absent otherwise. A demand on an alias
     /// is a demand on its source: the consuming occurrence takes the chain's
@@ -1218,6 +1223,7 @@ pub fn solveWithOptions(
         allocator.free(solver.scc);
         allocator.free(solver.defs);
         allocator.free(solver.demand);
+        solver.join_demand.deinit(allocator);
         allocator.free(solver.alias_source);
         solver.param_position.deinit(allocator);
         allocator.free(solver.param_proc);
@@ -1262,6 +1268,7 @@ pub fn solveWithOptions(
     solver.scc = try allocator.alloc(u32, proc_count);
     solver.defs = try allocator.alloc(DefKind, arc_local_count);
     solver.demand = try allocator.alloc(bool, arc_local_count);
+    solver.join_demand = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.alias_source = try allocator.alloc(OptionalU32, arc_local_count);
     solver.param_position = try .init(allocator, arc_local_count);
     solver.param_proc = try allocator.alloc(OptionalU32, arc_local_count);
@@ -3499,7 +3506,7 @@ fn noteJoinDef(solver: *Solver, local: LIR.LocalId, kind: DefKind, call: Optiona
 fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow {
     return switch (fact) {
         .alias => |edge| if (solver.domain.indexOf(edge.target)) |target|
-            if (solver.defs[target] != .multi or solver.join_param.isSet(target)) edge else null
+            if (solver.defs[target] != .multi) edge else null
         else
             null,
         .consuming_result, .complete_projection, .aggregate_unit => |edge| edge,
@@ -3677,17 +3684,34 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
         try flipParamIfRequired(solver, local, &changed_params);
         for (changed_params.items) |key| {
             for (graph.edges[graph.offsets[key]..graph.offsets[key + 1]]) |arg| {
-                if (solver.demand[arg]) continue;
-                solver.demand[arg] = true;
-                try demanded.append(solver.allocator, arg);
+                try demandLocal(solver, arg, demanded);
             }
         }
+        const through_join = solver.join_param.isSet(local) or solver.join_demand.isSet(local);
         for (graph.flow_sources[graph.flow_offsets[local]..graph.flow_offsets[local + 1]]) |source| {
-            if (solver.demand[source]) continue;
-            solver.demand[source] = true;
-            try demanded.append(solver.allocator, source);
+            if (through_join) {
+                if (solver.param_proc[source] != .none) continue;
+                if (solver.demand[source]) continue;
+                solver.demand[source] = true;
+                solver.join_demand.set(source);
+                try demanded.append(solver.allocator, source);
+                continue;
+            }
+            try demandLocal(solver, source, demanded);
         }
     }
+}
+
+/// Demands `local` outright. A local demanded so far only through a join
+/// parameter is queued again, so the demand reaches the parameters its
+/// ownership flows from.
+fn demandLocal(solver: *Solver, local: u32, demanded: *std.ArrayList(u32)) Allocator.Error!void {
+    if (solver.demand[local]) {
+        if (!solver.join_demand.isSet(local)) return;
+        solver.join_demand.unset(local);
+    }
+    solver.demand[local] = true;
+    try demanded.append(solver.allocator, local);
 }
 
 /// The single-unit aggregates and join parameters: the bindings that borrow
@@ -3759,9 +3783,8 @@ fn demandConsumedMergedBorrows(
     defer work.deinit(allocator);
     var merged = merged_borrows.iterator(.{});
     while (merged.next()) |index| {
-        if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
-        solver.demand[index] = true;
-        try demanded.append(allocator, @intCast(index));
+        if (binding.borrowed.isSet(index)) continue;
+        try demandLocal(solver, @intCast(index), demanded);
     }
     for (0..solver.store.procSpecCount()) |proc_index| {
         if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
@@ -3776,10 +3799,10 @@ fn demandConsumedMergedBorrows(
     while (work.pop()) |source| {
         if (visited.isSet(source)) continue;
         visited.set(source);
-        if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
+        if (!binding.borrowed.isSet(source)) continue;
+        if (solver.demand[source] and !solver.join_demand.isSet(source)) continue;
         if (merged_borrows.isSet(source)) {
-            solver.demand[source] = true;
-            try demanded.append(allocator, source);
+            try demandLocal(solver, source, demanded);
             continue;
         }
         try appendDefSources(solver, source, &work);
@@ -3857,10 +3880,7 @@ fn demandDeadLenderBorrows(solver: *Solver, dependents: *const collections.csr.C
             try demanded.append(allocator, target);
             var cursor = solver.domain.indexOf(slice.flow.source).?;
             while (true) {
-                if (!solver.demand[cursor]) {
-                    solver.demand[cursor] = true;
-                    try demanded.append(allocator, cursor);
-                }
+                try demandLocal(solver, cursor, &demanded);
                 if (cursor == lender) break;
                 cursor = solver.alias_source[cursor].get().?;
             }

@@ -28326,7 +28326,12 @@ rules, when:
 
 A demand can flip a parameter to owned and so make another procedure's
 return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow.
+before it decides which returns borrow. A join parameter's demand flows to
+the locals that write it, so their units move into it, but never to a
+parameter of the procedure: a jump retains a borrowed parameter's value
+instead, so a loop that owns what it carries never makes its procedure's
+callers give up their own units. A local reached by a demand only through
+join parameters keeps that limit until some other demand reaches it.
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an

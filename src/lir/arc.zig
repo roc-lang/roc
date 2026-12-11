@@ -12649,6 +12649,46 @@ test "RC join param merging two owned strings keeps an anchor consumed before it
     try testing.expectEqual(@as(usize, 1), f.countRc(right, .incref) + f.countRc(alias, .incref));
 }
 
+test "RC loop join param consumed in its body leaves the parameter it starts from borrowed" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const text = try f.local(.str);
+    const chosen = try f.local(.str);
+    const consumed = try f.local(.i64);
+    const cond = try f.local(.i64);
+    const next = try f.local(.str);
+    const join_id = f.freshJoinPointId();
+
+    // proc(text):
+    //   join j(chosen) {
+    //     consumed = consume(chosen)
+    //     switch cond { next = make(); chosen = next; jump j } default { ret consumed }
+    //   }
+    //   remainder: chosen = text; jump j
+    const ret = try f.ret(consumed);
+    const jump_back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_next = try f.setLocal(chosen, next, .initialize_join_param, jump_back);
+    const make_next = try f.assignFreshStr(next, init_next);
+    const branch = try f.switchStmt(cond, make_next, ret, null);
+    const set_cond = try f.assignI64(cond, 1, branch);
+    const body = try f.assignLowLevel(consumed, &.{chosen}, LIR.LowLevel.RcEffect.consumesArgsRetainingArgs(1, 0), set_cond);
+    const jump_in = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const remainder = try f.setLocal(chosen, text, .initialize_join_param, jump_in);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+
+    const proc = try f.addProc(&.{text}, join, .i64);
+    try f.run();
+    // The loop owns what it carries, so the jump in retains the borrowed
+    // parameter rather than making every caller hand over its unit.
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 1), f.countRc(text, .incref) + f.countRc(chosen, .incref));
+}
+
 test "RC join param borrowing a field of an owned struct leaves the struct whole" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
