@@ -12572,14 +12572,11 @@ test "RC join param merging two owned strings keeps both alive until its last re
     var cursor = read.assign_low_level.next;
     while (true) {
         const stmt = f.store.getCFStmt(cursor);
-        switch (stmt) {
-            .decref => |rc| {
-                if (rc.value == left) released_left = true;
-                if (rc.value == right) released_right = true;
-                cursor = rc.next;
-            },
-            else => break,
-        }
+        if (stmt != .decref) break;
+        const rc = stmt.decref;
+        if (rc.value == left) released_left = true;
+        if (rc.value == right) released_right = true;
+        cursor = rc.next;
     }
     try testing.expect(released_left and released_right);
 }
