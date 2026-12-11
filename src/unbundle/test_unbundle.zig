@@ -903,3 +903,116 @@ test "download writes a loopback request whose only Host header is the URL autho
         writer.buffered(),
     );
 }
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// A redirect from a remote HTTPS package URL must not downgrade to plain HTTP
+// or move to a loopback host, while loopback-to-loopback redirects stay allowed.
+test "issue 13452: redirects from remote HTTPS cannot downgrade or reach loopback" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const remote = try std.Uri.parse("https://example.com/pkg/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+
+    const rejected = [_][]const u8{
+        "http://127.0.0.1:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://localhost:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://[::1]:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://127.0.0.1:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://localhost:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/admin/delete?all=1#/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+    };
+    for (rejected) |location| {
+        if (download.resolveRedirect(a, remote, location)) |_| {
+            std.debug.print("redirect from remote HTTPS to {s} was accepted\n", .{location});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.InvalidUrl, err);
+    }
+
+    // Remote-to-remote HTTPS redirects (e.g. CDN presigned URLs) stay allowed.
+    _ = try download.resolveRedirect(a, remote, "https://cdn.example.com/blob/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst?sig=abc");
+    // Loopback-to-loopback redirects stay allowed.
+    const local = try std.Uri.parse("http://127.0.0.1:8080/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+    _ = try download.resolveRedirect(a, local, "http://127.0.0.1:8080/next/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst");
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// A canonical package URL must not carry a `#fragment`: the hash after `#`
+// is never sent to the server, so it cannot identify what is downloaded.
+test "issue 13452: package URLs with a fragment are rejected" {
+    try testing.expectError(error.InvalidUrl, download.validateUrl("https://example.com/other/path#/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst"));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// Control characters, spaces, and non-ASCII bytes cannot appear in a URL that
+// may be written verbatim into an HTTP request line.
+test "issue 13452: isSafeUrl rejects CR, LF, space, and other bytes outside RFC 3986" {
+    const base = @import("base");
+    const unsafe = [_][]const u8{
+        "http://127.0.0.1:8080/a\r\nX-Injected: 1\r\n/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/a\n/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "http://127.0.0.1:8080/a HTTP/1.1/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\tb/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\x7fb/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://example.com/a\xc3\xa9b/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+    };
+    for (unsafe) |url| {
+        if (base.url.isSafeUrl(url)) {
+            std.debug.print("isSafeUrl accepted \"{f}\"\n", .{std.zig.fmtString(url)});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13452
+// The download itself must respect `max_expanded_bytes`: a server streaming a
+// body far larger than the limit must not have the whole body accepted.
+test "issue 13452: download stops reading a body larger than max_expanded_bytes" {
+    const io = testing.io;
+    var allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+
+    const loopback = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try loopback.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+
+    const body_len: usize = 64 * 1024 * 1024;
+    const Server = struct {
+        server: *std.Io.net.Server,
+        written: usize = 0,
+        fn run(self: *@This()) void {
+            const thread_io = testing.io;
+            const stream = self.server.accept(thread_io) catch return;
+            defer stream.close(thread_io);
+            var read_buffer: [1024]u8 = undefined;
+            var reader = stream.reader(thread_io, &read_buffer);
+            var request_buffer: [1024]u8 = undefined;
+            var slices = [_][]u8{&request_buffer};
+            _ = std.Io.Reader.readVec(&reader.interface, &slices) catch return;
+            var write_buffer: [512]u8 = undefined;
+            var writer = stream.writer(thread_io, &write_buffer);
+            writer.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body_len}) catch return;
+            writer.interface.flush() catch return;
+            const chunk: [65536]u8 = @splat(0);
+            while (self.written < body_len) {
+                writer.interface.writeAll(&chunk) catch return;
+                writer.interface.flush() catch return;
+                self.written += chunk.len;
+            }
+        }
+    };
+    var context = Server{ .server = &server };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&context});
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst", .{server.socket.address.getPort()});
+    defer allocator.free(url);
+    const result = download.downloadAndExtract(&allocator, io, url, path, .{ .max_expanded_bytes = 1024 * 1024 });
+    thread.join();
+    if (result) |_| return error.TestUnexpectedResult else |_| {}
+    if (context.written >= body_len) {
+        std.debug.print("download accepted the whole {d}-byte body despite a {d}-byte limit\n", .{ body_len, 1024 * 1024 });
+        return error.TestUnexpectedResult;
+    }
+}

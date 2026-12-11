@@ -793,6 +793,7 @@ const CustomCase = enum {
     bundle_output_dir_through_symlink,
     install_run_roundtrip,
     install_hash_mismatch,
+    issue_13451_bump_hash_mismatch_cache,
     url_bundle_expanded_limit,
     install_glue_roundtrip,
     glue_debug,
@@ -6009,6 +6010,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc install/run roundtrip over loopback HTTP", .body = .{ .custom = .install_run_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "URL and platform bundles enforce expanded-size limits during extraction", .body = .{ .custom = .url_bundle_expanded_limit } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install rejects a hash mismatch and leaves no entry", .body = .{ .custom = .install_hash_mismatch } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13451: roc bump rejects an old bundle with a hash mismatch and leaves no package cache entry", .body = .{ .custom = .issue_13451_bump_hash_mismatch_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "roc install/glue roundtrip for a glue spec plugin", .body = .{ .custom = .install_glue_roundtrip } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test runs pure expects for a wasm-only platform (issue 9668)", .body = .{ .command = .{ .args = &.{ "test", "--opt=dev", "--no-cache" }, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "shared libraries" }, .{ .stream = .stderr, .text = ".so/.dylib/.dll" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc explains wasm-only Shared output as a wasm module (issue 9668)", .body = .{ .command = .{ .args = &.{"--no-cache"}, .roc_file = "test/cli/issue_9668_wasm_only_platform.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "targets wasm32" }, .{ .stream = .stderr, .text = ".wasm module" }, .{ .stream = .stderr, .text = "roc build" }, .{ .stream = .stderr, .text = "wasm artifact" } }, .not_contains = &.{.{ .stream = .stderr, .text = ".so/.dylib/.dll" }} } } },
@@ -7656,6 +7658,7 @@ fn runCustomCase(
         .bundle_output_dir_through_symlink => customBundleOutputDirThroughSymlink(io, allocator, &env, &timer, timeout_ms),
         .install_run_roundtrip => customInstallRunRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
+        .issue_13451_bump_hash_mismatch_cache => customIssue13451BumpHashMismatchCache(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
         .install_glue_roundtrip => customInstallGlueRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .glue_debug => customGlueDebug(io, allocator, &env, &timer, timeout_ms),
@@ -20143,6 +20146,65 @@ fn customInstallHashMismatch(io: std.Io, allocator: Allocator, env: *const CaseE
         .contains = &.{.{ .stream = .stderr, .text = "Nothing is installed under the name" }},
     })) |failure| return failure;
 
+    return null;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13451
+// `roc bump --old <hash>.tar.zst` with an archive whose content does not match
+// <hash> must fail with HashMismatch and leave nothing under
+// <cache>/packages/<hash>, since a `main.roc` there is trusted as a
+// content-addressed cache hit by every later build.
+fn customIssue13451BumpHashMismatchCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const serve_dir = createWorkSubdir(io, allocator, env, "bump-mismatch-bundle") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create bundle dir: {}", .{err});
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+    const package_dir = std.fs.path.join(allocator, &.{ project_root_path, "test/bump/parser_v1" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate package path: {}", .{err});
+
+    const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+    const bundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", serve_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+        return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+    if (exitCode(bundle_result.term) != 0) {
+        return failureFromRun(allocator, timer, bundle_result, "roc bundle failed");
+    }
+    const created_prefix = "Created: ";
+    const created_idx = std.mem.find(u8, bundle_result.stdout, created_prefix) orelse
+        return failureFromRun(allocator, timer, bundle_result, "roc bundle did not report a created file");
+    const created_rest = bundle_result.stdout[created_idx + created_prefix.len ..];
+    const created_eol = std.mem.find(u8, created_rest, "\n") orelse created_rest.len;
+    const bundle_path = std.fs.path.resolve(allocator, &.{ package_dir, std.mem.trim(u8, created_rest[0..created_eol], " \r") }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate bundle path: {}", .{err});
+    const bundle_bytes = std.Io.Dir.cwd().readFileAlloc(io, bundle_path, allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read bundle {s}: {}", .{ bundle_path, err });
+
+    // A valid base58 hash that does not match the bundle's content.
+    const wrong_hash = "AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc";
+    if (std.mem.eql(u8, std.fs.path.basename(bundle_path), wrong_hash ++ ".tar.zst")) {
+        return customInfraFailure(allocator, timer, "fixture bundle unexpectedly matches the wrong-hash filename", .{});
+    }
+    const tampered_dir = createWorkSubdir(io, allocator, env, "bump-mismatch-old") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create tampered dir: {}", .{err});
+    const tampered_path = std.fs.path.join(allocator, &.{ tampered_dir, wrong_hash ++ ".tar.zst" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate tampered path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tampered_path, .data = bundle_bytes }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write tampered bundle: {}", .{err});
+
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = &.{ "bump", "--no-cache", "--old", tampered_path, "--old-version", "1.2.3", "test/bump/parser_v1/main.roc" },
+        .exit = .{ .code = 1 },
+        .contains = &.{.{ .stream = .stderr, .text = "HashMismatch" }},
+    })) |failure| return failure;
+
+    const cache_entry = std.fs.path.join(allocator, &.{ env.dirs.roc_cache_dir, "roc", "packages", wrong_hash }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate cache entry path: {}", .{err});
+    if (std.Io.Dir.cwd().access(io, cache_entry, .{})) |_| {
+        return customFailure(allocator, timer, "bump of a hash-mismatched bundle left a package cache entry at {s}", .{cache_entry});
+    } else |_| {}
     return null;
 }
 
