@@ -232,6 +232,9 @@ pub const LirLoweringOptions = struct {
     monotype_diagnostics_out: ?*postcheck.Monotype.Lower.Diagnostics = null,
     /// Let Monotype replay completed interface summaries.
     replay_interface_summaries: bool = true,
+    /// The allocator checking and lowering run on, for tests that measure
+    /// the memory lowering holds. Null uses `std.testing.allocator`.
+    allocator: ?std.mem.Allocator = null,
 };
 
 /// Lower an app whose body is `app_body` (everything after the platform header
@@ -1258,7 +1261,7 @@ fn runToLirInspected(
     const app_path = try tmp_dir.dir.realPathFileAlloc(std.testing.io, "main.roc", gpa);
     defer gpa.free(app_path);
 
-    try lowerAppPathToLir(gpa, app_path, dump, opts, inspect, inspect_lowered);
+    try lowerAppPathToLir(opts.allocator orelse gpa, app_path, dump, opts, inspect, inspect_lowered);
 }
 
 /// Keep structural and executable inspections on the same lowering policy.
