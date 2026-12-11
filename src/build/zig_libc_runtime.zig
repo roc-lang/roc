@@ -15,7 +15,7 @@
 //! so a requested file is the text `<global cache>/o/<hex digest>/<name>`,
 //! starting the line or after a space and ending at a space or the end of
 //! the line. A link line that names a requested file other than exactly once
-//! fails the tool, printing Zig's output, rather than copying a wrong file.
+//! fails the tool, printing the link line, rather than copying a wrong file.
 //!
 //! Usage: zig_libc_runtime <zig executable> <target triple> <output directory> <file name>...
 
@@ -23,7 +23,7 @@ const std = @import("std");
 
 const hex_digest_len = std.Build.Cache.hex_digest_len;
 
-const MainError = std.process.Args.ToSliceError || std.process.RunError || std.Io.Dir.CreateDirPathError ||
+const MainError = std.process.Args.ToSliceError || std.process.RunError || std.process.CurrentPathAllocError || std.Io.Dir.CreateDirPathError ||
     std.Io.Dir.WriteFileError || std.Io.Dir.CopyFileError || error{
     ExpectedZigTargetOutputAndFiles,
     ZigEnvFailed,
@@ -50,6 +50,15 @@ pub fn main(init: std.process.Init) MainError!void {
     const triple = args[2];
     const output = args[3];
     const wanted = args[4..];
+
+    // The children run in `work`, where a relative global cache directory
+    // would name a different directory, and their link line would name files
+    // relative to it. They are given the absolute directory the build runner
+    // uses, so every path on the link line is absolute.
+    if (init.environ_map.get("ZIG_GLOBAL_CACHE_DIR")) |global_cache| {
+        const cwd_path = try std.process.currentPathAlloc(io, arena);
+        try init.environ_map.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.resolve(arena, &.{ cwd_path, global_cache }));
+    }
 
     const cwd = std.Io.Dir.cwd();
     const work = try std.fs.path.join(arena, &.{ output, "link" });
@@ -182,7 +191,7 @@ fn isHexDigest(text: []const u8) bool {
     return true;
 }
 
-test "the final link line is the last ld.lld command" {
+test "the final link line is the last ld.lld command, and namedOnce finds its files" {
     const stderr =
         \\ld.lld -r -o /c/o/0123456789abcdef0123456789abcdef/crt1.o /c/o/00000000000000000000000000000000/crt1.o
         \\ld.lld -o main /c/o/0123456789abcdef0123456789abcdef/crt1.o main.o /c/o/22222222222222222222222222222222/libc.a

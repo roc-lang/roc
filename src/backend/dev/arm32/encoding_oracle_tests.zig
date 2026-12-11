@@ -341,10 +341,10 @@ test "arm32 encoding: b .-33554424" {
 test "arm32 encoding: bl .+33554436" {
     try expectEncoding(E.bl, .{33554436}, &.{0xeb7fffff});
 }
-test "arm32 encoding: bx lr" {
-    try expectEncoding(E.bxReg, .{.r14}, &.{0xe12fff1e});
+test "arm32 encoding: bx r12" {
+    try expectEncoding(E.bxReg, .{.r12}, &.{0xe12fff1c});
 }
-test "arm32 encoding: bx lr (2)" {
+test "arm32 encoding: bx lr" {
     try expectEncoding(E.ret, .{}, &.{0xe12fff1e});
 }
 test "arm32 encoding: blx r3" {
@@ -389,6 +389,9 @@ test "arm32 encoding: ldrb r4, [r5, #100]" {
 test "arm32 encoding: strb r6, [r7, #4095]" {
     try expectEncoding(E.strbRegMem, .{ .r6, .r7, 4095 }, &.{0xe5c76fff});
 }
+test "arm32 encoding: strb r9, [r11, #-4095]" {
+    try expectEncoding(E.strbRegMem, .{ .r9, .r11, -4095 }, &.{0xe54b9fff});
+}
 test "arm32 encoding: ldrh r0, [r1, #-2]" {
     try expectEncoding(E.ldrhRegMem, .{ .r0, .r1, -2 }, &.{0xe15100b2});
 }
@@ -398,11 +401,20 @@ test "arm32 encoding: ldrh r8, [r9, #0]" {
 test "arm32 encoding: strh r0, [r1, #254]" {
     try expectEncoding(E.strhRegMem, .{ .r0, .r1, 254 }, &.{0xe1c10fbe});
 }
+test "arm32 encoding: strh r10, [r11, #-254]" {
+    try expectEncoding(E.strhRegMem, .{ .r10, .r11, -254 }, &.{0xe14bafbe});
+}
 test "arm32 encoding: ldrsb r0, [r1, #255]" {
     try expectEncoding(E.ldrsbRegMem, .{ .r0, .r1, 255 }, &.{0xe1d10fdf});
 }
+test "arm32 encoding: ldrsb r12, [r11, #-255]" {
+    try expectEncoding(E.ldrsbRegMem, .{ .r12, .r11, -255 }, &.{0xe15bcfdf});
+}
 test "arm32 encoding: ldrsh r0, [r11, #-255]" {
     try expectEncoding(E.ldrshRegMem, .{ .r0, .r11, -255 }, &.{0xe15b0fff});
+}
+test "arm32 encoding: ldrsh r8, [r1, #255]" {
+    try expectEncoding(E.ldrshRegMem, .{ .r8, .r1, 255 }, &.{0xe1d18fff});
 }
 test "arm32 encoding: ldrd r4, r5, [r11, #-16]" {
     try expectEncoding(E.ldrdRegMem, .{ .r4, .r11, -16 }, &.{0xe14b41d0});
@@ -560,6 +572,9 @@ test "arm32 encoding: vpush {d8-d15}" {
 test "arm32 encoding: vpush {d16}" {
     try expectEncoding(E.vpush, .{ .d16, 1 }, &.{0xed6d0b02});
 }
+test "arm32 encoding: vpush {d16-d31}" {
+    try expectEncoding(E.vpush, .{ .d16, 16 }, &.{0xed6d0b20});
+}
 test "arm32 encoding: vpop {d8-d15}" {
     try expectEncoding(E.vpop, .{ .d8, 8 }, &.{0xecbd8b10});
 }
@@ -580,6 +595,9 @@ test "arm32 encoding: vld1.8 {d16, d17}, [sp]" {
 }
 test "arm32 encoding: vst1.8 {d2, d3}, [r11]" {
     try expectEncoding(E.vst1Q, .{ .q1, .r11 }, &.{0xf40b2a0f});
+}
+test "arm32 encoding: vst1.8 {d30, d31}, [r0]" {
+    try expectEncoding(E.vst1Q, .{ .q15, .r0 }, &.{0xf440ea0f});
 }
 test "arm32 encoding: vadd.i8 q0, q1, q2" {
     try expectEncoding(E.neonThreeSameQ, .{ .vadd, .i8, .q0, .q1, .q2 }, &.{0xf2020844});
