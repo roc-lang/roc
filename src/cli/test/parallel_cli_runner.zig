@@ -159,23 +159,18 @@ const OptMode = enum(u8) {
     }
 };
 
-/// A cross-compiled case's target, and the optimization level it builds
-/// at: the one `--cross-opt` names, or speed.
+/// A cross-compiled case's target, and the optimization level `--cross-opt`
+/// names for it.
 const CrossBuild = struct {
     target: []const u8,
-    opt: OptMode = .speed,
-    /// Whether `--cross-opt` named the level, so the case name shows it.
-    opt_named: bool = false,
+    /// The level `--cross-opt` names, shown in the case name. Null builds at
+    /// speed and leaves the level out of the case name.
+    opt: ?OptMode = null,
 
-    /// The `--opt` argument for `roc build`. It is always passed, so the
+    /// The level the case builds at. `roc build` is always passed it, so the
     /// build and the case's expectations agree on the level.
-    fn optArg(self: CrossBuild) []const u8 {
-        return switch (self.opt) {
-            .interpreter => unreachable, // parseRunnerArgs refuses --cross-opt=interpreter
-            .dev => "--opt=dev",
-            .size => "--opt=size",
-            .speed => "--opt=speed",
-        };
+    fn level(self: CrossBuild) OptMode {
+        return self.opt orelse .speed;
     }
 };
 
@@ -268,10 +263,10 @@ const GlueRunnerOptions = struct {
     execution_mode: GlueExecutionMode = .default,
     /// `.arm32` replaces the native and wasm32 glue runtime cases with arm32
     /// ones, which need `qemu-arm-static`.
-    runtime_targets: GlueRuntimeTargets = .native_and_wasm32,
+    runtime_targets: GlueRuntimeSelection = .native_and_wasm32,
 };
 
-const GlueRuntimeTargets = enum {
+const GlueRuntimeSelection = enum {
     native_and_wasm32,
     arm32,
 };
@@ -664,6 +659,9 @@ const CustomCase = enum {
     issue_12221_static_or_fresh_list_size,
     issue_12221_static_or_fresh_list_speed,
     cli_cache_roots_distinct,
+    run_host_cache_interpreter,
+    run_host_cache_dev,
+    run_host_cache_dev_specialized,
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
@@ -1242,6 +1240,9 @@ fn customCaseTargetRequirement(custom: CustomCase) CustomTargetRequirement {
         .glue_rust_tests,
         .roc_test_skips_url_dependency_expects,
         .issue_12592_inference_reuse_current_tests,
+        .run_host_cache_interpreter,
+        .run_host_cache_dev,
+        .run_host_cache_dev_specialized,
         => .host_only,
     };
 }
@@ -1474,84 +1475,52 @@ fn appendGlueRuntimeCases(
     filters: []const []const u8,
     glue_options: GlueRunnerOptions,
 ) CliRunnerError!void {
-    if (glue_options.runtime_targets == .arm32) {
-        for (glue_runtime_platforms) |platform| {
-            inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |language| {
-                const target: GlueRuntimeTarget = .arm32;
-                const name = try std.fmt.allocPrint(
-                    allocator,
-                    "glue runtime: {s} {s} [{s}, glue-opt={s}]",
-                    .{ language.displayName(), platform.name, target.displayName(), glue_options.execution_mode.cliName() },
-                );
-                const case = CliCase{
-                    .id = cases.items.len,
-                    .suite = .glue,
-                    .name = name,
-                    .body = .{ .glue_runtime = .{
-                        .language = language,
-                        .platform = platform,
-                        .target = target,
-                        .execution_mode = glue_options.execution_mode,
-                    } },
-                };
-                if (matchesFilters(case, filters)) {
-                    try cases.append(allocator, case);
-                }
-            }
-        }
-        return;
-    }
-
     for (glue_runtime_platforms) |platform| {
-        // The broad glue contract corpus has checked-in musl inputs. The ABI
-        // probe additionally owns native macOS and Windows targets so those
-        // systems execute the exact cross-language vector boundary matrix.
-        if (builtin.os.tag == .linux or std.mem.eql(u8, platform.name, "layout-probe")) {
-            inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |language| {
-                const target: GlueRuntimeTarget = .native;
-                const name = try std.fmt.allocPrint(
-                    allocator,
-                    "glue runtime: {s} {s} [{s}, glue-opt={s}]",
-                    .{ language.displayName(), platform.name, target.displayName(), glue_options.execution_mode.cliName() },
-                );
-                const case = CliCase{
-                    .id = cases.items.len,
-                    .suite = .glue,
-                    .name = name,
-                    .body = .{ .glue_runtime = .{
-                        .language = language,
-                        .platform = platform,
-                        .target = target,
-                        .execution_mode = glue_options.execution_mode,
-                    } },
-                };
-                if (matchesFilters(case, filters)) {
-                    try cases.append(allocator, case);
+        switch (glue_options.runtime_targets) {
+            .arm32 => try appendGlueRuntimeLanguageCases(allocator, cases, filters, glue_options, platform, .arm32),
+            .native_and_wasm32 => {
+                // The broad glue contract corpus has checked-in musl inputs.
+                // The ABI probe additionally owns native macOS and Windows
+                // targets so those systems execute the exact cross-language
+                // vector boundary matrix.
+                if (builtin.os.tag == .linux or std.mem.eql(u8, platform.name, "layout-probe")) {
+                    try appendGlueRuntimeLanguageCases(allocator, cases, filters, glue_options, platform, .native);
                 }
-            }
+                try appendGlueRuntimeLanguageCases(allocator, cases, filters, glue_options, platform, .wasm32);
+            },
         }
+    }
+}
 
-        inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |wasm_language| {
-            const wasm_target: GlueRuntimeTarget = .wasm32;
-            const wasm_name = try std.fmt.allocPrint(
-                allocator,
-                "glue runtime: {s} {s} [{s}, glue-opt={s}]",
-                .{ wasm_language.displayName(), platform.name, wasm_target.displayName(), glue_options.execution_mode.cliName() },
-            );
-            const wasm_case = CliCase{
-                .id = cases.items.len,
-                .suite = .glue,
-                .name = wasm_name,
-                .body = .{ .glue_runtime = .{
-                    .language = wasm_language,
-                    .platform = platform,
-                    .target = wasm_target,
-                    .execution_mode = glue_options.execution_mode,
-                } },
-            };
-            if (matchesFilters(wasm_case, filters)) {
-                try cases.append(allocator, wasm_case);
-            }
+/// Append one glue runtime case for each glue language, for one platform on
+/// one target.
+fn appendGlueRuntimeLanguageCases(
+    allocator: Allocator,
+    cases: *std.ArrayListUnmanaged(CliCase),
+    filters: []const []const u8,
+    glue_options: GlueRunnerOptions,
+    platform: GlueRuntimePlatform,
+    target: GlueRuntimeTarget,
+) CliRunnerError!void {
+    inline for (.{ GlueLanguage.zig, GlueLanguage.rust, GlueLanguage.c }) |language| {
+        const name = try std.fmt.allocPrint(
+            allocator,
+            "glue runtime: {s} {s} [{s}, glue-opt={s}]",
+            .{ language.displayName(), platform.name, target.displayName(), glue_options.execution_mode.cliName() },
+        );
+        const case = CliCase{
+            .id = cases.items.len,
+            .suite = .glue,
+            .name = name,
+            .body = .{ .glue_runtime = .{
+                .language = language,
+                .platform = platform,
+                .target = target,
+                .execution_mode = glue_options.execution_mode,
+            } },
+        };
+        if (matchesFilters(case, filters)) {
+            try cases.append(allocator, case);
         }
     }
 }
@@ -1684,8 +1653,8 @@ fn appendCrossCompileCase(
     expected_build_stderr_contains: []const []const u8,
     filters: []const []const u8,
 ) CliRunnerError!void {
-    const name = if (cross.opt_named)
-        try std.fmt.allocPrint(allocator, "{s} [cross {s} {s}]", .{ roc_file, cross.target, cross.opt.cliName() })
+    const name = if (cross.opt) |opt|
+        try std.fmt.allocPrint(allocator, "{s} [cross {s} {s}]", .{ roc_file, cross.target, opt.cliName() })
     else
         try std.fmt.allocPrint(allocator, "{s} [cross {s}]", .{ roc_file, cross.target });
     const case = CliCase{
@@ -1695,7 +1664,7 @@ fn appendCrossCompileCase(
         .body = .{ .platform = .{
             .roc_file = roc_file,
             .platform = platform,
-            .expected_build_stderr_contains = expected_build_stderr_contains,
+            .expected_build_stderr_contains = expectedBuildStderrForBackend(cross.level(), expected_build_stderr_contains),
             .test_kind = .{ .cross_compile = cross },
         } },
     };
@@ -3982,6 +3951,9 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "a main! whose arity the platform rejects crashes as a checked error (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/fx/boxy_main_arity_mismatch.roc", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{ .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "runtime error" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "a main! whose arity the platform rejects crashes as a checked error (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=yes", "--no-cache" }, .roc_file = "test/fx/boxy_main_arity_mismatch.roc", .exit = .{ .code = 1 }, .stdout_exact = "", .contains = &.{ .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stderr, .text = "runtime error" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "invariant violated" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "CLI test cache roots are distinct", .body = .{ .custom = .cli_cache_roots_distinct } },
+    .{ .id = 0, .suite = .subcommands, .name = "an app calling a hosted function an earlier app did not gets its own cached run host (interpreter)", .backend = .interpreter, .body = .{ .custom = .run_host_cache_interpreter } },
+    .{ .id = 0, .suite = .subcommands, .name = "an app calling a hosted function an earlier app did not gets its own cached run host (dev)", .backend = .dev, .body = .{ .custom = .run_host_cache_dev } },
+    .{ .id = 0, .suite = .subcommands, .name = "an app calling a hosted function an earlier app did not gets its own cached run host (dev, specialize=yes)", .backend = .dev, .body = .{ .custom = .run_host_cache_dev_specialized } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check watch inputs reject absolute file imports", .body = .{ .custom = .watch_inputs_reject_absolute_import } },
     // Repro for https://github.com/roc-lang/roc/issues/11714: absolute platform
     // paths are intentionally rejected (see issue 8549), so `roc check` and
@@ -7958,10 +7930,13 @@ fn runCrossCompileTest(
     const target_arg = std.fmt.allocPrint(allocator, "--target={s}", .{cross.target}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate target arg" };
     defer allocator.free(target_arg);
+    const opt_arg = backendOptArg(allocator, cross.level()) catch
+        return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate opt arg" };
+    defer allocator.free(opt_arg);
     const output_arg = std.fmt.allocPrint(allocator, "--output={s}", .{output_name}) catch
         return .{ .status = .infra_error, .phase = .setup, .duration_ns = timer.read(), .message = "failed to allocate output arg" };
     defer allocator.free(output_arg);
-    const build_argv = &[_][]const u8{ roc_binary_path, "build", target_arg, cross.optArg(), output_arg, roc_file };
+    const build_argv = &[_][]const u8{ roc_binary_path, "build", target_arg, opt_arg, output_arg, roc_file };
 
     var build_timer = harness.Timer.start() catch
         return .{ .status = .infra_error, .phase = .build, .duration_ns = timer.read(), .message = "no clock" };
@@ -7977,7 +7952,8 @@ fn runCrossCompileTest(
         return .{ .status = .infra_error, .phase = .build, .duration_ns = timer.read(), .build_ns = build_timer.read(), .message = msg };
     };
     const build_ns = build_timer.read();
-    const expected_stderr = expectedBuildStderrForBackend(cross.opt, platform.expected_build_stderr_contains);
+    // The case already holds the stderr its level expects.
+    const expected_stderr = platform.expected_build_stderr_contains;
     if (processTimedOut(build_result.stderr) or hasMemoryErrors(build_result.stderr) != null or
         !buildSucceededOrExpectedDiagnostics(build_result, expected_stderr))
     {
@@ -8521,6 +8497,9 @@ fn runCustomCase(
         .issue_12221_static_or_fresh_list_size => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "size"),
         .issue_12221_static_or_fresh_list_speed => customIssue12221StaticOrFreshList(io, allocator, &env, &timer, timeout_ms, "speed"),
         .cli_cache_roots_distinct => customCliCacheRootsDistinct(io, allocator, &timer),
+        .run_host_cache_interpreter => customRunHostCache(io, allocator, &env, &timer, timeout_ms, &.{"--opt=interpreter"}),
+        .run_host_cache_dev => customRunHostCache(io, allocator, &env, &timer, timeout_ms, &.{"--opt=dev"}),
+        .run_host_cache_dev_specialized => customRunHostCache(io, allocator, &env, &timer, timeout_ms, &.{ "--opt=dev", "--specialize=yes" }),
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
@@ -8919,6 +8898,32 @@ fn customCliCacheRootsDistinct(io: std.Io, allocator: Allocator, timer: *harness
     var second_dir = std.Io.Dir.openDirAbsolute(io, second.roc_cache_dir, .{}) catch |err|
         return customInfraFailure(allocator, timer, "failed to open second cache dir: {}", .{err});
     second_dir.close(io);
+    return null;
+}
+
+/// The run host executable's cache key includes the hosted functions the app
+/// calls, so an app calling `Host.get_greeting!` gets its own host rather than
+/// the one cached for an earlier app that never calls it. The two runs share
+/// the case's cache directory. A cached `--opt=dev` run composes unit images,
+/// and `--specialize=yes` links the host from the lowered program instead.
+fn customRunHostCache(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+    args: []const []const u8,
+) ?TestResult {
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = args,
+        .roc_file = "test/fx/hello_world.roc",
+        .stdout_exact = "Hello, world!\n",
+    })) |failure| return failure;
+    if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+        .args = args,
+        .roc_file = "test/fx/hosted_effect_opaque_with_data.roc",
+        .stdout_exact = "Hello, World!\n",
+    })) |failure| return failure;
     return null;
 }
 
@@ -9388,8 +9393,8 @@ fn glueHostCpuArg(allocator: Allocator, target: GlueNativeTarget) Allocator.Erro
     return std.fmt.allocPrint(allocator, "-mcpu={s}", .{target.zig_cpu orelse "baseline"});
 }
 
-/// The arm32 glue runtime target. The hosts are built for the arm32 CPU floor
-/// (ARMv7-A, VFPv3-D32, NEON), the CPU Roc's arm32 code targets.
+/// The arm32 glue runtime target. The Zig and C hosts are built for the arm32
+/// CPU floor (ARMv7-A, VFPv3-D32, NEON), the CPU Roc's arm32 code targets.
 const arm32_glue_target = GlueNativeTarget{
     .roc_target = "arm32musl",
     .zig_target = "arm-linux-musleabihf",
@@ -22482,16 +22487,11 @@ fn runGlueRuntimeCase(
         .arm32 => arm32_glue_target,
     };
 
-    // Stable Rust has no NEON vector types on 32-bit Arm, so RustGlue stops
-    // with a compile error for a platform that exchanges vectors there.
-    if (runtime.target == .arm32 and runtime.language == .rust and std.mem.eql(u8, runtime.platform.name, "layout-probe")) {
-        return .{
-            .status = .skip,
-            .phase = .setup,
-            .duration_ns = timer.read(),
-            .message = "RustGlue does not declare SIMD vectors on 32-bit Arm: stable Rust has no NEON vector types there",
-        };
-    }
+    // Stable Rust has no NEON vector types on 32-bit Arm, so RustGlue's
+    // output stops with a compile error for a platform that exchanges
+    // vectors. Such a case passes when its host's compile stops with it.
+    const expects_rust_refusal = rustGlueRefusesArm32Vectors(runtime.language, runtime.target, runtime.platform.name);
+    const rust_host_expectation: CommandCase = if (expects_rust_refusal) rust_glue_arm32_vector_refusal else .{ .args = &.{} };
 
     // Zig 0.17 rejects `@Vector` fields in `extern struct`/`extern union`
     // (compiler commit 6d2c8349c5), so ZigGlue cannot declare the vector
@@ -22622,7 +22622,7 @@ fn runGlueRuntimeCase(
             const target = native_target.?;
             break :blk switch (runtime.language) {
                 .zig => compileGlueRuntimeZigHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_o_path, host_lib_path),
-                .rust => compileGlueRuntimeRustHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_lib_path),
+                .rust => compileGlueRuntimeRustHost(io, allocator, &env, &timer, timeout_ms, target, host_path, host_lib_path, rust_host_expectation),
                 .c => compileGlueRuntimeCHost(io, allocator, &env, &timer, timeout_ms, target, platform_dir, host_path, host_o_path, host_lib_path),
             };
         },
@@ -22634,6 +22634,11 @@ fn runGlueRuntimeCase(
     };
     if (compile_failure) |failure| {
         return addPreservedWorkDirMessage(allocator, failure, env.dirs.work_dir);
+    }
+    if (expects_rust_refusal) {
+        util.cleanupTestWorkDir(io, env.dirs.work_dir);
+        const elapsed = timer.read();
+        return .{ .status = .pass, .phase = .build, .duration_ns = elapsed, .build_ns = elapsed };
     }
 
     // The dev backend is the only one that builds for arm32.
@@ -22691,6 +22696,19 @@ fn runGlueRuntimeCase(
 fn zigGlueUnsupportedVectorAggregates(language: GlueLanguage, platform_name: []const u8) bool {
     return language == .zig and std.mem.eql(u8, platform_name, "layout-probe");
 }
+
+/// Whether RustGlue's output refuses to compile for the case: on 32-bit Arm
+/// it declares no vector types, and layout-probe exchanges vectors.
+fn rustGlueRefusesArm32Vectors(language: GlueLanguage, target: GlueRuntimeTarget, platform_name: []const u8) bool {
+    return language == .rust and target == .arm32 and std.mem.eql(u8, platform_name, "layout-probe");
+}
+
+/// What the Rust host's compile prints when RustGlue refuses the platform.
+const rust_glue_arm32_vector_refusal = CommandCase{
+    .args = &.{},
+    .exit = .failure,
+    .contains = &.{.{ .stream = .stderr, .text = "this platform exchanges SIMD vectors with Roc, and stable Rust has no NEON vector types on 32-bit Arm (core::arch::arm is unstable)" }},
+};
 
 fn zigCompilerMislowersLayoutProbeAbi(roc_target_name: []const u8) bool {
     return std.mem.eql(u8, roc_target_name, "arm64musl");
@@ -22796,11 +22814,11 @@ fn compileGlueRuntimeCHost(
         return null;
     }
 
-    // aarch64 and arm32: merge a compiler_rt object into the host object so `libhost.a`
-    // is self-contained, exactly like the Zig host. A separate archive member
-    // would not suffice: `libhost.a` is linked before `libc.a` (and lazily for
-    // symbol-ABI hosts), so its compiler_rt member would never be pulled to
-    // satisfy `libc.a`'s later references.
+    // aarch64 and arm32: merge a compiler_rt object into the host object so
+    // `libhost.a` is self-contained, exactly like the Zig host. A separate
+    // archive member would not suffice: `libhost.a` is linked before `libc.a`
+    // (and lazily for symbol-ABI hosts), so its compiler_rt member would never
+    // be pulled to satisfy `libc.a`'s later references.
     const target_dir = std.fs.path.dirname(host_o_path) orelse project_root_path;
     const compiler_rt_root_path = std.fs.path.join(allocator, &.{ target_dir, "compiler_rt_root.zig" }) catch |err|
         return customInfraFailure(allocator, timer, "failed to allocate glue runtime compiler_rt root path: {}", .{err});
@@ -22996,6 +23014,7 @@ fn compileGlueRuntimeRustHost(
     target: GlueNativeTarget,
     host_path: []const u8,
     host_lib_path: []const u8,
+    expectation: CommandCase,
 ) ?TestResult {
     if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
         "rustc",
@@ -23013,7 +23032,7 @@ fn compileGlueRuntimeRustHost(
         host_path,
         "-o",
         host_lib_path,
-    }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+    }, project_root_path, expectation)) |failure| return failure;
 
     return null;
 }
@@ -25078,6 +25097,10 @@ fn customGlueCHeaderCompiles(io: std.Io, allocator: Allocator, env: *const CaseE
         \\    (void)str;
         \\    (void)list;
         \\    (void)funcs;
+        \\#if !defined(__arm__) || defined(__ARM_NEON)
+        \\    RocU8x16 vector = {0};
+        \\    (void)vector;
+        \\#endif
         \\}
     ;
     const test_c_path = std.fs.path.join(allocator, &.{ output_dir, "test_header.c" }) catch |err|
@@ -25100,6 +25123,26 @@ fn customGlueCHeaderCompiles(io: std.Io, allocator: Allocator, env: *const CaseE
         test_c_path,
         "-o",
         test_o_path,
+    }, project_root_path, .{ .args = &.{} })) |failure| return failure;
+
+    // The fx platform exchanges no vectors, so its header compiles for 32-bit
+    // Arm without NEON.
+    const arm32_o_path = std.fs.path.join(allocator, &.{ output_dir, "test_header_arm32.o" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate arm32 test object path: {}", .{err});
+    if (runRawAndCheck(io, allocator, env, timer, timeout_ms, &.{
+        "zig",
+        "cc",
+        "-target",
+        "arm-linux-musleabihf",
+        "-mcpu=generic+v7a+vfp3-neon",
+        "-c",
+        "-std=c11",
+        "-Wall",
+        "-Werror",
+        include_flag,
+        test_c_path,
+        "-o",
+        arm32_o_path,
     }, project_root_path, .{ .args = &.{} })) |failure| return failure;
     return null;
 }
@@ -26416,8 +26459,11 @@ fn isKnownCrossTarget(value: []const u8) bool {
 
 fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunnerError!ParsedRunnerArgs {
     const raw_z = try process_args.toSlice(allocator);
-    const raw_args: []const []const u8 = @ptrCast(raw_z);
+    return parseRunnerArgsFromSlice(allocator, @ptrCast(raw_z));
+}
 
+/// Parse the runner's flags from an argv-style slice.
+fn parseRunnerArgsFromSlice(allocator: Allocator, raw_args: []const []const u8) CliRunnerError!ParsedRunnerArgs {
     var standard_args: std.ArrayListUnmanaged([]const u8) = .empty;
     try standard_args.append(allocator, raw_args[0]);
 
@@ -26496,7 +26542,7 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
                 break :value raw_args[i];
             };
             cross_opt = parseCrossOpt(value) orelse {
-                std.debug.print("--cross-opt takes dev, size or speed, not {s}\n", .{value});
+                std.debug.print("unknown cross opt: {s}\n", .{value});
                 return error.InvalidArgs;
             };
             continue;
@@ -26545,6 +26591,14 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
             };
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--glue-opt=")) {
+            const value = arg["--glue-opt=".len..];
+            glue_options.execution_mode = parseGlueExecutionMode(value) orelse {
+                std.debug.print("unknown glue opt: {s}\n", .{value});
+                return error.InvalidArgs;
+            };
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--glue-target") or std.mem.startsWith(u8, arg, "--glue-target=")) {
             const value = if (std.mem.startsWith(u8, arg, "--glue-target=")) arg["--glue-target=".len..] else value: {
                 i += 1;
@@ -26563,14 +26617,6 @@ fn parseRunnerArgs(allocator: Allocator, process_args: std.process.Args) CliRunn
                 std.debug.print("--glue-target arm32 needs a Linux host (it runs under qemu-arm-static)\n", .{});
                 return error.InvalidArgs;
             }
-            continue;
-        }
-        if (std.mem.startsWith(u8, arg, "--glue-opt=")) {
-            const value = arg["--glue-opt=".len..];
-            glue_options.execution_mode = parseGlueExecutionMode(value) orelse {
-                std.debug.print("unknown glue opt: {s}\n", .{value});
-                return error.InvalidArgs;
-            };
             continue;
         }
         try standard_args.append(allocator, arg);
@@ -26712,7 +26758,7 @@ test "cross target builds one build-only case per matching platform spec" {
         try std.testing.expect(std.mem.startsWith(u8, case.body.platform.roc_file, "test/fx/"));
         if (std.meta.activeTag(case.body.platform.test_kind) != .cross_compile) return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("x64musl", case.body.platform.test_kind.cross_compile.target);
-        try std.testing.expectEqualStrings("--opt=speed", case.body.platform.test_kind.cross_compile.optArg());
+        try std.testing.expectEqual(OptMode.speed, case.body.platform.test_kind.cross_compile.level());
     }
 }
 
@@ -26729,16 +26775,90 @@ test "a cross target's cases build at the optimization level --cross-opt names" 
         .base,
         suites,
         .{},
-        .{ .target = "arm32musl", .opt = .dev, .opt_named = true },
+        .{ .target = "arm32musl", .opt = .dev },
     );
     try std.testing.expectEqual(@as(usize, 1), cases.len);
     try std.testing.expectEqualStrings("test/int/app.roc [cross arm32musl dev]", cases[0].name);
-    try std.testing.expectEqualStrings("--opt=dev", cases[0].body.platform.test_kind.cross_compile.optArg());
+    try std.testing.expectEqual(OptMode.dev, cases[0].body.platform.test_kind.cross_compile.level());
+}
 
+test "--cross-opt accepts dev, size and speed only" {
     try std.testing.expectEqual(OptMode.dev, parseCrossOpt("dev").?);
+    try std.testing.expectEqual(OptMode.size, parseCrossOpt("size").?);
     try std.testing.expectEqual(OptMode.speed, parseCrossOpt("speed").?);
     try std.testing.expectEqual(@as(?OptMode, null), parseCrossOpt("interpreter"));
     try std.testing.expectEqual(@as(?OptMode, null), parseCrossOpt("fast"));
+}
+
+test "a cross case expects the optimized-build dbg warning only at size and speed" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var suites = SuiteSelection{};
+    suites.add(.platforms);
+    const filters = &.{"test/fx/dbg_corrupts_recursive_tag_union.roc"};
+    for ([_]?OptMode{ .dev, .size, .speed, null }) |opt| {
+        const cases = try buildCases(std.testing.io, arena.allocator(), filters, .base, suites, .{}, .{ .target = "arm32musl", .opt = opt });
+        try std.testing.expectEqual(@as(usize, 1), cases.len);
+        const expected = cases[0].body.platform.expected_build_stderr_contains;
+        if (opt == .dev) {
+            try std.testing.expectEqual(@as(usize, 0), expected.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), expected.len);
+            try std.testing.expectEqualStrings("`dbg` in optimized build", expected[0]);
+        }
+    }
+}
+
+test "--cross-opt takes its value in either form and needs --cross-target" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const spaced = try parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-target", "arm32musl", "--cross-opt", "dev" });
+    try std.testing.expectEqualStrings("arm32musl", spaced.cross_target.?);
+    try std.testing.expectEqual(OptMode.dev, spaced.cross_opt.?);
+
+    const joined = try parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-target=arm32musl", "--cross-opt=size" });
+    try std.testing.expectEqual(OptMode.size, joined.cross_opt.?);
+
+    const unnamed = try parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-target=arm32musl" });
+    try std.testing.expectEqual(@as(?OptMode, null), unnamed.cross_opt);
+
+    try std.testing.expectError(error.InvalidArgs, parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-opt=dev" }));
+    try std.testing.expectError(error.InvalidArgs, parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-target=arm32musl", "--cross-opt" }));
+    try std.testing.expectError(error.InvalidArgs, parseRunnerArgsFromSlice(allocator, &.{ "runner", "--cross-target=arm32musl", "--cross-opt=interpreter" }));
+}
+
+test "RustGlue's arm32 vector refusal is expected only for the Rust layout-probe host on arm32" {
+    try std.testing.expect(rustGlueRefusesArm32Vectors(.rust, .arm32, "layout-probe"));
+
+    try std.testing.expect(!rustGlueRefusesArm32Vectors(.rust, .native, "layout-probe"));
+    try std.testing.expect(!rustGlueRefusesArm32Vectors(.rust, .wasm32, "layout-probe"));
+    try std.testing.expect(!rustGlueRefusesArm32Vectors(.zig, .arm32, "layout-probe"));
+    try std.testing.expect(!rustGlueRefusesArm32Vectors(.c, .arm32, "layout-probe"));
+    try std.testing.expect(!rustGlueRefusesArm32Vectors(.rust, .arm32, "type-catalog"));
+}
+
+test "--glue-target arm32 builds one arm32 case per glue platform and language" {
+    var arena = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var suites = SuiteSelection{};
+    suites.add(.glue);
+    const cases = try buildCases(
+        std.testing.io,
+        arena.allocator(),
+        &.{"glue runtime"},
+        .base,
+        suites,
+        .{ .runtime_targets = .arm32 },
+        null,
+    );
+    try std.testing.expectEqual(glue_runtime_platforms.len * 3, cases.len);
+    for (cases) |case| {
+        try std.testing.expectEqual(GlueRuntimeTarget.arm32, case.body.glue_runtime.target);
+    }
 }
 
 /// Entry point for the parallel CLI test runner.
@@ -26781,7 +26901,11 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     glue_execution_mode = parsed.glue_options.execution_mode;
     platform_specialization_arg = parsed.specialization_arg;
 
-    const tests = try buildCases(init.io, spec_arena.allocator(), args.filters, parsed.backends(), parsed.suites, parsed.glue_options, if (parsed.cross_target) |target| .{ .target = target, .opt = parsed.cross_opt orelse .speed, .opt_named = parsed.cross_opt != null } else null);
+    const cross: ?CrossBuild = if (parsed.cross_target) |target|
+        .{ .target = target, .opt = parsed.cross_opt }
+    else
+        null;
+    const tests = try buildCases(init.io, spec_arena.allocator(), args.filters, parsed.backends(), parsed.suites, parsed.glue_options, cross);
     if (tests.len == 0) return;
     const timeout_ms = effectiveTimeoutMs(args, parsed.suites);
 
@@ -26800,7 +26924,7 @@ pub fn main(init: std.process.Init) CliRunnerError!void {
     std.debug.print("{d} tests, {d} workers, {d}s timeout", .{ tests.len, max_children, timeout_ms / 1000 });
     if (parsed.cross_target) |target| {
         if (parsed.cross_opt) |opt| {
-            std.debug.print(", cross target: {s} at --opt={s}\n\n", .{ target, opt.cliName() });
+            std.debug.print(", cross target: {s} {s}\n\n", .{ target, opt.cliName() });
         } else {
             std.debug.print(", cross target: {s}\n\n", .{target});
         }

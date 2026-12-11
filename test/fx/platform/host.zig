@@ -739,8 +739,9 @@ fn hostedBuilderPrintValue(builder: BuilderArgs) callconv(.c) void {
 
 /// Hosted function: Host.get_greeting!, which tests hosted effects on opaque
 /// types with data (not just []). Its argument is `Host := { name : Str }`, a
-/// struct holding a struct, which host_greeting.c receives (Zig passes such
-/// arguments off the C ABI on arm32) and hands on here as the flat `Str`.
+/// struct holding a struct that starts at r1 on arm32, which host_greeting.c
+/// receives (Zig passes such an argument off the C ABI on arm32) and hands on
+/// here as the flat `Str`.
 fn hostedHostGreeting(name: RocStr) callconv(.c) RocStr {
     const ops = g_roc_ops.?;
     const name_slice = name.asSlice();
@@ -840,6 +841,10 @@ fn hostedAbiF64F32F64(a: f64, b: f32, c: f64) callconv(.c) f64 {
     return a + @as(f64, b) * 10 + c * 100;
 }
 
+fn hostedAbiF32F64F32(a: f32, b: f64, c: f32) callconv(.c) f64 {
+    return @as(f64, a) + b * 10 + @as(f64, c) * 100;
+}
+
 fn hostedAbiNineF64(a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) callconv(.c) f64 {
     return a1 + a2 * 2 + a3 * 3 + a4 * 4 + a5 * 5 + a6 * 6 + a7 * 7 + a8 * 8 + a9 * 9;
 }
@@ -848,9 +853,21 @@ fn hostedAbiTripleFrom(n: i32) callconv(.c) AbiTriple {
     return .{ .a = n, .b = n * 2, .c = n * 3 };
 }
 
+fn hostedAbiF64Bits(x: f64) callconv(.c) i64 {
+    return @bitCast(x);
+}
+
+fn hostedAbiF64FromBits(bits: i64) callconv(.c) f64 {
+    return @bitCast(bits);
+}
+
+// Hosted function for the stack alignment test (test/fx/stack_alignment.roc):
+// a 16-aligned record result, which on arm32 reports whether Roc's result slot
+// is 16-aligned.
+
 /// Roc lays out a record holding a Dec 16-aligned on every target.
 const AbiWideSlot = extern struct { value: i128 align(16), aligned: bool };
-const dec_one: i128 = 1_000_000_000_000_000_000;
+const dec_one = builtins.dec.RocDec.one_point_zero_i128;
 
 /// AAPCS32 passes the hidden result pointer in r0, as a first argument, so
 /// on arm32 the host takes it as one to see where Roc's result slot is. It
@@ -864,14 +881,6 @@ fn hostedAbiWideSlotArm32(result: *align(8) AbiWideSlot, n: i32) callconv(.c) vo
 
 fn hostedAbiWideSlotByValue(n: i32) callconv(.c) AbiWideSlot {
     return .{ .value = @as(i128, n) * dec_one, .aligned = true };
-}
-
-fn hostedAbiF64Bits(x: f64) callconv(.c) i64 {
-    return @bitCast(x);
-}
-
-fn hostedAbiF64FromBits(bits: i64) callconv(.c) f64 {
-    return @bitCast(bits);
 }
 
 const BoxedHostDropCounts = struct {
@@ -1546,12 +1555,7 @@ fn hostedHostSumStrBytes(list: RocList) callconv(.c) u64 {
 // The platform's hosted functions, exported under their header symbols, plus
 // the fixed runtime symbols every symbol-ABI host defines.
 comptime {
-    @export(&hostedBuilderPrintValue, .{ .name = "roc_builder_print_value", .visibility = .hidden });
-    @export(&hostedHostBoxedAdd, .{ .name = "roc_host_boxed_add", .visibility = .hidden });
-    @export(&hostedHostBoxedDropReport, .{ .name = "roc_host_boxed_drop_report", .visibility = .hidden });
-    @export(&hostedHostBoxedNestedRecord, .{ .name = "roc_host_boxed_nested_record", .visibility = .hidden });
-    @export(&hostedHostBoxedRecursiveTree, .{ .name = "roc_host_boxed_recursive_tree", .visibility = .hidden });
-    @export(&hostedHostBoxedWithBoxedCapture, .{ .name = "roc_host_boxed_with_boxed_capture", .visibility = .hidden });
+    @export(&hostedAbiF32F64F32, .{ .name = "roc_abi_f32_f64_f32", .visibility = .hidden });
     @export(&hostedAbiF64Bits, .{ .name = "roc_abi_f64_bits", .visibility = .hidden });
     @export(&hostedAbiF64F32F64, .{ .name = "roc_abi_f64_f32_f64", .visibility = .hidden });
     @export(&hostedAbiF64FromBits, .{ .name = "roc_abi_f64_from_bits", .visibility = .hidden });
@@ -1561,6 +1565,12 @@ comptime {
     @export(&hostedAbiTripleFrom, .{ .name = "roc_abi_triple_from", .visibility = .hidden });
     @export(&hostedAbiTwoI32Triple, .{ .name = "roc_abi_two_i32_triple", .visibility = .hidden });
     @export(&hostedAbiWideSlot, .{ .name = "roc_abi_wide_slot", .visibility = .hidden });
+    @export(&hostedBuilderPrintValue, .{ .name = "roc_builder_print_value", .visibility = .hidden });
+    @export(&hostedHostBoxedAdd, .{ .name = "roc_host_boxed_add", .visibility = .hidden });
+    @export(&hostedHostBoxedDropReport, .{ .name = "roc_host_boxed_drop_report", .visibility = .hidden });
+    @export(&hostedHostBoxedNestedRecord, .{ .name = "roc_host_boxed_nested_record", .visibility = .hidden });
+    @export(&hostedHostBoxedRecursiveTree, .{ .name = "roc_host_boxed_recursive_tree", .visibility = .hidden });
+    @export(&hostedHostBoxedWithBoxedCapture, .{ .name = "roc_host_boxed_with_boxed_capture", .visibility = .hidden });
     @export(&hostedHostCallBoxed, .{ .name = "roc_host_call_boxed", .visibility = .hidden });
     @export(&hostedHostCallBoxedTransition, .{ .name = "roc_host_call_boxed_transition", .visibility = .hidden });
     @export(&hostedHostGreeting, .{ .name = "roc_fx_host_greeting", .visibility = .hidden });

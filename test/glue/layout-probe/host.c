@@ -141,8 +141,8 @@ ProbeIntegerPair roc_probe_spill_integer_pair(
     return arg7;
 }
 
-/* RocI128 is a 128-bit integer where the compiler has one and two words
- * otherwise (32-bit Arm). */
+/* RocI128 is a 128-bit integer where the compiler has one, and two 64-bit
+ * words otherwise (32-bit Arm). */
 static RocI128 make_i128(uint64_t hi, uint64_t lo) {
 #if defined(__SIZEOF_INT128__)
     return (RocI128)(((unsigned __int128)hi << 64) | lo);

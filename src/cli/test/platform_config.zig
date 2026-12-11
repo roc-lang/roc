@@ -43,18 +43,6 @@ pub const PlatformConfig = struct {
     valgrind_safe: bool,
 };
 
-/// All available cross-compilation targets (superset)
-pub const all_cross_targets = [_][]const u8{
-    "x64musl",
-    "x64v1musl",
-    "arm64musl",
-    "arm64v1musl",
-    "x64glibc",
-    "arm64glibc",
-    "arm32musl",
-    "arm32linux",
-};
-
 /// Standard targets for platforms with glibc support
 const targets_with_glibc = [_]TargetInfo{
     .{ .name = "x64musl", .requires_linux = false },
@@ -66,7 +54,7 @@ const targets_with_glibc = [_]TargetInfo{
 };
 
 /// `int` alone of the glibc platforms lists the arm32 targets.
-const targets_int = targets_with_glibc ++ [_]TargetInfo{
+const targets_with_glibc_and_arm32 = targets_with_glibc ++ [_]TargetInfo{
     .{ .name = "arm32musl", .requires_linux = false },
     .{ .name = "arm32linux", .requires_linux = true },
 };
@@ -206,7 +194,7 @@ pub const platforms = [_]PlatformConfig{
     .{
         .name = "int",
         .base_dir = "test/int",
-        .targets = &targets_int,
+        .targets = &targets_with_glibc_and_arm32,
         .test_apps = .{ .single = "app.roc" },
         .supports_native_exec = true,
         .supports_io_specs = false,

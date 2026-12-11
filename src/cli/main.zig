@@ -2498,11 +2498,14 @@ const ShimHostExeCacheInputs = struct {
     debug: bool,
     checked_host_identity: [32]u8,
     link_inputs_identity: [32]u8,
+    /// The hosted symbols the program calls, which the link roots: sorted
+    /// and distinct, so the key does not depend on the program's proc order.
+    referenced_hosted_symbols: []const []const u8,
 };
 
 fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     var hasher = base.Sha256.init(.{});
-    updateHashBytes(&hasher, "roc-run-shim-host-cache-v3");
+    updateHashBytes(&hasher, "roc-run-shim-host-cache-v4");
     updateHashBytes(&hasher, compiler_identity.compiler_compatibility_id);
     updateHashBytes(&hasher, @tagName(inputs.shim_kind));
     updateHashBytes(&hasher, @tagName(inputs.target));
@@ -2511,6 +2514,10 @@ fn shimHostExeCacheDigest(inputs: ShimHostExeCacheInputs) [32]u8 {
     hasher.update(&shim_digest);
     hasher.update(&inputs.checked_host_identity);
     hasher.update(&inputs.link_inputs_identity);
+    updateHashU32(&hasher, @intCast(inputs.referenced_hosted_symbols.len));
+    for (inputs.referenced_hosted_symbols) |name| {
+        updateHashBytes(&hasher, name);
+    }
     return hasher.finalResult();
 }
 
@@ -2522,8 +2529,12 @@ const RunShimHost = struct {
     platform_link: RunPlatformLink,
     temp_dir_path: []const u8,
     exe_path: []const u8,
+    /// The hosted symbols the program calls, sorted and distinct: the host
+    /// inputs must define them and the link roots them. Arena-allocated.
+    referenced_hosted_symbols: []const []const u8,
     /// The executable's key in the `run_host` cache family: the checked
-    /// host interface and the link inputs.
+    /// host interface, the link inputs and the hosted symbols the program
+    /// calls.
     cache_key: [32]u8,
     /// The cache the executable is filed in and restored from; null for a
     /// run without one.
@@ -2544,8 +2555,10 @@ const RunShimHost = struct {
         exe_path: []const u8,
         entrypoint_names: []const []const u8,
         checked_host_identity: [32]u8,
+        referenced_hosted_symbols: []const []const u8,
     ) CliMainError!RunShimHost {
         const enable_debug = builtin.mode == .debug;
+        const sorted_referenced_hosted_symbols = try fast_dev_link.sortedUnion(ctx.arena, &.{referenced_hosted_symbols});
         const link_inputs_identity = try interpreterExeLinkInputsIdentity(
             ctx,
             shim_kind,
@@ -2562,12 +2575,14 @@ const RunShimHost = struct {
             .platform_link = platform_link,
             .temp_dir_path = temp_dir_path,
             .exe_path = exe_path,
+            .referenced_hosted_symbols = sorted_referenced_hosted_symbols,
             .cache_key = shimHostExeCacheDigest(.{
                 .shim_kind = shim_kind,
                 .target = platform_link.target,
                 .debug = enable_debug,
                 .checked_host_identity = checked_host_identity,
                 .link_inputs_identity = link_inputs_identity,
+                .referenced_hosted_symbols = sorted_referenced_hosted_symbols,
             }),
             .cache = cache,
             .enable_debug = enable_debug,
@@ -2589,16 +2604,14 @@ const RunShimHost = struct {
         cache.storeFamilyFile(.run_host, self.cache_key, cache_scope, self.exe_path, "run host");
     }
 
-    /// Link the executable at `exe_path`. `referenced_hosted_symbols` are
-    /// the hosted symbols the program calls, which the host inputs must
-    /// define.
+    /// Link the executable at `exe_path`. The host inputs must define the
+    /// hosted symbols the program calls.
     fn link(
         self: *const RunShimHost,
         ctx: *CliCtx,
         entrypoint_names: []const []const u8,
         hosted_symbols: ?[]const []const u8,
         platform_shim_source: PlatformShimSource,
-        referenced_hosted_symbols: []const []const u8,
         run_package_objects: RunPackageObjects,
     ) CliMainError!void {
         const platform_link = self.platform_link;
@@ -2758,7 +2771,7 @@ const RunShimHost = struct {
         try verifyHostInputSymbols(
             ctx,
             host_input_paths.items,
-            referenced_hosted_symbols,
+            self.referenced_hosted_symbols,
             target_name,
             self.default_platform,
         );
@@ -2773,8 +2786,9 @@ const RunShimHost = struct {
             // reference alone never extracts an archive member, so a hosted
             // function in a host archive member nothing else pulls in would
             // resolve to null. Root every hosted symbol the program calls, as
-            // the compiled-output link does.
-            .force_undefined_symbols = referenced_hosted_symbols,
+            // the compiled-output link does. The cache key includes them, so
+            // a cached executable serves only programs calling the same set.
+            .force_undefined_symbols = self.referenced_hosted_symbols,
             .extra_args = &.{},
             .can_exit_early = false,
             .disable_output = false,
@@ -2982,7 +2996,22 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
             .interpreter => .lir,
             .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
         };
-        const shim_host = try RunShimHost.init(ctx, shim_kind, platform_link, if (args.no_cache) null else &cache_manager, temp_dir_path, exe_path, entrypoint_names, checked_host_identity);
+        const referenced_hosted_symbols = switch (args.opt) {
+            .dev => blk: {
+                const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
+                break :blk try hostedSymbolsFromLir(ctx.arena, &result.lowered.lir_result.store);
+            },
+            .interpreter => blk: {
+                const shm_handle = shm_handle_opt orelse {
+                    base.invariant("interpreter run invariant violated: missing LIR shared-memory handle", .{});
+                };
+                var view = try viewLirImageFromHandle(shm_handle, base.target.TargetUsize.native, ctx.arena);
+                defer view.deinit();
+                break :blk try hostedSymbolsFromLir(ctx.arena, &view.store);
+            },
+            .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
+        };
+        const shim_host = try RunShimHost.init(ctx, shim_kind, platform_link, if (args.no_cache) null else &cache_manager, temp_dir_path, exe_path, entrypoint_names, checked_host_identity, referenced_hosted_symbols);
         if (shim_host.restore(ctx)) {
             std.log.debug("Using the cached host executable", .{});
         } else {
@@ -2990,17 +3019,14 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
                 .dev => {
                     const result = if (lowered_result) |*value| value else unreachable; // the .dev lowering in platform_link assigned it
                     const lowered = &result.lowered;
-                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir = lowered }, try hostedSymbolsFromLir(ctx.arena, &lowered.lir_result.store), run_package_objects);
+                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir = lowered }, run_package_objects);
                 },
                 .interpreter => {
                     const shm_handle = shm_handle_opt orelse {
                         base.invariant("interpreter run invariant violated: missing LIR shared-memory handle", .{});
                     };
-                    var view = try viewLirImageFromHandle(shm_handle, base.target.TargetUsize.native, ctx.arena);
-                    defer view.deinit();
-                    const referenced_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &view.store);
                     const shm_image_bytes = @as([*]const u8, @ptrCast(shm_handle.ptr))[0..shm_handle.size];
-                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir_image = shm_image_bytes }, referenced_hosted_symbols, run_package_objects);
+                    try shim_host.link(ctx, entrypoint_names, hosted_symbols, .{ .lir_image = shm_image_bytes }, run_package_objects);
                 },
                 .size, .speed => unreachable, // rocRun sends .size and .speed to rocRunBuildAndExec
             }
@@ -7403,7 +7429,7 @@ fn prepareComposedRunHost(
     temp_dir_path: []const u8,
     exe_path: []const u8,
 ) CliMainError!void {
-    const shim_host = try RunShimHost.init(ctx, .machine_code, platform_link, cache, temp_dir_path, exe_path, units.entrypoint_names, units.checked_host_identity);
+    const shim_host = try RunShimHost.init(ctx, .machine_code, platform_link, cache, temp_dir_path, exe_path, units.entrypoint_names, units.checked_host_identity, units.referenced_hosted_symbols);
     reporter.begin("Host Executable Restore");
     const restored = shim_host.restore(ctx);
     reporter.end();
@@ -7416,7 +7442,7 @@ fn prepareComposedRunHost(
         units.root = try lowerRunRoot(ctx, build_env, tables, units.target, reporter, units.root_artifact, imported_artifacts, relation_artifacts, units.hot_reload);
     }
     reporter.begin("Host Executable Link");
-    try shim_host.link(ctx, units.entrypoint_names, units.hosted_symbols, .{ .lir = &units.root.? }, units.referenced_hosted_symbols, .{});
+    try shim_host.link(ctx, units.entrypoint_names, units.hosted_symbols, .{ .lir = &units.root.? }, .{});
     shim_host.publish();
     reporter.end();
 }
@@ -13123,13 +13149,17 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
     return finishBuildCommand(ctx, args, &build_env, &reporter, final_output_path, diag, timer_start_ns);
 }
 
+/// What the CLI says for `error.CodeTooLarge`, formatted with
+/// `backend.dev.arm32_code_limit`. Only arm32 reports the error (design.md
+/// "arm32 Limits").
+const code_too_large_format = "This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes.";
+
 /// Log why the dev backend could not build a program's object or its root
 /// module's pieces: `step` failed, or the program is one arm32 refuses
 /// (design.md "arm32 Limits").
 fn logProgramObjectFailure(comptime step: []const u8, err: backend.dev.CompilationError) void {
     switch (err) {
-        // Only arm32 reports it.
-        error.CodeTooLarge => std.log.err("This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes.", .{backend.dev.arm32_code_limit}),
+        error.CodeTooLarge => std.log.err(code_too_large_format, .{backend.dev.arm32_code_limit}),
         else => std.log.err(step ++ " failed: {}", .{err}),
     }
 }
@@ -15644,10 +15674,18 @@ fn appendCompilerErrorForRoot(
         run,
         .compiler_error,
         &.{},
-        try std.fmt.allocPrint(ctx.gpa, "{s} test backend failed: {s}", .{ mode.displayName(), @errorName(err) }),
+        try testBackendFailureMessage(ctx.gpa, mode, err),
         .always,
         .execution,
     );
+}
+
+/// The failure `roc test` shows for a root when its test backend fails.
+fn testBackendFailureMessage(gpa: Allocator, mode: CliTestExecutionMode, err: CliMainError) Allocator.Error![]u8 {
+    return switch (err) {
+        error.CodeTooLarge => std.fmt.allocPrint(gpa, "{s} test backend failed: " ++ code_too_large_format, .{ mode.displayName(), backend.dev.arm32_code_limit }),
+        else => std.fmt.allocPrint(gpa, "{s} test backend failed: {s}", .{ mode.displayName(), @errorName(err) }),
+    };
 }
 
 fn addCliTestResultToSummary(summary: *CliTestRunSummary, result: CliTestResult) void {
@@ -19034,9 +19072,9 @@ fn runCliIsolatedTests(
     // the executable an earlier command filed.
     const exe_path = try std.fs.path.join(ctx.arena, &.{ temp_dir_path, if (is_windows) "roc-isolated-effects.exe" else "roc-isolated-effects" });
     const referenced_hosted_symbols = try hostedSymbolsFromLir(ctx.arena, &program.lir_result.store);
-    // A platform's shim lists every hosted function its header declares, so
-    // the executable serves every program of that platform. The default
-    // platform has no header to read them from, and lists the ones called.
+    // A platform's shim lists every hosted function its header declares. The
+    // default platform has no header to read them from, and lists the ones
+    // called. The link roots only the ones called, which the cache key names.
     const hosted_symbols: ?[]const []const u8 = if (default_platform)
         null
     else if (build_env.getPlatformLinkSymbols()) |symbols|
@@ -19064,10 +19102,10 @@ fn runCliIsolatedTests(
         if (embedded.default_platform_link_digest) |digest| identity_hasher.update(&digest);
         if (embedded.default_compiler_rt_link_digest) |digest| identity_hasher.update(&digest);
     }
-    var shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult());
+    var shim_host = try RunShimHost.init(ctx, .machine_code, link, if (args.no_cache) null else build_env.cache_manager, temp_dir_path, exe_path, &.{}, identity_hasher.finalResult(), referenced_hosted_symbols);
     shim_host.default_platform = default_platform;
     if (!shim_host.restore(ctx)) {
-        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, referenced_hosted_symbols, run_package_objects);
+        try shim_host.link(ctx, &.{}, hosted_symbols, .{ .isolated = program }, run_package_objects);
         shim_host.publish();
     }
 
@@ -20433,7 +20471,13 @@ fn processReplInput(
         const result = if (parseReplCommand(statement)) |command|
             try session.executeCommandWithConfig(command, report_config)
         else
-            try session.stepWithConfig(statement, report_config);
+            session.stepWithConfig(statement, report_config) catch |err| {
+                if (try reportReplStepError(stderr, err)) {
+                    had_diagnostics.* = true;
+                    continue;
+                }
+                return err;
+            };
         defer result.deinit(ctx.gpa);
 
         switch (result) {
@@ -20461,6 +20505,18 @@ fn processReplInput(
     }
 
     return false;
+}
+
+/// Report a REPL step's error that the user can act on, and say whether it was
+/// one. `error.CodeTooLarge` is the only such error.
+fn reportReplStepError(stderr: *std.Io.Writer, err: ReplSession.ReplStepError) std.Io.Writer.Error!bool {
+    switch (err) {
+        error.CodeTooLarge => {
+            try stderr.print(code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
+            return true;
+        },
+        else => return false,
+    }
 }
 
 /// Parse terminal-only commands before handing Roc source to `ReplSession`.
@@ -22418,8 +22474,7 @@ fn handleProcessFileError(err: ProcessFileError, stderr: anytype, path: []const 
         error.Internal => stderr.print("Internal compiler error\n", .{}) catch {},
         error.InvalidDependency => stderr.print("Invalid dependency relationship\n", .{}) catch {},
         error.InvalidPackageName => stderr.print("Invalid package name\n", .{}) catch {},
-        // Only arm32 reports it (design.md "arm32 Limits").
-        error.CodeTooLarge => stderr.print("This program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}) catch {},
+        error.CodeTooLarge => stderr.print(code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit}) catch {},
 
         // Catch-all for any other errors
         error.AccessDenied,
@@ -22590,6 +22645,7 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.BadPathName,
         error.BuiltinLowLevelAnnotationMustBeFunction,
         error.Canceled,
+        error.CodeTooLarge,
         error.DeviceBusy,
         error.DownloadFailed,
         error.EmptyCode,
@@ -22613,7 +22669,6 @@ fn requireReportableCheckFailure(err: CheckFileWithBuildEnvPreservedError) error
         error.MissingFilesDirectory,
         error.MissingTargetFile,
         error.InvalidTargetConfiguration,
-        error.CodeTooLarge,
         error.MmapFailed,
         error.MprotectFailed,
         error.NameTooLong,
@@ -24706,6 +24761,33 @@ test "bundle archive paths are relative to the entry point directory" {
     try testing.expectEqualStrings("internal/Helper.roc", nested_archive_path);
 
     try testing.expectError(error.InvalidPath, bundleArchivePath(allocator, root, outside));
+}
+
+test "roc test names the arm32 code limit for CodeTooLarge" {
+    const allocator = std.testing.allocator;
+
+    const too_large = try testBackendFailureMessage(allocator, .dev, error.CodeTooLarge);
+    defer allocator.free(too_large);
+    const expected = try std.fmt.allocPrint(allocator, "dev test backend failed: " ++ code_too_large_format, .{backend.dev.arm32_code_limit});
+    defer allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, too_large);
+
+    const crash = try testBackendFailureMessage(allocator, .interpreter, error.Crash);
+    defer allocator.free(crash);
+    try std.testing.expectEqualStrings("interpreter test backend failed: Crash", crash);
+}
+
+test "the REPL reports CodeTooLarge with the arm32 code limit" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    try std.testing.expect(try reportReplStepError(&output.writer, error.CodeTooLarge));
+    const expected = try std.fmt.allocPrint(std.testing.allocator, code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, output.written());
+
+    try std.testing.expect(!try reportReplStepError(&output.writer, error.Crash));
+    try std.testing.expectEqualStrings(expected, output.written());
 }
 
 test "bidi controls in diagnostic summary paths remain visible" {

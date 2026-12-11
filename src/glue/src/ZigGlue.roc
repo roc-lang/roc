@@ -2551,7 +2551,8 @@ generate_host_abi_types : Str
 generate_host_abi_types =
 	\\/// Runtime representation of Roc's fixed-point `Dec` value.
 	\\///
-	\\/// `num` stores the decimal value scaled by 10^18.
+	\\/// `num` stores the decimal value scaled by 10^18. Roc lays out Dec 16-aligned
+	\\/// on every target, and Zig aligns `i128` to 8 on 32-bit Arm.
 	\\pub const RocDec = extern struct {
 	\\    num: i128 align(16),
 	\\};
@@ -2570,10 +2571,10 @@ generate_host_abi_types =
 	\\pub const RocU64x2 = @Vector(2, u64);
 	\\pub const RocI64x2 = @Vector(2, i64);
 	\\// Roc lays out every vector 16-aligned. Zig aligns a vector type to 8 on
-	\\// 32-bit Arm and cannot raise it; there the check is that Roc's 16-aligned
-	\\// memory meets the type's requirement, and `rocAlignOf` gives Roc's
-	\\// alignment wherever the glue computes one. Zig rejects vectors in extern
-	\\// aggregates, so no field offset depends on a vector's alignment.
+	\\// 32-bit Arm and cannot raise it; there the check is that the type is
+	\\// 8-aligned, which Roc's 16-aligned memory meets, and `rocAlignOf` gives
+	\\// Roc's alignment wherever the glue computes one. Zig rejects vectors in
+	\\// extern aggregates, so no field offset depends on a vector's alignment.
 	\\comptime {
 	\\    for (.{ RocU8x16, RocI8x16, RocU16x8, RocI16x8, RocU32x4, RocI32x4, RocU64x2, RocI64x2 }) |T| {
 	\\        if (@sizeOf(T) != 16) @compileError("Roc SIMD size mismatch");

@@ -17,10 +17,11 @@ var report_len: usize = 0;
 var alloc_count: usize = 0;
 var dealloc_count: usize = 0;
 
-/// Every live allocation and the alignment it was made with. A deallocation
-/// must name one exactly: freeing another address, or with another alignment,
-/// would corrupt the heap without always crashing.
+/// An allocation's address and the alignment it was made with.
 const LiveAllocation = struct { ptr: usize, alignment: usize };
+/// Every live allocation. A deallocation must name one exactly: freeing
+/// another address, or with another alignment, would corrupt the heap without
+/// always crashing, so such a free is reported and not made.
 var live_allocations: [256]LiveAllocation = undefined;
 var live_count: usize = 0;
 
@@ -33,20 +34,22 @@ fn trackAllocation(ptr: *anyopaque, alignment: usize) void {
     live_count += 1;
 }
 
-fn untrackAllocation(ptr: *anyopaque, alignment: usize) void {
+/// Stop tracking the allocation at `ptr`, and say whether it is one with
+/// `alignment` that may be freed. A bad free is recorded as a failure.
+fn untrackAllocation(ptr: *anyopaque, alignment: usize) bool {
     for (live_allocations[0..live_count], 0..) |live, index| {
         if (live.ptr == @intFromPtr(ptr)) {
             if (live.alignment != alignment) {
-                stderrPrint("FAIL type-catalog ZigGlue: freed with alignment {} an allocation made with {}\n", .{ alignment, live.alignment });
-                std.process.abort();
+                fail("freed with alignment {} an allocation made with {}", .{ alignment, live.alignment });
+                return false;
             }
             live_allocations[index] = live_allocations[live_count - 1];
             live_count -= 1;
-            return;
+            return true;
         }
     }
-    writeStderr("FAIL type-catalog ZigGlue: freed an address that was never allocated\n");
-    std.process.abort();
+    fail("freed an address that was never allocated", .{});
+    return false;
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) void {
@@ -83,14 +86,14 @@ fn allocRaw(length: usize, alignment: usize) *anyopaque {
 
 fn deallocRaw(ptr: ?*anyopaque, alignment: usize) void {
     const p = ptr orelse return;
-    untrackAllocation(p, alignment);
+    if (!untrackAllocation(p, alignment)) return;
     host_alloc.dealloc(backing, p, alignment);
     dealloc_count += 1;
 }
 
 fn reallocRaw(ptr: ?*anyopaque, length: usize, alignment: usize) *anyopaque {
     const old = ptr orelse return allocRaw(length, alignment);
-    untrackAllocation(old, alignment);
+    if (!untrackAllocation(old, alignment)) return allocRaw(length, alignment);
     const answer = host_alloc.realloc(backing, old, length, alignment) orelse allocationFailed();
     trackAllocation(answer, alignment);
     alloc_count += 1;
