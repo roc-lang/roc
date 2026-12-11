@@ -57,7 +57,7 @@ NO CHANGE
 			(args
 				(p-assign (ident "a"))
 				(p-assign (ident "b")))
-			(e-call (constraint-fn-var 251)
+			(e-call (constraint-fn-var 250)
 				(e-lookup-external
 					(builtin))
 				(e-record
