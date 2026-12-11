@@ -18045,7 +18045,7 @@ fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(
 /// parameter. Of the others, `success` returns the list in tag 1 through an
 /// alias of it, and the failure path returns tag 0, defining the same alias
 /// again first when `failure_redefines_alias` is set.
-fn aliasTransferOutcomeRows(failure_redefines_alias: bool, rows: *std.ArrayList(arc_sig.Outcome)) !void {
+fn aliasTransferOutcomeRows(failure_redefines_alias: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
@@ -18092,7 +18092,7 @@ test "ARC outcome capability rejects a parameter moved through an alias defined 
 /// owned parameter. The other matches a string pattern over it: the match
 /// edge either moves its capture view into tag 2 or only reads it and
 /// returns tag 0, and the miss edge returns tag 0.
-fn captureTransferOutcomeRows(match_moves_capture: bool, rows: *std.ArrayList(arc_sig.Outcome)) !void {
+fn captureTransferOutcomeRows(match_moves_capture: bool, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
