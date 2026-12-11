@@ -359,8 +359,11 @@ pub const Output = struct {
 
 /// A worker's identity: what it lowers.
 pub const WorkerKey = union(enum) {
-    /// A procedure template, lowered at `binding`.
-    template: struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding = .generic },
+    /// A procedure template, lowered at `binding`. `reuse` names the
+    /// variant of a promoted local procedure's template that receives an
+    /// erased-callable allocation of that kind as its last argument
+    /// (`Program.reuseVariant`).
+    template: struct { module: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding = .generic, reuse: ReuseKind = .none },
     /// A function value of type `to` calling one of type `from`, which differ
     /// in the storage of record fields (design.md "Field Kinds"); both are
     /// in the variable space of the worker `outer`, whose descriptors the
@@ -1239,7 +1242,13 @@ pub const Program = struct {
         var hasher = base.TypeDigestHasher.init();
         hasher.update("roc.boxy.worker.v2");
         switch (key) {
-            .template => |template| return self.templateIdentity(template.module, template.template, template.binding),
+            .template => |template| {
+                const identity = self.templateIdentity(template.module, template.template, template.binding);
+                if (template.reuse == .none) return identity;
+                hasher.update("template");
+                hasher.update(&identity.bytes);
+                try self.hashReuseKind(&hasher, template.reuse);
+            },
             .lambda => |lambda| {
                 const site = try self.lambdaSite(lambda.module, lambda.expr);
                 const outer = self.worker(lambda.outer);
@@ -1263,17 +1272,7 @@ pub const Program = struct {
                 }
                 hashWord(&hasher, site.ordinal);
                 hasher.update(&[_]u8{@intFromBool(lambda.captured_scheme)});
-                // A reuse variant is named by its kind; a closed capture
-                // layout by its content digest, which every lowering of the
-                // layout shares.
-                switch (lambda.reuse) {
-                    .none => {},
-                    .dynamic => hasher.update("reuse.dynamic"),
-                    .static => |static| {
-                        hasher.update("reuse.static");
-                        hasher.update(&(try self.layouts.layouts.contentDigest(static)));
-                    },
-                }
+                try self.hashReuseKind(&hasher, lambda.reuse);
             },
             .method_entry => |target| {
                 hasher.update("method_entry");
@@ -1283,6 +1282,19 @@ pub const Program = struct {
             .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a worker no module's object exports has no content identity"),
         }
         return .{ .bytes = hasher.finalResult() };
+    }
+
+    /// Name a reuse variant by its kind; a closed capture layout by its
+    /// content digest, which every lowering of the layout shares.
+    fn hashReuseKind(self: *Program, hasher: anytype, reuse: ReuseKind) Allocator.Error!void {
+        switch (reuse) {
+            .none => {},
+            .dynamic => hasher.update("reuse.dynamic"),
+            .static => |static| {
+                hasher.update("reuse.static");
+                hasher.update(&(try self.layouts.layouts.contentDigest(static)));
+            },
+        }
     }
 
     /// The identity of module `module_index`'s template worker for
@@ -2513,29 +2525,56 @@ pub const Program = struct {
         return id;
     }
 
-    /// The worker a reuse variant (`directReuseVariant`) varies, or
-    /// `id` itself: the lambdas of a variant's body are the lambdas of the
-    /// procedure it varies, whose scope and tables are the variant's.
+    /// The worker a reuse variant (`reuseVariant`) varies, or `id` itself:
+    /// the lambdas of a variant's body are the lambdas of the procedure it
+    /// varies, whose scope and tables are the variant's.
     pub fn reuseOriginal(self: *Program, id: WorkerId) WorkerId {
-        const key = self.worker(id).key;
-        if (key != .lambda or key.lambda.reuse == .none) return id;
-        var original = key;
-        original.lambda.reuse = .none;
+        var original = self.worker(id).key;
+        switch (original) {
+            .lambda => |*lambda| {
+                if (lambda.reuse == .none) return id;
+                lambda.reuse = .none;
+            },
+            .template => |*template| {
+                if (template.reuse == .none) return id;
+                template.reuse = .none;
+            },
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => return id,
+        }
         return self.worker_ids.get(original) orelse invariant("a reuse variant's original worker is missing");
     }
 
-    /// The variant of the local procedure only direct calls reach `callee`
-    /// that receives an erased-callable allocation of kind `reuse` as its
-    /// last argument, which its body's first packing of that kind repacks
-    /// (design.md "Destination-Passing Results and Allocation Reuse").
-    pub fn directReuseVariant(self: *Program, callee: WorkerId, reuse: ReuseKind) Allocator.Error!WorkerId {
+    /// Whether a direct call of worker `callee` in result position may hand
+    /// it an erased worker's reuse allocation (design.md "Function Values"):
+    /// `callee` is a local procedure only direct calls reach, or the
+    /// template of a top-level procedure this lowering defines.
+    pub fn takesReuse(self: *Program, callee: WorkerId) bool {
+        const callee_worker = self.worker(callee);
+        return switch (callee_worker.key) {
+            .lambda => callee_worker.direct,
+            .template => !callee_worker.imported,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => false,
+        };
+    }
+
+    /// The variant of `callee`, a worker `takesReuse` accepts, that receives
+    /// an erased-callable allocation of kind `reuse` as its last argument,
+    /// which its body's first packing of that kind repacks (design.md
+    /// "Destination-Passing Results and Allocation Reuse").
+    pub fn reuseVariant(self: *Program, callee: WorkerId, reuse: ReuseKind) Allocator.Error!WorkerId {
         const original = self.worker(callee).*;
-        if (!original.direct) invariant("a reuse variant was asked of a worker that is not a direct local procedure");
-        // The caller is lowered here, and the callee is declared in a body
-        // of the caller's scope chain, whose workers are never imported.
+        // The caller is lowered here, and `takesReuse` accepts only workers
+        // this lowering defines.
         if (original.imported) invariant("a reuse variant was asked of an imported worker");
         var key = original.key;
-        key.lambda.reuse = reuse;
+        switch (key) {
+            .lambda => |*lambda| {
+                if (!original.direct) invariant("a reuse variant was asked of a lambda that is not a direct local procedure");
+                lambda.reuse = reuse;
+            },
+            .template => |*template| template.reuse = reuse,
+            .adapter, .default, .method_entry, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => invariant("a reuse variant was asked of a worker that is no local procedure"),
+        }
         if (self.worker_ids.get(key)) |existing| return existing;
         const id: WorkerId = @fromBackingInt(@intCast(self.workers.items.len));
         const identity = try self.workerIdentity(key);
@@ -4580,12 +4619,33 @@ pub const Program = struct {
             const demanded = try self.static_descs.drainDemand();
             if (timing) |t| started = t.lap(started, .demand);
             if (demanded) continue;
-            const unfilled = self.static_descs.nextUnfilledTable() orelse return;
+            const unfilled = self.static_descs.nextUnfilledTable() orelse {
+                if (std.debug.runtime_safety) try self.assertVariantsShareNeeds();
+                return;
+            };
             try self.fillTable(unfilled);
             if (timing) |t| {
                 t.tables_filled += 1;
                 started = t.lap(started, .tables);
             }
+        }
+    }
+
+    /// Every lowered reuse variant's needs are its original's: the two read
+    /// one table (`Program.reuseOriginal`), which is filled by the
+    /// original's needs.
+    fn assertVariantsShareNeeds(self: *Program) Allocator.Error!void {
+        for (0..self.workers.items.len) |index| {
+            const id: WorkerId = @fromBackingInt(@intCast(index));
+            const original = self.reuseOriginal(id);
+            if (original == id) continue;
+            const variant_needs = self.worker(id).needs orelse continue;
+            const original_needs = self.worker(original).needs orelse invariant("a lowered reuse variant's original has no needs");
+            const variant_bytes = try StoredFn.encodeNeeds(self.allocator, self, variant_needs);
+            defer self.allocator.free(variant_bytes);
+            const original_bytes = try StoredFn.encodeNeeds(self.allocator, self, original_needs);
+            defer self.allocator.free(original_bytes);
+            if (!std.mem.eql(u8, variant_bytes, original_bytes)) invariant("a reuse variant's table needs differ from its original's");
         }
     }
 

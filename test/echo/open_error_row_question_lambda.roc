@@ -3,8 +3,8 @@
 
 Handlers : { on_open : U64 -> Try(U64, [A]) }
 
-opened = |state, handlers| {
-	match (handlers.on_open)(state) {
+opened = |state, callbacks| {
+	match (callbacks.on_open)(state) {
 		Ok(_) => Ok({})
 		Err(e) => Err(e)
 	}
