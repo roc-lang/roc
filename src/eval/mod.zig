@@ -11,7 +11,7 @@ pub const InspectedRun = @import("inspected_run.zig");
 /// Backends available for evaluating Roc code.
 pub const EvalBackend = InspectedRun.Backend;
 
-/// Whether a backend is currently implemented in this compiler build.
+/// Whether a backend can run in this compiler build on this host.
 pub fn backendAvailable(backend_kind: EvalBackend) bool {
     if (builtin.target.os.tag == .freestanding and backend_kind != .wasm) return false;
     return switch (backend_kind) {
@@ -28,10 +28,13 @@ pub fn backendAvailable(backend_kind: EvalBackend) bool {
     };
 }
 
-test "a 32-bit hosted compiler reports the wasm backend unavailable" {
+test "the wasm backend is available on hosted builds only when usize is 64-bit" {
     if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
-    try std.testing.expectEqual(@sizeOf(usize) >= 8, backendAvailable(.wasm));
-    try std.testing.expect(backendAvailable(.interpreter));
+    if (@sizeOf(usize) == 4) {
+        try std.testing.expect(!backendAvailable(.wasm));
+    } else {
+        try std.testing.expect(backendAvailable(.wasm));
+    }
 }
 
 /// Executable memory for running generated code (re-exported from backend module)

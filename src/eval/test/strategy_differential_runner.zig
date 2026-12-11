@@ -54,6 +54,7 @@ const Backend = enum { interpreter, dev, wasm };
 const backends = [_]Backend{ .interpreter, .dev, .wasm };
 
 const dev_backend_available = eval.backendAvailable(.dev);
+const wasm_backend_available = eval.backendAvailable(.wasm);
 
 /// Where a case came from.
 const Origin = enum { eval, host_effects, harness };
@@ -191,7 +192,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Err
     for (strategies, 0..) |strategy, strategy_index| {
         var compiled = helpers.compileInspectedProgramWithOptions(gpa, io, case.source_kind, case.source, case.imports, .{
             .specialization_strategy = strategy,
-            .wasm = .lower,
+            .wasm = if (wasm_backend_available) .lower else .skip,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -223,7 +224,10 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, case: Case) std.mem.Allocator.Err
                     if (strategy_index == 0) try unsupported.appendSlice(gpa, "case skips the interpreter backend\n");
                     continue;
                 },
-                .wasm => {},
+                .wasm => if (!wasm_backend_available) {
+                    if (strategy_index == 0) try unsupported.appendSlice(gpa, "wasm backend unavailable on this host\n");
+                    continue;
+                },
                 .dev => {
                     if (!dev_backend_available) {
                         if (strategy_index == 0) try unsupported.appendSlice(gpa, "dev backend unavailable on this host\n");

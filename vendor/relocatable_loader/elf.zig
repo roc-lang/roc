@@ -7,7 +7,7 @@
 //! arithmetic follows AAELF32 (the ELF for the Arm Architecture ABI
 //! document). The equations use the ELF psABI names: S the target address,
 //! A the addend, P the field's address, G the address of the target's GOT
-//! slot, and on 32-bit Arm T, 1 when the target is Thumb code.
+//! slot, and on 32-bit Arm T, 1 when the target is a Thumb function.
 
 const std = @import("std");
 const loader = @import("mod.zig");
@@ -19,18 +19,24 @@ const LoadError = loader.LoadError;
 
 /// Where the fields this loader reads sit in each ELF class's records.
 const Layout = struct {
+    /// `ELFCLASS32` or `ELFCLASS64`.
+    class: u8,
     ehdr_size: usize,
-    /// `e_shoff`, then `e_shentsize`, `e_shnum` and `e_shstrndx`.
+    /// The offset of `e_shoff`.
     shoff: usize,
+    /// The offset of `e_shentsize`; `e_shnum` and `e_shstrndx` follow it at
+    /// +2 and +4.
     shentsize: usize,
     shdr_size: usize,
     sym_size: usize,
-    /// A relocation record: `.rel` in the 32-bit class, `.rela` in the
-    /// 64-bit class.
+    /// The relocation section type: `.rel` in the 32-bit class, `.rela` in
+    /// the 64-bit class.
+    reloc_section: u32,
+    /// A relocation record's size.
     reloc_size: usize,
 
-    const elf32: Layout = .{ .ehdr_size = 52, .shoff = 32, .shentsize = 46, .shdr_size = 40, .sym_size = 16, .reloc_size = 8 };
-    const elf64: Layout = .{ .ehdr_size = 64, .shoff = 40, .shentsize = 58, .shdr_size = 64, .sym_size = 24, .reloc_size = 24 };
+    const elf32: Layout = .{ .class = ELFCLASS32, .ehdr_size = 52, .shoff = 32, .shentsize = 46, .shdr_size = 40, .sym_size = 16, .reloc_section = SHT_REL, .reloc_size = 8 };
+    const elf64: Layout = .{ .class = ELFCLASS64, .ehdr_size = 64, .shoff = 40, .shentsize = 58, .shdr_size = 64, .sym_size = 24, .reloc_section = SHT_RELA, .reloc_size = 24 };
 };
 
 const ELFCLASS32: u8 = 1;
@@ -58,6 +64,8 @@ const SHN_COMMON: u16 = 0xfff2;
 
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+
+const STT_FUNC: u8 = 2;
 
 pub fn matches(bytes: []const u8) bool {
     return bytes.len >= Layout.elf32.ehdr_size and std.mem.eql(u8, bytes[0..4], "\x7fELF") and
@@ -109,7 +117,7 @@ const Shdr = struct {
 
 fn readShdr(layout: Layout, bytes: []const u8, shoff: u64, index: usize) LoadError!Shdr {
     const raw = try slice(bytes, shoff + index * layout.shdr_size, layout.shdr_size);
-    if (layout.shdr_size == Layout.elf32.shdr_size) return .{
+    if (layout.class == ELFCLASS32) return .{
         .name = readU32(raw, 0),
         .kind = readU32(raw, 4),
         .flags = readU32(raw, 8),
@@ -140,12 +148,12 @@ pub fn parse(arena: Allocator, bytes: []const u8) LoadError!loader.Parsed {
     if (readU16(bytes, 16) != ET_REL) return error.UnsupportedObject;
     // Each architecture is read in the one class its objects use.
     const arch: std.Target.Cpu.Arch = switch (readU16(bytes, 18)) {
-        EM_X86_64 => if (bytes[4] == ELFCLASS64) .x86_64 else return error.UnsupportedObject,
-        EM_AARCH64 => if (bytes[4] == ELFCLASS64) .aarch64 else return error.UnsupportedObject,
-        EM_ARM => if (bytes[4] == ELFCLASS32) .arm else return error.UnsupportedObject,
+        EM_X86_64 => if (layout.class == ELFCLASS64) .x86_64 else return error.UnsupportedObject,
+        EM_AARCH64 => if (layout.class == ELFCLASS64) .aarch64 else return error.UnsupportedObject,
+        EM_ARM => if (layout.class == ELFCLASS32) .arm else return error.UnsupportedObject,
         else => return error.UnsupportedObject,
     };
-    const shoff: u64 = if (bytes[4] == ELFCLASS32) readU32(bytes, layout.shoff) else readU64(bytes, layout.shoff);
+    const shoff: u64 = if (layout.class == ELFCLASS32) readU32(bytes, layout.shoff) else readU64(bytes, layout.shoff);
     if (readU16(bytes, layout.shentsize) != layout.shdr_size) return error.MalformedObject;
     const shnum: usize = readU16(bytes, layout.shentsize + 2);
     const shstrndx: usize = readU16(bytes, layout.shentsize + 4);
@@ -201,7 +209,7 @@ pub fn parse(arena: Allocator, bytes: []const u8) LoadError!loader.Parsed {
             const name = try cString(strtab, readU32(entry, 0));
             // Elf32_Sym puts the value before the info, other and section
             // index fields; Elf64_Sym puts it after them.
-            const info, const shndx, const value: u64 = if (layout.sym_size == Layout.elf32.sym_size)
+            const info, const shndx, const value: u64 = if (layout.class == ELFCLASS32)
                 .{ entry[12], readU16(entry, 14), readU32(entry, 4) }
             else
                 .{ entry[4], readU16(entry, 6), readU64(entry, 8) };
@@ -212,6 +220,7 @@ pub fn parse(arena: Allocator, bytes: []const u8) LoadError!loader.Parsed {
                 .value = value,
                 .weak = binding == STB_WEAK,
                 .global = binding == STB_GLOBAL or binding == STB_WEAK,
+                .function = info & 0xf == STT_FUNC,
             };
             if (i == 0) {
                 // The null symbol: a section-relative relocation with no
@@ -239,16 +248,14 @@ pub fn parse(arena: Allocator, bytes: []const u8) LoadError!loader.Parsed {
 
     // 64-bit objects carry each addend in a `.rela` record. A 32-bit Arm
     // object uses `.rel` records, whose addend is in the field it patches.
-    const reloc_kind: u32 = if (arch == .arm) SHT_REL else SHT_RELA;
     var relocations: std.ArrayList(loader.Relocation) = .empty;
     for (0..shnum) |index| {
         const shdr = try readShdr(layout, bytes, shoff, index);
-        if (shdr.kind == SHT_REL or shdr.kind == SHT_RELA) {
-            if (shdr.kind != reloc_kind) {
-                std.debug.print("relocatable loader: {s} relocation sections are not supported for {t}\n", .{ if (shdr.kind == SHT_REL) "REL" else "RELA", arch });
-                return error.UnsupportedObject;
-            }
-        } else continue;
+        if (shdr.kind != SHT_REL and shdr.kind != SHT_RELA) continue;
+        if (shdr.kind != layout.reloc_section) {
+            std.debug.print("relocatable loader: {s} relocation sections are not supported for {t}\n", .{ if (shdr.kind == SHT_REL) "REL" else "RELA", arch });
+            return error.UnsupportedObject;
+        }
         if (shdr.info >= shnum) return error.MalformedObject;
         const target_section = section_map[shdr.info] orelse continue;
         if (shdr.entsize != layout.reloc_size) return error.MalformedObject;
@@ -257,7 +264,7 @@ pub fn parse(arena: Allocator, bytes: []const u8) LoadError!loader.Parsed {
         try relocations.ensureUnusedCapacity(arena, count);
         for (0..count) |i| {
             const entry = raw[i * layout.reloc_size ..][0..layout.reloc_size];
-            if (arch == .arm) {
+            if (layout.reloc_section == SHT_REL) {
                 const offset = readU32(entry, 0);
                 const info = readU32(entry, 4);
                 const symbol_index: u32 = info >> 8;
@@ -311,7 +318,7 @@ const R_ARM = enum(u32) {
 /// The addend a 32-bit Arm `.rel` relocation of `kind` keeps in the field
 /// at `offset` in `section`.
 fn armAddend(section: loader.Section, offset: u32, kind: u32) LoadError!i64 {
-    const known = enumFromInt(R_ARM, kind) orelse return 0; // `apply` names the type
+    const known = enumFromInt(R_ARM, kind) orelse return 0; // `apply` reports the type
     if (known == .NONE) return 0;
     if (section.bytes.len < 4 or offset > section.bytes.len - 4) return error.MalformedObject;
     const field = std.mem.readInt(u32, section.bytes[offset..][0..4], .little);
@@ -464,7 +471,7 @@ fn applyAarch64(ctx: *loader.Apply) LoadError!void {
 
 fn applyArm(ctx: *loader.Apply) LoadError!void {
     const kind = enumFromInt(R_ARM, ctx.reloc.kind) orelse {
-        std.debug.print("relocatable loader: unsupported 32-bit Arm relocation type {d}\n", .{ctx.reloc.kind});
+        std.debug.print("relocatable loader: unknown 32-bit Arm relocation type {d}\n", .{ctx.reloc.kind});
         return error.UnsupportedRelocation;
     };
     if (kind == .NONE) return;
@@ -472,9 +479,7 @@ fn applyArm(ctx: *loader.Apply) LoadError!void {
     const field = ctx.code[0..4];
     const P = ctx.placeAddress();
     const A = ctx.addendValue();
-    // A Thumb function's address has bit 0 set; AAELF32 keeps that bit
-    // apart as T.
-    const T = ctx.symbolAddress() & 1;
+    const T = armThumbBit(ctx);
     const S = ctx.symbolAddress() - T;
     switch (kind) {
         .NONE => unreachable, // returned above
@@ -496,4 +501,19 @@ fn applyArm(ctx: *loader.Apply) LoadError!void {
         .MOVW_PREL_NC => arm.writeMovImm(field, @truncate(@as(u64, @bitCast(((S + A) | T) - P)))),
         .MOVT_PREL => arm.writeMovImm(field, @truncate(@as(u64, @bitCast(S + A - P)) >> 16)),
     }
+}
+
+/// AAELF32's T: 1 when the target is a Thumb function, whose address has bit
+/// 0 set. The object marks its own functions `STT_FUNC`, so any other symbol
+/// it defines, data included, is never Thumb, whatever its address. An address
+/// the resolver returns is the host's own, with bit 0 set for Thumb code.
+fn armThumbBit(ctx: *const loader.Apply) i64 {
+    const thumb_capable = switch (ctx.reloc.target) {
+        .section => false,
+        .symbol => |index| blk: {
+            const symbol = ctx.loader.parsed.symbols[index];
+            break :blk symbol.kind == .undefined or symbol.function;
+        },
+    };
+    return if (thumb_capable) ctx.symbolAddress() & 1 else 0;
 }
