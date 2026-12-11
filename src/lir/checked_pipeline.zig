@@ -253,7 +253,8 @@ pub const TargetConfig = struct {
     immortal_string_literals: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
     /// Optimized builds use `.all_calls`. Consulted only when `inline_mode`
-    /// is `.wrappers` (`specConstrCloneInlining`).
+    /// runs SpecConstr; `.wrappers_and_source_single_use` requires
+    /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
@@ -1477,12 +1478,15 @@ pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 /// inlines a body at its module's one source call, which every program lowers
 /// once per specialization of the function holding it; a SpecConstr clone
 /// that inlined that function at several calls in one body would copy the
-/// call, so the mode inlines no call in SpecConstr.
+/// call, so a consumer selecting that mode selects `.no_calls`.
 fn specConstrCloneInlining(target: TargetConfig) ?SpecConstrCloneInlining {
     return switch (target.inline_mode) {
         .none, .procedures => null,
         .wrappers => target.spec_constr_clone_inlining,
-        .wrappers_and_source_single_use => .no_calls,
+        .wrappers_and_source_single_use => switch (target.spec_constr_clone_inlining) {
+            .no_calls => .no_calls,
+            .all_calls => base.invariant("source single-use inlining requires SpecConstr clone inlining `.no_calls`", .{}),
+        },
     };
 }
 

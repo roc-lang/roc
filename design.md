@@ -11550,9 +11550,10 @@ The explicit `InlineMode` controls the optional specialization work:
   every call is unreferenced, and its body is never lowered.
 - `.wrappers_and_source_single_use` makes the same wrapper decisions, and
   decides single use by the source instead of the program (below), giving
-  separately compiled callers the same inline decisions. Its SpecConstr
-  inlines no call (`.no_calls`) whatever clone-inlining scope the consumer
-  requests: a clone that inlined the function holding a body's one source
+  separately compiled callers the same inline decisions. A consumer
+  selecting it selects SpecConstr clone inlining `.no_calls`, which inlines
+  no call; requesting `.all_calls` with it is a compiler invariant violation:
+  a clone that inlined the function holding a body's one source
   call at two calls in one body would copy that call, and the body would be
   lowered twice in one procedure.
 - `.procedures` retains standalone procedures rather than substituting their
