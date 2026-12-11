@@ -53,6 +53,7 @@ pub const Token = struct {
         MalformedNumberUnicodeSuffix, // malformed, but should be treated similar to an int in the parser
         MalformedNumberNoDigits, // malformed, but should be treated similar to an int in the parser
         MalformedNumberNoExponentDigits, // malformed, but should be treated similar to an int in the parser
+        MalformedNumberMisplacedSeparator, // malformed, but should be treated similar to an int in the parser
 
         // Should be treated as StringPart in the parser, but we forward the error to the ast
         MalformedInvalidUnicodeEscapeSequence,
@@ -290,6 +291,7 @@ pub const Token = struct {
                 .MalformedNumberBadSuffix,
                 .MalformedNumberNoDigits,
                 .MalformedNumberNoExponentDigits,
+                .MalformedNumberMisplacedSeparator,
                 .MalformedNumberUnicodeSuffix,
                 .MalformedOpaqueNameUnicode,
                 .MalformedOpaqueNameWithoutName,
@@ -346,6 +348,7 @@ pub const Token = struct {
                 tok == .MalformedNumberUnicodeSuffix or
                 tok == .MalformedNumberNoDigits or
                 tok == .MalformedNumberNoExponentDigits or
+                tok == .MalformedNumberMisplacedSeparator or
                 tok == .CloseRound or
                 tok == .CloseSquare or
                 tok == .CloseCurly or
@@ -473,6 +476,7 @@ pub const Token = struct {
                 .MalformedNumberUnicodeSuffix,
                 .MalformedNumberNoDigits,
                 .MalformedNumberNoExponentDigits,
+                .MalformedNumberMisplacedSeparator,
                 => .number,
 
                 .StringStart,
@@ -792,6 +796,9 @@ pub const Cursor = struct {
     tab_width: u8 = 4, // TODO: make this configurable
     /// The value facts of the number token `chompNumber` scanned last.
     number: NumberScanner = .{},
+    /// Whether the number token `chompNumber` is scanning has a digit
+    /// separator without a digit of its radix on both sides.
+    misplaced_separator: bool = false,
 
     /// Initialize a Cursor with the given input buffer and a pre-allocated messages slice.
     pub fn init(buf: []const u8, messages: []Diagnostic) Cursor {
@@ -881,6 +888,7 @@ pub const Cursor = struct {
         const initialDigit = self.buf[start];
         self.pos += 1;
         self.number = .{};
+        self.misplaced_separator = false;
         self.number.decimalDigit(initialDigit - '0');
 
         var tok = Token.Tag.Int;
@@ -906,7 +914,7 @@ pub const Cursor = struct {
                     },
                     NumericLiteral.digit_separator => {
                         saw_separator = true;
-                        self.pos += 1;
+                        self.chompDigitSeparator(10);
                         continue;
                     },
                     '.' => {
@@ -925,8 +933,24 @@ pub const Cursor = struct {
             tok = self.chompNumberBase10();
             tok = self.chompNumberSuffix(tok);
         }
+        if (self.misplaced_separator) {
+            tok = tok.updateIfNotMalformed(.MalformedNumberMisplacedSeparator);
+        }
         self.number.finish();
         return tok;
+    }
+
+    /// Chomp the digit separator at the cursor, recording whether it lacks a
+    /// digit of `radix` on either side. A base prefix letter, a decimal point,
+    /// an exponent marker or sign, another separator, or the end of the
+    /// number is not a digit, so `0x_10`, `1_`, `1__0`, `1_.5` and `1e_5` each
+    /// have a misplaced separator.
+    fn chompDigitSeparator(self: *Cursor, comptime radix: u8) void {
+        std.debug.assert(self.buf[self.pos] == NumericLiteral.digit_separator);
+        const digit_before = self.pos > 0 and NumericLiteral.isDigitInRadix(self.buf[self.pos - 1], radix);
+        const digit_after = self.pos + 1 < self.buf.len and NumericLiteral.isDigitInRadix(self.buf[self.pos + 1], radix);
+        if (!digit_before or !digit_after) self.misplaced_separator = true;
+        self.pos += 1;
     }
 
     /// Chomp a base prefix letter and the integer it introduces, if `c` (the
@@ -972,7 +996,7 @@ pub const Cursor = struct {
                     }
                     self.pos += 1;
                 } else if (c == NumericLiteral.digit_separator) {
-                    self.pos += 1;
+                    self.chompDigitSeparator(10);
                 } else {
                     break;
                 }
@@ -1040,7 +1064,7 @@ pub const Cursor = struct {
                 if (position == .after_point) self.number.fraction_digits += 1;
                 self.pos += 1;
             } else if (c == NumericLiteral.digit_separator) {
-                self.pos += 1;
+                self.chompDigitSeparator(10);
             } else {
                 break;
             }
@@ -1058,7 +1082,7 @@ pub const Cursor = struct {
                 self.number.radixDigit(radix, digit);
                 self.pos += 1;
             } else if (c == NumericLiteral.digit_separator) {
-                self.pos += 1;
+                self.chompDigitSeparator(radix);
             } else {
                 break;
             }
@@ -2635,6 +2659,7 @@ fn rebuildBufferForTesting(buf: []const u8, tokens: *TokenizedBuffer, alloc: std
             .MalformedNumberUnicodeSuffix,
             .MalformedNumberNoDigits,
             .MalformedNumberNoExponentDigits,
+            .MalformedNumberMisplacedSeparator,
             .MalformedInvalidUnicodeEscapeSequence,
             .MalformedInvalidEscapeSequence,
             .MalformedUnicodeIdent,
@@ -2669,21 +2694,22 @@ test "number tokens the tokenizer accepts are numbers to the value parser" {
     const gpa = std.testing.allocator;
     const corpus = [_][]const u8{
         // Decimal integers, separators, leading zeros.
-        "0",      "7",     "42",          "1_000",    "1_",      "0_1",    "007",    "0_",
+        "0",      "7",      "42",          "1_000",  "0_1",      "007",   "10_0",
         // Every base prefix in both spellings, with separators.
-        "0x1F",   "0X1f",  "0xdead_BEEF", "0x_1",     "0x1_",    "0o17",   "0O7_7",  "0b1010",
+        "0x1F",   "0X1f",   "0xdead_BEEF", "0x1_2",  "0o17",     "0O7_7", "0b1010",
         "0B1",    "0b1_0",
         // Fractions and exponents.
-        "3.14",        "0.0",      "1_0.5_0", "1e10",   "1E10",   "2.5e-3",
-        "1e+7",   "0e0",   "1.e5",        "1.5E+1_0",
+         "3.14",        "0.0",    "1_0.5_0",  "1e10",  "1E10",
+        "2.5e-3", "1e+7",   "0e0",         "1.e5",   "1.5E+1_0",
         // Deprecated suffixes, including hex digits that spell one.
-        "12u8",    "0xFFu8", "0x1f32", "0b1i64",
-        "1.5f64", "10dec", "1e3f32",
+        "12u8",  "0xFFu8",
+        "0x1f32", "0b1i64", "1.5f64",      "10dec",  "1e3f32",
         // Malformed: no digits after a prefix, digits outside the radix, empty
-        // exponents, unknown suffixes.
-             "0x",       "0o",      "0b",     "0x_",    "0xG",
-        "0o8",    "0b2",   "0b12",        "1e",       "1e+",     "1.5e-",  "12abc",  "0x1Fzz",
-        "1.5q",
+        // exponents, unknown suffixes, misplaced separators.
+          "0x",    "0o",
+        "0b",     "0x_",    "0xG",         "0o8",    "0b2",      "0b12",  "1e",
+        "1e+",    "1.5e-",  "12abc",       "0x1Fzz", "1.5q",     "1_",    "0_",
+        "0x_1",   "0x1_",   "1__0",        "1e_5",
     };
 
     var accepted: usize = 0;
@@ -2824,7 +2850,8 @@ test "tokenizer number records at the edges of the exact form" {
         .{ .text = "000.000", .outcome = .exact },
         .{ .text = "1_000_000", .outcome = .exact },
         .{ .text = "0_1", .outcome = .exact },
-        .{ .text = "1_.5_0", .outcome = .exact },
+        .{ .text = "1_0.5_0", .outcome = .exact },
+        .{ .text = "1_.5_0", .outcome = .not_a_number },
         // A separator before a base letter leaves no base prefix.
         .{ .text = "0_x10", .outcome = .not_a_number },
         .{ .text = "0_b1", .outcome = .not_a_number },
@@ -3516,12 +3543,9 @@ test "a base prefix is contiguous" {
         try std.testing.expectEqual(@as(u32, 0), cursor.message_count);
     }
 
-    // Separators among the digits, including right after the prefix, and
-    // trailing separators keep the number.
-    try testTokenization(gpa, "0x_10", &[_]Token.Tag{.Int});
+    // Separators between two digits keep the number.
     try testTokenization(gpa, "0x1_0", &[_]Token.Tag{.Int});
     try testTokenization(gpa, "1_0", &[_]Token.Tag{.Int});
-    try testTokenization(gpa, "0_", &[_]Token.Tag{.Int});
     try testTokenization(gpa, "0_1", &[_]Token.Tag{.Int});
 
     // A minus before an underscore is not part of a number.
@@ -3530,12 +3554,10 @@ test "a base prefix is contiguous" {
     // The tokenizer's value for each accepted spelling is the one the text
     // parser derives.
     const values = [_]struct { text: []const u8, value: u64 }{
-        .{ .text = "0x_10", .value = 16 },
         .{ .text = "0x1_0", .value = 16 },
         .{ .text = "0b1_0", .value = 2 },
         .{ .text = "0o1_7", .value = 15 },
         .{ .text = "1_0", .value = 10 },
-        .{ .text = "0_", .value = 0 },
         .{ .text = "0_1", .value = 1 },
     };
     for (values) |case| {
@@ -3549,6 +3571,86 @@ test "a base prefix is contiguous" {
         try std.testing.expectEqual(@as(i32, 0), cursor.number.scanned.exponent10);
         try std.testing.expectEqual(ScannedOutcome.exact, try expectScannedMatchesText(gpa, case.text));
     }
+}
+
+test "issue 13508: every digit separator needs a digit on both sides" {
+    // repro for https://github.com/roc-lang/roc/issues/13508
+    // docs/langref/numbers.md requires a digit on both sides of every
+    // underscore in a numeric literal, so each of these is a single
+    // malformed number token rather than an `Int`.
+    const gpa = std.testing.allocator;
+    const cases = [_][]const u8{ "0x_10", "0_", "1_", "1__0" };
+    for (cases) |text| {
+        errdefer std.debug.print("number text: '{s}'\n", .{text});
+        var messages: [10]Diagnostic = undefined;
+
+        var env = try CommonEnv.init(gpa, try gpa.dupe(u8, ""));
+        defer env.deinit(gpa);
+
+        var tokenizer = try Tokenizer.init(&env, gpa, text, &messages);
+        defer tokenizer.deinit(gpa);
+        try tokenizer.tokenize(gpa);
+
+        const tags = tokenizer.output.tokens.items(.tag);
+        try std.testing.expectEqual(@as(usize, 2), tags.len);
+        try std.testing.expect(tags[0].isMalformed());
+        try std.testing.expectEqual(Token.Tag.EndOfFile, tags[1]);
+    }
+}
+
+test "a digit separator needs a digit of its radix on both sides" {
+    const gpa = std.testing.allocator;
+
+    const accepted = [_]struct { text: []const u8, tag: Token.Tag }{
+        .{ .text = "1_000_000", .tag = .Int },
+        .{ .text = "0x1_F", .tag = .Int },
+        .{ .text = "0xa_b", .tag = .Int },
+        .{ .text = "0o1_7", .tag = .Int },
+        .{ .text = "0b1_0", .tag = .Int },
+        .{ .text = "1_0.2_5", .tag = .Float },
+        .{ .text = "0.1_5", .tag = .Float },
+        .{ .text = "1e1_0", .tag = .Float },
+        .{ .text = "1.5e-1_0", .tag = .Float },
+    };
+    for (accepted) |case| {
+        errdefer std.debug.print("number text: '{s}'\n", .{case.text});
+        try testTokenization(gpa, case.text, &[_]Token.Tag{case.tag});
+    }
+
+    const rejected = [_][]const u8{
+        // After a base prefix, or before the end of the digits.
+        "0x_10",  "0o_7",  "0b_1",  "0x10_",  "0b1_",
+        // Trailing, or two in a row.
+        "1_",     "0_",    "1__0",  "0__1",   "0x1__0",
+        // Beside a decimal point.
+        "1_.5",   "0_.5",  "1.5_",  "1.5__0",
+        // Beside an exponent marker or its sign, or trailing the exponent.
+        "1_e5",
+        "1e_5",   "1e+_5", "1e-_5", "1e5_",   "1.5_e5",
+        "1e5__0",
+        // Before a deprecated type suffix.
+        "1_u8",
+        // After a minus sign the rule is the same.
+         "-1_",   "-0x_10", "-1__0",
+    };
+    for (rejected) |text| {
+        errdefer std.debug.print("number text: '{s}'\n", .{text});
+        var messages: [4]Diagnostic = undefined;
+        var cursor = Cursor.init(text, &messages);
+        if (text[0] == '-') cursor.pos = 1;
+        try std.testing.expectEqual(Token.Tag.MalformedNumberMisplacedSeparator, cursor.chompNumber());
+        try std.testing.expectEqual(text.len, cursor.pos);
+    }
+
+    // A separator after a leading zero and before a base letter is reported
+    // as the bad suffix it leaves, and a prefix with no digits as having none.
+    try testTokenization(gpa, "0_x10", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0x_", &[_]Token.Tag{.MalformedNumberNoDigits});
+
+    // A separator before a digit outside the number's radix leaves that
+    // digit as a bad suffix.
+    try testTokenization(gpa, "0b1_2", &[_]Token.Tag{.MalformedNumberBadSuffix});
+    try testTokenization(gpa, "0o1_8", &[_]Token.Tag{.MalformedNumberBadSuffix});
 }
 
 test "malformed unicode identifiers" {

@@ -175,7 +175,7 @@ each :
 			item.is_eq : item, item -> Bool,
 			key.is_eq : key, key -> Bool,
 		]
-each = |items, key_of, row| {
+each = |items, key_of, make_row| {
 	items_tag = items.tag
 	item_tag = AnyValue.new_tag({})
 
@@ -197,7 +197,7 @@ each = |items, key_of, row| {
 		row_item! : {} => AnyValue
 		row_item! = |_| AnyValue.clone!(item_hv)
 		row_signal = Cell.from_expr(ConstValue(Box.box(0), Box.box(row_item!), Box.box(|_, _| True), Box.box(|_| {})), item_tag)
-		row(key_of(item), row_signal)
+		make_row(key_of(item), row_signal)
 	}
 
 	EachNode({ items: Cell.to_expr(items), items_to_values: Box.box(items_to_values!), row: Box.box(row_hv!) })
