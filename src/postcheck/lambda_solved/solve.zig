@@ -3829,6 +3829,7 @@ const Solver = struct {
             => expectLowLevelArity(op, args, 0),
             .crypto_sha256_hasher_write,
             .crypto_blake3_hasher_write,
+            .crypto_digest_is_eq,
             => expectLowLevelArity(op, args, 2),
             .hasher_write_bool,
             .hasher_write_u8,

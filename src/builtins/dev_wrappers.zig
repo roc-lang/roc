@@ -221,6 +221,11 @@ pub fn roc_builtins_crypto_blake3_hasher_finish(out: *RocList, state_bytes: ?[*]
     out.* = crypto.blake3HasherFinish(state_bytes, state_len, roc_ops);
 }
 
+/// C ABI wrapper for constant-time equality of two 32-byte digests.
+pub fn roc_builtins_crypto_digest_is_eq(left_bytes: ?[*]const u8, left_len: usize, _: usize, right_bytes: ?[*]const u8, right_len: usize, _: usize) callconv(.c) bool {
+    return crypto.digestIsEq(left_bytes, left_len, right_bytes, right_len);
+}
+
 // Import builtin functions we wrap (using actual function names from str.zig and list.zig)
 const strToUtf8C = str.strToUtf8C;
 const strConcatC = str.strConcatC;

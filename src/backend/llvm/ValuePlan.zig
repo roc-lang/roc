@@ -348,6 +348,7 @@ fn lowLevelAccess(op: LowLevel) OpAccess {
         .crypto_blake3_hasher_empty,
         .crypto_blake3_hasher_write,
         .crypto_blake3_hasher_finish,
+        .crypto_digest_is_eq,
         .num_plus,
         .num_minus,
         .num_times,

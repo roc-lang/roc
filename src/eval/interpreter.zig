@@ -6412,6 +6412,14 @@ pub const Interpreter = struct {
                     builtins.crypto.blake3HasherFinish(state.ptr, state.len, &self.roc_ops);
                 break :blk self.rocListToValue(result, ll.ret_layout);
             },
+            .crypto_digest_is_eq => blk: {
+                const left = try self.byteListSlice(args[0], try self.lowLevelArgLayout(ll, 0));
+                const right = try self.byteListSlice(args[1], try self.lowLevelArgLayout(ll, 1));
+                const result = builtins.crypto.digestIsEq(left.ptr, left.len, right.ptr, right.len);
+                const val = try self.alloc(ll.ret_layout);
+                val.write(u8, if (result) 1 else 0);
+                break :blk val;
+            },
 
             // ── Numeric parsing ──
             .u8_from_str,

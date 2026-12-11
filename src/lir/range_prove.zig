@@ -9576,6 +9576,7 @@ const Pass = struct {
             .crypto_blake3_hasher_empty,
             .crypto_blake3_hasher_write,
             .crypto_blake3_hasher_finish,
+            .crypto_digest_is_eq,
             .num_negate,
             .num_abs,
             .num_float_add,

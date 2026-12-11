@@ -278,6 +278,7 @@ fn replaceProvidedByCompilerLowLevels(env: *ModuleEnv) (Allocator.Error || error
         .{ "crypto_blake3_hasher_empty", .crypto_blake3_hasher_empty },
         .{ "crypto_blake3_hasher_write", .crypto_blake3_hasher_write },
         .{ "crypto_blake3_hasher_finish", .crypto_blake3_hasher_finish },
+        .{ "crypto_digest_is_eq", .crypto_digest_is_eq },
     }) |entry| {
         try putLowLevel(&low_level_map, env, entry[0], entry[1]);
     }

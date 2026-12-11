@@ -180,6 +180,7 @@ pub const LowLevel = enum(u16) {
     crypto_blake3_hasher_empty,
     crypto_blake3_hasher_write,
     crypto_blake3_hasher_finish,
+    crypto_digest_is_eq,
 
     // Numeric comparison operations
     num_is_eq,
@@ -1345,6 +1346,7 @@ pub const LowLevel = enum(u16) {
         .crypto_blake3_hasher_empty = byType(.allocates()).total(),
         .crypto_blake3_hasher_write = byType(.allocates()).total(),
         .crypto_blake3_hasher_finish = byType(.allocates()).total(),
+        .crypto_digest_is_eq = byType(.none()).total(),
 
         .str_join_with = byType(.allocatesConsumingArgs(arg_0)),
         .str_from_parts = byType(.allocates()).total(),

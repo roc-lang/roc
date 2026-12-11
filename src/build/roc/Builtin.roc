@@ -3067,8 +3067,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both SHA-256 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -3149,8 +3153,12 @@ Builtin :: [].{
 					}
 
 				## Returns `True` if both BLAKE3 digests contain the same bytes.
+				##
+				## The comparison takes the same time no matter where the digests
+				## differ, so comparing a digest of secret data does not reveal how
+				## many of its leading bytes matched.
 				is_eq : Digest, Digest -> Bool
-				is_eq = |left, right| List.is_eq(left.bytes, right.bytes)
+				is_eq = |left, right| crypto_digest_is_eq(left.bytes, right.bytes)
 
 				## Feed the digest bytes into a regular non-cryptographic [Hasher].
 				to_hash : Digest, Builtin.Hasher -> Builtin.Hasher
@@ -24114,6 +24122,8 @@ crypto_blake3_hasher_empty : () -> List(U8)
 crypto_blake3_hasher_write : List(U8), List(U8) -> List(U8)
 
 crypto_blake3_hasher_finish : List(U8) -> List(U8)
+
+crypto_digest_is_eq : List(U8), List(U8) -> Bool
 
 dict_seed : () -> U64
 dict_seed = || dict_pseudo_seed()
