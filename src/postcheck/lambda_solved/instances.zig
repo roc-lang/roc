@@ -613,7 +613,8 @@ const Discovery = struct {
     /// comparison reaches a mismatch only through pairs it compared, never
     /// through an assumption, so a failed trial's members are unequal
     /// whatever was assumed around it. Both stay true while the group's
-    /// occurrences are classified, and are cleared once it is.
+    /// occurrences are classified, and are cleared when the next group's
+    /// visit starts.
     proven_equal: std.AutoHashMapUnmanaged(Ref, Ref) = .empty,
     proven_unequal: std.AutoHashMapUnmanaged([2]EnvMember, void) = .empty,
     /// Whether comparisons follow procedure identity (`proc_identity.zig`):

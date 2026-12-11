@@ -25830,6 +25830,13 @@ pairs are a bisimulation. To avoid comparing every distinct callback passed
 to a method with every earlier one, discovery indexes occurrences by their
 scheme nodes' outer constructors and distinct lambda symbols. Those must
 agree for equal occurrences; a matching index key never establishes equality.
+While one group's occurrences are classified, comparisons reuse each other's
+proofs. A pair of types an earlier successful comparison related is equal,
+so a later comparison skips it. A failed trial's members are unequal whatever
+was assumed around them, because a comparison reaches a mismatch only through
+pairs it compared and never through an assumption, so the same pairing is
+never tried again. Neither carries over to the next group, whose comparisons
+read types through instances this group's visit has not assigned yet.
 Equal occurrences are one instance, and
 each pair of types their comparison related becomes one class.
 
