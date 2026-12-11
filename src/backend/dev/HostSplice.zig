@@ -506,8 +506,8 @@ fn writeStub(stub: *[stub_size]u8, target: usize) void {
     @memset(stub, 0);
     if (host_isa) |isa| switch (isa) {
         .arm32 => {
-            // `ldr pc, [pc, #-4]`: PC reads as this instruction + 8, so the
-            // load takes the word that follows it.
+            // `ldr pc, [pc, #-4]`: PC reads as this instruction's address + 8,
+            // so the load takes the word that follows it.
             std.mem.writeInt(u32, stub[0..4], 0xE51FF004, .little);
             std.mem.writeInt(u32, stub[4..8], target, .little);
         },

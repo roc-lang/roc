@@ -6,6 +6,10 @@
 //! This file names registers only. Which register or stack slot each argument
 //! takes (64-bit scalars in an even register pair, composites split by rule
 //! C.5, VFP back-filling) belongs to the calling convention's call builder.
+//!
+//! The caller-saved and callee-saved lists and `FLOAT_RETURN_REGS` record the
+//! ABI's register classes; the code generator allocates from its own masks
+//! (`CodeGen.INITIAL_FREE_FLOAT`), and the tests below check the classes.
 
 const std = @import("std");
 const Registers = @import("Registers.zig");
@@ -26,11 +30,11 @@ pub const LINK_REG: GeneralReg = .lr;
 pub const SCRATCH_REG: GeneralReg = .ip;
 
 /// The register an out-of-range memory access forms its address in, and that
-/// holds a constant or a shift count that does not fit an instruction. Every
-/// procedure saves LR in its prologue and returns by popping PC, so LR is free
-/// inside a body; the next instruction consumes its value, so it is never live
-/// across a call. Using LR rather than `SCRATCH_REG`
-/// leaves r12 usable as the base or the data register of any access.
+/// holds a constant that does not fit an instruction. Every procedure saves LR
+/// in its prologue and returns by popping PC, so LR is free inside a body; the
+/// next instruction consumes its value, so it is never live across a call.
+/// Using LR rather than `SCRATCH_REG` leaves r12 usable as the base or the
+/// data register of any access.
 pub const ADDRESS_SCRATCH_REG: GeneralReg = LINK_REG;
 
 /// Registers that pass integer and pointer arguments, in order.
@@ -80,27 +84,15 @@ pub const CALLER_SAVED_GENERAL_MASK: u32 = maskOf(&.{ .r0, .r1, .r2, .r3 });
 /// RocOps pointers (`Emit.CC`).
 pub const CALLEE_SAVED_GENERAL_MASK: u32 = maskOf(&CALLEE_SAVED_GENERAL);
 
-/// Caller-saved floating-point registers, as a D-register mask.
-pub const CALLER_SAVED_FLOAT_MASK: u32 = floatMaskOf(&CALLER_SAVED_FLOAT);
-
-/// Callee-saved floating-point registers, as a D-register mask.
-pub const CALLEE_SAVED_FLOAT_MASK: u32 = floatMaskOf(&CALLEE_SAVED_FLOAT);
-
 fn maskOf(regs: []const GeneralReg) u32 {
     var mask: u32 = 0;
     for (regs) |reg| mask |= reg.listBit();
     return mask;
 }
 
-fn floatMaskOf(regs: []const FloatReg) u32 {
-    var mask: u32 = 0;
-    for (regs) |reg| mask |= @as(u32, 1) << reg.enc();
-    return mask;
-}
-
 test "the fixed-role registers are never allocatable" {
     const allocatable = CALLER_SAVED_GENERAL_MASK | CALLEE_SAVED_GENERAL_MASK;
-    inline for (.{ BASE_PTR_REG, STACK_PTR_REG, LINK_REG, SCRATCH_REG, ADDRESS_SCRATCH_REG, GeneralReg.pc }) |reg| {
+    inline for (.{ BASE_PTR_REG, STACK_PTR_REG, LINK_REG, SCRATCH_REG, GeneralReg.pc }) |reg| {
         try std.testing.expectEqual(@as(u32, 0), allocatable & reg.listBit());
     }
 }
@@ -115,8 +107,12 @@ test "the general registers are each caller-saved, callee-saved or fixed, once" 
 }
 
 test "the float registers are each caller-saved or callee-saved, once" {
-    try std.testing.expectEqual(@as(u32, 0), CALLER_SAVED_FLOAT_MASK & CALLEE_SAVED_FLOAT_MASK);
-    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), CALLER_SAVED_FLOAT_MASK | CALLEE_SAVED_FLOAT_MASK);
+    var seen: u32 = 0;
+    for (CALLER_SAVED_FLOAT ++ CALLEE_SAVED_FLOAT) |reg| {
+        try std.testing.expectEqual(@as(u32, 0), seen & floatBit(reg));
+        seen |= floatBit(reg);
+    }
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), seen);
 }
 
 test "arguments and results use the caller-saved registers" {
@@ -124,6 +120,10 @@ test "arguments and results use the caller-saved registers" {
         try std.testing.expect(CALLER_SAVED_GENERAL_MASK & reg.listBit() != 0);
     }
     for (FLOAT_PARAM_REGS ++ FLOAT_RETURN_REGS) |reg| {
-        try std.testing.expect(CALLER_SAVED_FLOAT_MASK & (@as(u32, 1) << reg.enc()) != 0);
+        try std.testing.expect(std.mem.findScalar(FloatReg, &CALLER_SAVED_FLOAT, reg) != null);
     }
+}
+
+fn floatBit(reg: FloatReg) u32 {
+    return @as(u32, 1) << reg.enc();
 }

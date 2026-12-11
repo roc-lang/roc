@@ -444,9 +444,8 @@ fn freeMemory(memory: []align(std.heap.page_size_min) u8) void {
 
 test "execute simple x86_64 code" {
     switch (host_isa orelse return error.SkipZigTest) {
-        .arm32 => @compileError("the targets above are 64-bit"),
         .x86_64 => {},
-        .aarch64 => return error.SkipZigTest,
+        .arm32, .aarch64 => return error.SkipZigTest,
     }
 
     // mov eax, 42; ret
@@ -461,9 +460,8 @@ test "execute simple x86_64 code" {
 
 test "execute x86_64 return 64-bit value" {
     switch (host_isa orelse return error.SkipZigTest) {
-        .arm32 => @compileError("the targets above are 64-bit"),
         .x86_64 => {},
-        .aarch64 => return error.SkipZigTest,
+        .arm32, .aarch64 => return error.SkipZigTest,
     }
 
     // movabs rax, 0x123456789ABCDEF0; ret
@@ -478,8 +476,7 @@ test "execute x86_64 return 64-bit value" {
 
 test "execute aarch64 code" {
     switch (host_isa orelse return error.SkipZigTest) {
-        .arm32 => @compileError("the targets above are 64-bit"),
-        .x86_64 => return error.SkipZigTest,
+        .arm32, .x86_64 => return error.SkipZigTest,
         .aarch64 => {},
     }
 
@@ -495,9 +492,8 @@ test "execute aarch64 code" {
 
 test "execute x86_64 with result ptr" {
     switch (host_isa orelse return error.SkipZigTest) {
-        .arm32 => @compileError("the targets above are 64-bit"),
         .x86_64 => {},
-        .aarch64 => return error.SkipZigTest,
+        .arm32, .aarch64 => return error.SkipZigTest,
     }
 
     // Entry convention: fn(result_ptr, args_ptr)
@@ -521,9 +517,8 @@ test "execute x86_64 with result ptr" {
 
 test "execute x86_64 with full prologue/epilogue" {
     switch (host_isa orelse return error.SkipZigTest) {
-        .arm32 => @compileError("the targets above are 64-bit"),
         .x86_64 => {},
-        .aarch64 => return error.SkipZigTest,
+        .arm32, .aarch64 => return error.SkipZigTest,
     }
 
     // This mimics the generated code structure:
