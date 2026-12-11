@@ -6843,8 +6843,11 @@ like any other type. A type variable an annotation writes after a record's
 `..` is the same: `f : { a : I64, ..r }, r -> I64` names `r` both as the rest
 of a record and as an argument's type.
 
-Such a class must stay a record row: a variable that is not a tag row, a
-record, the empty record, or an alias of one. The checker marks it
+Such a class must stay a record row: a flex that is not a tag row, a rigid
+that is itself a record row, a record, the empty record, or an alias of one. A
+rigid the annotation does not write after a record's `..` stands for any type
+its caller chooses, so `f : a -> a` whose body uses its argument as a record's
+rest is a Type Mismatch in `f`, not at its callers. The checker marks it
 (`DescriptorFlags.requires_record_row`, `Store.requireRecordRow`) at the rest
 binder, at each annotated record's extension, and at an alias's record row
 tail, and the unifier checks the kind before relating the class to anything
@@ -18097,7 +18100,9 @@ Other solved-graph mutations:
   classes.
 - `unifyWithFresh` (`dangerousSetVarDesc`)—mechanism: fast path writing
   exactly the descriptor that unifying a root flex placeholder with fresh
-  content would produce.
+  content would produce. It applies only to a flex that unification checks
+  nothing against: no constraints, no literal marker, no row-kind requirement
+  and no uncommitted record tail.
 - `demandPureStep` / `undoPureDemands` (`setVarContent`)—mechanism: unifying
   an effect-polymorphic function with a pure one makes each of its effect
   dependencies pure in place, written before the dependency's own

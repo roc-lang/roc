@@ -1598,9 +1598,10 @@ const Unifier = struct {
 
     /// A class that must stay a record row (`requires_record_row`: a record
     /// pattern's `..rest` binder, or a type variable an annotation writes
-    /// after a record's `..`) relates only to a record row: a variable that
-    /// is not a tag row, a record, the empty record, or an alias of one
-    /// (design.md "Record Row Variables"). A rigid relates to no structure,
+    /// after a record's `..`) relates only to a record row: a flex that is
+    /// not a tag row or a literal's type, a rigid that is itself a record
+    /// row, a record, the empty record, or an alias of one (design.md "Record
+    /// Row Variables"). A rigid relates to no structure,
     /// so within its definition it stays a record row by itself: only its
     /// copies, which are flexes, are checked against what they meet, and the
     /// rigid only refuses to join a class that must be a tag row when it is
@@ -1608,16 +1609,25 @@ const Unifier = struct {
     /// checking rejects in `validateSettledValueRows`).
     fn checkRecordRowKind(self: *Self, required: ResolvedVarWord, other: ResolvedVarWord) Error!void {
         if (other.word.requiresRecordRow()) return;
-        if (required.word.kind == .rigid) {
-            if (other.word.requiresTagRow() and !required.word.requiresTagRow()) return error.TypeMismatch;
-            return;
-        }
         var current = other;
         var remaining = self.types_store.len();
+        if (required.word.kind == .rigid) {
+            if (required.word.requiresTagRow()) return;
+            while (remaining > 0) : (remaining -= 1) {
+                if (current.word.requiresTagRow()) return error.TypeMismatch;
+                if (current.word.kind != .alias) return;
+                current = self.types_store.resolveVarWord(self.types_store.aliasBackingVarAt(current.desc_idx));
+            }
+            return error.TypeMismatch;
+        }
         while (remaining > 0) : (remaining -= 1) {
             switch (current.word.kind) {
                 .flex, .rigid => {
+                    if (current.word.requiresRecordRow()) return;
                     if (current.word.requiresTagRow()) return error.TypeMismatch;
+                    // A rigid stands for any type its caller chooses unless
+                    // its annotation writes it after a record's `..`.
+                    if (current.word.kind == .rigid) return error.TypeMismatch;
                     // A literal's type is a number or a string, never a
                     // record.
                     if (current.word.kind == .flex and self.isLiteralType(current)) return error.TypeMismatch;

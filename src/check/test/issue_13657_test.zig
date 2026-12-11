@@ -81,6 +81,19 @@ test "issue 13657 - an annotation's record row variable passed as a number is a 
     );
 }
 
+test "issue 13657 - a plain annotated type variable used as a record's rest is a type error in its definition" {
+    try expectTypeError(
+        \\Repro :: [].{}
+        \\
+        \\f : a -> a
+        \\f = |x| {
+        \\    h = |{ ..r }| [r, x]
+        \\    _ = h
+        \\    x
+        \\}
+    );
+}
+
 fn expectNoErrors(source: []const u8) TestEnv.TestEnvError!void {
     var env = try TestEnv.init("Repro", source);
     defer env.deinit();
@@ -128,5 +141,42 @@ test "issue 13657 - a method on an open record dispatches to a nominal record" {
         \\
         \\x = same_account({ id: 1, name: "Sam" }, { id: 1, name: "Sam" })
         \\y = same_account(Customer.{ id: 1, name: "Sam" }, Customer.{ id: 1, name: "Samantha" })
+    );
+}
+
+test "issue 13657 - an annotated record row stays a record row through aliases, nominals and local destructures" {
+    try expectNoErrors(
+        \\Repro :: [].{}
+        \\
+        \\Ext(r) : { a : I64, ..r }
+        \\
+        \\via_alias : Ext(b) -> b
+        \\via_alias = |{ a: _, ..rest }| rest
+        \\
+        \\Wrap(r) := { a : I64, ..r }
+        \\
+        \\via_nominal : Wrap(b) -> I64
+        \\via_nominal = |Wrap.({ a, ..rest })| {
+        \\    _ = rest
+        \\    a
+        \\}
+        \\
+        \\in_body : { a : I64, ..r } -> r
+        \\in_body = |rec| {
+        \\    { a: _, ..rest } = rec
+        \\    rest
+        \\}
+        \\
+        \\local_fn : { a : I64, ..r } -> { a : I64, ..r }
+        \\local_fn = |rec| {
+        \\    g = |{ a: _, ..rest }| rest
+        \\    _ = g(rec)
+        \\    rec
+        \\}
+        \\
+        \\x = via_alias({ a: 1, b: "x" })
+        \\y = via_nominal(Wrap.({ a: 1, b: "x" }))
+        \\z = in_body({ a: 1, b: "x" })
+        \\w = local_fn({ a: 1, b: "x" })
     );
 }
