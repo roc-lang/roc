@@ -24,9 +24,6 @@ jobs:
             arm64musl, # Linux ARM64 musl (static linking)
             arm32musl, # Linux ARM32 musl (static linking), dev backend only
           ]
-    # The arm32 lane builds with the dev backend (`--opt=dev`); the other
-    # lanes use roc build's default. The flags are inlined as expressions so
-    # every host shell (bash and PowerShell) sees the same arguments.
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -67,6 +64,10 @@ jobs:
           command: zig build
           retry_count: 3
 
+      # The arm32 lane builds with the dev backend (`--cross-opt=dev` for the
+      # test runner, `--opt=dev` for roc build); the other lanes build at
+      # speed. The flags are inlined as expressions so every host shell (bash
+      # and PowerShell) sees the same arguments.
       - name: Run fx platform cross-compilation tests
         run: |
           echo "Cross-compiling fx tests from ${{ matrix.host }} to ${{ matrix.target }}"
@@ -84,6 +85,23 @@ jobs:
         run: |
           echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
           ./zig-out/bin/roc build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
+
+      - name: Cross-compile int platform test app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
+          zig-out\bin\roc.exe build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
+
+      # Uploaded before the arm32-only checks below, so a failing check
+      # cannot keep this host's int app from the on-target test.
+      - name: Upload cross-compiled int app executables
+        uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
+        with:
+          name: cross-compiled-${{ matrix.host }}-${{ matrix.target }}
+          path: |
+            int_app_${{ matrix.target }}_*
+          retention-days: 1
 
       # arm32linux executables need the target's dynamic loader
       # (/lib/ld-linux-armhf.so.3) to run, so this lane only builds them.
@@ -128,6 +146,7 @@ jobs:
       # SIMD operation matches its scalar reference.
       - name: Run the SIMD corpus on arm32
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        shell: bash
         run: |
           ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=simd-differential-arm32 test/simd/differential.roc
           echo | qemu-arm-static -cpu cortex-a9 ./simd-differential-arm32 | grep -Fx "PASS simd differential"
@@ -142,26 +161,11 @@ jobs:
           printf '%s\n' "1.0 True" "2.0 True." "3.0 True.." "4.0 True..." "5.0 True 1!" "6.0 True 2!!" > stack-alignment-expected.txt
           diff stack-alignment-expected.txt stack-alignment.txt
 
-      - name: Cross-compile int platform test app (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          echo "Cross-compiling int platform from ${{ matrix.host }} to ${{ matrix.target }}"
-          zig-out\bin\roc.exe build --target=${{ matrix.target }} ${{ matrix.target == 'arm32musl' && '--opt=dev' || '' }} --output=int_app_${{ matrix.target }}_${{ matrix.host }} test/int/app.roc
-
-      - name: Upload cross-compiled int app executables
-        uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
-        with:
-          name: cross-compiled-${{ matrix.host }}-${{ matrix.target }}
-          path: |
-            int_app_${{ matrix.target }}_*
-          retention-days: 1
-
   # The eval corpus on a 32-bit host: the eval test runner built for
   # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a
   # 32-bit host runs its compile-time code at its own pointer width, which no
-  # 64-bit host does: the dev backend's native arm32 code, loaded through
-  # the relocatable loader, and the interpreter.
+  # 64-bit host does: the dev backend's native arm32 code, linked
+  # in-process, and the interpreter.
   arm32-eval-corpus:
     runs-on: ubuntu-24.04
     steps:
@@ -169,7 +173,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
 
       # The optimized runner's compile peaks near the runner's RAM; the swap
-      # file and two build jobs keep it from exhausting it.
+      # file and two build jobs keep the compile from exhausting the RAM.
       - name: Enlarge swap
         uses: ./.github/actions/enlarge-linux-swap
 
@@ -200,11 +204,13 @@ jobs:
           retry_count: 3
 
       - name: Run the eval corpus under qemu
-        run: qemu-arm-static -cpu cortex-a9 eval-runner-arm32/bin/eval-test-runner --threads "$(nproc)"
+        run: qemu-arm-static -cpu cortex-a9 eval-runner-arm32/bin/eval-test-runner
 
   # Test cross-compiled int platform executables on actual target platforms
   test-int-on-target:
     needs: [roc-cross-compile]
+    # A failed lane above must not keep the other lanes' apps from being tested.
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.target_os }}
     strategy:
       fail-fast: false
@@ -222,12 +228,14 @@ jobs:
           # cortex-a9 is ARMv7-A with VFPv3-D32 and NEON and no integer
           # divide, so an instruction above the floor raises SIGILL. Each
           # app must also print what the x64musl app built on the Linux host
-          # prints, apart from heap addresses, which differ between runs.
+          # prints, apart from heap addresses, which differ between runs and
+          # between targets.
           - target: arm32musl
             target_os: ubuntu-24.04
             arch: arm32
             run_prefix: qemu-arm-static -cpu cortex-a9
             reference_app: int_app_x64musl_ubuntu-24.04
+            reference_artifact: cross-compiled-ubuntu-24.04-x64musl
     steps:
       - name: Install qemu (arm32)
         if: matrix.target == 'arm32musl'
@@ -246,7 +254,7 @@ jobs:
         if: matrix.reference_app
         uses: actions/download-artifact@v8.0.1
         with:
-          name: cross-compiled-ubuntu-24.04-x64musl
+          name: ${{ matrix.reference_artifact }}
 
       - name: List downloaded files
         run: |
@@ -254,6 +262,7 @@ jobs:
           ls -la ./*_${{ matrix.target }}* || echo "No files found"
 
       - name: Test cross-compiled executables from all hosts
+        shell: bash
         run: |
           success_count=0
           total_count=0

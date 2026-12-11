@@ -317,6 +317,9 @@ const jobs = [_]Job{
     // Builds its object from the source tree and links it with the build's
     // own `zig cc`, so the result is the same from every host.
     .{ .name = "run-check-arm32-link-smoke", .placement = .source },
+    // Links an empty C program for a cross target with the build's own Zig,
+    // so the result is the same from every host.
+    .{ .name = "run-check-zig-libc-runtime-relative-cache", .placement = .source },
     .{ .name = "run-check-test-wiring" },
     .{ .name = "run-check-builtin-format", .placement = .primary_host },
     .{ .name = "run-check-glue-abi", .fast_skip_reason = "skipped by --minici-fast (requires cross-target ABI locks and wasm32)\n" },

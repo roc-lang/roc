@@ -78,9 +78,6 @@ const CrossTarget = struct {
     }
 };
 
-/// The test platforms with arm32 entries.
-const arm32_test_platforms: []const []const u8 = &.{ "int", "fx" };
-
 /// Musl-only cross-compile targets (static linking)
 const musl_cross_targets = [_]CrossTarget{
     .{ .name = "x64musl", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
@@ -88,7 +85,7 @@ const musl_cross_targets = [_]CrossTarget{
     .{
         .name = "arm32musl",
         .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .musleabihf },
-        .platforms = arm32_test_platforms,
+        .platforms = &.{ "int", "fx" },
         .zig_runtime = &.{ "libc.a", "libzigc.a" },
     },
 };
@@ -98,7 +95,8 @@ const glibc_cross_targets = [_]CrossTarget{
     .{ .name = "x64glibc", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu } },
     .{ .name = "arm64glibc", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu } },
     // Named for its RocTarget, as the platforms' target directories are.
-    // Only `int` lists it: no lane runs `fx` against glibc.
+    // Only `int` lists it: the arm32 lane builds no other platform against
+    // glibc (`str`, `dylib` and `archive` also list glibc targets).
     .{
         .name = "arm32linux",
         .query = .{ .cpu_arch = .arm, .os_tag = .linux, .abi = .gnueabihf },
@@ -207,8 +205,8 @@ fn zigLibcRuntimeTool(b: *std.Build) *Step.Compile {
 }
 
 /// A directory holding `cross_target.zig_runtime`, the C runtime files the
-/// pinned Zig links for the target. The step reruns when the Zig executable
-/// or the requested files change.
+/// pinned Zig links for the target. The step reruns when the Zig version or
+/// path, or the requested file names, change.
 fn zigLibcRuntime(b: *std.Build, cross_target: CrossTarget) std.Build.LazyPath {
     const run = b.addRunArtifact(zigLibcRuntimeTool(b));
     run.addArg(b.graph.zig_exe);
@@ -216,6 +214,23 @@ fn zigLibcRuntime(b: *std.Build, cross_target: CrossTarget) std.Build.LazyPath {
     const dir = run.addOutputDirectoryArg(b.fmt("zig_libc_runtime_{s}", .{cross_target.name}));
     run.addArgs(cross_target.zig_runtime);
     return dir;
+}
+
+/// Run the zig_libc_runtime tool with a relative `ZIG_GLOBAL_CACHE_DIR`. The
+/// tool links in a directory of its own, so it must resolve the cache against
+/// its own cwd before handing it to Zig, or the files it copies are named
+/// relative to a different directory. It runs in the local cache directory,
+/// and its global cache is a directory there, which the first run fills with
+/// the target's glibc start files. The run fails unless it copies the file.
+fn zigLibcRuntimeRelativeCacheCheck(b: *std.Build) *Step {
+    const run = b.addRunArtifact(zigLibcRuntimeTool(b));
+    run.setCwd(.{ .relative = .{ .base = .local_cache } });
+    run.setEnvironmentVariable("ZIG_GLOBAL_CACHE_DIR", "zig-libc-runtime-relative-cache");
+    run.addArg(b.graph.zig_exe);
+    run.addArg("arm-linux-gnueabihf");
+    _ = run.addOutputDirectoryArg("zig_libc_runtime_relative_cache");
+    run.addArg("Scrt1.o");
+    return &run.step;
 }
 
 /// One startup archive per architecture, shared by every platform it is copied to.
@@ -2452,6 +2467,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_encoding_oracle_step = b.step("run-check-arm32-encoding-oracle", "Check that the arm32 encoder tests match the assembler oracle");
     const run_arm32_encoding_oracle_step = b.step("run-arm32-encoding-oracle", "Regenerate the arm32 encoder tests from the assembler oracle");
     const run_check_arm32_link_smoke_step = b.step("run-check-arm32-link-smoke", "Check that an arm32 object links and its relocations resolve to their targets");
+    const run_check_zig_libc_runtime_step = b.step("run-check-zig-libc-runtime-relative-cache", "Check that the C runtime copy tool works with a relative Zig global cache");
     const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
@@ -3047,9 +3063,12 @@ pub fn build(b: *std.Build) void {
     run_check_source_bidi_step.dependOn(&run_source_bidi.step);
 
     // The arm32 encoding oracle assembles ci/arm32_encoding_oracle.s with the
-    // build's own `zig cc` and compares the bytes with the generated encoder
-    // tests. It reads the `.s` file, `Emit.zig` and the generated file
-    // directly, so its runs have side effects and are never cached.
+    // build's own `zig cc`. The regenerate run writes the bytes into the
+    // generated encoder tests in the source tree; the `--check` run compares
+    // them with that file. The tool's inputs (the `.s` file, `Emit.zig` and
+    // the generated file) are not declared to the build, and the regenerate
+    // run writes outside its output directory, so both runs set
+    // `has_side_effects`.
     const arm32_encoding_oracle_root = b.createModule(.{
         .root_source_file = b.path("ci/arm32_encoding_oracle.zig"),
         .target = hostToolTarget(b, .debug),
@@ -3074,9 +3093,16 @@ pub fn build(b: *std.Build) void {
     run_arm32_encoding_oracle.has_side_effects = true;
     run_arm32_encoding_oracle_step.dependOn(&run_arm32_encoding_oracle.step);
 
+    // The arm32 Boxy runtime object, which the link smoke tool checks and the
+    // linked tests link.
+    const arm32_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_arm32_linked_tests", "src/boxy_runtime/static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), false);
+
     // The arm32 link smoke tool writes an object with the arm32 encoder and
     // ELF writer, links it with the build's own `zig cc`, and checks what the
-    // linker resolved. It does not run the executable.
+    // linker resolved. It does not run the executable. It also checks that
+    // the arm32 Boxy runtime object leaves nothing but `roc_*` undefined. The
+    // run sets `has_side_effects`, so every invocation reruns the check rather
+    // than reporting a cached pass.
     const arm32_link_smoke_root = b.createModule(.{
         .root_source_file = b.path("ci/arm32_link_smoke.zig"),
         .target = hostToolTarget(b, .debug),
@@ -3091,10 +3117,13 @@ pub fn build(b: *std.Build) void {
     run_check_arm32_link_smoke_step.dependOn(&b.addRunArtifact(arm32_link_smoke_tests).step);
     const run_arm32_link_smoke = b.addRunArtifact(arm32_link_smoke_exe);
     run_arm32_link_smoke.addArg(b.graph.zig_exe);
+    run_arm32_link_smoke.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
     _ = run_arm32_link_smoke.addOutputDirectoryArg("arm32-link-smoke");
     run_arm32_link_smoke.has_side_effects = true;
     run_arm32_link_smoke.step.dependOn(&install_arm32_link_smoke.step);
     run_check_arm32_link_smoke_step.dependOn(&run_arm32_link_smoke.step);
+
+    run_check_zig_libc_runtime_step.dependOn(zigLibcRuntimeRelativeCacheCheck(b));
 
     const minici_exe = b.addExecutable(.{
         .name = "minici",
@@ -3210,7 +3239,6 @@ pub fn build(b: *std.Build) void {
     const run_arm32_linked = b.addRunArtifact(arm32_linked_exe);
     run_arm32_linked.addArg(b.graph.zig_exe);
     run_arm32_linked.addFileArg(arm32_builtins_obj.getEmittedBin());
-    const arm32_boxy_runtime_obj = addBoxyRuntimeObject(b, roc_modules, "roc_boxy_runtime_arm32_linked_tests", "src/boxy_runtime/static_lib.zig", b.resolveTargetQuery(roc_target.RocTarget.arm32musl.llvmTargetQuery()), false);
     run_arm32_linked.addFileArg(arm32_boxy_runtime_obj.getEmittedBin());
     _ = run_arm32_linked.addOutputDirectoryArg("arm32-linked-tests");
     if (run_args.len != 0) run_arm32_linked.addArgs(run_args);
@@ -3544,9 +3572,11 @@ pub fn build(b: *std.Build) void {
             .freebsd, .openbsd, .netbsd, .other => null,
         };
         // Stable Rust has no NEON vector types on 32-bit Arm, so RustGlue
-        // refuses a platform that exchanges vectors there. The arm32 lock uses
-        // the fx platform, which exchanges none (layout-probe does). It runs on
-        // Linux hosts, whose CI installs the target (setup-rust).
+        // refuses a platform that exchanges vectors there. The arm32 ABI lock
+        // uses the fx platform, which exchanges none (layout-probe does); the
+        // tag-union-layouts lock, which exchanges none either, runs for arm32
+        // too. Both run when the build target is Linux, whose CI installs the
+        // Rust target (setup-rust).
         const run_rust_fx_glue = b.addRunArtifact(roc_exe);
         run_rust_fx_glue.step.dependOn(build_roc_step);
         run_rust_fx_glue.addArgs(&.{ "glue", "--no-cache" });
@@ -7052,15 +7082,15 @@ fn addBoxyRuntimeObject(
     obj.root_module.addImport("builtins", builtins_module);
     obj.root_module.addImport("boxy_runtime", runtime_module);
     obj.root_module.addImport("shim_io", b.createModule(.{ .root_source_file = b.path("src/shim_io.zig") }));
-    // It links into -nostdlib executables next to the extern builtins
-    // object, which supplies compiler-rt; nothing there defines the stack
-    // protector's symbols.
+    // A -nostdlib executable links it next to the extern builtins object,
+    // which supplies compiler-rt; nothing there defines the stack
+    // protector's symbols. A `roc app.roc` run links it without the extern
+    // builtins object, so on 32-bit Arm the object carries its own
+    // compiler-rt. That copy supplies division (the CPU floor has no divide
+    // instruction), the memory routines and the unwind personality. Its
+    // helpers are weak and hidden, so a link that also has the extern
+    // builtins object keeps one of each.
     obj.root_module.stack_protector = false;
-    // A `roc app.roc` run links it without the extern builtins object. On
-    // 32-bit Arm the runtime calls compiler-rt for division (the CPU floor
-    // has no divide instruction), so the object carries its own copy. The
-    // copy's helpers are weak and hidden, so a link that also has the
-    // extern builtins object keeps one of each.
     obj.bundle_compiler_rt = target.result.cpu.arch == .arm;
     // One section per function and datum, so a program's link keeps only
     // the runtime it reaches.

@@ -18,9 +18,13 @@
 //! pair the table, and the table entry the message. Nothing here runs the
 //! executable.
 //!
+//! It also reads the arm32 Boxy runtime object's symbol table. A `roc app.roc`
+//! run links that object without the extern builtins object, so the object
+//! may leave nothing but `roc_*` undefined: the host defines those.
+//!
 //!     zig build run-check-arm32-link-smoke
 //!
-//! Usage: arm32-link-smoke <zig executable> <work directory>
+//! Usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <work directory>
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -30,7 +34,7 @@ const arm32 = backend.dev.arm32;
 const elf = backend.dev.object.elf;
 const UnitImage = backend.dev.UnitImage;
 
-const usage = "usage: arm32-link-smoke <zig executable> <work directory>";
+const usage = "usage: arm32-link-smoke <zig executable> <arm32 Boxy runtime object> <work directory>";
 
 /// The message the smoke function prints.
 const message = "arm32 link smoke: encoder, ELF writer and relocations work";
@@ -84,13 +88,17 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
     defer args.deinit();
     _ = args.next();
     const zig_exe = args.next() orelse return report.fail(usage, .{});
+    const boxy_runtime_obj = args.next() orelse return report.fail(usage, .{});
     const work_dir = args.next() orelse return report.fail(usage, .{});
     if (args.next()) |extra| return report.fail("unexpected argument `{s}`\n" ++ usage, .{extra});
+
+    const cwd = Io.Dir.cwd();
+    const runtime = try cwd.readFileAlloc(io, boxy_runtime_obj, gpa, .unlimited);
+    try checkRuntimeObject(Reader{ .data = runtime, .report = report });
 
     const smoke = try buildObject(gpa);
     try checkObject(Reader{ .data = smoke.bytes, .report = report });
 
-    const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, work_dir);
     const obj_path = try std.fs.path.join(gpa, &.{ work_dir, "arm32_link_smoke.o" });
     const main_path = try std.fs.path.join(gpa, &.{ work_dir, "main.c" });
@@ -107,7 +115,7 @@ fn run(gpa: Allocator, io: Io, init: std.process.Init, report: Report) !void {
 
     const executable = try cwd.readFileAlloc(io, exe_path, gpa, .unlimited);
     try checkExecutable(Reader{ .data = executable, .report = report }, smoke);
-    try report.writer.print("arm32 link smoke: linked; bl, movw/movt and abs32 resolve to their targets\n", .{});
+    try report.writer.print("arm32 link smoke: linked; bl, movw/movt and abs32 resolve to their targets; the Boxy runtime leaves only roc_* undefined\n", .{});
 }
 
 /// The smoke object and where its relocated instructions are.
@@ -248,6 +256,28 @@ fn checkObject(r: Reader) Failure!void {
     return r.report.fail("the smoke object has no .ARM.attributes section", .{});
 }
 
+/// Every undefined symbol of the arm32 Boxy runtime object is a `roc_*`
+/// symbol. Anything else, such as a compiler-rt division helper or `memcpy`,
+/// has no definition in a `roc app.roc` run's link.
+fn checkRuntimeObject(r: Reader) Failure!void {
+    if (r.data.len < @sizeOf(std.elf.Elf32.Ehdr) or !std.mem.eql(u8, r.data[0..4], std.elf.MAGIC)) return r.report.fail("the Boxy runtime object is not ELF", .{});
+    if (r.data[std.elf.EI.CLASS] != @backingInt(std.elf.CLASS.@"32")) return r.report.fail("the Boxy runtime object is not ELF32", .{});
+    for (0..try r.sectionCount()) |i| {
+        const header = try r.sectionOffset(i);
+        if (try r.field(std.elf.Elf32.Shdr, "type", header) != @backingInt(std.elf.SHT.SYMTAB)) continue;
+        const offset = try r.field(std.elf.Elf32.Shdr, "offset", header);
+        const size = try r.field(std.elf.Elf32.Shdr, "size", header);
+        const strtab = try r.field(std.elf.Elf32.Shdr, "offset", try r.sectionOffset(try r.field(std.elf.Elf32.Shdr, "link", header)));
+        // Symbol 0 is the null symbol, which is undefined by definition.
+        var at: usize = offset + @sizeOf(std.elf.Elf32.Sym);
+        while (at + @sizeOf(std.elf.Elf32.Sym) <= offset + size) : (at += @sizeOf(std.elf.Elf32.Sym)) {
+            if (try r.field(std.elf.Elf32.Sym, "shndx", at) != std.elf.SHN_UNDEF) continue;
+            const name = try r.string(strtab + try r.field(std.elf.Elf32.Sym, "name", at));
+            if (!std.mem.startsWith(u8, name, "roc_")) return r.report.fail("the Boxy runtime object leaves `{s}` undefined; a `roc app.roc` run's link does not define it", .{name});
+        }
+    }
+}
+
 /// The ELF section type of `.ARM.attributes`.
 const sht_arm_attributes = 0x7000_0003;
 /// The attribute tags read here.
@@ -364,6 +394,26 @@ test "the smoke object passes its own header check" {
     var buffer: [256]u8 = undefined;
     var discard = Io.Writer.fixed(&buffer);
     try checkObject(.{ .data = smoke.bytes, .report = .{ .writer = &discard } });
+}
+
+test "checkRuntimeObject accepts undefined roc_* symbols and rejects others" {
+    const gpa = std.testing.allocator;
+    var buffer: [256]u8 = undefined;
+    var discard = Io.Writer.fixed(&buffer);
+    const report: Report = .{ .writer = &discard };
+    for ([_]struct { name: []const u8, accepted: bool }{
+        .{ .name = "roc_alloc", .accepted = true },
+        .{ .name = "__udivsi3", .accepted = false },
+    }) |case| {
+        var w = try elf.ElfWriter.init(gpa, .arm32, .none);
+        defer w.deinit();
+        _ = try w.addExternalSymbol(case.name);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try w.write(&out);
+        const checked = checkRuntimeObject(.{ .data = out.items, .report = report });
+        if (case.accepted) try checked else try std.testing.expectError(error.Reported, checked);
+    }
 }
 
 test "movImmediate joins imm4 and imm12" {

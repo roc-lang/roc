@@ -1,5 +1,7 @@
 @ arm32 encoding oracle: `A32 assembly | arm32 Emit call`.
+@ See ci/arm32_encoding_oracle.zig. Every emitter of
 @ src/backend/dev/arm32/Emit.zig needs at least one entry. Pick operands that
+@ exercise the high register bits (r8-r15, s-register odd halves, d16-d31) and
 @ both offset signs.
 
 @ Data processing: moves
@@ -123,9 +125,11 @@ bl .                                    | bl(0)
 b .+33554436                            | b(33554436)
 b .-33554424                            | b(-33554424)
 bl .+33554436                           | bl(33554436)
-bx lr                                   | bxReg(.r14)
+bx r12                                  | bxReg(.r12)
 bx lr                                   | ret()
 blx r3                                  | blxReg(.r3)
+
+@ Traps, a hint and a PC-relative address
 udf #0                                  | udf(0)
 udf #0xbeef                             | udf(0xbeef)
 bkpt #0x1234                            | bkpt(0x1234)
@@ -141,11 +145,15 @@ str r10, [r0, #8]                       | strRegMem(.r10, .r0, 8)
 ldrb r2, [r3, #-1]                      | ldrbRegMem(.r2, .r3, -1)
 ldrb r4, [r5, #100]                     | ldrbRegMem(.r4, .r5, 100)
 strb r6, [r7, #4095]                    | strbRegMem(.r6, .r7, 4095)
+strb r9, [r11, #-4095]                  | strbRegMem(.r9, .r11, -4095)
 ldrh r0, [r1, #-2]                      | ldrhRegMem(.r0, .r1, -2)
 ldrh r8, [r9, #0]                       | ldrhRegMem(.r8, .r9, 0)
 strh r0, [r1, #254]                     | strhRegMem(.r0, .r1, 254)
+strh r10, [r11, #-254]                  | strhRegMem(.r10, .r11, -254)
 ldrsb r0, [r1, #255]                    | ldrsbRegMem(.r0, .r1, 255)
+ldrsb r12, [r11, #-255]                 | ldrsbRegMem(.r12, .r11, -255)
 ldrsh r0, [r11, #-255]                  | ldrshRegMem(.r0, .r11, -255)
+ldrsh r8, [r1, #255]                    | ldrshRegMem(.r8, .r1, 255)
 ldrd r4, r5, [r11, #-16]                | ldrdRegMem(.r4, .r11, -16)
 ldrd r0, r1, [r2]                       | ldrdRegMem(.r0, .r2, 0)
 strd r2, r3, [sp, #8]                   | strdRegMem(.r2, .r13, 8)
@@ -208,6 +216,7 @@ vldr d17, [r11, #-1020]                 | vldrF64(.d17, .r11, -1020)
 vstr d8, [r0]                           | vstrF64(.d8, .r0, 0)
 vpush {d8-d15}                          | vpush(.d8, 8)
 vpush {d16}                             | vpush(.d16, 1)
+vpush {d16-d31}                         | vpush(.d16, 16)
 vpop {d8-d15}                           | vpop(.d8, 8)
 vpop {d17-d20}                          | vpop(.d17, 4)
 
@@ -217,6 +226,7 @@ vmov q8, q3                             | vmovQ(.q8, .q3)
 vld1.8 {d0, d1}, [r0]                   | vld1Q(.q0, .r0)
 vld1.8 {d16, d17}, [sp]                 | vld1Q(.q8, .r13)
 vst1.8 {d2, d3}, [r11]                  | vst1Q(.q1, .r11)
+vst1.8 {d30, d31}, [r0]                 | vst1Q(.q15, .r0)
 
 @ NEON: three registers of the same length
 vadd.i8 q0, q1, q2                      | neonThreeSameQ(.vadd, .i8, .q0, .q1, .q2)
