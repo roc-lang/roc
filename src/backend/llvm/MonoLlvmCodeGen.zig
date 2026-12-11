@@ -17373,14 +17373,22 @@ test "issue 12505: large record tuple and tag payload projections borrow storage
 
 test "issue 12819: RC helper arguments have bounded slot lifetimes" {
     const gpa = std.testing.allocator;
-    inline for (.{ .incref, .decref, .decref_if_initialized, .free }) |kind| {
+    // A wide tag union passes its own slot to the RC helper, so that slot gets
+    // lifetime markers. A wide record runs its fields' helpers one at a time
+    // through the scratch slot, so its own slot never escapes.
+    const Shape = enum { tag_union, record };
+    inline for (.{ Shape.tag_union, Shape.record }) |shape| inline for (.{ .incref, .decref, .decref_if_initialized, .free }) |kind| {
         var store = lir.LirStore.init(gpa);
         defer store.deinit();
         var layouts = try layout.Store.init(gpa, .u64);
         defer layouts.deinit();
         var fields: [8]layout.StructField = undefined;
         for (&fields, 0..) |*field, i| field.* = .{ .index = @intCast(i), .layout = .str };
-        const wide = try layouts.putStructFields(&fields);
+        const record = try layouts.putStructFields(&fields);
+        const wide = switch (shape) {
+            .tag_union => try layouts.putTagUnion(&.{ .zst, record }),
+            .record => record,
+        };
         const input = try store.addLocal(.{ .layout_idx = wide });
         const value = try store.addLocal(.{ .layout_idx = wide });
         const result = try store.addLocal(.{ .layout_idx = .u64 });
@@ -17419,9 +17427,13 @@ test "issue 12819: RC helper arguments have bounded slot lifetimes" {
         defer ir.deinit();
         try builder.print(&ir.writer);
         const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.start"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.end"));
-    }
+        const markers: usize = switch (shape) {
+            .tag_union => 1,
+            .record => 0,
+        };
+        try std.testing.expectEqual(markers, std.mem.count(u8, function, "call void @llvm.lifetime.start"));
+        try std.testing.expectEqual(markers, std.mem.count(u8, function, "call void @llvm.lifetime.end"));
+    };
 }
 
 test "aggregate constructors write each byte of their slot once" {
