@@ -37292,7 +37292,7 @@ const CallCheck = struct {
     /// The length of the deferred dispatch queue when the call's check
     /// began. Relating an argument to an instantiated callee's parameter
     /// queues each dispatch requirement whose receiver it determines.
-    deferred_at_start: usize = 0,
+    deferred_at_start: u64 = 0,
 };
 
 /// The diagnostic context of the relation between a call's argument and its
