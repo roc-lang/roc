@@ -920,6 +920,26 @@ pub const tests = [_]TestCase{
         .expected = .{ .crash = {} },
     },
     .{
+        .name = "low_level - I64.abs lowest crashes on overflow",
+        .source = "I64.abs(I64.lowest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - I64.negate lowest crashes on overflow",
+        .source = "I64.negate(I64.lowest)",
+        .expected = .{ .crash = {} },
+    },
+    .{
+        .name = "low_level - I64.abs and I64.negate one above lowest",
+        .source = "(I64.abs(I64.lowest + 1), I64.negate(I64.lowest + 1))",
+        .expected = .{ .inspect_str = "(9223372036854775807, 9223372036854775807)" },
+    },
+    .{
+        .name = "low_level - 64-bit abs_diff when the subtraction overflows",
+        .source = "(I64.abs_diff(I64.highest, I64.lowest), I64.abs_diff(I64.lowest, I64.highest), U64.abs_diff(0, U64.highest), U64.abs_diff(U64.highest, 1), I64.abs_diff(-1, 1))",
+        .expected = .{ .inspect_str = "(18446744073709551615, 18446744073709551615, 18446744073709551615, 18446744073709551614, 2)" },
+    },
+    .{
         .name = "low_level - Str.is_empty returns True for empty string",
         .source =
         \\{
@@ -2538,6 +2558,13 @@ pub const tests = [_]TestCase{
         \\}
         ,
         .expected = .{ .inspect_str = "1" },
+    },
+    .{
+        // 2^32 does not fit a 32-bit target's word: the index saturates
+        // instead of wrapping to 0.
+        .name = "low_level - zero-sized List.sublist and List.drop_at take indexes of 2^32 and more",
+        .source = "(List.sublist([{}, {}], { start: 4_294_967_296, len: 1 }), List.sublist([{}, {}], { start: 0, len: 4_294_967_296 }), List.drop_at([{}], 4_294_967_296), List.drop_at([{}, {}], 4_294_967_297))",
+        .expected = .{ .inspect_str = "([], [{}, {}], [{}], [{}, {}])" },
     },
     .{
         .name = "low_level - List.drop_at on an empty list at index 0",

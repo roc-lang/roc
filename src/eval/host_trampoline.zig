@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
 const layout = @import("layout");
 
 const Store = layout.Store;
@@ -31,7 +32,8 @@ const Call = extern struct {
     sse: *const [8]u128,
     /// Bytes to place in the stack argument area (already laid out), or null.
     stack: ?[*]const u8,
-    /// Size of the stack argument area in bytes (kept 16-byte aligned by the stub).
+    /// Size of the stack argument area in bytes (a multiple of 16; `call` rounds it up, and
+    /// the stubs rely on that).
     stack_size: usize,
     /// Indirect-result pointer for an sret return (x8 on aarch64 / first integer reg on x64
     /// and 32-bit Arm, which take it from `gp`), or null when the return is in registers or
@@ -293,15 +295,12 @@ fn callForTest(
     try call(store, arena, target, arg_layouts, ret_layout, &buf, offsets, ret.ptr);
 }
 
-fn testLayoutStore() std.mem.Allocator.Error!Store {
-    return Store.init(std.testing.allocator, if (@sizeOf(usize) == 8) .u64 else .u32);
-}
-
 const TestC = struct {
     // Struct fields are declared largest alignment first, the order Roc's
     // layouts store them in.
     const Words4 = extern struct { a: i32, b: i32, c: i32, d: i32 };
     const Floats3 = extern struct { a: f32, b: f32, c: f32 };
+    const Doubles3 = extern struct { a: f64, b: f64, c: f64 };
     const Words5 = extern struct { a: i32, b: i32, c: i32, d: i32, e: i32 };
     const WideAndWord = extern struct { a: i64, b: i32 };
 
@@ -317,7 +316,7 @@ const TestC = struct {
     fn splitStruct(a: i32, s: Words4) callconv(.c) i32 {
         return a * 10_000 + s.a * 1000 + s.b * 100 + s.c * 10 + s.d;
     }
-    // AAPCS32 C.4 and C.5: a in r0, s starts at r2 and its last 8 bytes go
+    // AAPCS32 C.3 and C.5: a in r0, s starts at r2 and its last 8 bytes go
     // on the stack.
     fn splitWideStruct(a: i32, s: WideAndWord) callconv(.c) i64 {
         return @as(i64, a) * 1_000_000 + s.a * 1000 + s.b;
@@ -334,11 +333,45 @@ const TestC = struct {
     fn narrowSigned(a: i8) callconv(.c) i32 {
         return a;
     }
+    // AAPCS32: a homogeneous aggregate of three doubles comes back in d0-d2.
+    fn doublesResult(x: f64) callconv(.c) Doubles3 {
+        return .{ .a = x, .b = x * 2, .c = x * 3 };
+    }
+    // AAPCS32: a in s0, v in q1 (s4-s7, after s1-s3 are skipped); the result
+    // comes back in q0.
+    fn floatAndVector(a: f32, v: @Vector(4, u32)) callconv(.c) @Vector(4, u32) {
+        return v * @as(@Vector(4, u32), @splat(@intFromFloat(a)));
+    }
+    // AAPCS32: a0-a15 fill s0-s15 and a16 goes on the stack (C.2).
+    fn floats17(
+        a0: f32,
+        a1: f32,
+        a2: f32,
+        a3: f32,
+        a4: f32,
+        a5: f32,
+        a6: f32,
+        a7: f32,
+        a8: f32,
+        a9: f32,
+        a10: f32,
+        a11: f32,
+        a12: f32,
+        a13: f32,
+        a14: f32,
+        a15: f32,
+        a16: f32,
+    ) callconv(.c) f32 {
+        const args = [_]f32{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16 };
+        var sum: f32 = 0;
+        for (args, 1..) |arg, weight| sum += arg * @as(f32, @floatFromInt(weight));
+        return sum;
+    }
 };
 
 test "host trampoline places integers, an even register pair and a stack word" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     var ret: i64 = 0;
     try callForTest(&store, @ptrCast(&TestC.intsAndWide), &.{ .i32, .i64, .i32 }, .i64, &.{
@@ -349,7 +382,7 @@ test "host trampoline places integers, an even register pair and a stack word" {
 
 test "host trampoline back-fills a single-precision register" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     var ret: f64 = 0;
     try callForTest(&store, @ptrCast(&TestC.floatsBackFill), &.{ .f32, .f64, .f32 }, .f64, &.{
@@ -360,7 +393,7 @@ test "host trampoline back-fills a single-precision register" {
 
 test "host trampoline splits a struct between the last core registers and the stack" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     const words4 = try store.putStructFields(&.{
         .{ .index = 0, .layout = .i32 }, .{ .index = 1, .layout = .i32 }, .{ .index = 2, .layout = .i32 }, .{ .index = 3, .layout = .i32 },
@@ -375,7 +408,7 @@ test "host trampoline splits a struct between the last core registers and the st
 
 test "host trampoline starts an 8-byte-aligned struct at an even register before splitting it" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     const wide_and_word = try store.putStructFields(&.{ .{ .index = 0, .layout = .i64 }, .{ .index = 1, .layout = .i32 } });
     const s: TestC.WideAndWord = .{ .a = -9, .b = 8 };
@@ -388,7 +421,7 @@ test "host trampoline starts an 8-byte-aligned struct at an even register before
 
 test "host trampoline gathers a homogeneous float aggregate result" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     const floats3 = try store.putStructFields(&.{
         .{ .index = 0, .layout = .f32 }, .{ .index = 1, .layout = .f32 }, .{ .index = 2, .layout = .f32 },
@@ -400,7 +433,7 @@ test "host trampoline gathers a homogeneous float aggregate result" {
 
 test "host trampoline passes a pointer for a result returned in memory" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     const words5 = try store.putStructFields(&.{
         .{ .index = 0, .layout = .i32 }, .{ .index = 1, .layout = .i32 }, .{ .index = 2, .layout = .i32 }, .{ .index = 3, .layout = .i32 }, .{ .index = 4, .layout = .i32 },
@@ -412,9 +445,50 @@ test "host trampoline passes a pointer for a result returned in memory" {
 
 test "host trampoline sign-extends a narrow signed argument" {
     if (!available) return error.SkipZigTest;
-    var store = try testLayoutStore();
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
     defer store.deinit();
     var ret: i32 = 0;
     try callForTest(&store, @ptrCast(&TestC.narrowSigned), &.{.i8}, .i32, &.{std.mem.asBytes(&@as(i8, -5))}, std.mem.asBytes(&ret));
     try std.testing.expectEqual(@as(i32, -5), ret);
+}
+
+test "host trampoline gathers a homogeneous double aggregate result" {
+    if (!available) return error.SkipZigTest;
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
+    defer store.deinit();
+    const doubles3 = try store.putStructFields(&.{
+        .{ .index = 0, .layout = .f64 }, .{ .index = 1, .layout = .f64 }, .{ .index = 2, .layout = .f64 },
+    });
+    var ret: TestC.Doubles3 = undefined;
+    try callForTest(&store, @ptrCast(&TestC.doublesResult), &.{.f64}, doubles3, &.{std.mem.asBytes(&@as(f64, 1.5))}, std.mem.asBytes(&ret));
+    try std.testing.expectEqual(TestC.Doubles3{ .a = 1.5, .b = 3, .c = 4.5 }, ret);
+}
+
+test "host trampoline passes and gathers a vector after a float" {
+    if (!available) return error.SkipZigTest;
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
+    defer store.deinit();
+    const v: @Vector(4, u32) = .{ 1, 2, 3, 4 };
+    var ret: @Vector(4, u32) = @splat(0);
+    try callForTest(&store, @ptrCast(&TestC.floatAndVector), &.{ .f32, .u32x4 }, .u32x4, &.{
+        std.mem.asBytes(&@as(f32, 3)), std.mem.asBytes(&v),
+    }, std.mem.asBytes(&ret));
+    try std.testing.expectEqual(@Vector(4, u32){ 3, 6, 9, 12 }, ret);
+}
+
+test "host trampoline puts a float on the stack once the float registers are full" {
+    if (!available) return error.SkipZigTest;
+    var store = try Store.init(std.testing.allocator, base.target.TargetUsize.native);
+    defer store.deinit();
+    const layouts: [17]Idx = @splat(.f32);
+    var values: [17]f32 = undefined;
+    var args: [17][]const u8 = undefined;
+    for (&values, &args, 1..) |*value, *arg, n| {
+        value.* = @floatFromInt(n);
+        arg.* = std.mem.asBytes(value);
+    }
+    var ret: f32 = 0;
+    try callForTest(&store, @ptrCast(&TestC.floats17), &layouts, .f32, &args, std.mem.asBytes(&ret));
+    // The sum of n * n for n = 1..17.
+    try std.testing.expectEqual(@as(f32, 1785), ret);
 }

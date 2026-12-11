@@ -235,8 +235,9 @@ fn a32(comptime words: []const u32) []const u8 {
 
 const EntryFn = *const fn () callconv(.c) i32;
 
-/// `entry` calls `host_answer` and adds one.
-fn callAndAddOneSpec() ElfSpec {
+/// `entry` calls `host_answer` and adds one. Skips the test on a host with
+/// no form of it.
+fn callAndAddOneSpec() error{SkipZigTest}!ElfSpec {
     return switch (builtin.cpu.arch) {
         .x86_64 => .{
             // call rel32; add eax, 1; ret
@@ -256,15 +257,14 @@ fn callAndAddOneSpec() ElfSpec {
             .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "host_answer", .section = 0, .value = 0 } },
             .text_relocs = &.{.{ .offset = 4, .symbol = 2, .kind = 28, .addend = 0 }}, // R_ARM_CALL
         },
-        else => unreachable,
+        else => error.SkipZigTest,
     };
 }
 
 test "a call to a resolved host function" {
     if (builtin.os.tag == .freestanding) return error.SkipZigTest;
-    if (comptime !elfTestArch()) return error.SkipZigTest;
     const allocator = testing.allocator;
-    const object = try callAndAddOneSpec().build(allocator);
+    const object = try (try callAndAddOneSpec()).build(allocator);
     defer allocator.free(object);
     var host = HostSymbols{};
     var image = try loader.Image.load(allocator, object, host.resolver());
@@ -296,7 +296,7 @@ test "a far call goes through a stub" {
     }
     try far.protectCode(std.heap.page_size_min);
 
-    var spec = callAndAddOneSpec();
+    var spec = try callAndAddOneSpec();
     spec.symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "far_answer", .section = 0, .value = 0 } };
     const object = try spec.build(allocator);
     defer allocator.free(object);
@@ -389,22 +389,13 @@ test "data holds an absolute pointer to code and code reads data" {
 
 test "an undefined symbol nothing resolves is an error naming it" {
     if (builtin.os.tag == .freestanding) return error.SkipZigTest;
-    if (comptime !elfTestArch()) return error.SkipZigTest;
     const allocator = testing.allocator;
-    var spec = callAndAddOneSpec();
+    var spec = try callAndAddOneSpec();
     spec.symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "nobody_defines_this", .section = 0, .value = 0 } };
     const object = try spec.build(allocator);
     defer allocator.free(object);
     var host = HostSymbols{};
     try testing.expectError(error.UndefinedSymbol, loader.Image.load(allocator, object, host.resolver()));
-}
-
-/// Whether `callAndAddOneSpec` has a form for this host.
-fn elfTestArch() bool {
-    return switch (builtin.cpu.arch) {
-        .x86_64, .aarch64, .arm => true,
-        else => false,
-    };
 }
 
 test "a 32-bit Arm call to a Thumb function goes through a stub" {
@@ -418,7 +409,7 @@ test "a 32-bit Arm call to a Thumb function goes through a stub" {
     std.mem.writeInt(u16, thumb.base[2..4], 0x4770, .little); // bx lr
     try thumb.protectCode(std.heap.page_size_min);
 
-    var spec = callAndAddOneSpec();
+    var spec = try callAndAddOneSpec();
     spec.symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "far_answer", .section = 0, .value = 0 } };
     const object = try spec.build(allocator);
     defer allocator.free(object);
@@ -447,6 +438,41 @@ test "a 32-bit Arm tail branch to a host function" {
     try testing.expectEqual(@as(i32, 41), entry());
 }
 
+/// Loads a 32-bit Arm object whose `.data` words are patched by `R_ARM_ABS32`
+/// and nothing else, so any host can load it, and returns whether the word
+/// at `offset` holds the low 32 bits of `symbol`'s address plus `addend`.
+fn armAbs32Holds(data: []const u8, symbols: []const ElfSpec.Symbol, data_relocs: []const ElfSpec.Rela, offset: usize, symbol: []const u8, addend: u32) !bool {
+    const allocator = testing.allocator;
+    const spec: ElfSpec = .{
+        .text = a32(&.{0xe12fff1e}), // bx lr
+        .data = data,
+        .symbols = symbols,
+        .data_relocs = data_relocs,
+    };
+    const object = try spec.build32(allocator);
+    defer allocator.free(object);
+    var host = HostSymbols{};
+    var image = try loader.Image.load(allocator, object, host.resolver());
+    defer image.deinit();
+    const data_base = image.lookupAddress("base") orelse return error.TestUnexpectedResult;
+    const target = image.lookupAddress(symbol) orelse return error.TestUnexpectedResult;
+    const word = std.mem.readInt(u32, @as(*const [4]u8, @ptrFromInt(data_base + offset)), .little);
+    return word == @as(u32, @truncate(target)) +% addend;
+}
+
+test "a 32-bit Arm ABS32 keeps the addend held in its field" {
+    if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    // The word at 0 holds the addend 8, so it ends up pointing at `value`.
+    try testing.expect(try armAbs32Holds(
+        &.{ 8, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 0, 0 },
+        &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "base", .section = 2, .value = 0 }, .{ .name = "value", .section = 2, .value = 8 } },
+        &.{.{ .offset = 0, .symbol = 2, .kind = 2, .addend = 0 }}, // R_ARM_ABS32
+        0,
+        "value",
+        0,
+    ));
+}
+
 test "a 32-bit Arm REL32 holds the distance from its field, as in .eh_frame" {
     if (builtin.os.tag == .freestanding) return error.SkipZigTest;
     const allocator = testing.allocator;
@@ -464,6 +490,73 @@ test "a 32-bit Arm REL32 holds the distance from its field, as in .eh_frame" {
     defer image.deinit();
     const data_base = image.lookupAddress("base") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, @as(*const [4]u8, @ptrFromInt(data_base + 4)), .little));
+}
+
+test "a 32-bit Arm ABS32 to a data symbol at an odd address keeps bit 0" {
+    if (builtin.os.tag == .freestanding) return error.SkipZigTest;
+    // `odd` is byte data at offset 5, so its address is odd, but it is not
+    // a Thumb function: T is 0 and the address is used whole.
+    try testing.expect(try armAbs32Holds(
+        &.{ 0, 0, 0, 0, 0, 0x2a, 0, 0, 1, 0, 0, 0 },
+        &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "base", .section = 2, .value = 0 }, .{ .name = "odd", .section = 2, .value = 5 } },
+        &.{.{ .offset = 8, .symbol = 3, .kind = 2, .addend = 0 }}, // R_ARM_ABS32
+        8,
+        "odd",
+        1,
+    ));
+}
+
+test "32-bit Arm objects with the wrong class, machine or relocation sections are rejected on every host" {
+    const allocator = testing.allocator;
+    const spec: ElfSpec = .{
+        // bl host_answer (addend -8)
+        .text = a32(&.{0xebfffffe}),
+        .symbols = &.{ .{ .name = "entry", .section = 1, .value = 0 }, .{ .name = "host_answer", .section = 0, .value = 0 } },
+        .text_relocs = &.{.{ .offset = 0, .symbol = 2, .kind = 28, .addend = 0 }}, // R_ARM_CALL
+    };
+    const good = try spec.build32(allocator);
+    defer allocator.free(good);
+    const shoff = std.mem.readInt(u32, good[32..36], .little);
+    // Section 6 is `.rel.text`; its header's type is at +4 and its file
+    // offset at +16.
+    const rel_text_header = shoff + 6 * 40;
+    const rel_text = std.mem.readInt(u32, good[rel_text_header + 16 ..][0..4], .little);
+
+    const Edit = enum { none, class64, machine_x86_64, machine_aarch64, rela_section, short_class64_header, reloc_past_section };
+    const cases = [_]struct { edit: Edit, expected: ?loader.LoadError }{
+        .{ .edit = .none, .expected = null },
+        .{ .edit = .class64, .expected = error.UnsupportedObject },
+        .{ .edit = .machine_x86_64, .expected = error.UnsupportedObject },
+        .{ .edit = .machine_aarch64, .expected = error.UnsupportedObject },
+        .{ .edit = .rela_section, .expected = error.UnsupportedObject },
+        .{ .edit = .short_class64_header, .expected = error.MalformedObject },
+        .{ .edit = .reloc_past_section, .expected = error.MalformedObject },
+    };
+    for (cases) |case| {
+        const object = try allocator.dupe(u8, good);
+        defer allocator.free(object);
+        var bytes: []u8 = object;
+        switch (case.edit) {
+            .none => {},
+            .class64 => bytes[4] = 2,
+            .machine_x86_64 => std.mem.writeInt(u16, bytes[18..20], 62, .little),
+            .machine_aarch64 => std.mem.writeInt(u16, bytes[18..20], 183, .little),
+            .rela_section => std.mem.writeInt(u32, bytes[rel_text_header + 4 ..][0..4], 4, .little), // SHT_RELA
+            .short_class64_header => {
+                bytes[4] = 2;
+                bytes = bytes[0..60];
+            },
+            // `.text` is one word, so a field at offset 4 lies past its end.
+            .reloc_past_section => std.mem.writeInt(u32, bytes[rel_text..][0..4], 4, .little),
+        }
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        if (case.expected) |expected| {
+            try testing.expectError(expected, loader.parse(arena.allocator(), bytes));
+        } else {
+            _ = try loader.parse(arena.allocator(), bytes);
+        }
+    }
 }
 
 /// A minimal x64 COFF object: one `.text` section whose function calls

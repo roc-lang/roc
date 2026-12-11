@@ -12,7 +12,8 @@
 //! https://codeberg.org/ziglang/zig (`src/link/Elf/Atom.zig`,
 //! `src/link/MachO/Atom.zig`, `src/link/MachO/Object.zig`,
 //! `src/link/Coff.zig`, and `src/link/aarch64.zig`), licensed under the MIT
-//! license. Thanks, Zig team!
+//! license. Thanks, Zig team! The 32-bit Arm arithmetic instead follows
+//! AAELF32 (see `elf.zig`).
 //!
 //! The loader handles what an object compiled from a self-contained module
 //! contains: code, read-only data, writable data, zero-filled data, unwind
@@ -103,6 +104,9 @@ pub const Symbol = struct {
     value: u64 = 0,
     weak: bool = false,
     global: bool = false,
+    /// ELF: the symbol's type is `STT_FUNC`. 32-bit Arm reads a Thumb
+    /// function from it.
+    function: bool = false,
     /// Assigned by resolution.
     address: usize = 0,
 };

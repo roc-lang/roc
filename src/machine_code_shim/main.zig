@@ -1328,6 +1328,22 @@ test "loaded dev program borrows direct shared image metadata" {
     try std.testing.expectEqual(@as(u64, 0), program.entrypoints[0].code_offset);
 }
 
+test "a jump stub jumps to its target" {
+    const stub_size = jumpStubSize() catch return error.SkipZigTest;
+    const Target = struct {
+        fn answer() callconv(.c) u32 {
+            return 42;
+        }
+    };
+    var executable = try backend.ExecutableMemory.initWritable(stub_size, stub_size, 0);
+    defer executable.deinit();
+    try writeJumpStub(executable.memory[0..stub_size], @intFromPtr(&Target.answer));
+    try executable.finishWrite();
+
+    const stub: *const fn () callconv(.c) u32 = @ptrCast(@alignCast(executable.codePtr()));
+    try std.testing.expectEqual(@as(u32, 42), stub());
+}
+
 test "data relocations patch data pointers" {
     var data = @as([(@sizeOf(usize) + 4)]u8, @splat(0));
     const source_name = "roc__source";

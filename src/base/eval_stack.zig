@@ -205,9 +205,10 @@ const Posix = struct {
                 \\ret
             );
         } else if (comptime builtin.cpu.arch == .arm) {
-            // R5 is saved only to keep SP 8-byte aligned (AAPCS32 5.2.1.2).
-            // R11 points at the saved R11 and LR, the frame record LLVM
-            // builds, so a backtrace continues across the switch.
+            // R5 is saved only to keep the push an even number of words, as
+            // LLVM's prologues do; nothing here uses it. R11 points at the
+            // saved R11 and LR, the frame record LLVM builds, so a backtrace
+            // continues across the switch.
             asm volatile (
                 \\push {r4, r5, r11, lr}
                 \\add r11, sp, #8

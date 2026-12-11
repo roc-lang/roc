@@ -143,8 +143,8 @@ const Arm = struct {
     pub const JmpBuf = [26]u32;
 
     fn setjmpImpl() callconv(.naked) void {
-        // SP cannot appear in an STM register list, so it goes through R12,
-        // which a call may change anyway.
+        // SP in an STM/LDM register list is deprecated in ARM state, so it
+        // goes through R12, which a call may change anyway.
         asm volatile (
             \\mov r12, sp
             \\stmia r0!, {r4-r11, r12, lr}
@@ -157,7 +157,6 @@ const Arm = struct {
     fn longjmpImpl() callconv(.naked) void {
         asm volatile (
             \\movs r2, r1
-            \\it eq
             \\moveq r2, #1
             \\ldmia r0!, {r4-r11, r12, lr}
             \\vldmia r0, {d8-d15}
@@ -187,13 +186,13 @@ const Arm = struct {
     fn checkRestoreImpl() callconv(.naked) void {
         // r0 = env, r1 = setjmp_fn, r2 = longjmp_fn. Ten pushed words and
         // eight pushed D registers keep sp 8-byte aligned, as does the
-        // 16-byte area holding env and longjmp_fn.
+        // 8-byte area holding env and longjmp_fn.
         asm volatile (
             \\push {r4-r12, lr}
             \\vpush {d8-d15}
-            \\sub sp, sp, #16
+            \\sub sp, sp, #8
             \\str r0, [sp]
-            \\str r2, [sp, #8]
+            \\str r2, [sp, #4]
             \\.irp n, 4, 5, 6, 7, 8, 9, 10, 11
             \\movw r\n, #\n
             \\movt r\n, #0xc0de
@@ -218,7 +217,7 @@ const Arm = struct {
             \\.endr
             \\ldr r0, [sp]
             \\mov r1, #1
-            \\ldr r12, [sp, #8]
+            \\ldr r12, [sp, #4]
             \\blx r12
             \\1:
             \\mov r1, #0
@@ -242,7 +241,7 @@ const Arm = struct {
             \\orrne r1, r1, #(1 << (\n + 16))
             \\.endr
             \\mov r0, r1
-            \\add sp, sp, #16
+            \\add sp, sp, #8
             \\vpop {d8-d15}
             \\pop {r4-r12, pc}
         );
@@ -283,8 +282,10 @@ test "longjmp with value 0 returns 1" {
     }
 }
 
-/// Fills a frame with floats at each level of a recursion, then jumps back
-/// to `env` from the deepest one.
+/// Fills a frame at each level of a recursion, then jumps back to `env` from
+/// the deepest one. The floats live in memory, so they only fill frames; the
+/// arm-only test "longjmp restores the callee-saved registers setjmp saved"
+/// checks that d8-d15 come back.
 noinline fn clobberAndJump(env: *JmpBuf, depth: u32) void {
     var floats: [8]f64 = undefined;
     for (&floats, 0..) |*f, i| f.* = @floatFromInt(depth * 100 + i);
@@ -298,9 +299,7 @@ test "longjmp out of nested calls returns to setjmp with its frame intact" {
     var buf: JmpBuf = undefined;
     // Read back after the jump, so the stack pointer must be restored.
     var kept_int: u32 = 0x1234_5678;
-    var kept_float: f64 = 2.5;
     std.mem.doNotOptimizeAway(&kept_int);
-    std.mem.doNotOptimizeAway(&kept_float);
     const result = setjmp(&buf);
     if (result == 0) {
         clobberAndJump(&buf, 5);
@@ -308,7 +307,6 @@ test "longjmp out of nested calls returns to setjmp with its frame intact" {
     }
     try std.testing.expectEqual(@as(c_int, 7), result);
     try std.testing.expectEqual(@as(u32, 0x1234_5678), kept_int);
-    try std.testing.expectEqual(@as(f64, 2.5), kept_float);
 }
 
 test "longjmp restores the callee-saved registers setjmp saved" {

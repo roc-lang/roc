@@ -18,9 +18,12 @@
 //! `resolve`. A compiler-rt arithmetic helper binds to the matching
 //! decomposed-64-bit implementation already maintained for the builtins in
 //! `compiler_rt_128`, keeping the loaded image independent of the host's own
-//! compiler-rt. A C routine binds to the definition this binary carries; the
-//! set of those is `shim_symbols.c_memory_set` and `shim_symbols.c_math_set`,
-//! the same names a platform's C runtime owes compiled Roc code.
+//! compiler-rt. The exception is `arm_eabi_routines`: the `__aeabi_*` helpers
+//! the dev backend's arm32 code calls bind, on an arm32 host, to the host's
+//! own compiler-rt. A C routine binds to the definition this binary carries;
+//! the set of those is `shim_symbols.c_memory_set` and
+//! `shim_symbols.c_math_set`, the same names a platform's C runtime owes
+//! compiled Roc code.
 
 const std = @import("std");
 const builtin = @import("builtin");

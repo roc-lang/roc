@@ -1169,4 +1169,27 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "\"Div (correct)\"" },
     },
     .{ .name = "issue #9349: top-level expect with type-erroneous condition does not panic in dev codegen", .source_kind = .module, .source = top_level_expect_type_error, .expected = .{ .problem = {} } },
+    .{
+        // `copy` is data alone, so it copies `stored` from its stored image,
+        // whose words are 8 bytes even when the compiler's are 4. `Tree`
+        // holds its children in boxes, so the copy reads boxes too; a `Box`
+        // field would make `stored` a call, which is evaluated, not copied.
+        .name = "a constant copies another stored constant's recursive tag union, heap string and list of records",
+        .source_kind = .module,
+        .source =
+        \\Tree := [Leaf(U64), Node(Tree, Tree)]
+        \\
+        \\stored : { tree : Tree, label : Str, items : List({ x : U64, y : Str }) }
+        \\stored = {
+        \\    tree: Tree.Node(Tree.Leaf(1), Tree.Node(Tree.Leaf(2), Tree.Leaf(5_000_000_000))),
+        \\    label: "a string too long to be small, so it lives on the heap",
+        \\    items: [{ x: 1, y: "first item with a heap string" }, { x: 5_000_000_002, y: "b" }],
+        \\}
+        \\
+        \\copy = { inner: stored, extra: 7.U64 }
+        \\
+        \\main = (copy.inner.tree, copy.inner.label, copy.inner.items, copy.extra)
+        ,
+        .expected = .{ .inspect_str = "(Node(Leaf(1), Node(Leaf(2), Leaf(5000000000))), \"a string too long to be small, so it lives on the heap\", [{ x: 1, y: \"first item with a heap string\" }, { x: 5000000002, y: \"b\" }], 7)" },
+    },
 };

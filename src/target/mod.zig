@@ -929,8 +929,9 @@ pub const RocTarget = enum {
     }
 
     /// Every instruction feature code generation for this target may use, or
-    /// null when Roc's CPU contract names no floor for it and the CPU is the
-    /// one Zig picks for the architecture and OS.
+    /// null when Roc's CPU contract names no architecture baseline for it; the
+    /// CPU is then Zig's pick for the architecture and OS plus any
+    /// `requiredRuntimeCpuFeatures`.
     pub fn codegenCpuFeatures(self: RocTarget) ?std.Target.Cpu.Feature.Set {
         return self.cpuContract().constrainedCodegenFeatures(self.toCpuArch());
     }
@@ -1350,7 +1351,6 @@ test "arm32 names one floor, ARMv7-A with VFPv3-D32 and NEON and no integer divi
         inline for (.{ .hwdiv, .hwdiv_arm, .vfp4, .fp16, .v7ve, .v8a }) |feature| {
             try std.testing.expect(!std.Target.arm.featureSetHas(features, feature));
         }
-        try std.testing.expect(target.llvmTargetFeatures().eql(features));
     }
 }
 

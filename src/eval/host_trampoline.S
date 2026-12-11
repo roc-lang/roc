@@ -12,10 +12,10 @@
  * The symbol is the C name of the Zig `extern`: underscore-prefixed on Mach-O and bare
  * elsewhere, so an archive defines exactly the one name its object format's C code reaches.
  *
- * Unwinders walk through the trampoline by its unwind entry: DWARF call frame information
- * (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows. After its
- * prologue the frame register holds the canonical frame address's base, so the stack
- * pointer may move freely below it. */
+ * Unwinders walk through the 64-bit trampolines by their unwind entry: DWARF call frame
+ * information (`.cfi_*`) on ELF and Mach-O, and Windows unwind codes (`.seh_*`) on Windows.
+ * After its prologue the frame register holds the canonical frame address's base, so the
+ * stack pointer may move freely below it. The 32-bit Arm trampoline has no unwind entry. */
 
 #if defined(__APPLE__)
 #define TRAMPOLINE _rocCallTrampoline
@@ -233,7 +233,8 @@ TRAMPOLINE:
 	.type rocCallTrampoline, %function
 	.p2align 2
 rocCallTrampoline:
-	/* r5 is saved only to keep sp 8-byte aligned; r11 points at the saved r11 and lr. */
+	/* r4 and r5 are callee-saved scratch (r5 holds the stack size); r11 points at the saved
+	 * r11 and lr. */
 	push {r4, r5, r11, lr}
 	add r11, sp, #8
 	mov r4, r0

@@ -623,8 +623,8 @@ fn BuilderOf(comptime GraphT: type) type {
                     continue;
                 }
                 // An item's size where it was read and where it is written:
-                // they differ between a 32-bit evaluation or a stored image
-                // and the other width.
+                // they differ only when a 32-bit evaluation is written to an
+                // image.
                 const source_size = self.graph.program.layouts.sizeAt(self.graph.program.layouts.getLayout(job.layout_idx), self.source_width);
                 const dest_size = self.graph.size(job.layout_idx);
                 for (0..job.count) |index| {
@@ -753,7 +753,7 @@ fn BuilderOf(comptime GraphT: type) type {
             // destination's descriptor.
             const source_descriptor = job.source.readBytes(RocStr.word_count * source_word);
             const flag_byte = source_descriptor[RocStr.targetFlagByteOffset(source_word)];
-            const source: struct { slice: []const u8, capacity: u64 } = if (flag_byte & RocStr.small_str_flag != 0) small: {
+            const decoded: struct { slice: []const u8, capacity: u64 } = if (flag_byte & RocStr.small_str_flag != 0) small: {
                 const inline_bytes = source_descriptor[0..RocStr.smallStrLenFromFlagByte(flag_byte)];
                 break :small .{ .slice = inline_bytes, .capacity = inline_bytes.len };
             } else big: {
@@ -765,28 +765,26 @@ fn BuilderOf(comptime GraphT: type) type {
                     .capacity = if (capacity_word & builtins.list.SEAMLESS_SLICE_TAG != 0) length else RocStr.decodeCapacityForWidth(capacity_word),
                 };
             };
-            const slice = source.slice;
-            const capacity = source.capacity;
-            const descriptor_size = builtins.str.RocStr.word_count * self.graph.word();
-            if (capacity < descriptor_size) {
+            const descriptor_size = RocStr.word_count * self.graph.word();
+            if (decoded.capacity < descriptor_size) {
                 const descriptor = self.graph.bytes(job.dest, descriptor_size);
-                @memcpy(descriptor[0..slice.len], slice);
-                descriptor[descriptor_size - 1] = builtins.str.RocStr.smallStrFlagByte(slice.len);
-                if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(if (flag_byte & RocStr.small_str_flag != 0) @intFromPtr(job.source.ptr) else @intFromPtr(slice.ptr), job.dest, slice.len);
+                @memcpy(descriptor[0..decoded.slice.len], decoded.slice);
+                descriptor[descriptor_size - 1] = RocStr.smallStrFlagByte(decoded.slice.len);
+                if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(if (flag_byte & RocStr.small_str_flag != 0) @intFromPtr(job.source.ptr) else @intFromPtr(decoded.slice.ptr), job.dest, decoded.slice.len);
                 return;
             }
             const result = try self.graph.reserveAllocation(.{
-                .address = @intFromPtr(slice.ptr),
+                .address = @intFromPtr(decoded.slice.ptr),
                 .plan = job.plan,
                 .layout_idx = job.layout_idx,
-                .extent = .of(.string, slice.len),
-            }, slice.len, 1, false, null);
-            if (result.fresh) @memcpy(self.graph.bytes(result.dest, slice.len), slice);
-            if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(slice.ptr), result.dest, slice.len);
+                .extent = .of(.string, decoded.slice.len),
+            }, decoded.slice.len, 1, false, null);
+            if (result.fresh) @memcpy(self.graph.bytes(result.dest, decoded.slice.len), decoded.slice);
+            if (@hasDecl(GraphT, "is_image")) try self.graph.copyFile(@intFromPtr(decoded.slice.ptr), result.dest, decoded.slice.len);
             try self.graph.relocate(job.dest, result.dest);
             // `RocStr`'s words: bytes, capacity, length.
-            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), builtins.str.RocStr.encodeCapacityForWidth(capacity));
-            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), slice.len);
+            try self.graph.writeWord(job.dest.offsetBy(self.graph.word()), RocStr.encodeCapacityForWidth(decoded.capacity));
+            try self.graph.writeWord(job.dest.offsetBy(2 * self.graph.word()), decoded.slice.len);
         }
 
         fn list(self: *Self, job: Job, element: Program.ConstPlanId) Allocator.Error!void {
