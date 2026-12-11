@@ -498,13 +498,17 @@ pub const InterfaceConstraints = struct {
         /// A capture's hole positions by class, when it has enough holes to
         /// index; emptied after each capture with its pages kept.
         hole_positions: collections.DenseMapUnmanaged(NodeId, u32) = .empty,
-        /// A request capture's finished mergeable nodes by the hash of their
-        /// shape and references, each chain newest first through
-        /// `merge_entries`, and the references being compared; emptied
-        /// after each capture with their capacity kept.
-        merge_chains: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        /// A request capture's finished mergeable nodes, chained newest
+        /// first through `merge_entries` from a head per first referenced
+        /// node (`merge_heads`, by that node's id) or from
+        /// `merge_unanchored_head` when they reference no node, and the
+        /// references of its open nodes' contents as `mergeReference`
+        /// encodes them; emptied after each capture with their capacity
+        /// kept.
+        merge_heads: std.ArrayList(u32) = .empty,
+        merge_unanchored_head: u32 = Capture.no_merge_entry,
         merge_entries: std.ArrayList(Capture.MergeEntry) = .empty,
-        merge_refs: std.ArrayList(Capture.CaptureItem) = .empty,
+        merge_refs: std.ArrayList(u32) = .empty,
 
         pub fn init(allocator: Allocator) CaptureScratch {
             return .{
@@ -533,7 +537,7 @@ pub const InterfaceConstraints = struct {
             self.retained_sealed.deinit();
             self.retained_sealed_types.deinit();
             self.hole_positions.deinit(allocator);
-            self.merge_chains.deinit(allocator);
+            self.merge_heads.deinit(allocator);
             self.merge_entries.deinit(allocator);
             self.merge_refs.deinit(allocator);
             self.nodes.deinit(allocator);
@@ -639,8 +643,10 @@ pub const InterfaceConstraints = struct {
             builder.share_seen.clearRetainingCapacity();
             builder.related_ids.clearRetainingCapacity();
             builder.settled_leaf_ids.clearRetainingCapacity();
-            scratch.merge_chains.clearRetainingCapacity();
+            scratch.merge_heads.clearRetainingCapacity();
+            scratch.merge_unanchored_head = Capture.no_merge_entry;
             scratch.merge_entries.clearRetainingCapacity();
+            scratch.merge_refs.clearRetainingCapacity();
             builder.nodes.clearRetainingCapacity();
             builder.open_nodes.clearRetainingCapacity();
             builder.kinds.clearRetainingCapacity();
@@ -676,27 +682,6 @@ pub const InterfaceConstraints = struct {
             .list, .box, .tuple, .record, .tag_union, .empty_record, .empty_tag_union, .zst => true,
             .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => false,
         };
-    }
-
-    /// A hash of a mergeable node's variant and labels, which equal nodes
-    /// share.
-    fn shallowShape(content: InstNode) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(&.{@backingInt(std.meta.activeTag(content))});
-        switch (content) {
-            .record => |record| for (record.fields) |field| {
-                std.hash.autoHash(&hasher, field.name);
-                std.hash.autoHash(&hasher, std.meta.activeTag(field.kind));
-            },
-            .tag_union => |row| for (row.tags) |tag| {
-                std.hash.autoHash(&hasher, tag.name);
-                std.hash.autoHash(&hasher, tag.payloads.len);
-            },
-            .tuple => |items| std.hash.autoHash(&hasher, items.len),
-            .list, .box, .empty_record, .empty_tag_union, .zst => {},
-            .redirect, .leaf, .unresolved, .primitive, .func, .named, .erased, .hole => unreachable, // mergeableStructure admits none of these
-        }
-        return hasher.final();
     }
 
     /// Whether two mergeable nodes agree on everything but their
@@ -1082,7 +1067,15 @@ pub const InterfaceConstraints = struct {
                     if (top.captured == null) {
                         // The content's references are captured; map it, then
                         // capture its request source interface.
-                        var lookup = CaptureLookup{ .capture = self, .allocator = self.allocator };
+                        top.merge_refs_start = @intCast(self.scratch.merge_refs.items.len);
+                        var lookup = CaptureLookup{
+                            .capture = self,
+                            .allocator = self.allocator,
+                            .merge_refs = switch (self.finished_witnesses) {
+                                .omit => &self.scratch.merge_refs,
+                                .record => null,
+                            },
+                        };
                         top.captured = .{ .content = try mapValue(&lookup, InstNode, (try self.graph.content(top.root))) };
                         if (self.graph.requestSourceInterface(top.raw)) |source| {
                             try top.items.append(allocator, .{ .source = source });
@@ -1143,6 +1136,9 @@ pub const InterfaceConstraints = struct {
             next: usize = 0,
             /// The node's capture, once its content is mapped.
             captured: ?OpenNode = null,
+            /// Where its content's references start in a request capture's
+            /// `merge_refs`.
+            merge_refs_start: u32 = 0,
         };
 
         /// Give `raw`'s class an id, or find its existing one; the frame that
@@ -1247,34 +1243,14 @@ pub const InterfaceConstraints = struct {
             switch (self.finished_witnesses) {
                 // A request's identity is a replay key, so equal requests
                 // must capture identically.
-                .omit => try self.mergeEqualStructure(frame.root),
+                .omit => try self.mergeEqualStructure(frame),
                 .record => {},
             }
         }
 
-        /// Whether two lists of a node's references name the same nodes and
-        /// field kinds in order.
-        fn sameReferences(left: []const CaptureItem, right: []const CaptureItem) bool {
-            if (left.len != right.len) return false;
-            for (left, right) |left_item, right_item| switch (left_item) {
-                .node => |left_node| switch (right_item) {
-                    .node => |right_node| if (left_node != right_node) return false,
-                    .kind => return false,
-                    .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
-                },
-                .kind => |left_kind| switch (right_item) {
-                    .kind => |right_kind| if (left_kind != right_kind) return false,
-                    .node => return false,
-                    .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
-                },
-                .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
-            };
-            return true;
-        }
-
-        /// A finished mergeable node: its id and the entry finished before
-        /// it with the same hash.
-        const MergeEntry = struct { id: NodeId, next: u32 };
+        /// A finished mergeable node: its id, the entry finished before it
+        /// with the same hash, and where its references are in `merge_refs`.
+        const MergeEntry = struct { id: NodeId, next: u32, refs_start: u32, refs_len: u32 };
 
         const no_merge_entry = std.math.maxInt(u32);
 
@@ -1290,58 +1266,87 @@ pub const InterfaceConstraints = struct {
         /// capture created was itself given an earlier id, and dropping its
         /// placeholder keeps the ids in the order a capture of the joined
         /// graph assigns them.
-        fn mergeEqualStructure(self: *Capture, root: NodeId) Allocator.Error!void {
-            const id = self.node_ids.get(root).?;
-            const open_index = self.nodes.items[@backingInt(id)].open;
-            const content = self.open_nodes.items[open_index].content;
-            if (!mergeableStructure(self.open_nodes.items[open_index])) return;
-            const allocator = self.graph.allocator;
+        fn mergeEqualStructure(self: *Capture, frame: *const CaptureFrame) Allocator.Error!void {
             const refs = &self.scratch.merge_refs;
-            refs.clearRetainingCapacity();
-            try collectCaptureRefs(allocator, InstNode, content, refs);
-            const own_refs = refs.items.len;
-            var hasher = std.hash.Wyhash.init(shallowShape(content));
-            for (refs.items) |item| switch (item) {
-                .node => |child| std.hash.autoHash(&hasher, @backingInt(child)),
-                .kind => |kind| std.hash.autoHash(&hasher, @backingInt(kind) | (1 << 31)),
-                .finish_kind, .source => unreachable, // collectCaptureRefs lists only nodes and kinds
-            };
-            const entries = &self.scratch.merge_entries;
-            const chain = try self.scratch.merge_chains.getOrPut(allocator, hasher.final());
-            const newest = if (chain.found_existing) chain.value_ptr.* else no_merge_entry;
-            var entry = newest;
-            while (entry != no_merge_entry) : (entry = entries.items[entry].next) {
-                const earlier = entries.items[entry].id;
-                // A node its own capture finished is not earlier.
-                if (@backingInt(earlier) > @backingInt(id)) continue;
-                const other = self.open_nodes.items[self.nodes.items[@backingInt(earlier)].open].content;
-                if (!shallowEqual(content, other)) continue;
-                refs.items.len = own_refs;
-                try collectCaptureRefs(allocator, InstNode, other, refs);
-                if (!sameReferences(refs.items[0..own_refs], refs.items[own_refs..])) continue;
-                // Nothing after this node's placeholder survived its capture.
-                std.debug.assert(self.nodes.items.len == @backingInt(id) + 1);
-                std.debug.assert(self.open_nodes.items.len == open_index + 1);
-                self.nodes.items.len -= 1;
-                self.open_nodes.items.len -= 1;
-                try self.node_ids.put(root, earlier);
-                self.graph.countDiagnostic("request_capture_nodes_merged");
+            const refs_start = frame.merge_refs_start;
+            const open = self.open_nodes.items[frame.open_index];
+            if (!mergeableStructure(open)) {
+                // A node with a source interface captured that interface
+                // after its content, whose references are not the last.
+                if (open.source == .none) refs.items.len = refs_start;
                 return;
             }
-            chain.value_ptr.* = @intCast(entries.items.len);
-            try entries.append(allocator, .{ .id = id, .next = newest });
+            const own_refs = refs.items[refs_start..];
+            const id = self.node_ids.get(frame.root).?;
+            const allocator = self.graph.allocator;
+            // Equal nodes reference the same nodes, so they share the first.
+            // Only a node whose references were all assigned before its own
+            // id can equal an earlier one.
+            var anchor: ?u32 = null;
+            var references_later = false;
+            for (own_refs) |reference| {
+                if (reference & merge_kind_bit != 0) continue;
+                if (anchor == null) anchor = reference;
+                if (reference >= @backingInt(id)) references_later = true;
+            }
+            const heads = &self.scratch.merge_heads;
+            const head: *u32 = if (anchor) |anchor_node| head: {
+                if (heads.items.len <= anchor_node) try heads.appendNTimes(allocator, no_merge_entry, anchor_node + 1 - heads.items.len);
+                break :head &heads.items[anchor_node];
+            } else &self.scratch.merge_unanchored_head;
+            const entries = &self.scratch.merge_entries;
+            if (!references_later) {
+                var entry = head.*;
+                while (entry != no_merge_entry) : (entry = entries.items[entry].next) {
+                    const earlier = entries.items[entry];
+                    // A node its own capture finished is not earlier.
+                    if (@backingInt(earlier.id) > @backingInt(id)) continue;
+                    if (!std.mem.eql(u32, own_refs, refs.items[earlier.refs_start..][0..earlier.refs_len])) continue;
+                    if (!shallowEqual(open.content, self.open_nodes.items[self.nodes.items[@backingInt(earlier.id)].open].content)) continue;
+                    // Nothing after this node's placeholder survived its
+                    // capture, so nothing is anchored at its id.
+                    std.debug.assert(self.nodes.items.len == @backingInt(id) + 1);
+                    std.debug.assert(self.open_nodes.items.len == frame.open_index + 1);
+                    std.debug.assert(heads.items.len <= @backingInt(id) or heads.items[@backingInt(id)] == no_merge_entry);
+                    self.nodes.items.len -= 1;
+                    self.open_nodes.items.len -= 1;
+                    refs.items.len = refs_start;
+                    try self.node_ids.put(frame.root, earlier.id);
+                    self.graph.countDiagnostic("request_capture_nodes_merged");
+                    return;
+                }
+            }
+            try entries.append(allocator, .{ .id = id, .next = head.*, .refs_start = refs_start, .refs_len = @intCast(own_refs.len) });
+            head.* = @intCast(entries.items.len - 1);
+        }
+
+        const merge_kind_bit: u32 = 1 << 31;
+
+        /// A reference in `merge_refs`: a node id, or a field kind id with
+        /// the top bit set.
+        fn mergeReference(item: union(enum) { node: NodeId, kind: FieldKindId }) u32 {
+            return switch (item) {
+                .node => |id| @backingInt(id),
+                .kind => |id| @backingInt(id) | merge_kind_bit,
+            };
         }
 
         /// Maps a captured value's references to the ids already assigned.
         const CaptureLookup = struct {
             capture: *Capture,
             allocator: Allocator,
+            /// Receives each mapped reference, encoded by `mergeReference`.
+            merge_refs: ?*std.ArrayList(u32) = null,
 
             fn node(self: *CaptureLookup, raw: NodeId) Allocator.Error!NodeId {
-                return self.capture.node_ids.get(self.capture.graph.find(raw)).?;
+                const id = self.capture.node_ids.get(self.capture.graph.find(raw)).?;
+                if (self.merge_refs) |refs| try refs.append(self.capture.graph.allocator, mergeReference(.{ .node = id }));
+                return id;
             }
             fn kind(self: *CaptureLookup, raw: FieldKindId) Allocator.Error!FieldKindId {
-                return self.capture.kind_ids.get(self.capture.graph.findFieldKind(raw)).?;
+                const id = self.capture.kind_ids.get(self.capture.graph.findFieldKind(raw)).?;
+                if (self.merge_refs) |refs| try refs.append(self.capture.graph.allocator, mergeReference(.{ .kind = id }));
+                return id;
             }
             fn scalar(_: *CaptureLookup, comptime T: type, value: T) Allocator.Error!T {
                 return value;
