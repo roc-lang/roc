@@ -33,6 +33,7 @@ pub const lower = call.lower;
 pub const AssignedRegPiece = call.AssignedRegPiece;
 pub const StackValue = call.StackValue;
 pub const PointerLocation = call.PointerLocation;
+pub const Split = call.Split;
 pub const PhysicalArg = call.PhysicalArg;
 pub const PhysicalCall = call.PhysicalCall;
 pub const assignPhysicalArgs = call.assignPhysicalArgs;
@@ -64,6 +65,7 @@ pub fn needsRocOps(store: *const Store, arg_idxs: []const Idx, ret_idx: Idx) boo
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(aarch64);
+    std.testing.refAllDecls(arm32);
     std.testing.refAllDecls(x86_64);
     std.testing.refAllDecls(wasm);
     std.testing.refAllDecls(call);
