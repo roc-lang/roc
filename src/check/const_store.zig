@@ -2908,7 +2908,8 @@ test "ConstStore.append reports allocation failure while storing a value" {
         fn run(allocator: Allocator) Allocator.Error!void {
             var store = ConstStore.init(allocator);
             defer store.deinit();
-            const payload = try store.append(.{ .box = @fromBackingInt(@intCast(0)) });
+            const items = try store.append(.{ .list = .{ .items = .empty, .capacity = 0 } });
+            const payload = try store.append(.{ .box = items });
             _ = try store.append(.{ .tag = .{ .tag_name = "Ok", .payloads = &.{payload} } });
         }
     };
