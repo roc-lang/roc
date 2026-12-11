@@ -101,11 +101,13 @@ const TagSet = struct {
 };
 
 /// Producer facts for one whole LIR value. `constructions` names the finite LIR
-/// statements that can construct the value; projections follow those graph
-/// edges on demand. Keeping references instead of recursively copying child
-/// facts is essential for recursive values and shared constructor DAGs: their
-/// abstract state must be bounded by the finite LIR graph, not by the number of
-/// paths through an infinitely unfolding value tree.
+/// statements that can construct the value, sorted and without duplicates;
+/// projections follow those graph edges on demand. Keeping references instead
+/// of recursively copying child facts is essential for recursive values and
+/// shared constructor DAGs: their abstract state must be bounded by the finite
+/// LIR graph, not by the number of paths through an infinitely unfolding value
+/// tree. Only constructions a projection can read through are named: a tag
+/// without a payload has nothing to project.
 const ValueInfo = struct {
     tags: TagSet = .{},
     constructions: std.ArrayList(LIR.CFStmtId) = .empty,
@@ -128,19 +130,54 @@ const ValueInfo = struct {
         if (self.tags.all) return false;
         if (other.tags.all) return self.markAll(allocator);
         var changed = try self.tags.mergeFrom(allocator, &other.tags);
-        for (other.constructions.items) |construction| {
-            if (try self.addConstruction(allocator, construction)) changed = true;
-        }
+        if (try self.mergeConstructions(allocator, other.constructions.items)) changed = true;
         return changed;
     }
 
     fn addConstruction(self: *ValueInfo, allocator: Allocator, construction: LIR.CFStmtId) Allocator.Error!bool {
         if (self.tags.all) return false;
-        for (self.constructions.items) |existing| {
-            if (existing == construction) return false;
-        }
-        try self.constructions.append(allocator, construction);
+        const items = self.constructions.items;
+        const index = std.sort.lowerBound(LIR.CFStmtId, items, construction, compareStmts);
+        if (index < items.len and items[index] == construction) return false;
+        try self.constructions.insert(allocator, index, construction);
         return true;
+    }
+
+    /// Union `other` into this sorted set, merging from the back in place.
+    fn mergeConstructions(self: *ValueInfo, allocator: Allocator, other: []const LIR.CFStmtId) Allocator.Error!bool {
+        const old_len = self.constructions.items.len;
+        var missing: usize = 0;
+        {
+            var mine: usize = 0;
+            for (other) |construction| {
+                while (mine < old_len and @backingInt(self.constructions.items[mine]) < @backingInt(construction)) mine += 1;
+                if (mine == old_len or self.constructions.items[mine] != construction) missing += 1;
+            }
+        }
+        if (missing == 0) return false;
+        try self.constructions.resize(allocator, old_len + missing);
+        const items = self.constructions.items;
+        var write = items.len;
+        var mine = old_len;
+        var theirs = other.len;
+        while (theirs > 0) {
+            const construction = other[theirs - 1];
+            if (mine > 0 and @backingInt(items[mine - 1]) >= @backingInt(construction)) {
+                if (items[mine - 1] == construction) theirs -= 1;
+                mine -= 1;
+                write -= 1;
+                items[write] = items[mine];
+            } else {
+                theirs -= 1;
+                write -= 1;
+                items[write] = construction;
+            }
+        }
+        return true;
+    }
+
+    fn compareStmts(key: LIR.CFStmtId, item: LIR.CFStmtId) std.math.Order {
+        return std.math.order(@backingInt(key), @backingInt(item));
     }
 };
 
@@ -213,28 +250,100 @@ const Pass = struct {
         }
     }
 
+    /// Solves the facts one call-graph component at a time, callees first.
+    /// A statement reads its own procedure's locals, the return facts of the
+    /// procedures it calls, and the locals that constructions named by those
+    /// facts project, so once a component is solved nothing outside it can
+    /// grow its facts again. Procedures sharing statements form one graph
+    /// node, because a shared statement contributes to every owner's facts.
     fn analyze(self: *Pass) Allocator.Error!void {
-        var changed = true;
-        while (changed) {
-            changed = false;
-            for (0..self.store.procSpecCount()) |proc_index| {
-                const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
-                const body = proc.body.get() orelse continue;
-                if (try self.analyzeProc(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))), body)) {
-                    changed = true;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const proc_count = self.store.procSpecCount();
+
+        const no_owner = std.math.maxInt(u32);
+        const stmt_owner = try scratch.alloc(u32, self.store.cfStmtCount());
+        @memset(stmt_owner, no_owner);
+        var groups = try collections.DisjointSets.init(scratch, proc_count);
+        const stmt_starts = try scratch.alloc(u32, proc_count + 1);
+        var stmts = std.ArrayList(LIR.CFStmtId).empty;
+        var call_count: usize = 0;
+        for (0..proc_count) |proc_index| {
+            stmt_starts[proc_index] = @intCast(stmts.items.len);
+            const proc = self.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
+            const body = proc.body.get() orelse continue;
+            var walk = try BodyClone.ReachableStmts.initWithScratch(self.store, body, &self.analysis);
+            defer walk.deinit();
+            while (try walk.next()) |stmt| {
+                try stmts.append(scratch, stmt);
+                if (self.store.getCFStmtImmediate(stmt).* == .assign_call) call_count += 1;
+                const owner = &stmt_owner[@backingInt(stmt)];
+                if (owner.* == no_owner) {
+                    owner.* = @intCast(proc_index);
+                } else {
+                    groups.unite(owner.*, @intCast(proc_index));
                 }
             }
         }
-    }
+        stmt_starts[proc_count] = @intCast(stmts.items.len);
 
-    fn analyzeProc(self: *Pass, proc_id: LIR.LirProcSpecId, body: LIR.CFStmtId) Allocator.Error!bool {
-        var changed = false;
-        var stmts = try BodyClone.ReachableStmts.initWithScratch(self.store, body, &self.analysis);
-        defer stmts.deinit();
-        while (try stmts.next()) |current| {
-            if (try self.analyzeStmt(proc_id, current, self.store.getCFStmt(current))) changed = true;
+        const succ_starts = try scratch.alloc(u32, proc_count + 1);
+        @memset(succ_starts, 0);
+        for (0..proc_count) |proc_index| {
+            for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
+                if (self.store.getCFStmtImmediate(stmt).* == .assign_call) succ_starts[groups.find(@intCast(proc_index)) + 1] += 1;
+            }
         }
-        return changed;
+        for (1..proc_count + 1) |index| succ_starts[index] += succ_starts[index - 1];
+        const succs = try scratch.alloc(u32, call_count);
+        const succ_fill = try scratch.dupe(u32, succ_starts[0..proc_count]);
+        for (0..proc_count) |proc_index| {
+            const group = groups.find(@intCast(proc_index));
+            for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
+                const call = switch (self.store.getCFStmtImmediate(stmt).*) {
+                    .assign_call => |call| call,
+                    else => continue,
+                };
+                const callee_index = @backingInt(call.proc);
+                if (callee_index >= proc_count) tagReachabilityInvariant("callee proc id exceeded proc table");
+                succs[succ_fill[group]] = groups.find(callee_index);
+                succ_fill[group] += 1;
+            }
+        }
+        const preds = try collections.csr.transpose(scratch, succ_starts, succs);
+        const components = try collections.scc.compute(scratch, succ_starts, succs, preds.starts, preds.targets);
+
+        // Each component's procedures, grouped by component.
+        const proc_starts = try scratch.alloc(u32, components.count() + 1);
+        @memset(proc_starts, 0);
+        for (0..proc_count) |proc_index| proc_starts[components.component_of[groups.find(@intCast(proc_index))] + 1] += 1;
+        for (1..proc_starts.len) |index| proc_starts[index] += proc_starts[index - 1];
+        const component_procs = try scratch.alloc(u32, proc_count);
+        const proc_fill = try scratch.dupe(u32, proc_starts[0..components.count()]);
+        for (0..proc_count) |proc_index| {
+            const component = components.component_of[groups.find(@intCast(proc_index))];
+            component_procs[proc_fill[component]] = @intCast(proc_index);
+            proc_fill[component] += 1;
+        }
+
+        // Components are numbered so that every call leads to a component
+        // numbered no lower than its caller's, so callees come last.
+        var component = components.count();
+        while (component > 0) {
+            component -= 1;
+            const procs = component_procs[proc_starts[component]..proc_starts[component + 1]];
+            var changed = true;
+            while (changed) {
+                changed = false;
+                for (procs) |proc_index| {
+                    const proc_id: LIR.LirProcSpecId = @fromBackingInt(@intCast(proc_index));
+                    for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
+                        if (try self.analyzeStmt(proc_id, stmt, self.store.getCFStmt(stmt))) changed = true;
+                    }
+                }
+            }
+        }
     }
 
     /// What one statement contributes to the values its target or the
@@ -252,7 +361,7 @@ const Pass = struct {
             .assign_tag => |s| {
                 const target = self.localInfoMut(s.target);
                 var changed = try target.tags.add(self.allocator, s.discriminant);
-                if (try target.addConstruction(self.allocator, stmt_id)) changed = true;
+                if (s.payload != null and try target.addConstruction(self.allocator, stmt_id)) changed = true;
                 return changed;
             },
             .set_local => |s| return try self.localInfoMut(s.target).mergeFrom(self.allocator, self.localInfo(s.value)),
