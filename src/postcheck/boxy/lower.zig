@@ -727,6 +727,9 @@ pub const Worker = struct {
     /// For a step slot variant, once lowered or imported: each way its body
     /// fills the slot (`SlotFill`), in the program's arena.
     slot_fills: std.ArrayList(SlotFill) = .empty,
+    /// Whether a walk of slot fills is following this step slot variant's
+    /// fills (`Program.flatSlotFills`, `Program.slotBytes`).
+    slot_fills_visiting: bool = false,
 
     /// The bytes of the worker's procedure identity.
     pub fn identityBytes(self: *const Worker, program: *const Program) [32]u8 {
@@ -2722,11 +2725,9 @@ pub const Program = struct {
     /// through a static table as the size it is (`SlotFill`). Every worker
     /// is lowered and every table filled. Caller frees.
     pub fn encodeSlotFills(self: *Program, allocator: Allocator, id: WorkerId) Allocator.Error![]u32 {
-        var visiting: std.AutoHashMapUnmanaged(WorkerId, void) = .empty;
-        defer visiting.deinit(self.allocator);
         var flat: std.ArrayList(SlotFill) = .empty;
         defer flat.deinit(self.allocator);
-        try self.flatSlotFills(id, &visiting, &flat);
+        try self.flatSlotFills(id, &flat);
         var words: std.ArrayList(u32) = .empty;
         errdefer words.deinit(allocator);
         for (flat.items) |fill| switch (fill) {
@@ -2744,9 +2745,10 @@ pub const Program = struct {
     /// Append the fills of slot variant `id` to `out` with every hand-on
     /// followed. A hand-on that reaches a variant already being followed
     /// adds nothing: that variant's own fills are its path's.
-    fn flatSlotFills(self: *Program, id: WorkerId, visiting: *std.AutoHashMapUnmanaged(WorkerId, void), out: *std.ArrayList(SlotFill)) Allocator.Error!void {
-        if ((try visiting.getOrPut(self.allocator, id)).found_existing) return;
-        defer _ = visiting.remove(id);
+    fn flatSlotFills(self: *Program, id: WorkerId, out: *std.ArrayList(SlotFill)) Allocator.Error!void {
+        if (self.worker(id).slot_fills_visiting) return;
+        self.worker(id).slot_fills_visiting = true;
+        defer self.worker(id).slot_fills_visiting = false;
         var index: usize = 0;
         while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
             const fill = self.worker(id).slot_fills.items[index];
@@ -2755,7 +2757,7 @@ pub const Program = struct {
                 .via => |via| {
                     var inner: std.ArrayList(SlotFill) = .empty;
                     defer inner.deinit(self.allocator);
-                    try self.flatSlotFills(via.callee, visiting, &inner);
+                    try self.flatSlotFills(via.callee, &inner);
                     for (inner.items) |inner_fill| switch (inner_fill) {
                         .bytes => try out.append(self.allocator, inner_fill),
                         .desc => |desc| switch (via.table) {
@@ -2802,9 +2804,10 @@ pub const Program = struct {
     /// The capture bytes slot variant `id` called with the static table
     /// `table` (null when it takes none) needs: the most any of its fills
     /// needs, the hot-reload header excluded.
-    fn slotBytes(self: *Program, id: WorkerId, table: ?u32, visiting: *std.AutoHashMapUnmanaged(WorkerId, void)) Allocator.Error!u32 {
-        if ((try visiting.getOrPut(self.allocator, id)).found_existing) return 0;
-        defer _ = visiting.remove(id);
+    fn slotBytes(self: *Program, id: WorkerId, table: ?u32) Allocator.Error!u32 {
+        if (self.worker(id).slot_fills_visiting) return 0;
+        self.worker(id).slot_fills_visiting = true;
+        defer self.worker(id).slot_fills_visiting = false;
         var most: u32 = 0;
         var index: usize = 0;
         while (index < self.worker(id).slot_fills.items.len) : (index += 1) {
@@ -2818,7 +2821,7 @@ pub const Program = struct {
                         .desc, .scoped_desc, .callable, .node, .zero, .int => invariant("a step slot's hand-on table word is no table"),
                     },
                     .static => |static| static,
-                }, visiting),
+                }),
             };
             most = @max(most, bytes);
         }
@@ -2830,15 +2833,13 @@ pub const Program = struct {
     /// with the hot-reload header, written into the `erased_slot` row in
     /// place. Every worker is lowered and every table filled.
     pub fn fillStepSlots(self: *Program) Allocator.Error!void {
-        var visiting: std.AutoHashMapUnmanaged(WorkerId, void) = .empty;
-        defer visiting.deinit(self.allocator);
         const store = &self.result.store;
         for (self.step_slots.items) |site| {
             const bytes = try self.slotBytes(site.callee, switch (site.table) {
                 .none => null,
                 .static => |table| table,
                 .word => invariant("a loop handed a step slot to a call whose table reads its inputs"),
-            }, &visiting);
+            });
             const capacity: u32 = if (bytes == 0) 0 else self.result.erased_capture_prefix + bytes;
             store.replaceStmtRow(store.getCFStmt(site.stmt).dyn.data, .{ .erased_slot = .{ .capacity = capacity } });
         }
