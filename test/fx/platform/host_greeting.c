@@ -1,5 +1,6 @@
 /* Host.get_greeting!, the fx platform's one hosted function whose argument is
- * a struct holding a struct: `Host := { name : Str }`, passed by value.
+ * a struct holding a struct that starts at an odd core register (r1, after
+ * the result pointer): `Host := { name : Str }`, passed by value.
  *
  * Zig 0.17 passes such an argument off the C ABI on arm32: it starts the
  * struct at an even core register, as if it were 8-byte aligned, where

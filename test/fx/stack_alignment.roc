@@ -6,7 +6,8 @@ import pf.Abi
 ## Roc lays out a record holding a Dec 16-aligned, and so must the frame slot
 ## a hidden result pointer names: code outside Roc may rely on it. AAPCS32
 ## promises only an 8-aligned stack, so the calls below come at several call
-## depths, through two frame shapes, so frames start at both 0 and 8 mod 16.
+## depths, through two frame shapes: on a stack that is only 8-aligned, their
+## frames would start at both 0 and 8 mod 16.
 probe! : I32, U64 => Str
 probe! = |n, depth| {
     if depth == 0 {

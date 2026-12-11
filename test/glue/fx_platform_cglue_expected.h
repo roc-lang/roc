@@ -55,13 +55,14 @@ extern "C" {
 // Core Roc Types
 
 /* Roc lays out I128, U128 and Dec 16-aligned on every target. On 32-bit
- * Arm, where C has no 128-bit integer, each is two little-endian words,
- * 16-aligned, which AAPCS32 passes as Roc does. Elsewhere Roc passes them as
- * the target's 128-bit integer, which a struct would not match. */
+ * Arm, where C has no 128-bit integer, each is two little-endian 64-bit
+ * halves, 16-aligned, which AAPCS32 passes as Roc does. Elsewhere Roc
+ * passes them as the target's 128-bit integer, which a struct would not
+ * match. */
 #if defined(__SIZEOF_INT128__)
 typedef __int128 RocI128;
 typedef unsigned __int128 RocU128;
-#elif defined(__arm__)
+#elif defined(__arm__) && !defined(__ARMEB__)
 typedef struct {
     ROC_ALIGNAS(16) uint64_t lo;
     int64_t hi;
@@ -85,6 +86,7 @@ typedef struct {
 ROC_STATIC_ASSERT(sizeof(RocDec) == 16, "RocDec must be sixteen bytes");
 ROC_STATIC_ASSERT(ROC_ALIGNOF(RocDec) == 16, "RocDec must be 16-byte aligned");
 
+#if !defined(__arm__) || defined(__ARM_NEON)
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 #include <intrin.h>
 typedef __m128i RocU8x16;
@@ -159,6 +161,8 @@ ROC_ASSERT_VECTOR(RocI32x4);
 ROC_ASSERT_VECTOR(RocU64x2);
 ROC_ASSERT_VECTOR(RocI64x2);
 #undef ROC_ASSERT_VECTOR
+
+#endif
 
 typedef struct {
     uint8_t* bytes;
@@ -746,54 +750,66 @@ typedef void (*HostedFn)(void);
 
 // Hosted Function Count
 
-#define HOSTED_FUNCTION_COUNT 42
+#define HOSTED_FUNCTION_COUNT 43
 
 
-#define HOSTED_IDX_ABI_F64_BITS 0
-#define HOSTED_IDX_ABI_F64_F32_F64 1
-#define HOSTED_IDX_ABI_F64_FROM_BITS 2
-#define HOSTED_IDX_ABI_I32_I64 3
-#define HOSTED_IDX_ABI_NINE_F64 4
-#define HOSTED_IDX_ABI_THREE_I32_I64 5
-#define HOSTED_IDX_ABI_TRIPLE_FROM 6
-#define HOSTED_IDX_ABI_TWO_I32_TRIPLE 7
-#define HOSTED_IDX_ABI_WIDE_SLOT 8
-#define HOSTED_IDX_BUILDER_PRINT_VALUE 9
-#define HOSTED_IDX_HOST_BOXED_ADD 10
-#define HOSTED_IDX_HOST_BOXED_DROP_REPORT 11
-#define HOSTED_IDX_HOST_BOXED_NESTED_RECORD 12
-#define HOSTED_IDX_HOST_BOXED_RECURSIVE_TREE 13
-#define HOSTED_IDX_HOST_BOXED_WITH_BOXED_CAPTURE 14
-#define HOSTED_IDX_HOST_CALL_BOXED 15
-#define HOSTED_IDX_HOST_CALL_BOXED_TRANSITION 16
-#define HOSTED_IDX_HOST_GET_GREETING 17
-#define HOSTED_IDX_HOST_RELEASE_STORED_BOXED 18
-#define HOSTED_IDX_HOST_RESET_BOXED_DROP_REPORT 19
-#define HOSTED_IDX_HOST_ROUNDTRIP_BOXED 20
-#define HOSTED_IDX_HOST_BOXED_TRANSITION 21
-#define HOSTED_IDX_HOST_STORE_BOXED 22
-#define HOSTED_IDX_HOST_STORE_SEED 23
-#define HOSTED_IDX_HOST_TAKE_SEED 24
-#define HOSTED_IDX_HOST_STORED_BOXED_CALL 25
-#define HOSTED_IDX_HOST_SUM_STR_BYTES 26
-#define HOSTED_IDX_PROC_HANDLE_NEW 27
-#define HOSTED_IDX_PROC_HANDLE_POLL 28
-#define HOSTED_IDX_PROC_HANDLE_CLOSE 29
-#define HOSTED_IDX_PROC_HANDLE_READ_EXACTLY 30
-#define HOSTED_IDX_PADDED_CHECK 31
-#define HOSTED_IDX_PADDED_CHECK_HELD 32
-#define HOSTED_IDX_PADDED_CHECK_MIXED 33
-#define HOSTED_IDX_PADDED_CHECK_SLOT 34
-#define HOSTED_IDX_PADDED_CHECK_SPACED 35
-#define HOSTED_IDX_STDERR_LINE 36
-#define HOSTED_IDX_STDIN_LINE 37
-#define HOSTED_IDX_STDOUT_LINE 38
-#define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 39
-#define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 40
-#define HOSTED_IDX_HOST_UNWIND_CHECK 41
+#define HOSTED_IDX_ABI_F32_F64_F32 0
+#define HOSTED_IDX_ABI_F64_BITS 1
+#define HOSTED_IDX_ABI_F64_F32_F64 2
+#define HOSTED_IDX_ABI_F64_FROM_BITS 3
+#define HOSTED_IDX_ABI_I32_I64 4
+#define HOSTED_IDX_ABI_NINE_F64 5
+#define HOSTED_IDX_ABI_THREE_I32_I64 6
+#define HOSTED_IDX_ABI_TRIPLE_FROM 7
+#define HOSTED_IDX_ABI_TWO_I32_TRIPLE 8
+#define HOSTED_IDX_ABI_WIDE_SLOT 9
+#define HOSTED_IDX_BUILDER_PRINT_VALUE 10
+#define HOSTED_IDX_HOST_BOXED_ADD 11
+#define HOSTED_IDX_HOST_BOXED_DROP_REPORT 12
+#define HOSTED_IDX_HOST_BOXED_NESTED_RECORD 13
+#define HOSTED_IDX_HOST_BOXED_RECURSIVE_TREE 14
+#define HOSTED_IDX_HOST_BOXED_WITH_BOXED_CAPTURE 15
+#define HOSTED_IDX_HOST_CALL_BOXED 16
+#define HOSTED_IDX_HOST_CALL_BOXED_TRANSITION 17
+#define HOSTED_IDX_HOST_GET_GREETING 18
+#define HOSTED_IDX_HOST_RELEASE_STORED_BOXED 19
+#define HOSTED_IDX_HOST_RESET_BOXED_DROP_REPORT 20
+#define HOSTED_IDX_HOST_ROUNDTRIP_BOXED 21
+#define HOSTED_IDX_HOST_BOXED_TRANSITION 22
+#define HOSTED_IDX_HOST_STORE_BOXED 23
+#define HOSTED_IDX_HOST_STORE_SEED 24
+#define HOSTED_IDX_HOST_TAKE_SEED 25
+#define HOSTED_IDX_HOST_STORED_BOXED_CALL 26
+#define HOSTED_IDX_HOST_SUM_STR_BYTES 27
+#define HOSTED_IDX_PROC_HANDLE_NEW 28
+#define HOSTED_IDX_PROC_HANDLE_POLL 29
+#define HOSTED_IDX_PROC_HANDLE_CLOSE 30
+#define HOSTED_IDX_PROC_HANDLE_READ_EXACTLY 31
+#define HOSTED_IDX_PADDED_CHECK 32
+#define HOSTED_IDX_PADDED_CHECK_HELD 33
+#define HOSTED_IDX_PADDED_CHECK_MIXED 34
+#define HOSTED_IDX_PADDED_CHECK_SLOT 35
+#define HOSTED_IDX_PADDED_CHECK_SPACED 36
+#define HOSTED_IDX_STDERR_LINE 37
+#define HOSTED_IDX_STDIN_LINE 38
+#define HOSTED_IDX_STDOUT_LINE 39
+#define HOSTED_IDX_HOST_RELEASE_BOXED_ITER 40
+#define HOSTED_IDX_HOST_RELEASE_BOXED_STREAM 41
+#define HOSTED_IDX_HOST_UNWIND_CHECK 42
 
 // Argument Structures
 
+
+/**
+ * Arguments for Abi.f32_f64_f32!
+ * Roc signature: F32, F64, F32 => F64
+ * Refcounted fields are owned by the hosted function.
+ */
+typedef struct {
+    float arg0;
+    double arg1;
+    float arg2;
+} AbiF32F64F32Args;
 
 /**
  * Arguments for Abi.f64_bits!
@@ -1253,6 +1269,9 @@ void roc_crashed(const uint8_t* bytes, size_t len);
 
 // Hosted Symbols
 
+/* Abi.f32_f64_f32!: F32, F64, F32 => F64 */
+extern double roc_abi_f32_f64_f32(float arg0, double arg1, float arg2);
+
 /* Abi.f64_bits!: F64 => I64 */
 extern int64_t roc_abi_f64_bits(double arg0);
 
@@ -1393,48 +1412,49 @@ extern void roc_main(void);
  * Store each implementation cast to HostedFn.
  */
 typedef struct {
-    HostedFn abi_f64_bits_bang;  /* index 0, C name: abi_f64_bits */
-    HostedFn abi_f64_f32_f64_bang;  /* index 1, C name: abi_f64_f32_f64 */
-    HostedFn abi_f64_from_bits_bang;  /* index 2, C name: abi_f64_from_bits */
-    HostedFn abi_i32_i64_bang;  /* index 3, C name: abi_i32_i64 */
-    HostedFn abi_nine_f64_bang;  /* index 4, C name: abi_nine_f64 */
-    HostedFn abi_three_i32_i64_bang;  /* index 5, C name: abi_three_i32_i64 */
-    HostedFn abi_triple_from_bang;  /* index 6, C name: abi_triple_from */
-    HostedFn abi_two_i32_triple_bang;  /* index 7, C name: abi_two_i32_triple */
-    HostedFn abi_wide_slot_bang;  /* index 8, C name: abi_wide_slot */
-    HostedFn builder_print_value_bang;  /* index 9, C name: builder_print_value */
-    HostedFn host_boxed_add_bang;  /* index 10, C name: host_boxed_add */
-    HostedFn host_boxed_drop_report_bang;  /* index 11, C name: host_boxed_drop_report */
-    HostedFn host_boxed_nested_record_bang;  /* index 12, C name: host_boxed_nested_record */
-    HostedFn host_boxed_recursive_tree_bang;  /* index 13, C name: host_boxed_recursive_tree */
-    HostedFn host_boxed_with_boxed_capture_bang;  /* index 14, C name: host_boxed_with_boxed_capture */
-    HostedFn host_call_boxed_bang;  /* index 15, C name: host_call_boxed */
-    HostedFn host_call_boxed_transition_bang;  /* index 16, C name: host_call_boxed_transition */
-    HostedFn host_get_greeting_bang;  /* index 17, C name: host_get_greeting */
-    HostedFn host_release_stored_boxed_bang;  /* index 18, C name: host_release_stored_boxed */
-    HostedFn host_reset_boxed_drop_report_bang;  /* index 19, C name: host_reset_boxed_drop_report */
-    HostedFn host_roundtrip_boxed_bang;  /* index 20, C name: host_roundtrip_boxed */
-    HostedFn host_boxed_transition_bang;  /* index 21, C name: host_boxed_transition */
-    HostedFn host_store_boxed_bang;  /* index 22, C name: host_store_boxed */
-    HostedFn host_store_seed_bang;  /* index 23, C name: host_store_seed */
-    HostedFn host_take_seed_bang;  /* index 24, C name: host_take_seed */
-    HostedFn host_stored_boxed_call_bang;  /* index 25, C name: host_stored_boxed_call */
-    HostedFn host_sum_str_bytes_bang;  /* index 26, C name: host_sum_str_bytes */
-    HostedFn proc_handle_new_bang;  /* index 27, C name: proc_handle_new */
-    HostedFn proc_handle_poll_bang;  /* index 28, C name: proc_handle_poll */
-    HostedFn proc_handle_close_bang;  /* index 29, C name: proc_handle_close */
-    HostedFn proc_handle_read_exactly_bang;  /* index 30, C name: proc_handle_read_exactly */
-    HostedFn padded_check_bang;  /* index 31, C name: padded_check */
-    HostedFn padded_check_held_bang;  /* index 32, C name: padded_check_held */
-    HostedFn padded_check_mixed_bang;  /* index 33, C name: padded_check_mixed */
-    HostedFn padded_check_slot_bang;  /* index 34, C name: padded_check_slot */
-    HostedFn padded_check_spaced_bang;  /* index 35, C name: padded_check_spaced */
-    HostedFn stderr_line_bang;  /* index 36, C name: stderr_line */
-    HostedFn stdin_line_bang;  /* index 37, C name: stdin_line */
-    HostedFn stdout_line_bang;  /* index 38, C name: stdout_line */
-    HostedFn host_release_boxed_iter_bang;  /* index 39, C name: host_release_boxed_iter */
-    HostedFn host_release_boxed_stream_bang;  /* index 40, C name: host_release_boxed_stream */
-    HostedFn host_unwind_check_bang;  /* index 41, C name: host_unwind_check */
+    HostedFn abi_f32_f64_f32_bang;  /* index 0, C name: abi_f32_f64_f32 */
+    HostedFn abi_f64_bits_bang;  /* index 1, C name: abi_f64_bits */
+    HostedFn abi_f64_f32_f64_bang;  /* index 2, C name: abi_f64_f32_f64 */
+    HostedFn abi_f64_from_bits_bang;  /* index 3, C name: abi_f64_from_bits */
+    HostedFn abi_i32_i64_bang;  /* index 4, C name: abi_i32_i64 */
+    HostedFn abi_nine_f64_bang;  /* index 5, C name: abi_nine_f64 */
+    HostedFn abi_three_i32_i64_bang;  /* index 6, C name: abi_three_i32_i64 */
+    HostedFn abi_triple_from_bang;  /* index 7, C name: abi_triple_from */
+    HostedFn abi_two_i32_triple_bang;  /* index 8, C name: abi_two_i32_triple */
+    HostedFn abi_wide_slot_bang;  /* index 9, C name: abi_wide_slot */
+    HostedFn builder_print_value_bang;  /* index 10, C name: builder_print_value */
+    HostedFn host_boxed_add_bang;  /* index 11, C name: host_boxed_add */
+    HostedFn host_boxed_drop_report_bang;  /* index 12, C name: host_boxed_drop_report */
+    HostedFn host_boxed_nested_record_bang;  /* index 13, C name: host_boxed_nested_record */
+    HostedFn host_boxed_recursive_tree_bang;  /* index 14, C name: host_boxed_recursive_tree */
+    HostedFn host_boxed_with_boxed_capture_bang;  /* index 15, C name: host_boxed_with_boxed_capture */
+    HostedFn host_call_boxed_bang;  /* index 16, C name: host_call_boxed */
+    HostedFn host_call_boxed_transition_bang;  /* index 17, C name: host_call_boxed_transition */
+    HostedFn host_get_greeting_bang;  /* index 18, C name: host_get_greeting */
+    HostedFn host_release_stored_boxed_bang;  /* index 19, C name: host_release_stored_boxed */
+    HostedFn host_reset_boxed_drop_report_bang;  /* index 20, C name: host_reset_boxed_drop_report */
+    HostedFn host_roundtrip_boxed_bang;  /* index 21, C name: host_roundtrip_boxed */
+    HostedFn host_boxed_transition_bang;  /* index 22, C name: host_boxed_transition */
+    HostedFn host_store_boxed_bang;  /* index 23, C name: host_store_boxed */
+    HostedFn host_store_seed_bang;  /* index 24, C name: host_store_seed */
+    HostedFn host_take_seed_bang;  /* index 25, C name: host_take_seed */
+    HostedFn host_stored_boxed_call_bang;  /* index 26, C name: host_stored_boxed_call */
+    HostedFn host_sum_str_bytes_bang;  /* index 27, C name: host_sum_str_bytes */
+    HostedFn proc_handle_new_bang;  /* index 28, C name: proc_handle_new */
+    HostedFn proc_handle_poll_bang;  /* index 29, C name: proc_handle_poll */
+    HostedFn proc_handle_close_bang;  /* index 30, C name: proc_handle_close */
+    HostedFn proc_handle_read_exactly_bang;  /* index 31, C name: proc_handle_read_exactly */
+    HostedFn padded_check_bang;  /* index 32, C name: padded_check */
+    HostedFn padded_check_held_bang;  /* index 33, C name: padded_check_held */
+    HostedFn padded_check_mixed_bang;  /* index 34, C name: padded_check_mixed */
+    HostedFn padded_check_slot_bang;  /* index 35, C name: padded_check_slot */
+    HostedFn padded_check_spaced_bang;  /* index 36, C name: padded_check_spaced */
+    HostedFn stderr_line_bang;  /* index 37, C name: stderr_line */
+    HostedFn stdin_line_bang;  /* index 38, C name: stdin_line */
+    HostedFn stdout_line_bang;  /* index 39, C name: stdout_line */
+    HostedFn host_release_boxed_iter_bang;  /* index 40, C name: host_release_boxed_iter */
+    HostedFn host_release_boxed_stream_bang;  /* index 41, C name: host_release_boxed_stream */
+    HostedFn host_unwind_check_bang;  /* index 42, C name: host_unwind_check */
 } HostedFunctions;
 
 

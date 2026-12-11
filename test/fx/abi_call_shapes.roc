@@ -17,8 +17,11 @@ main! = || {
     # (i32, i32, Triple): the record splits between registers and the stack.
     Stdout.line!("two_i32_triple: ${Str.inspect(Abi.two_i32_triple!(1, 2, { a: 3, b: 4, c: 5 }))}")
 
-    # (f64, f32, f64): the f32 back-fills a single-precision register.
+    # (f64, f32, f64): the f32 takes the next free single-precision register.
     Stdout.line!("f64_f32_f64: ${Str.inspect(Abi.f64_f32_f64!(1.5, 2.25, 3.125))}")
+
+    # (f32, f64, f32): the second f32 back-fills the register the f64 skipped.
+    Stdout.line!("f32_f64_f32: ${Str.inspect(Abi.f32_f64_f32!(0.5, 2.25, 3.125))}")
 
     # Nine f64 arguments: one more than the floating-point argument registers.
     Stdout.line!("nine_f64: ${Str.inspect(Abi.nine_f64!(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0))}")

@@ -1476,8 +1476,8 @@ generate_rust_imports =
 
 ## A platform that exchanges vectors with Roc cannot have Rust glue on 32-bit
 ## Arm: stable Rust has no NEON vector types there, and a byte-array stand-in
-## would pass in core registers instead of q registers. Its glue stops with a
-## message at compile time there.
+## would pass in core registers instead of q registers. So on 32-bit Arm its
+## generated glue stops at compile time with a message.
 generate_arm32_vector_refusal_rust : TypeTable -> Str
 generate_arm32_vector_refusal_rust = |type_table| {
 	uses_vectors = List.any(
@@ -1521,17 +1521,21 @@ generate_host_abi_types_rust =
 	\\const _: [(); 16] = [(); core::mem::size_of::<RocDec>()];
 	\\const _: [(); 16] = [(); core::mem::align_of::<RocDec>()];
 	\\
-	\\/// Roc's `I128` and `U128`. Roc lays them out 16-aligned on every target. On
-	\\/// 32-bit Arm, where `i128` and `u128` are 8-aligned, they are 16-aligned
-	\\/// wrappers.
+	\\// Roc's `I128` and `U128`. Roc lays them out 16-aligned on every target. On
+	\\// 32-bit Arm, where `i128` and `u128` are 8-aligned, they are 16-aligned
+	\\// wrappers.
+	\\/// Runtime representation of Roc's `I128`.
 	\\#[cfg(not(target_arch = "arm"))]
 	\\pub type RocI128 = i128;
+	\\/// Runtime representation of Roc's `U128`.
 	\\#[cfg(not(target_arch = "arm"))]
 	\\pub type RocU128 = u128;
+	\\/// Runtime representation of Roc's `I128`: a 16-aligned `i128`.
 	\\#[cfg(target_arch = "arm")]
 	\\#[repr(C, align(16))]
 	\\#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 	\\pub struct RocI128(pub i128);
+	\\/// Runtime representation of Roc's `U128`: a 16-aligned `u128`.
 	\\#[cfg(target_arch = "arm")]
 	\\#[repr(C, align(16))]
 	\\#[derive(Clone, Copy, PartialEq, Eq, Debug)]

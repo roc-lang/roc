@@ -20,6 +20,10 @@ const _: () = assert!(core::mem::size_of::<abi::ShapesTupleZero>() == 1);
 // Arm, where Rust aligns i128 and u128 to 8.
 const _: () = assert!(core::mem::size_of::<abi::ShapesWideRetRecord>() == 64);
 const _: () = assert!(core::mem::align_of::<abi::ShapesWideRetRecord>() == 16);
+const _: () = assert!(core::mem::offset_of!(abi::ShapesWideRetRecord, dec) == 16);
 const _: () = assert!(core::mem::offset_of!(abi::ShapesWideRetRecord, wide) == 32);
+const _: () = assert!(core::mem::offset_of!(abi::ShapesWideRetRecord, byte) == 48);
 const _: () = assert!(core::mem::size_of::<abi::ShapesWideWrapperRetRecord>() == 32);
 const _: () = assert!(core::mem::align_of::<abi::ShapesWideWrapperRetRecord>() == 16);
+const _: () = assert!(core::mem::offset_of!(abi::ShapesWideWrapperRetRecord, wide) == 0);
+const _: () = assert!(core::mem::offset_of!(abi::ShapesWideWrapperRetRecord, byte) == 16);

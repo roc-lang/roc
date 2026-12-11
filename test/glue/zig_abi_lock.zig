@@ -30,6 +30,16 @@ comptime {
     lockRocHost();
     lockRuntimeSymbols();
     lockErasedCallable();
+    lockRocAlignOf();
+}
+
+/// Roc lays out 128-bit integers and vectors 16-aligned on every target, and
+/// `rocAlignOf` sizes allocation headers and frees with that alignment, also
+/// where Zig aligns these types to 8 (32-bit Arm).
+fn lockRocAlignOf() void {
+    for (.{ i128, u128, abi.RocU8x16, abi.RocI8x16, abi.RocU16x8, abi.RocI16x8, abi.RocU32x4, abi.RocI32x4, abi.RocU64x2, abi.RocI64x2 }) |T| {
+        if (abi.rocAlignOf(T) != 16) @compileError("generated rocAlignOf(" ++ @typeName(T) ++ ") is not Roc's alignment of 16");
+    }
 }
 
 /// Assert `Generated` matches `Canonical` in size, alignment, field count, and

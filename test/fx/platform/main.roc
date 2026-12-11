@@ -6,6 +6,7 @@ platform ""
     packages {}
     provides { "roc_main": main_for_host! }
     hosted {
+        "roc_abi_f32_f64_f32": Abi.f32_f64_f32!,
         "roc_abi_f64_bits": Abi.f64_bits!,
         "roc_abi_f64_f32_f64": Abi.f64_f32_f64!,
         "roc_abi_f64_from_bits": Abi.f64_from_bits!,
@@ -73,9 +74,9 @@ import NodeA
 import NodeB
 import Element
 import Padded
-import Abi
 import Proc
 import Rb
+import Abi
 
 main_for_host! : () => {}
 main_for_host! = main!
