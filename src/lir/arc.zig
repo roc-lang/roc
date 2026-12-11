@@ -5399,13 +5399,12 @@ const Inserter = struct {
             // field read carries its root's unit. The call must then admit
             // its outcome convention, and admission is atomic over every
             // restitutable position; when the alias's position is the only
-            // one, everything admission checks is proven here already.
+            // one that needs a receipt, everything admission checks is
+            // proven here already.
             const unit = self.unitOf(source);
-            if (try self.carriedRootRestitution(target, unit, next)) |claim| {
-                if (self.outcomeRestitutableMask(claim.sig) == arc_sig.paramBit(claim.position).?) {
-                    try self.setOutcomeRestoration(claim, true);
-                    move_value = true;
-                }
+            if (try self.carriedRootRestitution(target, unit, next, .sole_receipt)) |claim| {
+                try self.setOutcomeRestoration(claim, true);
+                move_value = true;
             }
         }
         const release_old_target = try self.takeRebindTarget(owned, target);
@@ -5546,7 +5545,7 @@ const Inserter = struct {
         } else try self.ownershipPlaceUsedInPath(next, unit);
         const has_unit = owned.contains(unit);
         const restitution = if (root_used)
-            try self.carriedRootRestitution(target, unit, next)
+            try self.carriedRootRestitution(target, unit, next, .any_receipts)
         else
             null;
         const move_root = has_unit and (!root_used or restitution != null);
@@ -5576,11 +5575,15 @@ const Inserter = struct {
     /// same-container aliases, non-RC field reads, and statements that do not
     /// mention the container may intervene. The call's explicit outcome switch
     /// must then guard every later use of the root with restitution.
+    /// With `.sole_receipt`, the claim also requires the carrier's position
+    /// to be the only one of the call that needs a receipt
+    /// (`outcomeReceiptMask`).
     fn carriedRootRestitution(
         self: *Inserter,
         carrier: LIR.LocalId,
         root: LIR.LocalId,
         next: LIR.CFStmtId,
+        receipts: enum { any_receipts, sole_receipt },
     ) ResourceError!?OutcomeRestitution {
         var aliases: AliasSet = .empty;
         try aliases.put(self.emission_allocator, root, {});
@@ -5626,7 +5629,9 @@ const Inserter = struct {
                 if (carrier_position) |position| {
                     var sig = self.solution.sigOf(stmt.assign_call.proc);
                     sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, stmt.assign_call.proc);
-                    if (!self.outcomeArgumentsHaveDistinctPlaces(stmt.assign_call.args, sig)) return null;
+                    const receipt_mask = self.outcomeReceiptMask(stmt.assign_call.args, sig);
+                    if (!self.outcomeArgumentsHaveDistinctPlaces(stmt.assign_call.args, sig, receipt_mask)) return null;
+                    if (receipts == .sole_receipt and receipt_mask != arc_sig.paramBit(position).?) return null;
                     return try self.outcomeRestitutionGuard(
                         root,
                         .{ .unit = root },
@@ -6468,13 +6473,34 @@ const Inserter = struct {
         return @fromBackingInt(@intCast(cursor));
     }
 
+    /// The restitutable positions of a call to `sig` that need a receipt: every
+    /// one except those whose argument carries no refcounted state at this
+    /// call. A procedure's rows name each owned parameter its body may hand
+    /// back, and a parameter whose representation is decided by its caller
+    /// (a dynamic parameter) may carry a refcounted value at some calls and
+    /// none at others. Where it carries none there is no ownership unit to
+    /// hand back, so the callee's restituting return and its releasing
+    /// return of that parameter both do nothing, and the caller has nothing
+    /// to restore.
+    fn outcomeReceiptMask(self: *const Inserter, span: LIR.LocalSpan, sig: arc_sig.RcSig) arc_sig.ParamMask {
+        var mask = self.outcomeRestitutableMask(sig);
+        if (mask == 0) return 0;
+        const args = self.store.getLocalSpan(span);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (!self.localContainsRefcounted(GuardedList.at(args, position))) mask &= ~arc_sig.paramBit(position).?;
+        }
+        return mask;
+    }
+
+    /// `receipts` is `outcomeReceiptMask(span, sig)`.
     fn outcomeArgumentsHaveDistinctPlaces(
         self: *const Inserter,
         span: LIR.LocalSpan,
         sig: arc_sig.RcSig,
+        receipts: arc_sig.ParamMask,
     ) bool {
         const restitution = self.outcomeRestitutableMask(sig);
-        if (restitution == 0) return false;
+        if (receipts == 0) return false;
         const args = self.store.getLocalSpan(span);
         var origins: [arc_sig.tracked_param_count]LIR.LocalId = undefined;
         var origin_count: usize = 0;
@@ -6482,8 +6508,8 @@ const Inserter = struct {
             const bit = arc_sig.paramBit(position).?;
             if ((restitution & bit) == 0) continue;
             if (sig.paramMode(position) != .owned) return false;
+            if ((receipts & bit) == 0) continue;
             const arg = GuardedList.at(args, position);
-            if (!self.localContainsRefcounted(arg)) return false;
             const origin = self.outcomeArgumentOrigin(arg);
             for (origins[0..origin_count]) |existing| {
                 if (existing == origin) return false;
@@ -7260,9 +7286,9 @@ const Inserter = struct {
         }
         var outcome_sig = callee_sig;
         if (callee) |direct| outcome_sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, direct);
+        const outcome_mask = self.outcomeReceiptMask(span, outcome_sig);
         const outcome_places_distinct = !outcome_sig.outcomes.isEmpty() and
-            self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig);
-        const outcome_mask = self.outcomeRestitutableMask(outcome_sig);
+            self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig, outcome_mask);
         const outcome_refinement = if (outcome_places_distinct)
             try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, outcome_sig.outcomes, .absent)
         else
@@ -7306,7 +7332,7 @@ const Inserter = struct {
                     continue;
                 }
             }
-            if (!self.localContainsRefcounted(local) or callee_sig.paramMode(position) != .owned) {
+            if (callee_sig.paramMode(position) != .owned) {
                 outcome_admissible = false;
                 continue;
             }
