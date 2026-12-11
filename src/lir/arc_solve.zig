@@ -1062,10 +1062,12 @@ const Solver = struct {
     /// when the return signature is owned; allocation-transferring primitive
     /// results instead demand their input units so unique capacity survives.
     demand: []bool,
-    /// The demanded locals whose every demand reached them through a join
-    /// parameter's ownership flow (`propagateDemands`). Such a demand moves
-    /// units between the procedure's own locals but never makes a parameter
-    /// owned: a jump retains a borrowed parameter's value, as it always has.
+    /// The demanded locals whose every demand reached them from a join
+    /// parameter along pure same-value aliases (`propagateDemands`). Such a
+    /// demand moves units between the procedure's own locals but never makes
+    /// a parameter owned: a jump retains a borrowed parameter's value, as it
+    /// always has. A consumption on the way (an owned aggregate or slice
+    /// taking its input's unit) is an ordinary demand.
     join_demand: std.bit_set.DynamicBitSetUnmanaged = .{},
     /// Source local of each pure same-value alias (`.local`,
     /// `.list_reinterpret`, `.nominal`), absent otherwise. A demand on an alias
@@ -3542,6 +3544,8 @@ const ParamModeGraph = struct {
     edges: []u32,
     flow_offsets: []u32,
     flow_sources: []u32,
+    /// Per `flow_sources` entry: the flow is a pure same-value alias.
+    flow_alias: std.bit_set.DynamicBitSetUnmanaged,
 
     // Compact the collected edge facts into dense offsets. This preserves
     // exact dependency lookup without one allocation-capable list object for
@@ -3579,6 +3583,8 @@ const ParamModeGraph = struct {
         for (1..flow_offsets.len) |index| flow_offsets[index] += flow_offsets[index - 1];
         const flow_sources = try allocator.alloc(u32, flow_offsets[local_count]);
         errdefer allocator.free(flow_sources);
+        var flow_alias = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, flow_sources.len);
+        errdefer flow_alias.deinit(allocator);
         const flow_fill = try allocator.dupe(u32, flow_offsets[0..local_count]);
         defer allocator.free(flow_fill);
         for (solver.binding_facts.items) |fact| {
@@ -3586,9 +3592,10 @@ const ParamModeGraph = struct {
             const target = solver.domain.indexOf(flow.target) orelse continue;
             const source = solver.domain.indexOf(flow.source) orelse continue;
             flow_sources[flow_fill[target]] = source;
+            if (fact == .alias) flow_alias.set(flow_fill[target]);
             flow_fill[target] += 1;
         }
-        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
+        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources, .flow_alias = flow_alias };
     }
 
     fn deinit(self: *ParamModeGraph, allocator: Allocator) void {
@@ -3596,6 +3603,7 @@ const ParamModeGraph = struct {
         allocator.free(self.edges);
         allocator.free(self.flow_offsets);
         allocator.free(self.flow_sources);
+        self.flow_alias.deinit(allocator);
     }
 };
 
@@ -3688,8 +3696,9 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
             }
         }
         const through_join = solver.join_param.isSet(local) or solver.join_demand.isSet(local);
-        for (graph.flow_sources[graph.flow_offsets[local]..graph.flow_offsets[local + 1]]) |source| {
-            if (through_join) {
+        for (graph.flow_offsets[local]..graph.flow_offsets[local + 1]) |edge| {
+            const source = graph.flow_sources[edge];
+            if (through_join and graph.flow_alias.isSet(edge)) {
                 if (solver.param_proc[source] != .none) continue;
                 if (solver.demand[source]) continue;
                 solver.demand[source] = true;
