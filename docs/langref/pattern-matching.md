@@ -329,6 +329,9 @@ is_ok = |result|
     }
 ```
 
+The one exception is a `match` on a value that's [computed at compile time](compile-time#patterns-on-compile-time-values).
+The compiler already knows that value, so the `match` only has to handle it.
+
 The compiler also tells you about branches that can never match, because every value they'd
 match was already handled by earlier branches. Here, the `Ok(_)` branch can never be reached:
 
@@ -371,6 +374,9 @@ if `result` could be an `Err`; use a `match` instead, so you can say what to do 
 
 (If the error type is the [empty tag union](tag-unions#void), as in `Try(U64, [])`, then `result`
 can't be an `Err`, so `Ok(value) = result` is allowed.)
+
+`Ok(value) = result` is also allowed when `result` is [computed at compile time](compile-time#patterns-on-compile-time-values)
+and turns out to be an `Ok`. If it turns out to be an `Err`, that's an error at compile time.
 
 Function arguments are patterns too:
 
