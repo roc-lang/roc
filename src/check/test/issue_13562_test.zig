@@ -29,4 +29,3 @@ test "issue 13562: a where-constrained method calls a sibling defined after it" 
     defer test_env.deinit();
     try test_env.assertNoErrors();
 }
-
