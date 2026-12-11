@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const base = @import("base");
+const reporting = @import("reporting");
 const state_discipline = base.state_discipline;
 const collections = @import("collections");
 const parse = @import("parse");
@@ -9299,6 +9300,48 @@ fn canonicalizeUnqualifiedIdentExpr(
     }
 }
 
+/// The value name `ident` most likely misspells among the unqualified value
+/// names that resolve where `ident` was written, or `NONE` when none is close
+/// enough. Innermost names win ties. Neither a value whose own definition is
+/// being canonicalized nor an underscore-prefixed name is suggested, because
+/// using either is itself reported.
+fn closestResolvableValueName(self: *Self, ident: Ident.Idx) std.mem.Allocator.Error!Ident.Idx {
+    const gpa = self.env.gpa;
+    var closest = try reporting.suggestion.Closest(Ident.Idx).init(gpa, self.env.getIdent(ident));
+    defer closest.deinit(gpa);
+
+    var scope_index = self.scopes.items.len;
+    while (scope_index > 0) {
+        scope_index -= 1;
+        const scope = &self.scopes.items[scope_index];
+        var next = scope.ident_head;
+        while (next.get()) |slot| {
+            const binding = self.ident_bindings.slots.items[slot];
+            if (!binding.name.attributes.ignored and !self.isDefiningBoundVar(binding.value)) {
+                closest.consider(self.env.getIdent(binding.name), binding.name);
+            }
+            next = binding.next_in_scope;
+        }
+        // Exposed items include type and module names, which never name a value.
+        var exposed = scope.exposed_items.keyIterator();
+        while (exposed.next()) |name| {
+            if (!self.isSourceTagIdent(name.*)) closest.consider(self.env.getIdent(name.*), name.*);
+        }
+    }
+    for (self.env.requires_types.items()) |required| {
+        closest.consider(self.env.getIdent(required.ident), required.ident);
+    }
+    for (self.active_decl_value_entries.items) |entry| {
+        const parser_decl_scope = self.parse_ir.decl_index.scopes.items[@backingInt(entry.binding.parser_scope)];
+        if (parser_decl_scope.kind != .module) continue;
+        if (entry.ident.attributes.ignored) continue;
+        // A bound name resolves through its binding, already considered above.
+        if (self.scopeLookup(.ident, entry.ident) == .found) continue;
+        closest.consider(self.env.getIdent(entry.ident), entry.ident);
+    }
+    return closest.best orelse Ident.Idx.NONE;
+}
+
 /// Canonicalize an unqualified name no open scope binds, or that names only the
 /// non-lambda associated member whose body is being canonicalized.
 fn canonicalizeUnboundUnqualifiedIdentExpr(
@@ -9382,6 +9425,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         }
         return try self.canonicalizedMalformedExpr(Diagnostic{ .ident_not_in_scope = .{
             .ident = ident,
+            .suggestion = try self.closestResolvableValueName(ident),
             .region = region,
         } });
     };
@@ -9396,6 +9440,7 @@ fn canonicalizeUnboundUnqualifiedIdentExpr(
         .block => {
             return try self.canonicalizedMalformedExpr(Diagnostic{ .ident_not_in_scope = .{
                 .ident = ident,
+                .suggestion = try self.closestResolvableValueName(ident),
                 .region = region,
             } });
         },
