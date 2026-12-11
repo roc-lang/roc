@@ -623,3 +623,124 @@ test "str append makes one variant per source and join" {
     try std.testing.expectEqualSlices(LowLevelOp, &.{.str_concat}, try testLowLevelOps(&store, store.getProcSpec(first.proc).body.get().?, &ops));
     try std.testing.expectEqualSlices(LowLevelOp, &.{.str_append}, try testLowLevelOps(&store, store.getProcSpec(second.proc).body.get().?, &ops));
 }
+
+/// Wraps an allocator and sums every byte it hands out, including growth from
+/// `resize` and `remap`, so a test can measure the memory a pass churns.
+const ByteCountingAllocator = struct {
+    child: Allocator,
+    bytes: u64 = 0,
+
+    fn allocator(self: *ByteCountingAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawAlloc(len, alignment, ret_addr);
+        if (result != null) self.bytes += len;
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const ok = self.child.rawResize(memory, alignment, new_len, ret_addr);
+        if (ok and new_len > memory.len) self.bytes += new_len - memory.len;
+        return ok;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (result != null and new_len > memory.len) self.bytes += new_len - memory.len;
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ByteCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Bytes the pass allocates while rewriting one procedure made of
+/// `site_count` sequential `s = Str.concat(s, render(x))` statements, every
+/// one of which fuses.
+fn sequentialConcatFusionBytes(site_count: usize) !u64 {
+    var counting: ByteCountingAllocator = .{ .child = std.testing.allocator };
+    const allocator = counting.allocator();
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const callee = try testStrCallee(&store);
+    const x = try testStrLocal(&store);
+    const seed = try testStrLocal(&store);
+
+    var frame_locals = std.ArrayList(LocalId).empty;
+    defer frame_locals.deinit(std.testing.allocator);
+    try frame_locals.appendSlice(std.testing.allocator, &.{ x, seed });
+
+    const results = try std.testing.allocator.alloc(LocalId, site_count);
+    defer std.testing.allocator.free(results);
+    const accs = try std.testing.allocator.alloc(LocalId, site_count);
+    defer std.testing.allocator.free(accs);
+    for (results, accs) |*result, *acc| {
+        result.* = try testStrLocal(&store);
+        acc.* = try testStrLocal(&store);
+        try frame_locals.appendSlice(std.testing.allocator, &.{ result.*, acc.* });
+    }
+
+    var current = try store.addCFStmt(.{ .ret = .{ .value = accs[site_count - 1] } }, .test_fixture);
+    var index = site_count;
+    while (index > 0) {
+        index -= 1;
+        const previous = if (index == 0) seed else accs[index - 1];
+        current = try testConcat(&store, accs[index], &.{ previous, results[index] }, current);
+        current = try store.addCFStmt(.{ .assign_call = .{
+            .target = results[index],
+            .proc = callee,
+            .args = try store.addLocalSpan(&.{x}),
+            .next = current,
+        } }, .test_fixture);
+    }
+    const body = current;
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(2),
+        .args = try store.addLocalSpan(&.{ x, seed }),
+        .frame_locals = try store.addLocalSpan(frame_locals.items),
+        .body = .some(body),
+        .ret_layout = .str,
+    }, .none);
+
+    const before = counting.bytes;
+    try run(&store, &layouts);
+    const bytes = counting.bytes - before;
+
+    // Every site fused into the one shared append variant.
+    const first = store.getCFStmtImmediate(body).assign_call;
+    try std.testing.expect(first.proc != callee);
+    try std.testing.expectEqual(accs[0], first.target);
+    return bytes;
+}
+
+test "str append work grows linearly with the fused call sites in one procedure" {
+    // repro for https://github.com/roc-lang/roc/issues/13441
+    // Each fusion's single-use check must not rescan the whole procedure:
+    // doubling the fused sites must stay near double the pass's allocation,
+    // where a per-site whole-procedure read count grows it quadratically.
+    const small = try sequentialConcatFusionBytes(100);
+    const large = try sequentialConcatFusionBytes(200);
+    if (large > small * 3) {
+        std.debug.print(
+            "str append allocation grew nonlinearly: {d} bytes at 100 sites, {d} at 200\n",
+            .{ small, large },
+        );
+    }
+    try std.testing.expect(large <= small * 3);
+}
