@@ -80,6 +80,10 @@ pub const Census = struct {
     instance_fns: usize = 0,
     instance_exprs: usize = 0,
     exprs: usize = 0,
+    /// Member trials (`memberTrial`) begun while classifying occurrences,
+    /// and the type pairs whose contents those comparisons compared.
+    member_trials: usize = 0,
+    compared_pairs: usize = 0,
 };
 
 /// An instantiation read under an instance: a row made in, or named by, a
@@ -603,6 +607,15 @@ const Discovery = struct {
     trial_depth: u32 = 0,
     trial_assumed: std.ArrayList([2]Ref) = .empty,
     trial_assumed_occs: std.ArrayList([2]Occ) = .empty,
+    /// Within one group's classification: the types earlier successful
+    /// comparisons showed equal, as a union-find from each joined type to
+    /// its parent, and the member pairs a trial showed unequal. A
+    /// comparison reaches a mismatch only through pairs it compared, never
+    /// through an assumption, so a failed trial's members are unequal
+    /// whatever was assumed around it. Both stay true while the group's
+    /// occurrences are classified, and are cleared once it is.
+    proven_equal: std.AutoHashMapUnmanaged(Ref, Ref) = .empty,
+    proven_unequal: std.AutoHashMapUnmanaged([2]EnvMember, void) = .empty,
     /// Whether comparisons follow procedure identity (`proc_identity.zig`):
     /// erased callables by their source function type only, and a
     /// function's own callable set not at all.
@@ -630,6 +643,8 @@ const Discovery = struct {
         self.pending.deinit(self.allocator);
         self.trial_assumed.deinit(self.allocator);
         self.trial_assumed_occs.deinit(self.allocator);
+        self.proven_equal.deinit(self.allocator);
+        self.proven_unequal.deinit(self.allocator);
         self.merges.deinit(self.allocator);
         self.heads.deinit(self.allocator);
     }
@@ -858,6 +873,8 @@ const Discovery = struct {
         var reps: std.ArrayList(Occ) = .empty;
         defer reps.deinit(self.allocator);
         self.merges.clearRetainingCapacity();
+        self.proven_equal.clearRetainingCapacity();
+        self.proven_unequal.clearRetainingCapacity();
 
         // Every group a chain of this group reads through is classified
         // now, so each named occurrence denotes a known base occurrence.
@@ -891,7 +908,10 @@ const Discovery = struct {
             if (!bucket.found_existing) bucket.value_ptr.* = .empty;
             const class = for (bucket.value_ptr.items) |class_index| {
                 const merges_before = self.merges.items.len;
-                if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
+                if (try self.instancesEqual(reps.items[class_index], occ)) {
+                    for (self.merges.items[merges_before..]) |pair| try self.proveEqual(pair[0], pair[1]);
+                    break class_index;
+                }
                 self.merges.shrinkRetainingCapacity(merges_before);
             } else blk: {
                 const class_index: u32 = @intCast(reps.items.len);
@@ -918,6 +938,9 @@ const Discovery = struct {
             return;
         }
         if (diagnostics.isSet(.lambda_solve_stats) and reps.items.len > 1) {
+            // Relaxed comparisons decide a coarser equality, so what the
+            // strict ones proved unequal does not carry over.
+            self.proven_unequal.clearRetainingCapacity();
             self.relaxed = true;
             defer self.relaxed = false;
             for (reps.items[1..], 1..) |later, later_index| {
@@ -1089,13 +1112,29 @@ const Discovery = struct {
             const a = try self.resolved(pair[0]);
             const b = try self.resolved(pair[1]);
             if (std.meta.eql(a, b)) continue;
+            if (std.meta.eql(self.provenClass(a), self.provenClass(b))) continue;
             const entry = try self.assumed.getOrPut(self.allocator, .{ a, b });
             if (entry.found_existing) continue;
             if (self.trial_depth != 0) try self.trial_assumed.append(self.allocator, .{ a, b });
+            self.table().census.compared_pairs += 1;
             if (!try self.contentsMatch(a, b)) return false;
             try self.merges.append(self.allocator, .{ a, b });
         }
         return true;
+    }
+
+    /// The representative of the types earlier comparisons of this group's
+    /// occurrences showed equal to `ref`.
+    fn provenClass(self: *Discovery, ref: Ref) Ref {
+        var current = ref;
+        while (self.proven_equal.get(current)) |parent| current = parent;
+        return current;
+    }
+
+    fn proveEqual(self: *Discovery, a: Ref, b: Ref) Allocator.Error!void {
+        const kept = self.provenClass(a);
+        const joined = self.provenClass(b);
+        if (!std.meta.eql(kept, joined)) try self.proven_equal.put(self.allocator, joined, kept);
     }
 
     fn pushOccPair(self: *Discovery, a: Occ, b: Occ) Allocator.Error!bool {
@@ -1338,10 +1377,13 @@ const Discovery = struct {
     /// assumption is then either a pair of equal types or part of a
     /// comparison that fails as a whole, so the comparison stays exact.
     fn memberTrial(self: *Discovery, lm: Type.FnMember, a_env: Env, rm: Type.FnMember, b_env: Env) Allocator.Error!bool {
+        const key: [2]EnvMember = .{ .{ .member = lm, .env = a_env }, .{ .member = rm, .env = b_env } };
+        if (self.proven_unequal.contains(key)) return false;
         const base = self.pending.items.len;
         const merges_before = self.merges.items.len;
         const assumed_before = self.trial_assumed.items.len;
         const assumed_occs_before = self.trial_assumed_occs.items.len;
+        self.table().census.member_trials += 1;
         self.trial_depth += 1;
         defer {
             self.trial_depth -= 1;
@@ -1357,9 +1399,13 @@ const Discovery = struct {
         self.trial_assumed_occs.shrinkRetainingCapacity(assumed_occs_before);
         self.pending.shrinkRetainingCapacity(base);
         self.merges.shrinkRetainingCapacity(merges_before);
+        try self.proven_unequal.put(self.allocator, key, {});
         return false;
     }
 };
+
+/// A member of a callable set, read under an environment.
+const EnvMember = struct { member: Type.FnMember, env: Env };
 
 /// The parts of a generic group's bodies, and which of their types depend on
 /// the group's instance.

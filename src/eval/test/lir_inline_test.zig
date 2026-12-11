@@ -17102,3 +17102,59 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
 }
+
+// Issue 13413: matching the members of one lambda held at several equivalent
+// instantiations must not repeat the equality work once per candidate pairing. Each list holds `n` closures of
+// `make`'s lambda, all at one instance, and `apply_all` is instantiated at all
+// three lists, so classifying its occurrences compares sets holding `n`
+// members of one lambda on each side. Doubling `n` must at most about double
+// the member trials and the type pairs compared; the second increase is at
+// most twice the first.
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\make = |k| |x| x + k
+        \\
+        \\apply_all = |fs, v| fs.fold(0.I64, |acc, f| acc + f(v))
+        \\
+        \\main : I64
+        \\main = {
+        \\
+    );
+    for (0..3) |list| {
+        try w.print("    fs{d} = [", .{list});
+        for (0..n) |i| try w.print("make({d}.I64), ", .{i + list});
+        try w.writeAll("]\n");
+    }
+    try w.writeAll(
+        \\    total = apply_all(fs0, 1) + apply_all(fs1, 2) + apply_all(fs2, 3)
+        \\    dbg total
+        \\    total
+        \\}
+        \\
+    );
+    return out.toOwnedSlice();
+}
+
+test "lambda set instances: matching repeated equivalent members grows linearly" {
+    const allocator = std.testing.allocator;
+    const sizes = [_]usize{ 8, 16, 32 };
+    var trials: [sizes.len]usize = undefined;
+    var pairs: [sizes.len]usize = undefined;
+    for (sizes, 0..) |n, index| {
+        const source = try repeatedMemberSource(allocator, n);
+        defer allocator.free(source);
+        var specialized: postcheck.LambdaSolved.Instances.Census = .{};
+        _ = try lambdaSolvedSetCensusInOrder(source, .none, .binding_groups, null, &specialized);
+        trials[index] = specialized.member_trials;
+        pairs[index] = specialized.compared_pairs;
+    }
+    const linear = trials[2] - trials[1] <= 2 * (trials[1] - trials[0]) + 2 and
+        pairs[2] - pairs[1] <= 2 * (pairs[1] - pairs[0]) + 2;
+    if (!linear) {
+        std.debug.print("member trials at n = 8, 16, 32: {any}; compared pairs: {any}\n", .{ trials, pairs });
+        return error.TestUnexpectedResult;
+    }
+}
