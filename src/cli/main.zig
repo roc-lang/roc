@@ -2929,6 +2929,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         try runHotReloadDevShim(
             ctx,
             arg0,
+            temp_dir_path,
             exe_path,
             shm_handle,
             args,
@@ -4098,6 +4099,7 @@ fn buildHotReloadChildArgv(
 fn spawnHotReloadRebuild(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     args: cli_args.RunArgs,
     selected_target: RocTarget,
     shm_handle: SharedMemoryHandle,
@@ -4108,7 +4110,7 @@ fn spawnHotReloadRebuild(
 ) CliMainError!HotReloadRebuild {
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const inputs_path = try createWatchInputsPath(ctx);
+    const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
     errdefer ctx.gpa.free(inputs_path);
     errdefer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -4704,6 +4706,7 @@ fn hotReloadChooseImageAllocation(
 fn runHotReloadDevShim(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     exe_path: []const u8,
     shm_handle: SharedMemoryHandle,
     args: cli_args.RunArgs,
@@ -4809,6 +4812,7 @@ fn runHotReloadDevShim(
             active_rebuild = spawnHotReloadRebuild(
                 ctx,
                 arg0,
+                scratch_dir,
                 args,
                 selected_target,
                 shm_handle,
@@ -16454,7 +16458,7 @@ const WatchReadInputsError = WatchCollectPathsError || WatchSnapshotError || err
 const WatcherStartError = std.Thread.SpawnError || error{ AlreadyStarted, UnsupportedWatchMode, WatchBackendFailed };
 const WatchRefreshError = WatchSnapshotError || WatcherStartError;
 const WatchChangeError = WatchRefreshError;
-const WatchInputsPathError = Allocator.Error || std.Io.Dir.CreateDirPathError;
+const WatchInputsPathError = Allocator.Error || CliError;
 const WatchSpawnChildError = Allocator.Error || std.process.SpawnError || std.Thread.SpawnError;
 const CliOutputWriteError = error{WriteFailed};
 const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Timeout.Error || std.process.Child.WaitError;
@@ -17183,14 +17187,21 @@ fn waitForWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *WatchStat
     }
 }
 
-fn createWatchInputsPath(ctx: *CliCtx) WatchInputsPathError![]const u8 {
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, ".zig-cache");
+/// Creates the invocation's scratch directory under Roc's cache, which holds
+/// the inputs files a watcher's child builds write.
+fn createWatchScratchDir(ctx: *CliCtx) CliError![]const u8 {
+    return createUniqueTempDir(ctx) catch |err| ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+}
 
+/// A fresh path, inside `scratch_dir`, for one child build's inputs file.
+fn createWatchInputsPath(ctx: *CliCtx, scratch_dir: []const u8) Allocator.Error![]const u8 {
     var random: [16]u8 = undefined;
     ctx.io.std_io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
+    const file_name = try std.fmt.allocPrint(ctx.gpa, "roc-watch-{s}.inputs", .{hex[0..]});
+    defer ctx.gpa.free(file_name);
 
-    return std.fmt.allocPrint(ctx.gpa, ".zig-cache/roc-watch-{s}.inputs", .{hex[0..]});
+    return std.fs.path.join(ctx.gpa, &.{ scratch_dir, file_name });
 }
 
 fn watchExtraPaths(command: WatchCommand) [2]?[]const u8 {
@@ -17489,9 +17500,11 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(command, &extra_buf);
 
+    const scratch_dir = try createWatchScratchDir(ctx);
+
     var first_run = true;
     while (true) {
-        const inputs_path = try createWatchInputsPath(ctx);
+        const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 

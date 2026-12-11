@@ -618,6 +618,7 @@ const CustomCase = enum {
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
+    issue_13420_watch_leaves_no_zig_cache_in_cwd,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -3193,6 +3194,7 @@ const subcommand_cases = [_]CliCase{
     // `roc run` reports, instead of accepting the app.
     .{ .id = 0, .suite = .subcommands, .name = "issue 11714: check and build reject an absolute platform path", .body = .{ .custom = .absolute_platform_path_check_build_reject } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -7463,6 +7465,7 @@ fn runCustomCase(
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
+        .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -8160,6 +8163,54 @@ fn customWatchCompletedRunRefreshReruns(
     std.Io.Dir.cwd().access(io, marker_path, .{}) catch |err| {
         return customFailure(allocator, timer, "watch wrapper did not record the post-child source edit: {}", .{err});
     };
+
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/13420
+// `roc check --watch` run from an app's directory must not create anything in
+// that working directory: the watch-inputs file belongs under Roc's cache or
+// the system temporary directory, so no `.zig-cache/` may appear there.
+fn customIssue13420WatchLeavesNoZigCacheInCwd(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate watch app path: {}", .{err});
+    defer allocator.free(app_path);
+
+    const zig_cache_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, ".zig-cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate .zig-cache path: {}", .{err});
+    defer allocator.free(zig_cache_path);
+
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = "main! = |_| Ok({})\n" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write watch app: {}", .{err});
+
+    const remaining_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check --watch started");
+    const child_timeout_ms = @min(remaining_timeout_ms, 5_000);
+    const result = runRawInEnv(
+        io,
+        allocator,
+        env,
+        &.{ roc_binary_path, "check", "--watch", "--no-cache", "main.roc" },
+        env.dirs.work_dir,
+        null,
+        child_timeout_ms,
+    ) catch |err| return customInfraFailure(allocator, timer, "roc check --watch spawn error: {}", .{err});
+
+    if (!processTimedOut(result.stderr)) {
+        return customFailure(allocator, timer, "roc check --watch exited before timeout", .{});
+    }
+    if (std.mem.find(u8, result.stdout, "No errors found") == null) {
+        return customFailure(allocator, timer, "watch output did not contain a successful check run", .{});
+    }
+    if (std.Io.Dir.cwd().access(io, zig_cache_path, .{})) |_| {
+        return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
+    } else |_| {}
 
     return null;
 }
