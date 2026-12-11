@@ -3650,23 +3650,23 @@ final instruction numbering follows the completed block order.
 
 An entry-block slot is allocated for the whole activation, so LLVM can overlap
 two slots only through `llvm.lifetime.start` and `llvm.lifetime.end`. The LLVM
-backend brackets the slot of every local whose address it passes to an
-out-of-line Roc procedure call (a result returned through memory, or an
-argument passed by pointer), an explicit RC helper call, or a low-level
-operation's operand that `ValuePlan.lowLevelAccess` declares is accessed by
-address, with markers at that storage owner's exact lifetime boundaries, which
-the shared LIR stack planner solves over the procedure's explicit control-flow
-graph. A builtin reads and writes those operands only during its own
-statement. Other slots carry no markers: SROA removes slots whose addresses
-never escape, and markers on them would only add optimizer work. RC argument
-emission and lifetime planning share the same size rule: small values use the
-shared RC scratch slot; larger values pass their own storage. Views and parts
-extend their owner's lifetime: a view's definition writes none of its owner's
-bytes, the owner's first part's definition starts them, and each later part's
-keeps the bytes before it live. Procedure arguments, which the prologue
-writes, and locals in deferred string-match captures, which the backend
-materializes outside the statements that access them, keep their activation
-lifetime.
+backend brackets every slot that owns a local's bytes with markers at that
+storage owner's exact lifetime boundaries, which the shared LIR stack planner
+solves over the procedure's explicit control-flow graph. Which slots survive
+optimization is LLVM's decision, not something the backend can predict: SROA
+removes a slot only when it can rewrite every access to it, and memcpy
+optimization moves block copies, so a slot that no call ever receives can
+still be filled before an opaque call and read after it. A slot SROA removes
+takes its markers with it. Only aggregates own slots, because a scalar local
+lives in SSA values. A builtin reads and writes the operands it takes by
+address only during its own statement. Views and parts extend their owner's
+lifetime: a view's definition writes none of its owner's bytes, the owner's
+first part's definition starts them, and each later part's keeps the bytes
+before it live. Procedure arguments, which the prologue writes, and locals in
+deferred string-match captures, which the backend materializes outside the
+statements that access them, keep their activation lifetime. So does a
+dynamic local's slot, which holds an address the backend sets outside the
+statements that access the local.
 
 The operands of a `str_from_parts` concatenation are copied into one array per
 procedure, sized for the procedure's largest concatenation, which the value
@@ -29661,19 +29661,28 @@ fields still updates them in place.
 
 A tag union qualifies through a payload view. The union must be owned, bound
 exactly once by a value-producing statement, and not a join parameter, and
-every occurrence of it must be a discriminant read, a borrowed pure alias, or
-exactly one borrowed `tag_payload_struct` view that owns every refcounted byte
-of the union (the union's other variants carry none). That view is the struct
-candidate, judged by the struct rules above; its takes spend the union's unit,
-and the union is the container ARC releases residually. No discriminant read of
-the union needs to exist: the residual dispatch reads the discriminant into its
-own `u32` scratch local, the width of every LIR tag id, so a payload view with
-no guarding switch, because tag reachability removed it or because the union
-has a single tag, qualifies exactly like a guarded one. A second view, a second
-variant, or any other occurrence of the union keeps its whole release. The
-shape this serves is a call returning `Try` of a record whose fields are moved
-out under `Ok`: without it every such field pays a retain and the whole result
-a release, on every call.
+every occurrence of it must be a discriminant read, a borrowed pure alias, an
+operand-position whole use, or exactly one borrowed `tag_payload_struct` view
+that owns every refcounted byte of the union (the union's other variants carry
+none). That view is the struct candidate, judged by the struct rules above;
+its takes spend the union's unit, and the union is the container ARC releases
+residually. No discriminant read of the union needs to exist: the residual
+dispatch reads the discriminant into its own `u32` scratch local, the width of
+every LIR tag id, so a payload view with no guarding switch, because tag
+reachability removed it or because the union has a single tag, qualifies
+exactly like a guarded one. A second view, a second variant, or any other
+occurrence of the union keeps its whole release. The shape this serves is a
+call returning `Try` of a record whose fields are moved out under `Ok`:
+without it every such field pays a retain and the whole result a release, on
+every call.
+
+A whole use of the union, and each mention of a result a call or low-level
+operation lends from it, observes every slot of the view, so no take may run
+before it on any path. The view's flow follows every path from the view's
+definition, so a whole use the flow never reaches follows no take and rejects
+none. This lets `Dict.remove` take apart the lists of
+`match dict { HashMap(data) => ... }` while another branch, in `Dict.remove`
+or in a caller it was inlined into, passes the whole dictionary on.
 
 A held tag-union view qualifies the same way. A borrowed tag union read out of
 a container (or out of a view the container holds) is solved as a take of its

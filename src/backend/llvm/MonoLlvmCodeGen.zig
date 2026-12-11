@@ -3091,7 +3091,7 @@ pub const MonoLlvmCodeGen = struct {
                 return error.CompilationFailed;
             };
             defer self.slot_lifetimes.clear();
-            try self.slot_lifetimes.plan(self.store, body, self.store.getLocalSpan(proc.args), AddressedCallLocals{ .codegen = self });
+            try self.slot_lifetimes.plan(self.store, body, self.store.getLocalSpan(proc.args), SlotOwners{ .codegen = self });
             try self.compileStmt(body);
             if (!self.currentBlockHasTerminator()) {
                 if (self.fast_ret_registers != null) {
@@ -5415,80 +5415,32 @@ pub const MonoLlvmCodeGen = struct {
         return self.inline_everywhere.items.len > @backingInt(proc_id) and self.inline_everywhere.items[@backingInt(proc_id)];
     }
 
-    /// The local addresses passed to out-of-line procedures, explicit RC
-    /// helpers, and low-level operations. Procedure calls follow the fast
-    /// ABI; RC calls follow the same scratch-versus-local rule as emission;
-    /// low-level operations follow `ValuePlan.lowLevelAccess`. No ownership
-    /// is inferred here.
-    const AddressedCallLocals = struct {
+    /// The storage owners `SlotLifetimes` gives exact lifetimes.
+    const SlotOwners = struct {
         codegen: *MonoLlvmCodeGen,
 
-        pub const AppendError = Error;
-
-        pub fn storageRoot(self: AddressedCallLocals, local: LocalId) LocalId {
+        pub fn storageRoot(self: SlotOwners, local: LocalId) LocalId {
             return self.codegen.value_plan.storageRoot(local);
         }
 
-        pub fn ownerDefinition(self: AddressedCallLocals, local: LocalId) lir.StackPlan.AliasDefinition {
+        pub fn ownerDefinition(self: SlotOwners, local: LocalId) lir.StackPlan.AliasDefinition {
             return self.codegen.value_plan.ownerDefinition(local);
         }
 
-        pub fn isDeferredCapture(self: AddressedCallLocals, local: LocalId) bool {
+        /// Whether `local` has its own entry-block slot holding its bytes.
+        /// A dynamic local's slot holds an address that the backend sets
+        /// outside the statements accessing the local (its `frame_alloc`,
+        /// the defining `dyn` statement, or the prologue), and a `frame`
+        /// local's slot is an entry of the shared frame-slot array.
+        pub fn ownsSlot(self: SlotOwners, local: LocalId) bool {
+            const codegen = self.codegen;
+            if (codegen.isSsaLocal(local) or codegen.value_plan.place(local) != .slot) return false;
+            if (codegen.localDyn(local) != null) return false;
+            return codegen.layoutByteSize(codegen.localLayout(local)) != 0;
+        }
+
+        pub fn isDeferredCapture(self: SlotOwners, local: LocalId) bool {
             return self.codegen.value_plan.isDeferredCapture(local);
-        }
-
-        fn appendLowLevelOperand(self: AddressedCallLocals, local: LocalId, access: ValuePlan.Access, out: *std.ArrayList(LocalId)) AppendError!void {
-            const codegen = self.codegen;
-            if (access != .address or codegen.isSsaLocal(local) or codegen.localDyn(local) != null) return;
-            if (codegen.layoutByteSize(codegen.localLayout(local)) == 0) return;
-            try out.append(codegen.allocator, local);
-        }
-
-        pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
-            const codegen = self.codegen;
-            switch (stmt) {
-                inline .incref, .decref, .decref_if_initialized, .free => |rc| {
-                    if (codegen.localDyn(rc.value) == null and rcUsesLocalSlot(codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
-                        try out.append(codegen.allocator, rc.value);
-                    }
-                    return;
-                },
-                .assign_call => {},
-                // A builtin reads and writes the operands it takes by address
-                // only during its own statement.
-                .assign_low_level => |assign| {
-                    if (codegen.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) return;
-                    const access = ValuePlan.lowLevelAccess(assign.op);
-                    try self.appendLowLevelOperand(assign.target, access.target(), out);
-                    const args = codegen.store.getLocalSpan(assign.args);
-                    for (0..args.len) |i| try self.appendLowLevelOperand(GuardedList.at(args, i), access.arg(i), out);
-                    return;
-                },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return,
-            }
-            const call = stmt.assign_call;
-            if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return;
-            const proc = codegen.store.getProcSpec(call.proc);
-            if (proc.hosted.get() != null) return;
-            if (!codegen.enable_default_platform_diagnostics and codegen.inlineEverywhere(call.proc)) return;
-            if (codegen.fast_registry.get(@backingInt(call.proc)) == null) {
-                try out.append(codegen.allocator, call.target);
-                return;
-            }
-            const sig = codegen.fastSignatureOf(call.proc);
-            // A dynamic local's slot holds an address; the bytes it names
-            // live elsewhere.
-            if ((sig.lowered.ret == .indirect or sig.dyn_result_index != null) and codegen.localDyn(call.target) == null) try out.append(codegen.allocator, call.target);
-            const args = codegen.store.getLocalSpan(call.args);
-            const params = codegen.store.getLocalSpan(proc.args);
-            for (sig.lowered.args, 0..) |placement, i| {
-                const arg = GuardedList.at(args, i);
-                if (codegen.localDyn(GuardedList.at(params, i)) != null) {
-                    if (codegen.localDyn(arg) == null and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
-                    continue;
-                }
-                if (placement == .indirect and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
-            }
         }
     };
 
@@ -13793,7 +13745,7 @@ pub const MonoLlvmCodeGen = struct {
     }
 
     /// Byte size of the shared scratch slot for RC-helper arguments; values
-    /// wider than this pass their own slot pointer as before.
+    /// wider than this pass their own slot pointer.
     const rc_arg_scratch_size = 64;
 
     fn rcUsesLocalSlot(size: u32) bool {
