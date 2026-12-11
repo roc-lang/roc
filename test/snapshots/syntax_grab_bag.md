@@ -243,6 +243,7 @@ VAR NAME MISSING `$` - syntax_grab_bag.md:146:6:146:12
 NAME NOT IN SCOPE - syntax_grab_bag.md:147:9:147:13
 NAME NOT IN SCOPE - syntax_grab_bag.md:158:2:158:11
 NAME NOT IN SCOPE - syntax_grab_bag.md:178:63:178:69
+DUPLICATE DEFINITION - syntax_grab_bag.md:179:2:179:7
 NAME NOT IN SCOPE - syntax_grab_bag.md:179:42:179:48
 INVALID ASSIGNMENT TO ITSELF - syntax_grab_bag.md:179:50:179:55
 NAME NOT IN SCOPE - syntax_grab_bag.md:183:3:183:7
@@ -659,6 +660,27 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(line-break)
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 178 63) (end 178 69) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", baz: tag, qux: Ok(world), punned }"))))
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 179 2) (end 179 7))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "syntax_grab_bag.md") (start 179 2) (end 179 7) (annotation error) (line-text "\ttuple = (123, \"World\", tag, Ok(world), (nested, tuple), [1, 2, 3])"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " was already defined in ")
+			(source-location
+				(file "syntax_grab_bag.md")
+				(line 201)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "syntax_grab_bag.md") (start 201 1) (end 201 25) (annotation dim) (line-text "tuple : Value((a, b, c))"))))
 	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
