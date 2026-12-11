@@ -60914,8 +60914,11 @@ fn satisfyDerivedCodecForShape(
         );
     };
     switch (support) {
-        .supported => if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
-            try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+        .supported => {
+            if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
+            if (!try self.deferGeneratedCodecConstraintToFinalization(deferred, constraint)) {
+                try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
+            }
         },
         .unresolved => {
             if (!is_numeric_default_pass or try self.deferredHasPendingOpenLiteral(direction, deferred)) {
@@ -60935,6 +60938,7 @@ fn satisfyDerivedCodecForShape(
             } else if (try self.closeRecordRowForDerivedCodec(direction, deferred.var_, env)) {
                 // Nothing further will arrive to close the row, so the
                 // fields it has are the fields it gets.
+                if (try self.waitForDerivedCodecTarget(direction, deferred, constraint, env)) return .redeferred;
                 try self.satisfyImplicitCodecConstraint(direction, deferred.var_, constraint, env, region, failure_expr);
             } else {
                 try self.reportConstraintError(deferred.var_, constraint, .not_nominal, env, failure_expr);
@@ -60943,6 +60947,116 @@ fn satisfyDerivedCodecForShape(
         .unsupported => return .unsupported,
     }
     return .done;
+}
+
+/// Whether a derived codec about to be generated for `deferred`'s receiver
+/// waits instead. The derivation instantiates the codec method of every nested
+/// nominal it reaches; one that this module has not checked yet is a dispatch
+/// target like any other, so the obligation waits for it exactly as an
+/// ordinary dispatch to it would.
+fn waitForDerivedCodecTarget(
+    self: *Self,
+    direction: DerivedCodecDirection,
+    deferred: DeferredConstraintCheck,
+    constraint: StaticDispatchConstraint,
+    env: *Env,
+) Allocator.Error!bool {
+    const target_def_idx = (try self.derivedCodecUncheckedTarget(direction, deferred.var_)) orelse return false;
+    try self.deferDispatchObligationForUncheckedTarget(deferred, constraint, target_def_idx, env);
+    return true;
+}
+
+/// The first codec method of this module, unchecked and unannotated, that a
+/// derived codec for `root` reaches: the declared `parser_for` or
+/// `encoder_for` of a nominal nested in the shape, through record fields, tag
+/// payloads, tuple elements, builtin container payloads, and the arguments and
+/// backing of every nominal whose codec the compiler generates.
+///
+/// Static dispatch is type-directed, so the check order does not place such
+/// a method before the definitions whose codecs reach it, and the derivation
+/// would otherwise read its unchecked type.
+fn derivedCodecUncheckedTarget(self: *Self, direction: DerivedCodecDirection, root: Var) Allocator.Error!?CIR.Def.Idx {
+    const method_name, const kind: CIR.DerivedMethodKind = switch (direction) {
+        .parse => .{ self.cir.idents.parser_for, .parser },
+        .encode => .{ self.cir.idents.encoder_for, .encoder },
+    };
+    var pending = std.ArrayListUnmanaged(Var).empty;
+    defer pending.deinit(self.gpa);
+    // Only a nominal's backing can lead back to a type already queued.
+    var walked_backings = std.AutoHashMapUnmanaged(types_mod.NominalDecl.Idx, void).empty;
+    defer walked_backings.deinit(self.gpa);
+    try pending.append(self.gpa, root);
+    while (pending.pop()) |var_| {
+        switch (self.types.resolveVar(var_).desc.content) {
+            .alias => |alias| try pending.append(self.gpa, self.types.getAliasBackingVar(alias)),
+            .structure => |structure| switch (structure) {
+                .record => |record| {
+                    try pending.append(self.gpa, record.ext);
+                    for (self.types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        try pending.append(self.gpa, presence.typeVar());
+                    }
+                },
+                .tag_union => |tag_union| {
+                    try pending.append(self.gpa, tag_union.ext);
+                    for (self.types.getTagsSlice(tag_union.tags).items(.args)) |args| {
+                        try pending.appendSlice(self.gpa, self.types.sliceVars(args));
+                    }
+                },
+                .tuple => |tuple| try pending.appendSlice(self.gpa, self.types.sliceVars(tuple.elems)),
+                .nominal_type => |nominal| {
+                    // The derivation walks into the payloads of builtin
+                    // containers, and every other builtin's codec is checked.
+                    if (nominal.originIsBuiltin()) {
+                        try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                        continue;
+                    }
+                    const owner_env, const owner_is_this_module = self.ownerEnvForOriginModule(
+                        nominal.origin_module,
+                        nominal.sourceDeclOptional(),
+                        false,
+                        "derived codec target",
+                    );
+                    const method = self.lookupStaticDispatchMethodBinding(
+                        owner_env,
+                        nominal.sourceDeclOptional(),
+                        self.cir,
+                        method_name,
+                    ) orelse continue;
+                    if (!isGeneratedStructuralCodecMethodBinding(method, kind)) {
+                        // A declared codec's requirements on the type's
+                        // arguments are ordinary dispatch obligations of its
+                        // instantiation, which wait on their own targets.
+                        if (self.uncheckedLocalDispatchTarget(method)) |def_idx| return def_idx;
+                        continue;
+                    }
+                    // The derivation walks the backing with these arguments
+                    // substituted. Another module's backing names this
+                    // module's types only through them.
+                    try pending.appendSlice(self.gpa, self.types.sliceNominalArgs(nominal));
+                    if (!owner_is_this_module) continue;
+                    const decl_idx = self.types.lookupNominalDecl(nominal) orelse continue;
+                    if ((try walked_backings.getOrPut(self.gpa, decl_idx)).found_existing) continue;
+                    try pending.append(self.gpa, self.types.getNominalDecl(decl_idx).backing);
+                },
+                .fn_pure, .fn_effectful, .fn_unbound, .empty_record, .empty_tag_union => {},
+            },
+            .flex, .rigid, .err, .field_presence => {},
+        }
+    }
+    return null;
+}
+
+/// The method's definition when it is a top-level definition of this module
+/// that has neither been checked nor declared a scheme by an annotation.
+fn uncheckedLocalDispatchTarget(self: *const Self, method: StaticDispatchMethodBinding) ?CIR.Def.Idx {
+    if (!method.is_this_module) return null;
+    const def_idx = method.binding.def_idx;
+    if (self.predeclaredSchemeVar(def_idx) != null) return null;
+    const target = self.topLevelPattern(self.cir.store.getDef(def_idx).pattern) orelse return null;
+    return switch (target.status) {
+        .not_processed => def_idx,
+        .processing, .processed => null,
+    };
 }
 
 fn satisfyImplicitCodecConstraint(

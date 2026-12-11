@@ -10,7 +10,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 
 MyTry : Try(List(U64), U8)
 
-h = |t| match t {
+h = |value| match value {
     Ok(x) => x
     _ => []
 }

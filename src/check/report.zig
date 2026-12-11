@@ -6915,10 +6915,16 @@ pub const ReportBuilder = struct {
     }
 
     fn buildRedundantPatternReport(self: *Self, data: RedundantPattern) Allocator.Error!Report {
-        return self.buildUselessPatternReport("Redundant Pattern", data.match_expr, data.branch_index, data.part, "is redundant.", .{
-            .one = "This pattern can never match because earlier patterns already cover all the values it would match.",
-            .many = "These patterns can never match because earlier patterns already cover all the values they would match.",
-        });
+        const branch_patterns = self.uselessPatternBranchPatterns(data.match_expr, data.branch_index);
+        var report = try self.beginUselessPatternReport("Redundant Pattern", branch_patterns, data.branch_index, data.part, "is redundant.");
+        errdefer report.deinit();
+        try D.renderSlice(&.{
+            D.bytes(if (data.part.alternativeIndex() == null)
+                "Earlier branches already handle every case covered by this branch, so it will never run."
+            else
+                "Earlier patterns already handle every case covered by this pattern, so it will never match."),
+        }, self, &report);
+        return report;
     }
 
     fn buildUnmatchablePatternReport(self: *Self, data: UnmatchablePattern) Allocator.Error!Report {

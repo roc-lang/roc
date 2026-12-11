@@ -23,10 +23,10 @@ Format := [Default].{
 	}
 
 	encode_str : Str, U64 -> Try(U64, [])
-	encode_str = |value, state| Ok(state + Str.count_utf8_bytes(value))
+	encode_str = |text, state| Ok(state + Str.count_utf8_bytes(text))
 
 	encode_u64 : U64, U64 -> Try(U64, [])
-	encode_u64 = |value, state| Ok(state + value)
+	encode_u64 = |number, state| Ok(state + number)
 }
 
 Value : { count : U64, foo_bar : Str }
