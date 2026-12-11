@@ -5135,7 +5135,13 @@ pub const MonoLlvmCodeGen = struct {
                     const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
                     const bytes = try self.bytesAddress(assign.op.source);
                     switch (assign.op.kind) {
-                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{ desc, bytes, try self.intValue(.i32, assign.op.index) }),
+                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                            desc, bytes,
+                            switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                                .index => |field_index| try self.dynIndexValue(field_index),
+                                .rest => unreachable, // the rest of an open row's record is never boxable
+                            },
+                        }),
                         .tag_payload_struct => _ = try self.callBoxyRuntime("roc_desc_tag_payload_release_box", .void, &.{ ptr_ty, ptr_ty }, &.{ desc, bytes }),
                         .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => unreachable, // ARC stamps only field and whole-payload takes
                     }
@@ -5300,7 +5306,12 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitAssignRef(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LIR.RefOp) Error!void {
         if (op.kind == .field and self.localDyn(op.source) != null) {
-            return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = .{ .immediate = op.index } } });
+            switch (self.store.dynFieldAccess(op.source, op.index)) {
+                .index => |field_index| return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = field_index } }),
+                // The rest of an open row's record is the record's own bytes
+                // (`LIR.ProductShape.positions`).
+                .rest => return self.bindComponentAddress(target, try self.bytesAddress(op.source)),
+            }
         }
         if (op.kind == .tag_payload_struct and self.localDyn(op.source) != null) {
             return self.emitDyn(target, .{ .tag_payload_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .payload_index = 0 } });
