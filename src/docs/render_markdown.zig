@@ -1276,6 +1276,21 @@ fn expectInline(gpa: Allocator, text: []const u8, expected: []const u8) (RenderE
     try testing.expectEqualStrings(expected, aw.written());
 }
 
+fn renderInlineForTest(gpa: Allocator, text: []const u8) RenderError![]u8 {
+    var aw = std.Io.Writer.Allocating.init(gpa);
+    errdefer aw.deinit();
+    var slugger = Slugger.init(gpa);
+    defer slugger.deinit();
+    var rctx = RenderCtx{
+        .w = &aw.writer,
+        .gpa = gpa,
+        .articles = &[_]Article{},
+        .slugger = &slugger,
+    };
+    try renderInline(&rctx, text);
+    return aw.toOwnedSlice();
+}
+
 fn expectBody(gpa: Allocator, article: *const Article, needle: []const u8) (RenderError || error{NeedleNotFound})!void {
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
@@ -1567,6 +1582,43 @@ test "renderDocComment passes link URLs through and hands brackets to the hook" 
 
     // A bracket the hook declines stays literal text.
     try expectDocComment(gpa, "An [unclosed bracket.\n", "<p>An [unclosed bracket.</p>");
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13454
+// A link whose URL uses a script-capable scheme (`javascript:`, `data:`,
+// `vbscript:`, in any letter case) must never reach an `href`, in doc comments
+// or langref articles; clicking such a link would run attacker-chosen script.
+test "Markdown links never emit a script-capable URL scheme into href" {
+    const gpa = testing.allocator;
+    const urls = [_][]const u8{
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "javascript://%0aalert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+    };
+    const forbidden = [_][]const u8{ "href=\"javascript:", "href=\"data:", "href=\"vbscript:" };
+
+    for (urls) |url| {
+        const doc = try std.fmt.allocPrint(gpa, "Click [here]({s}).\n", .{url});
+        defer gpa.free(doc);
+
+        const doc_html = try renderDocCommentForTest(gpa, doc);
+        defer gpa.free(doc_html);
+        const inline_html = try renderInlineForTest(gpa, doc);
+        defer gpa.free(inline_html);
+
+        for ([_][]const u8{ doc_html, inline_html }) |html| {
+            const lower = try std.ascii.allocLowerString(gpa, html);
+            defer gpa.free(lower);
+            for (forbidden) |needle| {
+                testing.expect(std.mem.find(u8, lower, needle) == null) catch |err| {
+                    std.debug.print("unsafe href for URL {s}:\n{s}\n", .{ url, html });
+                    return err;
+                };
+            }
+        }
+    }
 }
 
 test "bidi controls render as visible text in documentation" {
