@@ -173,6 +173,9 @@ pub const Walker = struct {
     /// The first listed module of each checked identity.
     by_key: std.AutoHashMapUnmanaged([32]u8, u32),
     root_ordinals: std.AutoHashMapUnmanaged(RootKey, u32),
+    /// The ordinals of every listed instance root of each polymorphic
+    /// constant, by the constant's module and root.
+    instance_ordinals: std.AutoHashMapUnmanaged(RootKey, std.ArrayList(u32)),
     /// Per module, the walk that last reached each of its templates.
     visited: [][]u32,
     /// Per module, the summary that last reached each of its evidence nodes.
@@ -215,9 +218,16 @@ pub const Walker = struct {
         }
         var root_ordinals = std.AutoHashMapUnmanaged(RootKey, u32).empty;
         errdefer root_ordinals.deinit(allocator);
+        var instance_ordinals = std.AutoHashMapUnmanaged(RootKey, std.ArrayList(u32)).empty;
+        errdefer deinitInstanceOrdinals(allocator, &instance_ordinals);
         for (roots, 0..) |root, ordinal| {
             const entry = try root_ordinals.getOrPut(allocator, .{ .module = modules[root.module].key.digest().bytes, .root = root.root });
             if (!entry.found_existing) entry.value_ptr.* = @intCast(ordinal);
+            const argument = modules[root.module].compile_time_roots.root(root.root).literal_argument orelse continue;
+            if (argument.site.kind != .constant_instance) continue;
+            const instances = try instance_ordinals.getOrPut(allocator, .{ .module = argument.site.module.bytes, .root = argument.site.constantRoot() });
+            if (!instances.found_existing) instances.value_ptr.* = .empty;
+            try instances.value_ptr.append(allocator, @intCast(ordinal));
         }
         const visited = try walkStamps(allocator, modules, struct {
             fn count(module: *const checked.ImportedModuleView) usize {
@@ -237,7 +247,13 @@ pub const Walker = struct {
             }
         }.count);
         errdefer freeStamps(allocator, visited_derivations);
-        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .visited = visited, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
+        return .{ .allocator = allocator, .modules = modules, .by_key = by_key, .root_ordinals = root_ordinals, .instance_ordinals = instance_ordinals, .visited = visited, .visited_nodes = visited_nodes, .visited_derivations = visited_derivations };
+    }
+
+    fn deinitInstanceOrdinals(allocator: Allocator, instance_ordinals: *std.AutoHashMapUnmanaged(RootKey, std.ArrayList(u32))) void {
+        var it = instance_ordinals.valueIterator();
+        while (it.next()) |ordinals| ordinals.deinit(allocator);
+        instance_ordinals.deinit(allocator);
     }
 
     /// Per module, a zeroed walk stamp per item `count` counts.
@@ -273,6 +289,7 @@ pub const Walker = struct {
         self.nodes.deinit(self.allocator);
         self.derivations.deinit(self.allocator);
         self.root_ordinals.deinit(self.allocator);
+        deinitInstanceOrdinals(self.allocator, &self.instance_ordinals);
         self.by_key.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.reads.deinit(self.allocator);
@@ -327,12 +344,23 @@ pub const Walker = struct {
     /// scheme its edge instantiates. When that scheme is the constant's own,
     /// the wrapper's body reads the other instances the edge supplies, the
     /// ones it forwards (`mk(empty)` for `wrap = mk(empty)`), so the root
-    /// reads every other root the edge names. An instance the edge supplies
-    /// to a scheme it is forwarded through reads none of its siblings.
+    /// reads every other root the edge names. Whatever frame the wrapper is
+    /// called in, it reads an instance of each other polymorphic constant
+    /// its scheme requires: the one its frame names, through edges it is
+    /// forwarded along, or derives from the frame's types (a canonical
+    /// instance's sealed types). The root reads every instance of each such
+    /// constant, which includes that one.
     fn walkConstantInstance(self: *Walker, module: u32, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
         const site_module = self.moduleOf(argument.site.module) orelse return;
         const wrapper = self.rootWrapper(site_module, argument.site.constantRoot()) orelse return;
         try self.pending.append(self.allocator, wrapper);
+        const templates = self.modules[wrapper.module].checked_procedure_templates;
+        for (templates.templateLiteralRequirements(&templates.templates.items()[@backingInt(wrapper.template)])) |requirement| {
+            if (requirement.site.kind != .constant_instance) continue;
+            if (requirement.site.module.eql(argument.site.module) and requirement.site.node == argument.site.node) continue;
+            const instances = self.instance_ordinals.get(.{ .module = requirement.site.module.bytes, .root = requirement.site.constantRoot() }) orelse continue;
+            for (instances.items) |ordinal| try self.reads.append(self.allocator, .{ .producer = ordinal });
+        }
         const callee = self.edgeCallee(module, argument.edge) orelse return;
         if (callee.module != wrapper.module or callee.template != wrapper.template) return;
         for (self.modules[module].checked_procedure_templates.literalEdgeArgs(argument.edge)) |arg| switch (arg) {
