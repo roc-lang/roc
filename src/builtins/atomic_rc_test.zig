@@ -277,3 +277,71 @@ test "releasing both references on one thread frees every allocation" {
         try std.testing.expectEqual(@as(isize, 0), host.liveAllocations());
     }
 }
+
+/// `Str.join_with` on a `List Str`, which consumes the list. The joined
+/// result is the caller's to release.
+const StrJoinWithListOfStrs = struct {
+    fn prepare(ops: *RocOps) RocList {
+        return ListOfStrs.prepare(ops);
+    }
+
+    fn release(l: RocList) void {
+        const ops = in_process_host.ops();
+        const joined = str.strJoinWithC(l, RocStr.empty(), ops);
+        joined.decref(ops);
+    }
+};
+
+// Two threads holding the last two references to a `List Str` both call
+// `Str.join_with`: exactly one of them must decref the element strings before
+// the list is freed, so no allocation stays live after the round.
+test "Str.join_with tears down the elements when two threads release the last two references" {
+    try std.testing.expectEqual(@as(usize, 0), try countLeakedRounds(StrJoinWithListOfStrs));
+}
+
+// One thread reads a shared allocation and then releases its reference; the
+// other thread waits until the uniqueness check reports the allocation unique
+// and then writes it in place, as an in-place update does. The reader's read
+// must happen before the writer's write, so ThreadSanitizer
+// (`zig build run-test-builtins-tsan`) must report no race.
+test "a uniqueness check orders a released reader's accesses before an in-place write" {
+    const payload_len = 64;
+    const round_count: usize = if (builtin.sanitize_thread) 2_000 else 20_000;
+
+    var host: ThreadSafeHost = .{};
+    host.init();
+    const saved_host = in_process_host.enter(&host.ops, null);
+    defer in_process_host.leave(saved_host);
+
+    const Roles = struct {
+        fn reader(payload: [*]u8) void {
+            var sum: usize = 0;
+            for (payload[0..payload_len]) |byte| sum +%= byte;
+            std.mem.doNotOptimizeAway(sum);
+            utils.decrefDataPtrC(payload, @alignOf(usize), false, in_process_host.ops());
+        }
+
+        fn writer(payload: [*]u8, ops: *RocOps) void {
+            while (!utils.isUnique(payload, ops)) std.atomic.spinLoopHint();
+            @memset(payload[0..payload_len], 0xa5);
+            utils.decrefDataPtrC(payload, @alignOf(usize), false, ops);
+        }
+
+        fn readerThread(h: *ThreadSafeHost, payload: [*]u8) void {
+            const saved = in_process_host.enter(&h.ops, null);
+            defer in_process_host.leave(saved);
+            reader(payload);
+        }
+    };
+
+    var round: usize = 0;
+    while (round < round_count) : (round += 1) {
+        const payload = utils.allocateWithRefcount(payload_len, @alignOf(usize), false, &host.ops);
+        @memset(payload[0..payload_len], 0x5a);
+        utils.increfDataPtr(payload, 1, .atomic, &host.ops);
+        const thread = try std.Thread.spawn(.{}, Roles.readerThread, .{ &host, payload });
+        Roles.writer(payload, &host.ops);
+        thread.join();
+    }
+    try std.testing.expectEqual(@as(isize, 0), host.liveAllocations());
+}
