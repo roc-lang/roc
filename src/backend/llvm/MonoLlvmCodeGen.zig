@@ -7203,7 +7203,7 @@ pub const MonoLlvmCodeGen = struct {
         const wip = self.wip orelse return error.CompilationFailed;
         const result_ty = self.scalarType(target_layout);
         if (operation == .mul and (target_layout == .i128 or target_layout == .u128)) {
-            return self.callI128MulOverflowBuiltin(lhs, rhs, target_layout == .u128);
+            return self.emitI128MulOverflow(lhs, rhs, target_layout == .u128);
         }
         const intrinsic: LlvmBuilder.Intrinsic = switch (operation) {
             .add => if (target_layout.isSigned()) .@"sadd.with.overflow" else .@"uadd.with.overflow",
@@ -7257,6 +7257,54 @@ pub const MonoLlvmCodeGen = struct {
         }
 
         return safe_rhs;
+    }
+
+    /// Checked 128-bit multiply. When both operands fit in 64 bits (sign- or
+    /// zero-extended to match the layout), one 64 x 64 -> 128 multiply is
+    /// exact and cannot overflow: the product's magnitude is at most 2^126
+    /// signed and below 2^128 unsigned. Every other pair takes the builtin as
+    /// the cold arm. The builtin stays a call rather than
+    /// `llvm.{s,u}mul.with.overflow.i128` because instruction selection lowers
+    /// those to compiler-rt libcalls (`__muloti4`) on some targets, which a
+    /// Roc object cannot link against (see `emitI128DivRem`).
+    fn emitI128MulOverflow(
+        self: *MonoLlvmCodeGen,
+        lhs: LlvmBuilder.Value,
+        rhs: LlvmBuilder.Value,
+        unsigned: bool,
+    ) Error!IntegerOverflowResult {
+        const builder, const wip = try self.builderAndWip();
+        const signed = !unsigned;
+        const lhs_narrow = try self.coerceScalar(lhs, .i64, false);
+        const rhs_narrow = try self.coerceScalar(rhs, .i64, false);
+        const lhs_wide = try self.coerceScalar(lhs_narrow, .i128, signed);
+        const rhs_wide = try self.coerceScalar(rhs_narrow, .i128, signed);
+        const lhs_fits = wip.icmp(.eq, lhs_wide, lhs, "") catch return error.OutOfMemory;
+        const rhs_fits = wip.icmp(.eq, rhs_wide, rhs, "") catch return error.OutOfMemory;
+        const both_fit = wip.bin(.@"and", lhs_fits, rhs_fits, "") catch return error.OutOfMemory;
+
+        const fast = wip.block(1, "mul128_fast") catch return error.OutOfMemory;
+        const slow = wip.block(1, "mul128_slow") catch return error.OutOfMemory;
+        const join = wip.block(2, "mul128_done") catch return error.OutOfMemory;
+        _ = wip.brCond(both_fit, fast, slow, .then_likely) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = fast };
+        const fast_value = wip.bin(if (signed) .@"mul nsw" else .@"mul nuw", lhs_wide, rhs_wide, "") catch return error.OutOfMemory;
+        _ = wip.br(join) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = slow };
+        self.enterInlineSlowArm();
+        const slow_result = try self.callI128MulOverflowBuiltin(lhs, rhs, unsigned);
+        self.leaveInlineSlowArm();
+        const slow_exit = wip.cursor.block;
+        _ = wip.br(join) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = join };
+        const value = wip.phi(.i128, "") catch return error.OutOfMemory;
+        value.finish(&.{ fast_value, slow_result.value }, &.{ fast, slow_exit }, wip);
+        const overflowed = wip.phi(.i1, "") catch return error.OutOfMemory;
+        overflowed.finish(&.{ builder.intValue(.i1, 0) catch return error.OutOfMemory, slow_result.overflowed }, &.{ fast, slow_exit }, wip);
+        return .{ .value = value.toValue(), .overflowed = overflowed.toValue() };
     }
 
     fn callI128MulOverflowBuiltin(
