@@ -124,7 +124,7 @@ test "issue 12030: Str passed where a number is needed has no conversion hint" {
         \\
         \\    U64
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );

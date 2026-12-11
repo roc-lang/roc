@@ -230,7 +230,7 @@ test "a string literal a later use gives a type without from_quote reports only 
         \\
         \\    Foo
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     });

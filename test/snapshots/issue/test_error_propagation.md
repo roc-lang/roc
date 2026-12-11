@@ -49,7 +49,7 @@ TYPE MISMATCH - test_error_propagation.md:6:9:6:15
 			(reflow "String literals can only have the type")
 			(reflow " ")
 			(annotated code "Str")
-			(reflow ", or a type with a")
+			(reflow ", or another type with a")
 			(reflow " ")
 			(annotated code "from_quote")
 			(reflow " ")

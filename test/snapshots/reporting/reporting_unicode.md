@@ -34,7 +34,7 @@ TYPE MISMATCH - reporting_unicode.md:2:12:2:25
 			(reflow "String literals can only have the type")
 			(reflow " ")
 			(annotated code "Str")
-			(reflow ", or a type with a")
+			(reflow ", or another type with a")
 			(reflow " ")
 			(annotated code "from_quote")
 			(reflow " ")
@@ -53,7 +53,8 @@ Other code expects this to have the type:
 
     U64
 
-String literals can only have the type Str, or a type with a from_quote method.
+String literals can only have the type Str, or another type with a from_quote
+method.
 
 ~~~
 # MARKDOWN
@@ -69,7 +70,7 @@ Other code expects this to have the type:
 
     U64
 
-String literals can only have the type `Str`, or a type with a `from_quote` method.
+String literals can only have the type `Str`, or another type with a `from_quote` method.
 
 ~~~
 # HTML
@@ -85,7 +86,7 @@ Other code expects this to have the type:<br>
 <br>
 <pre class="code-block">&nbsp;&nbsp;&nbsp;&nbsp;U64</pre><br>
 <br>
-String literals can only have the type <code class="code">Str</code>, or a type with a <code class="code">from_quote</code> method.</div>
+String literals can only have the type <code class="code">Str</code>, or another type with a <code class="code">from_quote</code> method.</div>
 </div>
 ~~~
 # LSP
@@ -98,5 +99,5 @@ Other code expects this to have the type:
 
   U64
 
-String literals can only have the type Str, or a type with a from_quote method.
+String literals can only have the type Str, or another type with a from_quote method.
 ~~~

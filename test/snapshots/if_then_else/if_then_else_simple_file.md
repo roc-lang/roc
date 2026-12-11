@@ -54,7 +54,7 @@ TYPE MISMATCH - if_then_else_simple_file.md:4:2:4:9
 			(reflow "String literals can only have the type")
 			(reflow " ")
 			(annotated code "Str")
-			(reflow ", or a type with a")
+			(reflow ", or another type with a")
 			(reflow " ")
 			(annotated code "from_quote")
 			(reflow " ")

@@ -3389,7 +3389,7 @@ pub const ReportBuilder = struct {
         try D.renderSlice(&.{
             D.bytes("String literals can only have the type"),
             D.bytes("Str").withAnnotation(.inline_code),
-            D.bytes(", or a type with a").withNoPrecedingSpace(),
+            D.bytes(", or another type with a").withNoPrecedingSpace(),
             D.bytes(method_name).withAnnotation(.inline_code),
             D.bytes("method."),
         }, self, report);

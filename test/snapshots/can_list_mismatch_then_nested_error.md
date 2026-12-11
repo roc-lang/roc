@@ -79,7 +79,7 @@ TYPE MISMATCH - can_list_mismatch_then_nested_error.md:1:18:1:25
 			(reflow "String literals can only have the type")
 			(reflow " ")
 			(annotated code "Str")
-			(reflow ", or a type with a")
+			(reflow ", or another type with a")
 			(reflow " ")
 			(annotated code "from_quote")
 			(reflow " ")

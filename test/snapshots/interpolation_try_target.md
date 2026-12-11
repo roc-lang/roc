@@ -43,7 +43,7 @@ TYPE MISMATCH - interpolation_try_target.md:9:11:9:34
 			(reflow "String literals can only have the type")
 			(reflow " ")
 			(annotated code "Str")
-			(reflow ", or a type with a")
+			(reflow ", or another type with a")
 			(reflow " ")
 			(annotated code "from_interpolation")
 			(reflow " ")

@@ -574,7 +574,7 @@ test "check type - record - opt - field supplied with wrong type" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -1621,7 +1621,7 @@ test "check type - list literal with annotated elem type rejects wrong element" 
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -3395,7 +3395,7 @@ test "check type - def - wrong arg" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -3638,7 +3638,7 @@ test "check type - def - call with mismatch arg" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4373,7 +4373,7 @@ test "check type - if else - different branch types 1" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4625,7 +4625,7 @@ test "check type - match - diff cond types 1" {
         \\
         \\    [True]
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -4677,7 +4677,7 @@ test "check type - match alternative binders reject incompatible types" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -5013,7 +5013,7 @@ test "check type - record - update - fail - field mismatch" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5040,7 +5040,7 @@ test "check type - record - update - fail - field mismatch 2" {
         \\
         \\    Dec
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -5096,7 +5096,7 @@ test "check type - record - update - fail 2" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );
@@ -8432,7 +8432,7 @@ test "check type - early return - fail" {
         \\
         \\    List(_a)
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8460,7 +8460,7 @@ test "check type - early return - ? - fail" {
         \\
         \\    Bool
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
@@ -8523,7 +8523,7 @@ test "check type - self recursive function - fibonacci - fail" {
         \\
         \\    U8
         \\
-        \\String literals can only have the type `Str`, or a type with a `from_quote` method.
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
         ,
