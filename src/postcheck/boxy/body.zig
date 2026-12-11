@@ -377,6 +377,23 @@ const AliasScope = struct {
     saved_env: types.Env,
 };
 
+/// A frame a literal chain's read set aside, saved before a scope was
+/// entered over it (`Builder.pushAliasScope`).
+const OverwrittenFrame = struct {
+    position: usize,
+    scope: AliasScope,
+};
+
+/// What `Builder.restoreFrames` puts back after a literal chain's read.
+const SetAsideFrames = struct {
+    /// `alias_scopes.items.len` before the read.
+    len: usize,
+    /// `set_aside_end` before the read.
+    end: usize,
+    /// `overwritten_frames.items.len` before the read.
+    overwritten: usize,
+};
+
 /// Where a literal chain frame's dictionaries come from: the evidence of the
 /// edge that entered it, read in the scope holding the edge.
 const DeferredDictionaries = struct {
@@ -629,6 +646,13 @@ pub const Builder = struct {
     /// side at one of its uses, innermost last. Each is a generalized scope
     /// nested inside the worker's own scopes.
     alias_scopes: std.ArrayList(AliasScope) = .empty,
+    /// While a literal chain reads in the scope holding a frame's edge
+    /// (`setAsideFrames`): the end of the frames it set aside, which stay in
+    /// place past `alias_scopes.items.len`. A scope entered over one of them
+    /// saves it to `overwritten_frames` first (`pushAliasScope`), so leaving
+    /// the read restores only the frames reading entered scopes over.
+    set_aside_end: usize = 0,
+    overwritten_frames: std.ArrayList(OverwrittenFrame) = .empty,
     /// The slot of each recursive value binder in scope (design.md
     /// "Recursive values"): a `Box` of a one-item tuple holding the value,
     /// which callables capture in place of the value.
@@ -879,6 +903,7 @@ pub const Builder = struct {
         self.frame_locals.deinit(self.allocator);
         self.binders.deinit(self.allocator);
         self.alias_scopes.deinit(self.allocator);
+        self.overwritten_frames.deinit(self.allocator);
         self.recursive_slots.deinit(self.allocator);
         self.declared_captures.deinit(self.allocator);
         self.root_thunks.deinit(self.allocator);
@@ -4881,6 +4906,42 @@ pub const Builder = struct {
         return .{ .position = position - 1, .index = forwarded };
     }
 
+    /// Enter `scope`. Entering it over a frame a literal chain's read set
+    /// aside saves that frame first (`set_aside_end`).
+    fn pushAliasScope(self: *Builder, scope: AliasScope) Allocator.Error!void {
+        const position = self.alias_scopes.items.len;
+        if (position < self.set_aside_end) {
+            try self.overwritten_frames.append(self.allocator, .{ .position = position, .scope = self.alias_scopes.items.ptr[position] });
+        }
+        try self.alias_scopes.append(self.allocator, scope);
+    }
+
+    /// Read in the scope holding an edge whose frames below it are the first
+    /// `frames` of `alias_scopes`, setting the frames above it aside in place
+    /// until `restoreFrames`. Setting them aside copies none of them, so a
+    /// chain whose every frame is read this way stays linear in its length.
+    fn setAsideFrames(self: *Builder, frames: usize) SetAsideFrames {
+        const len = self.alias_scopes.items.len;
+        const set_aside: SetAsideFrames = .{ .len = len, .end = self.set_aside_end, .overwritten = self.overwritten_frames.items.len };
+        self.set_aside_end = @max(self.set_aside_end, len);
+        // Not `shrinkRetainingCapacity`, which invalidates what it drops.
+        std.debug.assert(frames <= len);
+        self.alias_scopes.items.len = frames;
+        return set_aside;
+    }
+
+    /// Put back the frames `set_aside` set aside, newest overwrite first.
+    fn restoreFrames(self: *Builder, set_aside: SetAsideFrames) void {
+        // Nothing shrinks the list's capacity, so it still holds them.
+        std.debug.assert(self.alias_scopes.capacity >= set_aside.len);
+        self.alias_scopes.items.len = set_aside.len;
+        while (self.overwritten_frames.items.len > set_aside.overwritten) {
+            const overwritten = self.overwritten_frames.pop().?;
+            self.alias_scopes.items.ptr[overwritten.position] = overwritten.scope;
+        }
+        self.set_aside_end = set_aside.end;
+    }
+
     /// Literal argument `index` of `scope`, the frame at `position`, in the
     /// scope holding the frame's edge when it is deferred.
     fn composeFrameLiteral(self: *Builder, scope: AliasScope, position: usize, index: u32) Allocator.Error!Word {
@@ -4895,18 +4956,17 @@ pub const Builder = struct {
                 const saved_module = self.module;
                 const saved_view = self.view;
                 const saved_env = self.env;
-                const saved_scopes = self.alias_scopes.items.len;
+                // The edge's forwarded arguments name the frames below it.
+                const set_aside = self.setAsideFrames(position);
                 defer {
                     self.module = saved_module;
                     self.view = saved_view;
                     self.env = saved_env;
-                    self.alias_scopes.items.len = saved_scopes;
+                    self.restoreFrames(set_aside);
                 }
                 self.module = edge.module;
                 self.view = edge.view;
                 self.env = edge.env;
-                // The edge's forwarded arguments name the frames below it.
-                self.alias_scopes.items.len = position;
                 return switch (edge.args[index]) {
                     .root => |root| try self.composeRootThunk(root),
                     .forwarded => |forwarded| try self.scopeLiteral(.{ .depth = 0, .index = forwarded }),
@@ -5482,7 +5542,7 @@ pub const Builder = struct {
         self.module = target.module;
         self.view = self.program.module(target.module);
         self.env = env;
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = target.dictionary_params,
             .requirements = requirements,
             .dicts = &.{},
@@ -5509,7 +5569,7 @@ pub const Builder = struct {
             self.module = alias_step.module;
             self.view = self.program.module(alias_step.module);
             self.env = env;
-            try self.alias_scopes.append(self.allocator, .{
+            try self.pushAliasScope(.{
                 .params = try self.runtimeParams(alias_step.params),
                 .requirements = context,
                 .dicts = &.{},
@@ -5554,7 +5614,7 @@ pub const Builder = struct {
         self.module = alias_step.module;
         self.view = self.program.module(alias_step.module);
         self.env = env;
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = try self.runtimeParams(alias_step.params),
             .requirements = requirements,
             .dicts = &.{},
@@ -5583,7 +5643,7 @@ pub const Builder = struct {
         if (args.len != scheme.literal_requirements.len) invariant("a local scope's site has no literal arguments for its literal_requirements");
         const deferred: DeferredLiterals = .{ .edge = .{ .args = args, .module = self.module, .view = self.view, .env = self.env } };
         self.env = context.env;
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = scheme.dictionaries,
             .requirements = context,
             .dicts = &.{},
@@ -5606,7 +5666,7 @@ pub const Builder = struct {
         self.env = requirements.env;
         const literal_requirements: []const checked.LiteralRequirement = if (worker.literal_scopes.len == 0) &.{} else worker.literal_scopes[0];
         const params: []const u32 = if (worker.dict_scopes.len == 0) &.{} else worker.dict_scopes[0];
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = params,
             .requirements = requirements,
             .dicts = &.{},
@@ -5935,7 +5995,7 @@ pub const Builder = struct {
         const literal_args = self.view.view.checked_procedure_templates.literalEdgeArgs(self.useEdge(expr_id));
         if (literal_args.len != literals.len) invariant("an alias use has no literal arguments for its scheme's literal_requirements");
         for (literal_args, literals) |source, *word| word.* = try self.literalArg(source);
-        try self.alias_scopes.append(self.allocator, .{ .params = scheme.dictionaries, .requirements = context, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
+        try self.pushAliasScope(.{ .params = scheme.dictionaries, .requirements = context, .dicts = dicts, .literals = literals, .literal_requirements = scheme.literal_requirements, .saved_env = self.env });
         self.env = context.env;
         try self.push(.leave_alias_scope);
         try self.push(.{ .forwarded_lookup = .{ .expr = local.expr, .ty = use_ty } });
@@ -6080,7 +6140,7 @@ pub const Builder = struct {
         }
         if (scope.declaration != null) {
             self.env = .{ .module = self.module, .vars = declaring.scheme_vars, .bound = scope.bound };
-            try self.alias_scopes.append(self.allocator, .{
+            try self.pushAliasScope(.{
                 .params = declaring.dictionary_params,
                 .requirements = .{ .module = self.module, .params = if (declaring.dict_scope_params.len == 0) &.{} else declaring.dict_scope_params[0], .env = self.env },
                 .dicts = scope.dicts,
@@ -6370,7 +6430,7 @@ pub const Builder = struct {
         self.view = self.program.module(context.module);
         try self.view.bodies().demandIndex();
         self.env = context.env;
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = worker.dictionary_params,
             .requirements = context,
             .dicts = &.{},
@@ -6523,7 +6583,7 @@ pub const Builder = struct {
         const dicts = try self.localSchemeDictionaries(scheme, context, evidence, null);
         const literals = try arena.alloc(Word, scheme.literal_requirements.len);
         try self.fillLiteralArgs(null, .{ .use = use }, literals);
-        try self.alias_scopes.append(self.allocator, .{
+        try self.pushAliasScope(.{
             .params = scheme.dictionaries,
             .requirements = context,
             .dicts = dicts,
@@ -8676,7 +8736,7 @@ pub const Builder = struct {
             self.view = self.program.module(alias_step.module);
             self.env = requirements.env;
             self.alias_scopes.shrinkRetainingCapacity(saved_scopes);
-            try self.alias_scopes.append(self.allocator, .{ .params = try self.runtimeParams(alias_step.params), .requirements = requirements, .dicts = dicts, .literals = literals, .literal_requirements = &.{}, .saved_env = self.env });
+            try self.pushAliasScope(.{ .params = try self.runtimeParams(alias_step.params), .requirements = requirements, .dicts = dicts, .literals = literals, .literal_requirements = &.{}, .saved_env = self.env });
             self.foreign_scopes = saved_scopes;
             const lookup_subst = self.siteSubstitution(alias_step.lookup);
             const evidence = self.view.view.static_dispatch_plans.siteEvidence(alias_step.lookup) orelse &.{};
@@ -9258,21 +9318,18 @@ pub const Builder = struct {
         const saved_view = self.view;
         const saved_env = self.env;
         const saved_foreign = self.foreign_scopes;
-        // Reading can enter alias scopes over the frames below the edge.
-        const saved_frames = try self.program.arena.allocator().dupe(AliasScope, self.alias_scopes.items[deferred.frames..]);
+        const set_aside = self.setAsideFrames(deferred.frames);
         defer {
             self.module = saved_module;
             self.view = saved_view;
             self.env = saved_env;
             self.foreign_scopes = saved_foreign;
-            self.alias_scopes.shrinkRetainingCapacity(deferred.frames);
-            self.alias_scopes.appendSliceAssumeCapacity(saved_frames);
+            self.restoreFrames(set_aside);
         }
         self.module = deferred.module;
         self.view = deferred.view;
         self.env = deferred.env;
         self.foreign_scopes = deferred.foreign_scopes;
-        self.alias_scopes.shrinkRetainingCapacity(deferred.frames);
         const dictionary = if (param < deferred.evidence.len)
             try self.paramDictionary(deferred.evidence, param, deferred.context)
         else if (deferred.covered)
