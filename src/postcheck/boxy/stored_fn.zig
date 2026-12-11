@@ -1921,16 +1921,22 @@ const Decoder = struct {
                 };
                 return try program.literalThunkWorker(try self.workerAs(.scope), try program.arena.allocator().dupe(TypeId, bound), requirement);
             },
-            // The compile-time program read the root's slot; its value is
-            // stored now: a polymorphic constant's instance is restored by
-            // the reader's own thunk, any other root's by its wrapper.
+            // The compile-time program read the root's slot. A polymorphic
+            // constant's stored instance is restored by the reader's own
+            // thunk; an instance this program evaluates again, because the
+            // program that read its slot did not complete it, is read from
+            // its slot here too. Any other root is restored by its wrapper.
             .root_slot => {
                 const module_index = self.module();
                 const root: checked.ComptimeRootId = @fromBackingInt(self.word());
                 const ty = self.typeOf();
                 const compile_time_root = program.module(module_index).view.compile_time_roots.root(root);
                 const argument = compile_time_root.literal_argument orelse invariant("a root slot thunk's root records no literal argument");
-                if (argument.site.kind == .constant_instance) return try program.rootRestoreWorker(module_index, root, ty);
+                if (argument.site.kind == .constant_instance) {
+                    if (compile_time_root.payloadFor(.boxy) == .const_node) return try program.rootRestoreWorker(module_index, root, ty);
+                    if (!program.evaluatesRoot(module_index, root)) invariant("a stored function reads the slot of a constant instance that is neither stored nor evaluated by the reading program");
+                    return try program.rootSlotThunkWorker(module_index, root, ty);
+                }
                 const wrapper = program.wrapper_by_root.get(.{ .module = module_index, .root = root }) orelse
                     invariant("a literal argument root has no entry wrapper");
                 return try program.methodEntryWorker(try program.templateRefScopeWorker(wrapper));
