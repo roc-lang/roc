@@ -128,10 +128,11 @@ var lowered_arithmetic: LoweredArithmetic = .{};
 fn inspectArithmetic(store: *const lir.LirStore, _: *const @import("layout").Store) harness.LowerToLirHarnessError!void {
     lowered_arithmetic = .{};
     const stmts = store.getCFStmts();
-    var cold_branches = std.AutoHashMap(lir.LIR.CFStmtId, void).init(std.testing.allocator);
-    defer cold_branches.deinit();
+    const cold_branches = try std.testing.allocator.alloc(bool, stmts.len);
+    defer std.testing.allocator.free(cold_branches);
+    @memset(cold_branches, false);
     for (stmts) |stmt| {
-        if (stmt == .switch_stmt and stmt.switch_stmt.default_is_cold) try cold_branches.put(stmt.switch_stmt.default_branch, {});
+        if (stmt == .switch_stmt and stmt.switch_stmt.default_is_cold) cold_branches[@backingInt(stmt.switch_stmt.default_branch)] = true;
     }
     for (stmts, 0..) |stmt, index| {
         if (stmt != .assign_low_level) continue;
@@ -139,7 +140,7 @@ fn inspectArithmetic(store: *const lir.LirStore, _: *const @import("layout").Sto
         if (assign.op == .u128_mul_high) lowered_arithmetic.multiply_high = true;
         const result_layout = store.getLocal(assign.target).layout_idx;
         const general = if (assign.op == .dec_mul)
-            !cold_branches.contains(@fromBackingInt(@intCast(index)))
+            !cold_branches[index]
         else if (lir.LirStore.isLiteralOperandCandidate(assign.op))
             result_layout == .i128 or result_layout == .u128
         else

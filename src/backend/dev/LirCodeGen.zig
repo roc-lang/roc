@@ -10500,7 +10500,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn movedOffShiftCount(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
             if (isa != .x86_64 or reg != rcx) return .{ .reg = reg, .owned = false };
             const moved = try self.allocTempGeneral();
-            try self.codegen.emit.movRegReg(.w64, moved, reg);
+            try self.codegen.emit.movRegReg(widths.wide64_width, moved, reg);
             return .{ .reg = moved, .owned = true };
         }
 
@@ -10604,7 +10604,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn movedOffMulRegisters(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
             if (reg != .RAX and reg != .RDX) return .{ .reg = reg, .owned = false };
             const moved = try self.allocTempGeneral();
-            try self.codegen.emit.movRegReg(.w64, moved, reg);
+            try self.codegen.emit.movRegReg(widths.wide64_width, moved, reg);
             return .{ .reg = moved, .owned = true };
         }
 
