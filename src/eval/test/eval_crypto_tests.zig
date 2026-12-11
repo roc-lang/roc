@@ -159,6 +159,78 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        .name = "Crypto SHA256 digests differing in the first byte are unequal",
+        .source =
+        \\{
+        \\    zeros = Crypto.SHA256.Digest.from_bytes(List.repeat(0, 32))
+        \\    other = Crypto.SHA256.Digest.from_bytes([1].concat(List.repeat(0, 31)))
+        \\    match zeros {
+        \\        Ok(a) =>
+        \\            match other {
+        \\                Ok(b) => a != b and b != a and a == a and b == b
+        \\                Err(_) => False
+        \\            }
+        \\        Err(_) => False
+        \\    }
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        .name = "Crypto SHA256 digests differing in the last byte are unequal",
+        .source =
+        \\{
+        \\    zeros = Crypto.SHA256.Digest.from_bytes(List.repeat(0, 32))
+        \\    other = Crypto.SHA256.Digest.from_bytes(List.repeat(0, 31).append(1))
+        \\    match zeros {
+        \\        Ok(a) =>
+        \\            match other {
+        \\                Ok(b) => a != b and b != a and a == a and b == b
+        \\                Err(_) => False
+        \\            }
+        \\        Err(_) => False
+        \\    }
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        .name = "Crypto BLAKE3 digests differing in the first byte are unequal",
+        .source =
+        \\{
+        \\    zeros = Crypto.BLAKE3.Digest.from_bytes(List.repeat(0, 32))
+        \\    other = Crypto.BLAKE3.Digest.from_bytes([1].concat(List.repeat(0, 31)))
+        \\    match zeros {
+        \\        Ok(a) =>
+        \\            match other {
+        \\                Ok(b) => a != b and b != a and a == a and b == b
+        \\                Err(_) => False
+        \\            }
+        \\        Err(_) => False
+        \\    }
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
+        .name = "Crypto BLAKE3 digests differing in the last byte are unequal",
+        .source =
+        \\{
+        \\    zeros = Crypto.BLAKE3.Digest.from_bytes(List.repeat(0, 32))
+        \\    other = Crypto.BLAKE3.Digest.from_bytes(List.repeat(0, 31).append(1))
+        \\    match zeros {
+        \\        Ok(a) =>
+        \\            match other {
+        \\                Ok(b) => a != b and b != a and a == a and b == b
+        \\                Err(_) => False
+        \\            }
+        \\        Err(_) => False
+        \\    }
+        \\}
+        ,
+        .expected = .{ .inspect_str = "True" },
+    },
+    .{
         .name = "Crypto SHA256 from_hex accepts hex",
         .source =
         \\match Crypto.SHA256.Digest.from_hex("
