@@ -161,7 +161,7 @@ test "nested scopes shadow outer scopes" {
 
     // Add x to inner scope (shadows outer)
     const inner_result = ctx.self.scopeIntroduceInternal(gpa, .ident, x_ident, inner_pattern, true);
-    try std.testing.expectEqual(Scope.IntroduceResult{ .shadowing_warning = outer_pattern }, inner_result);
+    try std.testing.expectEqual(Scope.IntroduceResult{ .shadowing_warning = ctx.module_env.store.getPatternRegion(outer_pattern) }, inner_result);
 
     // Now x should resolve to inner scope
     const inner_lookup = ctx.self.scopeLookup(.ident, x_ident);
