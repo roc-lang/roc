@@ -1864,6 +1864,27 @@ pub fn localDyn(self: *const Self, id: LocalId) ?lir_defs.DynLocal {
     return self.storedLocal(id).toLocal().dyn;
 }
 
+/// How a field read of the dynamic product `source` addresses its field
+/// (`LIR.ProductShape.positions`).
+pub const DynFieldAccess = union(enum) {
+    /// The field at this descriptor position.
+    index: lir_defs.DynIndex,
+    /// The rest of an open row's record: the record's own bytes, which the
+    /// rest's descriptor reads with the fields the row names as padding.
+    rest,
+};
+
+/// How the field read `field_index` of the dynamic value `source` addresses
+/// its field.
+pub fn dynFieldAccess(self: *const Self, source: LocalId, field_index: u32) DynFieldAccess {
+    const product = self.storedLocal(source).product;
+    if (product == .none) return .{ .index = .{ .immediate = field_index } };
+    const shape = self.stmtRow(product);
+    if (shape.positions.len == 0) return .{ .index = .{ .immediate = field_index } };
+    if (field_index + 1 == shape.positions.len) return .rest;
+    return .{ .index = .{ .local = GuardedList.at(self.getLocalSpan(shape.positions), field_index) } };
+}
+
 /// The layout of one stored LIR local.
 pub fn localLayout(self: *const Self, id: LocalId) layout.Idx {
     return self.storedLocal(id).layout_idx;
