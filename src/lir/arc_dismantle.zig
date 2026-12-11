@@ -2761,10 +2761,15 @@ fn operandSiteUse(
                 const bit = arc_sig.paramBit(position).?;
                 // A borrowed position takes a field only through the
                 // callee's owned variant, which only a call within the
-                // callee's emission unit may demand.
+                // callee's emission unit may demand. A call writing a
+                // borrowed join parameter through a return that borrows this
+                // position keeps the position borrowed: the parameter holds
+                // no unit on any path into its join.
+                const keeps_borrowed_return = sig.ret_mode == .borrowed and (sig.ret_lenders & bit) != 0 and
+                    solution.isJoinParam(stmt.target) and solution.isBorrowed(stmt.target);
                 const consumes = switch (sig.paramMode(position)) {
                     .owned => true,
-                    .borrowed => !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
+                    .borrowed => !keeps_borrowed_return and !solution.isPinnedProc(stmt.proc) and arc_solve.sharesEmissionUnit(store, owner, stmt.proc) and (param_benefits[@backingInt(stmt.proc)] & bit) != 0,
                 };
                 if (!consumes) return null;
                 found = .{ .operand = arg, .position = @intCast(position), .next = stmt.next };

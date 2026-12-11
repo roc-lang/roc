@@ -1586,8 +1586,9 @@ const LocalSummary = struct {
     abi_live: bool = false,
     /// True when the summarized value is immortal (design.md "Borrows Beyond
     /// One Lender"): an image literal or a value built only from immortal
-    /// parts, exempt from the leak check. States disagreeing on it walk
-    /// separately, like `abi_live`.
+    /// parts, exempt from the leak check and always live (so `abi_live` is
+    /// set too). An entry immortal in one state and mortal in another meets
+    /// to the mortal entry (`immortalMeetsMortal`).
     immortal: bool = false,
     /// The payload's producer-declared conditional state is unresolved on this
     /// path. This is independent of ownership class because the cell can be
@@ -3880,9 +3881,16 @@ const Certifier = struct {
             const ga = pair.a;
             const sb = pair.b;
             if (ga.class != sb.class) return false;
+            if (ga.maybe_uninitialized_unresolved != sb.maybe_uninitialized_unresolved) return false;
+            if (immortalMeetsMortal(ga, sb)) {
+                // The meet keeps the mortal entry (`meetImmortal`), so only
+                // the components that entry cannot absorb must agree.
+                if (ga.class == .owned and (!ga.claims.eql(sb.claims) or
+                    !RepeatClaims.eql(ga.repeat_claims, sb.repeat_claims))) return false;
+                continue;
+            }
             if (ga.abi_live != sb.abi_live) return false;
             if (ga.immortal != sb.immortal) return false;
-            if (ga.maybe_uninitialized_unresolved != sb.maybe_uninitialized_unresolved) return false;
             switch (ga.class) {
                 .unbound, .representation => {},
                 // Claims are per-field spend records, not attributable
@@ -3903,6 +3911,7 @@ const Certifier = struct {
     /// `modesCompatible` has already proved every other component of the two
     /// proofs equal, and a `.representation` entry's proof is not compared.
     fn lendersDisagree(a: LocalSummary, b: LocalSummary) bool {
+        if (immortalMeetsMortal(a, b)) return false;
         return switch (a.class) {
             .unbound, .representation, .conditional_owned => false,
             .owned, .borrowed => !summaryProvenanceEql(a.provenance, b.provenance),
@@ -3929,6 +3938,33 @@ const Certifier = struct {
                 }
             }
         }
+        return true;
+    }
+
+    /// Whether an aligned pair holds an immortal value on one side and a
+    /// mortal value of the same owned or borrowed class on the other. Such a
+    /// pair meets to the mortal entry: the merged value must be released and
+    /// lives only by the mortal entry's units, lenders and ABI liveness, which
+    /// is stricter than an immortal value needs. Splitting the group instead
+    /// would double the groups at every join a literal or payload-free tag
+    /// reaches on some paths, so joins in sequence would walk exponentially
+    /// many groups.
+    fn immortalMeetsMortal(a: LocalSummary, b: LocalSummary) bool {
+        if (a.immortal == b.immortal) return false;
+        return switch (a.class) {
+            .owned, .borrowed => true,
+            .unbound, .representation, .conditional_owned => false,
+        };
+    }
+
+    /// Meets the group entry with an arriving entry of an immortal-mortal
+    /// pair. Reports whether the group entry changed.
+    fn meetImmortal(entry: *LocalSummary, arriving: LocalSummary) bool {
+        if (!immortalMeetsMortal(entry.*, arriving)) return false;
+        if (!entry.immortal) return false;
+        entry.immortal = false;
+        entry.abi_live = arriving.abi_live;
+        entry.provenance = arriving.provenance;
         return true;
     }
 
@@ -4039,6 +4075,7 @@ const Certifier = struct {
                 if (lendersDisagree(entry.*, arriving) and try self.joinLenders(entry, arriving)) {
                     changed = true;
                 }
+                if (meetImmortal(entry, arriving)) changed = true;
             }
             if (!changed) return .unchanged;
             try self.commitGroupSummary(group, g);
@@ -4047,6 +4084,9 @@ const Certifier = struct {
 
         for (g, incoming) |a, b| {
             if (lendersDisagree(a, b)) return .conflict;
+            // The mortal entry's lender positions name the group's
+            // partition, which this meet is about to refine.
+            if (immortalMeetsMortal(a, b) and (a.provenance != null or b.provenance != null)) return .conflict;
         }
 
         // The solver indexes classes by position, so representatives are
@@ -4082,6 +4122,7 @@ const Certifier = struct {
                 changed = true;
             }
             if (entry.class == .unbound) continue;
+            if (meetImmortal(entry, arriving)) changed = true;
             const representative = meet_repr[position];
             const new_repr = g[representative].dense;
             if (entry.repr != new_repr) {

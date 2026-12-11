@@ -28164,9 +28164,10 @@ branches.
 - **Several lenders.** A join parameter that nothing demands is borrowed
   when every definition that writes it is itself borrowed or immortal, and
   every anchor of those definitions is a borrowed parameter of the
-  procedure, or an owned local bound once outside the join (its definition
-  is not in the join's body or remainder; the parameters of an enclosing
-  join count as bound at that join). The parameter's anchors are the union
+  procedure, or an owned local bound once outside the join (no path reaches
+  its definition inside the join's body or remainder, since statements can
+  be shared between paths inside different joins; the parameters of an
+  enclosing join count as bound at that join). The parameter's anchors are the union
   of its definitions' anchors, found as the least fixpoint over back edges;
   a definition whose anchor is bound inside the join, or a definition that
   is a fresh allocation, leaves the parameter owned, as before. Likewise a

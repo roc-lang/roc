@@ -6510,6 +6510,21 @@ const Inserter = struct {
                 first.* = .some(@intCast(i));
             }
         }
+        // A borrow with several anchors shares a unit with every operand
+        // whose place is one of its extra anchors' (design.md "Borrows
+        // Beyond One Lender").
+        for (0..span.len) |i| {
+            for (self.solution.extraAnchorsOf(GuardedList.at(locals, i))) |anchor| {
+                const place = self.ownershipPlaceLeader(anchor);
+                const first_position = self.operand_first[self.domain().frameIndexOf(place)].get() orelse continue;
+                // A place no operand names holds a stale entry.
+                if (first_position >= span.len) continue;
+                if (self.ownershipPlaceLeader(GuardedList.at(locals, first_position)) != place) continue;
+                if (first_position == i) continue;
+                shared[first_position] = true;
+                shared[i] = true;
+            }
+        }
         entry.value_ptr.* = shared;
         return shared[position];
     }
@@ -7447,6 +7462,9 @@ const Inserter = struct {
                         const bit = arc_sig.paramBit(position).?;
                         demanded.borrowed_params &= ~bit;
                         if (callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0) {
+                            if (self.solution.isJoinParam(target) and self.solution.isBorrowed(target)) {
+                                arcInvariant("ARC took a field into a call whose borrowed return writes a borrowed join parameter");
+                            }
                             demanded.ret_mode = .owned;
                             demanded.ret_lenders = 0;
                         }
@@ -7793,11 +7811,14 @@ const Inserter = struct {
         if (self.rawLivenessBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.groupBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
         if (self.valueUseBitOf(local)) |bit| try reads.set(self.source_liveness.allocator, bit);
-        // A use of a borrow with several anchors is a use of each anchor's
-        // group (design.md "Borrows Beyond One Lender").
+        // A use of a borrow with several anchors is a read of each extra
+        // anchor's value and of its group (design.md "Borrows Beyond One
+        // Lender"), so a query of the anchor that excludes another member
+        // still sees it.
         for (self.solution.extraAnchorsOf(local)) |anchor| {
             const bit = self.domain().groupBitOf(anchor) orelse arcInvariant("ARC extra anchor leads no liveness group");
             try reads.set(self.source_liveness.allocator, bit);
+            if (self.rawLivenessBitOf(anchor)) |raw| try reads.set(self.source_liveness.allocator, raw);
         }
     }
 
@@ -12561,6 +12582,48 @@ test "RC join param merging two owned strings keeps both alive until its last re
         }
     }
     try testing.expect(released_left and released_right);
+}
+
+test "RC join param merging two owned strings keeps an anchor consumed before its last read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const left = try f.local(.str);
+    const right = try f.local(.str);
+    const cond = try f.local(.i64);
+    const chosen = try f.local(.str);
+    const alias = try f.local(.str);
+    const consumed = try f.local(.i64);
+    const length = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // left = make(); right = make()
+    // join j(chosen) { alias = right; consumed = consume(alias); length = read(chosen); ret length }
+    // remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+    const ret = try f.ret(length);
+    const read = try f.assignLowLevel(length, &.{chosen}, .{}, ret);
+    const consume = try f.assignLowLevel(consumed, &.{alias}, LIR.LowLevel.RcEffect.consumesArgsRetainingArgs(1, 0), read);
+    const body = try f.assignRefLocal(alias, right, consume);
+    const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+    const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+    const branch = try f.switchStmt(cond, init_left, init_right, null);
+    const remainder = try f.assignI64(cond, 1, branch);
+    const join = try f.store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try f.span(&.{chosen}),
+        .body = body,
+        .remainder = remainder,
+    } }, .test_fixture);
+    const make_right = try f.assignFreshStr(right, join);
+    const start = try f.assignFreshStr(left, make_right);
+
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+    // The joined string may borrow `right`, which the body reads after
+    // consuming it, so the consumer gets a retained unit of its own.
+    try f.expectRc(chosen, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 1), f.countRc(right, .incref) + f.countRc(alias, .incref));
 }
 
 test "RC join param borrowing a field of an owned struct leaves the struct whole" {

@@ -1123,8 +1123,12 @@ const Solver = struct {
     /// The statement binding each ARC local: its first definition, or for a
     /// join parameter the join that binds it for the body.
     def_stmt: []OptionalU32 = &.{},
-    /// The innermost join whose body or remainder holds each statement.
+    /// The innermost join whose body or remainder holds each statement on
+    /// the first path that reaches it. A statement shared between paths
+    /// inside different joins lists its other innermost joins in
+    /// `extra_enclosing_joins`.
     enclosing_join: []OptionalU32 = &.{},
+    extra_enclosing_joins: std.AutoHashMapUnmanaged(u32, std.ArrayList(OptionalU32)) = .empty,
     /// The statement whose definitions `noteDefStmt` is recording.
     current_def_stmt: u32 = 0,
 };
@@ -1244,6 +1248,9 @@ pub fn solveWithOptions(
         solver.many_sources.deinit(allocator);
         allocator.free(solver.def_stmt);
         allocator.free(solver.enclosing_join);
+        var extra_joins = solver.extra_enclosing_joins.valueIterator();
+        while (extra_joins.next()) |joins| joins.deinit(allocator);
+        solver.extra_enclosing_joins.deinit(allocator);
         allocator.free(solver.sigs);
     }
 
@@ -1287,6 +1294,7 @@ pub fn solveWithOptions(
     @memset(solver.enclosing_join, .none);
 
     try liftReachableStatements(&solver);
+    try computeEnclosingJoins(&solver);
     try resolveJumpIndices(&solver);
     try computePins(&solver, roots);
     try computeSccs(&solver);
@@ -2507,13 +2515,63 @@ fn anchorCapable(solver: *const Solver, index: u32) bool {
 fn anchorBoundOutsideJoin(solver: *const Solver, anchor: u32, param: u32) bool {
     const join = solver.def_stmt[param].get() orelse solveInvariant("ARC join parameter had no binding join");
     const bound = solver.def_stmt[anchor].get() orelse return true;
-    if (bound == join) return false;
-    var cursor = solver.enclosing_join[bound];
-    while (cursor.get()) |enclosing| {
-        if (enclosing == join) return false;
-        cursor = solver.enclosing_join[enclosing];
+    return !stmtInsideJoin(solver, bound, join);
+}
+
+/// Whether some path reaches `stmt` as `join` itself or inside its body or
+/// remainder.
+fn stmtInsideJoin(solver: *const Solver, stmt: u32, join: u32) bool {
+    if (stmt == join) return true;
+    if (solver.enclosing_join[stmt].get()) |enclosing| {
+        if (stmtInsideJoin(solver, enclosing, join)) return true;
     }
-    return true;
+    const extra = solver.extra_enclosing_joins.get(stmt) orelse return false;
+    for (extra.items) |context| {
+        const enclosing = context.get() orelse continue;
+        if (stmtInsideJoin(solver, enclosing, join)) return true;
+    }
+    return false;
+}
+
+/// Records the innermost join around each reachable statement on every
+/// path to it. Statements are shared between paths, so a statement can be
+/// reached inside different joins; each distinct innermost join is
+/// recorded once, and the statements after it are visited once per
+/// distinct innermost join reaching them.
+fn computeEnclosingJoins(solver: *Solver) SolveError!void {
+    const allocator = solver.allocator;
+    var reached = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, solver.store.cfStmtCount());
+    defer reached.deinit(allocator);
+    const Visit = struct { stmt: LIR.CFStmtId, enclosing: OptionalU32 };
+    var work = std.ArrayList(Visit).empty;
+    defer work.deinit(allocator);
+    var successors = std.ArrayList(LIR.CFStmtId).empty;
+    defer successors.deinit(allocator);
+    for (0..solver.store.procSpecCount()) |proc_index| {
+        const proc = solver.store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index)))));
+        const body = proc.arcBody() orelse continue;
+        try work.append(allocator, .{ .stmt = body, .enclosing = .none });
+        while (work.pop()) |visit| {
+            const stmt_index = @backingInt(visit.stmt);
+            if (!reached.isSet(stmt_index)) {
+                reached.set(stmt_index);
+                solver.enclosing_join[stmt_index] = visit.enclosing;
+            } else {
+                if (solver.enclosing_join[stmt_index] == visit.enclosing) continue;
+                const entry = try solver.extra_enclosing_joins.getOrPut(allocator, stmt_index);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                if (std.mem.findScalar(OptionalU32, entry.value_ptr.items, visit.enclosing) != null) continue;
+                try entry.value_ptr.append(allocator, visit.enclosing);
+            }
+            const inner: OptionalU32 = if (solver.store.getCFStmtImmediate(visit.stmt).* == .join)
+                .some(stmt_index)
+            else
+                visit.enclosing;
+            successors.clearRetainingCapacity();
+            try body_clone.appendSuccessorsInOrder(solver.store, &successors, visit.stmt, allocator, .{ .switch_edges = .arms_first });
+            for (successors.items) |successor| try work.append(allocator, .{ .stmt = successor, .enclosing = inner });
+        }
+    }
 }
 
 /// Solves every local's binding mode and anchors against the current
@@ -3159,15 +3217,7 @@ fn liftReachableStatements(solver: *Solver) SolveError!void {
                 facts_seen.set(stmt_index);
                 try liftSharedStmtFacts(solver, @intCast(proc_index), current);
             }
-            const first_successor = solver.stack.items.len;
             try body_clone.appendSuccessorsInOrder(solver.store, &solver.stack, current, solver.allocator, .{ .switch_edges = .arms_first });
-            const enclosing: OptionalU32 = if (solver.store.getCFStmtImmediate(current).* == .join)
-                .some(stmt_index)
-            else
-                solver.enclosing_join[stmt_index];
-            for (solver.stack.items[first_successor..]) |successor| {
-                solver.enclosing_join[@backingInt(successor)] = enclosing;
-            }
         }
         for (stmts.openRows()) |stmt| seen.unset(@backingInt(stmt));
     }
