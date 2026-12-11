@@ -656,6 +656,7 @@ const CustomCase = enum {
     native_build_thread_count_reproducible,
     issue_12798_cache_determinism,
     wasm32v1_vector_lowering,
+    wasm32_mask_compare_nonconstant,
     native_build_excerpt_round_trip,
     demand_ctfe_diagnostics,
     ctfe_static_cache_runtime,
@@ -4330,6 +4331,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output is identical across thread counts and repeated builds", .timeout_ms = 600_000, .body = .{ .custom = .native_build_thread_count_reproducible } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12798: specialized output is identical without caching and with cold or warm caches", .timeout_ms = 600_000, .body = .{ .custom = .issue_12798_cache_determinism } },
     .{ .id = 0, .suite = .subcommands, .name = "wasm32v1 builds lower vector code to WebAssembly 1.0 at every optimization level", .timeout_ms = 900_000, .backend = .size, .body = .{ .custom = .wasm32v1_vector_lowering } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13579: wasm32 builds compile a lane mask compared against a run-time value", .timeout_ms = 600_000, .backend = .size, .body = .{ .custom = .wasm32_mask_compare_nonconstant } },
     .{ .id = 0, .suite = .subcommands, .name = "roc build native dev output assembled from its own procedure excerpts is identical", .timeout_ms = 600_000, .body = .{ .custom = .native_build_excerpt_round_trip } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 11673: imported callable identity survives cold warm and sibling builds", .timeout_ms = 600_000, .body = .{ .custom = .issue_11673_callable_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 12595/12616: lambda solving preserves test observations across cache states and workers", .backend = .dev, .body = .{ .custom = .issue_12595_lambda_solved } },
@@ -7497,6 +7499,7 @@ fn runCustomCase(
         .issue_12798_cache_determinism => customIssue12798CacheDeterminism(io, allocator, &env, &timer, timeout_ms),
         .native_build_thread_count_reproducible => customNativeBuildThreadCountReproducible(io, allocator, &env, &timer, timeout_ms),
         .wasm32v1_vector_lowering => customWasm32v1VectorLowering(io, allocator, &env, &timer, timeout_ms),
+        .wasm32_mask_compare_nonconstant => customWasm32MaskCompareNonconstant(io, allocator, &env, &timer, timeout_ms),
         .native_build_excerpt_round_trip => customNativeBuildExcerptRoundTrip(io, allocator, &env, &timer, timeout_ms),
         .issue_11673_callable_cache => customIssue11673CallableCache(io, allocator, &env, &timer, timeout_ms),
         .issue_12595_lambda_solved => customIssue12595LambdaSolved(io, allocator, &env, &timer, timeout_ms),
@@ -11574,6 +11577,50 @@ fn customWasm32v1VectorLowering(
             if (!std.mem.eql(u8, result, expected)) {
                 return customFailure(allocator, timer, "the {s} {s} module returned \"{s}\"", .{ target_name, opt, result });
             }
+        }
+    }
+    return null;
+}
+
+/// A `U8x16` lane mask, or its complement chosen at run time, tested against
+/// zero. LLVM folds the test into a comparison of the mask against a run-time
+/// value, which wasm32's SIMD instruction selection must compile, at both
+/// optimization levels that use LLVM.
+fn customWasm32MaskCompareNonconstant(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const expected = "[True, True, False, True, True, False]";
+    for ([_][]const u8{ "size", "speed" }) |opt| {
+        const output_path = std.fmt.allocPrint(allocator, "{s}/mask_compare_{s}.wasm", .{ env.dirs.work_dir, opt }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate output path: {}", .{err});
+        const args = [_][]const u8{
+            "build",
+            "--target=wasm32",
+            std.fmt.allocPrint(allocator, "--opt={s}", .{opt}) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate opt argument: {}", .{err}),
+            "--no-cache",
+            outputArg(allocator, output_path) catch |err|
+                return customInfraFailure(allocator, timer, "failed to allocate output argument: {}", .{err}),
+        };
+        if (runRocAndCheck(io, allocator, env, timer, timeout_ms, .{
+            .args = &args,
+            .roc_file = "test/wasm/issue_13579_mask_compare_static_lib_app.roc",
+            .exit = .success,
+            .contains = &.{.{ .stream = .stdout, .text = "successfully building" }},
+            .not_contains = &.{.{ .stream = .stderr, .text = "panic" }},
+        })) |failure| return failure;
+        if (validateWasmOutput(io, allocator, timer, output_path)) |failure| return failure;
+        var wasm = setupGlueRuntimeWasm(io, allocator, output_path) catch |err|
+            return customFailure(allocator, timer, "failed to load the {s} module: {}", .{ opt, err });
+        defer wasm.deinit();
+        const result = callGlueRuntimeWasmMain(&wasm, allocator) catch |err|
+            return customFailure(allocator, timer, "the {s} module failed: {}", .{ opt, err });
+        if (!std.mem.eql(u8, result, expected)) {
+            return customFailure(allocator, timer, "the {s} module returned \"{s}\"", .{ opt, result });
         }
     }
     return null;
