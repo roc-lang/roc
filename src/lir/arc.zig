@@ -17960,6 +17960,118 @@ fn addOutcomeMutationCallee(
     return .{ .proc = try f.addProc(&.{ param, choose }, body, outcome_layout), .changed = changed };
 }
 
+/// The outcome rows `arc_solve` gives `proc`, with every local whose layout
+/// holds refcounted data marked refcounted.
+fn solvedOutcomeRows(f: *ArcTest, proc: LIR.LirProcSpecId, rows: *std.ArrayList(arc_sig.Outcome)) (Allocator.Error || arc_solve.SolveError)!void {
+    const rc = try testing.allocator.alloc(bool, f.store.localCount());
+    defer testing.allocator.free(rc);
+    for (rc, 0..) |*is_rc, local_index| {
+        const local = f.store.getLocal(@fromBackingInt(@intCast(@as(u32, @intCast(local_index)))));
+        is_rc.* = f.layouts.layoutContainsRefcounted(f.layouts.getLayout(local.layout_idx));
+    }
+    var solution = try arc_solve.solve(testing.allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    const span = solution.availableOutcomeSpanOf(proc);
+    try rows.appendSlice(testing.allocator, solution.outcomes[span.start..][0..span.len]);
+}
+
+/// One arm moves the entry list itself into tag 2, so the list is an owned
+/// parameter. Of the others, `success` returns the list in tag 1 through an
+/// alias of it, and the failure path returns tag 0, defining the same alias
+/// again first when `failure_redefines_alias` is set.
+fn aliasTransferOutcomeRows(failure_redefines_alias: bool, rows: *std.ArrayList(arc_sig.Outcome)) !void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+        f.list_i64,
+    });
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const choose_alias = try f.local(.i64);
+    const alias = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+
+    const moves_param = try f.assignTag(result, 2, param, try f.ret(result));
+    const success_tag = try f.assignTag(result, 1, alias, try f.ret(result));
+    const success = try f.assignRefLocal(alias, param, success_tag);
+    const failure_tag = try f.assignTag(result, 0, null, try f.ret(result));
+    const failure = if (failure_redefines_alias) try f.assignRefLocal(alias, param, failure_tag) else failure_tag;
+    const through_alias = try f.switchStmt(choose_alias, success, failure, null);
+    const body = try f.switchStmt(choose, moves_param, through_alias, null);
+    const proc = try f.addProc(&.{ param, choose, choose_alias }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a parameter moved through an alias with one definition" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try aliasTransferOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability rejects a parameter moved through an alias defined more than once" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try aliasTransferOutcomeRows(true, &rows);
+    try testing.expectEqual(@as(usize, 0), rows.items.len);
+}
+
+/// One arm moves the entry string itself into tag 1, so the string is an
+/// owned parameter. The other matches a string pattern over it: the match
+/// edge either moves its capture view into tag 2 or only reads it and
+/// returns tag 0, and the miss edge returns tag 0.
+fn captureTransferOutcomeRows(match_moves_capture: bool, rows: *std.ArrayList(arc_sig.Outcome)) !void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        .str,
+        .str,
+    });
+    const param = try f.local(.str);
+    const choose = try f.local(.i64);
+    const capture = try f.local(.str);
+    const result = try f.local(outcome_layout);
+
+    const moves_param = try f.assignTag(result, 1, param, try f.ret(result));
+    const on_match = if (match_moves_capture)
+        try f.assignTag(result, 2, capture, try f.ret(result))
+    else
+        try f.expectStmt(capture, try f.assignTag(result, 0, null, try f.ret(result)));
+    const miss = try f.assignTag(result, 0, null, try f.ret(result));
+    const matches = try f.strMatchTailCapture(param, capture, "pre", on_match, miss);
+    const body = try f.switchStmt(choose, moves_param, matches, null);
+    const proc = try f.addProc(&.{ param, choose }, body, outcome_layout);
+    try solvedOutcomeRows(&f, proc, rows);
+}
+
+test "ARC outcome capability spends a parameter whose string-pattern capture moves into the result" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try captureTransferOutcomeRows(true, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+        .{ .discriminant = 2, .restituted_params = 0 },
+    }, rows.items);
+}
+
+test "ARC outcome capability restitutes a parameter whose string-pattern capture is only read" {
+    var rows = std.ArrayList(arc_sig.Outcome).empty;
+    defer rows.deinit(testing.allocator);
+    try captureTransferOutcomeRows(false, &rows);
+    try testing.expectEqualSlices(arc_sig.Outcome, &.{
+        .{ .discriminant = 0, .restituted_params = 1 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+    }, rows.items);
+}
+
 test "RC outcome restitution refuses transfer when success still uses the old input" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
