@@ -2028,7 +2028,10 @@ pub const Builder = struct {
             const recipe = self.recipes.get(id);
             switch (recipe) {
                 .input, .inherited, .scope_table => break :walk true,
-                .desc => |desc| if (!self.program.store.isClosed(desc.ty)) break :walk true,
+                // A stored descriptor already belongs to its producer's scope:
+                // its type is never instantiated at this worker's inputs, even
+                // where it mentions a variable its representation never stores.
+                .desc => |desc| if (desc.substitute_inputs and !self.program.store.isClosed(desc.ty)) break :walk true,
                 .args_desc, .callable, .table, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
             }
             operands.clearRetainingCapacity();
