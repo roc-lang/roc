@@ -512,62 +512,78 @@ test "str append fuses a str_append consumer with a variant that appends with st
 
 test "str append keeps the source's own join when rooting a direct join return" {
     const allocator = std.testing.allocator;
-    var store = LirStore.init(allocator);
-    defer store.deinit();
+    // Rooting the join appends to `local_ids` while the source join's operands
+    // are still being read, so run it with `local_ids` at every fill level
+    // around a capacity boundary.
+    var padding: usize = 0;
+    while (padding < 64) : (padding += 1) {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
 
-    // `callee = |left, right| Str.concat(left, right)`
-    const left = try testStrLocal(&store);
-    const right = try testStrLocal(&store);
-    const joined = try testStrLocal(&store);
-    const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = joined } }, .test_fixture);
-    const callee_join = try testConcat(&store, joined, &.{ left, right }, callee_ret);
-    const callee = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(7),
-        .args = try store.addLocalSpan(&.{ left, right }),
-        .frame_locals = try store.addLocalSpan(&.{ left, right, joined }),
-        .body = .some(callee_join),
-        .ret_layout = .str,
-    }, .none);
+        const filler = try testStrLocal(&store);
+        for (0..padding) |_| _ = try store.addLocalSpan(&.{filler});
 
-    // `out = str_append(acc, callee(a, b))`, a generated rendering's join.
-    const acc = try testStrLocal(&store);
-    const a = try testStrLocal(&store);
-    const b = try testStrLocal(&store);
-    const result = try testStrLocal(&store);
-    const out = try testStrLocal(&store);
-    const ret = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
-    const append = try testJoin(&store, .str_append, out, &.{ acc, result }, ret);
-    const call = try store.addCFStmt(.{ .assign_call = .{
-        .target = result,
-        .proc = callee,
-        .args = try store.addLocalSpan(&.{ a, b }),
-        .next = append,
-    } }, .test_fixture);
-    _ = try store.addProcSpec(.{
-        .name = store.freshSyntheticSymbol(),
-        .identity = LIR.ProcIdentity.forTest(8),
-        .args = try store.addLocalSpan(&.{ acc, a, b }),
-        .frame_locals = try store.addLocalSpan(&.{ acc, a, b, result, out }),
-        .body = .some(call),
-        .ret_layout = .str,
-    }, .none);
+        // `callee = |left, right| Str.concat(left, right)`
+        const left = try testStrLocal(&store);
+        const right = try testStrLocal(&store);
+        const joined = try testStrLocal(&store);
+        const callee_ret = try store.addCFStmt(.{ .ret = .{ .value = joined } }, .test_fixture);
+        const callee_join = try testConcat(&store, joined, &.{ left, right }, callee_ret);
+        const callee = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(7),
+            .args = try store.addLocalSpan(&.{ left, right }),
+            .frame_locals = try store.addLocalSpan(&.{ left, right, joined }),
+            .body = .some(callee_join),
+            .ret_layout = .str,
+        }, .none);
 
-    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
-    defer layouts.deinit();
-    try run(&store, &layouts);
+        // `out = str_append(acc, callee(a, b))`, a generated rendering's join.
+        const acc = try testStrLocal(&store);
+        const a = try testStrLocal(&store);
+        const b = try testStrLocal(&store);
+        const result = try testStrLocal(&store);
+        const out = try testStrLocal(&store);
+        const ret = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+        const append = try testJoin(&store, .str_append, out, &.{ acc, result }, ret);
+        const call = try store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try store.addLocalSpan(&.{ a, b }),
+            .next = append,
+        } }, .test_fixture);
+        _ = try store.addProcSpec(.{
+            .name = store.freshSyntheticSymbol(),
+            .identity = LIR.ProcIdentity.forTest(8),
+            .args = try store.addLocalSpan(&.{ acc, a, b }),
+            .frame_locals = try store.addLocalSpan(&.{ acc, a, b, result, out }),
+            .body = .some(call),
+            .ret_layout = .str,
+        }, .none);
 
-    const rewritten = store.getCFStmtImmediate(call).assign_call;
-    try std.testing.expect(rewritten.proc != callee);
+        var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+        defer layouts.deinit();
+        try run(&store, &layouts);
 
-    // `ret str_concat(str_append(acc, left), right)`: the join onto the
-    // accumulator is the consumer's, the source's own join stays spelled.
-    var ops: [4]LowLevelOp = undefined;
-    const variant_ops = try testLowLevelOps(&store, store.getProcSpec(rewritten.proc).body.get().?, &ops);
-    try std.testing.expectEqualSlices(LowLevelOp, &.{ .str_append, .str_concat }, variant_ops);
-    const variant_body = store.getCFStmtImmediate(store.getProcSpecImmediate(rewritten.proc).body.get().?).assign_low_level;
-    const variant_args = store.getLocalSpan(store.getProcSpec(rewritten.proc).args);
-    try std.testing.expectEqual(GuardedList.at(variant_args, 0), GuardedList.at(store.getLocalSpan(variant_body.args), 0));
+        const rewritten = store.getCFStmtImmediate(call).assign_call;
+        try std.testing.expect(rewritten.proc != callee);
+
+        // `ret str_concat(str_append(acc', left'), right')` over the variant's
+        // params `(acc', left', right')`: the join onto the accumulator is the
+        // consumer's, the source's own join stays spelled.
+        var ops: [4]LowLevelOp = undefined;
+        const variant_body = store.getProcSpec(rewritten.proc).body.get().?;
+        try std.testing.expectEqualSlices(LowLevelOp, &.{ .str_append, .str_concat }, try testLowLevelOps(&store, variant_body, &ops));
+        const variant_args = store.getLocalSpan(store.getProcSpec(rewritten.proc).args);
+        try std.testing.expectEqual(@as(usize, 3), variant_args.len);
+        const first_join = store.getCFStmtImmediate(variant_body).assign_low_level;
+        const first_args = store.getLocalSpan(first_join.args);
+        try std.testing.expectEqual(GuardedList.at(variant_args, 0), GuardedList.at(first_args, 0));
+        try std.testing.expectEqual(GuardedList.at(variant_args, 1), GuardedList.at(first_args, 1));
+        const second_args = store.getLocalSpan(store.getCFStmtImmediate(first_join.next).assign_low_level.args);
+        try std.testing.expectEqual(first_join.target, GuardedList.at(second_args, 0));
+        try std.testing.expectEqual(GuardedList.at(variant_args, 2), GuardedList.at(second_args, 1));
+    }
 }
 
 test "str append makes one variant per source and join" {
