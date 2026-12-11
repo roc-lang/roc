@@ -5883,6 +5883,13 @@ pub const Interpreter = struct {
                 @memcpy(elem_ptr[0..info.width], args[2].ptr[0..info.width]);
                 break :blk self.listResult(ll, rl);
             },
+            .list_set_len_unsafe => blk: {
+                // The same list with its length replaced; no item is touched.
+                const rl = self.listValue(list_elems, args[0]);
+                var out = rl;
+                out.length = @intCast(args[1].read(u64));
+                break :blk self.listResult(ll, out);
+            },
             .list_sublist, .list_sublist_borrowed => blk: {
                 if (args.len != 2 or ll.arg_layouts.len != 2) {
                     return self.runtimeError("list_sublist expected 2 arguments");

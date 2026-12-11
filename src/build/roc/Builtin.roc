@@ -4813,22 +4813,25 @@ Builtin :: [].{
 			length = prepared.len()
 			match list_owned_unique(prepared) {
 				1 => {
-					# Swap each kept item down to the end of the kept prefix, so the
-					# kept items stay in order and the dropped ones collect behind
-					# them for drop_last to release.
+					# A dropped item is released as soon as it is rejected, and each
+					# kept item moves down into the lowest emptied slot, so the kept
+					# items stay in order and the slots past them hold nothing to
+					# release when the length is cut.
 					var $out = prepared
 					var $kept = 0
 					var $index = 0
 					while $index < length {
 						if predicate(list_get_unsafe($out, $index)) {
 							if $kept != $index {
-								$out = list_swap_unsafe($out, $kept, $index)
+								$out = list_move_in_unsafe($out, $kept, list_move_out_unsafe($out, $index))
 							}
 							$kept = $kept + 1
+						} else {
+							_ = list_move_out_unsafe($out, $index)
 						}
 						$index = $index + 1
 					}
-					List.drop_last($out, length - $kept)
+					list_set_len_unsafe($out, $kept)
 				}
 				_ => {
 					# A shared list is returned as it is when every item is kept.
@@ -4921,26 +4924,53 @@ Builtin :: [].{
 		## ```
 		keep_oks : List(before), (before -> Try(after, _err)) -> List(after)
 		keep_oks = |list, transform| {
-			# Allocated when the first Ok value needs a place, so a list with no
-			# Ok value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Ok(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Ok value goes into the lowest emptied slot, so the kept
+					# values stay in order and the slots past them hold nothing to
+					# release when the length is cut.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Ok(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Err(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Err(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Ok value needs a place, so a list with
+					# no Ok value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Ok(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Err(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return a list of
@@ -4951,26 +4981,52 @@ Builtin :: [].{
 		## ```
 		keep_errs : List(before), (before -> Try(_ok, after)) -> List(after)
 		keep_errs = |list, transform| {
-			# Allocated when the first Err value needs a place, so a list with no
-			# Err value allocates nothing.
-			length = List.len(list)
-			var $out = []
-			var $index = 0
-			while $index < length {
-				$out = match transform(list_get_unsafe(list, $index)) {
-					Err(after) => {
-						reserved = if $out.is_empty() {
-							List.with_capacity(length)
-						} else {
-							$out
+			prepared = list_map_prepare_reuse(list)
+			length = prepared.len()
+			# Read only for its type, the returned list's, which the reuse check
+			# compares with the input's and the retyped buffer takes.
+			output = []
+			match list_map_can_reuse(prepared, output) {
+				1 => {
+					# Each Err value goes into the lowest emptied slot, as in
+					# List.keep_oks.
+					var $out = list_map_cast_unsafe(prepared, output)
+					var $kept = 0
+					var $index = 0
+					while $index < length {
+						match transform(list_map_extract_unsafe($out, $index, prepared)) {
+							Err(after) => {
+								$out = list_map_write_unsafe($out, $kept, after)
+								$kept = $kept + 1
+							}
+							Ok(_) => {}
 						}
-						list_append_unsafe(reserved, after)
+						$index = $index + 1
 					}
-					Ok(_) => $out
+					list_set_len_unsafe($out, $kept)
 				}
-				$index = $index + 1
+				_ => {
+					# Allocated when the first Err value needs a place, so a list
+					# with no Err value allocates nothing.
+					var $out = []
+					var $index = 0
+					while $index < length {
+						$out = match transform(list_get_unsafe(prepared, $index)) {
+							Err(after) => {
+								reserved = if $out.is_empty() {
+									List.with_capacity(length)
+								} else {
+									$out
+								}
+								list_append_unsafe(reserved, after)
+							}
+							Ok(_) => $out
+						}
+						$index = $index + 1
+					}
+					$out
+				}
 			}
-			$out
 		}
 
 		## Run the given function on each item of a list, and return the
@@ -28162,6 +28218,12 @@ list_move_out_unsafe : List(item), U64 -> item
 # for a list whose item type does not change. Stores an owned item into the
 # slot at the index, doing no refcount work. No bounds checks.
 list_move_in_unsafe : List(item), U64, item -> List(item)
+
+# Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
+# one no greater than its current length, keeping its capacity and doing no
+# refcount work: the caller has already moved out or released every item past
+# the new length. No bounds checks.
+list_set_len_unsafe : List(item), U64 -> List(item)
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer
