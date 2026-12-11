@@ -8,7 +8,7 @@ const eval = @import("eval");
 
 const helpers = eval.test_helpers;
 
-fn expectInspected(source: []const u8, expected: []const u8) !void {
+fn expectInspected(source: []const u8, expected: []const u8) (helpers.Error || error{TestExpectedEqual})!void {
     const alloc = std.testing.allocator;
     var compiled = try helpers.compileInspectedProgramForTarget(alloc, std.testing.io, .module, source, &.{}, .native);
     defer compiled.deinit(alloc);
