@@ -6,6 +6,7 @@
 //! not need ownership repair.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const collections = @import("collections");
 const core = @import("lir_core");
@@ -16,6 +17,9 @@ const LirProgram = core.Program;
 const LirStore = core.LirStore;
 const GuardedList = collections.GuardedList;
 const Allocator = std.mem.Allocator;
+
+// Deterministic work accounting for tests; compiled out of production.
+threadlocal var analyzed_statements: usize = 0;
 
 /// Analyze possible tag values and bypass switches that cannot take some of
 /// their outgoing edges.
@@ -349,6 +353,7 @@ const Pass = struct {
     /// What one statement contributes to the values its target or the
     /// procedure's return can hold; successors are the walker's concern.
     fn analyzeStmt(self: *Pass, proc_id: LIR.LirProcSpecId, stmt_id: LIR.CFStmtId, stmt: LIR.CFStmt) Allocator.Error!bool {
+        if (builtin.is_test) analyzed_statements += 1;
         switch (stmt) {
             .assign_ref => |s| return try self.mergeRef(s.target, s.op),
             .assign_call => |s| {
@@ -1167,4 +1172,90 @@ test "tag reachability retains branches for erased call results" {
 
     const read_stmt = store.getCFStmtImmediate(disc_read).assign_ref;
     try testing.expectEqual(switch_stmt, read_stmt.next);
+}
+
+/// Build a call chain `proc 0 -> proc 1 -> ... -> proc (depth - 1)` with
+/// callers allocated before callees, as demand-driven lowering does. The leaf
+/// returns a constructed tag. With `construct_each_hop` set, every other proc
+/// also constructs a tag of its own and returns either it or its callee's
+/// result, like a chain of `Try`-returning helpers. Returns the number of
+/// statement analyses `run` performed.
+fn analyzedStatementsForCallChain(depth: u32, construct_each_hop: bool) !usize {
+    var f = try TestProgram.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.result.store;
+
+    var proc_index: u32 = 0;
+    while (proc_index < depth) : (proc_index += 1) {
+        const call_result = try f.local(f.outer_layout);
+        const return_call_result = try store.addCFStmt(.{ .ret = .{ .value = call_result } }, .test_fixture);
+        const body = if (proc_index + 1 == depth)
+            try store.addCFStmt(.{ .assign_tag = .{
+                .target = call_result,
+                .variant_index = 1,
+                .discriminant = 1,
+                .payload = null,
+                .next = return_call_result,
+            } }, .test_fixture)
+        else body: {
+            const after_call = if (construct_each_hop) after_call: {
+                const constructed = try f.local(f.outer_layout);
+                const selector = try f.local(.u16);
+                const return_constructed = try store.addCFStmt(.{ .ret = .{ .value = constructed } }, .test_fixture);
+                const choose = try store.addCFStmt(.{ .switch_stmt = .{
+                    .cond = selector,
+                    .branches = try store.addCFSwitchBranches(&[_]LIR.CFSwitchBranch{.{ .value = 0, .body = return_call_result }}),
+                    .default_branch = return_constructed,
+                } }, .test_fixture);
+                break :after_call try store.addCFStmt(.{ .assign_tag = .{
+                    .target = constructed,
+                    .variant_index = 0,
+                    .discriminant = 0,
+                    .payload = null,
+                    .next = choose,
+                } }, .test_fixture);
+            } else return_call_result;
+            break :body try store.addCFStmt(.{ .assign_call = .{
+                .target = call_result,
+                .proc = @fromBackingInt(proc_index + 1),
+                .args = LIR.LocalSpan.empty(),
+                .next = after_call,
+            } }, .test_fixture);
+        };
+        const proc = try store.addProcSpec(.{
+            .name = LIR.Symbol.fromRaw(proc_index + 1),
+            .identity = LIR.ProcIdentity.forTest(proc_index + 1),
+            .args = LIR.LocalSpan.empty(),
+            .body = .some(body),
+            .ret_layout = f.outer_layout,
+        }, .none);
+        try testing.expectEqual(proc_index, @backingInt(proc));
+        if (proc_index == 0) try f.result.root_procs.append(testing.allocator, proc);
+    }
+
+    const before = analyzed_statements;
+    try run(&f.result);
+    return analyzed_statements - before;
+}
+
+fn expectLinearCallChainAnalysis(construct_each_hop: bool) !void {
+    const small = try analyzedStatementsForCallChain(32, construct_each_hop);
+    const medium = try analyzedStatementsForCallChain(64, construct_each_hop);
+    const large = try analyzedStatementsForCallChain(128, construct_each_hop);
+    // Doubling the depth of an acyclic call chain adds a proportional number
+    // of statements, so the analysis work may grow by at most about as much
+    // again. A pass that propagates return facts one call hop per
+    // whole-program sweep does quadratic work here.
+    try testing.expect(medium > small);
+    try testing.expect(large - medium <= 2 * (medium - small));
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13440
+test "tag reachability analyzes a pure call chain in linear work" {
+    try expectLinearCallChainAnalysis(false);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13440
+test "tag reachability analyzes a tag-returning call chain in linear work" {
+    try expectLinearCallChainAnalysis(true);
 }
