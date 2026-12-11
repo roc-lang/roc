@@ -48,7 +48,7 @@ name: CI Manager
 #
 # `perf` (ci_perf.yml) compares the PR's release roc with its base's on Linux,
 # macOS and Windows and fails on a confirmed slowdown. `perf-build`
-# (ci_perf_build.yml) builds the binaries alongside `bsd-build-hello-world`,
+# (ci_perf_build.yml) builds the binaries alongside `bsd-build-all-syntax`,
 # whose Linux release build is the head binary. Like the macOS and Windows
 # lanes, both are skipped on draft PRs. Both are skipped on every manual run
 # too: the base they measure against is the PR merge commit's first parent,
@@ -621,13 +621,13 @@ jobs:
           fi
 
   # roc itself cannot be built on the BSDs (roc-bootstrap ships no LLVM for
-  # them), so the BSD smoke test cross-compiles the builtin platform's hello
-  # world on Linux, with the LLVM and dev backends, and runs the executables
-  # inside BSD VMs below. OpenBSD is absent because the builtin platform
-  # cannot cross-link it.
+  # them), so the BSD smoke test cross-compiles test/echo/all_syntax_test.roc,
+  # a builtin platform app, on Linux with the LLVM and dev backends, and runs
+  # the executables inside BSD VMs below. Their output must match the
+  # interpreter's, which MiniCI checks against the exact expected text.
   #
   # The release roc it builds is also the Linux head binary of `perf`.
-  bsd-build-hello-world:
+  bsd-build-all-syntax:
     needs: check-changes
     if: needs.check-changes.outputs.heavy == 'true'
     runs-on: ubuntu-26.04
@@ -660,24 +660,33 @@ jobs:
           command: zig build build-release
           retry_count: 3
 
-      - name: cross-compile hello world
+      - name: cross-compile all_syntax_test.roc
         run: |
           set -euo pipefail
 
-          mkdir bsd-hello-world
-          for target in x64freebsd x64netbsd; do
+          mkdir bsd-all-syntax
+          ./zig-out/bin/roc --opt=interpreter --no-cache test/echo/all_syntax_test.roc \
+            >bsd-all-syntax/expected_stdout 2>bsd-all-syntax/expected_stderr
+
+          for target in x64freebsd x64netbsd x64openbsd; do
             for opt in speed dev; do
+              # Exit code 2 means warnings only: speed builds warn about the
+              # program's `dbg`.
+              status=0
               ./zig-out/bin/roc build --opt="$opt" --no-cache \
-                --target="$target" --output="bsd-hello-world/hello_${target}_$opt" \
-                test/echo/hello.roc
+                --target="$target" --output="bsd-all-syntax/all_syntax_${target}_$opt" \
+                test/echo/all_syntax_test.roc || status=$?
+              if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+                exit "$status"
+              fi
             done
           done
 
       - name: Upload BSD executables
         uses: actions/upload-artifact@v7.0.1 # ratchet:actions/upload-artifact@v7.0.1
         with:
-          name: bsd-hello-world
-          path: bsd-hello-world
+          name: bsd-all-syntax
+          path: bsd-all-syntax
           if-no-files-found: error
           retention-days: 1
 
@@ -691,7 +700,7 @@ jobs:
           overwrite: true
 
   # Builds the release roc binaries `perf` compares, except the Linux head one
-  # from `bsd-build-hello-world`. See ci_perf_build.yml.
+  # from `bsd-build-all-syntax`. See ci_perf_build.yml.
   perf-build:
     needs: check-changes
     if: needs.check-changes.outputs.perf == 'true'
@@ -700,15 +709,15 @@ jobs:
   # Fails on a slowdown of the PR's release roc that a second runner confirms.
   # See ci_perf.yml.
   perf:
-    needs: [check-changes, bsd-build-hello-world, perf-build]
+    needs: [check-changes, bsd-build-all-syntax, perf-build]
     if: needs.check-changes.outputs.perf == 'true'
     uses: ./.github/workflows/ci_perf.yml
 
   # Runs on a Linux runner, where bsd-action boots the VM under QEMU. The
   # `cpa.sh` shell runs a step inside the VM.
-  bsd-hello-world:
-    needs: bsd-build-hello-world
-    name: bsd-hello-world (${{ matrix.os }} ${{ matrix.version }})
+  bsd-all-syntax:
+    needs: bsd-build-all-syntax
+    name: bsd-all-syntax (${{ matrix.os }} ${{ matrix.version }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -723,11 +732,15 @@ jobs:
             version: '11.0'
             target: x64netbsd
             opts: speed dev
+          - os: openbsd
+            version: '8.0'
+            target: x64openbsd
+            opts: speed dev
     steps:
       - name: Download BSD executables
         uses: actions/download-artifact@v8.0.1 # ratchet:actions/download-artifact@v8.0.1
         with:
-          name: bsd-hello-world
+          name: bsd-all-syntax
 
       - name: Start ${{ matrix.os }} VM
         uses: Anton-4/bsd-action@210435e2d3ab2393c7cad5c69014330efadd8f39 # master
@@ -735,7 +748,7 @@ jobs:
           operating_system: ${{ matrix.os }}
           version: ${{ matrix.version }}
 
-      - name: run hello world
+      - name: run all_syntax_test.roc
         shell: cpa.sh {0}
         run: |
           set -eu
@@ -746,26 +759,31 @@ jobs:
           # steps, so FreeBSD runs here disable ASLR, and each extra
           # 16-byte environment string (with its 8-byte envp slot) moves argc
           # by 24 bytes: consecutive runs start with argc at both alignments.
-          # NetBSD hands process entry the initial stack in %rsp itself.
+          # NetBSD hands process entry the initial stack in %rsp itself, and
+          # OpenBSD executables start in OpenBSD's own crt0.
           case "${{ matrix.os }}" in
             freebsd) fixed_stack="proccontrol -m aslr -s disable" ;;
-            netbsd) fixed_stack="" ;;
+            netbsd | openbsd) fixed_stack="" ;;
           esac
 
           for opt in ${{ matrix.opts }}; do
-            exe="./hello_${{ matrix.target }}_$opt"
+            exe="./all_syntax_${{ matrix.target }}_$opt"
             chmod +x "$exe"
             extra_env=""
             for run in 1 2 3 4; do
               # "ROC_CI_PAD_<run>=xy" plus its terminating NUL is 16 bytes.
               extra_env="$extra_env ROC_CI_PAD_$run=xy"
-              output="$($fixed_stack env $extra_env "$exe")"
-              echo "$opt ($run extra environment variables): $output"
-
-              if [ "$output" != "Hello, World!" ]; then
-                echo "Expected 'Hello, World!' from $exe with $run extra environment variables but got '$output'."
+              if ! $fixed_stack env $extra_env "$exe" >actual_stdout 2>actual_stderr; then
+                echo "$exe failed with $run extra environment variables. The end of its stdout, then its stderr:"
+                tail -n 5 actual_stdout
+                cat actual_stderr
                 exit 1
               fi
+              if ! diff -u expected_stdout actual_stdout || ! diff -u expected_stderr actual_stderr; then
+                echo "Unexpected output from $exe with $run extra environment variables."
+                exit 1
+              fi
+              echo "$opt ($run extra environment variables): output as expected"
             done
           done
 
@@ -782,8 +800,8 @@ jobs:
       - minici-build-windows
       - minici-windows
       - arm64-linux-hello-world
-      - bsd-build-hello-world
-      - bsd-hello-world
+      - bsd-build-all-syntax
+      - bsd-all-syntax
       - perf-build
       - perf
     runs-on: ubuntu-24.04
@@ -811,8 +829,8 @@ jobs:
           BUILD_WINDOWS: ${{ needs.minici-build-windows.result }}
           MINICI_WINDOWS: ${{ needs.minici-windows.result }}
           ARM64_HELLO_WORLD: ${{ needs.arm64-linux-hello-world.result }}
-          BSD_BUILD_HELLO_WORLD: ${{ needs.bsd-build-hello-world.result }}
-          BSD_HELLO_WORLD: ${{ needs.bsd-hello-world.result }}
+          BSD_BUILD_ALL_SYNTAX: ${{ needs.bsd-build-all-syntax.result }}
+          BSD_ALL_SYNTAX: ${{ needs.bsd-all-syntax.result }}
           PERF_BUILD: ${{ needs.perf-build.result }}
           PERF: ${{ needs.perf.result }}
         run: |
@@ -837,8 +855,8 @@ jobs:
             expect minici-build-linux "$BUILD_LINUX" success
             expect minici-linux "$MINICI_LINUX" success
             expect arm64-linux-hello-world "$ARM64_HELLO_WORLD" success
-            expect bsd-build-hello-world "$BSD_BUILD_HELLO_WORLD" success
-            expect bsd-hello-world "$BSD_HELLO_WORLD" success
+            expect bsd-build-all-syntax "$BSD_BUILD_ALL_SYNTAX" success
+            expect bsd-all-syntax "$BSD_ALL_SYNTAX" success
 
             expected_result() {
               if [ "$1" = true ]; then echo success; else echo skipped; fi

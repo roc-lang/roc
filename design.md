@@ -3674,9 +3674,11 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements of its own, and a leaf, a moderate
-loop-free body that emits no calls. A leaf is judged by the body LLVM emits
-for it, with its always-inline callees expanded: it emits no calls only when
+loop-free body of a few statements, and a leaf, a moderate loop-free body
+that emits no calls. Both are judged by the body LLVM emits, with always-inline
+callees expanded, so a chain of small procedures that each call the next
+several times is not a chain of wrappers: each call site of a wrapper
+duplicates at most a few expanded statements. A leaf emits no calls only when
 it contains no runtime-calling low-level operations, refcount helper calls,
 allocating list literals, erased or dynamic calls, or diagnostic calls, and
 every procedure it calls is always-inline and emits no calls itself; it is
@@ -4477,7 +4479,12 @@ An app's runtime-entrypoint inventory is exactly the value definitions selected
 by its header `provides` list. The module-wide exposed-item table is broader: it
 also contains associated methods exported for imported method lookup. Checked
 root construction consumes the explicit header export-definition span and must
-not treat that broader public-API table as an entrypoint list.
+not treat that broader public-API table as an entrypoint list. A provided
+procedure whose scheme has codec requirements that require instantiation has no
+template-root evidence, so it is a root only when a successful platform
+requirement on it supplies the instantiated root edge. Otherwise nothing
+instantiates it (an unused provided `Json.parse` wrapper, or a `main!` whose
+requirement failed checking), and it is not a root.
 
 A platform header's hosted section is the complete list of functions the host
 supplies, and it is what gives each one its linker symbol and its host dispatch
@@ -11665,7 +11672,11 @@ literal crash, reading nothing but its arguments. A direct call and a
 low-level operation are one operation each, and so is one indirect call of a
 callable read from an argument or from a field or tuple item of one, such as
 `Iter.next`'s `(iterator.step)()`. A callable computed by another call, or a
-call after a statement, is not one operation.
+call after a statement, is not one operation. Anywhere in the body, guard and
+operands included, a wrapper calls at most one procedure whose body the
+compiler does not provide (`FnTemplate.provided_low_level`). Substituting a
+provided body adds one low-level operation, but a wrapper that calls another
+wrapper twice would double its copies at every level of a chain of them.
 
 Under `.wrappers_and_source_single_use`, how many callers a whole program has
 plays no part. Checking outputs, per module, the procedure templates its
@@ -14282,8 +14293,8 @@ already equal. The sharing solve relates every body with one clone per
 callable-free Monotype, and records both Monotypes of every such pair.
 Sharing a clone only adds relations, so the sharing solve relates every pair
 that a solve sharing fewer clones does. Both solves generalize binding groups
-the same way (see "Lambda Set Generalization"), and an instantiation's copies
-carry the Monotypes of the nodes they copy, so the pairs a polymorphic solve
+the same way (see "Lambda Set Generalization"), and an instantiation's images
+carry the Monotypes of the scheme nodes they stand for, so the pairs a polymorphic solve
 relates are pairs of the same Monotypes; the sharing solve finishes and
 generalizes every group, since its solution may be the program's. When it records no row-bearing
 Monotype, no row was joined, every clone it shared is one no join can change,
@@ -19588,7 +19599,14 @@ field from its source offset to its destination offset through the field's
 plan, or rebuilds a list's items or a box's payload by its item's plan.
 Matching fields and tags by name, a joined row's label by name and payload
 count, and Bool's tags by `False` and `True` happen once, when the plan is
-built; the runtime follows offsets and discriminants only. A pair of
+built; the runtime follows offsets and discriminants only. Two descriptors
+represent their values alike when the plan between them would only copy,
+keep each record field at its own offset, and keep each variant's
+discriminant: then the pair's plan is one copy, which retains the value's
+storage rather than rebuilding every list and box it reaches. Two types that
+differ only where no value is stored, such as a phantom type argument's row,
+are alike. Alikeness is the greatest relation closed under those rules, so a
+recursive pair is assumed alike while its components are decided. A pair of
 descriptors has one plan node, reserved before its components' plans, so a
 recursive type's plan reaches itself. A plan entry for a source variant the
 destination lacks, or a node for two kinds no conversion joins, records that
@@ -20027,27 +20045,42 @@ overwrite the captures that later reads still view.
 
 An erased worker whose reuse argument is still unconsumed hands it on to a
 direct call when three conditions hold: the callee is a local procedure only
-direct calls reach (`Worker.direct`); the call is in result position, which
-is the body's root, a block's final expression, an `if` or `match` branch,
-or a part of a record, tuple, tag or nominal value in result position; and
-the call's result holds exactly one erased-callable slot (`erasedResultSlots`,
-the test `result_reuse` uses). The call then targets the callee's reuse
-variant for the allocation's kind (`WorkerKey.lambda.reuse`: a dynamic
-capture record, or a closed capture layout), which takes the allocation as
-its last argument, named by `LirProcSpec.erased_reuse_arg`, and consumes it
-as an erased worker consumes its own: its first packing of that kind repacks
-it, and otherwise ARC releases it as an owned argument. The variant's
-procedure identity names the kind, and a closed layout by its layout content
+direct calls reach (`Worker.direct`), or a top-level procedure, including a
+local procedure checking promoted to one, whose template worker this
+lowering defines rather than imports; the call is in result
+position, which is the body's root, a block's final expression, an `if` or
+`match` branch, or a part of a record, tuple, tag or nominal value in result
+position; and the call's result holds exactly one erased-callable slot
+(`erasedResultSlots`, the test `result_reuse` uses). The call then targets the
+callee's reuse variant for the allocation's kind (`WorkerKey.lambda.reuse`, or
+`WorkerKey.template.reuse` for a top-level procedure: a dynamic capture record,
+or a closed capture layout), which takes the allocation as its last argument,
+named by `LirProcSpec.erased_reuse_arg`, and consumes it as an erased worker
+consumes its own: its first packing of that kind repacks it, and otherwise ARC
+releases it as an owned argument. The variant's procedure identity names the
+original's identity and the kind, and a closed layout by its layout content
 digest, so it is the same in every lowering. A variant's lambdas are its
 original's (`Program.reuseOriginal`), since the variant's body is the
 original's body with one more argument. `List.iter`'s step thunk builds the
-next step by calling its local `make` in result position, so each step
-repacks the allocation of the step before it, and a `for` loop over a list
-allocates one step closure, not one per item. A template worker is not
-handed an allocation: the captures of the step that calls it, such as the
-iterator an adapter's step wraps, stay shared with the allocation until the
-template's packing repacks it, so the wrapped iterator is not unique when it
-is stepped and allocates anyway.
+next step by calling its local `make` in result position, so each step repacks
+the allocation of the step before it, and a `for` loop over a list allocates
+one step closure, not one per item. The builtin `Iter` and `Stream` adapters,
+such as `Iter.map`, build their next step by calling themselves in result
+position, a call of a top-level procedure of their own module, so a loop over
+a uniquely owned chain of them allocates a constant number of step closures.
+An imported procedure is not handed an allocation: another module's object
+defines its workers without seeing this caller.
+
+The reuse argument is unconsumed or consumed per control-flow path, as
+lowering emits the body. Every branch of an `if` or `match` starts from the
+availability where its construct's branches start: after the condition or
+scrutinee, which run before every branch. What follows the construct's join
+finds the argument unconsumed only when every branch reaching the join left
+it so, and what follows a loop only when the loop body's end and every
+`break` left it so. A `match` guard consumes nothing, since a guard that
+fails continues to other branches. So an adapter whose step builds the next
+step in several branches, such as `keep_if`'s `One` and `Skip`, hands the
+allocation on in each of them.
 
 An erased call passes its arguments as one record in the uniform ABI. When the
 call's argument types are closed, that record has a static layout; when they
@@ -22128,12 +22161,16 @@ frames' variables. The active frame already applies the scope's relations,
 and what they imply about enclosing variables is the same at every
 instantiation.
 
-A single-request component takes a parametric
-summary from its expansion before relating back to the request, so the summary
-keeps its holes open. Members of a larger component relate back to each other's
-requests before their summaries are taken, so a parametric member stores no
-reusable summary, and neither does a member whose request holds another
-member's hole cell, which that member's request settles. The pins are the monotype capture test
+A component is complete when its root expansion finishes, before the root
+relates back to its request: every other member has related back only to a
+request made inside the component. The root therefore takes a parametric
+summary from the component before relating back, so the summary keeps its
+holes open, and every later request for the same interface replays it instead
+of expanding the whole component again. The other members' summaries are taken
+after they relate back to requests made inside the component, so a parametric
+member other than the root stores no reusable summary, and neither does a
+member whose request holds another member's hole cell, which that member's
+request settles. The pins are the monotype capture test
 "interface constraints capture representation-neutral holes as variables", the
 compile test "interface summaries share one expansion across parametric
 instantiations", and test/echo/parametric_interface_summaries.roc (a template
@@ -24524,6 +24561,16 @@ them when it selected the target. The record is consumed, not identity: those
 variables are determined by the selected targets, and the specialization is
 keyed by its completed substitution.
 
+The recorded substitution is written in the checked types of the body that
+selected the target, so it may mention that body's own variables: its scheme
+variables and its local inferred types. Read on its own, it means nothing
+outside that body. When evidence carries such a substitution out of the
+body, Monotype instantiates it in the body's own context while the body
+lowers, where its scope binds those variables. The resulting cells seal with
+the body's graph and relocate into the coordinator's store when the body
+commits, the same way the body's own requests do. The body that consumes the
+evidence imports those sealed types.
+
 An evidence-dependent dispatch whose checked plan authorizes nested-contract
 reuse consumes the already-materialized contract directly. Its targets and
 terminal verdicts were selected at the checked edge; composite requirements
@@ -25251,16 +25298,15 @@ type-only operand for the same reason. `List.map` binds an empty list that only
 these operands read and passes it to both. The cast's result has that list's
 type, so every callable set that reaches the returned list's items reaches the
 operand's item type, and the reuse decision compares the input's items with
-exactly the items the in-place loop writes. The transform's result type cannot
-be what it compares: the reference the reuse test holds is an instance of its
-own that is never called, so it lacks the callables that reach the returned
-items from elsewhere, and an item laid out without their captures can be
-smaller than the one written. `list_map_can_reuse` keeps the transform as an
-operand, which relates the transform's parameter to the input's items. The
-binding is a value no runtime operation reads: `.lss` lowering emits nothing
-for it, while `.boxy`, which lowers every statement and compares the
-transform's result type (every closure there has one layout), builds and drops
-the empty list on each call.
+exactly the items the in-place loop writes. Neither operation takes the
+transform. Its result type cannot be what the decision compares: a reference
+to it held by the reuse test would be an instance of its own that is never
+called, so it would lack the callables that reach the returned items from
+elsewhere, and an item laid out without their captures can be smaller than the
+one written. Its parameter meets the input's items where the in-place loop
+calls it on an extracted item. The binding is a value no runtime operation reads: `.lss`
+lowering emits nothing for it, while `.boxy`, which lowers every statement,
+builds and drops the empty list on each call.
 
 Every lifted function's type is registered before any body is solved.
 Definitions are output in `FnId` order because consumers reach functions only
@@ -25573,8 +25619,11 @@ from the resulting solved representations.
 Lambda Solved follows "Better Defunctionalization through Lambda Set
 Specialization" (Brandon et al., PLDI 2023): a finished binding group is
 generalized over the callable slots its function types own, every reference
-to it from a later group copies those slots, and LIR lowering lowers each
-function once per distinct copy ("Lambda Set Instances"). The unit of generalization is the binding
+to it from a later group reads those slots through an instantiation of its
+own, and LIR lowering lowers each function once per distinct instantiation
+("Lambda Set Instances"). Instantiation copies nothing: it is the paper's
+delayed substitution (its section 6.2), applied to types as well as to
+bodies. The unit of generalization is the binding
 group, as the paper's unit is the strongly connected definition; recursive
 references inside a group use the group's own types, so no group is
 polymorphically recursive.
@@ -25592,7 +25641,7 @@ proves; it is sound for these reasons:
   capture operand meets its slot only through the reference that supplies
   it, as an argument meets its parameter.
 - A member is identified by its lambda and its instantiation, and every
-  instantiation carries its own copy of the member's capture span. A value
+  instantiation reads the member's capture span as a span of its own. A value
   built at one reference therefore carries exactly the captures that
   reference's operands unified with, and the set it flows into records which
   instantiation built it.
@@ -25639,15 +25688,32 @@ node of its function types (arguments, callable slots, results, and through
 the slots every member's captures and the images of the instantiations
 members name) that the group owns, that its environment does not reach, and
 that reaches a callable slot. Every callable-bearing lazy leaf the walk meets
-is expanded first, so a scheme holds no leaf: a copy reproduces the ties a
+is expanded first, so a scheme holds no leaf: an image reproduces the ties a
 leaf's expansion would make, and finalization never gives an untouched
-scheme leaf a clone other leaves share. Nodes outside the scheme stay shared:
+scheme leaf a clone other leaves share. A delayed image (below) the group
+never expanded is a scheme node as it stands: it stands for a scheme node of
+the group it instantiates, so it reaches a callable slot, and the walk does
+not expand it. Instead the walk visits every image made so far of every
+instantiation in that image's family (the chains sharing its outermost base
+instantiation), since whatever the delayed image would reach, once expanded,
+is one of those images or an image never made. The environment is the other
+way around: a delayed image an older class reaches is expanded, as is
+everything it reaches, and every image of an instantiation named by a member
+the environment reaches is made and expanded, so every type the environment
+shares with the group's instantiations exists before the group is
+generalized. Nodes outside the scheme stay shared:
 callable-free nodes, including tag rows that reach no callable slot (rows
 join where values flow; a shared row joins every instance's flows, so every
 instance and every copy reads one representation of it), and older classes.
-Scheme nodes are never related again once the group finishes: later groups
-only meet their copies, which is what lets one scheme serve every reference. A scheme is an explicit list of nodes (`Ast.Scheme`); the type store has
-no quantifier node.
+Scheme nodes are never related again once the group finishes, and no delayed
+image living in the group's types is expanded again: later groups only meet
+their images, which is what lets one scheme serve every reference. (The one
+exception is a generalized group nothing instantiated, which keeps its own
+types; instance discovery expands the delayed images living in them in
+place.) A reader that must read such a type without an instance, such as an
+erased callable's digest, reads a delayed image's content without storing it
+(`Solver.resolvedContentAt`). A scheme is an explicit list of nodes
+(`Ast.Scheme`); the type store has no quantifier node.
 
 That rule requires every lifted `LocalId` to belong to exactly one binding
 group: only functions of that group name it (as an argument, a capture slot,
@@ -25679,15 +25745,51 @@ per-local state to each procedure.
 
 A reference to a function of a generalized group from a later group
 (`fn_ref` or direct `call_proc`) instantiates the group once per referencing
-expression (`Ast.Polymorphism.expr_insts`): every scheme node gets a fresh
-image whose content is the node's with scheme nodes replaced by their images,
-members of the group's own lambdas name the new instantiation, and members
-naming another instantiation whose images the scheme reaches name a copy of
-it. The reference unifies with the image of the function's type, and its
-capture operands with the images of the function's capture types. The
-instantiation is recorded as a row of images (`Ast.Instantiation`), the
-paper's delayed substitution: nothing is ever substituted into bodies; LIR
-lowering reads a body's types under the instance it lowers.
+expression (`Ast.Polymorphism.expr_insts`). The instantiation is one row
+(`Ast.Instantiation`) and nothing else: no scheme node is copied. A scheme
+node read through an instantiation is its image (`Solver.imageUnder`), a
+type variable made the first time something reads it, whose content is
+`Type.Content.image`: the scheme node and the instantiation. The image is
+delayed: it gets real content only when unification or a shape read touches
+it (`Solver.expandImage`), and then one level only: the scheme node's content
+with every type it refers to read through the same instantiation, members of
+the group's own lambdas naming the instantiation, and members naming an
+instantiation that lives in the group's types naming that instantiation read
+through this one. An unbound variable joins a delayed image without
+expanding it, and so does an untouched lazy leaf of the Monotype the image is
+an instance of (a function reference's image is an instance of the
+reference's own Monotype). The reference unifies with the image of the
+function's type, and its capture operands with the images of the function's
+capture types.
+
+Reading an image through a further instantiation never expands it either. A
+delayed image the instantiated group left unexpanded stands for a scheme node
+of an earlier group read through an instantiation living in the instantiated
+group's types; read through the new instantiation it is that same scheme node
+read through both, innermost first. Such a sequence of base instantiations is
+a chain, itself an `Ast.Instantiation` row: its `head` is the innermost base
+and its `outer` the rest, and chains are interned, so one sequence is one
+row. A type nested `n` generalized groups deep is therefore read through a
+chain of `n` bases as one delayed image of the innermost scheme node, and no
+group in between holds a copy of it. This is what keeps a function nested
+thousands of lambdas deep linear: each lambda's scheme holds one delayed
+image of the next lambda's type rather than a copy of everything below it.
+
+An image has one variable however it is reached. Each generalized group
+records, when it is generalized, every image living in its types that is no
+longer the delayed image it was made as, because it was expanded or joined
+another class (`Polymorphism.related`). A chain that reads a scheme node
+through a recorded prefix reads the recorded node through the rest of the
+chain instead (`Polymorphism.relatedPrefix`): an instantiation reads the
+instantiated group's types as that group left them. The shortest proper
+prefix wins, so the lookup follows the chain's bases in order and never
+compares unrelated callers' chains. Because nothing expands or relates an
+image in a generalized group's types after that record is taken, the record
+is complete, and a chain with no recorded prefix denotes an image no group in
+between ever touched.
+
+Nothing is ever substituted into bodies either; LIR lowering reads a body's
+types under the instance it lowers.
 
 ### Lambda Set Instances
 
@@ -25701,10 +25803,17 @@ instance, its environment (`Instances.Env`).
 Generalized groups are visited callers first, so every instantiation of a
 group is known when the group is visited: each was made at a reference in an
 already visited body, or is an instantiation such a body or its types name,
-read under one of that body's instances. An instantiation read under an
-instance is an occurrence. Occurrences are compared as infinite types: from
-the images of every scheme node, pairs of types are assumed equal while their
-parts are compared, so cycles close. The function types' images alone do not
+read under one of that body's instances. A base instantiation read under an
+instance is an occurrence. A chain is not a further occurrence: it reads its
+head through the rest of it, so it denotes its head's occurrence under the
+instance the rest of it was assigned, which is known by lookup because every
+group the rest reads through is visited first. Occurrences are compared as
+infinite types: from the images of every scheme node, each read through the
+occurrence's chain (its base instantiation, read through the chain of the
+instance it is read under), pairs of types are assumed equal while their
+parts are compared, so cycles close. Discovery asks the solver for those
+images (`Instances.ImageSource`), which makes and expands only the ones a
+comparison reaches. The function types' images alone do not
 single out an instantiation: one set can hold two members of one lambda at
 two instantiations, whose captures a path from the function type cannot tell
 apart. Members compare by lambda and by their occurrences, which compare the
@@ -25717,17 +25826,37 @@ instance). A lambda held once on each side compares directly; otherwise each
 candidate pairing is a trial, compared to completion under the assumptions
 already made, and a failed trial takes back everything it assumed. Any other
 difference fails the whole comparison, so equality is exact: the assumed
-pairs are a bisimulation. Equal occurrences are one instance, and
+pairs are a bisimulation. To avoid comparing every distinct callback passed
+to a method with every earlier one, discovery indexes occurrences by their
+scheme nodes' outer constructors and distinct lambda symbols. Those must
+agree for equal occurrences; a matching index key never establishes equality.
+Equal occurrences are one instance, and
 each pair of types their comparison related becomes one class.
 
 A group's first instance belongs to the global environment, which every type
-outside a further instance reads: there each scheme node reads as that
-instance's image, which instantiation built as a copy of it and unification
-then only extended. Each further instance is an environment of its own. A
-type reads under an environment (`Instances.resolve`) as its root; a scheme
-node of the environment's group reads as the instance's image, under the
-environment its occurrence was read in, and any other scheme node as its
-group's first image; a body type the group owns (or that no link gave an
+outside a further instance reads. Each further instance is an environment of
+its own. Every instance has a chain, its occurrence's, and a row
+(`Table.images`) giving what each scheme node of its group reads as under it:
+the node's image under that chain. The row also covers every delayed image
+living in the group's types, scheme node or not, since none of them is ever
+expanded there: each reads as the scheme node it stands for under the longer
+chain. A delayed image outside the scheme reads that way under a further
+instance only when the instance copies the instantiation it reads through;
+otherwise it reads as the first instance reads it. An image discovery
+expands can reach, through a recorded prefix of its chain, a body type of an
+earlier visited group that is no scheme node but that each of that group's
+instances reads under its own environment (a local a call's result joined).
+That type is read under the instance the rest of the chain is assigned, as it
+is at the top of a row, and a type variable names no instance, so the
+expanded content names it by a delayed read (`Instances.DelayedRead`): a
+variable that resolves to that type under that instance. Solving never makes
+one, since a chain reaches such a type only through the bodies discovery
+reads under their instances. Once every group is
+visited, every delayed image that no instance's row stands in for is
+expanded, so a reader never meets one. A type reads under an environment
+(`Instances.resolve`) as its root; a scheme node or delayed image of the
+environment's group reads as that instance's row gives, and one of any other
+group as its group's first instance's row gives; a body type the group owns (or that no link gave an
 owner) that reaches a scheme node, a callable naming one of the group's own
 lambdas, or an instantiation whose images are such types keeps the
 environment, and every other type reads in the global environment; the result
@@ -25753,7 +25882,7 @@ counts uses per spec function, following each reference to the instance it
 names.
 
 The developer-only `ROC_LAMBDA_SOLVE_STATS` diagnostic reports, per solve,
-generalized groups, scheme nodes, instantiations and the nodes they copied,
+generalized groups, scheme nodes, instantiations and the images expanded,
 and the groups kept monomorphic for each reason; per instance discovery,
 groups, generalized groups, instantiated references, distinct instances (sum
 and maximum), and the functions and expressions further instances lower
@@ -26131,8 +26260,7 @@ The property is declared, never inferred. `LowLevel.procedureKeyedByLayout` is
 the explicit allow list of operations whose lowering is layout-only; a new
 operation is not on it until someone adds it after checking its lowering. An
 operation stays off the list when its lowering reads anything but operand and
-result layouts: `list_map_can_reuse` takes a transform for its solved function
-type and reads its type-only output list,
+result layouts: `list_map_can_reuse` reads its type-only output list's type,
 `dict_pseudo_seed` reads the program's seed mode, and operations over fixed
 types gain nothing from the key and are not listed. A template carries its
 operation explicitly: the Builtin low-level transform records the operation
@@ -29295,10 +29423,22 @@ reaching that continuation restores it. No source symbol, tag name, function
 name, source pattern, range proof, or backend behavior participates in this
 decision.
 
+A restitutable position whose argument carries no refcounted state at the
+call needs no receipt. A dynamic parameter's representation is decided by its
+caller, so the callee's rows name it whenever some instantiation could pass a
+refcounted value, but where the argument carries none there is no unit to hand
+back: the callee's restituting and releasing returns of that parameter both do
+nothing, and the caller has nothing to restore. Such a position is excluded
+from every caller-side requirement below, and the debug certifier records it
+as a unitless receipt whose restoration does nothing. Thus
+`List.set(bits, i, Bool.True) ?? bits` through the generic `List.set` worker
+admits the outcome convention exactly as a refcounted item does, while a
+refcounted item argument still needs its own receipt.
+
 The initial caller domain also requires every potentially restitutable
-argument position to name a distinct representation-transparent ownership
-place. Passing the same local twice, or passing it together with a same-value
-alias, rejects the outcome variant and uses the unconditional base convention;
+argument position that needs a receipt to name a distinct
+representation-transparent ownership place. Passing the same local twice, or
+passing it together with a same-value alias, rejects the outcome variant and uses the unconditional base convention;
 the must-owned set cannot yet represent two independently returned units at
 one place. After ARC materialization, explicit `incref`, `decref`, conditional
 `decref`, and `free` bookkeeping may appear between the discriminant read and
@@ -29339,8 +29479,8 @@ about conditional ownership.
 
 An outcome span is one atomic calling convention for a call. If any argument
 requires that convention, every owned parameter position named by any row in
-the span must transfer an exact distinct ownership place and register its
-receipt at the same result-refinement switch. This includes a returned unit
+the span and needing a receipt must transfer an exact distinct ownership place
+and register its receipt at the same result-refinement switch. This includes a returned unit
 whose only caller action is path-local release: omitting that receipt would
 make the callee return ownership that the caller state cannot represent. ARC
 admits the span only after checking all named positions without mutating the
@@ -29359,8 +29499,8 @@ the alias is an argument of a checked direct call reached with only
 same-container aliases, non-RC field reads, and statements that do not mention
 the local in between, and that call's outcome switch restores the local's unit
 on every arm where the local is read again, and when the call's outcome rows
-name no restitutable position other than the alias's. The alias bind registers
-the local as the resource the refinement restores for that position, exactly
+name no restitutable position needing a receipt other than the alias's. The
+alias bind registers the local as the resource the refinement restores for that position, exactly
 as an ownership-complete field read registers its root, so the call's outcome
 admission sees the root receipt and selects the outcome convention. Admission
 is atomic over every restitutable position, and a moved unit cannot be taken
@@ -31041,6 +31181,16 @@ update in a chain, and of every update in a loop whose entry value is proven
 unique. The in-place branch is present at every opt level, as it is for the
 sorts and `List.keep_if`.
 
+`List.keep_if` compacts a unique list with the same two moves: an item the
+predicate rejects is moved out and released at once, and each kept item moves
+down into the lowest emptied slot. That leaves the slots past the kept ones
+holding only moved-from bytes, so `list_set_len_unsafe` cuts the length
+without releasing anything, keeping the capacity. `List.keep_oks` and
+`List.keep_errs` do the same through `List.map`'s retyping protocol when the
+input and kept items' layouts are interchangeable. `List.keep_if_try` swaps
+kept items down instead: it can stop at an `Err`, and a swap leaves every slot
+holding a live item, so the list is released like any other on that path.
+
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
 rather than once per item, so a proof would remove one count read per map.
@@ -31241,8 +31391,13 @@ entry that names the reuse argument as its owner ("Constraints Per Statement
 Form"), so a repack or release of the transferred allocation follows it.
 
 Under `.boxy`, an erased worker can also hand its reuse argument on to a
-direct call of a local procedure, whose reuse variant takes it as an owned
-last argument ("Function Values" under `.boxy`).
+direct call of a local procedure, or of a top-level procedure this lowering
+defines, whose reuse variant takes it as an owned last argument ("Function
+Values" under `.boxy`). A variant's body is its original's, so the two share
+one type table, which every table recipe names by the original
+(`Program.reuseOriginal`): the variant's body demands exactly its original's
+recipes, a call of either at the caller's own inputs passes the caller's own
+table, and no encoding names a variant.
 
 ARC, not lowering, decides each call's transfer: an erased call transfers its
 closure's unit exactly when that unit dies at the call (the callee consumes

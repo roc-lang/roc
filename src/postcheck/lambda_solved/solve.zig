@@ -366,7 +366,7 @@ fn runWith(
     const counted = diagnostics.isSet(.lambda_solve_stats);
     var solver = try solveProgram(allocator, &program, order, if (counted) &counters else null, timing);
     defer solver.deinit();
-    try Instances.discover(allocator, &program);
+    try Instances.discover(allocator, &program, solver.imageSource());
     if (counted) {
         var buffer: [2048]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
@@ -618,12 +618,28 @@ const Solver = struct {
     /// literal root, a layout request's function, or hosted), whose group
     /// is never generalized.
     mono_root_fns: std.DynamicBitSetUnmanaged = .{},
-    /// Per binding group: the scheme position of each scheme node's root,
-    /// for instantiation.
-    scheme_positions: std.ArrayList(collections.DenseMapUnmanaged(Type.TypeVarId, u32)) = .empty,
-    /// Scratch for one instantiation.
-    inst_capture_spans: collections.DenseMapUnmanaged(u32, Type.Span) = .empty,
-    inst_records: collections.DenseMapUnmanaged(Type.InstId, Type.InstId) = .empty,
+    /// The first instantiation row made while the current binding group is
+    /// solved.
+    group_first_row: usize = 0,
+    /// Whether `finishSolve` has given every erased callable its final
+    /// digest, and every member set its lambda-symbol order: an image expanded
+    /// from then on must arrive that way.
+    digests_final: bool = false,
+    members_ordered: bool = false,
+    /// The generalized groups nothing instantiated, whose delayed images
+    /// instance discovery expands in place.
+    opened_groups: std.DynamicBitSetUnmanaged = .{},
+    /// Whether instance discovery is reading images: an image it expands
+    /// names a body type read through the rest of a chain by a delayed read
+    /// (`delayedRead`).
+    discovering: bool = false,
+    /// The delayed reads made since instance discovery last consumed them.
+    delayed_reads: std.ArrayList(Instances.DelayedRead) = .empty,
+    /// Scratch for chain composition.
+    chain_scratch: std.ArrayList(Type.InstId) = .empty,
+    /// Generalization scratch: the families whose images the scheme walk
+    /// has pushed.
+    gen_families: collections.DenseMapUnmanaged(Type.InstId, void) = .empty,
     /// Generalization scratch.
     gen_env: collections.DenseMapUnmanaged(Type.TypeVarId, void) = .empty,
     gen_index: collections.DenseMapUnmanaged(Type.TypeVarId, u32) = .empty,
@@ -762,10 +778,10 @@ const Solver = struct {
 
     fn deinit(self: *Solver) void {
         self.mono_root_fns.deinit(self.allocator);
-        for (self.scheme_positions.items) |*positions| positions.deinit(self.allocator);
-        self.scheme_positions.deinit(self.allocator);
-        self.inst_capture_spans.deinit(self.allocator);
-        self.inst_records.deinit(self.allocator);
+        self.chain_scratch.deinit(self.allocator);
+        self.delayed_reads.deinit(self.allocator);
+        self.opened_groups.deinit(self.allocator);
+        self.gen_families.deinit(self.allocator);
         self.gen_env.deinit(self.allocator);
         self.gen_index.deinit(self.allocator);
         self.gen_nodes.deinit(self.allocator);
@@ -948,9 +964,17 @@ const Solver = struct {
         try poly.schemes.appendNTimes(self.allocator, .{}, groups.count());
         try poly.instantiations.ensureTotalCapacity(self.allocator, groups.count());
         for (0..groups.count()) |group_index| {
-            poly.instantiations.appendAssumeCapacity(.{ .group = @intCast(group_index), .context = null, .images = null });
+            const identity = Ast.Polymorphism.identity(@intCast(group_index));
+            poly.instantiations.appendAssumeCapacity(.{
+                .group = @intCast(group_index),
+                .context = null,
+                .head = identity,
+                .len = 0,
+                .family = identity,
+                .home = @intCast(group_index),
+            });
         }
-        try self.scheme_positions.appendNTimes(self.allocator, .empty, groups.count());
+        try poly.scheme_positions.appendNTimes(self.allocator, .empty, groups.count());
 
         self.mono_root_fns = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.lifted.fns.len);
         for (self.lifted.roots) |root| self.mono_root_fns.set(@backingInt(root.fn_id));
@@ -967,6 +991,7 @@ const Solver = struct {
     /// joins a class it owns to an older class is recorded.
     fn beginGroup(self: *Solver, group: u32) void {
         self.current_group = group;
+        self.group_first_row = self.program.poly.instantiations.items.len;
         self.program.types.current_owner = groupOwner(group);
         if (self.generalizing) {
             self.program.types.escape_watch = groupOwner(group);
@@ -984,13 +1009,14 @@ const Solver = struct {
         const types = &self.program.types;
         const owner = groupOwner(group);
         self.gen_stack.clearRetainingCapacity();
+        self.gen_families.clearRetainingCapacity();
         for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
         while (self.gen_stack.pop()) |next| {
             const root = types.rootCompressed(next);
             if (types.owners.items[@backingInt(root)] != Type.unowned) continue;
             types.owners.items[@backingInt(root)] = owner;
             self.gen_children.clearRetainingCapacity();
-            try self.appendGeneralizationChildren(root);
+            try self.appendGeneralizationChildren(root, .made_images);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
     }
@@ -1000,7 +1026,16 @@ const Solver = struct {
     /// group being solved, and otherwise its image in the reference's
     /// instantiation.
     fn referenceFnType(self: *Solver, expr_id: Lifted.ExprId, fn_id: Lifted.FnId) Allocator.Error!Type.TypeVarId {
-        return try self.referenceVarType(expr_id, fn_id, self.program.fn_tys.items[@backingInt(fn_id)]);
+        const ty = try self.referenceVarType(expr_id, fn_id, self.program.fn_tys.items[@backingInt(fn_id)]);
+        // A function reference's value is the function, so a delayed image
+        // of the function's type is an instance of the reference's own
+        // Monotype: an untouched leaf of that Monotype joins it without
+        // either expanding (`canLinkUntouchedLeafToInstance`).
+        const expr = self.lifted.exprs[@backingInt(expr_id)];
+        if (expr.data == .fn_ref and self.program.types.get(ty) == .image and !self.leaf_origins.contains(ty)) {
+            try self.leaf_origins.put(ty, expr.ty);
+        }
+        return ty;
     }
 
     /// `ty`, a type of the function `fn_id`'s group, as the reference
@@ -1010,9 +1045,7 @@ const Solver = struct {
         const scheme = self.program.poly.schemes.items[group];
         if (!scheme.isGeneric() or self.current_group == group) return ty;
         const inst = try self.instantiation(expr_id, group);
-        const root = self.program.types.rootCompressed(ty);
-        const position = self.scheme_positions.items[group].get(root) orelse return root;
-        return self.program.poly.instImages(inst)[position];
+        return try self.imageUnder(ty, inst);
     }
 
     /// The instantiation of the generalized `group` at the reference
@@ -1027,97 +1060,235 @@ const Solver = struct {
         return inst;
     }
 
-    /// Copy `group`'s scheme: every scheme node gets a fresh image, whose
-    /// content is the node's with each scheme node replaced by its image.
-    /// Nodes outside the scheme stay shared.
+    /// A new base instantiation of `group`. It copies nothing: each scheme
+    /// node's image is made when something first reads it (`imageUnder`),
+    /// and expanded when something first reads its shape (`expandImage`).
     fn instantiate(self: *Solver, group: u32) Allocator.Error!Type.InstId {
         const poly = &self.program.poly;
-        const types = &self.program.types;
-        const scheme = poly.schemes.items[group];
-        const count = scheme.nodes_len;
-        const images_start = std.math.cast(u32, poly.images.items.len) orelse return error.OutOfMemory;
-        try poly.images.ensureUnusedCapacity(self.allocator, count);
-        for (0..count) |_| poly.images.appendAssumeCapacity(try types.add(.unbound));
         const inst: Type.InstId = @fromBackingInt(std.math.cast(u32, poly.instantiations.items.len) orelse return error.OutOfMemory);
-        try poly.instantiations.append(self.allocator, .{ .group = group, .context = self.current_fn, .images = images_start });
+        try poly.instantiations.append(self.allocator, .{
+            .group = group,
+            .context = self.current_fn,
+            .head = inst,
+            .len = 1,
+            .family = inst,
+            .home = self.current_group orelse poly.fn_groups.items[@backingInt(self.current_fn)],
+        });
         self.countWork(.instantiations, 1);
-        self.countWork(.instantiated_nodes, count);
-
-        self.inst_capture_spans.clearRetainingCapacity();
-        self.inst_records.clearRetainingCapacity();
-        const map: ImageMap = .{ .positions = &self.scheme_positions.items[group], .images_start = images_start, .group = group, .inst = inst };
-        for (0..count) |position| {
-            const generic = poly.scheme_nodes.items[scheme.nodes_start + position];
-            const image = poly.images.items[images_start + position];
-            const content = types.get(generic);
-            const copied = try self.substituteContent(content, map);
-            try types.set(image, copied);
-            self.registerNamedBacking(copied);
-            if (self.leaf_origins.get(generic)) |origin| try self.leaf_origins.put(image, origin);
-        }
         return inst;
     }
 
-    /// One instantiation's view of its group's scheme.
-    const ImageMap = struct {
-        positions: *const collections.DenseMapUnmanaged(Type.TypeVarId, u32),
-        images_start: u32,
-        group: u32,
-        inst: Type.InstId,
-    };
-
-    fn mapVar(self: *Solver, ty: Type.TypeVarId, map: ImageMap) Type.TypeVarId {
-        const root = self.program.types.rootCompressed(ty);
-        const position = map.positions.get(root) orelse return root;
-        return self.program.poly.images.items[map.images_start + position];
+    /// The chain reading the base instantiation `head` through `outer`.
+    fn consChain(self: *Solver, head: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        const entry = try poly.chains.getOrPut(self.allocator, Ast.Polymorphism.pairKey(@backingInt(head), @backingInt(outer)));
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = poly.chains.remove(Ast.Polymorphism.pairKey(@backingInt(head), @backingInt(outer)));
+        const head_row = poly.row(head);
+        const outer_row = poly.row(outer);
+        const chain: Type.InstId = @fromBackingInt(std.math.cast(u32, poly.instantiations.items.len) orelse return error.OutOfMemory);
+        const family_rows = poly.row(outer_row.family).family_rows;
+        try poly.instantiations.append(self.allocator, .{
+            .group = head_row.group,
+            .context = outer_row.context,
+            .head = head,
+            .outer = .some(@backingInt(outer)),
+            .len = outer_row.len + 1,
+            .family = outer_row.family,
+            .home = outer_row.home,
+            .next_in_family = family_rows,
+        });
+        poly.instantiations.items[@backingInt(outer_row.family)].family_rows = @backingInt(chain) + 1;
+        entry.value_ptr.* = chain;
+        return chain;
     }
 
-    fn mapSpan(self: *Solver, span: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
-        const slots = try self.program.types.addSpanSlots(span.count());
-        for (slots.slots, 0..) |*slot, index| slot.* = self.mapVar(self.program.types.spanItem(span, index), map);
-        return slots.span;
+    /// The chain holding `inner`'s bases and then `outer`'s: `inner`, an
+    /// instantiation living in the types of the group `outer` instantiates,
+    /// read through `outer`.
+    fn composeChains(self: *Solver, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
+        const poly = &self.program.poly;
+        const base = self.chain_scratch.items.len;
+        defer self.chain_scratch.shrinkRetainingCapacity(base);
+        var current: ?Type.InstId = inner;
+        while (current) |next| {
+            try self.chain_scratch.append(self.allocator, poly.row(next).head);
+            current = poly.outer(next);
+        }
+        var chain = outer;
+        var index = self.chain_scratch.items.len;
+        while (index > base) {
+            index -= 1;
+            chain = try self.consChain(self.chain_scratch.items[index], chain);
+        }
+        return chain;
     }
 
-    fn substituteContent(self: *Solver, content: Type.Content, map: ImageMap) Allocator.Error!Type.Content {
+    /// The type `ty`, a type of the group `inst` instantiates, read through
+    /// `inst`: `ty` itself when it is outside that group's scheme, and
+    /// otherwise its image. An image not yet expanded in that group's types
+    /// is read through the longer chain, so no reading expands it there. A
+    /// proper prefix of the chain under which the node's image was expanded
+    /// or related in a generalized group's types is that group's own node
+    /// for it, so the rest of the chain reads that node instead.
+    pub fn imageUnder(self: *Solver, ty: Type.TypeVarId, inst: Type.InstId) Allocator.Error!Type.TypeVarId {
+        var unread: ?Type.InstId = null;
+        const result = try self.imageUnderUnread(ty, inst, &unread);
+        if (!self.discovering) return result;
+        const rest = unread orelse return result;
+        // A type outside the scheme of the group `inst` itself instantiates
+        // is one every instance of that group shares.
+        if (rest == inst) return result;
+        if (!self.program.instances.readsUnderInstance(self.program.poly.row(rest).group, result)) return result;
+        return try self.delayedRead(result, rest);
+    }
+
+    /// The var standing for `ty`, a body type of the group `rest`
+    /// instantiates that each of that group's instances reads under its own
+    /// environment, read under the instance `rest` is assigned. A type
+    /// variable names no instance, so content that instance discovery
+    /// expands names such a type by this var, and discovery resolves the var
+    /// to the type under that instance (`Instances.DelayedRead`). Solving
+    /// never meets one: a chain reaches a body type outside every scheme
+    /// only through the bodies discovery reads under their instances.
+    fn delayedRead(self: *Solver, ty: Type.TypeVarId, rest: Type.InstId) Allocator.Error!Type.TypeVarId {
+        const poly = &self.program.poly;
+        const types = &self.program.types;
+        const key = Ast.Polymorphism.pairKey(@backingInt(rest), @backingInt(ty));
+        if (poly.images.get(key)) |existing| return existing;
+        try poly.images.ensureUnusedCapacity(self.allocator, 1);
+        try self.delayed_reads.ensureUnusedCapacity(self.allocator, 1);
+        const image = try types.add(.{ .image = .{ .inst = rest, .node = ty } });
+        types.owners.items[@backingInt(image)] = groupOwner(poly.row(rest).home);
+        poly.images.putAssumeCapacity(key, image);
+        self.delayed_reads.appendAssumeCapacity(.{ .image = image, .ty = ty, .rest = rest });
+        return image;
+    }
+
+    /// `imageUnder`, also giving the part of `inst` the result was not read
+    /// through: when the result is a type outside the scheme of the group
+    /// that part instantiates, it is a type of that group's own, which a
+    /// reader reads under that part's instance. Null for an image.
+    pub fn imageUnderUnread(self: *Solver, ty: Type.TypeVarId, inst: Type.InstId, unread: *?Type.InstId) Allocator.Error!Type.TypeVarId {
+        const poly = &self.program.poly;
+        const types = &self.program.types;
+        var current_ty = ty;
+        var current_inst = inst;
+        unread.* = null;
+        while (true) {
+            const group = poly.row(current_inst).group;
+            const root = types.rootCompressed(current_ty);
+            var node = root;
+            var chain = current_inst;
+            switch (types.get(root)) {
+                .image => |image| {
+                    if (poly.row(image.inst).home != group) {
+                        unread.* = current_inst;
+                        return root;
+                    }
+                    node = image.node;
+                    chain = try self.composeChains(image.inst, current_inst);
+                },
+                .link => Common.invariant("Lambda Solved root returned a link"),
+                .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => {
+                    if (!poly.scheme_positions.items[group].contains(root)) {
+                        unread.* = current_inst;
+                        return root;
+                    }
+                },
+            }
+            if (poly.relatedPrefix(node, chain)) |related| {
+                current_ty = related.image;
+                current_inst = related.rest;
+                continue;
+            }
+            const key = Ast.Polymorphism.pairKey(@backingInt(chain), @backingInt(node));
+            if (poly.images.get(key)) |existing| return existing;
+            try poly.images.ensureUnusedCapacity(self.allocator, 1);
+            try poly.entries.ensureUnusedCapacity(self.allocator, 1);
+            const image = try types.add(.{ .image = .{ .inst = chain, .node = node } });
+            const row = &poly.instantiations.items[@backingInt(chain)];
+            types.owners.items[@backingInt(image)] = groupOwner(row.home);
+            poly.entries.appendAssumeCapacity(.{ .node = node, .image = image, .next = row.last_entry });
+            row.last_entry = @intCast(poly.entries.items.len);
+            poly.images.putAssumeCapacity(key, image);
+            return image;
+        }
+    }
+
+    /// Give the delayed image at `root` its content: the content of the
+    /// scheme node it stands for, with every type that node refers to read
+    /// through the image's instantiation.
+    pub fn expandImage(self: *Solver, root: Type.TypeVarId) Allocator.Error!Type.Content {
+        const types = &self.program.types;
+        const image = types.get(root).image;
+        if (self.imageIsSealed(image.inst)) Common.invariant("a delayed image was expanded in a generalized group's types after the group finished");
+        const generic = types.get(image.node);
+        const copied = try self.substituteContent(generic, image.inst);
+        try types.set(root, copied);
+        self.registerNamedBacking(copied);
+        if (self.leaf_origins.get(image.node)) |origin| try self.leaf_origins.put(root, origin);
+        self.countWork(.instantiated_nodes, 1);
+        // The scheme node's digest is the one solving left it with when its
+        // group was generalized; rows its function type reaches may have
+        // joined since. The image has its content first, so a function type
+        // that reaches the image itself finds it expanded.
+        if (self.digests_final and copied == .erased) if (copied.erased.abi_fn) |abi_fn| {
+            var refreshed = copied.erased;
+            refreshed.source_fn_ty = try self.solvedTypeDigest(abi_fn);
+            try types.set(root, .{ .erased = refreshed });
+        };
+        return types.get(root);
+    }
+
+    fn mapSpan(self: *Solver, span: Type.Span, inst: Type.InstId) Allocator.Error!Type.Span {
+        if (span.count() == 0) return span;
+        const mapped = try self.allocator.alloc(Type.TypeVarId, span.count());
+        defer self.allocator.free(mapped);
+        for (mapped, 0..) |*slot, index| slot.* = try self.imageUnder(self.program.types.spanItem(span, index), inst);
+        return try self.program.types.addSpan(mapped);
+    }
+
+    fn substituteContent(self: *Solver, content: Type.Content, inst: Type.InstId) Allocator.Error!Type.Content {
         const types = &self.program.types;
         return switch (content) {
             .link => Common.invariant("a scheme node was not a class root"),
             .unbound, .primitive, .zst, .hole => content,
             .mono => Common.invariant("a scheme node was an unexpanded leaf"),
-            .list => |elem| .{ .list = self.mapVar(elem, map) },
-            .box => |elem| .{ .box = self.mapVar(elem, map) },
-            .tuple => |items| .{ .tuple = try self.mapSpan(items, map) },
+            .image => Common.invariant("a delayed image stood for another delayed image"),
+            .list => |elem| .{ .list = try self.imageUnder(elem, inst) },
+            .box => |elem| .{ .box = try self.imageUnder(elem, inst) },
+            .tuple => |items| .{ .tuple = try self.mapSpan(items, inst) },
             .record => |fields| blk: {
-                const start = types.fields.items.len;
-                try types.fields.ensureUnusedCapacity(self.allocator, fields.count());
-                for (0..fields.count()) |index| {
-                    var field = types.fieldItem(fields, index);
-                    field.ty = self.mapVar(field.ty, map);
-                    if (field.value_ty.get()) |value_ty| field.value_ty = .of(self.mapVar(value_ty, map));
-                    types.fields.appendAssumeCapacity(field);
+                const copied = try self.allocator.alloc(Type.Field, fields.count());
+                defer self.allocator.free(copied);
+                for (copied, 0..) |*field, index| {
+                    field.* = types.fieldItem(fields, index);
+                    field.ty = try self.imageUnder(field.ty, inst);
+                    if (field.value_ty.get()) |value_ty| field.value_ty = .of(try self.imageUnder(value_ty, inst));
                 }
-                break :blk .{ .record = .{ .start = @intCast(start), .len = fields.len } };
+                break :blk .{ .record = try types.addFields(copied) };
             },
             .tag_union => |tags| blk: {
                 const copied = try self.allocator.alloc(Type.Tag, tags.count());
                 defer self.allocator.free(copied);
                 for (copied, 0..) |*tag, index| {
                     tag.* = types.tagItem(tags, index);
-                    tag.payloads = try self.mapSpan(tag.payloads, map);
+                    tag.payloads = try self.mapSpan(tag.payloads, inst);
                 }
                 break :blk .{ .tag_union = try types.addTags(copied) };
             },
             .func => |func| .{ .func = .{
-                .args = try self.mapSpan(func.args, map),
-                .callable = self.mapVar(func.callable, map),
-                .ret = self.mapVar(func.ret, map),
+                .args = try self.mapSpan(func.args, inst),
+                .callable = try self.imageUnder(func.callable, inst),
+                .ret = try self.imageUnder(func.ret, inst),
             } },
             .named => |named| blk: {
                 var copied = named;
-                copied.args = try self.mapSpan(named.args, map);
+                copied.args = try self.mapSpan(named.args, inst);
                 if (named.backing.get()) |backing| {
                     var mapped = backing;
-                    mapped.ty = self.mapVar(backing.ty, map);
+                    mapped.ty = try self.imageUnder(backing.ty, inst);
                     copied.backing = .some(mapped);
                 }
                 if (named.declared_order.count() != 0) {
@@ -1125,72 +1296,65 @@ const Solver = struct {
                     defer self.allocator.free(declared);
                     for (declared, 0..) |*field, index| field.* = switch (types.declaredFieldItem(named.declared_order, index)) {
                         .named => |name| .{ .named = name },
-                        .padding => |padding| .{ .padding = self.mapVar(padding, map) },
+                        .padding => |padding| .{ .padding = try self.imageUnder(padding, inst) },
                     };
                     copied.declared_order = try types.addDeclaredFields(declared);
                 }
                 break :blk .{ .named = copied };
             },
-            .lambda_set => |members| .{ .lambda_set = try self.substituteMembers(members, map) },
+            .lambda_set => |members| .{ .lambda_set = try self.substituteMembers(members, inst) },
             .erased => |erased| .{ .erased = .{
                 .source_fn_ty = erased.source_fn_ty,
-                .members = try self.substituteMembers(erased.members, map),
-                .abi_fn = if (erased.abi_fn) |abi_fn| self.mapVar(abi_fn, map) else null,
+                .members = try self.substituteMembers(erased.members, inst),
+                .abi_fn = if (erased.abi_fn) |abi_fn| try self.imageUnder(abi_fn, inst) else null,
             } },
         };
     }
 
-    fn substituteMembers(self: *Solver, members: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
+    fn substituteMembers(self: *Solver, members: Type.Span, inst: Type.InstId) Allocator.Error!Type.Span {
         if (members.count() == 0) return members;
         const copied = try self.allocator.alloc(Type.FnMember, members.count());
         defer self.allocator.free(copied);
         for (copied, 0..) |*member, index| {
             member.* = self.program.types.memberItem(members, index);
-            member.inst = try self.substituteInst(member.inst, map);
-            member.captures = try self.substituteCaptures(member.captures, map);
+            member.inst = try self.substituteInst(member.inst, inst);
+            member.captures = try self.substituteCaptures(member.captures, inst);
         }
+        // Once solving has given every member set its order, an image must
+        // arrive ordered: reading members through an instantiation changes
+        // the instantiations they name.
+        if (self.members_ordered) std.mem.sort(Type.FnMember, copied, {}, memberLessThan);
         return try self.program.types.addMembers(copied);
     }
 
     /// One capture span per original span per instantiation, so every copy
     /// of one member carries one span.
-    fn substituteCaptures(self: *Solver, captures: Type.Span, map: ImageMap) Allocator.Error!Type.Span {
+    fn substituteCaptures(self: *Solver, captures: Type.Span, inst: Type.InstId) Allocator.Error!Type.Span {
         if (captures.count() == 0) return captures;
-        const entry = try self.inst_capture_spans.getOrPut(self.allocator, captures.start);
-        if (entry.found_existing) return entry.value_ptr.*;
-        const slots = try self.program.types.addCaptureSlots(captures.count());
-        for (slots.slots, 0..) |*slot, index| {
+        const poly = &self.program.poly;
+        const key = Ast.Polymorphism.pairKey(@backingInt(inst), captures.start);
+        if (poly.capture_spans.get(key)) |span| return span;
+        const copied = try self.allocator.alloc(Type.Capture, captures.count());
+        defer self.allocator.free(copied);
+        for (copied, 0..) |*slot, index| {
             slot.* = self.program.types.captureItem(captures, index);
-            slot.ty = self.mapVar(slot.ty, map);
+            slot.ty = try self.imageUnder(slot.ty, inst);
         }
-        entry.value_ptr.* = slots.span;
-        return slots.span;
+        const span = try self.program.types.addCaptures(copied);
+        try poly.capture_spans.put(self.allocator, key, span);
+        return span;
     }
 
-    /// The instantiation a copied member names: the reference's own for a
-    /// lambda of the instantiated group, and a copy of any other
-    /// instantiation whose images the scheme reaches.
-    fn substituteInst(self: *Solver, inst: Type.InstId, map: ImageMap) Allocator.Error!Type.InstId {
+    /// The instantiation a member read through `inst` names: `inst` for a
+    /// lambda of the instantiated group, and the longer chain for an
+    /// instantiation living in that group's types.
+    fn substituteInst(self: *Solver, member_inst: Type.InstId, inst: Type.InstId) Allocator.Error!Type.InstId {
         const poly = &self.program.poly;
-        if (inst == Ast.Polymorphism.identity(map.group)) return map.inst;
-        if (poly.isIdentity(inst)) return inst;
-        if (self.inst_records.get(inst)) |copied| return copied;
-        const reaches = for (poly.instImages(inst)) |image| {
-            if (map.positions.contains(self.program.types.rootCompressed(image))) break true;
-        } else false;
-        if (!reaches) return inst;
-        const row = poly.instantiations.items[@backingInt(inst)];
-        const len = poly.schemes.items[row.group].nodes_len;
-        const start = std.math.cast(u32, poly.images.items.len) orelse return error.OutOfMemory;
-        try poly.images.ensureUnusedCapacity(self.allocator, len);
-        for (0..len) |index| {
-            const image = poly.images.items[row.images.? + index];
-            poly.images.appendAssumeCapacity(self.mapVar(image, map));
-        }
-        const copied: Type.InstId = @fromBackingInt(std.math.cast(u32, poly.instantiations.items.len) orelse return error.OutOfMemory);
-        try poly.instantiations.append(self.allocator, .{ .group = row.group, .context = self.current_fn, .images = start });
-        try self.inst_records.put(self.allocator, inst, copied);
-        return copied;
+        const group = poly.row(inst).group;
+        if (member_inst == Ast.Polymorphism.identity(group)) return inst;
+        if (poly.isIdentity(member_inst)) return member_inst;
+        if (poly.row(member_inst).home != group) return member_inst;
+        return try self.composeChains(member_inst, inst);
     }
 
     /// Generalize a finished binding group (design.md "Lambda Set
@@ -1216,20 +1380,26 @@ const Solver = struct {
         // reaches. A class joined to an older one is older itself.
         self.gen_env.clearRetainingCapacity();
         self.gen_stack.clearRetainingCapacity();
+        // The environment holds no delayed image of this group's: one an
+        // older class reaches is expanded here, as is everything it reaches,
+        // so every type the environment shares with this group's
+        // instantiations exists before the group is generalized.
         for (types.escapes.items) |escaped| {
             const root = types.rootCompressed(escaped);
+            if (!try self.expandEnvironmentImage(root, group)) continue;
             self.gen_children.clearRetainingCapacity();
-            try self.appendGeneralizationChildren(root);
+            try self.appendGeneralizationChildren(root, .every_image);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
         while (self.gen_stack.pop()) |next| {
             const root = types.rootCompressed(next);
             if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner)) continue;
             if ((try self.gen_env.getOrPut(self.allocator, root)).found_existing) continue;
+            if (!try self.expandEnvironmentImage(root, group)) continue;
             if (self.namesOwnLambda(root, group)) return self.countWork(.environment_groups, 1);
             for (fns) |fn_id| if (types.rootCompressed(self.program.fn_tys.items[@backingInt(fn_id)]) == root) return self.countWork(.environment_groups, 1);
             self.gen_children.clearRetainingCapacity();
-            try self.appendGeneralizationChildren(root);
+            try self.appendGeneralizationChildren(root, .every_image);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
 
@@ -1240,6 +1410,7 @@ const Solver = struct {
         self.gen_seed.clearRetainingCapacity();
         self.gen_edges.clearRetainingCapacity();
         self.gen_stack.clearRetainingCapacity();
+        self.gen_families.clearRetainingCapacity();
         for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
         // Each stack entry is a child; its parent is pushed as an edge.
         // A root entry has no parent.
@@ -1257,7 +1428,6 @@ const Solver = struct {
                 std.debug.assert(self.isCallableFree(content.mono.id));
                 continue;
             }
-            if (Type.ownerOlder(types.owners.items[@backingInt(root)], owner) or self.gen_env.contains(root)) continue;
             const entry = try self.gen_index.getOrPut(self.allocator, root);
             if (entry.found_existing) {
                 if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, entry.value_ptr.* });
@@ -1268,10 +1438,12 @@ const Solver = struct {
             try self.gen_nodes.append(self.allocator, root);
             types.owners.items[@backingInt(root)] = owner;
             if (parent) |parent_index| try self.gen_edges.append(self.allocator, .{ parent_index, index });
-            const seed = content == .unbound or content == .lambda_set or content == .erased;
+            // A delayed image stands for a scheme node of the group it
+            // instantiates, and every scheme node reaches a callable slot.
+            const seed = content == .unbound or content == .lambda_set or content == .erased or content == .image;
             try self.gen_seed.append(self.allocator, seed);
             self.gen_children.clearRetainingCapacity();
-            try self.appendGeneralizationChildren(root);
+            try self.appendGeneralizationChildren(root, .made_images);
             for (self.gen_children.items) |child| {
                 try self.gen_stack.append(self.allocator, child);
                 try parents.append(self.allocator, .some(index));
@@ -1295,7 +1467,7 @@ const Solver = struct {
         const poly = &self.program.poly;
         const nodes_start = std.math.cast(u32, poly.scheme_nodes.items.len) orelse return error.OutOfMemory;
         const fn_roots_start = std.math.cast(u32, poly.fn_roots.items.len) orelse return error.OutOfMemory;
-        const positions = &self.scheme_positions.items[group];
+        const positions = &poly.scheme_positions.items[group];
         for (fns) |fn_id| {
             const root = types.rootCompressed(self.program.fn_tys.items[@backingInt(fn_id)]);
             const index = self.gen_index.get(root) orelse Common.invariant("a generalized function's type was outside its group's scheme");
@@ -1322,6 +1494,41 @@ const Solver = struct {
         };
         self.countWork(.generic_groups, 1);
         self.countWork(.scheme_nodes, poly.scheme_nodes.items.len - nodes_start);
+        try self.recordRelatedImages(group);
+    }
+
+    /// Expand the delayed image at `root`, which `group`'s environment
+    /// reaches. False for an image living in an older group's types, which
+    /// holds nothing of `group`'s.
+    fn expandEnvironmentImage(self: *Solver, root: Type.TypeVarId, group: u32) Allocator.Error!bool {
+        const content = self.program.types.get(root);
+        if (content != .image) return true;
+        if (self.program.poly.row(content.image.inst).home != group) return false;
+        _ = try self.expandImage(root);
+        return true;
+    }
+
+    /// Record every image living in the newly generalized `group`'s types
+    /// that is no longer the delayed image it was made as: it was expanded,
+    /// or joined another class. From here on nothing expands or relates an
+    /// image in these types, so the record is complete, and a longer chain
+    /// reads each recorded node instead of the scheme node it stood for
+    /// (`Polymorphism.relatedPrefix`).
+    fn recordRelatedImages(self: *Solver, group: u32) Allocator.Error!void {
+        const poly = &self.program.poly;
+        const types = &self.program.types;
+        for (self.group_first_row..poly.instantiations.items.len) |row_index| {
+            const row = poly.instantiations.items[row_index];
+            if (row.home != group) continue;
+            var next = row.last_entry;
+            while (next != 0) {
+                const entry = poly.entries.items[next - 1];
+                next = entry.next;
+                const root = types.rootCompressed(entry.image);
+                if (root == entry.image and types.get(root) == .image) continue;
+                try poly.recordPrefix(self.allocator, entry.node, @fromBackingInt(@as(u32, @intCast(row_index))), entry.image);
+            }
+        }
     }
 
     /// Expand every callable-bearing leaf the group's function types reach,
@@ -1336,6 +1543,7 @@ const Solver = struct {
         var visited = self.solved_set_pool.acquire();
         defer self.solved_set_pool.release(&visited);
         self.gen_stack.clearRetainingCapacity();
+        self.gen_families.clearRetainingCapacity();
         for (fns) |fn_id| try self.gen_stack.append(self.allocator, self.program.fn_tys.items[@backingInt(fn_id)]);
         while (self.gen_stack.pop()) |next| {
             var root = types.rootCompressed(next);
@@ -1357,7 +1565,7 @@ const Solver = struct {
                 types.owners.items[@backingInt(root)] = types.current_owner;
             }
             self.gen_children.clearRetainingCapacity();
-            try self.appendGeneralizationChildren(root);
+            try self.appendGeneralizationChildren(root, .made_images);
             try self.gen_stack.appendSlice(self.allocator, self.gen_children.items);
         }
     }
@@ -1378,15 +1586,32 @@ const Solver = struct {
         return false;
     }
 
+    /// Which images of the instantiations a walk's members and delayed
+    /// images name the walk visits.
+    const ImageReach = enum {
+        /// The images made so far of every instantiation in the family of
+        /// one the walk meets. A delayed image and an image never made hold
+        /// nothing a walk has not already met another way: each stands for
+        /// a scheme node of an already generalized group.
+        made_images,
+        /// Every image of each instantiation a member names, making those
+        /// not made yet.
+        every_image,
+    };
+
     /// The vars `root`'s content refers to, including the captures of its
     /// members and the images of the instantiations they name, into
     /// `gen_children`.
-    fn appendGeneralizationChildren(self: *Solver, root: Type.TypeVarId) Allocator.Error!void {
+    fn appendGeneralizationChildren(self: *Solver, root: Type.TypeVarId, reach: ImageReach) Allocator.Error!void {
         const types = &self.program.types;
         const out = &self.gen_children;
         switch (types.get(root)) {
             .link => Common.invariant("Lambda Solved root returned a link"),
             .unbound, .primitive, .zst, .hole, .mono => {},
+            .image => |image| switch (reach) {
+                .made_images => try self.appendFamilyImages(image.inst),
+                .every_image => Common.invariant("an environment walk met a delayed image unexpanded"),
+            },
             .list, .box => |elem| try out.append(self.allocator, elem),
             .tuple => |items| for (0..items.count()) |index| try out.append(self.allocator, types.spanItem(items, index)),
             .record => |fields| for (0..fields.count()) |index| {
@@ -1411,21 +1636,53 @@ const Solver = struct {
                     .padding => |padding| try out.append(self.allocator, padding),
                 };
             },
-            .lambda_set => |members| try self.appendMemberChildren(members),
+            .lambda_set => |members| try self.appendMemberChildren(members, reach),
             .erased => |erased| {
-                try self.appendMemberChildren(erased.members);
+                try self.appendMemberChildren(erased.members, reach);
                 if (erased.abi_fn) |abi_fn| try out.append(self.allocator, abi_fn);
             },
         }
     }
 
-    fn appendMemberChildren(self: *Solver, members: Type.Span) Allocator.Error!void {
+    fn appendMemberChildren(self: *Solver, members: Type.Span, reach: ImageReach) Allocator.Error!void {
         const types = &self.program.types;
         const poly = &self.program.poly;
         for (0..members.count()) |member_index| {
             const member = types.memberItem(members, member_index);
             for (0..member.captures.count()) |index| try self.gen_children.append(self.allocator, types.captureItem(member.captures, index).ty);
-            if (!poly.isIdentity(member.inst)) try self.gen_children.appendSlice(self.allocator, poly.instImages(member.inst));
+            if (poly.isIdentity(member.inst)) continue;
+            switch (reach) {
+                .made_images => try self.appendFamilyImages(member.inst),
+                .every_image => {
+                    // An instantiation living in an older group's types has
+                    // only images that group owns.
+                    const row = poly.row(member.inst);
+                    if (self.current_group != row.home) continue;
+                    for (poly.schemeNodes(poly.schemes.items[row.group])) |node| {
+                        try self.gen_children.append(self.allocator, try self.imageUnder(node, member.inst));
+                    }
+                },
+            }
+        }
+    }
+
+    /// Every image made so far of every instantiation in `inst`'s family:
+    /// the chains sharing its outermost base. What a delayed image or an
+    /// image never made reaches, once expanded, is an image of one of them.
+    fn appendFamilyImages(self: *Solver, inst: Type.InstId) Allocator.Error!void {
+        const poly = &self.program.poly;
+        const family = poly.row(inst).family;
+        if ((try self.gen_families.getOrPut(self.allocator, family)).found_existing) return;
+        var chain: u32 = @backingInt(family) + 1;
+        while (chain != 0) {
+            const row = poly.instantiations.items[chain - 1];
+            var next = row.last_entry;
+            while (next != 0) {
+                const entry = poly.entries.items[next - 1];
+                next = entry.next;
+                try self.gen_children.append(self.allocator, entry.image);
+            }
+            chain = if (chain - 1 == @backingInt(family)) row.family_rows else row.next_in_family;
         }
     }
 
@@ -1436,6 +1693,7 @@ const Solver = struct {
         // Every group is solved, so the rows a digest reads are final; every
         // callable erased below digests its function type at those rows too.
         try self.refreshErasedSourceDigests();
+        self.digests_final = true;
         try self.markAbiBoundaryCallables();
 
         try self.program.layout_requests.ensureTotalCapacity(self.allocator, self.lifted.layout_requests.len);
@@ -1490,13 +1748,62 @@ const Solver = struct {
             request.ty = self.program.types.rootCompressed(request.ty);
         }
 
+        try self.expandOpenImages();
         try self.finalizeMonoLeaves();
         try self.eraseCallablesHeldByBoxesFrom(0);
         // After finalization so the materialized clones' callable slots close
         // exactly as their eager counterparts always did.
         try self.closeUnfilledCallableSlots();
         try self.canonicalizeCallableMemberOrder();
+        self.members_ordered = true;
         if (@import("builtin").mode == .debug) try self.verifyErasedBoundaries();
+    }
+
+    /// Expand every delayed image outside the generalized groups' own types,
+    /// and every image those expansions make, so the passes that finish the
+    /// solved types see each type a program view can read directly. An
+    /// image left in a generalized group's types is read only through an
+    /// instance (`instances.zig`).
+    fn expandOpenImages(self: *Solver) Allocator.Error!void {
+        const types = &self.program.types;
+        var index: usize = 0;
+        while (index < types.varCount()) : (index += 1) {
+            const ty: Type.TypeVarId = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+            const content = types.get(ty);
+            if (content != .image or self.imageIsSealed(content.image.inst)) continue;
+            _ = try self.expandImage(ty);
+        }
+    }
+
+    /// What instance discovery asks of the solver once solving has finished
+    /// (`Instances.ImageSource`).
+    pub fn imageSource(self: *Solver) Instances.ImageSource {
+        const Fns = struct {
+            fn solver(ctx: *anyopaque) *Solver {
+                return @ptrCast(@alignCast(ctx));
+            }
+            fn imageUnder(ctx: *anyopaque, ty: Type.TypeVarId, inst: Type.InstId, unread: *?Type.InstId) Allocator.Error!Type.TypeVarId {
+                return try solver(ctx).imageUnderUnread(ty, inst, unread);
+            }
+            fn expand(ctx: *anyopaque, root: Type.TypeVarId) Allocator.Error!void {
+                _ = try solver(ctx).expandImage(root);
+            }
+            fn compose(ctx: *anyopaque, inner: Type.InstId, outer: Type.InstId) Allocator.Error!Type.InstId {
+                return try solver(ctx).composeChains(inner, outer);
+            }
+            fn delayedReads(ctx: *anyopaque) *std.ArrayList(Instances.DelayedRead) {
+                return &solver(ctx).delayed_reads;
+            }
+            fn open(ctx: *anyopaque, group: u32) Allocator.Error!void {
+                const self_ = solver(ctx);
+                if (self_.opened_groups.capacity() == 0) {
+                    self_.opened_groups = try std.DynamicBitSetUnmanaged.initEmpty(self_.allocator, self_.program.poly.schemes.items.len);
+                }
+                self_.opened_groups.set(group);
+            }
+        };
+        self.discovering = true;
+        return .{ .ctx = self, .imageUnderFn = Fns.imageUnder, .expandFn = Fns.expand, .composeFn = Fns.compose, .openFn = Fns.open, .delayedReadsFn = Fns.delayedReads };
     }
 
     /// Give every erased callable that records the function type it was
@@ -1563,7 +1870,7 @@ const Solver = struct {
                     sorted_erased.members = span;
                     try self.program.types.set(ty, .{ .erased = sorted_erased });
                 },
-                .link, .unbound, .primitive, .zst, .hole, .func, .list, .box, .tuple, .record, .tag_union, .named, .mono => {},
+                .link, .unbound, .primitive, .zst, .hole, .func, .list, .box, .tuple, .record, .tag_union, .named, .mono, .image => {},
             }
         }
     }
@@ -1628,11 +1935,13 @@ const Solver = struct {
                     Common.invariant("callable-bearing Monotype leaf survived Lambda Solved unexpanded at an erasure boundary");
                 },
                 .link => Common.invariant("Lambda Solved root returned a link"),
-                .unbound, .primitive, .zst, .hole => {},
+                // A delayed image left in a generalized group's types stands
+                // for a scheme node, which its own group's boundaries cover.
+                .unbound, .primitive, .zst, .hole, .image => {},
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .lambda_set => |members| try self.appendCallableCaptureTypes(members, &pending),
                 .func => |func| {
-                    if (types.get(types.rootCompressed(func.callable)) != .erased) {
+                    if ((try self.resolvedContent(func.callable)) != .erased) {
                         Common.invariant("erasure boundary reached a function value with a finite lambda set");
                     }
                     for (0..func.args.count()) |index| try pending.append(self.allocator, types.spanItem(func.args, index));
@@ -1764,7 +2073,7 @@ const Solver = struct {
                 }
             },
             .named => |named| if (index < named.args.count()) return types.spanItem(named.args, index),
-            .link, .unbound, .primitive, .lambda_set, .erased, .zst, .hole, .mono => {},
+            .link, .unbound, .primitive, .lambda_set, .erased, .zst, .hole, .mono, .image => {},
         }
         Common.invariant("hosted signature variable path left its function type");
     }
@@ -1882,6 +2191,10 @@ const Solver = struct {
                 // clones create them after this pass, unbound, exactly as the
                 // post-solve eager clones always did.
                 .mono => {},
+                // A delayed image left in a generalized group's types is
+                // expanded, if ever, from its scheme node as this pass
+                // leaves it.
+                .image => {},
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .unbound,
                 .primitive,
@@ -1925,6 +2238,7 @@ const Solver = struct {
             .lambda_set,
             .erased,
             => try pending.append(self.allocator, root),
+            .image => {},
             .link,
             .primitive,
             .named,
@@ -2771,19 +3085,21 @@ const Solver = struct {
                     try self.expandMonoRoot(root, content.mono)
                 else
                     continue
+            else if (content == .image)
+                try self.expandImage(root)
             else
                 content;
             // Children are pushed last-first so the first child is visited
             // next.
             const children_start = pending.items.len;
             switch (resolved) {
-                .mono => Common.invariant("lazy Monotype leaf reached erased-callable marking unexpanded"),
+                .mono, .image => Common.invariant("lazy leaf reached erased-callable marking unexpanded"),
                 .link => Common.invariant("Lambda Solved root returned a link"),
                 .unbound, .primitive, .zst, .hole => {},
                 .erased => |erased| try self.appendCallableCaptureTypes(erased.members, &pending),
                 .func => |func| {
                     // An erased callable already has this marking's effect.
-                    if (std.meta.activeTag(types.get(types.rootCompressed(func.callable))) != .erased) {
+                    if ((try self.resolvedContent(func.callable)) != .erased) {
                         const erased = try types.add(.{ .erased = .{
                             .source_fn_ty = try self.solvedTypeDigest(root),
                             .members = .empty(),
@@ -2993,8 +3309,29 @@ const Solver = struct {
 
     fn resolvedContentAt(self: *Solver, root: Type.TypeVarId) Allocator.Error!Type.Content {
         const content = self.program.types.get(root);
-        if (std.meta.activeTag(content) == .mono) return try self.expandMonoRoot(root, content.mono);
-        return content;
+        return switch (content) {
+            .mono => |leaf| try self.expandMonoRoot(root, leaf),
+            // A reader of a generalized group's types must leave them as
+            // generalization found them, so it reads a delayed image there
+            // without storing what it read.
+            .image => |image| if (self.imageIsSealed(image.inst))
+                try self.substituteContent(self.program.types.get(image.node), image.inst)
+            else
+                try self.expandImage(root),
+            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole => content,
+        };
+    }
+
+    /// Whether the images of `inst` live in the types of a generalized group
+    /// that has finished: every later reader reads those types through a
+    /// further instantiation, so nothing expands or relates an image there.
+    /// A generalized group nothing instantiated keeps its own types, which
+    /// instance discovery opens for expansion (`opened_groups`).
+    fn imageIsSealed(self: *const Solver, inst: Type.InstId) bool {
+        const home = self.program.poly.row(inst).home;
+        if (self.current_group == home) return false;
+        if (self.opened_groups.capacity() != 0 and self.opened_groups.isSet(home)) return false;
+        return self.program.poly.schemes.items[home].isGeneric();
     }
 
     fn resolvedContent(self: *Solver, ty: Type.TypeVarId) Allocator.Error!Type.Content {
@@ -3030,7 +3367,7 @@ const Solver = struct {
                     const clone = try self.finalMonoClone(leaf.id);
                     try self.program.types.setLink(root, self.program.types.rootCompressed(clone));
                 },
-                .unbound, .primitive, .zst, .hole => {},
+                .unbound, .primitive, .zst, .hole, .image => {},
                 .list, .box => |elem| try work.append(self.allocator, elem),
                 .tuple => |items| for (0..items.count()) |index| {
                     try work.append(self.allocator, self.program.types.spanItem(items, index));
@@ -3264,7 +3601,7 @@ const Solver = struct {
             }
             if (left_tag != right_tag) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable);
             switch (left_content) {
-                .link, .mono, .unbound => unreachable, // resolvedContentAt follows links and monos, and unbound pairs continued above
+                .link, .mono, .image, .unbound => unreachable, // resolvedContentAt follows links, monos and images, and unbound pairs continued above
                 .primitive => |prim| if (prim != right_content.primitive) return self.rejectCompatibility(UnifyPair.init(root_a, root_b), epoch, committable),
                 .zst, .hole, .lambda_set, .erased, .tag_union => {},
                 .list => |elem| try work.append(self.allocator, .{ .first = elem, .second = right_content.list }),
@@ -3439,12 +3776,10 @@ const Solver = struct {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, args[0]);
             },
-            .list_map_can_reuse => {
-                expectLowLevelArity(op, args, 3);
-                const transform = try self.functionShape(args[1]);
-                if (transform.args.count() != 1) Common.invariant("list map transform must have one argument");
-                try self.unify(try self.listElem(args[0]), self.program.types.spanItem(transform.args, 0));
-            },
+            // The decision relates nothing: its output list operand is the
+            // one `list_map_cast_unsafe` gives the retyped buffer, and an
+            // item reaches the transform through `list_map_extract_unsafe`.
+            .list_map_can_reuse => expectLowLevelArity(op, args, 2),
             // The buffer is typed by the output item, so only the input
             // list's type says that a slot read here holds one of its items.
             // The map's transform cannot say it: each reference to a known
@@ -3456,6 +3791,10 @@ const Solver = struct {
             .list_move_out_unsafe => {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, try self.listElem(args[0]));
+            },
+            .list_set_len_unsafe => {
+                expectLowLevelArity(op, args, 2);
+                try self.unify(expected, args[0]);
             },
             .list_append_range_within => {
                 expectLowLevelArity(op, args, 3);
@@ -4174,13 +4513,21 @@ const Solver = struct {
         }
         if (try self.linkUntouchedLeafToInstance(a, raw_left, rhs, b)) return;
         if (try self.linkUntouchedLeafToInstance(b, raw_right, lhs, a)) return;
-        const left = if (std.meta.activeTag(raw_left) == .mono) try self.expandMonoRoot(a, raw_left.mono) else raw_left;
-        const right = if (std.meta.activeTag(raw_right) == .mono) try self.expandMonoRoot(b, raw_right.mono) else raw_right;
+        var left = if (std.meta.activeTag(raw_left) == .mono) try self.expandMonoRoot(a, raw_left.mono) else raw_left;
+        var right = if (std.meta.activeTag(raw_right) == .mono) try self.expandMonoRoot(b, raw_right.mono) else raw_right;
         // Expanding a leaf already materialized in its context links the
         // root to that clone, so the pair may have become one class.
         a = self.program.types.rootCompressed(a);
         b = self.program.types.rootCompressed(b);
         if (a == b) return;
+        left = self.program.types.get(a);
+        right = self.program.types.get(b);
+        // A delayed image joins an unbound variable without expanding: the
+        // variable's class takes the image as it stands.
+        if (left == .image and right == .unbound) return try self.program.types.setLink(b, a);
+        if (right == .image and left == .unbound) return try self.program.types.setLink(a, b);
+        if (left == .image) left = try self.expandImage(a);
+        if (right == .image) right = try self.expandImage(b);
 
         const left_tag = std.meta.activeTag(left);
         if (left_tag == .link) Common.invariant("Lambda Solved root returned a link");
@@ -4215,8 +4562,8 @@ const Solver = struct {
     /// other solve relates a shared row-bearing clone that way, since the
     /// sharing solve relates every pair any other does.
     fn noteMonotypePair(self: *Solver, a: Type.TypeVarId, b: Type.TypeVarId) Allocator.Error!void {
-        const left = self.leaf_origins.get(a) orelse return;
-        const right = self.leaf_origins.get(b) orelse return;
+        const left = self.leafOrigin(a) orelse return;
+        const right = self.leafOrigin(b) orelse return;
         if (left == right) return;
         if (self.join_sides) |*sides| {
             if (sides.isSet(@backingInt(left)) and sides.isSet(@backingInt(right))) return;
@@ -4301,6 +4648,8 @@ const Solver = struct {
                 .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => false,
             },
             .link => unreachable, // callers pass a class root
+            // An image has the shape of the scheme node it stands for.
+            .image => |image| self.joinedStructuralOriginIntoNominal(id, image.node),
             .unbound, .primitive, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole => false,
         };
     }
@@ -4536,8 +4885,18 @@ const Solver = struct {
     }
 
     fn leafOriginIs(self: *const Solver, ty: Type.TypeVarId, id: MonoType.TypeId) bool {
-        const origin = self.leaf_origins.get(ty) orelse return false;
+        const origin = self.leafOrigin(ty) orelse return false;
         return origin == id;
+    }
+
+    /// The lifted Monotype `ty` was created for. A delayed image is an
+    /// instance of the Monotype its scheme node is one of.
+    fn leafOrigin(self: *const Solver, ty: Type.TypeVarId) ?MonoType.TypeId {
+        if (self.leaf_origins.get(ty)) |origin| return origin;
+        return switch (self.program.types.get(ty)) {
+            .image => |image| self.leaf_origins.get(image.node),
+            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .lambda_set, .erased, .zst, .hole, .mono => null,
+        };
     }
 
     fn unifyRoots(
@@ -4566,7 +4925,7 @@ const Solver = struct {
         if (try self.unifyPublicNamedBacking(b, a, left)) return;
 
         switch (left) {
-            .mono => Common.invariant("lazy Monotype leaf reached unification unexpanded"),
+            .mono, .image => Common.invariant("lazy leaf reached unification unexpanded"),
             .primitive => |left_primitive| {
                 if (right != .primitive) Common.invariant("primitive type failed Lambda Solved unification");
                 if (left_primitive != right.primitive) {
@@ -5022,7 +5381,7 @@ const Solver = struct {
         switch (public) {
             .unbound, .lambda_set, .erased => unreachable, // the check above hands these pairs to pushUnifyPair and returns
             .link => Common.invariant("Lambda Solved root returned a link"),
-            .mono => Common.invariant("lazy Monotype leaf reached the generated-private evidence relation unexpanded"),
+            .mono, .image => Common.invariant("lazy leaf reached the generated-private evidence relation unexpanded"),
             .primitive => |public_primitive| {
                 if (private_content_tag != .primitive) Common.invariant("generated-private evidence relation received different type structure");
                 if (public_primitive != private.primitive) Common.invariant("generated-private evidence relation received different primitive types");
@@ -5653,7 +6012,7 @@ const Solver = struct {
         const types = &self.program.types;
         const name_store = self.lifted.names;
         switch (content) {
-            .mono => Common.invariant("lazy Monotype leaf reached digest hashing unexpanded"),
+            .mono, .image => Common.invariant("lazy leaf reached digest hashing unexpanded"),
             .link => Common.invariant("Lambda Solved root returned a link"),
             .unbound => Common.invariant("unresolved Lambda Solved type reached erased callable digest"),
             .primitive => |primitive| {
@@ -6044,11 +6403,19 @@ const SolvedUninhabitedScan = struct {
         if (self.solver.uninhabited_memo.get(root)) |answer| {
             if (answer.epoch == types.mutation_epoch) return .{ .value = answer.uninhabited };
         }
+        // Reading a delayed image makes the types it refers to, so the path
+        // set grows with the store.
+        if (self.solver.uninhabited_path.bit_length < types.varCount()) {
+            try self.solver.uninhabited_path.resize(self.solver.allocator, types.varCount(), false);
+        }
         if (self.solver.uninhabited_path.isSet(@backingInt(root))) {
             self.path_stops += 1;
             return .{ .value = false };
         }
-        const expansion: Eval.Expansion = switch (types.get(root)) {
+        const raw = types.get(root);
+        const scanned = if (raw == .image) try self.solver.resolvedContentAt(root) else raw;
+        const expansion: Eval.Expansion = switch (scanned) {
+            .image => unreachable, // resolvedContentAt returns an image's content
             // Probe leaves against the lifted store instead of materializing:
             // uninhabitedness is a pure function of the Monotype.
             .mono => |leaf| .{ .value = try self.solver.monoProvenUninhabited(leaf.id) },
@@ -7125,19 +7492,21 @@ test "lambda solved list map primitives preserve callable element flow" {
         } });
         list.* = try program.types.add(.{ .list = element.* });
     }
-    const transform = try program.types.add(.{ .func = .{
-        .args = try program.types.addSpan(&.{elements[1]}),
-        .callable = try program.types.add(.unbound),
-        .ret = elements[3],
-    } });
+    // The reuse decision relates neither list to the other.
     const reuse_result = try program.types.add(.{ .primitive = .u8 });
-    try solver.bindLowLevelTypes(.list_map_can_reuse, reuse_result, &.{ lists[0], transform, lists[2] });
-    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[1]));
+    try solver.bindLowLevelTypes(.list_map_can_reuse, reuse_result, &.{ lists[0], lists[2] });
+    try std.testing.expect(program.types.rootCompressed(callables[0]) != program.types.rootCompressed(callables[2]));
 
     // The retyped buffer has the output list operand's callable set, and not
     // the input's.
     try solver.bindLowLevelTypes(.list_map_cast_unsafe, lists[3], &.{ lists[0], lists[2] });
     try std.testing.expectEqual(program.types.rootCompressed(callables[2]), program.types.rootCompressed(callables[3]));
+
+    // An item extracted from the buffer has the input list's callable set,
+    // and not the buffer's.
+    try solver.bindLowLevelTypes(.list_map_extract_unsafe, elements[1], &.{ lists[3], scalar, lists[0] });
+    try std.testing.expectEqual(program.types.rootCompressed(callables[0]), program.types.rootCompressed(callables[1]));
+    try std.testing.expect(program.types.rootCompressed(callables[1]) != program.types.rootCompressed(callables[3]));
 
     // A write preserves the buffer's element representation, including the
     // lambda set, both in the stored value and in the returned list handle.

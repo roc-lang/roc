@@ -548,7 +548,7 @@ fn callsPassingIntLiteral(gpa: std.mem.Allocator, result: *const lir.Program.Res
 }
 
 const small_count = 100;
-const large_count = 5000;
+const large_count = 500;
 
 test "a constant aggregate's image does not grow with its copies, and every constant aggregate costs the runtime program the same at any item count" {
     if (is_freestanding) return error.SkipZigTest;

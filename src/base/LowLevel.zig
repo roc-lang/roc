@@ -118,9 +118,8 @@ pub const LowLevel = enum(u16) {
     list_clear,
     list_map_prepare_reuse,
     /// Whether `List.map` may write its output into the prepared list's
-    /// allocation. Its last operand is `typeOnlyOperands`' output list, whose
-    /// item type is the one the in-place loop writes: the transform's result
-    /// type is that of a reference that may never be called.
+    /// allocation. Its second operand is `typeOnlyOperands`' output list,
+    /// whose item type is the one the in-place loop writes.
     list_map_can_reuse,
     /// Retypes the prepared list to the output list's type, which its
     /// type-only second operand has.
@@ -134,6 +133,11 @@ pub const LowLevel = enum(u16) {
     /// Moves the item at an index out of a uniquely owned list's buffer. The
     /// result is an item of the list's own type.
     list_move_out_unsafe,
+    /// Sets a uniquely owned, non-slice list's length to one no greater than
+    /// its current length, keeping its capacity and releasing nothing: the
+    /// caller has already moved out or released every item past the new
+    /// length.
+    list_set_len_unsafe,
     /// Whether the list's item layout occupies at most the given number of
     /// bytes: 1 or 0. A `match` on it with a literal bound folds at lowering
     /// (see `layoutResolved`); anywhere else a backend answers it from the
@@ -940,7 +944,7 @@ pub const LowLevel = enum(u16) {
     /// layouts of its operands and result, so every specialization of its
     /// wrapper whose closed request types commit the same layouts emits the
     /// same procedure. An operation whose lowering reads a solved type (for
-    /// example `list_map_can_reuse`, which relates its transform's function
+    /// example `list_map_can_reuse`, which reads its type-only output list's
     /// type) or program-wide lowering state (`dict_pseudo_seed`) is not a
     /// member, and neither is any operation whose meaning depends on anything
     /// but its operands' runtime representation.
@@ -1278,6 +1282,10 @@ pub const LowLevel = enum(u16) {
         // The move `list_map_extract_unsafe` performs, on a list whose item
         // type does not change.
         .list_move_out_unsafe = byLayout(.none()).elements(&.{ .layout, .none }).mutatesMemory(),
+
+        // Rewrites the length of a list the caller holds uniquely, so its
+        // result is the consumed list itself; it touches no item.
+        .list_set_len_unsafe = byLayout(.consumesArgsReturningConsumedArgs(arg_0)).elements(&.{ .none, .none }).mutatesMemory(),
 
         // Stores an owned element into the slot vacated by
         // `list_map_extract_unsafe`, mirroring `list_append_unsafe`.

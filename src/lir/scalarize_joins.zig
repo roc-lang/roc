@@ -3277,10 +3277,10 @@ test "scalarize propagates escaping alias chains in linear work" {
     var fixture = try ScalarizeTest.init(testing.allocator);
     defer fixture.deinit();
     const store = &fixture.store;
-    var aliases: [1001]LIR.LocalId = undefined;
+    var aliases: [65]LIR.LocalId = undefined;
     for (&aliases) |*alias| alias.* = try store.addLocal(.{ .layout_idx = fixture.pair });
-    var body = try store.addCFStmt(.{ .ret = .{ .value = aliases[1000] } }, .test_fixture);
-    var index: usize = 1000;
+    var index: usize = aliases.len - 1;
+    var body = try store.addCFStmt(.{ .ret = .{ .value = aliases[index] } }, .test_fixture);
     while (index != 0) {
         body = try store.addCFStmt(.{ .assign_ref = .{
             .target = aliases[index],

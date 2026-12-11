@@ -2500,9 +2500,35 @@ const LookupSubstitution = union(enum) {
     /// that body's context, sharing the cells that body's scope binds.
     own_body: CheckedTargetSubstitution,
     /// Carried as evidence from the edge that selected the target in another
-    /// body: its checked types instantiate together in a fresh context of the
-    /// recording module, so no cell of the body being lowered is shared.
-    carried: CheckedTargetSubstitution,
+    /// body.
+    carried: EvidenceTargetSubstitution,
+};
+
+/// The substitution an evidence target carries out of the body that selected
+/// it.
+const EvidenceTargetSubstitution = union(enum) {
+    /// Checked types materialized outside the lowering of the body whose
+    /// module recorded them: they instantiate together in a fresh context of
+    /// the recording module.
+    checked: CheckedTargetSubstitution,
+    /// Checked types the recording body instantiated in its own context
+    /// while it lowered, sealed and committed with that body.
+    recorded: *RecordedTargetSubstitution,
+};
+
+/// A target substitution instantiated in the context of the body that
+/// recorded it, which binds the variables its checked types mention, so it
+/// carries that body's instantiation to whichever body consumes the evidence.
+/// It follows the recording body's own lifecycle: live cells while the body
+/// lowers, sealed with the body's graph, and relocated into the coordinator's
+/// store when the body commits, before any other body can consume it.
+const RecordedTargetSubstitution = union(enum) {
+    live: struct {
+        graph: *const InstGraph,
+        subst: SpecSubstitution,
+    },
+    sealed: SealedSubstitution,
+    committed: SealedSubstitution,
 };
 
 const DraftLocalProcContextId = enum(u32) { _ };
@@ -2646,7 +2672,7 @@ const SpecEvidenceTarget = struct {
     /// when the target specializes and is not part of the evidence's
     /// identity: those variables are determined by the selected targets, and
     /// the specialization is keyed by its completed substitution.
-    substitution: ?CheckedTargetSubstitution = null,
+    substitution: ?EvidenceTargetSubstitution = null,
     callable_contracts: []const SpecEvidence = &.{},
 };
 
@@ -3048,7 +3074,7 @@ const TargetEvidenceSource = union(enum) {
 fn dependentCallableSubstitution(
     dependent: anytype,
     entry: SpecEvidence,
-    substitution: ?CheckedTargetSubstitution,
+    substitution: ?EvidenceTargetSubstitution,
 ) ?LookupSubstitution {
     if (dependent.independent_callable and
         !dependent.reuse_slot_nested_evidence and
@@ -15954,6 +15980,7 @@ const Builder = struct {
         if (body_draft.upgrade_owner) {
             if (body_draft.demand_owner) |owner| try self.upgradeDiscoverySpec(owner);
         }
+        try self.commitRecordedTargetSubstitutions(body_draft, committed_types);
         const draft_evaluates = self.draftEvaluates(body_draft);
         try markValueUsedTemplateSpecs(self.allocator, body_draft);
         var spec_index: usize = 0;
@@ -15995,6 +16022,26 @@ const Builder = struct {
                 try self.recordDiscoveryCallee(body_draft, callee);
             }
         }
+    }
+
+    /// Relocate the target substitutions a draft's evidence recorded into the
+    /// coordinator's store with the draft's requests, before any body that
+    /// consumes that evidence lowers.
+    fn commitRecordedTargetSubstitutions(
+        self: *Builder,
+        body_draft: *BodyDraftStore,
+        committed_types: *CommittedGraphTypes,
+    ) Allocator.Error!void {
+        for (body_draft.recorded_target_substitutions.items) |recorded| {
+            const sealed = switch (recorded.*) {
+                .sealed => |sealed| sealed,
+                .live, .committed => Common.invariant("a recorded target substitution committed outside its sealed state"),
+            };
+            const committed = try self.commitSealedSubstitution(committed_types, sealed);
+            if (sealed.len != 0) body_draft.allocator.free(sealed);
+            recorded.* = .{ .committed = committed };
+        }
+        body_draft.recorded_target_substitutions.clearRetainingCapacity();
     }
 
     /// Relocate a shard-sealed substitution into the coordinator's store,
@@ -16462,6 +16509,16 @@ const Builder = struct {
         body_draft.template_specs = .empty;
         body_draft.nested_specs.deinit(body_draft.allocator);
         body_draft.nested_specs = .empty;
+        for (body_draft.recorded_target_substitutions.items) |recorded| {
+            const live = switch (recorded.*) {
+                .live => |live| live,
+                .sealed, .committed => Common.invariant("a recorded target substitution sealed twice"),
+            };
+            if (std.debug.runtime_safety and live.graph != graph) {
+                Common.invariant("a recorded target substitution sealed with another body's graph");
+            }
+            recorded.* = .{ .sealed = try sealSubstitutionWithSealer(body_draft.allocator, sealer, live.subst) };
+        }
     }
 
     /// Consume every remaining frozen-graph query and convert the retained body
@@ -19843,6 +19900,9 @@ const BodyDraftStore = struct {
     /// Generated-codec contracts this draft's graph instantiated without
     /// consulting enclosing evidence.
     codec_contract_instances: std.ArrayListUnmanaged(CachedCodecContractInstance) = .empty,
+    /// The target substitutions this draft's evidence recorded in its own
+    /// graph, which seal with the graph and commit with the draft.
+    recorded_target_substitutions: std.ArrayListUnmanaged(*RecordedTargetSubstitution) = .empty,
     symbol_domain: SymbolDomain,
     worker_local_symbol_count: u32,
     fns: std.ArrayList(DraftFn),
@@ -20267,6 +20327,11 @@ const BodyDraftStore = struct {
         self.leading.deinit(self.allocator);
         self.scope_roots.deinit(self.allocator);
         self.codec_contract_instances.deinit(self.allocator);
+        for (self.recorded_target_substitutions.items) |recorded| switch (recorded.*) {
+            .sealed => |sealed| if (sealed.len != 0) self.allocator.free(sealed),
+            .live, .committed => {},
+        };
+        self.recorded_target_substitutions.deinit(self.allocator);
         self.interface_replay.deinit(self.allocator);
         self.demand_overrides.deinit(self.allocator);
         for (self.template_specs.items) |*spec| {
@@ -31371,17 +31436,18 @@ const BodyContext = struct {
             const roots = expansion.roots;
             const request_roots = expansion.request_roots;
             const parent = expansion.parent;
-            // A component of one request is complete before it relates back to
-            // that request. A parametric request's summary is therefore taken
-            // from its expansion alone, so relating back cannot fill its holes.
-            const single_request_component = replay_state.entries.items[replay_index].lowlink == replay_index and
-                replay_state.stack.items[replay_state.stack.items.len - 1] == replay_index;
+            // A component is complete when its root finishes, before the root
+            // relates back to its request: every other member has related back
+            // to a request made inside the component. A parametric root's
+            // summary is therefore taken from the component alone, so relating
+            // back cannot fill its holes.
+            const component_root = replay_state.entries.items[replay_index].lowlink == replay_index;
             const parametric_request = for (hole_classes) |hole_class| {
                 if (hole_class != .none) break true;
             } else false;
             var component_scratch = self.graph.acquireArena();
             defer self.graph.releaseArena(component_scratch);
-            const single_request_constraints: ?InterfaceConstraints = if (single_request_component and parametric_request)
+            const root_constraints: ?InterfaceConstraints = if (component_root and parametric_request)
                 try InterfaceConstraints.capture(self.graph, component_scratch.allocator(), roots)
             else
                 null;
@@ -31398,21 +31464,23 @@ const BodyContext = struct {
                     const entry = &replay_state.entries.items[index];
                     var scratch = self.graph.acquireArena();
                     defer self.graph.releaseArena(scratch);
-                    // Members of a larger component are captured after relating
-                    // back to each other's requests, so their interfaces hold the
-                    // settled types their holes stood for; only exact requests
-                    // may reuse them. A slot holding another member's hole cell
-                    // was settled by that member's request, which this
-                    // member's request identity does not record.
+                    // The other members are captured after relating back to
+                    // requests made inside the component, so their interfaces
+                    // hold the types their holes stood for there; only exact
+                    // requests may reuse them. A slot holding another member's
+                    // hole cell was settled by that member's request, which
+                    // this member's request identity does not record.
+                    const is_root = index == replay_index;
                     const parametric = for (entry.hole_classes) |hole_class| {
                         if (hole_class != .none) break true;
                     } else false;
-                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !single_request_component)) {
+                    if (entry.joined_beyond_own_cells or ((parametric or entry.hole_reaches_unfinished_cell) and !is_root)) {
                         entry.status = .ready;
-                        if (index == replay_index) break;
+                        if (is_root) break;
                         continue;
                     }
-                    const constraints = single_request_constraints orelse try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
+                    const constraints = (if (is_root) root_constraints else null) orelse
+                        try InterfaceConstraints.capture(self.graph, scratch.allocator(), entry.roots);
                     const entry_input: InterfaceConstraints.Identity = .{ .bytes = entry.request.bytes[0..entry.input_len], .leaves = entry.request.leaves };
                     const summary: InterfaceSummary = if (try constraints.identityEql(self.graph, entry_input))
                         .unchanged
@@ -31426,7 +31494,7 @@ const BodyContext = struct {
                         .request = entry.request,
                         .summary = summary,
                     });
-                    if (index == replay_index) break;
+                    if (is_root) break;
                 }
             }
         }
@@ -56977,13 +57045,36 @@ const BodyContext = struct {
                 .callable, .alias, .derived_from_callable => |callable_ty| .{ .view = site_view, .callable_ty = callable_ty },
             } else null,
             .local_proc_context = frame.lookup.local_proc_context,
-            .substitution = substitution,
+            .substitution = if (substitution) |checked_subst| try self.evidenceTargetSubstitution(checked_subst, purpose) else null,
             .nested = if (nested.len != 0 and evidenceVectorCarriesCheckedContract(nested))
                 .{ .resolved = nested }
             else
                 .synthesize,
         };
         return frame.target;
+    }
+
+    /// The form in which a target substitution this context selected travels
+    /// with its evidence. Its checked types may mention this body's own
+    /// variables, so a body lowering in their module instantiates them here,
+    /// where its scope binds those variables, and the cells seal with it.
+    fn evidenceTargetSubstitution(
+        self: *BodyContext,
+        substitution: CheckedTargetSubstitution,
+        purpose: EvidenceMaterializationPurpose,
+    ) Allocator.Error!EvidenceTargetSubstitution {
+        switch (purpose) {
+            .body_lowering => {},
+            .specialization_interface, .interface_summary_input => return .{ .checked = substitution },
+        }
+        if (!moduleBytesEqual(substitution.view.key.bytes, self.view.key.bytes)) return .{ .checked = substitution };
+        const recorded = try self.builder.evidence_arena.allocator().create(RecordedTargetSubstitution);
+        recorded.* = .{ .live = .{
+            .graph = self.graph,
+            .subst = try self.targetSubstitutionNodes(substitution),
+        } };
+        try self.draft.recorded_target_substitutions.append(self.draft.allocator, recorded);
+        return .{ .recorded = recorded };
     }
 
     fn evidenceVectorCarriesCheckedContract(vector: []const SpecEvidence) bool {
@@ -57845,9 +57936,27 @@ const BodyContext = struct {
         return try self.substitutionThroughAlias(alias, recorded);
     }
 
-    /// Instantiate a substitution recorded in another body together in a
-    /// fresh context of its module.
-    fn carriedSubstitutionNodes(self: *BodyContext, substitution: CheckedTargetSubstitution) Allocator.Error!SpecSubstitution {
+    /// A substitution carried as evidence from the body that selected its
+    /// target, as live cells of this context.
+    fn carriedSubstitutionNodes(self: *BodyContext, substitution: EvidenceTargetSubstitution) Allocator.Error!SpecSubstitution {
+        return switch (substitution) {
+            .checked => |checked_subst| try self.freshSiteSubstitutionNodes(checked_subst),
+            .recorded => |recorded| switch (recorded.*) {
+                .live => |live| blk: {
+                    if (std.debug.runtime_safety and live.graph != self.graph) {
+                        Common.invariant("a recorded target substitution reached another graph before its body sealed");
+                    }
+                    break :blk live.subst;
+                },
+                .sealed => Common.invariant("a recorded target substitution was consumed before its body committed"),
+                .committed => |committed| try self.substitutionFromSealed(committed),
+            },
+        };
+    }
+
+    /// Instantiate checked types that need no binding of the body that
+    /// recorded them together in a fresh context of their module.
+    fn freshSiteSubstitutionNodes(self: *BodyContext, substitution: CheckedTargetSubstitution) Allocator.Error!SpecSubstitution {
         var site_ctx = try BodyContext.init(
             self.allocator,
             self.builder,
@@ -62973,7 +63082,7 @@ const BodyContext = struct {
             // containing InvalidJson. Nested parser evidence distinguishes
             // them. Preserve the selection checked in the derivation rather
             // than solving those variables again from the callable root.
-            lookup.substitution = .{ .carried = substitution };
+            lookup.substitution = .{ .carried = .{ .checked = substitution } };
         }
         return try self.methodLookupForEvidencePurpose(
             lookup,

@@ -15673,7 +15673,7 @@ fn lambdaSolvedSetCensusInOrder(
                     for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                 }
             },
-            .link, .unbound, .primitive, .zst, .hole, .mono => {},
+            .link, .unbound, .primitive, .zst, .hole, .mono, .image => {},
         }
     }
 
@@ -15716,7 +15716,7 @@ fn lambdaSolvedSetCensusInOrder(
                         for (types.captureSpan(member.captures)) |capture| try pending.append(allocator, .{ .ty = capture.ty, .env = member.captures_env });
                     }
                 },
-                .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
             }
         } else false;
         if (contains_itself) census.self_containing_sets += 1;
@@ -15785,7 +15785,7 @@ fn lambdaSolvedSetCensusInOrder(
                                 try children.append(allocator, .{ .ty = func.callable, .env = env });
                                 try children.append(allocator, .{ .ty = func.ret, .env = env });
                             },
-                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono => {},
+                            .link, .unbound, .primitive, .erased, .zst, .hole, .mono, .image => {},
                         }
                         var index = children.items.len;
                         while (index > 0) {
@@ -16287,6 +16287,67 @@ fn inspectSolved(
     var solved = try solveParsed(&resources, inline_mode, .binding_groups);
     defer solved.deinit();
     return try inspect(&solved);
+}
+
+/// How much one solve of a program made.
+const SolvedSize = struct {
+    types: usize,
+    scheme_nodes: usize,
+    instantiations: usize,
+};
+
+fn solvedSize(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!SolvedSize {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .instantiations = solved.poly.instantiations.items.len,
+    };
+}
+
+/// A function nested `depth` lambdas deep, applied to `depth` arguments
+/// `uses` times.
+fn curriedLambdasSource(allocator: std.mem.Allocator, depth: usize, uses: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    try source.appendSlice(allocator, "f = ");
+    for (0..depth) |_| try source.appendSlice(allocator, "|_| ");
+    try source.appendSlice(allocator, "1.U64\nmain : U64\nmain = ");
+    for (0..uses) |use| {
+        if (use != 0) try source.appendSlice(allocator, " + ");
+        try source.appendSlice(allocator, "f");
+        for (0..depth) |_| try source.appendSlice(allocator, "(0)");
+    }
+    try source.appendSlice(allocator, "\n");
+    return try source.toOwnedSlice(allocator);
+}
+
+// Each lambda of a curried function is its own generalized group, whose
+// function type returns the next lambda's. Instantiating a group copies
+// nothing: a lambda's scheme holds one delayed image of the next lambda's
+// type, and a reference reads the whole nest through one chain, so the
+// types, scheme nodes and instantiations a solve makes all grow linearly
+// with the nesting depth, whether the function is used once or twice.
+test "issue 13560: curried lambdas solve in linear work" {
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |uses| {
+        var sizes: [3]SolvedSize = undefined;
+        for ([_]usize{ 16, 32, 64 }, &sizes) |depth, *out| {
+            const source = try curriedLambdasSource(allocator, depth, uses);
+            defer allocator.free(source);
+            out.* = try inspectSolved(source, SolvedSize, solvedSize, .none);
+        }
+        // Compare deltas to remove fixed module work. A linear delta
+        // doubles; quadratic work approaches four times the preceding delta.
+        inline for (@typeInfo(SolvedSize).@"struct".field_names) |field_name| {
+            const small = @field(sizes[0], field_name);
+            const medium = @field(sizes[1], field_name);
+            const large = @field(sizes[2], field_name);
+            const linear = small <= medium and medium <= large and
+                large - medium <= ((medium - small) *| 5) / 2;
+            if (!linear) std.debug.print("issue 13560 {s} grew nonlinearly at {d} uses: {d}->{d}->{d}\n", .{ field_name, uses, small, medium, large });
+            try std.testing.expect(linear);
+        }
+    }
 }
 
 /// How the instances of a definer group classify the references its bodies

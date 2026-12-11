@@ -3889,6 +3889,7 @@ const Lowerer = struct {
                     .link => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved link"),
                     .unbound => Common.invariant("direct Lambda Mono type lowering saw an unresolved Lambda Solved type"),
                     .mono => Common.invariant("direct Lambda Mono type lowering saw an unfinalized lazy Monotype leaf"),
+                    .image => Common.invariant("direct Lambda Mono type lowering saw an unexpanded delayed image"),
                     .primitive => |primitive| return try self.finishTypeVar(task, .{ .primitive = primitive }),
                     .zst => return try self.finishTypeVar(task, .zst),
                     .hole => return try self.finishTypeVar(task, .hole),
@@ -3923,7 +3924,7 @@ const Lowerer = struct {
                         .members = members,
                     } },
                     .lambda_set => .{ .callable = members },
-                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
+                    .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.callable is set only for func, erased, and lambda_set contents
                 });
             },
             TypeVarCursor.children => try self.acceptTypeChild(frame, task, input.?.ty),
@@ -3984,7 +3985,7 @@ const Lowerer = struct {
                 frame.index += 1;
             },
             .tag_union => try task.tys.append(self.allocator, lowered),
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // TypeVarCursor.children is set only for list, box, tuple, record, tag_union, and named contents
         }
     }
 
@@ -4079,7 +4080,7 @@ const Lowerer = struct {
                 frame.cursor = @backingInt(TypeVarCursor.named_declared_order);
                 return .{ .call = .{ .declared_order = .{ .span = named.declared_order, .env = env } } };
             },
-            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono => unreachable, // cursor start returns for every content without children
+            .link, .unbound, .primitive, .func, .lambda_set, .erased, .zst, .hole, .mono, .image => unreachable, // cursor start returns for every content without children
         }
     }
 
@@ -10997,7 +10998,7 @@ const Lowerer = struct {
     /// for the width it is building.
     fn listMapLayoutsInterchangeable(self: *Lowerer, args: anytype, output_layout: ?*?layout.Idx) Common.LowerError!layout.WidthValues(bool) {
         const none = layout.WidthValues(bool).both(false, false);
-        if (args.len != 3) Common.invariant("list_map_can_reuse reached LIR lowering with the wrong arity");
+        if (args.len != 2) Common.invariant("list_map_can_reuse reached LIR lowering with the wrong arity");
         if (!self.list_in_place_map) return none;
 
         const list_layout_idx = try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 0)));
@@ -11005,9 +11006,8 @@ const Lowerer = struct {
         if (list_layout.tag != .list) return none;
         const in_elem_idx = self.result.layouts.runtimeRepresentationLayoutIdx(list_layout.getIdx());
 
-        // The type-only output list's item, not the transform's result: see
-        // design.md "Lambda Solving".
-        const output_list = self.result.layouts.getLayout(try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 2))));
+        // The type-only output list's item: see design.md "Lambda Solving".
+        const output_list = self.result.layouts.getLayout(try self.layoutOfType(try self.lowerExprTy(GuardedList.at(args, 1))));
         if (output_list.tag != .list) return none;
         const out_elem_idx = self.result.layouts.runtimeRepresentationLayoutIdx(output_list.getIdx());
         if (output_layout) |out| out.* = out_elem_idx;

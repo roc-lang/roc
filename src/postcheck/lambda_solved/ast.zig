@@ -39,25 +39,55 @@ pub const RuntimeSchemaRequest = struct {
     ty: Type.TypeVarId,
 };
 
-/// One instantiation of a binding group: the images, at one reference, of
-/// the group's scheme nodes (`Scheme`). The first `group count` rows are
-/// the groups' identity instantiations, whose images are the scheme nodes
-/// themselves.
+/// One instantiation of a binding group, or a chain of them. The first
+/// `group count` rows are the groups' identity instantiations.
+///
+/// A base instantiation is made at one reference to a function of a
+/// generalized group. A chain reads a base instantiation made in a
+/// generalized group's own types through an instantiation of that group:
+/// its `head` is the innermost base and its `outer` is the rest. Chains are
+/// interned, so two readings through the same bases are one row.
 pub const Instantiation = struct {
+    /// The group whose scheme this instantiates: its head's group.
     group: u32,
-    /// The function whose body holds the reference this instantiation was
-    /// made for, or whose body a member naming it was copied into; null for
-    /// an identity instantiation.
+    /// The function whose body holds the reference the outermost base was
+    /// made for; null for an identity instantiation.
     context: ?Lifted.FnId,
-    /// Start of this instantiation's images in `Polymorphism.images`, one
-    /// per scheme node of its group, in scheme order; null for an identity
+    /// The innermost base instantiation: this row itself for a base or an
+    /// identity instantiation.
+    head: Type.InstId,
+    /// The rest of the chain, absent for a base or an identity
     /// instantiation.
-    images: ?u32,
+    outer: collections.OptionalU32 = .none,
+    /// How many base instantiations the chain holds; zero for an identity
+    /// instantiation.
+    len: u32,
+    /// The outermost base instantiation.
+    family: Type.InstId,
+    /// The group whose types hold this row's images: the group that was
+    /// being solved when the outermost base was made.
+    home: u32,
+    /// The newest of this row's images in `Polymorphism.entries`, plus one.
+    last_entry: u32 = 0,
+    /// For the rows of one family, newest first: the next row, plus one. A
+    /// base's `family_rows` starts the list.
+    next_in_family: u32 = 0,
+    family_rows: u32 = 0,
+};
+
+/// One image of one instantiation: `image` stands for `node` read through
+/// the instantiation.
+pub const ImageEntry = struct {
+    node: Type.TypeVarId,
+    image: Type.TypeVarId,
+    /// The instantiation's next older entry, plus one.
+    next: u32,
 };
 
 /// A binding group's scheme: the nodes of its function types that every
-/// reference copies (design.md "Lambda Set Generalization"). Empty for a
-/// monomorphic group, whose references unify with its types directly.
+/// reference reads through its instantiation (design.md "Lambda Set
+/// Generalization"). Empty for a monomorphic group, whose references unify
+/// with its types directly.
 pub const Scheme = struct {
     /// `Polymorphism.scheme_nodes[nodes_start..][0..nodes_len]`.
     nodes_start: u32 = 0,
@@ -77,21 +107,47 @@ pub const Polymorphism = struct {
     /// One scheme per binding group, in group order.
     schemes: std.ArrayList(Scheme) = .empty,
     scheme_nodes: std.ArrayList(Type.TypeVarId) = .empty,
+    /// Per binding group: the scheme position of each scheme node.
+    scheme_positions: std.ArrayList(collections.DenseMapUnmanaged(Type.TypeVarId, u32)) = .empty,
     fn_roots: std.ArrayList(u32) = .empty,
     instantiations: std.ArrayList(Instantiation) = .empty,
-    images: std.ArrayList(Type.TypeVarId) = .empty,
+    /// Every chain by its head and the rest of it.
+    chains: std.AutoHashMapUnmanaged(u64, Type.InstId) = .empty,
+    /// The image of a scheme node under an instantiation, for every image
+    /// made so far.
+    images: std.AutoHashMapUnmanaged(u64, Type.TypeVarId) = .empty,
+    entries: std.ArrayList(ImageEntry) = .empty,
+    /// By scheme node and innermost base: the chains living in generalized
+    /// groups' types under which the node's image was expanded or related
+    /// when its group was generalized. A longer chain reads the node through
+    /// that image instead of through the node.
+    related: std.AutoHashMapUnmanaged(PrefixEdge, u32) = .empty,
+    prefix_images: std.ArrayList(collections.OptionalId(Type.TypeVarId)) = .empty,
+
+    /// One capture span per original span per instantiation, so every copy
+    /// of one member carries one span.
+    capture_spans: std.AutoHashMapUnmanaged(u64, Type.Span) = .empty,
     /// The instantiation each reference to a function of a generalized group
     /// (`fn_ref` or direct `call_proc`) was solved at.
     expr_insts: collections.DenseMapUnmanaged(Lifted.ExprId, Type.InstId) = .empty,
     /// The binding group of each lifted function.
     fn_groups: std.ArrayList(u32) = .empty,
 
+    const PrefixEdge = struct { parent: u32, base: Type.InstId, first: bool };
+
     pub fn deinit(self: *Polymorphism, allocator: std.mem.Allocator) void {
         self.fn_groups.deinit(allocator);
         self.expr_insts.deinit(allocator);
+        self.capture_spans.deinit(allocator);
+        self.prefix_images.deinit(allocator);
+        self.related.deinit(allocator);
+        self.entries.deinit(allocator);
         self.images.deinit(allocator);
+        self.chains.deinit(allocator);
         self.instantiations.deinit(allocator);
         self.fn_roots.deinit(allocator);
+        for (self.scheme_positions.items) |*positions| positions.deinit(allocator);
+        self.scheme_positions.deinit(allocator);
         self.scheme_nodes.deinit(allocator);
         self.schemes.deinit(allocator);
     }
@@ -108,11 +164,56 @@ pub const Polymorphism = struct {
         return self.scheme_nodes.items[scheme.nodes_start..][0..scheme.nodes_len];
     }
 
-    /// The images of a non-identity instantiation, in scheme order.
-    pub fn instImages(self: *const Polymorphism, inst: Type.InstId) []const Type.TypeVarId {
-        const row = self.instantiations.items[@backingInt(inst)];
-        const start = row.images orelse unreachable; // identity instantiations have no image row; callers ask only for a generalized group's references
-        return self.images.items[start..][0..self.schemes.items[row.group].nodes_len];
+    pub fn row(self: *const Polymorphism, inst: Type.InstId) Instantiation {
+        return self.instantiations.items[@backingInt(inst)];
+    }
+
+    /// The rest of `inst`'s chain past its head.
+    pub fn outer(self: *const Polymorphism, inst: Type.InstId) ?Type.InstId {
+        const rest = self.row(inst).outer.get() orelse return null;
+        return @fromBackingInt(rest);
+    }
+
+    pub fn pairKey(high: u32, low: u32) u64 {
+        return (@as(u64, high) << 32) | low;
+    }
+
+    /// The image of `node` under `inst`, if one was made.
+    pub fn image(self: *const Polymorphism, inst: Type.InstId, node: Type.TypeVarId) ?Type.TypeVarId {
+        return self.images.get(pairKey(@backingInt(inst), @backingInt(node)));
+    }
+
+    /// Index the bases in read order. A shorter recorded prefix always wins,
+    /// so neither insertion nor lookup needs to visit its descendants.
+    pub fn recordPrefix(self: *Polymorphism, allocator: std.mem.Allocator, node: Type.TypeVarId, chain: Type.InstId, image_id: Type.TypeVarId) std.mem.Allocator.Error!void {
+        var parent = @backingInt(node);
+        var current = chain;
+        while (true) {
+            const entry = try self.related.getOrPut(allocator, .{ .parent = parent, .base = self.row(current).head, .first = current == chain });
+            if (!entry.found_existing) {
+                entry.value_ptr.* = @intCast(self.prefix_images.items.len);
+                try self.prefix_images.append(allocator, .none);
+            }
+            parent = entry.value_ptr.*;
+            if (self.prefix_images.items[parent].get() != null) return;
+            current = self.outer(current) orelse break;
+        }
+        self.prefix_images.items[parent] = .some(image_id);
+    }
+
+    /// The image `node`, read through the chain `chain`, is read through
+    /// instead: the image of `node` under the shortest proper prefix of
+    /// `chain` that was expanded or related in a generalized group's types,
+    /// and the unread suffix. The full chain itself is not a proper prefix.
+    pub fn relatedPrefix(self: *const Polymorphism, node: Type.TypeVarId, chain: Type.InstId) ?struct { image: Type.TypeVarId, rest: Type.InstId } {
+        var current = chain;
+        var parent = @backingInt(node);
+        while (self.outer(current)) |rest| {
+            parent = self.related.get(.{ .parent = parent, .base = self.row(current).head, .first = current == chain }) orelse return null;
+            if (self.prefix_images.items[parent].get()) |found| return .{ .image = found, .rest = rest };
+            current = rest;
+        }
+        return null;
     }
 };
 

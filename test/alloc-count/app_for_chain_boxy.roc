@@ -5,7 +5,8 @@ import pf.Host
 # Issue 12854's adapter chains under `--specialize=no`: a `for` loop over a
 # chain of iterator adapters steps each adapter's step closure, and an
 # adapter's step builds the next one around its upstream's, so these loops
-# allocate per step. Each chain runs over a small and a large input; the
+# allocate per step unless each step reuses the allocation of the step it
+# replaces. Each chain runs over a small and a large input; the
 # difference in allocations, divided by the difference in elements pulled,
 # is what one element costs. Every chain must cost at most one allocation per
 # element for each stepping stage it has (the source and each adapter), and

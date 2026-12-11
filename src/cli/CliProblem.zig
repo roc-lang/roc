@@ -230,11 +230,6 @@ pub const CliProblem = union(enum) {
         app_path: []const u8,
     },
 
-    /// The builtin platform cannot satisfy this target's runtime contract.
-    unsupported_default_platform_target: struct {
-        target: []const u8,
-    },
-
     /// A stack-first wasm platform's maximum memory reaches the addresses a
     /// stack pointer wrapped below 0 lands on, so an overflow could write
     /// memory instead of trapping.
@@ -488,7 +483,6 @@ pub const CliProblem = union(enum) {
             .no_platform_found,
             .platform_requires_app,
             .build_not_supported_for_headerless,
-            .unsupported_default_platform_target,
             .unsupported_opt_level,
             .wasm_maximum_memory_too_large,
             .compilation_failed,
@@ -564,7 +558,6 @@ pub const CliProblem = union(enum) {
             .circular_platform_dependency => |info| try createCircularPlatformDependencyReport(allocator, info),
             .invalid_app_header => |info| try createInvalidAppHeaderReport(allocator, info),
             .build_not_supported_for_headerless => |info| try createBuildNotSupportedForHeaderlessReport(allocator, info),
-            .unsupported_default_platform_target => |info| try createUnsupportedDefaultPlatformTargetReport(allocator, info),
             .unsupported_opt_level => |info| try createUnsupportedOptLevelReport(allocator, info),
             .wasm_maximum_memory_too_large => |info| try createWasmMaximumMemoryTooLargeReport(allocator, info),
             .compilation_failed => |info| try createCompilationFailedReport(allocator, info),
@@ -1127,20 +1120,6 @@ fn createBuildNotSupportedForHeaderlessReport(allocator: Allocator, info: anytyp
     try report.document.addLineBreak();
     try report.document.addCodeBlock(
         \\app [main!] { pf: platform "https://..." }
-    );
-
-    return report;
-}
-
-fn createUnsupportedDefaultPlatformTargetReport(allocator: Allocator, info: anytype) Allocator.Error!Report {
-    const headline = try std.fmt.allocPrint(allocator, "The builtin platform cannot build executables for {s}.", .{info.target});
-    defer allocator.free(headline);
-    var report = try Report.init(allocator, "Unsupported Default Platform Target", headline, .fatal);
-
-    try report.document.addText(
-        "OpenBSD requires its system C runtime for process startup and kernel calls. " ++
-            "Roc does not ship an OpenBSD sysroot, so the builtin platform cannot cross-link this target. " ++
-            "Use an app with an OpenBSD platform and build it natively on OpenBSD.",
     );
 
     return report;
