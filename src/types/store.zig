@@ -861,8 +861,9 @@ pub const Store = struct {
         while (kept.next()) |index| {
             const constraint = constraints[index];
             columns.vars.keep(@backingInt(constraint.fn_var));
-            if (constraint.numeral.get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
-            const metadata_idx = constraint.interpolation.get() orelse continue;
+            if (constraint.openRowValue()) |value| columns.vars.keep(@backingInt(value));
+            if (constraint.numeralIdx().get()) |numeral| columns.numeral_infos.keep(@backingInt(numeral));
+            const metadata_idx = constraint.interpolationIdx().get() orelse continue;
             if (columns.interpolation_metadata.survives(@backingInt(metadata_idx))) continue;
             columns.interpolation_metadata.keep(@backingInt(metadata_idx));
             const metadata = self.interpolation_metadata.get(metadata_idx).*;
@@ -922,8 +923,9 @@ pub const Store = struct {
             while (kept.next()) |index| : (next += 1) {
                 var constraint = items[index];
                 constraint.fn_var = columns.renumberVar(constraint.fn_var);
-                if (constraint.numeral.get()) |numeral| constraint.numeral = .some(@fromBackingInt(columns.numeral_infos.rankOfSurvivor(@backingInt(numeral))));
-                if (constraint.interpolation.get()) |metadata| constraint.interpolation = .some(@fromBackingInt(columns.interpolation_metadata.rankOfSurvivor(@backingInt(metadata))));
+                if (constraint.openRowValue()) |value| constraint.extra = .ofOpenRowValue(columns.renumberVar(value));
+                if (constraint.numeralIdx().get()) |numeral| constraint.extra = .ofNumeral(.some(@fromBackingInt(columns.numeral_infos.rankOfSurvivor(@backingInt(numeral)))));
+                if (constraint.interpolationIdx().get()) |metadata| constraint.extra = .ofInterpolation(.some(@fromBackingInt(columns.interpolation_metadata.rankOfSurvivor(@backingInt(metadata)))));
                 items[next] = constraint;
             }
             self.static_dispatch_constraints.shrinkRetainingCapacity(next);
@@ -1049,6 +1051,9 @@ pub const Store = struct {
         }
         for (self.static_dispatch_constraints.items()) |constraint| {
             if (@backingInt(constraint.fn_var) >= slot_count) base.invariant("a sealed constraint's function variable is out of range", .{});
+            if (constraint.openRowValue()) |value| {
+                if (@backingInt(value) >= slot_count) base.invariant("a sealed constraint's open row value is out of range", .{});
+            }
         }
     }
 
@@ -3756,7 +3761,7 @@ pub const Store = struct {
     /// The facts of `constraint`'s numeric literal conversion, when its
     /// origin is one.
     pub fn constraintNumeralInfo(self: *const Self, constraint: StaticDispatchConstraint) ?NumeralInfo {
-        const idx = constraint.numeral.get() orelse {
+        const idx = constraint.numeralIdx().get() orelse {
             std.debug.assert(constraint.origin.literalKind() != .numeral);
             return null;
         };

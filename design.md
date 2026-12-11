@@ -15719,8 +15719,15 @@ in `Leaf("a") == e` the literal takes `e`'s named type, while
 whose literal row is then decided as the plain union and rejects the named
 argument (and likewise `{ id: 1 }.is_eq(one)`).
 
-A requirement a row variable holds is a method call on the value: its
-method takes the value as its first argument. A derived `map`, `map!`, parser
+A requirement a row variable holds is about the value, and records which
+value it is about, so its method can have any shape a `where` clause allows,
+as for a type variable: `r.encoder_for : fmt -> (r, st -> Try(st, []))`
+requires the record ending in `..r` to have an encoder, though the method
+takes the format first. In the method's signature, `r` standing alone is the
+value, while a record or tag union that ends in `..r` still ends in the row
+variable: `r.merge : r, { id : U64, ..r } -> r` takes the value and a record
+with its fields. A body's method call on the value is held as such a
+requirement when its method takes the value as its first argument. A derived `map`, `map!`, parser
 or encoder is not held: its derivation decides the row it is derived over
 exactly, closing what it reads (`closeTagRowsForDerivation`), so it is decided
 where it is; a requirement such a derivation leaves on a row variable, about
@@ -18014,7 +18021,9 @@ Other solved-graph mutations:
   related to it, each `where` requirement on a row variable the annotation
   writes as an extension is replaced, on that rigid, by one requirement per
   record or tag union ending in it, whose signature is a copy with that value
-  where the variable was (`Store.setVarContent` on the annotation's own
+  where the variable stands alone (a record or tag union in the signature
+  that ends in the variable still ends in it), and which records the value it
+  is about (`Store.setVarContent` on the annotation's own
   rigid). Tests pin the accepted side (a call on the annotated value checks
   against the clause, and each use decides it) and the rejected side (a body
   method call the clause lacks is reported against the annotation).

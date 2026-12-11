@@ -2607,7 +2607,7 @@ const SchemeDispatchRequirement = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SchemeDispatchRequirement) == 44);
+    std.debug.assert(@sizeOf(SchemeDispatchRequirement) == 40);
 }
 
 const InstantiatedSchemeDispatchRequirement = struct {
@@ -2643,7 +2643,7 @@ const SchemeRequirementCandidate = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(SchemeRequirementCandidate) == 56);
+    std.debug.assert(@sizeOf(SchemeRequirementCandidate) == 52);
 }
 
 /// The first and last candidates of one owner's chain.
@@ -14885,7 +14885,7 @@ fn recordOpenLiteralVar(
                         .fn_var = constraint.fn_var,
                         .owner = owner,
                         .use_expr = self.instantiation_source_expr.?,
-                        .interpolation = self.types.getInterpolationMetadata(constraint.interpolation),
+                        .interpolation = self.types.getInterpolationMetadata(constraint.interpolationIdx()),
                     });
                 },
                 .quote => {},
@@ -14974,7 +14974,7 @@ fn mkFlexWithFromNumeralConstraint(
         .fn_name = from_numeral_ident,
         .fn_var = fn_var,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try self.types.appendNumeralInfo(num_literal_info),
+        .extra = .ofNumeral(try self.types.appendNumeralInfo(num_literal_info)),
     };
     if (source_node != null) {
         try self.recordCurrentExpectDispatchWatcher(fn_var);
@@ -26476,15 +26476,15 @@ fn stateRowVariableRequirementsOnTheirValues(self: *Self, root: Var, env: *Env) 
                 instantiator.rank_behavior = .ignore_rank;
                 instantiator.share_leaves = true;
                 instantiator.polarity_var_behavior = .preserve;
+                instantiator.kept_row_tail = ending.row;
                 self.var_map.clearRetainingCapacity();
                 try self.var_map.put(ending.row, value_ending.value);
                 const signature = try instantiator.instantiateVar(constraint.fn_var);
                 try self.setCopiedVarsRegion(&self.var_map, self.getRegionAt(constraint.fn_var));
                 self.var_map.clearRetainingCapacity();
                 try self.recordAnnotationDispatchRelationOwner(signature);
-                var on_value = constraint;
+                var on_value = constraint.heldAbout(value_ending.value);
                 on_value.fn_var = signature;
-                on_value.receiver = .open_row_value;
                 try stated.append(self.gpa, on_value);
             }
         }
@@ -42634,7 +42634,7 @@ fn mkInterpolationConstraint(
         .fn_var = constraint_fn_var,
         .origin = .{ .from_literal = .interpolation },
         .provenance = constraintProvenance(expr_idx),
-        .interpolation = try self.types.appendInterpolationMetadata(try self.mkInterpolationMetadata(expr_idx, item_var)),
+        .extra = .ofInterpolation(try self.types.appendInterpolationMetadata(try self.mkInterpolationMetadata(expr_idx, item_var))),
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
     try self.noteHoistDispatchDependency(dispatcher_var, method_name, constraint_fn_var);
@@ -42858,8 +42858,8 @@ fn copyImportedBindingSchemeCodecRequirements(
         // belongs to another method family and would require its own
         // source-node/value-pool rebasing rules at this boundary.
         std.debug.assert(source_env.types.derivedMapPlan(source_constraint.fn_var) == null);
-        std.debug.assert(source_constraint.interpolation == .none);
-        std.debug.assert(source_constraint.numeral == .none);
+        std.debug.assert(source_constraint.interpolationIdx() == .none);
+        std.debug.assert(source_constraint.numeralIdx() == .none);
 
         const receiver_var = try copy_import.copyVar(
             &source_env.types,
@@ -47280,8 +47280,8 @@ fn collectInstanceRequirements(self: *Self, root: Var, out: *std.ArrayListUnmana
                 try out.append(self.gpa, .{ .var_ = resolved.var_, .constraints = range });
                 for (self.types.sliceStaticDispatchConstraints(range)) |constraint| {
                     try pending.append(self.gpa, constraint.fn_var);
-                    if (constraint.interpolation == .none) continue;
-                    const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+                    if (constraint.interpolationIdx() == .none) continue;
+                    const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
                     for (0..parts.len()) |part_index| {
                         try pending.append(self.gpa, self.types.getInterpolationPartAt(parts, @intCast(part_index)).var_);
                     }
@@ -47365,8 +47365,8 @@ fn instanceRequirementsAccept(
 /// An interpolation producing a builtin `Str` makes each interpolated part a
 /// `Str`, exactly as a call site's does.
 fn interpolatedPartsAreStr(self: *Self, probe: *Probe, constraint: StaticDispatchConstraint, env: *Env) Allocator.Error!bool {
-    if (constraint.interpolation == .none) return true;
-    const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+    if (constraint.interpolationIdx() == .none) return true;
+    const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
     for (0..parts.len()) |part_index| {
         const part = self.types.getInterpolationPartAt(parts, @intCast(part_index));
         const str_var = try self.freshStr(env, self.getRegionAt(part.var_));
@@ -50806,7 +50806,7 @@ fn recordInterpolationPartNumerals(self: *Self) Allocator.Error!void {
         const flex = self.types.resolveVar(root).desc.content.flex;
         for (self.types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
             if (constraint.origin.literalKind() != .interpolation) continue;
-            const parts = self.types.getInterpolationMetadata(constraint.interpolation).interpolated_parts;
+            const parts = self.types.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts;
             for (0..parts.len()) |part_i| {
                 const part_var = self.types.resolveVar(self.types.getInterpolationPartAt(parts, @intCast(part_i)).var_).var_;
                 if (self.varLiteralKind(part_var) != .numeral) continue;
@@ -51185,8 +51185,8 @@ fn firstInterpolationRegion(self: *Self, constraints: []const StaticDispatchCons
     var first: ?Region = null;
     for (constraints) |constraint| {
         if (constraint.origin.literalKind() != .interpolation) continue;
-        const region = switch (self.types.getInterpolationMetadata(constraint.interpolation).regions) {
-            .this_module => self.types.getInterpolationMetadata(constraint.interpolation).expr_region.get() orelse
+        const region = switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
+            .this_module => self.types.getInterpolationMetadata(constraint.interpolationIdx()).expr_region.get() orelse
                 base.invariant("an interpolation's literal conversion carries no interpolation metadata", .{}),
             .imported => self.cir.store.getExprRegion(self.instantiatedInterpolationOwner(constraint) orelse continue),
         };
@@ -57174,7 +57174,7 @@ const OpenRecursiveDispatch = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 32);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(OpenRecursiveDispatch) == 28);
 }
 
 /// POLICY: recursive dispatch (design.md). A state that restates its
@@ -58752,7 +58752,7 @@ fn satisfyBuiltinStrInterpolation(
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
 ) Allocator.Error!bool {
-    const metadata = self.types.getInterpolationMetadata(constraint.interpolation);
+    const metadata = self.types.getInterpolationMetadata(constraint.interpolationIdx());
     const expr_region = metadata.expr_region.get() orelse {
         base.invariant("type checker invariant violated: builtin Str interpolation constraint had no metadata", .{});
     };
@@ -58795,7 +58795,7 @@ fn interpolationPartReportRegion(
     part: InterpolationPartMetadata,
     failure_expr: ?CIR.Expr.Idx,
 ) Region {
-    return switch (self.types.getInterpolationMetadata(constraint.interpolation).regions) {
+    return switch (self.types.getInterpolationMetadata(constraint.interpolationIdx()).regions) {
         .this_module => part.region,
         .imported => if (failure_expr orelse self.instantiatedInterpolationOwner(constraint)) |owner|
             self.cir.store.getExprRegion(owner)
@@ -58823,7 +58823,7 @@ fn relateInterpolationPartsToItem(
     failure_expr: ?CIR.Expr.Idx,
     env: *Env,
 ) Allocator.Error!void {
-    const metadata = self.types.getInterpolationMetadata(constraint.interpolation);
+    const metadata = self.types.getInterpolationMetadata(constraint.interpolationIdx());
     if (!metadata.isPresent()) {
         base.invariant("type checker invariant violated: checked interpolation constraint had no generated item type", .{});
     }
@@ -59592,7 +59592,7 @@ fn mkDerivedComponentConstraint(
         .fn_name = method_name,
         .fn_var = constraint_fn_var,
         .origin = parent_constraint.origin,
-        .numeral = parent_constraint.numeral,
+        .extra = .ofNumeral(parent_constraint.numeralIdx()),
         .provenance = parent_constraint.provenance,
     };
     try self.recordCurrentExpectDispatchWatcher(constraint_fn_var);
@@ -60266,15 +60266,12 @@ fn holdsOpenRowValueRelations(self: *Self, range: StaticDispatchConstraint.SafeL
     return true;
 }
 
-/// The record or tag union a requirement a row variable holds is about:
-/// its method's first argument; null while the requirement's callable is not
-/// yet a function type (an instantiation's placeholder still unlinked, or an
-/// erroneous signature).
+/// The record or tag union a requirement a row variable holds is about;
+/// null while the requirement's callable is not yet a function type (an
+/// instantiation's placeholder still unlinked, or an erroneous signature).
 fn openRowValueReceiver(self: *Self, constraint: StaticDispatchConstraint) ?Var {
-    const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return args[0];
+    _ = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
+    return constraint.openRowValue().?;
 }
 
 /// Queue each requirement `entry`'s row variable holds as a relation on the
@@ -60282,10 +60279,9 @@ fn openRowValueReceiver(self: *Self, constraint: StaticDispatchConstraint) ?Var 
 fn redispatchOpenRowValueRelations(self: *Self, env: *Env, entry: DeferredConstraintCheck) Allocator.Error!void {
     var constraints = self.types.static_dispatch_constraints.iterRange(entry.constraints);
     while (constraints.next()) |constraint| {
-        var at_value = constraint;
-        at_value.receiver = .holder;
+        const at_value = constraint.onItsValue();
         var redirected = entry;
-        redirected.var_ = self.openRowValueReceiver(at_value) orelse {
+        redirected.var_ = self.openRowValueReceiver(constraint) orelse {
             // An erroneous signature was reported where it failed; a
             // placeholder waits until its use links it.
             if (self.types.resolveThroughAliases(constraint.fn_var).desc.content == .err) continue;
@@ -60350,8 +60346,7 @@ fn holdOnOpenRow(self: *Self, env: *Env, entry: DeferredConstraintCheck, row: Va
             if (!recorded.found_existing) recorded.value_ptr.* = entry.failure_expr;
         }
         if (self.rowHoldsRequirement(row, constraint.fn_var)) continue;
-        var held = constraint;
-        held.receiver = .open_row_value;
+        const held = constraint.heldAbout(entry.var_);
         const range = try self.types.appendStaticDispatchConstraints(&.{held});
         const holder = try self.freshFromContent(.{ .flex = Flex{ .name = null, .constraints = range } }, env, self.getRegionAt(row));
         _ = try self.runUnifyWithDispatchOwner(holder, row, env, &.{}, .{ .recorded = entry.owner_group_index });
@@ -60455,8 +60450,7 @@ fn decideOpenRowAsPlain(self: *Self, row: Var, env: *Env) Allocator.Error!bool {
             continue;
         }
         decided = true;
-        var at_value = constraint;
-        at_value.receiver = .holder;
+        const at_value = constraint.onItsValue();
         _ = try env.deferred_static_dispatch_constraints.append(self.gpa, .{
             .var_ = value.?,
             .constraints = try self.types.appendStaticDispatchConstraints(&.{at_value}),
@@ -63867,7 +63861,7 @@ const ImplicitParseRequest = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ImplicitParseRequest) == 44);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ImplicitParseRequest) == 40);
 }
 
 /// One implicit parser relation while its derived parser is validated.

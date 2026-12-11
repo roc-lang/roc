@@ -704,6 +704,11 @@ const SourceAdapter = struct {
         for (items) |constraint| {
             try self.ident(sink, constraint.fn_name);
             try self.child(sink, constraint.fn_var);
+            // One row variable holds a requirement per record or tag union
+            // ending in it, told apart by the value each is about.
+            const open_row_value = constraint.openRowValue();
+            try sink.boolean(open_row_value != null);
+            if (open_row_value) |value| try self.child(sink, value);
             try sink.text(@tagName(constraint.origin));
             try sink.boolean(constraint.origin.binopNegated());
             const maybe_num_literal = self.store.constraintNumeralInfo(constraint);
@@ -1237,7 +1242,7 @@ test "concrete keys default open literal flex vars per kind (numeral -> Dec, quo
         .fn_name = from_numeral_ident,
         .fn_var = numeral_fn_var,
         .origin = .{ .from_literal = .numeral },
-        .numeral = try store.appendNumeralInfo(types.NumeralInfo.testOnlyInt(1, false, base.Region.zero())),
+        .extra = .ofNumeral(try store.appendNumeralInfo(types.NumeralInfo.testOnlyInt(1, false, base.Region.zero()))),
     }});
     const numeral_var = try store.freshFromContent(.{
         .flex = types.Flex.init().withConstraints(numeral_constraints),
@@ -2485,6 +2490,10 @@ const EqualityOracle = struct {
                 for (left_constraints, right_constraints) |l, r| {
                     if (!self.env.getIdentStoreConst().idxTextEql(l.fn_name, r.fn_name)) return false;
                     try self.pending.append(self.gpa, .{ l.fn_var, r.fn_var });
+                    const l_value = l.openRowValue();
+                    const r_value = r.openRowValue();
+                    if ((l_value == null) != (r_value == null)) return false;
+                    if (l_value) |value| try self.pending.append(self.gpa, .{ value, r_value.? });
                 }
                 return true;
             },

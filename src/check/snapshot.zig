@@ -148,6 +148,9 @@ pub const SnapshotStaticDispatchConstraint = struct {
     source_fn_var: Var,
     origin: @FieldType(types.StaticDispatchConstraint, "origin"),
     receiver: types.StaticDispatchConstraint.Receiver = .holder,
+    /// The record or tag union a requirement a row variable holds is about,
+    /// present exactly when `receiver` is `open_row_value`.
+    open_row_value: ?SnapshotContentIdx = null,
 };
 
 const Var = types.Var;
@@ -246,7 +249,7 @@ const IdentityFrame = struct {
     constraints: []const types.StaticDispatchConstraint,
     idx: u32 = 0,
     scratch_top: u32,
-    stage: enum { head, await_fn } = .head,
+    stage: enum { head, await_fn, await_value } = .head,
 };
 
 const AliasFrame = struct {
@@ -941,6 +944,17 @@ pub const Store = struct {
                         .origin = frame.constraints[frame.idx].origin,
                         .receiver = frame.constraints[frame.idx].receiver,
                     });
+                    if (frame.constraints[frame.idx].openRowValue()) |value| {
+                        frame.stage = .await_value;
+                        if (!try self.requestVar(store, value, frame.fill.polarity)) return false;
+                        continue;
+                    }
+                    frame.idx += 1;
+                    frame.stage = .head;
+                },
+                .await_value => {
+                    const captured = self.scratch_static_dispatch_constraints.sliceFromStart(frame.scratch_top);
+                    captured[captured.len - 1].open_row_value = self.pending_values.pop().?;
                     frame.idx += 1;
                     frame.stage = .head;
                 },

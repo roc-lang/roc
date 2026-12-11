@@ -701,13 +701,9 @@ fn pushTagChildren(
     try pushChildren(gpa, scratch, entry);
 }
 
-/// The record or tag union a row variable's requirement is about: its
-/// method's first argument.
+/// The record or tag union a row variable's requirement is about.
 fn openRowValueRoot(store: *const types_mod.Store, constraint: StaticDispatchConstraint) ?Var {
-    const func = store.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = store.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return store.resolveVar(args[0]).var_;
+    return store.resolveVar(constraint.openRowValue() orelse return null).var_;
 }
 
 fn emitConstraints(

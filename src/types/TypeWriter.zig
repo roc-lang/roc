@@ -1762,13 +1762,9 @@ fn holdsOpenRowValue(self: *const TypeWriter, var_: Var) bool {
     return false;
 }
 
-/// The record or tag union a requirement a row variable holds is about: its
-/// method's first argument.
+/// The record or tag union a requirement a row variable holds is about.
 fn openRowValueOf(self: *const TypeWriter, constraint: types_mod.StaticDispatchConstraint) ?Var {
-    const func = self.types.resolveThroughAliases(constraint.fn_var).desc.content.unwrapFunc() orelse return null;
-    const args = self.types.sliceVars(func.args);
-    if (args.len == 0) return null;
-    return self.types.resolveVar(args[0]).var_;
+    return self.types.resolveVar(constraint.openRowValue() orelse return null).var_;
 }
 
 /// Write the name of a row variable that holds requirements: the name an

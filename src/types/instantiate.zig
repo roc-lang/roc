@@ -694,6 +694,7 @@ const FlexLikeFrame = struct {
     const Stage = enum {
         dispatch_fn,
         await_fn,
+        await_value,
         dispatch_part_or_item,
         await_part,
         await_item,
@@ -861,6 +862,12 @@ pub const Instantiator = struct {
     /// during the body check, generalized at a later requirement re-check)
     /// and must stay the same variables; only the deferred rows are fresh.
     share_leaves: bool = false,
+    /// A row variable `var_map` substitutes that every record or tag union
+    /// ending in it keeps as its row: restating a row variable's requirement
+    /// on a value it ends (`Check.stateRowVariableRequirementsOnTheirValues`)
+    /// makes the variable standing alone in the method's type that value,
+    /// while `{ id : Str, ..r }` in that type stays a record ending in `r`.
+    kept_row_tail: ?Var = null,
 
     /// The `Ident.Idx` of `types.polarity_var_text` in `idents`, when the
     /// caller wants polarity-deferred tag union extensions recognized. Rigids
@@ -1267,8 +1274,9 @@ pub const Instantiator = struct {
         while (i < constraints.len()) : (i += 1) {
             const constraint = self.store.static_dispatch_constraints.items()[@backingInt(constraints.start) + i];
             try self.visitReachChild(parent, constraint.fn_var);
-            if (constraint.interpolation != .none) {
-                const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+            if (constraint.openRowValue()) |value| try self.visitReachChild(parent, value);
+            if (constraint.interpolationIdx() != .none) {
+                const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                 var part_idx: u32 = 0;
                 while (part_idx < metadata.interpolated_parts.len()) : (part_idx += 1) {
                     try self.visitReachChild(parent, self.store.getInterpolationPartAt(metadata.interpolated_parts, part_idx).var_);
@@ -1448,8 +1456,9 @@ pub const Instantiator = struct {
             // A method signature is its own annotation root, generated at the
             // output polarity whatever position its dispatcher occupies.
             try pending.append(allocator, .{ .var_ = constraint.fn_var, .polarity = .pos, .reach = .nested });
-            if (constraint.interpolation != .none) {
-                const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+            if (constraint.openRowValue()) |value| try pending.append(allocator, .{ .var_ = value, .polarity = polarity, .reach = .nested });
+            if (constraint.interpolationIdx() != .none) {
+                const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                 var part_idx: u32 = 0;
                 while (part_idx < metadata.interpolated_parts.len()) : (part_idx += 1) {
                     try pending.append(allocator, .{ .var_ = self.store.getInterpolationPartAt(metadata.interpolated_parts, part_idx).var_, .polarity = polarity, .reach = .nested });
@@ -1588,6 +1597,18 @@ pub const Instantiator = struct {
     /// placeholder and either fill it immediately (contents with no children)
     /// or push the frame that will fill it. Returns true when the result var
     /// is already on the value stack; false when a frame was pushed.
+    /// Request the copy of a record's or tag union's row `ext`, which is
+    /// `kept_row_tail` itself when it is that variable.
+    fn requestRowExt(self: *Self, ext: Var) std.mem.Allocator.Error!bool {
+        if (self.kept_row_tail) |row| {
+            if (self.store.resolveVar(ext).var_ == self.store.resolveVar(row).var_) {
+                try self.scratch().value_stack.append(self.store.gpa, row);
+                return true;
+            }
+        }
+        return self.requestVar(ext, false);
+    }
+
     fn requestVar(
         self: *Self,
         initial_var: Var,
@@ -2080,7 +2101,12 @@ pub const Instantiator = struct {
                     frame.fresh_fn_var = machine.value_stack.pop().?;
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
                     try self.carryDerivedMapPlan(constraint.fn_var, frame.fresh_fn_var);
-                    if (constraint.interpolation == .none) {
+                    if (constraint.openRowValue()) |value| {
+                        self.freshConstraint(frame).fn_var = frame.fresh_fn_var;
+                        frame.stage = .await_value;
+                        self.current_reach = .nested;
+                        if (!try self.requestVar(value, false)) return false;
+                    } else if (constraint.interpolationIdx() == .none) {
                         self.freshConstraint(frame).fn_var = frame.fresh_fn_var;
                         frame.cons_idx += 1;
                         frame.stage = .dispatch_fn;
@@ -2090,9 +2116,14 @@ pub const Instantiator = struct {
                         frame.stage = .dispatch_part_or_item;
                     }
                 },
+                .await_value => {
+                    self.freshConstraint(frame).extra = .ofOpenRowValue(machine.value_stack.pop().?);
+                    frame.cons_idx += 1;
+                    frame.stage = .dispatch_fn;
+                },
                 .dispatch_part_or_item => {
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
-                    const metadata = self.store.getInterpolationMetadata(constraint.interpolation);
+                    const metadata = self.store.getInterpolationMetadata(constraint.interpolationIdx());
                     self.current_reach = .nested;
                     if (frame.part_idx == metadata.interpolated_parts.len()) {
                         frame.stage = .await_item;
@@ -2106,7 +2137,7 @@ pub const Instantiator = struct {
                 .await_part => {
                     const fresh_part_var = machine.value_stack.pop().?;
                     const constraint = self.store.static_dispatch_constraints.items()[frame.cons_start + frame.cons_idx];
-                    const part = self.store.getInterpolationPartAt(self.store.getInterpolationMetadata(constraint.interpolation).interpolated_parts, frame.part_idx);
+                    const part = self.store.getInterpolationPartAt(self.store.getInterpolationMetadata(constraint.interpolationIdx()).interpolated_parts, frame.part_idx);
                     try machine.pending_parts.append(self.store.gpa, .{
                         .var_ = fresh_part_var,
                         .region = part.region,
@@ -2120,7 +2151,7 @@ pub const Instantiator = struct {
                         machine.pending_parts.items[frame.parts_base..],
                     );
                     machine.pending_parts.items.len = frame.parts_base;
-                    const metadata = self.store.getInterpolationMetadata(self.freshConstraint(frame).interpolation);
+                    const metadata = self.store.getInterpolationMetadata(self.freshConstraint(frame).interpolationIdx());
                     const fresh_interpolation = try self.store.appendInterpolationMetadata(.{
                         .expr_region = metadata.expr_region,
                         .item_var = fresh_item_var,
@@ -2129,7 +2160,7 @@ pub const Instantiator = struct {
                     });
                     const fresh_constraint = self.freshConstraint(frame);
                     fresh_constraint.fn_var = frame.fresh_fn_var;
-                    fresh_constraint.interpolation = fresh_interpolation;
+                    fresh_constraint.extra = .ofInterpolation(fresh_interpolation);
                     frame.cons_idx += 1;
                     frame.stage = .dispatch_fn;
                 },
@@ -2141,7 +2172,7 @@ pub const Instantiator = struct {
     /// copy is deferred: deferral is on, the callable is generalized, and
     /// this instantiation has not copied it.
     fn deferredCallable(self: *Self, constraint: StaticDispatchConstraint) ?Var {
-        if (self.deferred_slots == null or constraint.interpolation != .none) return null;
+        if (self.deferred_slots == null or constraint.interpolationIdx() != .none) return null;
         const resolved = self.store.resolveVar(constraint.fn_var);
         if (resolved.desc.rank != .generalized) return null;
         if (self.var_map.contains(resolved.var_)) return null;
@@ -2334,7 +2365,7 @@ pub const Instantiator = struct {
                     machine.value_stack.items.len = frame.vars_base;
                     frame.stage = .await_ext;
                     self.current_reach = .nested;
-                    if (!try self.requestVar(frame.ext, false)) return false;
+                    if (!try self.requestRowExt(frame.ext)) return false;
                 },
                 .await_ext => {
                     const fresh_ext = machine.value_stack.pop().?;
@@ -2405,7 +2436,7 @@ pub const Instantiator = struct {
                         // The ext is the position a polarity marker occupies,
                         // so it keeps this union's own reach.
                         self.current_reach = frame.saved_reach;
-                        if (!try self.requestVar(frame.ext, false)) return false;
+                        if (!try self.requestRowExt(frame.ext)) return false;
                         continue;
                     }
                     // Indexing through the run's start only happens when the
@@ -2477,7 +2508,11 @@ pub const Instantiator = struct {
         }
         result.fn_var = try self.instantiateVarHelp(constraint.fn_var, force_root_copy);
         try self.carryDerivedMapPlan(constraint.fn_var, result.fn_var);
-        result.interpolation = try self.instantiateInterpolationMetadata(constraint.interpolation);
+        if (constraint.openRowValue()) |value| {
+            result.extra = .ofOpenRowValue(try self.instantiateVarHelp(value, false));
+        } else if (constraint.origin.literalKind() == .interpolation) {
+            result.extra = .ofInterpolation(try self.instantiateInterpolationMetadata(constraint.interpolationIdx()));
+        }
         return result;
     }
 

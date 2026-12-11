@@ -46,14 +46,15 @@ test {
     try std.testing.expectEqual(12, @sizeOf(Record));
     try std.testing.expectEqual(20, @sizeOf(NominalType)); // Increased from 16 due to source identity and opacity bits
     // A constraint keeps its name, callable, origin kind, and introducing
-    // expression inline. A numeric literal's facts live in the type store's
-    // `numeral_infos` and interpolation metadata in its
-    // `interpolation_metadata`, so the constraint holds one 4-byte row index
-    // for each. A derived map's payload selection belongs to its callable's
+    // expression inline, plus one 4-byte slot whose meaning its kind
+    // selects: a numeric literal's facts in the type store's
+    // `numeral_infos`, an interpolation's metadata in its
+    // `interpolation_metadata`, or the value a row variable's requirement is
+    // about. A derived map's payload selection belongs to its callable's
     // class in the type store, not to each constraint. Expect effects live in
     // checker-owned slots because they belong to call occurrences, not copied
     // type constraints.
-    try std.testing.expectEqual(24, @sizeOf(StaticDispatchConstraint));
+    try std.testing.expectEqual(20, @sizeOf(StaticDispatchConstraint));
     // Directed effect dependencies must survive type generalization,
     // instantiation, and cross-module copying, so they live with the function
     // payload rather than in checker-only side state.
@@ -1795,11 +1796,12 @@ pub const StaticDispatchConstraint = struct {
     origin: Origin,
     /// Which value the method is called on.
     receiver: Receiver = .holder,
-    /// A numeric literal conversion's facts in the owning type store's
-    /// `numeral_infos`; present exactly when `origin` is the `numeral`
-    /// literal kind. Like the interpolation part range, it is relative to the
-    /// owning store, so a copy into another store copies the facts too.
-    numeral: NumeralInfo.OptIdx = .none,
+    /// The one fact a constraint's kind keeps beside it, read through
+    /// `numeralIdx`, `interpolationIdx` and `openRowValue`, which its
+    /// `origin` and `receiver` select between: they are never both
+    /// relevant, because a literal's conversion is never a requirement a
+    /// row variable holds (design.md "Methods On Open Rows").
+    extra: Extra = .ofNumeral(.none),
     /// Where this constraint was introduced, so ambiguity can be reported at the
     /// user's own expression without reconstructing var->expr maps after the
     /// fact. Copied verbatim by instantiation and cross-module import. This is
@@ -1808,12 +1810,6 @@ pub const StaticDispatchConstraint = struct {
     /// so two structurally identical constraints with different provenance stay
     /// equal.
     provenance: Provenance = .{},
-    /// Extra checking metadata for `from_interpolation`, in the owning type
-    /// store's pool. This travels with the constraint because the checker
-    /// must re-check interpolated part types after instantiation and
-    /// cross-module copying. It is metadata, not type identity: canonical
-    /// type keys and constraint equivalence do not read it.
-    interpolation: InterpolationMetadata.OptIdx = .none,
 
     /// The introducing site of a static dispatch constraint. `intro_expr` is the
     /// raw `CIR.Expr.Idx` of the expression that created the constraint, stored
@@ -1892,12 +1888,80 @@ pub const StaticDispatchConstraint = struct {
         /// The variable that holds the constraint.
         holder,
         /// The record or tag union whose row ends in the row variable that
-        /// holds the constraint: the first argument of `fn_var` (design.md
-        /// "Methods On Open Rows"). The row variable carries the requirement
+        /// holds the constraint, which `extra` names (design.md "Methods On
+        /// Open Rows"). The row variable carries the requirement
         /// through generalization, instantiation, and import copying, and the
         /// requirement is decided against that value once its type is known.
         open_row_value,
     };
+
+    /// The fact `extra` holds, by the constraint's kind:
+    /// - a numeric literal conversion (`origin` the `numeral` literal kind):
+    ///   its facts in the owning type store's `numeral_infos`;
+    /// - an interpolated string's conversion (`origin` the `interpolation`
+    ///   literal kind): its checking metadata in the owning store's
+    ///   `interpolation_metadata`, which travels with the constraint because
+    ///   the checker re-checks interpolated part types after instantiation
+    ///   and cross-module copying;
+    /// - a requirement a row variable holds (`receiver` `open_row_value`):
+    ///   the record or tag union it is about, which its method's type may
+    ///   name anywhere or nowhere.
+    /// Pool indexes are relative to the owning store, so a copy into another
+    /// store copies the pooled facts too. Pooled facts are metadata, not type
+    /// identity: canonical type keys and constraint equivalence read the
+    /// numeral facts only through `NumeralInfo`'s key bytes and never read
+    /// interpolation metadata.
+    pub const Extra = enum(u32) {
+        _,
+
+        pub fn ofNumeral(idx: NumeralInfo.OptIdx) Extra {
+            return @enumFromInt(@intFromEnum(idx));
+        }
+
+        pub fn ofInterpolation(idx: InterpolationMetadata.OptIdx) Extra {
+            return @enumFromInt(@intFromEnum(idx));
+        }
+
+        pub fn ofOpenRowValue(value: Var) Extra {
+            return @enumFromInt(@intFromEnum(value));
+        }
+    };
+
+    /// A numeric literal conversion's facts, or `none` for any other kind.
+    pub fn numeralIdx(self: Self) NumeralInfo.OptIdx {
+        return if (self.origin.literalKind() == .numeral) @enumFromInt(@intFromEnum(self.extra)) else .none;
+    }
+
+    /// An interpolated string conversion's metadata, or `none` for any other
+    /// kind.
+    pub fn interpolationIdx(self: Self) InterpolationMetadata.OptIdx {
+        return if (self.origin.literalKind() == .interpolation) @enumFromInt(@intFromEnum(self.extra)) else .none;
+    }
+
+    /// The record or tag union a requirement a row variable holds is about;
+    /// null for any other kind.
+    pub fn openRowValue(self: Self) ?Var {
+        return if (self.receiver == .open_row_value) @enumFromInt(@intFromEnum(self.extra)) else null;
+    }
+
+    /// This constraint held by a row variable as a requirement about `value`.
+    pub fn heldAbout(self: Self, value: Var) Self {
+        std.debug.assert(self.origin.literalKind() == null);
+        var held = self;
+        held.receiver = .open_row_value;
+        held.extra = .ofOpenRowValue(value);
+        return held;
+    }
+
+    /// This constraint as a relation on the value it is about, dispatching on
+    /// its holder.
+    pub fn onItsValue(self: Self) Self {
+        std.debug.assert(self.receiver == .open_row_value);
+        var at_value = self;
+        at_value.receiver = .holder;
+        at_value.extra = .ofNumeral(.none);
+        return at_value;
+    }
 
     pub const Origin = union(enum) {
         /// From binary operator desugaring (e.g., +, -, *). `negated` is true when
