@@ -13207,6 +13207,72 @@ test "RC tag union dismantles through its payload view when the payload dies fie
     try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
+/// A tag union whose `Pair` payload's two strings are each passed to a call,
+/// read through the payload view, and which is also passed whole to a call:
+/// on the default path of the variant switch when `whole_after_takes` is
+/// false, and after the two field calls when it is true.
+fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const tag_value = try f.local(tag_pair);
+    const disc = try f.local(.u8);
+    const view = try f.local(f.pair_str);
+    const first_read = try f.local(.str);
+    const second_read = try f.local(.str);
+    const first_sink = try f.local(.i64);
+    const second_sink = try f.local(.i64);
+    const whole_sink = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const whole_call = try f.assignCall(whole_sink, &.{tag_value}, ret);
+    const second_call = try f.assignCall(second_sink, &.{second_read}, if (whole_after_takes) whole_call else ret);
+    const first_call = try f.assignCall(first_sink, &.{first_read}, second_call);
+    const read_second = try f.assignRefField(second_read, view, 1, first_call);
+    const read_first = try f.assignRefField(first_read, view, 0, read_second);
+    const view_read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag_value, 1, 1),
+        .next = read_first,
+    } }, .test_fixture);
+    const default_body = if (whole_after_takes) try f.assignI64(result, 0, ret) else whole_call;
+    const switch_stmt = try f.switchStmt(disc, view_read, default_body, ret);
+    const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
+    const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
+    const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
+    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_result = try f.assignI64(result, 7, assign_second);
+    const body = try f.assignStr(first, "first", assign_result);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const field_retains: usize = if (whole_after_takes) 1 else 0;
+    try testing.expectEqual(field_retains, f.countRc(first_read, .incref));
+    try testing.expectEqual(field_retains, f.countRc(second_read, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(tag_value, .incref));
+}
+
+// The union moves whole into its call on the default path, which no take
+// reaches, so the strings still move out of the payload view without a
+// retain on the `Pair` path.
+test "RC tag union used whole only on another path dismantles through its payload view" {
+    try checkUnionWholeUse(false);
+}
+
+// The union moves whole into its call after both strings were passed on, so
+// the call must receive the intact union: each string read retains, and
+// nothing is taken.
+test "RC tag union used whole after its payload's fields keeps them" {
+    try checkUnionWholeUse(true);
+}
+
 test "RC balancing a tagged field before a join leaves the other variant owned" {
     try checkTaggedFieldJoin(false);
     try checkTaggedFieldJoin(true);
