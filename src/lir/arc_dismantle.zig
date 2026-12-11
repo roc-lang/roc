@@ -793,13 +793,24 @@ const Analysis = struct {
     /// The container a source local stands for: itself, or its alias root.
     fn resolveRoot(self: *Analysis, local: LIR.LocalId) LIR.LocalId {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return @fromBackingInt(container);
-        }
+        if (self.equivalencedTo(local)) |representative| return representative;
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             return @fromBackingInt(self.alias_root.get(index));
         }
         return local;
+    }
+
+    /// The dominating representative whose container a complete read of
+    /// `local` stands for, when `local` is solved borrowed: it then shares
+    /// the representative's unit, and its definition is materialized as the
+    /// representative's alias when that representative takes. A local solved
+    /// owned holds a unit of its own, which its definition receives as a
+    /// whole use of the representative, so it is a container of its own.
+    fn equivalencedTo(self: *const Analysis, local: LIR.LocalId) ?LIR.LocalId {
+        const index = @backingInt(local);
+        const container = self.projected_container[index].get() orelse return null;
+        if (container == index or !self.solution.isBorrowed(local)) return null;
+        return @fromBackingInt(container);
     }
 
     fn isView(self: *const Analysis, local: LIR.LocalId) bool {
@@ -995,9 +1006,7 @@ const Analysis = struct {
     /// or an explicit initialization edge of a join cell.
     fn noteDef(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         const index = @backingInt(local);
-        if (self.projected_container[index].get()) |container| {
-            if (container != index) return;
-        }
+        if (self.equivalencedTo(local) != null) return;
         if (self.state[index] == .transparent_alias or self.state[index] == .view) {
             // A second definition of an alias re-points it; the root can no
             // longer attribute its reads.

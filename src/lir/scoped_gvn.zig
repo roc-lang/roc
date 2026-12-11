@@ -21,11 +21,14 @@
 //!   shared merge nodes (`pred_count >= 2`), and `switch_stmt.continuation`
 //!   suffixes never observe non-dominating bindings.
 //! - Preserves ARC static uniqueness: GVN deduplication of `assign_literal`,
-//!   `assign_struct`, `assign_tag`, and pure `assign_low_level` is restricted
-//!   to non-refcounted target layouts (`!layouts.containsRefcounted(...)`) and
-//!   never deduplicates `box_unbox`, `assign_list`, or any `LowLevel` op that
-//!   is `.partial`, `.mutatesMemory()`, or `.observesRefcount()`. Copy
-//!   propagation, aggregate beta-reduction, and DCE apply to all layouts.
+//!   `assign_struct`, `assign_tag`, pure `assign_low_level`, and `assign_ref`
+//!   projections is restricted to non-refcounted target layouts
+//!   (`!layouts.containsRefcounted(...)`). ARC decides per projection whether
+//!   it borrows a field or takes it from its dying container, so two reads of
+//!   one refcounted field stay two reads. GVN never deduplicates `box_unbox`,
+//!   `assign_list`, or any `LowLevel` op that is `.partial`,
+//!   `.mutatesMemory()`, or `.observesRefcount()`. Copy propagation, aggregate
+//!   beta-reduction, and DCE apply to all layouts.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
 //!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
@@ -941,6 +944,10 @@ fn processAssignRef(
     const src = a.op.source;
     const target_layout = store.getLocal(a.target).layout_idx;
     if (!isSsa(s, store, src)) return;
+    // Each read of a refcounted value is its own borrow or take (see
+    // "Preserves ARC static uniqueness" above), so only beta-reduction and
+    // copy propagation reach it.
+    const target_refcounted = layouts.layoutContainsRefcounted(layouts.getLayout(target_layout));
 
     switch (a.op.kind) {
         .local => {
@@ -1018,6 +1025,7 @@ fn processAssignRef(
                                 // the intermediate `assign_tag` can become dead.
                                 store.getCFStmtPtr(stmt_id).assign_ref.op = LIR.RefOp.field(payload, a.op.index);
                                 stats.beta_reductions += 1;
+                                if (target_refcounted) return;
                                 const field_key = ExprKey{
                                     .kind = .ref_op,
                                     .tag_a = @backingInt(LIR.RefOp.Kind.field),
@@ -1040,6 +1048,7 @@ fn processAssignRef(
         .list_reinterpret, .nominal => {},
     }
 
+    if (target_refcounted) return;
     const key = ExprKey{
         .kind = .ref_op,
         .tag_a = @backingInt(a.op.kind),

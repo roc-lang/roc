@@ -11751,8 +11751,11 @@ destination, and `local.dyn == null and local.product == .none`):
 2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
    pure total non-mutating non-refcount-observing low-levels (backed by
    `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
-   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
-   preserving ARC static uniqueness on refcounted containers;
+   excluding `box_unbox`), and non-refcounted `assign_ref` field/payload reads
+   (`extra == .none`), preserving ARC static uniqueness: ARC decides for each
+   read of a refcounted field whether it borrows the field or takes it from its
+   dying container, so merging two such reads would force the borrow and the
+   take onto one value and copy what the take could have moved;
 3. struct-field and tag discriminant/payload beta-reduction;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole

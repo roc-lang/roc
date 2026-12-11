@@ -2062,6 +2062,11 @@ const Certifier = struct {
     /// tag's known discriminant with a numeric literal is a tag test just
     /// like switching on the discriminant itself.
     segment_scalars: collections.DenseMapUnmanaged(LIR.LocalId, ScalarFact) = .empty,
+    /// Every local the current procedure defines, mapped to the value of its
+    /// integer literal when that literal is its only definition. Such a
+    /// local holds that value wherever it is read, on every path, so its
+    /// fact holds beyond the segment that defines it.
+    literal_locals: collections.DenseMapUnmanaged(LIR.LocalId, collections.OptionalU32) = .empty,
     /// Bound positions the join's body never reads that are nonetheless
     /// relevant to one summary: each is the only carrier of a container in a
     /// relevant value's payload chain.
@@ -2189,6 +2194,7 @@ const Certifier = struct {
         self.summary_index_scratch.deinit();
         self.relevant_bound_scratch.deinit(self.allocator);
         self.segment_scalars.deinit(self.allocator);
+        self.literal_locals.deinit(self.allocator);
         self.domain_values_scratch.deinit();
         self.value_reach_seen.deinit();
         self.value_reach_stack.deinit(self.allocator);
@@ -4378,7 +4384,13 @@ const Certifier = struct {
         self.memo_points.clearRetainingCapacity();
         self.memo_predecessors.clearRetainingCapacity();
         self.memo_walked.clearRetainingCapacity();
+        self.literal_locals.clearRetainingCapacity();
         const predecessor_counts = &self.memo_predecessors;
+        // A parameter is defined at entry, so no literal is its only definition.
+        const params = self.store.getLocalSpan(self.store.getProcSpecImmediate(self.current_proc).args);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            try self.literal_locals.put(self.allocator, GuardedList.at(params, position), .none);
+        }
 
         var stack = std.ArrayList(LIR.CFStmtId).empty;
         defer stack.deinit(self.allocator);
@@ -4406,7 +4418,20 @@ const Certifier = struct {
         while (stack.pop()) |current| {
             if ((try self.memo_walked.getOrPut(current)).found_existing) continue;
 
-            switch (self.store.getCFStmtImmediate(current).*) {
+            const current_stmt = self.store.getCFStmtImmediate(current).*;
+            if (body_clone.writtenLocal(current_stmt)) |target| {
+                const literal = try self.literal_locals.getOrPut(self.allocator, target);
+                // A second definition, or any other kind, leaves no fact.
+                // `OptionalU32` cannot hold `maxInt(u32)`, so that literal
+                // leaves none either.
+                const only_literal: ?u32 = if (!literal.found_existing and current_stmt == .assign_literal and current_stmt.assign_literal.value == .i64_literal)
+                    std.math.cast(u32, current_stmt.assign_literal.value.i64_literal.value)
+                else
+                    null;
+                literal.value_ptr.* = if (only_literal) |value| (if (value < std.math.maxInt(u32)) .some(value) else .none) else .none;
+            }
+
+            switch (current_stmt) {
                 .jump => |jump| {
                     if (self.join_bodies.get(jump.target)) |target_body| {
                         try MemoWalk.add(predecessor_counts, &stack, self.allocator, target_body);
@@ -5794,6 +5819,14 @@ const Certifier = struct {
 
     const ScalarFact = struct { value: u32, from_variant: bool };
 
+    /// The scalar fact `local` holds here: one its own segment established,
+    /// or the value of its only definition, an integer literal.
+    fn scalarOf(self: *const Certifier, local: LIR.LocalId) ?ScalarFact {
+        if (self.segment_scalars.get(local)) |fact| return fact;
+        const literal = (self.literal_locals.get(local) orelse return null).get() orelse return null;
+        return .{ .value = literal, .from_variant = false };
+    }
+
     fn scalarResult(self: *Certifier, state: *const State, stmt: LIR.CFStmt) ?ScalarFact {
         return switch (stmt) {
             .assign_literal => |s| if (s.value == .i64_literal)
@@ -5801,23 +5834,23 @@ const Certifier = struct {
             else
                 null,
             .assign_ref => |s| switch (s.op.kind) {
-                .local => self.segment_scalars.get(s.op.source),
+                .local => self.scalarOf(s.op.source),
                 .discriminant => if (self.isRc(s.op.source))
                     .{ .value = state.knownVariant(state.valueOf(s.op.source)) orelse return null, .from_variant = true }
                 else
                     null,
                 .field, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => null,
             },
-            .set_local => |s| self.segment_scalars.get(s.value),
+            .set_local => |s| self.scalarOf(s.value),
             .assign_low_level => |s| blk: {
                 const args = self.store.getLocalSpan(s.args);
                 if (s.op == .bool_not) {
-                    const a = self.segment_scalars.get(GuardedList.at(args, 0)) orelse return null;
+                    const a = self.scalarOf(GuardedList.at(args, 0)) orelse return null;
                     break :blk .{ .value = @intFromBool(a.value == 0), .from_variant = a.from_variant };
                 }
                 if (s.op != .num_is_eq) return null;
-                const a = self.segment_scalars.get(GuardedList.at(args, 0)) orelse return null;
-                const b = self.segment_scalars.get(GuardedList.at(args, 1)) orelse return null;
+                const a = self.scalarOf(GuardedList.at(args, 0)) orelse return null;
+                const b = self.scalarOf(GuardedList.at(args, 1)) orelse return null;
                 break :blk .{ .value = @intFromBool(a.value == b.value), .from_variant = a.from_variant or b.from_variant };
             },
             .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => null,
@@ -6136,7 +6169,7 @@ const Certifier = struct {
                     // an arm proves its variant where nothing did before.
                     const variant_container = state.variantDiscriminant(switch_stmt.cond);
                     const known_variant: ?u32 = if (variant_container) |container| state.knownVariant(container) else blk: {
-                        const fact = self.segment_scalars.get(switch_stmt.cond) orelse break :blk null;
+                        const fact = self.scalarOf(switch_stmt.cond) orelse break :blk null;
                         break :blk if (fact.from_variant) fact.value else null;
                     };
                     var known_is_listed = false;
