@@ -8257,11 +8257,6 @@ const Cloner = struct {
         // The failed clone is discarded and the attempt repeats. Each retry
         // erases at least one constructor leaf, so attempts are bounded by the
         // leaf count.
-        //
-        // Shape splitting is proved only by the local `continue` edges below.
-        // A `return` exits the enclosing function outside that fixed point, so
-        // a loop containing one must retain its whole runtime slots.
-        if (task.has_constructor and contents.contains_return) task.has_constructor = false;
         return try self.nextLoopAttempt(frame, task);
     }
 
@@ -15079,11 +15074,9 @@ fn exprReferencesLocal(allocator: Allocator, program: *const Ast.Program, expr_i
     return Ast.anyExpr(allocator, program, expr_id, Search{ .program = program, .local = local });
 }
 
-/// What a loop body contains: whether it returns from the enclosing
-/// function (`exprContainsReturn`), and which of the loop's initial locals it
-/// references (`exprReferencesLocal`).
+/// Which of a loop's initial locals its body references
+/// (`exprReferencesLocal`).
 const LoopBodyContents = struct {
-    contains_return: bool,
     initial_locals: []const InitialLocalUse,
 
     fn references(contents: LoopBodyContents, local: Ast.LocalId) bool {
@@ -15108,7 +15101,6 @@ fn initialLocalUses(arena: Allocator, program: *const Ast.Program, initial_value
 /// A loop whose body the contents walk is inside.
 const OpenLoop = struct {
     body: Ast.ExprId,
-    contains_return: bool = false,
     uses: []InitialLocalUse,
 };
 
@@ -15117,8 +15109,8 @@ const LocalRegistration = struct { open_index: usize, use_index: usize };
 
 /// Walk one loop body on an explicit stack, recording the contents of it and
 /// of every loop nested in it. A reference marks each open loop whose initial
-/// locals include the referenced local, and a return marks every open loop,
-/// each at most once, so the walk is linear in the body.
+/// locals include the referenced local, each at most once, so the walk is
+/// linear in the body.
 fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []InitialLocalUse) Allocator.Error!LoopBodyContents {
     const allocator = pass.allocator;
     const program: *const Ast.Program = pass.program;
@@ -15164,7 +15156,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                     const list = registered.getPtr(use.local).?;
                     while (list.items.len > 0 and list.items[list.items.len - 1].open_index == open_index) _ = list.pop();
                 }
-                const contents: LoopBodyContents = .{ .contains_return = loop.contains_return, .initial_locals = loop.uses };
+                const contents: LoopBodyContents = .{ .initial_locals = loop.uses };
                 if (open_index == 0) {
                     root_contents = contents;
                 } else if (program.isFrozenExpr(loop.body)) {
@@ -15173,10 +15165,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                 continue;
             },
             .enter => |child| switch (child) {
-                .stmt => |stmt_id| {
-                    if (program.getStmt(stmt_id) == .return_) markOpenLoopsReturn(open.items);
-                    try Ast.appendStmtChildren(allocator, program, stmt_id, &children);
-                },
+                .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, &children),
                 .expr => |expr_id| switch (program.getExpr(expr_id).data) {
                     .lambda, .def_ref, .fn_def, .comptime_value => continue,
                     .local => |local| {
@@ -15194,10 +15183,6 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                         }
                         try Ast.appendChildren(allocator, program, expr_id, &children);
                     },
-                    .return_ => {
-                        markOpenLoopsReturn(open.items);
-                        try Ast.appendChildren(allocator, program, expr_id, &children);
-                    },
                     .loop_ => |nested| {
                         const initial_values = program.exprSpan(nested.initial_values);
                         try stack.append(allocator, .{ .open = .{
@@ -15208,7 +15193,7 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
                             try children.append(allocator, .{ .expr = GuardedList.at(initial_values, index) });
                         }
                     },
-                    .unit, .@"unreachable", .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .jump, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => try Ast.appendChildren(allocator, program, expr_id, &children),
+                    .unit, .@"unreachable", .int_lit, .dec_lit, .frac_f32_lit, .frac_f64_lit, .str_lit, .bytes_lit, .static_data_candidate, .typed_boundary, .row_widen, .list, .tuple, .record, .record_update, .tag, .nominal, .let_, .fn_ref, .call_value, .call_proc, .low_level, .field_access, .tuple_access, .structural_eq, .structural_hash, .match_, .if_, .uninitialized, .if_initialized_payload, .try_sequence, .try_record_sequence, .block, .break_, .continue_, .jump, .return_, .crash, .checked_error, .comptime_exhaustiveness_failed, .dbg, .expect_err, .expect, .literal_rejected => try Ast.appendChildren(allocator, program, expr_id, &children),
                 },
             },
         }
@@ -15219,15 +15204,6 @@ fn walkLoopBodyContents(pass: *Pass, root_body: Ast.ExprId, root_uses: []Initial
         }
     }
     return root_contents;
-}
-
-fn markOpenLoopsReturn(open: []OpenLoop) void {
-    var index = open.len;
-    while (index > 0) {
-        index -= 1;
-        if (open[index].contains_return) return;
-        open[index].contains_return = true;
-    }
 }
 
 /// Mark every open loop that has `local` as an initial local. Each

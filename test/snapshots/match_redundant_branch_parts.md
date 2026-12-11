@@ -42,7 +42,7 @@ REDUNDANT PATTERN - match_redundant_branch_parts.md:6:2:6:8
 		(document
 			(source-region (file "match_redundant_branch_parts.md") (start 4 2) (end 4 8) (annotation warning) (line-text "\tFoo(y) | Bar(y) => y"))
 			(line-break)
-			(reflow "This pattern can never match because earlier patterns already cover all the values it would match.")))
+			(reflow "Earlier patterns already handle every case covered by this pattern, so it will never match.")))
 	(report
 		(severity warning)
 		(title "Redundant Pattern")
@@ -60,7 +60,7 @@ REDUNDANT PATTERN - match_redundant_branch_parts.md:6:2:6:8
 		(document
 			(source-region (file "match_redundant_branch_parts.md") (start 5 2) (end 5 17) (annotation warning) (line-text "\tBar(z) | Foo(z) => z"))
 			(line-break)
-			(reflow "These patterns can never match because earlier patterns already cover all the values they would match.")))
+			(reflow "Earlier branches already handle every case covered by this branch, so it will never run.")))
 	(report
 		(severity warning)
 		(title "Redundant Pattern")
@@ -78,7 +78,7 @@ REDUNDANT PATTERN - match_redundant_branch_parts.md:6:2:6:8
 		(document
 			(source-region (file "match_redundant_branch_parts.md") (start 6 2) (end 6 8) (annotation warning) (line-text "\tFoo(w) => w"))
 			(line-break)
-			(reflow "This pattern can never match because earlier patterns already cover all the values it would match."))))
+			(reflow "Earlier branches already handle every case covered by this branch, so it will never run."))))
 ~~~
 # TOKENS
 ~~~zig

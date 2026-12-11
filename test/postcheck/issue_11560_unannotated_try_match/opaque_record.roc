@@ -10,7 +10,7 @@ app [main!] { pf: platform "./platform/main.roc" }
 
 Pt(a) :: { x : a, y : U64 }
 
-h = |p| match p {
+h = |value| match value {
     { x, y: 2 } => x
     _ => []
 }

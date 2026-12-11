@@ -19,10 +19,32 @@ x = Some(NotNull("a"))
 y = x == x
 ~~~
 # EXPECTED
+DUPLICATE DEFINITION - derived_eq_tag_union_nominal_component_issue_11575.md:3:14:3:15
 MISSING METHOD - derived_eq_tag_union_nominal_component_issue_11575.md:12:5:12:11
 # PROBLEMS
 ~~~clojure
 (reports
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 3 14) (end 3 15))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "x")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "derived_eq_tag_union_nominal_component_issue_11575.md") (start 3 14) (end 3 15) (annotation error) (line-text "    is_eq = |x, _y| match x {"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "x")
+			(reflow " was already defined in ")
+			(source-location
+				(file "derived_eq_tag_union_nominal_component_issue_11575.md")
+				(line 10)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "derived_eq_tag_union_nominal_component_issue_11575.md") (start 10 1) (end 10 2) (annotation dim) (line-text "x = Some(NotNull(\"a\"))"))))
 	(report
 		(severity runtime_error)
 		(title "Missing Method")
@@ -182,7 +204,7 @@ y = x == x
 								(pattern (degenerate false)
 									(p-applied-tag)))
 							(value
-								(e-dispatch-call (method "frob") (constraint-fn-var 294)
+								(e-dispatch-call (method "frob") (constraint-fn-var 295)
 									(receiver
 										(e-lookup-local
 											(p-assign (ident "v"))))
