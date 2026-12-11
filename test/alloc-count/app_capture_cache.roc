@@ -7,16 +7,16 @@ app [run!] { pf: platform "./platform/main.roc" }
 
 import pf.Host
 
-handlers : List(Box(({} -> U64)))
+handlers : List(Box((() -> U64)))
 handlers = {
 	n = 42
-	[Box.box(|{}| n)]
+	[Box.box(|| n)]
 }
 
-greeters : List(Box(({} -> Str)))
+greeters : List(Box((() -> Str)))
 greeters = {
 	name = "a greeting long enough to live on the heap"
-	[Box.box(|{}| name)]
+	[Box.box(|| name)]
 }
 
 counters : List(Box((U64 -> U64)))

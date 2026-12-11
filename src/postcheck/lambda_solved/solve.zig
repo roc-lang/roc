@@ -3792,6 +3792,10 @@ const Solver = struct {
                 expectLowLevelArity(op, args, 2);
                 try self.unify(expected, try self.listElem(args[0]));
             },
+            .list_set_len_unsafe => {
+                expectLowLevelArity(op, args, 2);
+                try self.unify(expected, args[0]);
+            },
             .list_append_range_within => {
                 expectLowLevelArity(op, args, 3);
                 try self.unify(expected, args[0]);
