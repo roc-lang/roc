@@ -644,11 +644,11 @@ static inline RocStr ProcHandleCloseResult_payload_err(const ProcHandleCloseResu
 
 // Platform Type Aliases
 
-typedef HostTree HostTreeNode;
+typedef HostTree* HostTreeNode;
 typedef ProcHandlePollResult ProcHandleReadExactlyResult;
-typedef Iter HostReleaseBoxedIterArg0;
+typedef Iter* HostReleaseBoxedIterArg0;
 typedef TryType20 IterLenIfKnownResult;
-typedef Stream HostReleaseBoxedStreamArg0;
+typedef Stream* HostReleaseBoxedStreamArg0;
 typedef TryType20 StreamLenIfKnownResult;
 
 // Hosted Function Infrastructure
