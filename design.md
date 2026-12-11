@@ -8407,8 +8407,14 @@ whose checked modules have stored values, and pure checked callables whose
 captures are themselves compile-time-known. Rejected dependencies include
 function arguments, runtime pattern binders, mutable locals, runtime control
 decisions, effectful calls, host calls, platform requirements whose values are
-not available during checking finalization, and any static dispatch whose
-checked plan does not identify a pure compile-time-evaluable operation.
+not available during checking finalization, any static dispatch whose
+checked plan does not identify a pure compile-time-evaluable operation, and
+any lookup or dispatch whose requirement is published on the enclosing
+binding's scheme. Such a requirement's evidence is a parameter of the
+binding's scheme that each use of the binding supplies, so a caller-less root
+has none to read: `check = |{}| Q.ready(view)` keeps `Q.ready(view)` in its
+body when the generated parser for `view`'s record type is a requirement of
+`check`'s scheme (a use of `check` can still lift that record into a nominal).
 Low-level operations may participate only through explicit checked purity and
 totality metadata; they must never be allowed by whitelist, name, or backend
 knowledge.

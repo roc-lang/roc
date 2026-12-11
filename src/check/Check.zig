@@ -1158,14 +1158,16 @@ local_procedure_outer_refs: std.ArrayListUnmanaged(LocalProcedureOuterRef) = .em
 promoted_local_procedures: std.ArrayListUnmanaged(hoist_roots.PromotedLocalProcedure) = .empty,
 /// Binding patterns of `promoted_local_procedures`.
 promoted_local_procedure_patterns: collections.DenseMapUnmanaged(CIR.Pattern.Idx, void) = .empty,
-/// Constraint callables of dispatch edges whose selected target, or the
-/// target of a dispatch derived from them, is a local procedure that was not
-/// promoted. Settled with `promoted_local_procedure_patterns`.
-contextual_local_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
+/// Constraint callables of dispatch edges that need the context of the
+/// definition they appear in (`finalizeContextualDispatches`): edges whose
+/// selected target, or the target of a dispatch derived from them, is a local
+/// procedure that was not promoted, and requirements published on a binding's
+/// scheme. Settled with `promoted_local_procedure_patterns`.
+contextual_dispatch_fn_vars: collections.DenseMapUnmanaged(Var, void) = .empty,
 /// Expressions whose evaluation dispatches an edge in
-/// `contextual_local_dispatch_fn_vars`: each edge's introducing expression,
+/// `contextual_dispatch_fn_vars`: each edge's introducing expression,
 /// and each lookup that instantiated a scheme requirement it resolves.
-contextual_local_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
+contextual_dispatch_exprs: collections.DenseMapUnmanaged(CIR.Expr.Idx, void) = .empty,
 /// Top-level defs whose zero-arg function result will be observed as an
 /// executable/eval root. Ordinary thunks may stay polymorphic; these roots may
 /// not leave static-dispatch obligations in their immediate result.
@@ -2113,8 +2115,8 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .local_procedure_outer_refs = .settled,
     .promoted_local_procedures = .keyed,
     .promoted_local_procedure_patterns = .keyed,
-    .contextual_local_dispatch_fn_vars = .keyed,
-    .contextual_local_dispatch_exprs = .keyed,
+    .contextual_dispatch_fn_vars = .keyed,
+    .contextual_dispatch_exprs = .keyed,
     .executable_root_defs = .input,
     .compile_time_executable_roots = .input,
     .executable_root_def_set = .input,
@@ -5414,7 +5416,7 @@ fn finalizePromotedLocalProcedures(self: *Self) Allocator.Error!void {
         try self.promoted_local_procedures.append(self.gpa, .{ .pattern = entry.key_ptr.*, .expr = entry.value_ptr.expr });
     }
 
-    try self.finalizeContextualLocalDispatches();
+    try self.finalizeContextualDispatches();
 }
 
 /// A dispatch is a reference to the local procedure it selects. Its
@@ -6515,42 +6517,54 @@ fn reportGeneralizationNestingLimit(self: *Self, region: Region) Allocator.Error
     _ = try self.problems.appendProblem(.{ .generalization_nesting_too_deep = .{ .region = region } });
 }
 
-/// Mark every dispatch edge that selected an unpromoted local procedure,
-/// together with each edge it was derived from: evaluating the ancestor
-/// evaluates the derived dispatch, which needs that procedure's declaration
-/// context.
-fn finalizeContextualLocalDispatches(self: *Self) Allocator.Error!void {
-    self.contextual_local_dispatch_fn_vars.clearRetainingCapacity();
-    self.contextual_local_dispatch_exprs.clearRetainingCapacity();
+/// Mark every dispatch edge that needs the context of the definition it
+/// appears in, together with each edge it was derived from: evaluating the
+/// ancestor evaluates the derived dispatch. An edge needs its definition's
+/// context when it selected an unpromoted local procedure, which only that
+/// procedure's declaration context can call, or when its relation is a
+/// requirement published on a binding's scheme, whose evidence is a parameter
+/// that each use of the binding supplies.
+fn finalizeContextualDispatches(self: *Self) Allocator.Error!void {
+    self.contextual_dispatch_fn_vars.clearRetainingCapacity();
+    self.contextual_dispatch_exprs.clearRetainingCapacity();
     for (self.dispatch_target_instantiations.items) |instantiation| {
         const pattern = (try self.localProcedureTargetPattern(instantiation.target_env, instantiation.target_binding)) orelse continue;
         if (self.promoted_local_procedure_patterns.contains(pattern)) continue;
-        var current: ?Var = instantiation.constraint_fn_var;
-        while (current) |fn_var| {
-            const entry = try self.contextual_local_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
-            if (entry.found_existing) break;
-            if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
-                if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
-                    try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
-                }
-            }
-            current = self.dispatchDerivationParent(fn_var);
-        }
+        try self.markContextualDispatch(instantiation.constraint_fn_var);
+    }
+    for (self.cir.binding_scheme_codec_requirements.items()) |requirement| {
+        try self.markContextualDispatch(self.types.getStaticDispatchConstraintAt(requirement.constraint_index).fn_var);
     }
     // A lookup that instantiated a scheme requirement supplies its evidence,
     // so evaluating the lookup evaluates the dispatch.
     for (self.instantiation_dispatchers.items) |dispatcher| {
         const expr = dispatcher.instantiation_expr.get() orelse continue;
         for (self.types.sliceStaticDispatchConstraints(dispatcher.constraints)) |constraint| {
-            if (!self.contextual_local_dispatch_fn_vars.contains(constraint.fn_var)) continue;
-            try self.contextual_local_dispatch_exprs.put(self.gpa, expr, {});
+            if (!self.contextual_dispatch_fn_vars.contains(constraint.fn_var)) continue;
+            try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
             break;
         }
     }
     // Likewise for a literal conversion the lookup copied out of a scheme.
     for (self.instantiated_literal_conversion_uses.items) |copied| {
-        if (!self.contextual_local_dispatch_fn_vars.contains(copied.fn_var)) continue;
-        try self.contextual_local_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+        if (!self.contextual_dispatch_fn_vars.contains(copied.fn_var)) continue;
+        try self.contextual_dispatch_exprs.put(self.gpa, copied.use_expr, {});
+    }
+}
+
+/// Mark the dispatch edge of `constraint_fn_var` and each edge it was derived
+/// from as needing their definition's context (`finalizeContextualDispatches`).
+fn markContextualDispatch(self: *Self, constraint_fn_var: Var) Allocator.Error!void {
+    var current: ?Var = constraint_fn_var;
+    while (current) |fn_var| {
+        const entry = try self.contextual_dispatch_fn_vars.getOrPut(self.gpa, fn_var);
+        if (entry.found_existing) break;
+        if (self.dispatch_target_instantiation_by_fn_var.get(fn_var)) |raw_index| {
+            if (self.dispatch_target_instantiations.items[raw_index].intro_expr.get()) |expr| {
+                try self.contextual_dispatch_exprs.put(self.gpa, expr, {});
+            }
+        }
+        current = self.dispatchDerivationParent(fn_var);
     }
 }
 
@@ -7462,7 +7476,7 @@ fn finalizeComptimeConditions(self: *Self) Allocator.Error!void {
     for (self.hoist_promotion_dependencies.items, 0..) |*dependency, index| {
         dependency.available = switch (dependency.proof) {
             .procedure => |pattern| self.promoted_local_procedure_patterns.contains(pattern),
-            .dispatch => |fn_var| !self.contextual_local_dispatch_fn_vars.contains(fn_var),
+            .dispatch => |fn_var| !self.contextual_dispatch_fn_vars.contains(fn_var),
             .both => |both| blk: {
                 std.debug.assert(@backingInt(both.left) < index and @backingInt(both.right) < index);
                 break :blk self.hoist_promotion_dependencies.items[@backingInt(both.left)].available and
@@ -18037,8 +18051,9 @@ fn hoistedRootExprStep(
     if (self.exprHasDedicatedLiteralConversionRoot(expr)) return false;
     // A structural comparison or hash dispatches each component that declares
     // its own method, and a lookup supplies the evidence of the scheme it
-    // instantiates; either may need an unpromoted local procedure's context.
-    if (self.contextual_local_dispatch_exprs.contains(expr)) return false;
+    // instantiates; either may need its definition's context: an unpromoted
+    // local procedure's, or evidence the definition's scheme receives.
+    if (self.contextual_dispatch_exprs.contains(expr)) return false;
 
     const gpa = self.gpa;
     return switch (self.cir.store.exprKind(expr)) {
@@ -21655,6 +21670,9 @@ fn recordCurrentFunctionEffectDependency(self: *Self, function_var: Var) Allocat
 /// A dispatch whose selected target is a method declared inside a function
 /// body calls a local procedure of that body; unless checking promoted that
 /// procedure, a caller-less root has no declaration context in which to call it.
+/// A dispatch whose relation is a requirement published on the enclosing
+/// binding's scheme reads its evidence from that binding's caller, which a
+/// caller-less root does not have.
 fn staticDispatchAllowsHoistedRoot(
     self: *Self,
     concreteness: *HoistedTypeConcreteness,
@@ -21662,7 +21680,7 @@ fn staticDispatchAllowsHoistedRoot(
     callable_var: Var,
 ) Allocator.Error!bool {
     if (!self.varIsFunctionType(callable_var) or try self.varIsEffectfulFunction(callable_var)) return false;
-    if (self.contextual_local_dispatch_fn_vars.contains(callable_var)) return false;
+    if (self.contextual_dispatch_fn_vars.contains(callable_var)) return false;
     return try self.hoistedRootTypeIsConcrete(concreteness, .data_constant, dispatcher_var);
 }
 
