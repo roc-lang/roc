@@ -31492,9 +31492,8 @@ flattened and each descriptor named by its path of table words from the
 variant's own table; a module defines a slot variant for every template whose
 result is an iterator, including its integer list workers.
 
-The interpreter reserves the slot in its frame and runs the same LIR; its
-dynamic repack path allocates a fresh callable, which the slot's semantics
-allow.
+The interpreter reserves the slot in its frame, with room for its closure
+context before the capture, and fills it in place as the compiled backends do.
 
 ## Native aggregate copy emission
 

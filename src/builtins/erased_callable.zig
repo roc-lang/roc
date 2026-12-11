@@ -500,6 +500,75 @@ test "erased callable repack copies shared allocation and preserves old capture"
     try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
 }
 
+test "a loop step slot is repacked in place while it holds one reference and the capture fits" {
+    RepackTestState.reset();
+    var test_env = utils.TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
+    const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
+    initSlot(slot, 8, 0);
+    try std.testing.expect(isSlot(slot));
+    try std.testing.expect(isUnique(slot));
+    try std.testing.expect(!isFrame(slot, .atomic));
+
+    var first = [_]u8{ 1, 2, 3, 4 };
+    const filled = repack(slot, &RepackTestState.callable, &RepackTestState.oldDrop, &first, first.len, .Immutable, ops);
+    try std.testing.expectEqual(@intFromPtr(slot), @intFromPtr(filled));
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+
+    // Retaining and releasing a slot counts its references.
+    incref(filled, 1, ops);
+    try std.testing.expect(!isUnique(filled));
+    decref(filled, ops);
+    try std.testing.expect(isUnique(filled));
+
+    var second = [_]u8{ 5, 6, 7, 8, 9, 10, 11, 12 };
+    const refilled = repack(filled, &RepackTestState.callable, &RepackTestState.newDrop, &second, second.len, .Immutable, ops);
+    try std.testing.expectEqual(@intFromPtr(slot), @intFromPtr(refilled));
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.old_drop_count);
+    try std.testing.expectEqualSlices(u8, &second, capturePtr(refilled)[0..second.len]);
+
+    // The last release drops the capture and frees nothing; the slot is then
+    // inert.
+    decref(refilled, ops);
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.new_drop_count);
+    try std.testing.expect(isFrame(refilled, .atomic));
+    decref(refilled, ops);
+    free(refilled, ops);
+    try std.testing.expectEqual(@as(usize, 1), RepackTestState.new_drop_count);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
+test "a loop step slot too small or shared for a capture repacks into a fresh allocation" {
+    RepackTestState.reset();
+    var test_env = utils.TestEnv.init(std.testing.allocator);
+    defer test_env.deinit();
+    const ops = test_env.getOps();
+    var storage: [payload_alignment + 64]u8 align(payload_alignment) = undefined;
+    const slot: [*]u8 = @as([*]u8, &storage) + payload_alignment;
+
+    initSlot(slot, 4, 0);
+    var wide = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const moved = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &wide, wide.len, .Immutable, ops);
+    try std.testing.expect(@intFromPtr(slot) != @intFromPtr(moved));
+    try std.testing.expect(isFrame(slot, .atomic));
+    try std.testing.expectEqualSlices(u8, &wide, capturePtr(moved)[0..wide.len]);
+    free(moved, ops);
+
+    initSlot(slot, 8, 0);
+    incref(slot, 1, ops);
+    var narrow = [_]u8{ 9, 10 };
+    const copied = repack(slot, &RepackTestState.callable, &RepackTestState.newDrop, &narrow, narrow.len, .Immutable, ops);
+    try std.testing.expect(@intFromPtr(slot) != @intFromPtr(copied));
+    try std.testing.expect(isUnique(slot));
+    decref(slot, ops);
+    try std.testing.expect(isFrame(slot, .atomic));
+    free(copied, ops);
+    try std.testing.expectEqual(@as(usize, 2), RepackTestState.new_drop_count);
+    try std.testing.expectEqual(@as(usize, 0), test_env.getAllocationCount());
+}
+
 test "erased capture take distinguishes a transfer from a unique shell" {
     const Counts = struct {
         var copies: usize = 0;

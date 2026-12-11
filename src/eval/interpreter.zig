@@ -8860,6 +8860,21 @@ pub const Interpreter = struct {
                 // capture is released first. Any other transfer is released.
                 const data_ptr: [*]u8 = if (reuse) |old| repack: {
                     const payload = builtins.erased_callable.payloadPtr(old);
+                    // A loop step slot (design.md "Loop Step Slots") holding
+                    // anything but one of this interpreter's closures is
+                    // filled in place when unique and large enough; the
+                    // record's capacity is then the slot's room for it.
+                    if (builtins.erased_callable.isSlot(old) and
+                        @intFromPtr(payload.callable_fn_ptr) != @intFromPtr(&interpreterErasedCallableTrampoline) and
+                        erased_callable_context_capture_offset + record_desc.size <= builtins.erased_callable.slotCapacity(old) and
+                        (c.reuse_unique or builtins.erased_callable.isUnique(old)))
+                    {
+                        if (payload.on_drop) |on_drop| on_drop(builtins.erased_callable.capturePtr(old), &self.roc_ops);
+                        self.writeInterpreterClosure(old, c.proc, record, record_desc, null);
+                        const capture = erasedCallableInterpreterCaptureValuePtr(old);
+                        @as(*align(1) usize, @ptrCast(capture + @sizeOf(usize))).* = builtins.erased_callable.slotCapacity(old) - erased_callable_context_capture_offset;
+                        break :repack old;
+                    }
                     if (@intFromPtr(payload.callable_fn_ptr) == @intFromPtr(&interpreterErasedCallableTrampoline)) {
                         const context = erasedCallableInterpreterContextFromPayload(old);
                         const old_record = erasedCallableInterpreterCaptureValuePtr(old);
