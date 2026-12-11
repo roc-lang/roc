@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const Checked = check.CheckedArtifact;
 const CheckedModule = check.CheckedModule;
 const GuardedList = @import("collections").GuardedList;
+const TargetUsize = @import("base").target.TargetUsize;
 
 pub const StaticDataSymbolId = lir.Program.StaticDataSymbolId;
 pub const StaticDataExport = lir.Program.StaticDataExport;
@@ -3612,7 +3613,7 @@ test "completed value parts encode shared nested lists and callables at both tar
 
 test "a capture-free callable's payload uses the target's word size" {
     const allocator = std.testing.allocator;
-    for ([_]@import("base").target.TargetUsize{ .u32, .u64 }) |width| {
+    for ([_]TargetUsize{ .u32, .u64 }) |width| {
         var lowered = lir.CheckedPipeline.LoweredProgram{
             .lir_result = try lir.Program.Result.init(allocator, width),
             .main_proc = null,

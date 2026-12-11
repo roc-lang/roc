@@ -11,8 +11,10 @@ const DataRelocationKind = @import("Relocation.zig").DataRelocationKind;
 const StaticDataExport = @import("StaticDataExport.zig").StaticDataExport;
 const StaticDataRelocation = @import("StaticDataExport.zig").StaticDataRelocation;
 pub const StaticDataPool = @import("StaticDataPool.zig");
+const SymbolTable = @import("SymbolTable.zig");
 
 const base = @import("base");
+const builtins = @import("builtins");
 
 const Allocator = std.mem.Allocator;
 
@@ -1263,9 +1265,9 @@ test "an arm32 image keeps its call and movw/movt relocation kinds" {
     // bl (addend -8); movw r0, #0xfff0; movt r0, #0xfff4; add r0, pc, r0
     const code = [_]u8{ 0xfe, 0xff, 0xff, 0xeb, 0xf0, 0x0f, 0x0f, 0xe3, 0xf4, 0x0f, 0x4f, 0xe3, 0x00, 0x00, 0x8f, 0xe0 };
     const entrypoint_inputs = [_]EntrypointInput{.{ .ordinal = 0, .code_offset = 0 }};
-    var symbols: @import("SymbolTable.zig").Table = .{};
+    var symbols: SymbolTable.Table = .{};
     defer symbols.deinit(scratch);
-    const alloc_symbol = try symbols.intern(scratch, @import("builtins").shim_symbols.roc_alloc, .shared);
+    const alloc_symbol = try symbols.intern(scratch, builtins.shim_symbols.roc_alloc, .shared);
     const answer_symbol = try symbols.intern(scratch, "roc__answer", .shared);
     const relocations = [_]Relocation{
         .{ .linked_function = .{ .offset = 0, .symbol = alloc_symbol, .kind = .arm32_call } },

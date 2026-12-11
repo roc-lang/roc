@@ -4,6 +4,7 @@
 //! patched during linking to refer to the correct addresses.
 
 const std = @import("std");
+const arm32 = @import("arm32/mod.zig");
 
 /// Producer-selected encoding of a linked function call.
 pub const FunctionRelocationKind = enum(u8) {
@@ -584,7 +585,6 @@ fn applyWithTarget(code: []u8, code_base: usize, relocs: []const Relocation, tar
 }
 
 test "arm32 call relocation points the encoder's bl at its target" {
-    const arm32 = @import("arm32/mod.zig");
     var emit = arm32.LinuxEmit.init(std.testing.allocator);
     defer emit.deinit();
     try emit.nop();
@@ -625,7 +625,6 @@ test "arm32 call relocation points the encoder's bl at its target" {
 }
 
 test "arm32 movw/movt relocations make the encoder's add produce the target address" {
-    const arm32 = @import("arm32/mod.zig");
     var emit = arm32.LinuxEmit.init(std.testing.allocator);
     defer emit.deinit();
     const at: usize = @intCast(try emit.pcRelAddress(.r0));
