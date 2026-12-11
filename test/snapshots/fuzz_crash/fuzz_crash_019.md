@@ -656,7 +656,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "ke")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "me")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 86 9) (end 86 11) (annotation error) (line-text "\t)crash ke\"Unr!\" #)"))))
@@ -716,7 +718,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "ber")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "er")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 94 3) (end 94 6) (annotation error) (line-text "\t\tber + n"))))
@@ -802,7 +806,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "nd")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "rd")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 97 30) (end 97 32) (annotation error) (line-text "\tt = (123, \"World\", tag, O, (nd, t), [1, 2, 3])"))))
@@ -854,7 +860,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_019.md:116:1:116:13
 			(annotated symbol-unqualified "ne")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "me")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_019.md") (start 102 4) (end 102 6) (annotation error) (line-text "\t\t(ne, tuple),"))))

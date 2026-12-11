@@ -797,7 +797,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_023.md:201:1:201:25
 			(annotated symbol-unqualified "tag1")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "tag")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "fuzz_crash_023.md") (start 183 3) (end 183 7) (annotation error) (line-text "\t\ttag1,"))))
