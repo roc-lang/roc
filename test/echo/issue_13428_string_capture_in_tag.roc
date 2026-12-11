@@ -6,12 +6,12 @@ R : [Arm0(Str), Arm2(Str)]
 
 f : Str -> R
 f = |x| match x {
-    "/${a}a" => Arm0(a)
-    y => Arm2(y)
+	"/${a}a" => Arm0(a)
+	y => Arm2(y)
 }
 
 main! = |args| {
-    r = f(Str.repeat("/a", args.len()))
-    echo!(if r == Arm0("") "ok\n" else "bad\n")
-    Ok({})
+	r = f(Str.repeat("/a", args.len()))
+	echo!(if (r == Arm0("")) "ok\n" else "bad\n")
+	Ok({})
 }
