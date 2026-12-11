@@ -15883,7 +15883,7 @@ test "methods on open rows - each call answers the requirement with the type it 
     const source = open_row_tagged_decls ++
         \\a = same(one, two)
         \\b = same({ id: 1 }, { id: 2 })
-        \\c = read_foo(one, two)
+        \\foo_result = read_foo(one, two)
         \\d = is_red(Green)
         \\e = is_red(Other("x"))
         \\generic_foo = |x, y| x.foo(y)
