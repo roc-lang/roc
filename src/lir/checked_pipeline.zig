@@ -193,6 +193,9 @@ pub const WorkMetrics = struct {
     monotype_runs: u32 = 0,
     solved_runs: u32 = 0,
     lir_continuations: u32 = 0,
+    /// Whole-occurrence comparisons lambda-set instance discovery made
+    /// (`LambdaSolved.Instances.Census.instance_comparisons`).
+    lambda_instance_comparisons: usize = 0,
     /// What the range prover's work on the lowered procedures cost.
     range_prove: RangeProve.WorkStats = .{},
 };
@@ -2032,6 +2035,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     }
     errdefer solved.deinit();
     lambda_solve_timing_scope.end();
+    if (target.work_metrics) |metrics| metrics.lambda_instance_comparisons += solved.instances.census.instance_comparisons;
 
     var inline_plan_timing_scope = PipelineStageScope.begin(target.timing, .inline_plan);
     defer inline_plan_timing_scope.end();

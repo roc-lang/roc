@@ -80,6 +80,9 @@ pub const Census = struct {
     instance_fns: usize = 0,
     instance_exprs: usize = 0,
     exprs: usize = 0,
+    /// Whole-occurrence comparisons (`instancesEqual`) made while placing
+    /// occurrences into their groups' instances.
+    instance_comparisons: usize = 0,
 };
 
 /// An instantiation read under an instance: a row made in, or named by, a
@@ -891,6 +894,7 @@ const Discovery = struct {
             if (!bucket.found_existing) bucket.value_ptr.* = .empty;
             const class = for (bucket.value_ptr.items) |class_index| {
                 const merges_before = self.merges.items.len;
+                t.census.instance_comparisons += 1;
                 if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
                 self.merges.shrinkRetainingCapacity(merges_before);
             } else blk: {
