@@ -7964,7 +7964,8 @@ pub const Builder = struct {
                 // repeats a tag the row's heads list (design.md "Row Union
                 // Normalization"). The variable's other occurrences, such as
                 // that method's requirement, need every tag of its instance.
-                slot.* = if (recorded and self.view.types().payloadTag(subst[index]) != .err)
+                // A field's kind variable takes the field's storage instead.
+                slot.* = if (recorded and target.kinds.payloads.get(index) == null and self.view.types().payloadTag(subst[index]) != .err)
                     try self.program.rowWithTagsOf(ty.?, try self.convert(subst[index]))
                 else
                     ty.?;

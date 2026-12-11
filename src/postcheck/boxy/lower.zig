@@ -2566,7 +2566,10 @@ pub const Program = struct {
     pub fn rowWithTagsOf(self: *Program, row: TypeId, other: TypeId) Allocator.Error!TypeId {
         const own = switch (self.store.get(row)) {
             .tag_union => |tag_union| tag_union,
-            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function, .variable => invariant("a row variable's residual is not a tag row"),
+            // The remainder is the caller's own row variable, which the
+            // variable's instance is too.
+            .variable => return row,
+            .primitive, .empty_record, .record, .tuple, .list, .box, .nominal, .function => invariant("a tag row's remainder is not a tag row"),
         };
         const extra = switch (self.store.get(other)) {
             .tag_union => |tag_union| tag_union,
