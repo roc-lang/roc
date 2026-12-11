@@ -11584,7 +11584,8 @@ fn customWasm32v1VectorLowering(
 
 /// A `U8x16` lane mask, or its complement chosen at run time, tested against
 /// zero. LLVM folds the test into a comparison of the mask against a run-time
-/// value, which wasm32's SIMD instruction selection must compile, at both
+/// value, which wasm32's SIMD instruction selection must compile correctly,
+/// not crash on or mistake for a test against a constant, at both
 /// optimization levels that use LLVM.
 fn customWasm32MaskCompareNonconstant(
     io: std.Io,
