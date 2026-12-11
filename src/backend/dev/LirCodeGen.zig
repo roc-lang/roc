@@ -8581,7 +8581,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         // the payload with room for the slot's capacity.
                         .erased_slot => |slot| {
                             const size: u32 = @intCast(builtins.erased_callable.payload_alignment + builtins.erased_callable.payloadSize(slot.capacity));
-                            try self.stack_alloca_slots.put(s.target orelse unreachable, self.codegen.allocStackSlot(size)); // a slot statement always has a target
+                            const target = s.target orelse
+                                unreachable; // a slot statement always has a target
+                            try self.stack_alloca_slots.put(target, self.codegen.allocStackSlot(size));
                         },
                         .frame_alloc, .table_entry, .copy, .field_addr, .list_item_addr, .box_payload_addr, .tag_discriminant, .tag_payload_addr, .record, .record_update, .tag, .list, .box, .slot_alloc, .slot_store, .eq, .hash, .inspect, .call_erased, .closure, .view, .adapt => {},
                     },
