@@ -17112,7 +17112,7 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
 // some candidate pairings are unequal. Doubling `n` must at most about double
 // the member trials and the type pairs compared; the second increase is at
 // most twice the first.
-fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) ![]u8 {
+fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) (std.mem.Allocator.Error || std.Io.Writer.Error)![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     const w = &out.writer;
@@ -17143,7 +17143,7 @@ fn repeatedMemberSource(allocator: std.mem.Allocator, n: usize, mixed: bool) ![]
     return out.toOwnedSlice();
 }
 
-fn expectMemberMatchingLinear(mixed: bool) !void {
+fn expectMemberMatchingLinear(mixed: bool) TestError!void {
     const allocator = std.testing.allocator;
     const sizes = [_]usize{ 8, 16, 32 };
     var trials: [sizes.len]usize = undefined;
