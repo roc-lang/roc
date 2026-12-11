@@ -9409,15 +9409,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             if (plain_op == .num_shift_left_by or plain_op == .num_shift_right_by or plain_op == .num_shift_right_zf_by) {
                 const result_low, const result_high = try self.allocTempGenerals(2);
 
-                const immediate_amount: ?u7 = switch (rhs_loc) {
-                    .immediate_i64 => |amount| std.math.cast(u7, amount),
-                    else => null,
-                };
-                if (immediate_amount) |amount| {
-                    try self.emitI128ShiftImm(plain_op, operand_layout, lhs_parts, result_low, result_high, amount);
-                } else {
-                    try self.callI128Shift(lhs_parts, rhs_loc, result_low, result_high, operand_layout, plain_op);
-                }
+                const amount = try self.ensureInGeneralReg(rhs_loc);
+                try self.emitI128ShiftReg(plain_op, operand_layout, lhs_parts, amount, result_low, result_high);
+                self.codegen.freeGeneral(amount);
                 self.freeGenerals(.{ lhs_parts.low, lhs_parts.high });
 
                 const stack_offset = self.codegen.allocStackSlot(16);
@@ -10424,57 +10418,98 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             try self.codegen.emitLoadStack(widths.wide64_width, result_high, result_slot + 8);
         }
 
-        /// Call i128/u128 shift builtin via decomposed wrapper.
-        /// Wrapper signature: (out_low: *u64, out_high: *u64, a_low: u64, a_high: u64, shift_amount: u8) -> void
-        /// A 128-bit shift by an amount below 128 known at compile time, on
-        /// the two 64-bit words.
-        fn emitI128ShiftImm(
+        /// A 128-bit shift of the two 64-bit words `parts` by the amount in
+        /// `amount_reg`, taken modulo 128 like every 128-bit shift. A 64-bit
+        /// shift takes its count modulo 64, so each word shifts by the amount
+        /// directly, and the bits crossing between the words shift by one and
+        /// then by `amount ^ 63`, which is `63 - amount` modulo 64 and so right
+        /// for every count, 0 included. Bit 6 of the amount then chooses
+        /// whether the words trade places.
+        fn emitI128ShiftReg(
             self: *Self,
             op: lir.LowLevel,
             operand_layout: layout.Idx,
             parts: I128Parts,
+            amount_reg: GeneralReg,
             result_low: GeneralReg,
             result_high: GeneralReg,
-            amount: u7,
         ) Allocator.Error!void {
             const w = widths.wide64_width;
-            if (amount == 0) {
-                try self.emitMovRegReg(w, result_low, parts.low);
-                try self.emitMovRegReg(w, result_high, parts.high);
-                return;
-            }
-            const carry = try self.allocTempGeneral();
-            defer self.codegen.freeGeneral(carry);
+            // An x86-64 shift by a register shifts by CL, which each shift
+            // loads from its count, so no value of this sequence may live in
+            // RCX: RCX leaves the pool, the operands move off it, and a result
+            // word in RCX is written last.
+            const rcx_was_free = isa == .x86_64 and (self.codegen.free_general & generalRegBit(rcx)) != 0;
+            if (isa == .x86_64) self.codegen.markRegisterInUse(rcx);
+            defer if (rcx_was_free) self.codegen.freeGeneral(rcx);
+            const count = try self.movedOffShiftCount(amount_reg);
+            const amount = count.reg;
+            const source_low = try self.movedOffShiftCount(parts.low);
+            const source_high = try self.movedOffShiftCount(parts.high);
+            const low = try self.movedOffShiftCount(result_low);
+            const high = try self.movedOffShiftCount(result_high);
+            defer for ([_]MovedReg{ count, source_low, source_high, low, high }) |moved| {
+                if (moved.owned) self.codegen.freeGeneral(moved.reg);
+            };
+            const cross, const inverse, const flag = try self.allocTempGenerals(3);
+            defer self.freeGenerals(.{ cross, inverse, flag });
+
+            try self.emitLoadImm(w, inverse, 63);
+            try self.codegen.emitXor(w, inverse, inverse, amount);
+            try self.emitLoadImm(w, flag, 64);
+            try self.codegen.emitAnd(w, flag, flag, amount);
             if (op == .num_shift_left_by) {
-                if (amount < 64) {
-                    try self.emitShiftImm(.shl, w, result_high, parts.high, amount);
-                    try self.emitShiftImm(.shr, w, carry, parts.low, 64 - @as(u8, amount));
-                    try self.codegen.emitOr(w, result_high, result_high, carry);
-                    try self.emitShiftImm(.shl, w, result_low, parts.low, amount);
-                } else {
-                    try self.emitShiftImm(.shl, w, result_high, parts.low, amount - 64);
-                    try self.emitLoadImm(w, result_low, 0);
-                }
-                return;
-            }
-            const arithmetic = op == .num_shift_right_by and operand_layout != .u128;
-            if (amount < 64) {
-                try self.emitShiftImm(.shr, w, result_low, parts.low, amount);
-                try self.emitShiftImm(.shl, w, carry, parts.high, 64 - @as(u8, amount));
-                try self.codegen.emitOr(w, result_low, result_low, carry);
-                if (arithmetic) {
-                    try self.emitShiftImm(.sar, w, result_high, parts.high, amount);
-                } else {
-                    try self.emitShiftImm(.shr, w, result_high, parts.high, amount);
-                }
-                return;
-            }
-            if (arithmetic) {
-                try self.emitShiftImm(.sar, w, result_low, parts.high, amount - 64);
-                try self.emitShiftImm(.sar, w, result_high, parts.high, 63);
+                try self.emitShiftReg(.shl, w, high.reg, source_high.reg, amount);
+                try self.emitShiftImm(.shr, w, cross, source_low.reg, 1);
+                try self.emitShiftReg(.shr, w, cross, cross, inverse);
+                try self.codegen.emitOr(w, high.reg, high.reg, cross);
+                try self.emitShiftReg(.shl, w, low.reg, source_low.reg, amount);
+                // From 64 on, the low word moves up and zeros fill below it.
+                try self.emitLoadImm(w, cross, 0);
+                try self.emitCmpImm(w, flag, 0);
+                try self.emitSelectNotEqual(high.reg, low.reg);
+                try self.emitSelectNotEqual(low.reg, cross);
             } else {
-                try self.emitShiftImm(.shr, w, result_low, parts.high, amount - 64);
-                try self.emitLoadImm(w, result_high, 0);
+                const arithmetic = op == .num_shift_right_by and operand_layout != .u128;
+                try self.emitShiftReg(.shr, w, low.reg, source_low.reg, amount);
+                try self.emitShiftImm(.shl, w, cross, source_high.reg, 1);
+                try self.emitShiftReg(.shl, w, cross, cross, inverse);
+                try self.codegen.emitOr(w, low.reg, low.reg, cross);
+                if (arithmetic) {
+                    try self.emitShiftReg(.sar, w, high.reg, source_high.reg, amount);
+                    try self.emitShiftImm(.sar, w, cross, source_high.reg, 63);
+                } else {
+                    try self.emitShiftReg(.shr, w, high.reg, source_high.reg, amount);
+                    try self.emitLoadImm(w, cross, 0);
+                }
+                // From 64 on, the high word moves down and the sign (or
+                // zeros) fills above it.
+                try self.emitCmpImm(w, flag, 0);
+                try self.emitSelectNotEqual(low.reg, high.reg);
+                try self.emitSelectNotEqual(high.reg, cross);
+            }
+            if (low.owned) try self.emitMovRegReg(w, result_low, low.reg);
+            if (high.owned) try self.emitMovRegReg(w, result_high, high.reg);
+        }
+
+        /// The register x86-64 shifts by register count read their count from.
+        const rcx: GeneralReg = if (isa == .x86_64) .RCX else undefined;
+
+        /// `reg`, or a fresh register standing for it when it is the x86-64
+        /// shift-count register.
+        fn movedOffShiftCount(self: *Self, reg: GeneralReg) Allocator.Error!MovedReg {
+            if (isa != .x86_64 or reg != rcx) return .{ .reg = reg, .owned = false };
+            const moved = try self.allocTempGeneral();
+            try self.codegen.emit.movRegReg(.w64, moved, reg);
+            return .{ .reg = moved, .owned = true };
+        }
+
+        /// `dst = src` when the preceding comparison found its operands not
+        /// equal; `dst` is unchanged otherwise. Leaves the flags as they are.
+        fn emitSelectNotEqual(self: *Self, dst: GeneralReg, src: GeneralReg) Allocator.Error!void {
+            switch (isa) {
+                .aarch64 => try self.codegen.emit.csel(.w64, dst, src, dst, condCode(.not_equal)),
+                .x86_64 => try self.codegen.emit.cmovcc(condCode(.not_equal), .w64, dst, src),
             }
         }
 
@@ -10571,48 +10606,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const moved = try self.allocTempGeneral();
             try self.codegen.emit.movRegReg(.w64, moved, reg);
             return .{ .reg = moved, .owned = true };
-        }
-
-        fn callI128Shift(
-            self: *Self,
-            lhs_parts: I128Parts,
-            shift_loc: ValueLocation,
-            result_low: GeneralReg,
-            result_high: GeneralReg,
-            operand_layout: layout.Idx,
-            op: lir.LowLevel,
-        ) Allocator.Error!void {
-            if (builtin.mode == .debug and operand_layout == .dec) {
-                base.invariant(
-                    "LirCodeGen invariant violated: decimal layout reached i128 shift lowering",
-                    .{},
-                );
-            }
-
-            const builtin_fn: BuiltinFn = if (op == .num_shift_left_by)
-                .num_shl_u128
-            else if (op == .num_shift_right_by)
-                if (operand_layout == .u128) .num_shr_u128 else .num_shr_i128
-            else if (op == .num_shift_right_zf_by)
-                .num_shr_u128
-            else
-                unreachable; // the sole caller, generateI128Binop, passes only these shift ops
-
-            const shift_reg = try self.ensureInGeneralReg(shift_loc);
-            defer self.codegen.freeGeneral(shift_reg);
-
-            const result_slot = self.codegen.allocStackSlot(16);
-            var builder = try Builder.init(&self.codegen.emit, &self.codegen.stack_offset);
-            defer builder.deinit();
-            try builder.addLeaArg(frame_ptr, result_slot);
-            try builder.addLeaArg(frame_ptr, result_slot + 8);
-            try builder.addRegArgWide64(lhs_parts.low);
-            try builder.addRegArgWide64(lhs_parts.high);
-            try builder.addRegArg(shift_reg);
-            try self.callBuiltin(&builder, builtin_fn);
-
-            try self.codegen.emitLoadStack(widths.wide64_width, result_low, result_slot);
-            try self.codegen.emitLoadStack(widths.wide64_width, result_high, result_slot + 8);
         }
 
         /// dst = number of set bits in the full 64-bit value `src`.
