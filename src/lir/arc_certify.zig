@@ -6818,7 +6818,12 @@ const Certifier = struct {
 
         var arg_values_buffer: [arc_sig.tracked_param_count]ValueId = undefined;
         var receipts_buffer = @as([arc_sig.tracked_param_count]RestitutionReceipt, @splat(.{}));
+        // Owned arguments are checked here and consumed below; borrowed
+        // arguments are checked only after every owned unit has moved into
+        // the callee, because the callee may end an owned argument's value
+        // while it still reads its borrowed ones.
         for (0..GuardedList.borrowLen(arg_locals)) |index| {
+            if (callee_sig.paramMode(index) != .owned) continue;
             const arg = GuardedList.at(arg_locals, index);
             const value = try self.requireLive(state, arg);
             if (index < arg_values_buffer.len) arg_values_buffer[index] = value;
@@ -6827,6 +6832,8 @@ const Certifier = struct {
             for (0..@min(GuardedList.borrowLen(arg_locals), arc_sig.tracked_param_count)) |position| {
                 const bit = arc_sig.paramBit(position).?;
                 if ((restitutable_mask & bit) == 0) continue;
+                // A borrowed position is rejected as a restitution below.
+                if (callee_sig.paramMode(position) != .owned) continue;
                 if (!self.isRc(GuardedList.at(arg_locals, position))) {
                     receipts_buffer[position].unitless = true;
                     continue;
@@ -6869,6 +6876,11 @@ const Certifier = struct {
                 },
                 .borrowed => {},
             }
+        }
+        // Positions past the tracked count are always owned.
+        for (0..@min(GuardedList.borrowLen(arg_locals), arg_values_buffer.len)) |index| {
+            if (callee_sig.paramMode(index) != .borrowed) continue;
+            arg_values_buffer[index] = try self.requireLive(state, GuardedList.at(arg_locals, index));
         }
 
         var target_value: ValueId = no_value;

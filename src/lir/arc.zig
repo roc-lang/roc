@@ -6439,6 +6439,34 @@ const Inserter = struct {
         return shared[position];
     }
 
+    /// True when an owned call argument's place is still read by the call
+    /// after the callee takes this argument's unit, so the caller's unit
+    /// cannot move into it: a borrowed parameter of the same call lends from
+    /// the same place, or the argument is a complete projection whose place
+    /// another operand also names. A borrowed parameter sharing the place
+    /// stays borrowed for the whole call, so moving the only unit would let
+    /// the callee free or mutate in place what that parameter reads.
+    fn ownedOperandPlaceStaysRead(
+        self: *Inserter,
+        span: LIR.LocalSpan,
+        position: usize,
+        callee_sig: arc_sig.RcSig,
+    ) ResourceError!bool {
+        if (!try self.groupSharesOtherOperand(span, position)) return false;
+        const locals = self.store.getLocalSpan(span);
+        const local = GuardedList.at(locals, position);
+        if (self.ownership.isProjection(local)) return true;
+        const place = self.ownershipPlaceLeader(local);
+        for (0..GuardedList.borrowLen(locals)) |other| {
+            if (other == position) continue;
+            if (callee_sig.paramMode(other) != .borrowed) continue;
+            const borrower = GuardedList.at(locals, other);
+            if (!self.localContainsRefcounted(borrower)) continue;
+            if (self.ownershipPlaceLeader(borrower) == place) return true;
+        }
+        return false;
+    }
+
     fn procParamCanUseUniqueSeed(
         self: *const Inserter,
         proc_id: LIR.LirProcSpecId,
@@ -7369,11 +7397,9 @@ const Inserter = struct {
                 next,
                 outcome_sig,
             );
-            const projected_alias_conflict = self.ownership.isProjection(local) and
-                try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !projected_alias_conflict;
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
             if (used_after_call and restitution != null) outcome_required = true;
             if (restitution == null or !can_transfer) outcome_admissible = false;
         }
@@ -7499,9 +7525,9 @@ const Inserter = struct {
                 )
             else
                 null;
-            const projected_alias_conflict = self.ownership.isProjection(local) and
-                try self.groupSharesOtherOperand(span, position);
-            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict;
+            const can_transfer = owned.contains(owner) and
+                (!used_after_call or restitution != null) and
+                !try self.ownedOperandPlaceStaysRead(span, position, callee_sig);
             if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
 
             if (can_transfer) {
