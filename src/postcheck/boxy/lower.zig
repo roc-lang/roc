@@ -5520,7 +5520,7 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
         for (needs.recipes) |recipe| switch (recipe) {
             .callable => |callable| try visit.worker(callable.entry),
             .table => |table| try visit.worker(table.worker),
-            .input, .inherited, .scope_table, .desc, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .input, .inherited, .scope_table, .desc, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
     }
 
