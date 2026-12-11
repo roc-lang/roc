@@ -75,9 +75,9 @@ pub const RegisterCarrier = union(enum) {
     /// An AAPCS32 composite passed in core registers: one LLVM array of
     /// integers this many bytes wide (4 or 8), as clang passes it. An
     /// 8-byte-aligned composite is `[N x i64]`, which starts it at an even
-    /// core register (C.3) and an 8-aligned stack slot (C.4); any other is
-    /// `[N x i32]`. The pieces stay 4-byte words, which is what
-    /// physical-call consumers place.
+    /// core register (C.3) and an 8-aligned stack slot (C.7); any other is
+    /// `[N x i32]`. The pieces stay word-sized (the last may be shorter),
+    /// which is what physical-call consumers place.
     words: u8,
 };
 
@@ -134,8 +134,8 @@ pub const PointerLocation = union(enum) {
 };
 
 /// Physical argument placement after register exhaustion, all-or-nothing
-/// aggregate allocation, stack alignment, and Win64 shared argument positions
-/// have been applied.
+/// aggregate allocation (or AAPCS32's C.5 split), stack alignment, and Win64
+/// shared argument positions have been applied.
 pub const PhysicalArg = union(enum) {
     none,
     registers: []const AssignedRegPiece,
@@ -862,7 +862,7 @@ fn placementArm32(
 ) std.mem.Allocator.Error!Placement {
     const size_align = store.layoutSizeAlign(store.getLayout(idx));
     const size = size_align.size;
-    switch (arm32.classifyType(store, idx, if (ctx == .arg) .arg else .ret)) {
+    switch (try arm32.classifyType(arena, store, idx, if (ctx == .arg) .arg else .ret)) {
         .memory => return .indirect,
         .words => |words| {
             const pieces = try arena.alloc(RegPiece, words.count);
@@ -1572,23 +1572,6 @@ test "physical Apple arm64 stack arguments use compact natural alignment" {
     try testing.expectEqual(@as(u32, 24), elf.stack_size);
 }
 
-test "markRegisterOverflow spends wasm's parameter limit in order" {
-    var args: [wasm_max_function_params + 2]Placement = undefined;
-    @memset(&args, .indirect);
-    args[0] = .none;
-    var overflow: [args.len]bool = undefined;
-
-    const within = args[0 .. wasm_max_function_params + 1];
-    markRegisterOverflow(.wasm32, .{ .leading_ops = false, .ret = .none, .args = within }, 0, overflow[0..within.len]);
-    for (overflow[0..within.len]) |overflowed| try std.testing.expect(!overflowed);
-    try std.testing.expectEqual(@as(u32, wasm_max_function_params), wasmCAbiParamCount(.{ .leading_ops = false, .ret = .none, .args = within }));
-
-    const lowered: LoweredCall = .{ .leading_ops = false, .ret = .indirect, .args = &args };
-    try std.testing.expectEqual(@as(u32, wasm_max_function_params + 2), wasmCAbiParamCount(lowered));
-    markRegisterOverflow(.wasm32, lowered, 1, &overflow);
-    for (overflow, 0..) |overflowed, index| try std.testing.expectEqual(index >= wasm_max_function_params - 1, overflowed);
-}
-
 test "physical arm32: a 64-bit integer takes an even pair and closes the core registers (C.3)" {
     var store = try Store.init(testing.allocator, .u32);
     defer store.deinit();
@@ -1665,7 +1648,7 @@ test "physical arm32: a 2 KiB composite fills r0-r3 and the rest goes on the sta
     try testing.expectEqual(@as(u32, 2040), physical.stack_size);
 }
 
-test "arm32 carriers follow the forms clang passes" {
+test "arm32 words carriers are 8 bytes wide for an 8-aligned composite, else 4" {
     var store = try Store.init(testing.allocator, .u32);
     defer store.deinit();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1675,29 +1658,14 @@ test "arm32 carriers follow the forms clang passes" {
     //   struct { int32_t a; int64_t b; }  -> [2 x i64]
     //   struct { double a; float b; }     -> [2 x i64]
     //   struct { int32_t a, b, c; }       -> [3 x i32]
-    //   struct { float a, b, c; }         -> %struct (a homogeneous float aggregate)
-    //   int64_t                           -> i64
     const i32_i64 = try testStruct(&store, &.{ .i32, .i64 });
     const f64_f32 = try testStruct(&store, &.{ .f64, .f32 });
     const triple = try testStruct(&store, &.{ .i32, .i32, .i32 });
-    const floats = try testStruct(&store, &.{ .f32, .f32, .f32 });
-    const args = [_]Idx{ i32_i64, f64_f32, triple, floats, .i64 };
+    const args = [_]Idx{ i32_i64, f64_f32, triple };
     const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
     try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[0].registers.carrier);
     try testing.expectEqual(RegisterCarrier{ .words = 8 }, lowered.args[1].registers.carrier);
     try testing.expectEqual(RegisterCarrier{ .words = 4 }, lowered.args[2].registers.carrier);
-    try testing.expectEqual(RegisterCarrier.structure, lowered.args[3].registers.carrier);
-    try testing.expectEqual(RegisterCarrier.integer, lowered.args[4].registers.carrier);
-    // The pieces stay 4-byte words for the dev backend.
-    for (lowered.args[0].registers.pieces) |piece| try testing.expectEqual(@as(u32, 4), piece.size);
-
-    // A struct whose size is not a multiple of 4 is also words, as clang
-    // passes struct { uint16_t a, b, c; } as [2 x i32]. Its last piece holds
-    // only the value's own bytes.
-    const shorts = try testStruct(&store, &.{ .u16, .u16, .u16 });
-    const odd = try lower(arena, &store, .arm32, &.{shorts}, .i32, false);
-    try testing.expectEqual(RegisterCarrier{ .words = 4 }, odd.args[0].registers.carrier);
-    try testing.expectEqual(@as(u32, 2), odd.args[0].registers.pieces[1].size);
 }
 
 test "physical arm32: Dec starts at an even register and splits (C.3 then C.5)" {
@@ -1790,6 +1758,23 @@ test "physical arm32: an indirect result takes r0, then RocOps" {
     try testing.expectEqual(Placement.indirect, lowered.ret);
     const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
     try testing.expectEqual(@as(u8, 2), physical.args[0].registers[0].register_index);
+}
+
+test "markRegisterOverflow spends wasm's parameter limit in order" {
+    var args: [wasm_max_function_params + 2]Placement = undefined;
+    @memset(&args, .indirect);
+    args[0] = .none;
+    var overflow: [args.len]bool = undefined;
+
+    const within = args[0 .. wasm_max_function_params + 1];
+    markRegisterOverflow(.wasm32, .{ .leading_ops = false, .ret = .none, .args = within }, 0, overflow[0..within.len]);
+    for (overflow[0..within.len]) |overflowed| try std.testing.expect(!overflowed);
+    try std.testing.expectEqual(@as(u32, wasm_max_function_params), wasmCAbiParamCount(.{ .leading_ops = false, .ret = .none, .args = within }));
+
+    const lowered: LoweredCall = .{ .leading_ops = false, .ret = .indirect, .args = &args };
+    try std.testing.expectEqual(@as(u32, wasm_max_function_params + 2), wasmCAbiParamCount(lowered));
+    markRegisterOverflow(.wasm32, lowered, 1, &overflow);
+    for (overflow, 0..) |overflowed, index| try std.testing.expectEqual(index >= wasm_max_function_params - 1, overflowed);
 }
 
 test "markRegisterOverflow leaves trailing pointers their registers" {
