@@ -2366,7 +2366,7 @@ pub const Interpreter = struct {
             switch (self.store.getCFStmt(stmt_id)) {
                 .assign_packed_erased_fn => |assign| if (self.store.stmtRow(assign.data).frame) try packs.append(self.allocator, stmt_id),
                 .dyn => |dyn| if (self.store.stmtRow(dyn.data) == .erased_slot) try packs.append(self.allocator, stmt_id),
-                else => {},
+                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => {},
             }
         }
         std.mem.sort(CFStmtId, packs.items, {}, struct {
@@ -2459,7 +2459,7 @@ pub const Interpreter = struct {
                 storage_size += switch (self.store.getCFStmtImmediate(pack).*) {
                     .assign_packed_erased_fn => |assign| self.frameCallableBytes(self.store.stmtRow(assign.data)),
                     .dyn => |dyn| frameSlotBytes(self.store.stmtRow(dyn.data).erased_slot.capacity),
-                    else => unreachable, // `collectFramePackings` collects only frame packings and step slots
+                    .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => unreachable, // `collectFramePackings` collects only frame packings and step slots
                 };
             }
         }
