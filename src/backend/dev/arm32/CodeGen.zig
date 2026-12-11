@@ -14,7 +14,7 @@
 //! Every memory access honours its form's offset range (`fitsImmediate`); out
 //! of range, the address is formed in LR first (`Call.ADDRESS_SCRATCH_REG`),
 //! so r12 can be the base or the data register of any access. LR also holds a
-//! constant or a shift count that does not fit an instruction.
+//! constant that does not fit an instruction.
 
 const std = @import("std");
 const invariant = @import("base").invariant;
@@ -37,7 +37,6 @@ const Condition = EmitMod.Condition;
 const ModImm = EmitMod.ModImm;
 const ShiftKind = EmitMod.ShiftKind;
 const MemForm = EmitMod.MemForm;
-const fitsImmediate = EmitMod.fitsImmediate;
 
 /// Parameterized arm32 code generator. Every arm32 ABI is AAPCS32 with the
 /// VFP variant.
@@ -71,7 +70,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         /// Vector-only temporaries: d16, d18, ..., d30 (q8-q15). They have no
         /// S view, so an f32 never lives there.
-        pub const VECTOR_ONLY_FLOAT_MASK: u32 = 0x5555_0000;
+        pub const VECTOR_ONLY_FLOAT_MASK: u32 = floatBit(.d16) | floatBit(.d18) | floatBit(.d20) | floatBit(.d22) |
+            floatBit(.d24) | floatBit(.d26) | floatBit(.d28) | floatBit(.d30);
 
         /// Every float temporary.
         pub const INITIAL_FREE_FLOAT: u32 = SCALAR_FLOAT_MASK | VECTOR_ONLY_FLOAT_MASK;
@@ -196,7 +196,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emitPrologueWithAllocAndStackProbe(stack_size, false);
         }
 
-        /// Emit the function prologue, probing each page of the frame when LIR requires it
+        /// Emit the function prologue, probing each page of a frame of a page or more
         pub fn emitPrologueWithAllocAndStackProbe(self: *Self, stack_size: u32, stack_probe_required: bool) Allocator.Error!void {
             var builder = DeferredFrameBuilder.init();
             builder.setCalleeSavedMask(self.callee_saved_used);
@@ -273,31 +273,20 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Emit dst = src + imm, for any `imm`. `dst` may be `src`, and either
-        /// may be SP.
+        /// may be SP; `src` must not be LR when `imm` is not a modified
+        /// immediate.
         pub fn emitAddImm(self: *Self, dst: GeneralReg, src: GeneralReg, imm: i32) Allocator.Error!void {
-            if (ModImm.encode(@abs(imm))) |mod| {
-                if (imm >= 0) {
-                    try self.emit.addRegRegModImm(dst, src, mod);
-                } else {
-                    try self.emit.subRegRegModImm(dst, src, mod);
-                }
-                return;
-            }
-            std.debug.assert(src != address_scratch);
-            try self.emit.movRegImm32(address_scratch, @bitCast(imm));
-            try self.emit.addRegRegReg(dst, src, address_scratch);
+            try EmitMod.emitAddImm(&self.emit, dst, src, imm);
         }
 
-        /// Emit dst = src shifted by `amount` modulo 32. A32 shifts by the
-        /// bottom byte of a register, so the count is masked first.
+        /// Emit dst = src shifted by `amount`. Callers pass a count already
+        /// below 32: the shared driver narrows it to the operand's width.
         pub fn emitShiftReg(self: *Self, comptime kind: ShiftKind, dst: GeneralReg, src: GeneralReg, amount: GeneralReg) Allocator.Error!void {
-            std.debug.assert(src != address_scratch);
-            try self.emit.andRegRegModImm(address_scratch, amount, ModImm.of(31));
             switch (kind) {
-                .lsl => try self.emit.lslRegRegReg(dst, src, address_scratch),
-                .lsr => try self.emit.lsrRegRegReg(dst, src, address_scratch),
-                .asr => try self.emit.asrRegRegReg(dst, src, address_scratch),
-                .ror => try self.emit.rorRegRegReg(dst, src, address_scratch),
+                .lsl => try self.emit.lslRegRegReg(dst, src, amount),
+                .lsr => try self.emit.lsrRegRegReg(dst, src, amount),
+                .asr => try self.emit.asrRegRegReg(dst, src, amount),
+                .ror => @compileError("the driver shifts left, right or arithmetic right only"),
             }
         }
 
@@ -310,7 +299,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Compare `reg` with a constant that fits a word, as a signed or an
-        /// unsigned 32-bit value.
+        /// unsigned 32-bit value. `reg` must not be LR when the constant
+        /// fits neither CMP nor CMN.
         pub fn emitCmpImm(self: *Self, reg: GeneralReg, value: i64) Allocator.Error!void {
             const bits = wordBits(value);
             if (ModImm.encode(bits)) |imm| {
@@ -422,13 +412,9 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             return @intCast(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc)));
         }
 
-        /// Whether a B or BL at `loc` reaches `target_loc`: both hold a
-        /// signed 24-bit word displacement from their own address + 8.
+        /// Whether a B or BL at `loc` reaches `target_loc`.
         pub fn branchReaches(loc: usize, target_loc: usize) bool {
-            const offset = @as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc));
-            // The same word displacement `Emit.encodeBranch` encodes.
-            const disp = (offset - 8) >> 2;
-            return disp >= -(1 << 23) and disp < (1 << 23);
+            return Emit.branchReaches(@as(i64, @intCast(target_loc)) - @as(i64, @intCast(loc)));
         }
 
         fn readInst(self: *Self, at: usize) u32 {
@@ -483,8 +469,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         /// Patch a call emitted by `emitCallPlaceholder`.
         pub fn patchCall(self: *Self, patch_loc: usize, target_loc: usize) Allocator.Error!void {
-            std.debug.assert(self.isBlAt(patch_loc));
-            self.writeInst(patch_loc, Emit.encodeBranch(.al, true, branchOffset(patch_loc, target_loc)));
+            self.patchBl(patch_loc, target_loc);
         }
 
         /// Call a procedure whose code offset is already known: always a
@@ -498,6 +483,11 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Re-encode a call emitted by `emitDirectCall` after its site or its
         /// target moved because a prologue was prepended in front of a body.
         pub fn patchDirectCall(self: *Self, loc: usize, target_loc: usize) void {
+            self.patchBl(loc, target_loc);
+        }
+
+        /// Point the BL at `loc` to `target_loc`.
+        fn patchBl(self: *Self, loc: usize, target_loc: usize) void {
             std.debug.assert(self.isBlAt(loc));
             self.writeInst(loc, Emit.encodeBranch(.al, true, branchOffset(loc, target_loc)));
         }
@@ -554,11 +544,8 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// The base and offset an access of `form` at `base + offset` uses:
         /// the same pair when the offset is in range, otherwise LR holding the
         /// address and offset 0.
-        fn reachable(self: *Self, form: MemForm, base: GeneralReg, offset: i32) Allocator.Error!struct { base: GeneralReg, offset: i32 } {
-            if (fitsImmediate(form, offset)) return .{ .base = base, .offset = offset };
-            std.debug.assert(base != address_scratch);
-            try self.emitAddImm(address_scratch, base, offset);
-            return .{ .base = address_scratch, .offset = 0 };
+        fn reachable(self: *Self, form: MemForm, base: GeneralReg, offset: i32) Allocator.Error!EmitMod.Address {
+            return EmitMod.reachable(&self.emit, form, base, offset, 0);
         }
 
         /// Load a word from `base + offset`.
@@ -601,30 +588,6 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         // NEON's whole-register load and store take no offset, so their
         // address is formed first unless it is the base itself.
 
-        /// Load float64 from stack slot
-        pub fn emitLoadStackF64(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
-            const at = try self.reachable(.vfp, fp, offset);
-            try self.emit.vldrF64(dst, at.base, at.offset);
-        }
-
-        /// Store float64 to stack slot
-        pub fn emitStoreStackF64(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
-            const at = try self.reachable(.vfp, fp, offset);
-            try self.emit.vstrF64(src, at.base, at.offset);
-        }
-
-        /// Load float32 from stack slot.
-        pub fn emitLoadStackF32(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
-            const at = try self.reachable(.vfp, fp, offset);
-            try self.emit.vldrF32(dst.sLow(), at.base, at.offset);
-        }
-
-        /// Store float32 to stack slot.
-        pub fn emitStoreStackF32(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
-            const at = try self.reachable(.vfp, fp, offset);
-            try self.emit.vstrF32(src.sLow(), at.base, at.offset);
-        }
-
         /// dst = the f32 with these bits
         pub fn emitLoadImmF32(self: *Self, dst: FloatReg, bits: u32) Allocator.Error!void {
             try self.emit.movRegImm32(address_scratch, bits);
@@ -653,16 +616,6 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
             try self.emit.vst1Q(src.containingQ(), at.base);
         }
 
-        /// Load a 128-bit vector from stack slot
-        pub fn emitLoadStackV128(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
-            try self.emitLoadV128(dst, fp, offset);
-        }
-
-        /// Store a 128-bit vector to stack slot
-        pub fn emitStoreStackV128(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
-            try self.emitStoreV128(fp, offset, src);
-        }
-
         // C-ABI float registers. AAPCS32 VFP numbers float arguments by S
         // register (an f64 starts at an even one, a vector at a multiple of
         // four), and returns a float aggregate's pieces in s0-s3, d0-d3 or
@@ -674,11 +627,18 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         pub fn emitStoreStackVfpArg(self: *Self, offset: i32, s_index: u16, size: u8) Allocator.Error!void {
             switch (size) {
                 4 => {
+                    std.debug.assert(s_index < 16);
                     const at = try self.reachable(.vfp, fp, offset);
                     try self.emit.vstrF32(@fromBackingInt(@as(u5, @intCast(s_index))), at.base, at.offset);
                 },
-                8 => try self.emitStoreStackF64(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2)))),
-                16 => try self.emitStoreStackV128(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2)))),
+                8 => {
+                    std.debug.assert(s_index + 2 <= 16 and s_index % 2 == 0);
+                    try self.emitStoreStackF64(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2))));
+                },
+                16 => {
+                    std.debug.assert(s_index + 4 <= 16 and s_index % 4 == 0);
+                    try self.emitStoreStackV128(offset, @fromBackingInt(@as(u5, @intCast(s_index / 2))));
+                },
                 else => invariant("arm32 invariant violated: float argument of size {d}, expected 4, 8 or 16", .{size}),
             }
         }
@@ -686,7 +646,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Store piece `index` of a float result, which is in s(index),
         /// d(index) or q(index) by its size, to a stack slot.
         pub fn emitStoreStackFloatResult(self: *Self, offset: i32, index: usize, size: u8) Allocator.Error!void {
-            if (index >= 4) invariant("arm32 invariant violated: float result piece {d}, expected at most 4 pieces", .{index});
+            if (index >= 4) invariant("arm32 invariant violated: float result piece index {d}, expected 0-3", .{index});
             switch (size) {
                 4 => {
                     const at = try self.reachable(.vfp, fp, offset);
@@ -701,7 +661,7 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         /// Load piece `index` of a float result from a stack slot into
         /// s(index), d(index) or q(index) by its size.
         pub fn emitLoadStackFloatResult(self: *Self, offset: i32, index: usize, size: u8) Allocator.Error!void {
-            if (index >= 4) invariant("arm32 invariant violated: float result piece {d}, expected at most 4 pieces", .{index});
+            if (index >= 4) invariant("arm32 invariant violated: float result piece index {d}, expected 0-3", .{index});
             switch (size) {
                 4 => {
                     const at = try self.reachable(.vfp, fp, offset);
@@ -749,6 +709,40 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         pub fn emitStoreStackHalfword(self: *Self, offset: i32, src: GeneralReg) Allocator.Error!void {
             try self.emitStoreMemHalfword(fp, offset, src);
         }
+
+        /// Load float64 from stack slot
+        pub fn emitLoadStackF64(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
+            const at = try self.reachable(.vfp, fp, offset);
+            try self.emit.vldrF64(dst, at.base, at.offset);
+        }
+
+        /// Store float64 to stack slot
+        pub fn emitStoreStackF64(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
+            const at = try self.reachable(.vfp, fp, offset);
+            try self.emit.vstrF64(src, at.base, at.offset);
+        }
+
+        /// Load float32 from stack slot
+        pub fn emitLoadStackF32(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
+            const at = try self.reachable(.vfp, fp, offset);
+            try self.emit.vldrF32(dst.sLow(), at.base, at.offset);
+        }
+
+        /// Store float32 to stack slot
+        pub fn emitStoreStackF32(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
+            const at = try self.reachable(.vfp, fp, offset);
+            try self.emit.vstrF32(src.sLow(), at.base, at.offset);
+        }
+
+        /// Load a 128-bit vector from stack slot
+        pub fn emitLoadStackV128(self: *Self, dst: FloatReg, offset: i32) Allocator.Error!void {
+            try self.emitLoadV128(dst, fp, offset);
+        }
+
+        /// Store a 128-bit vector to stack slot
+        pub fn emitStoreStackV128(self: *Self, offset: i32, src: FloatReg) Allocator.Error!void {
+            try self.emitStoreV128(fp, offset, src);
+        }
     };
 }
 
@@ -784,10 +778,20 @@ test "scalar floats get registers with S views, vectors prefer q8-q15" {
     for ([_]FloatReg{ .d0, .d2, .d4, .d6 }) |want| {
         try std.testing.expectEqual(@as(?FloatReg, want), cg.allocFloat());
     }
-    // With d16-d30 still free, an f32 still finds no register.
+    // With d18-d30 still free, an f32 still finds no register.
     try std.testing.expectEqual(@as(?FloatReg, null), cg.allocFloat());
     cg.freeFloat(.d4);
     try std.testing.expectEqual(@as(?FloatReg, .d4), cg.allocFloat());
+}
+
+test "a vector takes q0-q3 once q8-q15 are all live" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    for ([_]FloatReg{ .d16, .d18, .d20, .d22, .d24, .d26, .d28, .d30 }) |want| {
+        try std.testing.expectEqual(@as(?FloatReg, want), cg.allocVector());
+    }
+    try std.testing.expectEqual(@as(?FloatReg, .d0), cg.allocVector());
+    try std.testing.expectEqual(@as(?FloatReg, .d2), cg.allocFloat());
 }
 
 test "stack slots are 8-aligned, or 16-aligned above 8 bytes, below fp" {
@@ -799,18 +803,18 @@ test "stack slots are 8-aligned, or 16-aligned above 8 bytes, below fp" {
     try std.testing.expectEqual(@as(u32, 40), cg.getStackSize());
 }
 
-test "emitLoadImm picks the shortest move for a word, signed or unsigned" {
+test "emitLoadImm loads a signed or unsigned word's bit pattern" {
     var cg = TestCodeGen.init(std.testing.allocator);
     defer cg.deinit();
     try cg.emitLoadImm(.r0, 0xFF00);
     try cg.emitLoadImm(.r1, -1);
-    try cg.emitLoadImm(.r2, 0x1234_5678);
+    try cg.emitLoadImm(.r2, std.math.minInt(i32));
     try cg.emitLoadImm(.r3, std.math.maxInt(u32));
     try expectCode(&cg, struct {
         fn build(e: *TestEmit) Allocator.Error!void {
             try e.movRegImm32(.r0, 0xFF00);
             try e.movRegImm32(.r1, 0xFFFF_FFFF);
-            try e.movRegImm32(.r2, 0x1234_5678);
+            try e.movRegImm32(.r2, 0x8000_0000);
             try e.movRegImm32(.r3, 0xFFFF_FFFF);
         }
     }.build);
@@ -834,6 +838,24 @@ test "word and byte stack accesses reach ±4095 directly, then through lr" {
             try e.movRegImm32(.lr, @bitCast(@as(i32, -4100)));
             try e.addRegRegReg(.lr, .fp, .lr);
             try e.ldrbRegMem(.r3, .lr, 0);
+        }
+    }.build);
+}
+
+test "a positive offset out of reach adds to the base in lr" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    try cg.emitLoadMem(.r0, .r1, 4096);
+    try cg.emitLoadMem(.r2, .r3, 4100);
+    try expectCode(&cg, struct {
+        fn build(e: *TestEmit) Allocator.Error!void {
+            // 4096 is a modified immediate: one add forms the address.
+            try e.addRegRegModImm(.lr, .r1, ModImm.of(4096));
+            try e.ldrRegMem(.r0, .lr, 0);
+            // 4100 is not: the offset goes to lr first.
+            try e.movRegImm32(.lr, 4100);
+            try e.addRegRegReg(.lr, .r3, .lr);
+            try e.ldrRegMem(.r2, .lr, 0);
         }
     }.build);
 }
@@ -961,23 +983,17 @@ test "emitCmpImm uses cmp, then cmn, then a constant in lr" {
     }.build);
 }
 
-test "a shift by a register masks its count to 0-31 first" {
+test "a shift by a register is one instruction" {
     var cg = TestCodeGen.init(std.testing.allocator);
     defer cg.deinit();
     try cg.emitShiftReg(.lsl, .r0, .r1, .r2);
     try cg.emitShiftReg(.lsr, .r2, .r1, .r2);
     try cg.emitShiftReg(.asr, .r1, .r1, .r1);
-    try cg.emitShiftReg(.ror, .r0, .r1, .r2);
     try expectCode(&cg, struct {
         fn build(want: *TestEmit) Allocator.Error!void {
-            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
-            try want.lslRegRegReg(.r0, .r1, .lr);
-            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
-            try want.lsrRegRegReg(.r2, .r1, .lr);
-            try want.andRegRegModImm(.lr, .r1, ModImm.of(31));
-            try want.asrRegRegReg(.r1, .r1, .lr);
-            try want.andRegRegModImm(.lr, .r2, ModImm.of(31));
-            try want.rorRegRegReg(.r0, .r1, .lr);
+            try want.lslRegRegReg(.r0, .r1, .r2);
+            try want.lsrRegRegReg(.r2, .r1, .r2);
+            try want.asrRegRegReg(.r1, .r1, .r1);
         }
     }.build);
 }
@@ -1157,18 +1173,21 @@ test "C-ABI float result pieces are s0-s3, d0-d3 or q0-q3 by size" {
 test "calls to placed and unplaced procedures are BLs that patch in place" {
     var cg = TestCodeGen.init(std.testing.allocator);
     defer cg.deinit();
-    try cg.emitAdd(.w32, .r0, .r0, .r1); // the callee, at 0
+    try cg.emitAdd(.w32, .r0, .r0, .r1); // a callee placed before, at 0
     const pending = try cg.emitCallPlaceholder();
     try std.testing.expectEqual(TestCodeGen.CallKind.call, try cg.emitDirectCall(0));
-    try cg.patchCall(pending, 0);
+    const later = cg.currentOffset();
+    try cg.emitSub(.w32, .r0, .r0, .r1); // a callee placed after, at 12
+    try cg.patchCall(pending, later);
     try expectCode(&cg, struct {
         fn build(e: *TestEmit) Allocator.Error!void {
             try e.addRegRegReg(.r0, .r0, .r1);
-            try e.bl(-4);
+            try e.bl(8);
             try e.bl(-8);
+            try e.subRegRegReg(.r0, .r0, .r1);
         }
     }.build);
-    // A prologue prepended in front of the callee moves it to 16.
+    // The direct call is re-encoded for a callee now at 16.
     cg.patchDirectCall(8, 16);
     try std.testing.expectEqual(TestEmit.encodeBranch(.al, true, 8), std.mem.readInt(u32, cg.getCode()[8..12], .little));
 }

@@ -30070,12 +30070,9 @@ test "arm32 load, store, compare, shift and address helpers emit A32 code" {
             try want.lslRegRegImm(.r0, .r1, 31);
             try want.lsrRegRegImm(.r0, .r1, 31);
             try want.asrRegRegImm(.r0, .r1, 1);
-            try want.andRegRegModImm(.lr, .r2, arm32.ModImm.of(31));
-            try want.lslRegRegReg(.r0, .r1, .lr);
-            try want.andRegRegModImm(.lr, .r2, arm32.ModImm.of(31));
-            try want.lsrRegRegReg(.r0, .r1, .lr);
-            try want.andRegRegModImm(.lr, .r2, arm32.ModImm.of(31));
-            try want.asrRegRegReg(.r0, .r1, .lr);
+            try want.lslRegRegReg(.r0, .r1, .r2);
+            try want.lsrRegRegReg(.r0, .r1, .r2);
+            try want.asrRegRegReg(.r0, .r1, .r2);
             try want.addRegRegModImm(.r0, .r1, arm32.ModImm.of(4));
             try want.subRegRegModImm(.r0, .r1, arm32.ModImm.of(1));
             try want.movRegReg(.r0, .r1);

@@ -312,8 +312,8 @@ pub fn CallBuilder(comptime EmitType: type) type {
         /// Place a 64-bit argument's low and high words at a 4-byte word, by
         /// AAPCS32's rules: the next even core-register pair, skipping an odd
         /// register (C.3); or, with no pair left, an 8-aligned stack slot,
-        /// after which no argument goes in a core register (C.4 never splits
-        /// a 64-bit integer).
+        /// after which no argument goes in a core register (C.6; C.5 never
+        /// splits it, since C.3 leaves no single register).
         fn addPairArg(self: *Self, low: ArgSource, high: ArgSource) Allocator.Error!void {
             comptime std.debug.assert(widths.word_bits == 32);
             const first = std.mem.alignForward(usize, self.int_arg_index, 2);
@@ -398,7 +398,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
             var copied: usize = 0;
             while (copied < size) {
                 const remaining = size - copied;
-                const piece_size: u8 = if (word_bytes == 8 and remaining >= 8) 8 else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
+                const piece_size: u8 = if (remaining >= word_bytes) word_bytes else if (remaining >= 4) 4 else if (remaining >= 2) 2 else 1;
                 try self.addStackArg(
                     stack_byte_offset + @as(u32, @intCast(copied)),
                     piece_size,
@@ -655,15 +655,15 @@ pub fn CallBuilder(comptime EmitType: type) type {
         fn emitVfpLoadArm32(self: *Self, s_index: u5, base_reg: GeneralReg, offset: i32, size: u8) Allocator.Error!void {
             switch (size) {
                 4 => {
-                    const at = try self.reachableArm32(.vfp, base_reg, offset, 0);
+                    const at = try arm32.reachable(self.emit, .vfp, base_reg, offset, 0);
                     try self.emit.vldrF32(@fromBackingInt(s_index), at.base, at.offset);
                 },
                 8 => {
-                    const at = try self.reachableArm32(.vfp, base_reg, offset, 0);
+                    const at = try arm32.reachable(self.emit, .vfp, base_reg, offset, 0);
                     try self.emit.vldrF64(@fromBackingInt(s_index / 2), at.base, at.offset);
                 },
                 16 => {
-                    const at = try self.reachableArm32(.vfp, base_reg, offset, 8);
+                    const at = try arm32.reachable(self.emit, .vfp, base_reg, offset, 8);
                     const low: arm32.DReg = @fromBackingInt(s_index / 2);
                     try self.emit.vldrF64(low, at.base, at.offset);
                     try self.emit.vldrF64(@fromBackingInt(@backingInt(low) + 1), at.base, at.offset + 8);
@@ -715,7 +715,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                 },
                 .from_lea => |lea| {
                     switch (isa) {
-                        .arm32 => try self.emitAddrArm32(dst, lea.base, lea.offset),
+                        .arm32 => try arm32.emitAddImm(self.emit, dst, lea.base, lea.offset),
                         .aarch64 => {
                             if (lea.offset >= 0 and lea.offset <= 4095) {
                                 try self.emit.addRegRegImm12(.w64, dst, lea.base, @intCast(lea.offset));
@@ -760,40 +760,9 @@ pub fn CallBuilder(comptime EmitType: type) type {
             return @truncate(@as(u64, @bitCast(value)));
         }
 
-        /// dst = base + offset on arm32, for any offset. An offset that is
-        /// not a modified immediate is formed in LR first, as arm32's
-        /// CodeGen does, so `base` must not be LR.
-        fn emitAddrArm32(self: *Self, dst: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
-            if (arm32.ModImm.encode(@abs(offset))) |imm| {
-                if (offset >= 0) {
-                    try self.emit.addRegRegModImm(dst, base, imm);
-                } else {
-                    try self.emit.subRegRegModImm(dst, base, imm);
-                }
-                return;
-            }
-            const address_scratch = arm32.Call.ADDRESS_SCRATCH_REG;
-            std.debug.assert(base != address_scratch);
-            try self.emit.movRegImm32(address_scratch, @bitCast(offset));
-            try self.emit.addRegRegReg(dst, base, address_scratch);
-        }
-
-        /// The base and offset an arm32 access of `form` at `base + offset`
-        /// uses, where a two-part access also reaches `offset + extra`: the
-        /// same pair when both offsets are in range, otherwise LR holding the
-        /// address and offset 0, as in arm32's CodeGen.
-        fn reachableArm32(self: *Self, form: arm32.MemForm, base: GeneralReg, offset: i32, extra: i32) Allocator.Error!struct { base: GeneralReg, offset: i32 } {
-            if (arm32.fitsImmediate(form, offset) and arm32.fitsImmediate(form, offset + extra)) {
-                return .{ .base = base, .offset = offset };
-            }
-            const address_scratch = arm32.Call.ADDRESS_SCRATCH_REG;
-            try self.emitAddrArm32(address_scratch, base, offset);
-            return .{ .base = address_scratch, .offset = 0 };
-        }
-
         /// Store a word to `base + offset` on arm32.
         fn emitStoreWordArm32(self: *Self, src: GeneralReg, base: GeneralReg, offset: i32) Allocator.Error!void {
-            const at = try self.reachableArm32(.word, base, offset, 0);
+            const at = try arm32.reachable(self.emit, .word, base, offset, 0);
             try self.emit.strRegMem(src, at.base, at.offset);
         }
 
@@ -816,7 +785,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                         .zero_halfword => .halfword,
                         .sign_halfword => .signed_halfword,
                     };
-                    const at = try self.reachableArm32(form, base, offset, 0);
+                    const at = try arm32.reachable(self.emit, form, base, offset, 0);
                     switch (promote) {
                         .none => try self.emit.ldrRegMem(dst, at.base, at.offset),
                         .zero_byte => try self.emit.ldrbRegMem(dst, at.base, at.offset),
@@ -977,7 +946,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                     break :value scratch;
                 },
                 .from_lea => |lea| value: {
-                    try self.emitAddrArm32(scratch, lea.base, lea.offset);
+                    try arm32.emitAddImm(self.emit, scratch, lea.base, lea.offset);
                     break :value scratch;
                 },
                 .from_mem => |mem| value: {
@@ -987,7 +956,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
                         1 => .zero_byte,
                         2 => .zero_halfword,
                         4 => .none,
-                        else => unreachable, // arm32 stack pieces are at most a word: addStackMemPieces and addImplicitStackArg stop at word_bytes
+                        else => unreachable, // arm32 stack pieces are at most a word: every addStackArg caller passes at most word_bytes on arm32
                     };
                     try self.emitLoadPromoted(scratch, mem.base, mem.offset, load);
                     break :value scratch;
@@ -996,15 +965,15 @@ pub fn CallBuilder(comptime EmitType: type) type {
             const offset: i32 = @intCast(arg.byte_offset);
             switch (arg.size) {
                 1 => {
-                    const at = try self.reachableArm32(.byte, CC_EMIT.STACK_PTR, offset, 0);
+                    const at = try arm32.reachable(self.emit, .byte, CC_EMIT.STACK_PTR, offset, 0);
                     try self.emit.strbRegMem(value, at.base, at.offset);
                 },
                 2 => {
-                    const at = try self.reachableArm32(.halfword, CC_EMIT.STACK_PTR, offset, 0);
+                    const at = try arm32.reachable(self.emit, .halfword, CC_EMIT.STACK_PTR, offset, 0);
                     try self.emit.strhRegMem(value, at.base, at.offset);
                 },
                 4 => try self.emitStoreWordArm32(value, CC_EMIT.STACK_PTR, offset),
-                else => unreachable, // arm32 stack pieces are at most a word: addStackMemPieces and addImplicitStackArg stop at word_bytes
+                else => unreachable, // arm32 stack pieces are at most a word: every addStackArg caller passes at most word_bytes on arm32
             }
         }
 
@@ -1107,7 +1076,7 @@ pub fn CallBuilder(comptime EmitType: type) type {
 
                         const save_offset = self.allocCallerTempSlot();
                         switch (isa) {
-                            .arm32 => try self.emitAddrArm32(CC_EMIT.SCRATCH_REG, lea.base, lea.offset),
+                            .arm32 => try arm32.emitAddImm(self.emit, CC_EMIT.SCRATCH_REG, lea.base, lea.offset),
                             .aarch64 => {
                                 if (lea.offset >= 0 and lea.offset <= 4095) {
                                     try self.emit.addRegRegImm12(.w64, CC_EMIT.SCRATCH_REG, lea.base, @intCast(lea.offset));
@@ -2934,7 +2903,7 @@ test "arm32 CallBuilder: a 64-bit argument with no pair left goes to an 8-aligne
     defer builder.deinit();
     try builder.addImmArg(1);
     try builder.addImmArg(2);
-    try builder.addImmArg(3); // r0-r2; r3 is free, but a pair needs two
+    try builder.addImmArg(3); // r2
     try builder.addImmArg(4); // r3
     try builder.addImmArg(5); // [sp, #0]
     try builder.addImmArgWide64(-1); // [sp, #8] and [sp, #12], 8-aligned
@@ -2954,7 +2923,7 @@ test "arm32 CallBuilder: a 64-bit argument with no pair left goes to an 8-aligne
     defer closed.deinit();
     try closed.addImmArg(1);
     try closed.addImmArg(2);
-    try closed.addImmArg(3);
+    try closed.addImmArg(3); // r0-r2; r3 is free, but a pair needs two
     try closed.addImmArgWide64(7); // [sp, #0] and [sp, #4]
     try closed.addImmArg(4); // [sp, #8]: r3 stays unused
     try std.testing.expectEqual(@as(u8, 3), closed.reg_arg_count);
@@ -3052,6 +3021,82 @@ test "arm32 CallBuilder: a promoted narrow argument is loaded with its extension
     try expected.ldrsbRegMem(.r0, .r11, -1);
     try expected.subRegRegModImm(.lr, .r11, arm32.ModImm.of(300));
     try expected.ldrhRegMem(.r1, .lr, 0);
+    try expected.blxReg(.r4);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+}
+
+test "arm32 CallBuilder: a fifth pointer argument is formed in r12 and stored to the stack" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    for (1..5) |value| try builder.addImmArg(@intCast(value)); // r0-r3
+    try builder.addLeaArg(.r11, -24); // [sp, #0]
+    try builder.callReg(.r4);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.subRegRegModImm(.sp, .sp, arm32.ModImm.of(16));
+    try expected.subRegRegModImm(.r12, .r11, arm32.ModImm.of(24));
+    try expected.strRegMem(.r12, .sp, 0);
+    for ([_]arm32.GeneralReg{ .r0, .r1, .r2, .r3 }, 1..) |reg, value| try expected.movRegImm32(reg, @intCast(value));
+    try expected.blxReg(.r4);
+    try expected.addRegRegModImm(.sp, .sp, arm32.ModImm.of(16));
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+}
+
+test "arm32 CallBuilder: a promoted stack argument is loaded with its extension and stored as a word" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addStackMemArgAt(0, .r11, -1, 1, .sign_byte);
+    try builder.callReg(.r4);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.subRegRegModImm(.sp, .sp, arm32.ModImm.of(16));
+    try expected.ldrsbRegMem(.r12, .r11, -1);
+    try expected.strRegMem(.r12, .sp, 0);
+    try expected.blxReg(.r4);
+    try expected.addRegRegModImm(.sp, .sp, arm32.ModImm.of(16));
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+}
+
+test "arm32 CallBuilder: an address formed from a destination register moves to the frame first" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = -8;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addRegArg(.r4); // r0
+    try builder.addLeaArg(.r0, 8); // r1, formed from r0, which the first move overwrites
+    try builder.callReg(.r5);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.addRegRegModImm(.r12, .r0, arm32.ModImm.of(8));
+    try expected.strRegMem(.r12, .r11, -12);
+    try expected.movRegReg(.r0, .r4);
+    try expected.ldrRegMem(.r1, .r11, -12);
+    try expected.blxReg(.r5);
+    try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
+    try std.testing.expectEqual(@as(i32, -12), stack_offset);
+}
+
+test "arm32 CallBuilder: two arguments that swap registers break the cycle through r12" {
+    var emit = Arm32Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var stack_offset: i32 = 0;
+    var builder = try Arm32CallBuilder.init(&emit, &stack_offset);
+    defer builder.deinit();
+    try builder.addRegArg(.r1); // r0
+    try builder.addRegArg(.r0); // r1
+    try builder.callReg(.r4);
+    var expected = Arm32Emit.init(std.testing.allocator);
+    defer expected.deinit();
+    try expected.movRegReg(.r12, .r1);
+    try expected.movRegReg(.r1, .r0);
+    try expected.movRegReg(.r0, .r12);
     try expected.blxReg(.r4);
     try std.testing.expectEqualSlices(u8, expected.buf.items, emit.buf.items);
 }

@@ -37,9 +37,9 @@ pub const DataRelocationKind = enum {
     page21,
     pageoff12,
     /// A 4-byte field holding the symbol's value plus the field's own
-    /// little-endian contents (its addend), as an unsigned value the
-    /// instruction zero-extends (x86_64 `R_X86_64_32`, arm32
-    /// `R_ARM_ABS32`). A test unit's expect-site immediates take this form
+    /// little-endian contents (its addend), as an unsigned value: one the
+    /// instruction zero-extends on x86_64 (`R_X86_64_32`), a whole literal
+    /// word on arm32 (`R_ARM_ABS32`). A test unit's expect-site immediates take this form
     /// against `expect_site_base_symbol` on x86_64, and its literals in the
     /// instruction stream on arm32.
     abs32_field,
@@ -350,8 +350,13 @@ fn patchArm32MovPrel(code: []u8, inst_offset: usize, inst_addr: usize, target_ad
     const inst = std.mem.readInt(u32, code[inst_offset..][0..4], .little);
     std.debug.assert(inst & 0xFFF0_0000 == half.opcode() and arm32MovAddend(inst) == half.addend());
     const value = @as(i128, @intCast(target_addr)) + half.addend() - @as(i128, @intCast(inst_addr));
-    if (!fitsSignedBits(value, 32)) return error.BranchOutOfRange;
-    const bits: u32 = @bitCast(@as(i32, @intCast(value)));
+    // AAELF32 gives these relocations no overflow check: the movw/movt/add
+    // sum wraps mod 2^32, so any distance between 32-bit addresses works.
+    // Only an address past 4 GiB, on a 64-bit host, needs the distance to
+    // fit 32 bits.
+    const addresses_fit = target_addr <= std.math.maxInt(u32) and inst_addr <= std.math.maxInt(u32);
+    if (!addresses_fit and !fitsSignedBits(value, 32)) return error.BranchOutOfRange;
+    const bits: u32 = @truncate(@as(u128, @bitCast(value)));
     const imm16: u32 = switch (half) {
         .movw => bits & 0xFFFF,
         .movt => bits >> 16,
@@ -602,13 +607,28 @@ test "arm32 call relocation points the encoder's bl at its target" {
     try std.testing.expectError(error.MisalignedBranchTarget, applyWithTarget(code, 0x1000, &relocs, 0x2002));
     // imm24 reaches 32 MiB either way.
     try std.testing.expectError(error.BranchOutOfRange, applyWithTarget(code, 0x1000, &relocs, 0x1000 + 0x0400_0000));
+
+    // At 0x0400_0000 the bl reads PC as 0x0400_000C. The exact limits,
+    // +0x7FFFFF and -0x800000 words, patch; one word further back does not.
+    @memcpy(code, emit.buf.items);
+    try applyWithTarget(code, 0x0400_0000, &relocs, 0x0400_000C + 0x7FFFFF * 4);
+    try std.testing.expectEqual(@as(u32, 0xEB7F_FFFF), std.mem.readInt(u32, code[4..8], .little));
+    @memcpy(code, emit.buf.items);
+    try applyWithTarget(code, 0x0400_0000, &relocs, 0x0400_000C - 0x800000 * 4);
+    try std.testing.expectEqual(@as(u32, 0xEB80_0000), std.mem.readInt(u32, code[4..8], .little));
+    @memcpy(code, emit.buf.items);
+    try std.testing.expectError(error.BranchOutOfRange, applyWithTarget(code, 0x0400_0000, &relocs, 0x0400_000C - 0x800001 * 4));
+
+    // A relocation whose instruction runs past the code.
+    const past_end = [_]Relocation{.{ .linked_function = .{ .offset = code.len - 2, .name = "callee", .kind = .arm32_call } }};
+    try std.testing.expectError(error.InvalidOffset, applyWithTarget(code, 0x1000, &past_end, 0x2008));
 }
 
 test "arm32 movw/movt relocations make the encoder's add produce the target address" {
     const arm32 = @import("arm32/mod.zig");
     var emit = arm32.LinuxEmit.init(std.testing.allocator);
     defer emit.deinit();
-    const at = try emit.pcRelAddress(.r0);
+    const at: usize = @intCast(try emit.pcRelAddress(.r0));
     const relocs = [_]Relocation{
         .{ .linked_data = .{ .offset = at, .name = "data", .kind = .arm32_movw_prel } },
         .{ .linked_data = .{ .offset = at + 4, .name = "data", .kind = .arm32_movt_prel } },
@@ -616,12 +636,19 @@ test "arm32 movw/movt relocations make the encoder's add produce the target addr
     const code = try std.testing.allocator.dupe(u8, emit.buf.items);
     defer std.testing.allocator.free(code);
 
-    const code_base: usize = 0x0001_0000;
-    for ([_]usize{ 0x0123_4568, 0x0000_8000, 0x0000_0040 }) |target| {
+    for ([_]struct { code_base: usize, target: usize }{
+        .{ .code_base = 0x0001_0000, .target = 0x0123_4568 },
+        .{ .code_base = 0x0001_0000, .target = 0x0000_8000 },
+        .{ .code_base = 0x0001_0000, .target = 0x0000_0040 },
+        // More than 2 GiB apart: the sum wraps mod 2^32.
+        .{ .code_base = 0xB600_0000, .target = 0x3500_0000 },
+    }) |case| {
+        const code_base = case.code_base;
+        const target = case.target;
         @memcpy(code, emit.buf.items);
         try applyWithTarget(code, code_base, &relocs, target);
-        const movw = std.mem.readInt(u32, code[0..4], .little);
-        const movt = std.mem.readInt(u32, code[4..8], .little);
+        const movw = std.mem.readInt(u32, code[at..][0..4], .little);
+        const movt = std.mem.readInt(u32, code[at + 4 ..][0..4], .little);
         // The opcodes and destination register stay; the immediates make
         // r0 = movt:movw, which the add adds to PC (its address + 8).
         try std.testing.expectEqual(@as(u32, 0xE300_0000), movw & 0xFFF0_F000);
@@ -632,7 +659,18 @@ test "arm32 movw/movt relocations make the encoder's add produce the target addr
             }
         }.of;
         const r0 = (imm16(movt) << 16) | imm16(movw);
-        const add_pc: u32 = @intCast(code_base + 8 + 8);
+        const add_pc: u32 = @intCast(code_base + at + 16);
         try std.testing.expectEqual(@as(u32, @intCast(target)), add_pc +% r0);
     }
+
+    // A relocation whose instruction runs past the code.
+    for ([_]DataRelocationKind{ .arm32_movw_prel, .arm32_movt_prel }) |kind| {
+        const past_end = [_]Relocation{.{ .linked_data = .{ .offset = code.len - 2, .name = "data", .kind = kind } }};
+        try std.testing.expectError(error.InvalidOffset, applyWithTarget(code, 0x1000, &past_end, 0x2000));
+    }
+
+    // On a 64-bit host, a target past 4 GiB must lie within 2 GiB.
+    if (@sizeOf(usize) < 8) return;
+    @memcpy(code, emit.buf.items);
+    try std.testing.expectError(error.BranchOutOfRange, applyWithTarget(code, 0x1000, &relocs, 0x1_0000_1000));
 }

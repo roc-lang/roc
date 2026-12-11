@@ -41,6 +41,7 @@ const StaticStringData = @import("StaticStringData.zig");
 const UnitPieces = @import("UnitPieces.zig");
 const UnitImage = @import("UnitImage.zig");
 const Composition = @import("Composition.zig");
+const arm32 = @import("arm32/mod.zig");
 const eh_frame_mod = @import("object/eh_frame.zig");
 const TargetUsize = @import("base").target.TargetUsize;
 
@@ -138,12 +139,9 @@ pub const CompilationError = error{
     ObjectGenerationFailed,
     UnsupportedTarget,
     /// The program's code, or one unit's, is larger than the target's
-    /// branches reach (`arm32_code_limit`).
+    /// branches reach (`arm32.code_limit`).
     CodeTooLarge,
 };
-
-/// The most code bytes an arm32 program, or one unit of it, may hold.
-pub const arm32_code_limit = @import("arm32/mod.zig").code_limit;
 
 /// Refuse arm32 code, before any of its branches is patched, that is
 /// larger than its branches reach. `excerpts` are the code kept, which
@@ -151,7 +149,7 @@ pub const arm32_code_limit = @import("arm32/mod.zig").code_limit;
 fn checkArm32Size(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
     var code_size: usize = 0;
     for (excerpts) |excerpt| code_size += excerpt.code.len;
-    if (code_size > arm32_code_limit) return CompilationError.CodeTooLarge;
+    if (code_size > arm32.code_limit) return CompilationError.CodeTooLarge;
 }
 
 /// Refuse arm32 code that, with its entrypoint wrappers added after the
@@ -160,7 +158,7 @@ fn checkArm32Size(excerpts: []const CodeExcerpt.Excerpt) CompilationError!void {
 /// call is checked as it is encoded (`LirCodeGen.EntrypointError`).
 fn checkArm32Wrapped(comptime CodeGen: type, code_size: usize) CompilationError!void {
     switch (comptime CodeGen.code_abi.isa()) {
-        .arm32 => if (code_size > arm32_code_limit) return CompilationError.CodeTooLarge,
+        .arm32 => if (code_size > arm32.code_limit) return CompilationError.CodeTooLarge,
         .aarch64, .x86_64 => {},
     }
 }
@@ -723,7 +721,8 @@ fn compileWithCodeGen(
     var canonical = CodeExcerpt.arrange(allocator, if (reachable) |*retained_set| retained_set else &staged, host_visible.items) catch return CompilationError.OutOfMemory;
     defer canonical.deinit();
     switch (comptime CodeGen.code_abi.isa()) {
-        // `final` patches the calls between whatever it keeps.
+        // The size limit holds whatever is kept, since `final` patches the
+        // calls between all of it.
         .arm32 => try checkArm32Size(canonical.set.excerpts),
         .aarch64, .x86_64 => {},
     }
@@ -2427,14 +2426,14 @@ test "every function in an arm32 object has call frame information" {
 }
 
 test "an arm32 program with too much code is refused" {
-    const code = try std.testing.allocator.alloc(u8, arm32_code_limit + 4);
+    const code = try std.testing.allocator.alloc(u8, arm32.code_limit + 4);
     defer std.testing.allocator.free(code);
     const plain: CodeExcerpt.Excerpt = .{ .kind = .message_pool_run, .code = &.{}, .entry = 0, .frame = null, .refs = &.{}, .relocations = &.{}, .data = &.{} };
     var first = plain;
     var second = plain;
 
     // At the limit, split over two excerpts: every branch reaches.
-    first.code = code[0 .. arm32_code_limit - 8];
+    first.code = code[0 .. arm32.code_limit - 8];
     second.code = code[0..8];
     try checkArm32Size(&.{ first, second });
     // One word more.
@@ -2444,7 +2443,62 @@ test "an arm32 program with too much code is refused" {
     // Code after the checked excerpts, such as entrypoint wrappers, counts
     // toward the same limit.
     const Arm32 = LirCodeGenMod.LirCodeGen(.arm32_aapcs_vfp);
-    try checkArm32Wrapped(Arm32, arm32_code_limit);
-    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Wrapped(Arm32, arm32_code_limit + 4));
-    try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32_code_limit + 4);
+    try checkArm32Wrapped(Arm32, arm32.code_limit);
+    try std.testing.expectError(CompilationError.CodeTooLarge, checkArm32Wrapped(Arm32, arm32.code_limit + 4));
+    try checkArm32Wrapped(LirCodeGenMod.LirCodeGen(.x86_64_sysv), arm32.code_limit + 4);
+}
+
+test "an arm32 program builds, whole or composed from pieces, and so does one holding a vector" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, .u32);
+    defer layouts.deinit();
+    const result_local = try store.addLocal(.{ .layout_idx = .i64 });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_local } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_literal = .{
+        .target = result_local,
+        .value = .{ .i64_literal = .{ .value = 42, .layout_idx = .i64 } },
+        .next = ret,
+    } }, .test_fixture);
+    const answer = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = lir.LIR.LocalSpan.empty(),
+        .frame_locals = try store.addLocalSpan(&.{result_local}),
+        .body = .some(body),
+        .ret_layout = .i64,
+    }, .none);
+    // Takes a vector and returns it.
+    const vector_local = try store.addLocal(.{ .layout_idx = .u8x16 });
+    const vector_ret = try store.addCFStmt(.{ .ret = .{ .value = vector_local } }, .test_fixture);
+    const identity = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = lir.LIR.ProcIdentity.forTest(2),
+        .args = try store.addLocalSpan(&.{vector_local}),
+        .frame_locals = try store.addLocalSpan(&.{vector_local}),
+        .body = .some(vector_ret),
+        .ret_layout = .u8x16,
+    }, .none);
+
+    for ([_]Entrypoint{
+        .{ .symbol_name = "roc__main", .proc = answer, .arg_layouts = &.{}, .ret_layout = .i64 },
+        .{ .symbol_name = "roc__main", .proc = identity, .arg_layouts = &.{.u8x16}, .ret_layout = .u8x16 },
+    }) |entrypoint| {
+        const entrypoints = [_]Entrypoint{entrypoint};
+
+        // The whole-program compile keeps only what the entrypoint reaches.
+        var compiler = ObjectFileCompiler.init(allocator);
+        var built = try compiler.compileToObjectFile(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+        defer built.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, built.object_bytes, "\x7fELF"));
+
+        // The unit's pieces hold both procedures; composition keeps the
+        // entrypoint's.
+        var pieces = try compiler.compileToPieces(&store, &layouts, &entrypoints, &.{}, store.getProcSpecs(), .arm32musl);
+        defer pieces.deinit();
+        var composed = try compiler.composeObject(&.{&pieces}, .arm32musl, .{ .roots = &.{} });
+        defer composed.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, composed.object_bytes, "\x7fELF"));
+    }
 }

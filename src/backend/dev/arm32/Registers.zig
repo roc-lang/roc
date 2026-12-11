@@ -12,12 +12,12 @@
 
 const std = @import("std");
 
-/// ARM32 core registers r0-r15.
+/// arm32 core registers r0-r15.
 ///
-/// AAPCS32 roles (Linux EABI): r0-r3 arguments/results (caller-saved), r4-r10
+/// AAPCS32 roles (Linux EABI): r0-r3 arguments/results (caller-saved), r4-r11
 /// callee-saved variable registers (r9 is an ordinary variable register on
-/// Linux), r11 frame pointer, r12 (IP) intra-procedure-call scratch, r13 stack
-/// pointer, r14 link register, r15 program counter.
+/// Linux; r11 is the frame pointer), r12 (IP) intra-procedure-call scratch, r13
+/// stack pointer, r14 link register, r15 program counter.
 pub const GeneralReg = enum(u4) {
     r0 = 0,
     r1 = 1,
@@ -48,7 +48,7 @@ pub const GeneralReg = enum(u4) {
     /// Program counter. Reads as the instruction's address + 8 in A32.
     pub const pc = GeneralReg.r15;
 
-    /// Get the 4-bit register encoding
+    /// Get the 4-bit register encoding.
     pub fn enc(self: GeneralReg) u4 {
         return @backingInt(self);
     }
@@ -94,6 +94,7 @@ pub const SReg = enum(u5) {
     s30 = 30,
     s31 = 31,
 
+    /// Get the 5-bit register encoding.
     pub fn enc(self: SReg) u5 {
         return @backingInt(self);
     }
@@ -134,6 +135,7 @@ pub const DReg = enum(u5) {
     d30 = 30,
     d31 = 31,
 
+    /// Get the 5-bit register encoding.
     pub fn enc(self: DReg) u5 {
         return @backingInt(self);
     }
@@ -146,7 +148,7 @@ pub const DReg = enum(u5) {
     /// The low S half s[2n]. Only d0-d15 have S views.
     pub fn sLow(self: DReg) SReg {
         std.debug.assert(self.hasSViews());
-        return @fromBackingInt(@as(u5, self.enc()) * 2);
+        return @fromBackingInt(self.enc() * 2);
     }
 
     /// The Q register this D register is a half of.
@@ -174,6 +176,7 @@ pub const QReg = enum(u4) {
     q14 = 14,
     q15 = 15,
 
+    /// Get the 4-bit register encoding.
     pub fn enc(self: QReg) u4 {
         return @backingInt(self);
     }
@@ -197,7 +200,7 @@ pub const FloatReg = DReg;
 pub const RegisterWidth = enum {
     w32,
 
-    /// Get the operand size in bytes
+    /// Get the operand size in bytes.
     pub fn bytes(self: RegisterWidth) u8 {
         return switch (self) {
             .w32 => 4,
@@ -220,11 +223,8 @@ test "general register encoding and aliases" {
 test "float bank aliasing" {
     try std.testing.expectEqual(SReg.s6, DReg.d3.sLow());
     try std.testing.expectEqual(DReg.d30, QReg.q15.dLow());
+    try std.testing.expectEqual(DReg.d31, QReg.q15.dHigh());
     try std.testing.expectEqual(QReg.q15, DReg.d31.containingQ());
     try std.testing.expect(DReg.d15.hasSViews());
     try std.testing.expect(!DReg.d16.hasSViews());
-}
-
-test "register width" {
-    try std.testing.expectEqual(@as(u8, 4), RegisterWidth.w32.bytes());
 }

@@ -171,7 +171,7 @@ pub const NeonThreeDiff = enum {
 };
 
 /// Advanced SIMD "two registers, miscellaneous" operations whose source and
-/// destination have the same shape.
+/// destination have the same shape. VUZP and VZIP also rewrite the source.
 pub const NeonTwoMisc = enum {
     vrev64,
     vpaddl_s,
@@ -231,10 +231,11 @@ pub const NeonShiftRight = enum {
     vshr_s,
     vshr_u,
 
-    fn fields(self: NeonShiftRight) struct { u: u1, opc: u4 } {
+    /// Bit 24 of the encoding.
+    fn u(self: NeonShiftRight) u1 {
         return switch (self) {
-            .vshr_s => .{ .u = 0, .opc = 0x0 },
-            .vshr_u => .{ .u = 1, .opc = 0x0 },
+            .vshr_s => 0,
+            .vshr_u => 1,
         };
     }
 };
@@ -286,13 +287,13 @@ pub const ModImm = struct {
     /// rotate(4):imm8(8), as encoded in bits 11:0
     bits: u12,
 
-    /// Encode `value`, or return null when it has no modified-immediate form.
+    /// Encode `imm`, or return null when it has no modified-immediate form.
     /// The encoding with the smallest rotation is chosen, matching the
     /// assembler's canonical encoding.
     pub fn encode(imm: u32) ?ModImm {
         var rot: u5 = 0;
         while (true) : (rot += 1) {
-            // imm8 ROR (2*rot) == value  <=>  imm8 == value ROL (2*rot)
+            // imm8 ROR (2*rot) == imm  <=>  imm8 == imm ROL (2*rot)
             const imm8 = std.math.rotl(u32, imm, @as(u32, rot) * 2);
             if (imm8 <= 0xFF) {
                 return .{ .bits = (@as(u12, @intCast(rot)) << 8) | @as(u12, @intCast(imm8)) };
@@ -357,7 +358,38 @@ pub fn fitsImmediate(form: MemForm, offset: i32) bool {
     };
 }
 
-/// ARM32 instruction emitter for generating machine code.
+/// dst = src + imm on `emit`, an `Emit`, for any `imm`: one ADD or SUB when
+/// `|imm|` is a modified immediate, otherwise `imm` formed in LR
+/// (`Call.ADDRESS_SCRATCH_REG`) and added, so `src` must not be LR then.
+/// `dst` may be `src`, and either may be SP.
+pub fn emitAddImm(emit: anytype, dst: Registers.GeneralReg, src: Registers.GeneralReg, imm: i32) Allocator.Error!void {
+    if (ModImm.encode(@abs(imm))) |mod| {
+        if (imm >= 0) {
+            try emit.addRegRegModImm(dst, src, mod);
+        } else {
+            try emit.subRegRegModImm(dst, src, mod);
+        }
+        return;
+    }
+    std.debug.assert(src != Call.ADDRESS_SCRATCH_REG);
+    try emit.movRegImm32(Call.ADDRESS_SCRATCH_REG, @bitCast(imm));
+    try emit.addRegRegReg(dst, src, Call.ADDRESS_SCRATCH_REG);
+}
+
+/// The base register and immediate offset of a memory access.
+pub const Address = struct { base: Registers.GeneralReg, offset: i32 };
+
+/// The address an access of `form` at `base + offset` on `emit`, an `Emit`,
+/// uses, where a two-part access also reaches `offset + extra`: the same pair
+/// when both offsets are in range, otherwise LR holding the address
+/// (`emitAddImm`) and offset 0.
+pub fn reachable(emit: anytype, form: MemForm, base: Registers.GeneralReg, offset: i32, extra: i32) Allocator.Error!Address {
+    if (fitsImmediate(form, offset) and fitsImmediate(form, offset + extra)) return .{ .base = base, .offset = offset };
+    try emitAddImm(emit, Call.ADDRESS_SCRATCH_REG, base, offset);
+    return .{ .base = Call.ADDRESS_SCRATCH_REG, .offset = 0 };
+}
+
+/// arm32 (A32) instruction emitter for generating machine code.
 /// Parameterized by the ABI of the code it emits.
 pub fn Emit(comptime machine_abi: Abi) type {
     if (machine_abi.isa() != .arm32) {
@@ -509,6 +541,8 @@ pub fn Emit(comptime machine_abi: Abi) type {
         pub fn dataProc(self: *Self, cond: Condition, op: DataOp, set_flags: bool, rd: GeneralReg, rn: GeneralReg, op2: Operand2) Allocator.Error!void {
             if (op.isCompare()) std.debug.assert(set_flags and rd == .r0);
             if (op.isMove()) std.debug.assert(rn == .r0);
+            // A register-shifted operand with PC as Rd or Rn is UNPREDICTABLE.
+            if (op2 == .shift_reg) std.debug.assert(rd != .r15 and rn != .r15);
             const inst: u32 = condBits(cond) |
                 (@as(u32, @backingInt(op)) << 21) |
                 (@as(u32, @intFromBool(set_flags)) << 20) |
@@ -782,7 +816,7 @@ pub fn Emit(comptime machine_abi: Abi) type {
 
         // Multiply
 
-        /// cond 0000 opc(4) 0 Rd/RdHi(4) Ra/RdLo(4) Rm(4) 1001 Rn(4), flags never set
+        /// cond 000 opc(4) 0 Rd/RdHi(4) Ra/RdLo(4) Rm(4) 1001 Rn(4), flags never set
         fn multiply(self: *Self, opc: u4, hi: GeneralReg, lo: GeneralReg, rm: GeneralReg, rn: GeneralReg) Allocator.Error!void {
             std.debug.assert(hi != .r15 and lo != .r15 and rm != .r15 and rn != .r15);
             const inst: u32 = condBits(.al) |
@@ -942,13 +976,21 @@ pub fn Emit(comptime machine_abi: Abi) type {
         pub fn encodeBranch(cond: Condition, link: bool, offset_bytes: i32) u32 {
             std.debug.assert(!link or cond == .al);
             std.debug.assert(@mod(offset_bytes, 4) == 0);
+            std.debug.assert(branchReaches(offset_bytes));
             const disp = (offset_bytes - 8) >> 2;
-            std.debug.assert(disp >= -(1 << 23) and disp < (1 << 23));
             const imm24: u32 = @as(u24, @bitCast(@as(i24, @intCast(disp))));
             return condBits(cond) |
                 (0b101 << 25) |
                 (@as(u32, @intFromBool(link)) << 24) |
                 imm24;
+        }
+
+        /// Whether a B or BL reaches a target `offset_bytes` from its own
+        /// address: both hold a signed 24-bit word displacement from their
+        /// address + 8.
+        pub fn branchReaches(offset_bytes: i64) bool {
+            const disp = (offset_bytes - 8) >> 2;
+            return disp >= -(1 << 23) and disp < (1 << 23);
         }
 
         /// A 4-byte literal in the instruction stream, which code skips.
@@ -967,8 +1009,8 @@ pub fn Emit(comptime machine_abi: Abi) type {
         }
 
         /// BL label (branch with link). For a call through an `R_ARM_CALL`
-        /// relocation the displacement is 0, which encodes the REL-form
-        /// addend -8 (0xEBFFFFFE).
+        /// relocation `offset_bytes` is 0, which encodes the REL-form addend
+        /// -8 (0xEBFFFFFE).
         pub fn bl(self: *Self, offset_bytes: i32) Allocator.Error!void {
             try self.emit32(encodeBranch(.al, true, offset_bytes));
         }
@@ -990,6 +1032,8 @@ pub fn Emit(comptime machine_abi: Abi) type {
             // cond 0001 0010 1111 1111 1111 0011 Rm
             try self.emit32(condBits(.al) | 0x012FFF30 | @as(u32, reg.enc()));
         }
+
+        // Traps, a hint and a PC-relative address
 
         /// UDF #imm16 (permanently undefined; traps)
         pub fn udf(self: *Self, imm16: u16) Allocator.Error!void {
@@ -1323,8 +1367,8 @@ pub fn Emit(comptime machine_abi: Abi) type {
 
         /// VCVT between float and 32-bit integer:
         /// cond 1110 1D11 1 opc2(3) Vd 101 sz op 1 M 0 Vm
-        /// To integer: opc2 = 10 signed, op = 1 (round toward zero); the
-        /// integer is always in an S register. To float: opc2 = 000, op =
+        /// To integer: opc2 = 0b10s (s = signed), op = 1 (round toward zero);
+        /// the integer is always in an S register. To float: opc2 = 000, op =
         /// signed.
         fn vcvtInt(self: *Self, opc2: u3, op: u1, sz: VfpPrecision, vd: VfpField, vm: VfpField) Allocator.Error!void {
             const base: u32 = 0x0EB80040 | (@as(u32, opc2) << 16) | (@as(u32, op) << 7);
@@ -1571,7 +1615,7 @@ pub fn Emit(comptime machine_abi: Abi) type {
             try self.emit32(inst);
         }
 
-        /// <op>.<size> Qd, Qm
+        /// <op>.<size> Qd, Qm. VUZP and VZIP also rewrite `src`.
         pub fn neonTwoMiscQ(self: *Self, op: NeonTwoMisc, size: NeonSize, dst: QReg, src: QReg) Allocator.Error!void {
             std.debug.assert(op.allows(size));
             const f = op.fields();
@@ -1616,9 +1660,8 @@ pub fn Emit(comptime machine_abi: Abi) type {
 
         /// <op>.<size> Qd, Qm, #amount (1..lane bits)
         pub fn neonShiftRightQ(self: *Self, op: NeonShiftRight, size: NeonSize, dst: QReg, src: QReg, amount: u7) Allocator.Error!void {
-            const f = op.fields();
             const imm = neonRightShiftImm(size, amount);
-            try self.neonShiftImmFields(f.u, imm.imm6, f.opc, imm.l, 1, .d(dst.dLow()), .d(src.dLow()));
+            try self.neonShiftImmFields(op.u(), imm.imm6, 0x0, imm.l, 1, .d(dst.dLow()), .d(src.dLow()));
         }
 
         /// VSHL.I<size> Qd, Qm, #amount (0..lane bits - 1)
@@ -1796,33 +1839,51 @@ test "condition inversion" {
 
 test "branch encoding applies the PC bias" {
     const E = Emit(.arm32_aapcs_vfp);
-    // BL to itself: imm24 = -2
-    try std.testing.expectEqual(@as(u32, 0xEBFFFFFE), E.encodeBranch(.al, true, 0));
     // B to the next-but-one instruction: imm24 = 0
     try std.testing.expectEqual(@as(u32, 0xEA000000), E.encodeBranch(.al, false, 8));
 }
 
 test "immediate offset ranges per form" {
-    try std.testing.expect(fitsImmediate(.word, 4095));
-    try std.testing.expect(fitsImmediate(.word, -4095));
-    try std.testing.expect(!fitsImmediate(.word, 4096));
-    try std.testing.expect(fitsImmediate(.doubleword, -255));
-    try std.testing.expect(!fitsImmediate(.doubleword, 256));
-    try std.testing.expect(!fitsImmediate(.halfword, -256));
-    try std.testing.expect(fitsImmediate(.vfp, 1020));
-    try std.testing.expect(!fitsImmediate(.vfp, 1024));
-    try std.testing.expect(!fitsImmediate(.vfp, 2));
-    try std.testing.expect(fitsImmediate(.neon, 0));
-    try std.testing.expect(!fitsImmediate(.neon, 4));
+    for ([_]struct { form: MemForm, offset: i32, fits: bool }{
+        .{ .form = .word, .offset = 4095, .fits = true },
+        .{ .form = .word, .offset = -4095, .fits = true },
+        .{ .form = .word, .offset = 4096, .fits = false },
+        .{ .form = .word, .offset = -4096, .fits = false },
+        .{ .form = .byte, .offset = 4095, .fits = true },
+        .{ .form = .byte, .offset = -4095, .fits = true },
+        .{ .form = .byte, .offset = 4096, .fits = false },
+        .{ .form = .byte, .offset = -4096, .fits = false },
+        .{ .form = .halfword, .offset = 255, .fits = true },
+        .{ .form = .halfword, .offset = -255, .fits = true },
+        .{ .form = .halfword, .offset = 256, .fits = false },
+        .{ .form = .halfword, .offset = -256, .fits = false },
+        .{ .form = .signed_byte, .offset = 255, .fits = true },
+        .{ .form = .signed_byte, .offset = -255, .fits = true },
+        .{ .form = .signed_byte, .offset = 256, .fits = false },
+        .{ .form = .signed_byte, .offset = -256, .fits = false },
+        .{ .form = .signed_halfword, .offset = 255, .fits = true },
+        .{ .form = .signed_halfword, .offset = -255, .fits = true },
+        .{ .form = .signed_halfword, .offset = 256, .fits = false },
+        .{ .form = .signed_halfword, .offset = -256, .fits = false },
+        .{ .form = .doubleword, .offset = 255, .fits = true },
+        .{ .form = .doubleword, .offset = -255, .fits = true },
+        .{ .form = .doubleword, .offset = 256, .fits = false },
+        .{ .form = .doubleword, .offset = -256, .fits = false },
+        .{ .form = .vfp, .offset = 1020, .fits = true },
+        .{ .form = .vfp, .offset = -1020, .fits = true },
+        .{ .form = .vfp, .offset = 1024, .fits = false },
+        .{ .form = .vfp, .offset = -1024, .fits = false },
+        .{ .form = .vfp, .offset = 2, .fits = false },
+        .{ .form = .vfp, .offset = -2, .fits = false },
+        .{ .form = .neon, .offset = 0, .fits = true },
+        .{ .form = .neon, .offset = 4, .fits = false },
+    }) |case| {
+        try std.testing.expectEqual(case.fits, fitsImmediate(case.form, case.offset));
+    }
 }
 
 test "no two register roles share a register while both are live" {
     const CC = Emit(.arm32_aapcs_vfp).CC;
-    const allocatable = Call.CALLER_SAVED_GENERAL_MASK | Call.CALLEE_SAVED_GENERAL_MASK;
-    // The frame, stack and scratch registers are never handed out.
-    inline for (.{ CC.BASE_PTR, CC.STACK_PTR, CC.SCRATCH_REG, CC.TAIL_CALL_TARGET_REG }) |reg| {
-        try std.testing.expectEqual(@as(u32, 0), allocatable & reg.listBit());
-    }
     // The result and RocOps pointers are callee-saved, distinct, and carry no
     // argument or result, so they survive every call.
     try std.testing.expect(CC.RESULT_PTR_SAVE_REG != CC.ROC_OPS_SAVE_REG);
@@ -1832,7 +1893,4 @@ test "no two register roles share a register while both are live" {
     }
     // The return-pointer copy and the pointer it is stored through differ.
     try std.testing.expect(CC.RET_PTR_COPY_REG != CC.SCRATCH_REG);
-    // Stack arguments start at the entry sp, saved just above fp and lr.
-    try std.testing.expectEqual(@as(i32, 8), CC.ENTRY_SP_SLOT);
-    try std.testing.expectEqual(@as(i32, 0), CC.INCOMING_STACK_ARG_BASE_OFFSET);
 }

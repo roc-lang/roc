@@ -6,9 +6,13 @@
 //! Supported architectures:
 //! - x86_64: Linux (System V ABI), macOS (System V ABI), Windows (Fastcall)
 //! - aarch64: Linux and macOS (AAPCS64)
+//! - arm32: Linux (AAPCS32 VFP hard-float)
 
 const std = @import("std");
 const builtin = @import("builtin");
+const base = @import("base");
+const boxy_runtime = @import("boxy_runtime");
+const RocTarget = @import("roc_target").RocTarget;
 
 pub const x86_64 = @import("x86_64/mod.zig");
 pub const aarch64 = @import("aarch64/mod.zig");
@@ -100,18 +104,24 @@ pub const collectReferencedProcs = @import("StaticDataExport.zig").collectRefere
 pub const CompilationResult = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").CompilationResult;
 pub const CompilationError = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").CompilationError;
 /// The most code bytes an arm32 program, or one unit of it, may hold.
-pub const arm32_code_limit = if (builtin.os.tag == .freestanding) void else @import("ObjectFileCompiler.zig").arm32_code_limit;
+pub const arm32_code_limit = arm32.code_limit;
 pub const writeFileWindowsAvSafe = @import("ObjectFileCompiler.zig").writeFileWindowsAvSafe;
 
 /// The bytes a native dev program's erased callables reserve before their
 /// captures for a hot-reload session, in `target`'s memory, whose pointers
 /// may be narrower than the compiler's.
-pub fn hotReloadCapturePrefix(target: @import("roc_target").RocTarget) u32 {
-    return @import("boxy_runtime").desc.hotReloadCapturePrefixSize(switch (target.ptrBitWidth()) {
-        32 => .u32,
-        64 => .u64,
-        else => unreachable, // every Roc target has 32-bit or 64-bit pointers
+pub fn hotReloadCapturePrefix(target: RocTarget) u32 {
+    // The tags match, but the types differ: `boxy_runtime` does not depend on
+    // `base`, so its `PointerWidth` is its own enum, not `TargetUsize`.
+    return boxy_runtime.desc.hotReloadCapturePrefixSize(switch (base.target.TargetUsize.fromPtrBitWidth(target.ptrBitWidth())) {
+        .u32 => .u32,
+        .u64 => .u64,
     });
+}
+
+test "a hot-reload capture prefix is sized by the target's pointers" {
+    try std.testing.expectEqual(@as(u32, 16), hotReloadCapturePrefix(.arm32musl));
+    try std.testing.expectEqual(@as(u32, 32), hotReloadCapturePrefix(.x64musl));
 }
 
 test "backend module imports" {

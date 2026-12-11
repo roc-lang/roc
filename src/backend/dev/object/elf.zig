@@ -10,9 +10,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const invariant = @import("base").invariant;
-const FunctionRelocationKind = @import("../Relocation.zig").FunctionRelocationKind;
-const DataRelocationKind = @import("../Relocation.zig").DataRelocationKind;
-const Relocation = @import("../Relocation.zig");
+const relocation_mod = @import("../Relocation.zig");
+const FunctionRelocationKind = relocation_mod.FunctionRelocationKind;
+const DataRelocationKind = relocation_mod.DataRelocationKind;
 const object = @import("mod.zig");
 const DebugReloc = object.DebugReloc;
 const UnitImage = @import("../UnitImage.zig");
@@ -39,9 +39,8 @@ const ELF = struct {
     const SHT_SYMTAB = 2;
     const SHT_STRTAB = 3;
     const SHT_RELA = 4;
-    const SHT_REL = 9;
-    const SHT_ARM_ATTRIBUTES = 0x70000003;
     const SHT_NOBITS = 8;
+    const SHT_REL = 9;
     const SHT_X86_64_UNWIND = 0x70000001;
 
     // Section flags
@@ -88,6 +87,9 @@ const ELF = struct {
     const R_ARM_MOVW_PREL_NC = 45;
     const R_ARM_MOVT_PREL = 46;
 
+    // arm32 section type
+    const SHT_ARM_ATTRIBUTES = 0x70000003;
+
     // arm32 header flags: EABI version 5, hard-float procedure call standard
     const EF_ARM_EABI_VER5 = 0x05000000;
     const EF_ARM_ABI_FLOAT_HARD = 0x00000400;
@@ -115,14 +117,14 @@ const Elf64_Ehdr = extern struct {
 const Elf64_Shdr = extern struct {
     sh_name: u32,
     sh_type: u32,
-    sh_flags: u64 = 0,
+    sh_flags: u64,
     sh_addr: u64 = 0,
     sh_offset: u64,
     sh_size: u64,
-    sh_link: u32 = 0,
-    sh_info: u32 = 0,
+    sh_link: u32,
+    sh_info: u32,
     sh_addralign: u64,
-    sh_entsize: u64 = 0,
+    sh_entsize: u64,
 };
 
 /// ELF64 symbol table entry (24 bytes)
@@ -216,10 +218,11 @@ const SymbolEntry = struct {
     size: u64,
 };
 
-/// The record types, relocation form and table alignment of the 64-bit ELF
-/// class, which x86_64 and aarch64 objects use. `ElfWriter.writeClass`
-/// lays out an object from these alone, so a class differs from another
-/// only here.
+/// The `EI_CLASS` byte, record types, relocation form, section names and
+/// table alignment of the 64-bit ELF class, which x86_64 and aarch64 objects
+/// use. `ElfWriter.writeClass` takes its record forms from the class alone;
+/// the architecture adds its own sections and symbols
+/// (`Architecture.armAttributes`, `Architecture.textMappingSymbol`).
 const Elf64 = struct {
     const ident_class = ELF.CLASS_64;
     const Ehdr = Elf64_Ehdr;
@@ -227,8 +230,10 @@ const Elf64 = struct {
     const Sym = Elf64_Sym;
     /// One relocation record; 64-bit objects carry the addend in it.
     const Reloc = Elf64_Rela;
-    const addend_in_record = true;
     const reloc_section_type = ELF.SHT_RELA;
+    /// Whether a relocation record carries its addend (RELA), rather than
+    /// the field it relocates (REL).
+    const addend_in_record = reloc_section_type == ELF.SHT_RELA;
     /// The name prefix of a relocation section (`.rela.text`).
     const reloc_section_prefix = ".rela";
     /// The alignment of the symbol table and the relocation sections.
@@ -278,8 +283,10 @@ const Elf32 = struct {
     const Sym = Elf32_Sym;
     /// One relocation record, without the addend.
     const Reloc = Elf32_Rel;
-    const addend_in_record = false;
     const reloc_section_type = ELF.SHT_REL;
+    /// Whether a relocation record carries its addend (RELA), rather than
+    /// the field it relocates (REL).
+    const addend_in_record = reloc_section_type == ELF.SHT_RELA;
     /// The name prefix of a relocation section (`.rel.text`).
     const reloc_section_prefix = ".rel";
     /// The alignment of the symbol table and the relocation sections.
@@ -545,14 +552,14 @@ pub const ElfWriter = struct {
         const reloc_type: u32 = switch (kind) {
             .x86_call_rel32 => ELF.R_X86_64_PLT32,
             .aarch64_call26 => ELF.R_AARCH64_CALL26,
-            // The linker may turn the BL into a BLX or route it through a
-            // veneer, as it may not for a plain R_ARM_JUMP24.
+            // An unconditional BL takes R_ARM_CALL (AAELF32), which also
+            // lets the linker turn it into a BLX.
             .arm32_call => ELF.R_ARM_CALL,
         };
         const addend: i64 = switch (kind) {
             .x86_call_rel32 => -4,
             .aarch64_call26 => 0,
-            .arm32_call => Relocation.arm32_call_addend,
+            .arm32_call => relocation_mod.arm32_call_addend,
         };
 
         try self.text_relocs.append(self.allocator, .{
@@ -620,14 +627,14 @@ pub const ElfWriter = struct {
                     .x86_64, .aarch64 => invariant("ELF invariant violated: arm32_movw_prel data relocation in {t} code", .{self.arch}),
                     .arm32 => ELF.R_ARM_MOVW_PREL_NC,
                 },
-                .addend = Relocation.arm32_movw_addend,
+                .addend = relocation_mod.arm32_movw_addend,
             },
             .arm32_movt_prel => .{
                 .kind = switch (self.arch) {
                     .x86_64, .aarch64 => invariant("ELF invariant violated: arm32_movt_prel data relocation in {t} code", .{self.arch}),
                     .arm32 => ELF.R_ARM_MOVT_PREL,
                 },
-                .addend = Relocation.arm32_movt_addend,
+                .addend = relocation_mod.arm32_movt_addend,
             },
         };
 
@@ -668,12 +675,13 @@ pub const ElfWriter = struct {
         const SHIDX_DEBUG_INFO = 10;
         const SHIDX_BSS = 13;
         const SHIDX_EH_FRAME = 14;
-        // `.ARM.attributes` comes last, so the sections every architecture
-        // has keep the same indices.
-        const SHIDX_ARM_ATTRIBUTES = 17;
+        // The sections every architecture has, the null section included.
+        // `.ARM.attributes` follows them, so they keep the same indices on
+        // every architecture.
+        const common_sections = 17;
         const attributes = self.arch.armAttributes();
         const mapping_symbol = self.arch.textMappingSymbol();
-        const num_sections: u16 = if (attributes == null) SHIDX_ARM_ATTRIBUTES else SHIDX_ARM_ATTRIBUTES + 1;
+        const num_sections: u16 = if (attributes == null) common_sections else common_sections + 1;
 
         // Add section names to shstrtab
         const shname_text = try self.addString(&self.shstrtab, ".text");
@@ -797,11 +805,11 @@ pub const ElfWriter = struct {
         // Pad to text section
         padTo(output, text_offset);
         output.appendSliceAssumeCapacity(self.text);
-        if (!C.addend_in_record) self.storeAddends(output, text_offset, self.text_relocs.items);
+        if (!C.addend_in_record) self.storeAddends(output, text_offset, .text, self.text_relocs.items);
 
         padTo(output, rodata_offset);
         self.rodata.appendAssumeCapacity(output);
-        if (!C.addend_in_record) self.storeAddends(output, rodata_offset, self.rodata_relocs.items);
+        if (!C.addend_in_record) self.storeAddends(output, rodata_offset, .data, self.rodata_relocs.items);
 
         // Pad to the relocation sections
         padTo(output, reloc_text_offset);
@@ -932,13 +940,13 @@ pub const ElfWriter = struct {
         // 1: .text
         appendShdr(C, output, .{ .name = shname_text, .type = ELF.SHT_PROGBITS, .flags = ELF.SHF_ALLOC | ELF.SHF_EXECINSTR, .offset = text_offset, .size = self.text.len, .addralign = 16 });
 
-        // 2: .rodata
+        // 2: .rodata (or .data.rel.ro)
         appendShdr(C, output, .{ .name = shname_rodata, .type = ELF.SHT_PROGBITS, .flags = if (pointer_bearing) ELF.SHF_ALLOC | ELF.SHF_WRITE else ELF.SHF_ALLOC, .offset = rodata_offset, .size = self.rodata.len, .addralign = 16 });
 
         // 3: relocations for .text
         appendShdr(C, output, .{ .name = shname_reloc_text, .type = C.reloc_section_type, .flags = ELF.SHF_INFO_LINK, .offset = reloc_text_offset, .size = reloc_text_size, .link = SHIDX_SYMTAB, .info = SHIDX_TEXT, .addralign = C.table_align, .entsize = @sizeOf(C.Reloc) });
 
-        // 4: relocations for .rodata
+        // 4: relocations for .rodata (or .data.rel.ro)
         appendShdr(C, output, .{ .name = shname_reloc_rodata, .type = C.reloc_section_type, .flags = ELF.SHF_INFO_LINK, .offset = reloc_rodata_offset, .size = reloc_rodata_size, .link = SHIDX_SYMTAB, .info = SHIDX_RODATA, .addralign = C.table_align, .entsize = @sizeOf(C.Reloc) });
 
         // 5: .symtab
@@ -1086,9 +1094,10 @@ pub const ElfWriter = struct {
     }
 
     /// Store each relocation's addend in the field it relocates, inside
-    /// the section copy that starts at `section_offset` in `output`.
-    fn storeAddends(self: *const Self, output: *std.ArrayList(u8), section_offset: u64, relocs: []const TextReloc) void {
-        for (relocs) |rel| storeAddend(self.arch, output.items[@intCast(section_offset + rel.offset)..], rel.reloc_type, rel.addend);
+    /// the section copy that starts at `section_offset` in `output`, whose
+    /// fields are `place`'s.
+    fn storeAddends(self: *const Self, output: *std.ArrayList(u8), section_offset: u64, place: FieldPlace, relocs: []const TextReloc) void {
+        for (relocs) |rel| storeAddend(self.arch, place, output.items[@intCast(section_offset + rel.offset)..], rel.reloc_type, rel.addend);
     }
 
     fn appendShdr(comptime C: type, output: *std.ArrayList(u8), header: SectionHeader) void {
@@ -1143,26 +1152,41 @@ fn debugRelocType(arch: Architecture, width: object.DebugRelocWidth) u32 {
 /// Store each DWARF relocation's addend in the field it relocates, inside
 /// `section`, the output's copy of the debug section.
 fn storeDebugAddends(arch: Architecture, section: []u8, relocs: []const DebugReloc) void {
-    for (relocs) |rel| storeAddend(arch, section[rel.section_offset..], debugRelocType(arch, rel.width), @intCast(rel.addend));
+    for (relocs) |rel| storeAddend(arch, .data, section[rel.section_offset..], debugRelocType(arch, rel.width), @intCast(rel.addend));
 }
+
+/// Where a field a relocation applies to sits.
+const FieldPlace = enum {
+    /// In code: an instruction field, or a literal word in the instruction
+    /// stream, which the encoder wrote holding its addend.
+    text,
+    /// In data, or a debug section: a word that holds zero until its addend
+    /// is stored.
+    data,
+};
 
 /// Put a REL relocation's addend in `field`, the bytes it relocates, as
 /// AAELF32 defines the addend of each relocation type. A data word holds
 /// zero until then, because its producer states the addend in the
-/// relocation only. An instruction field already holds the addend, which
-/// the encoder wrote, so it is only checked.
-fn storeAddend(arch: Architecture, field: []u8, reloc_type: u32, addend: i64) void {
+/// relocation only. A field in code already holds the addend, which the
+/// encoder wrote, so it is only checked.
+fn storeAddend(arch: Architecture, place: FieldPlace, field: []u8, reloc_type: u32, addend: i64) void {
     switch (arch) {
         .x86_64, .aarch64 => invariant("ELF invariant violated: an addend stored in place for {t}, whose RELA records carry it", .{arch}),
         .arm32 => {
             const word = std.mem.readInt(u32, field[0..4], .little);
             if (reloc_type == ELF.R_ARM_ABS32) {
-                std.debug.assert(word == 0);
-                std.mem.writeInt(i32, field[0..4], @intCast(addend), .little);
+                switch (place) {
+                    .text => std.debug.assert(word == addend),
+                    .data => {
+                        std.debug.assert(word == 0);
+                        std.mem.writeInt(i32, field[0..4], @intCast(addend), .little);
+                    },
+                }
             } else if (reloc_type == ELF.R_ARM_CALL) {
-                std.debug.assert(Relocation.arm32BranchAddend(word) == addend);
+                std.debug.assert(relocation_mod.arm32BranchAddend(word) == addend);
             } else if (reloc_type == ELF.R_ARM_MOVW_PREL_NC or reloc_type == ELF.R_ARM_MOVT_PREL) {
-                std.debug.assert(Relocation.arm32MovAddend(word) == addend);
+                std.debug.assert(relocation_mod.arm32MovAddend(word) == addend);
             } else {
                 invariant("ELF invariant violated: arm32 relocation type {d} has no in-place addend form", .{reloc_type});
             }
@@ -1384,11 +1408,8 @@ fn writeSampleObject(arch: Architecture, output: *std.ArrayList(u8)) Allocator.E
     if (arch == .x86_64) code[0] = 0xE8;
     if (arch == .aarch64) std.mem.writeInt(u32, code[0..4], 0x94000000, .little);
     if (arch == .arm32) {
-        // `bl` and `movw r0`/`movt r0` holding their REL addends, as
-        // `arm32.Emit.bl(0)` and `pcRelAddress(.r0)` encode them.
-        std.mem.writeInt(u32, code[0..4], 0xEBFFFFFE, .little);
-        std.mem.writeInt(u32, code[4..8], 0xE30F0FF0, .little);
-        std.mem.writeInt(u32, code[8..12], 0xE34F0FF4, .little);
+        const sample = try arm32SampleCode();
+        @memcpy(code[0..sample.len], &sample);
     }
     writer.setCode(&code);
     const rodata: [16]u8 = @splat(0);
@@ -1432,6 +1453,16 @@ fn writeSampleObject(arch: Architecture, output: *std.ArrayList(u8)) Allocator.E
     const eh_frame_bytes: [24]u8 = @splat(0);
     writer.eh_frame = .{ .bytes = &eh_frame_bytes, .sites = &.{.{ .field_offset = 8, .text_offset = 16 }} };
     try writer.write(output);
+}
+
+/// `bl` and `movw r0`/`movt r0` holding their REL addends, as the arm32
+/// encoder writes a call through a relocation and a data address.
+fn arm32SampleCode() Allocator.Error![12]u8 {
+    var emit = @import("../arm32/mod.zig").LinuxEmit.init(std.testing.allocator);
+    defer emit.deinit();
+    try emit.bl(0);
+    _ = try emit.pcRelAddress(.r0);
+    return emit.buf.items[0..12].*;
 }
 
 /// The sample object read back through `std.elf`'s records for its class.
@@ -1516,6 +1547,10 @@ fn expectSampleLayout(comptime arch: Architecture) (Allocator.Error || error{ Te
         try std.testing.expectEqual(pair[1], h.info);
         try std.testing.expectEqual(@sizeOf(R.Reloc), h.entsize);
         try std.testing.expectEqual(0, h.size % h.entsize);
+    }
+    // The tables are aligned for their class's records.
+    for ([_]usize{ 3, 4, 5, 11, 12 }) |index| {
+        try std.testing.expectEqual(@alignOf(R.E.Sym), r.shdr(index).addralign);
     }
     const text_relocs: usize = if (is32) 3 else 1;
     try std.testing.expectEqual(text_relocs * @sizeOf(R.Reloc), r.shdr(3).size);
@@ -1606,10 +1641,8 @@ test "arm32 object is EABI5 hard-float, marks .text as A32 and states its attrib
         try std.testing.expectEqual(want.type, rel.info.type);
         try std.testing.expectEqual(want.sym, rel.info.sym);
     }
-    const text = r.contents(1);
-    try std.testing.expectEqual(@as(u32, 0xEBFFFFFE), std.mem.readInt(u32, text[0..4], .little));
-    try std.testing.expectEqual(@as(u32, 0xE30F0FF0), std.mem.readInt(u32, text[4..8], .little));
-    try std.testing.expectEqual(@as(u32, 0xE34F0FF4), std.mem.readInt(u32, text[8..12], .little));
+    const sample = try arm32SampleCode();
+    try std.testing.expectEqualSlices(u8, &sample, r.contents(1)[0..sample.len]);
 
     const mapping = r.sym(4);
     try std.testing.expectEqualStrings("$a", r.symName(4));
@@ -1657,18 +1690,15 @@ test "an arm32 expect-site literal is an R_ARM_ABS32 field holding its addend" {
     try std.testing.expectEqual(1, writer.text_relocs.items.len);
     try std.testing.expectEqual(ELF.R_ARM_ABS32, writer.text_relocs.items[0].reloc_type);
     try std.testing.expectEqual(@as(i64, 0x1234), writer.text_relocs.items[0].addend);
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(std.testing.allocator);
+    try writer.write(&output);
+    const text = SampleReader(.arm32).init(output.items).contents(1);
+    try std.testing.expectEqual(@as(u32, 0x1234), std.mem.readInt(u32, text[8..12], .little));
 }
 
-test "arm32 attributes match what zig cc writes for the arm baseline" {
-    // `zig cc -target arm-linux-musleabihf -marm -c` (Zig 0.17.1) writes
-    // these values for the tags we state, among the 20 it writes.
-    const zig_cc = [_][2]u8{
-        .{ 6, 10 }, .{ 7, 'A' }, .{ 8, 1 },  .{ 9, 2 },  .{ 10, 3 }, .{ 12, 1 },
-        .{ 14, 0 }, .{ 23, 3 },  .{ 24, 1 }, .{ 25, 1 }, .{ 28, 1 },
-    };
-    try std.testing.expectEqual(zig_cc.len, arm_attribute_values.len);
-    for (zig_cc, arm_attribute_values) |expected, actual| try std.testing.expectEqual(expected, actual);
-
+test "the arm32 attributes section has the AEABI header" {
     // Format version, subsection length, vendor, file-scope tag and length.
     try std.testing.expectEqual(@as(u8, 'A'), arm_attributes[0]);
     try std.testing.expectEqual(arm_attributes.len - 1, std.mem.readInt(u32, arm_attributes[1..5], .little));

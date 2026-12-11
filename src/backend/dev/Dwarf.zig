@@ -200,7 +200,7 @@ fn buildLineSection(
 
     // Line program: one sequence covering the whole text section.
     try buf.append(gpa, 0); // extended opcode
-    try appendUleb(&buf, gpa, 1 + @as(u64, addressBytes(address_width)));
+    try appendUleb(&buf, gpa, 1 + addressBytes(address_width));
     try buf.append(gpa, DW_LNE_set_address);
     try relocs.append(gpa, .{
         .section_offset = @intCast(buf.items.len),
@@ -391,10 +391,10 @@ fn buildInfoSection(
 }
 
 test "DWARF sections expose every linker-owned reference" {
-    inline for (.{ AddressWidth.eight, AddressWidth.four }) |width| try expectLinkerOwnedReferences(width);
+    for ([_]AddressWidth{ .eight, .four }) |width| try expectLinkerOwnedReferences(width);
 }
 
-fn expectLinkerOwnedReferences(comptime width: AddressWidth) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
+fn expectLinkerOwnedReferences(width: AddressWidth) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     const gpa = std.testing.allocator;
     const files = [_][]const u8{"main"};
     const entries = [_]LineEntry{
@@ -426,6 +426,12 @@ fn expectLinkerOwnedReferences(comptime width: AddressWidth) (Allocator.Error ||
     try std.testing.expectEqual(.text, sections.info_relocs[1].target);
     try std.testing.expectEqual(width, sections.info_relocs[1].width);
     try std.testing.expectEqual(.debug_line, sections.info_relocs[2].target);
+    // low_pc is an address of the target's width, then an 8-byte high_pc
+    // comes before stmt_list.
+    try std.testing.expectEqual(
+        addressBytes(width) + 8,
+        sections.info_relocs[2].section_offset - sections.info_relocs[1].section_offset,
+    );
     try std.testing.expectEqual(.four, sections.info_relocs[2].width);
     try std.testing.expectEqual(.text, sections.info_relocs[3].target);
     try std.testing.expectEqual(width, sections.info_relocs[3].width);

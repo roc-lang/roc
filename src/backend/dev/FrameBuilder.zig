@@ -111,7 +111,7 @@ pub const FramePointerPolicy = enum {
 /// // 3. Prepend prologue to body
 /// ```
 ///
-/// Callers: compileProcSpec, x86_64/CodeGen, aarch64/CodeGen
+/// Callers: compileProcSpec, x86_64/CodeGen, aarch64/CodeGen, arm32/CodeGen
 pub fn DeferredFrameBuilder(comptime EmitType: type) type {
     const machine_abi = EmitType.code_abi;
     const isa = machine_abi.isa();
@@ -747,7 +747,7 @@ pub fn DeferredFrameBuilder(comptime EmitType: type) type {
         /// Callee-saved register slots (for direct access if needed)
         pub const CALLEE_SAVED_SLOTS = switch (isa) {
             .x86_64, .arm32 => CalleeSavedInfo.SLOTS,
-            .aarch64 => @compileError("CALLEE_SAVED_SLOTS only available on x86_64"),
+            .aarch64 => @compileError("CALLEE_SAVED_SLOTS only available on x86_64 and arm32"),
         };
 
         /// Callee-saved register pairs (for direct access if needed)
@@ -789,8 +789,8 @@ fn X86_64CalleeSavedInfo(comptime is_windows: bool, comptime GeneralReg: type) t
     };
 }
 
-/// arm32 callee-saved register information: r4-r10 at fixed slots below fp,
-/// which is r11 itself.
+/// arm32 callee-saved register information: r4-r10 at fixed slots below fp;
+/// fp (r11) and lr are saved by the prologue's push.
 fn Arm32CalleeSavedInfo(comptime GeneralReg: type) type {
     return struct {
         pub const SLOTS = [_]struct { reg: GeneralReg, offset: i32 }{
@@ -1083,7 +1083,8 @@ test "DeferredFrameBuilder arm32 forms a frame size that is not a modified immed
     var emit = Emit.init(std.testing.allocator);
     defer emit.deinit();
     var frame = Builder.init();
-    // 1000 + 28, 8-aligned, is 0x408: two set bits an odd rotation apart.
+    // 1000 + 28, 8-aligned, is 0x408, bits 3 and 10: the 8-bit field holding
+    // both starts at bit 3, an odd rotation.
     frame.setStackSize(1000);
     _ = try frame.emitPrologue(&emit);
 
@@ -1149,6 +1150,29 @@ test "DeferredFrameBuilder arm32 removes its argument block before returning" {
     try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
     try want.ldrRegMem(.sp, .sp, 0);
     try want.addRegRegModImm(.sp, .sp, arm32.ModImm.of(24));
+    try want.ret();
+    try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
+}
+
+test "DeferredFrameBuilder arm32 removes an argument block that is not a modified immediate through r12" {
+    const Emit = arm32.LinuxEmit;
+    const Builder = DeferredFrameBuilder(Emit);
+
+    var emit = Emit.init(std.testing.allocator);
+    defer emit.deinit();
+    var frame = Builder.init();
+    // 0x404, bits 2 and 10, is too wide for one 8-bit field.
+    frame.setCalleePop(0x404);
+    try frame.emitEpilogue(&emit);
+
+    var want = Emit.init(std.testing.allocator);
+    defer want.deinit();
+    try want.movRegReg(.sp, .fp);
+    try want.pop(Emit.GeneralReg.fp.listBit() | Emit.GeneralReg.lr.listBit());
+    try want.ldrRegMem(.sp, .sp, 0);
+    try std.testing.expectEqual(@as(?arm32.ModImm, null), arm32.ModImm.encode(0x404));
+    try want.movRegImm32(.ip, 0x404);
+    try want.addRegRegReg(.sp, .sp, .ip);
     try want.ret();
     try std.testing.expectEqualSlices(u8, want.buf.items, emit.buf.items);
 }

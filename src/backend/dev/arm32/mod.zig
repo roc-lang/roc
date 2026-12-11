@@ -3,6 +3,7 @@
 //! This module provides arm32-specific:
 //! - Register definitions (GeneralReg, the banked S/D/Q float file)
 //! - Instruction encoding (Emit)
+//! - Register roles (Call - AAPCS32 VFP)
 
 const std = @import("std");
 
@@ -26,6 +27,8 @@ pub const NeonThreeSame = @import("Emit.zig").NeonThreeSame;
 pub const NeonThreeDiff = @import("Emit.zig").NeonThreeDiff;
 pub const NeonNarrow = @import("Emit.zig").NeonNarrow;
 pub const fitsImmediate = @import("Emit.zig").fitsImmediate;
+pub const emitAddImm = @import("Emit.zig").emitAddImm;
+pub const reachable = @import("Emit.zig").reachable;
 
 /// The AAPCS32 registers and the roles the dev backend gives them.
 pub const Call = @import("Call.zig");
