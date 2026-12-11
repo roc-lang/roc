@@ -305,10 +305,9 @@ const Pass = struct {
         for (0..proc_count) |proc_index| {
             const group = groups.find(@intCast(proc_index));
             for (stmts.items[stmt_starts[proc_index]..stmt_starts[proc_index + 1]]) |stmt| {
-                const call = switch (self.store.getCFStmtImmediate(stmt).*) {
-                    .assign_call => |call| call,
-                    else => continue,
-                };
+                const stmt_value = self.store.getCFStmtImmediate(stmt);
+                if (stmt_value.* != .assign_call) continue;
+                const call = stmt_value.assign_call;
                 const callee_index = @backingInt(call.proc);
                 if (callee_index >= proc_count) tagReachabilityInvariant("callee proc id exceeded proc table");
                 succs[succ_fill[group]] = groups.find(callee_index);
@@ -1180,7 +1179,7 @@ test "tag reachability retains branches for erased call results" {
 /// also constructs a tag of its own and returns either it or its callee's
 /// result, like a chain of `Try`-returning helpers. Returns the number of
 /// statement analyses `run` performed.
-fn analyzedStatementsForCallChain(depth: u32, construct_each_hop: bool) !usize {
+fn analyzedStatementsForCallChain(depth: u32, construct_each_hop: bool) (Allocator.Error || error{TestExpectedEqual})!usize {
     var f = try TestProgram.init(testing.allocator);
     defer f.deinit();
     const store = &f.result.store;
@@ -1238,7 +1237,7 @@ fn analyzedStatementsForCallChain(depth: u32, construct_each_hop: bool) !usize {
     return analyzed_statements - before;
 }
 
-fn expectLinearCallChainAnalysis(construct_each_hop: bool) !void {
+fn expectLinearCallChainAnalysis(construct_each_hop: bool) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
     const small = try analyzedStatementsForCallChain(32, construct_each_hop);
     const medium = try analyzedStatementsForCallChain(64, construct_each_hop);
     const large = try analyzedStatementsForCallChain(128, construct_each_hop);
