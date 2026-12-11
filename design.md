@@ -27162,13 +27162,14 @@ multiply-high is one LIR operation, `u128_mul_high`, which every backend
 implements from four 64-by-64-bit products.
 
 A Dec multiplication by a literal `±m / 10^k` (its digits with trailing zeros
-removed, while `10^k * m` fits in 128 bits) computes `|x| * m / 10^k`
-truncated toward zero as `q * m + (r * m) / 10^k`, where `|x| = q * 10^k + r`.
-Both divisions are by the constant `10^k`, `r * m` always fits, and only the
-final product and sum can exceed 128 bits; the pass checks those, and the
-sign-dependent Dec bound, with the overflow predicates and a comparison, and
-crashes with the message the general multiplication crashes with. A check the
-literal's size rules out is not emitted.
+removed) is `|x| * m / 10^k` truncated toward zero, with the result's sign:
+one 128-bit multiply and one division by the constant `10^k`. That is exact
+while `|x| * m` fits in 128 bits and the quotient is at most the largest Dec,
+and the pass computes the largest `|x|` for which both hold. One comparison
+against it chooses between the scaled product and, on a cold branch, the
+general multiplication, which gives the result or the overflow crash for
+larger operands. The two branches meet at a join whose parameter is the
+multiplication's result.
 
 ### Plain arithmetic always crashes on overflow
 

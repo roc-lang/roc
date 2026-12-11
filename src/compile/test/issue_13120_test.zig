@@ -114,8 +114,10 @@ test "issue 13120: I128 division by the constant 100 emits no generic 128-bit di
     }
 }
 
-/// The low-level operations of `store` that divide a 128-bit integer or
-/// multiply a Dec, and whether any multiply-high appears.
+/// The first low-level operation of `store` that divides a 128-bit integer
+/// in general, or multiplies a Dec in general other than as the cold branch
+/// past a literal multiplication's fast path, and whether any multiply-high
+/// appears.
 const LoweredArithmetic = struct {
     general: ?lir.LIR.LowLevel = null,
     multiply_high: bool = false,
@@ -125,17 +127,23 @@ var lowered_arithmetic: LoweredArithmetic = .{};
 
 fn inspectArithmetic(store: *const lir.LirStore, _: *const @import("layout").Store) harness.LowerToLirHarnessError!void {
     lowered_arithmetic = .{};
-    for (store.getCFStmts()) |stmt| {
+    const stmts = store.getCFStmts();
+    var cold_branches = std.AutoHashMap(lir.LIR.CFStmtId, void).init(std.testing.allocator);
+    defer cold_branches.deinit();
+    for (stmts) |stmt| {
+        if (stmt == .switch_stmt and stmt.switch_stmt.default_is_cold) try cold_branches.put(stmt.switch_stmt.default_branch, {});
+    }
+    for (stmts, 0..) |stmt, index| {
         if (stmt != .assign_low_level) continue;
         const assign = stmt.assign_low_level;
         if (assign.op == .u128_mul_high) lowered_arithmetic.multiply_high = true;
         const result_layout = store.getLocal(assign.target).layout_idx;
-        const divides = switch (assign.op) {
+        const general = switch (assign.op) {
             .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked => result_layout == .i128 or result_layout == .u128,
-            .dec_mul => true,
+            .dec_mul => !cold_branches.contains(@fromBackingInt(@intCast(index))),
             else => false,
         };
-        if (divides and lowered_arithmetic.general == null) lowered_arithmetic.general = assign.op;
+        if (general and lowered_arithmetic.general == null) lowered_arithmetic.general = assign.op;
     }
 }
 

@@ -16,11 +16,12 @@
 //!   by zero and the one quotient, `lowest // -1`, that does not fit.
 //! - A Dec multiplication with such a local as one operand. A Dec is its
 //!   value times 10^18, so multiplying by the literal `±m / 10^k` (its digits
-//!   with trailing zeros removed) is `x * m / 10^k`, truncated toward zero.
-//!   With `|x| = q * 10^k + r`, that is `q * m + (r * m) / 10^k`, where both
-//!   divisions are by a constant and nothing overflows 128 bits until the
-//!   final sum. A product that does not fit in a Dec crashes with the message
-//!   the general multiplication crashes with.
+//!   with trailing zeros removed) is `x * m / 10^k`, truncated toward zero:
+//!   one 128-bit multiply and one division by a constant. That is exact
+//!   while `|x| * m` fits in 128 bits and the quotient fits in a Dec, which
+//!   one comparison of `|x|` against a bound computed here decides. A larger
+//!   operand takes the general multiplication on a cold branch, which gives
+//!   its result or its overflow crash.
 //!
 //! Every result, and every crash, equals the general operation's, so the
 //! rewrite is the same whatever backend or optimization level consumes the
@@ -38,7 +39,6 @@ const DivisionByConstant = @import("division_by_constant.zig");
 const Allocator = std.mem.Allocator;
 const LIR = core.LIR;
 const LirStore = core.LirStore;
-const CheckedArithmetic = core.CheckedArithmetic;
 const GuardedList = LirStore.GuardedList;
 const CFStmtId = LIR.CFStmtId;
 const LocalId = LIR.LocalId;
@@ -76,6 +76,10 @@ const Pass = struct {
     candidates: std.ArrayList(CFStmtId),
     /// Locals added to the procedure, in creation order.
     fresh: std.ArrayList(LocalId),
+    /// Joins added to the procedure.
+    fresh_joins: std.ArrayList(LIR.JoinPoint),
+    /// The procedure's lowest join-point id that no join uses.
+    next_join: u32,
 
     fn init(store: *LirStore) Pass {
         return .{
@@ -86,6 +90,8 @@ const Pass = struct {
             .copy_sources = collections.DenseMap(LocalId, LocalId).init(store.allocator),
             .candidates = .empty,
             .fresh = .empty,
+            .fresh_joins = .empty,
+            .next_join = 0,
         };
     }
 
@@ -95,6 +101,7 @@ const Pass = struct {
         self.copy_sources.deinit();
         self.candidates.deinit(self.allocator);
         self.fresh.deinit(self.allocator);
+        self.fresh_joins.deinit(self.allocator);
     }
 
     fn noteDefinition(self: *Pass, local: LocalId) ResourceError!void {
@@ -133,6 +140,8 @@ const Pass = struct {
         self.copy_sources.clearRetainingCapacity();
         self.candidates.clearRetainingCapacity();
         self.fresh.clearRetainingCapacity();
+        self.fresh_joins.clearRetainingCapacity();
+        self.next_join = 0;
 
         const args = self.store.getLocalSpan(self.store.getProcSpecImmediate(proc_id).args);
         for (0..GuardedList.borrowLen(args)) |index| try self.noteDefinition(GuardedList.at(args, index));
@@ -152,17 +161,43 @@ const Pass = struct {
                 .assign_low_level => |assign| if (LirStore.isLiteralOperandCandidate(assign.op)) {
                     try self.candidates.append(self.allocator, stmt_id);
                 },
+                .join => |join| self.next_join = @max(self.next_join, @backingInt(join.id) + 1),
                 else => {},
             }
         }
         if (self.candidates.items.len == 0) return false;
 
+        // The store records the shapes of the statements it adds; the ones
+        // this procedure gains are merged into its shapes.
+        const outer_shapes = self.store.shapes;
+        self.store.shapes = .{};
+        defer self.store.shapes = outer_shapes;
         var rewrote = false;
         for (self.candidates.items) |stmt_id| {
             if (try self.rewriteCandidate(stmt_id)) rewrote = true;
         }
+        const spec = self.store.getProcSpecPtr(proc_id);
+        spec.shapes = spec.shapes.merged(self.store.shapes);
         if (self.fresh.items.len != 0) try self.appendFrameLocals(proc_id);
+        if (self.fresh_joins.items.len != 0) try self.appendJoinPoints(proc_id);
         return rewrote;
+    }
+
+    fn freshJoin(self: *Pass) LIR.JoinPointId {
+        const id: LIR.JoinPointId = @fromBackingInt(self.next_join);
+        self.next_join = std.math.add(u32, self.next_join, 1) catch base.invariant("{s}", .{"join-point id space exhausted"});
+        return id;
+    }
+
+    fn appendJoinPoints(self: *Pass, proc_id: LIR.LirProcSpecId) ResourceError!void {
+        const old = self.store.getJoinPointSpan(self.store.getProcSpecImmediate(proc_id).join_points);
+        const old_len = GuardedList.borrowLen(old);
+        const merged = try self.allocator.alloc(LIR.JoinPoint, old_len + self.fresh_joins.items.len);
+        defer self.allocator.free(merged);
+        for (0..old_len) |index| merged[index] = GuardedList.at(old, index);
+        @memcpy(merged[old_len..], self.fresh_joins.items);
+        const span = try self.store.addJoinPointSpan(merged);
+        self.store.getProcSpecPtr(proc_id).join_points = span;
     }
 
     /// The value a literal assignment gives a 128-bit integer or Dec local.
@@ -204,11 +239,16 @@ const Pass = struct {
         var lowering = Lowering.init(self, self.store.stmtOrigin(stmt_id));
         defer lowering.deinit();
         const result = switch (assign.op) {
-            .dec_mul => blk: {
+            .dec_mul => {
                 if (target_layout != .dec) return false;
-                if (self.decFactor(rhs)) |factor| break :blk try lowering.decMulByLiteral(lhs, factor);
-                if (self.decFactor(lhs)) |factor| break :blk try lowering.decMulByLiteral(rhs, factor);
-                return false;
+                const x, const factor = if (self.decFactor(rhs)) |factor|
+                    .{ lhs, factor }
+                else if (self.decFactor(lhs)) |factor|
+                    .{ rhs, factor }
+                else
+                    return false;
+                try lowering.decMulByLiteral(stmt_id, assign, x, factor);
+                return true;
             },
             .num_div_by,
             .num_div_by_checked,
@@ -241,7 +281,7 @@ const Pass = struct {
     }
 
     /// The factor a Dec literal operand multiplies by, or null when `local`
-    /// holds no Dec literal this pass can multiply by.
+    /// holds no Dec literal.
     fn decFactor(self: *const Pass, local: LocalId) ?DecFactor {
         if (self.store.getLocal(local).layout_idx != .dec) return null;
         const attos = self.literalOf(local) orelse return null;
@@ -253,9 +293,16 @@ const Pass = struct {
             places -= 1;
         }
         const scale = std.math.powi(u128, 10, places) catch unreachable; // 10^18 fits in 128 bits
-        // `(|x| mod 10^places) * digits` must fit in 128 bits.
-        _ = std.math.mul(u128, scale, digits) catch return null;
-        return .{ .negative = attos < 0, .digits = digits, .scale = scale };
+        // The largest magnitude whose product with `digits` fits in 128 bits
+        // and whose quotient by `scale` is at most the largest Dec.
+        const fits_u128 = std.math.maxInt(u128) / digits;
+        const fits_dec = (@as(u256, 1 << 127) * scale - 1) / digits;
+        return .{
+            .negative = attos < 0,
+            .digits = digits,
+            .scale = scale,
+            .fast_limit = @intCast(@min(fits_u128, fits_dec)),
+        };
     }
 };
 
@@ -264,11 +311,12 @@ const DecFactor = struct {
     negative: bool,
     digits: u128,
     scale: u128,
+    /// The largest magnitude of the other operand's attos whose product is
+    /// computed as `magnitude * digits / scale` in 128 bits.
+    fast_limit: u128,
 };
 
 const DivisionKind = enum { quotient, remainder, modulo };
-
-const i128_max: u128 = std.math.maxInt(i128);
 
 /// One rewrite's statements, built in order and committed as a chain that
 /// replaces the rewritten statement.
@@ -281,9 +329,6 @@ const Lowering = struct {
         literal: struct { target: LocalId, value: LIR.LiteralValue },
         low_level: struct { target: LocalId, op: LowLevel, args: [2]LocalId, arg_count: u2 },
         copy: struct { target: LocalId, source: LocalId },
-        /// Continue when `condition` is false; crash with the Dec
-        /// multiplication overflow message when it is true.
-        crash_if: LocalId,
     };
 
     fn init(pass: *Pass, origin: LIR.StmtOrigin) Lowering {
@@ -330,10 +375,6 @@ const Lowering = struct {
         if (amount == 0) return value;
         const op: LowLevel = if (layout_idx == .i128) .num_shift_right_by else .num_shift_right_zf_by;
         return self.binary(layout_idx, op, value, try self.literal(.u8, amount));
-    }
-
-    fn crashIf(self: *Lowering, condition: LocalId) ResourceError!void {
-        try self.steps.append(self.pass.allocator, .{ .crash_if = condition });
     }
 
     /// `(value ^ mask) - mask` for a mask of all zeros or all ones: `value`
@@ -414,51 +455,64 @@ const Lowering = struct {
         return self.binary(.i128, .num_int_add_wrap, remainder, adjustment);
     }
 
-    /// `x * factor` for a Dec `x`, truncated toward zero, crashing exactly
-    /// when the general multiplication does.
-    fn decMulByLiteral(self: *Lowering, x: LocalId, factor: DecFactor) ResourceError!LocalId {
+    /// Replace the Dec multiplication `stmt_id` of `x` by `factor` with
+    ///
+    ///     join done(target) = <the multiplication's continuation>
+    ///     magnitude = |attos of x|
+    ///     switch magnitude > fast_limit
+    ///         false: target = ±(magnitude * digits / scale); jump done
+    ///         else (cold): target = the multiplication itself; jump done
+    ///
+    /// Up to `fast_limit` the scaled product is exact and fits in a Dec, so
+    /// it is the general multiplication's result. Past it, the general
+    /// multiplication gives the result or the crash.
+    fn decMulByLiteral(self: *Lowering, stmt_id: CFStmtId, assign: @FieldType(LIR.CFStmt, "assign_low_level"), x: LocalId, factor: DecFactor) ResourceError!void {
+        const store = self.pass.store;
+        const allocator = self.pass.allocator;
+        const join_id = self.pass.freshJoin();
+        const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, self.origin);
+
         const attos = try self.unary(.i128, .dec_to_attos, x);
         const sign = try self.shiftRight(.i128, attos, 127);
         const magnitude = try self.unary(.u128, .i128_to_u128_wrap, try self.negateWhere(.i128, attos, sign));
+        const too_large = try self.binary(.bool, .num_is_gt, magnitude, try self.unsignedLiteral(factor.fast_limit));
+        const prefix_len = self.steps.items.len;
 
-        // |x| = whole * scale + part, so |x| * digits / scale is
-        // whole * digits + (part * digits) / scale.
-        const whole = try self.unsignedQuotient(magnitude, factor.scale);
-        const largest_whole = (@as(u128, 1) << 127) / factor.scale;
-        var sum: LocalId = undefined;
-        if (factor.digits == 1) {
-            sum = whole;
-        } else {
-            const digits = try self.unsignedLiteral(factor.digits);
-            if ((std.math.mul(u128, largest_whole, factor.digits) catch null) == null) {
-                try self.crashIf(try self.binary(.bool, .num_int_mul_overflows, whole, digits));
-            }
-            sum = try self.binary(.u128, .num_int_mul_wrap, whole, digits);
-            if (factor.scale != 1) {
-                const part = try self.unsignedRemainder(magnitude, whole, factor.scale);
-                const part_product = try self.binary(.u128, .num_int_mul_wrap, part, digits);
-                const part_quotient = try self.unsignedQuotient(part_product, factor.scale);
-                // The part's quotient is below `digits`.
-                const largest_sum = std.math.mul(u128, largest_whole, factor.digits) catch null;
-                const sum_may_overflow = if (largest_sum) |largest|
-                    (std.math.add(u128, largest, factor.digits - 1) catch null) == null
-                else
-                    true;
-                if (sum_may_overflow) {
-                    try self.crashIf(try self.binary(.bool, .num_int_add_overflows, sum, part_quotient));
-                }
-                sum = try self.binary(.u128, .num_int_add_wrap, sum, part_quotient);
-            }
-        }
-
-        // All ones exactly when the product is negative. A negative Dec
-        // reaches one unit further than a positive one.
+        // The scaled product, with the sign of the general result.
+        const product = if (factor.digits == 1) magnitude else try self.binary(.u128, .num_int_mul_wrap, magnitude, try self.unsignedLiteral(factor.digits));
+        const quotient = try self.unsignedQuotient(product, factor.scale);
         const result_sign = if (factor.negative) try self.unary(.i128, .num_bitwise_not, sign) else sign;
-        const result_mask = try self.unary(.u128, .i128_to_u128_wrap, result_sign);
-        const limit = try self.binary(.u128, .num_int_sub_wrap, try self.unsignedLiteral(i128_max), result_mask);
-        try self.crashIf(try self.binary(.bool, .num_is_gt, sum, limit));
-        const signed_bits = try self.negateWhere(.u128, sum, result_mask);
-        return self.unary(.dec, .dec_from_attos, try self.unary(.i128, .u128_to_i128_wrap, signed_bits));
+        const signed_attos = try self.negateWhere(.i128, try self.unary(.i128, .u128_to_i128_wrap, quotient), result_sign);
+        const scaled = try self.unary(.dec, .dec_from_attos, signed_attos);
+        const fast_tail = try store.addCFStmt(.{ .set_local = .{ .target = assign.target, .value = scaled, .mode = .initialize_join_param, .next = jump } }, self.origin);
+        const fast = try self.chain(self.steps.items[prefix_len..], fast_tail);
+        self.steps.shrinkRetainingCapacity(prefix_len);
+
+        const general = try self.fresh(.dec);
+        const general_tail = try store.addCFStmt(.{ .set_local = .{ .target = assign.target, .value = general, .mode = .initialize_join_param, .next = jump } }, self.origin);
+        const general_mul = try store.addCFStmt(.{ .assign_low_level = .{
+            .target = general,
+            .op = assign.op,
+            .rc_effect = assign.rc_effect,
+            .args = assign.args,
+            .extra = assign.extra,
+            .next = general_tail,
+        } }, self.origin);
+
+        const choose = try store.addCFStmt(.{ .switch_stmt = .{
+            .cond = too_large,
+            .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = fast }}),
+            .default_branch = general_mul,
+            .default_is_cold = true,
+        } }, self.origin);
+        const params = try store.addLocalSpan(&.{assign.target});
+        try self.pass.fresh_joins.append(allocator, .{ .id = join_id, .params = params, .body = assign.next });
+        try store.replaceCFStmt(stmt_id, .{ .join = .{
+            .id = join_id,
+            .params = params,
+            .body = assign.next,
+            .remainder = try self.chain(self.steps.items, choose),
+        } }, self.origin);
     }
 
     /// Replace `stmt_id` with the built statements, the last of which leaves
@@ -473,7 +527,7 @@ const Lowering = struct {
                 step.target = target;
                 break :blk true;
             } else false,
-            .literal, .copy, .crash_if => false,
+            .literal, .copy => false,
         } else false;
         if (retargeted) {
             const fresh_locals = &self.pass.fresh;
@@ -483,13 +537,20 @@ const Lowering = struct {
             try self.steps.append(allocator, .{ .copy = .{ .target = target, .source = result } });
         }
 
+        const steps = self.steps.items;
+        try store.replaceCFStmt(stmt_id, try self.statement(steps[0], try self.chain(steps[1..], next)), self.origin);
+    }
+
+    /// Add `steps` as statements in order, the last continuing to `next`,
+    /// and return the first; `next` when there are none.
+    fn chain(self: *Lowering, steps: []const Step, next: CFStmtId) ResourceError!CFStmtId {
         var continuation = next;
-        var index = self.steps.items.len;
-        while (index > 1) {
+        var index = steps.len;
+        while (index > 0) {
             index -= 1;
-            continuation = try store.addCFStmt(try self.statement(self.steps.items[index], continuation), self.origin);
+            continuation = try self.pass.store.addCFStmt(try self.statement(steps[index], continuation), self.origin);
         }
-        try store.replaceCFStmt(stmt_id, try self.statement(self.steps.items[0], continuation), self.origin);
+        return continuation;
     }
 
     fn statement(self: *Lowering, step: Step, next: CFStmtId) ResourceError!LIR.CFStmt {
@@ -504,17 +565,6 @@ const Lowering = struct {
                 .next = next,
             } },
             .copy => |copy| .{ .assign_ref = .{ .target = copy.target, .op = LIR.RefOp.local(copy.source), .next = next } },
-            .crash_if => |condition| blk: {
-                const crash = try store.addCFStmt(.{ .crash = .{
-                    .msg = .{ .literal = try store.insertString(CheckedArithmetic.dec_mul_overflow_message) },
-                } }, self.origin);
-                break :blk .{ .switch_stmt = .{
-                    .cond = condition,
-                    .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = next }}),
-                    .default_branch = crash,
-                    .default_is_cold = true,
-                } };
-            },
         };
     }
 };

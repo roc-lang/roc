@@ -7867,7 +7867,7 @@ pub const Interpreter = struct {
             .abs_diff => if (av > bv) av -% bv else bv -% av,
             .mul => blk: {
                 const result = RocDec.mulWithOverflow(RocDec{ .num = av }, RocDec{ .num = bv });
-                if (result.has_overflowed) return self.triggerCrash(CheckedArithmetic.dec_mul_overflow_message);
+                if (result.has_overflowed) return self.triggerCrash("Decimal multiplication overflowed!");
                 break :blk result.value.num;
             },
             .div => self.callDecBinaryBuiltin(builtins.dec.divC, av, bv),
