@@ -1989,11 +1989,12 @@ pub fn cloneCallVariant(
 /// counting reads, beginning with every statement it has already visited,
 /// and it records each match. Once every reachable statement is counted, the
 /// recorded matches whose chains pass `chainIsSingleUse` are fused in walk
-/// order. Deferring the fusions changes nothing: a fusion rewrites only its
-/// own call statement, which no other match's alias chain or consumer can
-/// pass through, and the fused call reads the call's arguments and the
-/// consumer's leading argument exactly as the call and the consumer did, so
-/// the only counts a fusion changes are its own chain's.
+/// order. Fusing after the walk gives each match the answer it would get at
+/// its own turn: a fusion rewrites only its own call statement, which no
+/// other match's alias chain or consumer can pass through, and the fused
+/// call reads the call's arguments and the consumer's leading argument
+/// exactly as the call and the consumer did, so the only counts a fusion
+/// changes are its own chain's.
 pub fn CallResultFusion(comptime Spec: type) type {
     return struct {
         const Self = @This();
