@@ -333,6 +333,15 @@ const watcher_os: WatcherOs = switch (builtin.os.tag) {
     => @compileError("Unsupported platform for file watching"),
 };
 
+/// The most symlinks the operating system follows while resolving one path
+/// before it fails with `ELOOP`: Linux's `MAXSYMLINKS`, Darwin's and the
+/// BSDs' `MAXSYMLINKS`, and Windows' reparse point limit.
+pub const max_symlink_hops: u8 = switch (watcher_os) {
+    .linux => 40,
+    .windows => 63,
+    .macos, .kqueue => 32,
+};
+
 /// High-performance filesystem watcher for .roc files
 /// Supports recursive directory watching and exact compiler input coverage.
 pub const Watcher = struct {
@@ -1994,12 +2003,12 @@ test "exact inputs follow symlinks exactly as far as the operating system does" 
     // `c<i>` reaches the target through a chain of `i` symlinks.
     var name_buf: [16]u8 = undefined;
     var link_buf: [16]u8 = undefined;
-    for (1..Inputs.max_symlink_hops + 2) |i| {
+    for (1..max_symlink_hops + 2) |i| {
         const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{i});
         const link = if (i == 1) "target" else try std.fmt.bufPrint(&link_buf, "c{d}", .{i - 1});
         try tmp.dir.symLink(io, link, name, .{});
     }
-    for ([_]usize{ Inputs.max_symlink_hops, Inputs.max_symlink_hops + 1 }) |hops| {
+    for ([_]usize{ max_symlink_hops, max_symlink_hops + 1 }) |hops| {
         const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{hops});
         const opens = if (tmp.dir.openFile(io, name, .{})) |file| opened: {
             file.close(io);
@@ -2008,7 +2017,7 @@ test "exact inputs follow symlinks exactly as far as the operating system does" 
             error.SymLinkLoop => false,
             else => return err,
         };
-        try std.testing.expectEqual(hops == Inputs.max_symlink_hops, opens);
+        try std.testing.expectEqual(hops == max_symlink_hops, opens);
         const input = try std.fs.path.join(a, &.{ root, name });
         defer a.free(input);
         var inputs = try Inputs.init(a, io, &.{input});

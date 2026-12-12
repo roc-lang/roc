@@ -6,6 +6,7 @@ const std = @import("std");
 const Inputs = @This();
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
+const max_symlink_hops = @import("watch.zig").max_symlink_hops;
 
 allocator: Allocator,
 io: std.Io,
@@ -155,15 +156,6 @@ fn nodeFor(self: *Inputs, path: []const u8, input: usize) Error!*Node {
     }
     return node;
 }
-
-/// The most symlinks the operating system follows while resolving one path
-/// before it fails with `ELOOP` (Linux `MAXSYMLINKS`, the BSDs' and Darwin's
-/// `MAXSYMLINKS`, and Windows' reparse point limit).
-pub const max_symlink_hops: u8 = switch (builtin.os.tag) {
-    .linux => 40,
-    .windows => 63,
-    else => 32,
-};
 
 /// Resolve `path` through the input graph, growing one path buffer a
 /// component at a time. Returns the owned resolved path, or null when the
