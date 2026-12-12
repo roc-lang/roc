@@ -15488,8 +15488,8 @@ pub const MonoLlvmCodeGen = struct {
     /// architecture and pointer width: wasm32 and 64-bit targets only. A
     /// procedure's arguments past its registers need the target's register
     /// budget (`layout.abi.markRegisterOverflow`), which arm32 does not have
-    /// yet, so every command that would compile procedures checks this before
-    /// it does. The run shim compiles no procedures, so it is generated for
+    /// yet, so everything that would compile procedures checks this before it
+    /// does. The run shim compiles no procedures, so it is generated for
     /// arm32 too.
     pub fn compilesProceduresFor(arch: std.Target.Cpu.Arch, ptr_bit_width: u16) bool {
         return arch == .wasm32 or ptr_bit_width == 64;
@@ -18366,23 +18366,6 @@ test "only loop-free, call-free helpers qualify as always-inline leaves" {
         for (0..store.getProcSpecs().len) |proc_index| {
             try std.testing.expect(!codegen.inlineEverywhere(@fromBackingInt(@intCast(proc_index))));
         }
-    }
-}
-
-test "procedures compile only for wasm32 and 64-bit targets" {
-    const cases = [_]struct { target: roc_target.RocTarget, compiles: bool }{
-        .{ .target = .arm32musl, .compiles = false },
-        .{ .target = .arm32linux, .compiles = false },
-        .{ .target = .x64musl, .compiles = true },
-        .{ .target = .arm64linux, .compiles = true },
-        .{ .target = .wasm32, .compiles = true },
-    };
-    for (cases) |case| {
-        // `roc build` asks with its target; the commands that run code in
-        // this process ask with the host's `std.Target`.
-        try std.testing.expectEqual(case.compiles, MonoLlvmCodeGen.compilesProceduresFor(case.target.toCpuArch(), case.target.ptrBitWidth()));
-        const target = try std.zig.system.resolveTargetQuery(std.testing.io, case.target.llvmTargetQuery());
-        try std.testing.expectEqual(case.compiles, MonoLlvmCodeGen.compilesProceduresFor(target.cpu.arch, target.ptrBitWidth()));
     }
 }
 

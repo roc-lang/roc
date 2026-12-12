@@ -68,6 +68,10 @@ pub const GlueArgs = struct {
     platform_path: []const u8,
     report_config: reporting.ReportingConfig,
     opt: GlueOpt = .dev,
+    /// The host that loads the plugin `--opt=size|speed` compiles: callers
+    /// pass the compiler's own architecture and pointer width.
+    host_arch: std.Target.Cpu.Arch,
+    host_ptr_bit_width: u16,
     specialization_strategy: base.SpecializationStrategy = .lss,
     no_cache: bool = false,
     /// Prebuilt plugin object from a `roc install`ed glue spec. When set, it
@@ -122,12 +126,12 @@ pub const GlueError = error{
     CompilationFailed,
     CodeTooLarge,
     DevBackendUnavailable,
+    LlvmBackendUnavailable,
     GluePluginUnavailable,
     GluePluginStampMismatch,
     ModuleRetrieval,
     OutOfMemory,
     WriteFailed,
-    UnsupportedHost,
 };
 
 /// Print platform glue information for a platform's main.roc file using the checked-artifact pipeline.
@@ -148,21 +152,28 @@ pub fn rocGlue(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, a
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
             error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}),
             error.DevBackendUnavailable => stderr.print("Error: The dev backend is not available for this host.\n", .{}),
+            error.LlvmBackendUnavailable => stderr.print(
+                "Error: roc glue --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
+                .{ @tagName(args.opt), @tagName(args.host_arch), args.host_ptr_bit_width },
+            ),
             error.GluePluginUnavailable => stderr.print("Error: Could not load the compiled glue plugin.\n", .{}),
             error.GluePluginStampMismatch => stderr.print("Error: The compiled glue plugin did not match this compiler.\n", .{}),
             error.ModuleRetrieval => stderr.print("Error: Failed to get compiled modules\n", .{}),
             error.OutOfMemory => stderr.print("Error: Out of memory\n", .{}),
             error.WriteFailed => stderr.print("Error: Write failed\n", .{}),
-            error.UnsupportedHost => stderr.print(
-                "Error: roc glue --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
-                .{ @tagName(args.opt), @tagName(builtin.target.cpu.arch), builtin.target.ptrBitWidth() },
-            ),
         }) catch {};
         return err;
     };
 }
 
 fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, args: GlueArgs, std_io: std.Io) GlueError!void {
+    // Unless the caller supplies its own generator or an installed plugin is
+    // given, the optimized levels compile the spec into an LLVM plugin below,
+    // so a host LLVM compiles no procedures for is refused before any work.
+    if (args.generator == null and args.installed_plugin_path == null and args.opt != .dev) {
+        try requireLlvmPluginHost(args.host_arch, args.host_ptr_bit_width);
+    }
+
     // 0. Validate glue spec file exists
     std.Io.Dir.cwd().access(std_io, args.glue_spec, .{}) catch {
         return error.GlueSpecNotFound;
@@ -626,15 +637,21 @@ pub fn buildGlueSpecPluginFile(
     glue_spec: []const u8,
     output_path: []const u8,
     opt: GlueOpt,
+    host_arch: std.Target.Cpu.Arch,
+    host_ptr_bit_width: u16,
     report_config: reporting.ReportingConfig,
     std_io: std.Io,
 ) GlueError!void {
-    buildGlueSpecPluginFileInner(gpa, stderr, glue_spec, output_path, opt, report_config, std_io) catch |err| {
+    buildGlueSpecPluginFileInner(gpa, stderr, glue_spec, output_path, opt, host_arch, host_ptr_bit_width, report_config, std_io) catch |err| {
         (switch (err) {
             error.GlueSpecNotFound => printPath(gpa, stderr, "Error: Glue spec file not found: '{s}'\n", glue_spec, report_config),
             error.BuildEnvInit => stderr.print("Error: Failed to initialize build environment\n", .{}),
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
             error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}),
+            error.LlvmBackendUnavailable => stderr.print(
+                "Error: Building a glue plugin with --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
+                .{ @tagName(opt), @tagName(host_arch), host_ptr_bit_width },
+            ),
             error.OutOfMemory => stderr.print("Error: Out of memory\n", .{}),
             error.WriteFailed => stderr.print("Error: Write failed\n", .{}),
             error.DevBackendUnavailable,
@@ -647,10 +664,6 @@ pub fn buildGlueSpecPluginFile(
             error.PlatformPathResolution,
             error.TempDirCreation,
             => stderr.print("Error: {s}\n", .{@errorName(err)}),
-            error.UnsupportedHost => stderr.print(
-                "Error: Building a glue plugin with --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
-                .{ @tagName(opt), @tagName(builtin.target.cpu.arch), builtin.target.ptrBitWidth() },
-            ),
         }) catch {};
         return err;
     };
@@ -662,10 +675,13 @@ fn buildGlueSpecPluginFileInner(
     glue_spec: []const u8,
     output_path: []const u8,
     opt: GlueOpt,
+    host_arch: std.Target.Cpu.Arch,
+    host_ptr_bit_width: u16,
     report_config: reporting.ReportingConfig,
     std_io: std.Io,
 ) GlueError!void {
     if (builtin.target.os.tag == .freestanding) return error.GluePluginUnavailable;
+    try requireLlvmPluginHost(host_arch, host_ptr_bit_width);
 
     var spec = try compileGlueSpec(gpa, stderr, glue_spec, false, report_config, InstalledGlueSpec.strategy, std_io);
     defer spec.deinit(gpa);
@@ -946,6 +962,12 @@ const InstalledGlueSpec = struct {
     }
 };
 
+/// Refuses a glue plugin LLVM would compile for a host whose architecture and
+/// pointer width it compiles no Roc procedures for.
+fn requireLlvmPluginHost(host_arch: std.Target.Cpu.Arch, host_ptr_bit_width: u16) GlueError!void {
+    if (!llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(host_arch, host_ptr_bit_width)) return error.LlvmBackendUnavailable;
+}
+
 /// The bytes of a plugin object file, or null when it cannot be read.
 fn readPluginFile(gpa: Allocator, path: []const u8, std_io: std.Io) ?[]u8 {
     return std.Io.Dir.cwd().readFileAlloc(std_io, path, gpa, .limited(256 * 1024 * 1024)) catch null;
@@ -961,8 +983,9 @@ fn buildGluePlugin(
     opt: GlueOpt,
     std_io: std.Io,
 ) GlueError![]u8 {
-    // The plugin is compiled with LLVM for this process to load.
-    if (!llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth())) return error.UnsupportedHost;
+    // The plugin is compiled with LLVM for this host to load, and both
+    // callers refuse a host LLVM compiles no procedures for.
+    std.debug.assert(llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth()));
 
     // Saved generators cannot borrow this process's frozen-data addresses.
     // Materialize only when building, never when loading an installed object.
@@ -5475,6 +5498,8 @@ test "Str.from_utf8 in a dev glue plugin accepts well-formed text and rejects il
         .platform_path = platform_path,
         .report_config = reporting.ReportingConfig.initMarkdown(),
         .opt = .dev,
+        .host_arch = builtin.target.cpu.arch,
+        .host_ptr_bit_width = builtin.target.ptrBitWidth(),
         .no_cache = true,
     }, io) catch |err| {
         std.debug.print("{s}", .{stderr.written()});
@@ -5538,6 +5563,8 @@ test "glue refuses file names that leave the output directory" {
             .platform_path = platform_path,
             .report_config = reporting.ReportingConfig.initMarkdown(),
             .opt = .dev,
+            .host_arch = builtin.target.cpu.arch,
+            .host_ptr_bit_width = builtin.target.ptrBitWidth(),
             .no_cache = true,
         }, io));
 
@@ -5545,6 +5572,40 @@ test "glue refuses file names that leave the output directory" {
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/..\\escaped.txt", .{}));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/kept.txt", .{}));
     }
+}
+
+test "glue refuses an LLVM plugin for an arm32 host before any work, and not for a 64-bit host or the dev backend" {
+    const gpa = std.testing.allocator;
+    var stderr = std.Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+    var stdout = std.Io.Writer.Allocating.init(gpa);
+    defer stdout.deinit();
+
+    // Neither file exists, so a refusal shows the host was checked first.
+    const refused: GlueArgs = .{
+        .glue_spec = "no-such-spec.roc",
+        .output_dir = ".",
+        .platform_path = "no-such-platform.roc",
+        .report_config = reporting.ReportingConfig.initMarkdown(),
+        .opt = .speed,
+        .host_arch = .arm,
+        .host_ptr_bit_width = 32,
+    };
+    try std.testing.expectError(error.LlvmBackendUnavailable, rocGlue(gpa, &stderr.writer, &stdout.writer, refused, std.testing.io));
+    try std.testing.expectEqualStrings("Error: roc glue --opt=speed requires a 64-bit host, but this arm host has 32-bit pointers.\n", stderr.written());
+
+    stderr.clearRetainingCapacity();
+    try std.testing.expectError(error.LlvmBackendUnavailable, buildGlueSpecPluginFile(gpa, &stderr.writer, "no-such-spec.roc", "plugin.o", .size, .arm, 32, reporting.ReportingConfig.initMarkdown(), std.testing.io));
+    try std.testing.expectEqualStrings("Error: Building a glue plugin with --opt=size requires a 64-bit host, but this arm host has 32-bit pointers.\n", stderr.written());
+
+    // Past the host check, the missing spec is what fails.
+    var on_64_bit_host = refused;
+    on_64_bit_host.host_arch = .x86_64;
+    on_64_bit_host.host_ptr_bit_width = 64;
+    try std.testing.expectError(error.GlueSpecNotFound, rocGlue(gpa, &stderr.writer, &stdout.writer, on_64_bit_host, std.testing.io));
+    var with_dev_backend = refused;
+    with_dev_backend.opt = .dev;
+    try std.testing.expectError(error.GlueSpecNotFound, rocGlue(gpa, &stderr.writer, &stdout.writer, with_dev_backend, std.testing.io));
 }
 
 // Lock the schema-directed marshaller against the actual checked glue platform.

@@ -7937,6 +7937,8 @@ fn rocInstall(ctx: *CliCtx, args: cli_args.InstallArgs) CliMainError!void {
                 staging.main_roc_path,
                 staging.glue_plugin_path,
                 .speed,
+                builtin.target.cpu.arch,
+                builtin.target.ptrBitWidth(),
                 ctx.reportConfig(.stderr),
                 ctx.io.std_io,
             );
@@ -11681,18 +11683,23 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
 
 /// Refuses `roc <command> --opt=size|speed` on a host the LLVM backend
 /// compiles no Roc procedures for: at those levels `command` compiles the
-/// program's procedures with LLVM and runs them in this process.
-fn requireLlvmProcedureHost(ctx: *CliCtx, comptime command: []const u8, opt: cli_args.OptLevel) CliMainError!void {
-    switch (opt) {
-        .dev, .interpreter => return,
-        .size, .speed => {},
-    }
-    if (llvm_codegen.MonoLlvmCodeGen.compilesProceduresFor(builtin.target.cpu.arch, builtin.target.ptrBitWidth())) return;
-    try ctx.io.stderr().print(
+/// program's procedures with LLVM and runs them in this process. The host is
+/// `host_arch` with `host_ptr_bit_width`-bit pointers; callers pass the
+/// compiler's own.
+fn requireLlvmProcedureHost(
+    stderr: *std.Io.Writer,
+    comptime command: []const u8,
+    opt: cli_args.OptLevel,
+    host_arch: std.Target.Cpu.Arch,
+    host_ptr_bit_width: u16,
+) (std.Io.Writer.Error || error{LlvmBackendUnavailable})!void {
+    if (opt.toBackend() != .llvm) return;
+    if (llvm_codegen.MonoLlvmCodeGen.compilesProceduresFor(host_arch, host_ptr_bit_width)) return;
+    try stderr.print(
         "Error: roc " ++ command ++ " --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
-        .{ @tagName(opt), @tagName(builtin.target.cpu.arch), builtin.target.ptrBitWidth() },
+        .{ @tagName(opt), @tagName(host_arch), host_ptr_bit_width },
     );
-    return error.UnsupportedTarget;
+    return error.LlvmBackendUnavailable;
 }
 
 fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult {
@@ -18265,7 +18272,7 @@ fn rocTest(ctx: *CliCtx, args_in: cli_args.TestArgs, arg0: []const u8) CliMainEr
     const trace = tracy.trace(@src());
     defer trace.end();
 
-    try requireLlvmProcedureHost(ctx, "test", args_in.opt);
+    try requireLlvmProcedureHost(ctx.io.stderr(), "test", args_in.opt, builtin.target.cpu.arch, builtin.target.ptrBitWidth());
 
     var args = args_in;
     const resolved_source = try resolveSourceArg(ctx, args_in.path, args_in.watch);
@@ -20162,7 +20169,7 @@ const REPL_CONT_PROMPT_COLOR = "\x1b[1;36m…\x1b[0m ";
 const REPL_CONT_PROMPT_PLAIN = "… ";
 
 fn rocRepl(ctx: *CliCtx, repl_args: cli_args.ReplArgs) CliMainError!void {
-    try requireLlvmProcedureHost(ctx, "repl", repl_args.opt);
+    try requireLlvmProcedureHost(ctx.io.stderr(), "repl", repl_args.opt, builtin.target.cpu.arch, builtin.target.ptrBitWidth());
 
     const stdout = ctx.io.stdout();
     const backend_kind = repl_args.opt.toBackend();
@@ -20775,6 +20782,8 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
             .speed => .speed,
             .interpreter => unreachable, // the glue command's --opt accepts only dev, size, and speed
         },
+        .host_arch = builtin.target.cpu.arch,
+        .host_ptr_bit_width = builtin.target.ptrBitWidth(),
     }, ctx.io.std_io) catch |err| {
         if (comptime unit_image_tests_supported) {
             if (unit_generator) |*generator| if (generator.failure) |failure| return failure;
@@ -20792,13 +20801,13 @@ fn rocGlue(ctx: *CliCtx, args: cli_args.GlueArgs) RocGlueError!void {
             error.DevBackendUnavailable,
             error.FileNotFound,
             error.GlueSpecNotFound,
+            error.LlvmBackendUnavailable,
             error.ModuleRetrieval,
             error.NotPlatformFile,
             error.OutOfMemory,
             error.ParseFailed,
             error.PlatformPathResolution,
             error.TempDirCreation,
-            error.UnsupportedHost,
             error.WriteFailed,
             => {},
         }
@@ -24821,6 +24830,21 @@ test "a failed check reports CodeTooLarge with the arm32 code limit" {
     const expected = try std.fmt.allocPrint(std.testing.allocator, "Failed to check app.roc: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
     defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "an LLVM opt level is refused on an arm32 host and accepted on a 64-bit one" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    try std.testing.expectError(error.LlvmBackendUnavailable, requireLlvmProcedureHost(&output.writer, "test", .speed, .arm, 32));
+    try std.testing.expectEqualStrings("Error: roc test --opt=speed requires a 64-bit host, but this arm host has 32-bit pointers.\n", output.written());
+
+    output.clearRetainingCapacity();
+    try requireLlvmProcedureHost(&output.writer, "repl", .size, .x86_64, 64);
+    try requireLlvmProcedureHost(&output.writer, "repl", .speed, .aarch64, 64);
+    try requireLlvmProcedureHost(&output.writer, "repl", .dev, .arm, 32);
+    try requireLlvmProcedureHost(&output.writer, "repl", .interpreter, .arm, 32);
+    try std.testing.expectEqualStrings("", output.written());
 }
 
 test "bidi controls in diagnostic summary paths remain visible" {
