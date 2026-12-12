@@ -984,9 +984,13 @@ sorted method and exposure tables, and the type store's
 entry and used as loaded.
 
 Validation runs before the loader dereferences anything: every relocatable list
-must lie inside the body, and each probe table must have its stored shape (a
-power-of-two length, or empty with no entries; parallel columns of equal
-length; fewer entries than cells; list lengths agreeing with their counts). A
+must lie inside the body, every exhaustive enum and bool stored in a body's
+header (not in its lists) must hold one of its values, and each probe table
+must have its stored shape (a power-of-two length, or empty with no entries;
+parallel columns of equal length; fewer entries than cells; list lengths
+agreeing with their counts). The same validation covers every body of a
+checked entry: the env, the artifact, the typing metadata and the stored
+reports (whose checking problems must be a prefix of its problems). A
 violation is a cache miss. The checks are constant time and read no cell, so a
 corrupt table whose occupied cells outnumber its count, or a cell naming an
 entry that does not exist, is not detected.
