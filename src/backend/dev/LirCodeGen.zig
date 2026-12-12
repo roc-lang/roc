@@ -998,8 +998,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// calls, so calls never spill residents. The stack plan's exact live
         /// ranges bound every lifetime; nothing here estimates one.
         const Residency = struct {
-            /// Each planned statement's facts, by statement key.
-            stmts: collections.DenseMap(u32, StmtFacts),
+            /// Each planned statement's stack plan node, taken over from the
+            /// plan's indexes once the plan is solved.
+            node_of_stmt: collections.DenseMap(CFStmtId, u32),
+            /// Each stack plan node's facts, by node index.
+            node_facts: std.ArrayList(StmtFacts) = .empty,
+            /// Planning scratch: whether another value aliases each value.
+            aliased: std.ArrayList(bool) = .empty,
             /// Each eligible local's live ranges as a span of `ranges`, by
             /// local key.
             eligible: collections.DenseMap(u32, RangeSpan),
@@ -1049,18 +1054,21 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             };
 
             fn init(allocator: Allocator) Residency {
-                return .{ .stmts = .init(allocator), .eligible = .init(allocator) };
+                return .{ .node_of_stmt = .init(allocator), .eligible = .init(allocator) };
             }
 
             fn deinit(r: *Residency, allocator: Allocator) void {
-                r.stmts.deinit();
+                r.node_of_stmt.deinit();
+                r.node_facts.deinit(allocator);
+                r.aliased.deinit(allocator);
                 r.eligible.deinit();
                 r.ranges.deinit(allocator);
                 r.residents.deinit(allocator);
             }
 
             fn clearRetainingCapacity(r: *Residency) void {
-                r.stmts.clearRetainingCapacity();
+                r.node_of_stmt.clearRetainingCapacity();
+                r.node_facts.clearRetainingCapacity();
                 r.eligible.clearRetainingCapacity();
                 r.ranges.clearRetainingCapacity();
                 r.residents.clearRetainingCapacity();
@@ -8830,8 +8838,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             const r = &self.residency;
             std.debug.assert(r.residents.items.len == 0);
             r.clearRetainingCapacity();
+            try r.node_facts.resize(self.allocator, plan.nodes.items.len);
             for (planned) |id| {
-                const node = plan.nodes.items[indexes.nodeOf(id).?];
+                const node_index = indexes.nodeOf(id).?;
+                const node = plan.nodes.items[node_index];
                 const stmt = self.store.getCFStmt(id);
                 // A tail call replaces the frame. A statement continues its
                 // block only when its one successor is its own `next`, which
@@ -8842,13 +8852,15 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     const succ = plan.edges.items[node.succ.get().?].to;
                     break :blk indexes.nodeOf(next) == succ and plan.nodes.items[succ].pred_count == 1;
                 } else false;
-                const ends_block = !continues;
-                try r.stmts.put(@backingInt(id), .{ .position = node.position, .ends_block = ends_block });
+                r.node_facts.items[node_index] = .{ .position = node.position, .ends_block = !continues };
             }
+            // The indexes are cleared after planning, so take over their
+            // statement map and hand them this (empty) one to refill.
+            std.mem.swap(collections.DenseMap(CFStmtId, u32), &r.node_of_stmt, &indexes.node_of_stmt);
             // A value that another value aliases shares its storage, and the
             // alias reads that storage directly.
-            const aliased = try self.allocator.alloc(bool, plan.values.items.len);
-            defer self.allocator.free(aliased);
+            try r.aliased.resize(self.allocator, plan.values.items.len);
+            const aliased = r.aliased.items;
             @memset(aliased, false);
             for (0..plan.values.items.len) |i| {
                 const rep = plan.representative(@intCast(i));
@@ -16356,10 +16368,11 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// that capture writes it home.
         fn beginStmtResidency(self: *Self, stmt_id: CFStmtId) Allocator.Error!void {
             const r = &self.residency;
-            const facts = r.stmts.get(@backingInt(stmt_id)) orelse base.invariant(
+            const node_index = r.node_of_stmt.get(stmt_id) orelse base.invariant(
                 "LirCodeGen invariant violated: statement {d} was emitted without a stack plan position",
                 .{@backingInt(stmt_id)},
             );
+            const facts = r.node_facts.items[node_index];
             r.position = facts.position;
             var i: usize = 0;
             while (i < r.residents.items.len) {
