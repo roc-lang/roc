@@ -3335,6 +3335,12 @@ const Inserter = struct {
             },
             .set_local => |assign| blk: {
                 if (assign.target != assign.value and step.retain_set_target) next = try self.retainLocalIfRc(assign.target, .{ .stmt = at, .reason = .alias_bind }, next);
+                if (assign.mode == .initialize_join_param and assign.target != assign.value and self.isBindingBorrowed(assign.target)) {
+                    var borrowed = assign;
+                    borrowed.borrowed = true;
+                    borrowed.next = next;
+                    break :blk try self.store.addCFStmt(.{ .set_local = borrowed }, origin);
+                }
                 break :blk try self.addWithNext(stmt, next, origin);
             },
             .dyn => |dyn_stmt| blk: {

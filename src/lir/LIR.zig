@@ -1774,6 +1774,10 @@ pub const CFStmt = union(enum) {
         target: LocalId,
         value: LocalId,
         mode: SetLocalWriteMode,
+        /// Set by ARC on an `initialize_join_param` write into a borrowed
+        /// join parameter: the parameter borrows the value and the write
+        /// transfers no unit.
+        borrowed: bool = false,
         next: CFStmtId,
     },
     debug: struct {

@@ -6119,15 +6119,14 @@ const Certifier = struct {
                         if (assign.mode == .initialize_join_param and
                             value != no_value and
                             state.balanceOf(value) == 0 and
-                            self.values.items[value].payload_taken and
+                            !assign.borrowed and
                             try self.tryClaim(&state, value))
                         {
-                            // A stamped take crossing into its explicit join
-                            // cell settles here, so later residual releases
-                            // cannot claim the transferred field first. An
-                            // unstamped read written into a borrowed join
-                            // parameter takes nothing: the parameter borrows
-                            // through its container.
+                            // A take crossing into its explicit join cell
+                            // settles here, so later residual releases cannot
+                            // claim the transferred field first. A write ARC
+                            // stamped borrowed takes nothing: the parameter
+                            // borrows through its container.
                             try state.addBalance(value, 1);
                         }
                         if (self.isRc(assign.target)) {
