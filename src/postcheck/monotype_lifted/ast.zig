@@ -107,9 +107,25 @@ pub const IfBranch = Mono.IfBranch;
 /// Monotype Lifted statement forms.
 pub const Stmt = Mono.Stmt;
 
-/// Lifted function body with explicit captures.
+/// Lifted function body with explicit captures: what passes that walk
+/// function bodies read. Its identity lives in `Program.fn_identities`.
 pub const Fn = struct {
     symbol: Common.Symbol,
+    args: Span(TypedLocal),
+    captures: Span(TypedLocal),
+    body: FnBody,
+    ret: Type.TypeId,
+    /// What the body contains, for SpecConstr phase admission.
+    shapes: FnShapes = .{},
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Fn) == 40);
+}
+
+/// Identity of a lifted function, parallel to `Program.fns`: what procedure
+/// identities, object-cache keys and frozen-value pairing derive from.
+pub const FnIdentity = struct {
     source: ?Mono.FnTemplate = null,
     /// Digest of the SpecConstr call pattern this function was cloned for, or
     /// null for a function that is not a call-pattern clone. Clones share
@@ -120,17 +136,7 @@ pub const Fn = struct {
     /// has no function template (`Mono.Def.root_identity`). Null when
     /// `source` is present.
     root_identity: ?names.TypeDigest = null,
-    args: Span(TypedLocal),
-    captures: Span(TypedLocal),
-    body: FnBody,
-    ret: Type.TypeId,
-    /// What the body contains, for SpecConstr phase admission.
-    shapes: FnShapes = .{},
 };
-
-comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Fn) == 572);
-}
 
 /// What a lifted function body contains, recorded by whoever emitted its
 /// expressions: the lifter as it rewrites each expression of a body, and the
@@ -225,6 +231,7 @@ pub const ProgramView = struct {
     next_symbol: u32,
     types: Type.Store.View,
     fns: []const Fn,
+    fn_identities: []const FnIdentity,
     const_fn_evidence: []const check.ConstStore.ConstFnEvidence,
     const_fn_evidence_targets: []const check.ConstStore.ConstFnTargetEvidence,
     const_fn_evidence_structurals: []const check.ConstStore.ConstFnStructuralEvidence,
@@ -376,6 +383,14 @@ pub const ProgramView = struct {
         return self.fns[@backingInt(id)];
     }
 
+    pub fn fnIdentity(self: *const ProgramView, id: FnId) FnIdentity {
+        return self.fn_identities[@backingInt(id)];
+    }
+
+    pub fn fnSource(self: *const ProgramView, id: FnId) ?Mono.FnTemplate {
+        return self.fn_identities[@backingInt(id)].source;
+    }
+
     pub fn ifBranchSpan(self: *const ProgramView, span_: Span(IfBranch)) []const IfBranch {
         return self.if_branches[span_.start..][0..span_.len];
     }
@@ -441,6 +456,8 @@ pub const Program = struct {
     next_symbol: u32,
     types: Type.Store,
     fns: ProgramList(Fn, "fns"),
+    /// Identity of each function, parallel to `fns`.
+    fn_identities: ProgramList(FnIdentity, "fn_identities"),
     const_fn_evidence: ProgramList(check.ConstStore.ConstFnEvidence, "const_fn_evidence"),
     const_fn_evidence_targets: ProgramList(check.ConstStore.ConstFnTargetEvidence, "const_fn_evidence_targets"),
     const_fn_evidence_structurals: ProgramList(check.ConstStore.ConstFnStructuralEvidence, "const_fn_evidence_structurals"),
@@ -709,6 +726,7 @@ pub const Program = struct {
             .next_symbol = next_symbol,
             .types = types,
             .fns = .empty,
+            .fn_identities = .empty,
             .const_fn_evidence = ProgramList(check.ConstStore.ConstFnEvidence, "const_fn_evidence").fromArrayList(const_fn_evidence),
             .const_fn_evidence_targets = ProgramList(check.ConstStore.ConstFnTargetEvidence, "const_fn_evidence_targets").fromArrayList(const_fn_evidence_targets),
             .const_fn_evidence_structurals = ProgramList(check.ConstStore.ConstFnStructuralEvidence, "const_fn_evidence_structurals").fromArrayList(const_fn_evidence_structurals),
@@ -802,6 +820,7 @@ pub const Program = struct {
         self.pats.deinit(self.allocator);
         self.exprs.deinit(self.allocator);
         self.fns.deinit(self.allocator);
+        self.fn_identities.deinit(self.allocator);
         self.const_fn_evidence.deinit(self.allocator);
         self.const_fn_evidence_targets.deinit(self.allocator);
         self.const_fn_evidence_structurals.deinit(self.allocator);
@@ -817,6 +836,7 @@ pub const Program = struct {
             .next_symbol = self.next_symbol,
             .types = self.types.view(),
             .fns = self.fns.unsafeRawItemsForView(),
+            .fn_identities = self.fn_identities.unsafeRawItemsForView(),
             .const_fn_evidence = self.const_fn_evidence.unsafeRawItemsForView(),
             .const_fn_evidence_targets = self.const_fn_evidence_targets.unsafeRawItemsForView(),
             .const_fn_evidence_structurals = self.const_fn_evidence_structurals.unsafeRawItemsForView(),
@@ -1004,18 +1024,34 @@ pub const Program = struct {
         return @fromBackingInt(raw);
     }
 
+    /// Add a function with no checked source and no root identity.
     pub fn addFn(self: *Program, fn_: Fn) std.mem.Allocator.Error!FnId {
+        return try self.addFnWithIdentity(fn_, .{});
+    }
+
+    pub fn addFnWithIdentity(self: *Program, fn_: Fn, identity: FnIdentity) std.mem.Allocator.Error!FnId {
         std.debug.assert(self.body_prefix == null);
         const id = try self.nextFnId();
+        try self.fn_identities.ensureUnusedCapacity(self.allocator, 1);
         try self.fns.append(self.allocator, fn_);
+        self.fn_identities.appendAssumeCapacity(identity);
         return id;
     }
 
+    /// Reserve a function whose body is set later by `setFn`. Its identity
+    /// is empty until `setFnIdentity` sets it.
     pub fn reserveFnSlot(self: *Program) std.mem.Allocator.Error!FnId {
         std.debug.assert(self.body_prefix == null);
         const id = try self.nextFnId();
+        try self.fn_identities.ensureUnusedCapacity(self.allocator, 1);
         try self.fns.append(self.allocator, undefined);
+        self.fn_identities.appendAssumeCapacity(.{});
         return id;
+    }
+
+    pub fn setFnIdentity(self: *Program, id: FnId, identity: FnIdentity) void {
+        std.debug.assert(self.body_prefix == null);
+        self.fn_identities.set(@backingInt(id), identity);
     }
 
     pub fn setFn(self: *Program, id: FnId, fn_: Fn) void {
@@ -1263,6 +1299,14 @@ pub const Program = struct {
         return self.row("fns", @backingInt(id));
     }
 
+    pub fn fnIdentity(self: *const Program, id: FnId) FnIdentity {
+        return self.row("fn_identities", @backingInt(id));
+    }
+
+    pub fn fnSource(self: *const Program, id: FnId) ?Mono.FnTemplate {
+        return self.fnIdentity(id).source;
+    }
+
     /// Content digest of a lifted function's checked source identity: which
     /// checked callable it came from, the generated-body key when that
     /// callable is a compiler-generated body, its dispatch evidence, the
@@ -1293,9 +1337,9 @@ pub const Program = struct {
     /// Everything `fnSourceDigest` digests except what the function reaches
     /// in the app. False for a function with no checked source.
     fn writeFnOwnSource(self: *Program, hasher: *TypeDigestHasher, fn_id: FnId) bool {
-        const fn_ = self.getFn(fn_id);
+        const identity = self.fnIdentity(fn_id);
         writeIdentityBytes(hasher, "roc.lifted.fn-source.v2");
-        if (fn_.source) |template| {
+        if (identity.source) |template| {
             writeIdentityBytes(hasher, "template");
             writeFnDefDigest(hasher, &self.names, template.fn_def, template.site_identity);
             if (Mono.generatedBodyKey(template)) |body_key| {
@@ -1312,11 +1356,11 @@ pub const Program = struct {
             hasher.update(&self.types.equalityDigest(&self.names, template.mono_fn_ty).bytes);
             if (template.discovery) writeIdentityBytes(hasher, "discovery");
         } else {
-            const root = fn_.root_identity orelse return false;
+            const root = identity.root_identity orelse return false;
             writeIdentityBytes(hasher, "root");
             hasher.update(&root.bytes);
         }
-        if (fn_.spec_constr_pattern) |pattern| {
+        if (identity.spec_constr_pattern) |pattern| {
             writeIdentityBytes(hasher, "spec-constr-clone");
             hasher.update(&pattern.bytes);
         } else {
@@ -1383,7 +1427,7 @@ pub const Program = struct {
     }
 
     fn fnIsInApp(self: *const Program, fn_id: FnId, filling: Common.PlatformRequirementFilling) bool {
-        const template = self.getFn(fn_id).source orelse return false;
+        const template = self.fnSource(fn_id) orelse return false;
         const proc_template = switch (template.fn_def) {
             .local_template, .imported_template, .checked_generated => |proc_template| proc_template,
             .nested => |nested| nested.owner,
@@ -1398,7 +1442,7 @@ pub const Program = struct {
     /// request is closed (`Mono.FnTemplate.spec_key`), so its signature has
     /// no lambda sets for the app's bodies to fill.
     fn appCalleeIsSiteNamed(self: *const Program, callee: FnId) bool {
-        const template = self.getFn(callee).source orelse return false;
+        const template = self.fnSource(callee) orelse return false;
         return template.site_identity != null and template.spec_key != null;
     }
 
@@ -1739,9 +1783,9 @@ pub const Program = struct {
     /// layouts. Null for every other function, including a SpecConstr clone
     /// of a layout-keyed template, whose body is no longer the template's.
     pub fn fnLayoutKeyedSourceDigest(self: *Program, fn_id: FnId) ?[TypeDigestHasher.digest_length]u8 {
-        const fn_ = self.getFn(fn_id);
-        const template = fn_.source orelse return null;
-        if (!template.procedure_keyed_by_layout or fn_.spec_constr_pattern != null) return null;
+        const identity = self.fnIdentity(fn_id);
+        const template = identity.source orelse return null;
+        if (!template.procedure_keyed_by_layout or identity.spec_constr_pattern != null) return null;
         var hasher = TypeDigestHasher.init();
         writeIdentityBytes(&hasher, "roc.lifted.fn-layout-keyed-source.v1");
         writeFnDefDigest(&hasher, &self.names, template.fn_def, template.site_identity);
@@ -2769,14 +2813,13 @@ fn addSourceDigestFn(
     source: Mono.FnTemplate,
     ret_ty: Type.TypeId,
 ) std.mem.Allocator.Error!FnId {
-    return program.addFn(.{
+    return program.addFnWithIdentity(.{
         .symbol = symbols.fresh(),
-        .source = source,
         .args = Span(TypedLocal).empty(),
         .captures = Span(TypedLocal).empty(),
         .body = .{ .hosted = .empty() },
         .ret = ret_ty,
-    });
+    }, .{ .source = source });
 }
 
 test "lifted source digest drops caller provenance and keeps generated bodies apart" {
@@ -2861,15 +2904,13 @@ test "lifted source digest drops caller provenance and keeps generated bodies ap
 
     // A SpecConstr clone shares its source's template and is a distinct
     // procedure at a distinct call pattern.
-    const clone_fn = try program.addFn(.{
+    const clone_fn = try program.addFnWithIdentity(.{
         .symbol = symbols.fresh(),
-        .source = ordinary,
-        .spec_constr_pattern = testSourceDigestKey(9),
         .args = Span(TypedLocal).empty(),
         .captures = Span(TypedLocal).empty(),
         .body = .{ .hosted = .empty() },
         .ret = ret_ty,
-    });
+    }, .{ .source = ordinary, .spec_constr_pattern = testSourceDigestKey(9) });
     program.next_symbol = symbols.next;
     const clone_digest = (try program.fnSourceDigest(clone_fn)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!std.mem.eql(u8, ordinary_digest[0..], clone_digest[0..]));
@@ -2909,28 +2950,26 @@ test "code reaching the app digests what it reaches there and names its app call
             .ty = ret_ty,
             .data = .{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = Span(ExprId).empty() } },
         });
-        callers[index] = try program.addFn(.{
+        callers[index] = try program.addFnWithIdentity(.{
             .symbol = symbols.fresh(),
-            .source = ordinary,
             .args = Span(TypedLocal).empty(),
             .captures = Span(TypedLocal).empty(),
             .body = .{ .roc = body },
             .ret = ret_ty,
-        });
+        }, .{ .source = ordinary });
     }
     // A function reaching the app through another function reaches it too.
     const outer_body = try program.addExpr(.{
         .ty = ret_ty,
         .data = .{ .call_proc = .{ .callee = .{ .lifted = callers[1] }, .args = Span(ExprId).empty() } },
     });
-    const outer = try program.addFn(.{
+    const outer = try program.addFnWithIdentity(.{
         .symbol = symbols.fresh(),
-        .source = ordinary,
         .args = Span(TypedLocal).empty(),
         .captures = Span(TypedLocal).empty(),
         .body = .{ .roc = outer_body },
         .ret = ret_ty,
-    });
+    }, .{ .source = ordinary });
     const independent = try addSourceDigestFn(&program, &symbols, ordinary, ret_ty);
     for ([_]FnId{ callers[0], callers[1], outer }) |fn_id| try std.testing.expect(try program.fnReachesApp(fn_id));
     for ([_]FnId{ app_fn, site_app_fn, independent }) |fn_id| try std.testing.expect(!(try program.fnReachesApp(fn_id)));

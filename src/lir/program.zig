@@ -151,9 +151,6 @@ pub const FrozenCallableContext = struct {
 pub const FnTemplate = struct {
     /// Original function slot in the shared frozen Monotype owner.
     frozen_fn: collections.OptionalU32 = .none,
-    /// Exact callable worker specialization key, emitted by SpecConstr:
-    /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
-    frozen_worker: ?[96]u8 = null,
     /// Exact member specialization within the shared frozen Solved owner.
     frozen_context: ?FrozenCallableContext = null,
     fn_def: const_store.FnDef,
@@ -166,7 +163,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 400);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 296);
 }
 
 /// Capture field copied from a checked binding into a callable payload. `id`
@@ -200,7 +197,7 @@ pub const FnVariant = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 432);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnVariant) == 328);
 }
 
 /// Runtime tag-union encoding for a finite callable set.
@@ -219,7 +216,7 @@ pub const ErasedFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 448);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ErasedFn) == 344);
 }
 
 /// Runtime encoding for an erased callable value type.

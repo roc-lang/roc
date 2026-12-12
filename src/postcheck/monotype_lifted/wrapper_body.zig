@@ -282,7 +282,7 @@ fn callsAtMostOneProcedure(allocator: Allocator, program: *const Ast.Program, ro
 /// provides: one low-level operation on its arguments.
 fn calleeIsProvided(program: *const Ast.Program, direct_callee: ?Ast.FnId) bool {
     const callee = direct_callee orelse return false;
-    const template = program.getFn(callee).source orelse return false;
+    const template = program.fnSource(callee) orelse return false;
     return template.provided_low_level != .none;
 }
 

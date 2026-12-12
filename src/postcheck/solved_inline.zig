@@ -251,7 +251,7 @@ const InlineAnalyzer = struct {
     }
 
     fn inlineCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) std.mem.Allocator.Error!?Candidate {
-        const template = self.solved.lifted.getFn(self.source(fn_id)).source;
+        const template = self.solved.lifted.fnSource(self.source(fn_id));
         const low_level_rule_admits: ?bool = switch (self.rule) {
             .provided_low_level => (template orelse return null).provided_low_level != .none,
             .type_only_operands => (template orelse return null).provided_low_level == .operation_with_type_only_operands,
@@ -275,8 +275,9 @@ const InlineAnalyzer = struct {
     /// program is that site, lowered in some specialization of the function
     /// containing it, so the decision needs no program-wide count.
     fn sourceSingleUseCandidate(self: *const InlineAnalyzer, fn_id: SpecFnId) ?Lifted.ExprId {
-        const source_fn = self.solved.lifted.getFn(self.source(fn_id));
-        const template = source_fn.source orelse return null;
+        const source_fn_id = self.source(fn_id);
+        const template = self.solved.lifted.fnSource(source_fn_id) orelse return null;
+        const source_fn = self.solved.lifted.getFn(source_fn_id);
         if (!template.single_source_call) return null;
         return switch (source_fn.body) {
             .roc => |body_expr| body_expr,

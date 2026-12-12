@@ -340,9 +340,6 @@ pub const FnTemplate = struct {
     /// Identity in the common frozen Monotype owner, stamped by lifting.
     /// Consumer-specific symbols and layout specializations never replace it.
     frozen_fn: collections.OptionalId(FnId) = .none,
-    /// Exact callable worker specialization key, emitted by SpecConstr:
-    /// SHA-256 template, callable-ABI, and capture-ABI digests in that order.
-    frozen_worker: ?[96]u8 = null,
     fn_def: FnDef,
     source_fn_ty: checked.CheckedTypeId,
     source_fn_key: names.TypeDigest,
@@ -403,7 +400,7 @@ pub const FnTemplate = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 464);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(FnTemplate) == 368);
 }
 
 /// A specialized Monotype function.

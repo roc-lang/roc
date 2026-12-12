@@ -622,16 +622,13 @@ const Lifter = struct {
         if (source) |*template| template.frozen_fn = def.fn_id;
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
-            // A served body already passed this normalization. Its scope is
-            // part of source identity even though no body remains to rewrite.
-            .root_identity = def.root_identity,
             .args = def.args,
             .captures = .empty(),
             .body = body,
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source, .root_identity = def.root_identity });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -644,13 +641,13 @@ const Lifter = struct {
         source.frozen_fn = .some(def.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
-            .source = source,
             .args = def.args,
             .captures = capture_span,
             .body = .{ .roc = def.body },
             .ret = def.ret,
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source });
         try self.initialized_fns.put(fn_id, {});
     }
 
@@ -1114,13 +1111,13 @@ const Lifter = struct {
         source.frozen_fn = .some(lambda.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = self.symbols.fresh(),
-            .source = source,
             .args = lambda.args,
             .captures = capture_span,
             .body = .{ .roc = lambda.body },
             .ret = functionRet(&self.output.types, finish.ty),
             .shapes = shapes,
         });
+        self.output.setFnIdentity(fn_id, .{ .source = source });
         try self.initialized_fns.put(fn_id, {});
     }
 

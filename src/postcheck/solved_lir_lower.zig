@@ -424,7 +424,6 @@ const FnSpecContext = struct {
 const FnEntry = struct {
     spec: FnSpec,
     symbol: Common.Symbol,
-    source: ?Mono.FnTemplate,
     args: Type.Span,
     ret: Type.TypeId,
     capture_arg_ty: collections.OptionalId(Type.TypeId),
@@ -440,7 +439,7 @@ const FnEntry = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FnEntry) == 552);
+    std.debug.assert(@sizeOf(FnEntry) == 84);
 }
 
 const LoweredFnBody = struct {
@@ -1837,7 +1836,7 @@ const Lowerer = struct {
 
     /// Whether an inline scope's lifted function names its template by site.
     fn inlineSourceIsSite(self: *const Lowerer, source_symbol: Common.Symbol) bool {
-        const template = self.solved.lifted.getFn(self.sourceFnForSymbol(source_symbol)).source orelse return false;
+        const template = self.solved.lifted.fnSource(self.sourceFnForSymbol(source_symbol)) orelse return false;
         return template.site_identity != null;
     }
 
@@ -3240,7 +3239,8 @@ const Lowerer = struct {
         if (arg_tys.len != lifted_args.len) Common.invariant("direct Lambda Mono function arity changed after Lambda Solved");
 
         const identity = try self.procIdentity(spec, entry);
-        const code_key = if (self.site_code_keys) procCodeKey(source_fn.source, identity) else null;
+        const source_template = self.solved.lifted.fnSource(spec.source);
+        const code_key = if (self.site_code_keys) procCodeKey(source_template, identity) else null;
         if (self.procs_by_identity.get(identity)) |owner| {
             // Another specialization interned this procedure. Share its proc;
             // the owner's reach-queue entry lowers the body once, whether the
@@ -3303,7 +3303,7 @@ const Lowerer = struct {
             .ret_layout = ret_layout,
             .erased_capture_arg = if (spec.abi == .erased) .some(arg_locals[lifted_args.len]) else .none,
             .abi = if (spec.abi == .erased) .erased_callable else .roc,
-            .hosted = .of(try self.hostedProcForSource(source_fn.source)),
+            .hosted = .of(try self.hostedProcForSource(source_template)),
             .code_key = code_key,
             .stack_probe = self.stackProbeForProc(args_span, LIR.LocalSpan.empty(), ret_layout),
         }, proc_loc);
@@ -4108,11 +4108,9 @@ const Lowerer = struct {
                     .finite => task.spec.capture_ty.get(),
                     .erased => try self.erasedCapturePtrType(),
                 };
-                const source_fn = self.solved.lifted.getFn(task.source);
                 self.fn_entries.items[@backingInt(task.fn_id)] = .{
                     .spec = task.spec,
                     .symbol = task.symbol,
-                    .source = source_fn.source,
                     .args = try self.types.addSpan(task.arg_tys.items),
                     .ret = ret_ty,
                     .capture_arg_ty = .of(capture_arg_ty),
@@ -6113,7 +6111,7 @@ const Lowerer = struct {
     fn fnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) Mono.FnTemplate {
         const raw = @backingInt(fn_id);
         if (raw >= self.fn_entries.items.len) Common.invariant("function result referenced a missing function");
-        return self.fn_entries.items[raw].source orelse
+        return self.solved.lifted.fnSource(self.fn_entries.items[raw].spec.source) orelse
             Common.invariant("function result referenced a generated function without checked source identity");
     }
 
@@ -15937,7 +15935,6 @@ fn constFnTemplateForFn(self: *Lowerer, fn_id: Type.FnId) std.mem.Allocator.Erro
     const evidence_frames = try self.allocator.dupe(check.ConstStore.ConstFnEvidenceFrame, lifted.const_fn_evidence_frames[template.const_evidence_frames.start..][0..template.const_evidence_frames.len]);
     return .{
         .frozen_fn = .of(if (template.frozen_fn.get()) |id| @backingInt(id) else null),
-        .frozen_worker = template.frozen_worker,
         .frozen_context = .{
             .abi = switch (spec.abi) {
                 .finite => .finite,
