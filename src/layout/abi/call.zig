@@ -154,7 +154,7 @@ pub const Split = struct {
     /// The rest of the value: `stack.size` bytes, starting at byte
     /// `value_offset` of the value, placed at `stack.offset`.
     stack: StackValue,
-    value_offset: u16,
+    value_offset: u32,
 };
 
 /// Fully assigned physical argument locations and outgoing stack size for a call.
@@ -308,6 +308,10 @@ pub const aarch64_gp_registers: u8 = 8;
 pub const simd_argument_registers: u8 = 8;
 /// Windows x64 argument positions, shared between general and SSE registers.
 pub const win64_argument_registers: u8 = 4;
+/// AAPCS32 core argument registers, r0-r3.
+pub const arm32_core_registers: u8 = 4;
+/// AAPCS32 VFP argument registers, counted as single-precision s0-s15.
+pub const arm32_vfp_s_registers: u8 = 16;
 /// The most parameters a wasm function type can declare and still load: the
 /// limit the WebAssembly JS API sets for every engine it hosts. Wasm itself has
 /// no argument registers, so this is the budget `markRegisterOverflow` spends.
@@ -632,11 +636,6 @@ pub fn assignPhysicalArgs(
     };
 }
 
-/// AAPCS32 core argument registers, r0-r3.
-const arm32_core_registers: u32 = 4;
-/// AAPCS32 VFP argument registers, counted as single-precision s0-s15.
-const arm32_vfp_s_registers: u32 = 16;
-
 /// AAPCS32 VFP argument assignment (IHI0042, section 6.5):
 /// - core registers r0-r3, where a doubleword-aligned value starts at an even
 ///   register (C.3) and a composite may be split between the last core
@@ -715,7 +714,7 @@ fn assignPhysicalArgsArm32(
                     const in_registers = arm32_core_registers - first;
                     const regs = try arena.alloc(AssignedRegPiece, in_registers);
                     for (pieces[0..in_registers], regs, 0..) |piece, *reg, i| reg.* = .{ .piece = piece, .register_index = @intCast(first + i) };
-                    const value_offset: u16 = @intCast(in_registers * 4);
+                    const value_offset: u32 = in_registers * 4;
                     const rest: u32 = size_align.size - value_offset;
                     stack_size = std.mem.alignForward(u32, rest, 4);
                     next_core = arm32_core_registers;
@@ -1620,7 +1619,7 @@ test "physical arm32: a composite splits between r2-r3 and the stack (C.5)" {
     try testing.expectEqual(@as(usize, 2), split.registers.len);
     try testing.expectEqual(@as(u8, 2), split.registers[0].register_index);
     try testing.expectEqual(@as(u8, 3), split.registers[1].register_index);
-    try testing.expectEqual(@as(u16, 8), split.value_offset);
+    try testing.expectEqual(@as(u32, 8), split.value_offset);
     try testing.expectEqual(StackValue{ .offset = 0, .size = 4, .alignment = 4 }, split.stack);
     // The next argument follows the split's stack bytes.
     try testing.expectEqual(@as(u32, 4), physical.args[3].stack_value.offset);
@@ -1642,7 +1641,7 @@ test "physical arm32: a 2 KiB composite fills r0-r3 and the rest goes on the sta
     const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
     const split = physical.args[0].split;
     try testing.expectEqual(@as(usize, 4), split.registers.len);
-    try testing.expectEqual(@as(u16, 16), split.value_offset);
+    try testing.expectEqual(@as(u32, 16), split.value_offset);
     try testing.expectEqual(StackValue{ .offset = 0, .size = 2032, .alignment = 4 }, split.stack);
     try testing.expectEqual(@as(u32, 2032), physical.args[1].stack_value.offset);
     try testing.expectEqual(@as(u32, 2040), physical.stack_size);
@@ -1682,7 +1681,7 @@ test "physical arm32: Dec starts at an even register and splits (C.3 then C.5)" 
     const split = physical.args[1].split;
     try testing.expectEqual(@as(u8, 2), split.registers[0].register_index);
     try testing.expectEqual(@as(u8, 3), split.registers[1].register_index);
-    try testing.expectEqual(@as(u16, 8), split.value_offset);
+    try testing.expectEqual(@as(u32, 8), split.value_offset);
     try testing.expectEqual(@as(u32, 8), split.stack.size);
     try testing.expectEqual(@as(u32, 8), physical.stack_size);
 }
@@ -1745,6 +1744,34 @@ test "physical arm32: an f32 back-fills the register after three doubles" {
     try testing.expectEqual(@as(u8, 6), physical.args[1].registers[2].register_index);
     try testing.expectEqual(@as(u8, 1), physical.args[2].registers[0].register_index); // s1, back-filled
     try testing.expectEqual(@as(u8, 8), physical.args[3].registers[0].register_index); // s8, after d3
+}
+
+test "physical arm32: a vector takes an aligned Q register, and an f32 back-fills below it" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .f32, .u8x16, .f32 };
+    const lowered = try lower(arena, &store, .arm32, &args, .f32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 0), physical.args[0].registers[0].register_index); // s0
+    // s1-s3 are free, but a vector needs a Q register: q1 = s4-s7.
+    try testing.expectEqual(@as(u8, 4), physical.args[1].registers[0].register_index);
+    try testing.expectEqual(@as(u8, 1), physical.args[2].registers[0].register_index); // s1, back-filled
+}
+
+test "physical arm32: a narrow integer on the stack keeps its extension" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_]Idx{ .u8, .u8, .u8, .u8, .u8 };
+    const lowered = try lower(arena, &store, .arm32, &args, .i32, false);
+    const physical = try assignPhysicalArgs(arena, &store, .arm32, lowered, &args);
+    try testing.expectEqual(@as(u8, 3), physical.args[3].registers[0].register_index);
+    try testing.expectEqual(StackValue{ .offset = 0, .size = 1, .alignment = 4, .extend = .zero }, physical.args[4].stack_value);
 }
 
 test "physical arm32: an indirect result takes r0, then RocOps" {
