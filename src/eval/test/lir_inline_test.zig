@@ -16350,6 +16350,52 @@ test "issue 13560: curried lambdas solve in linear work" {
     }
 }
 
+/// A chain of `count` first-order `I64 -> I64` functions, each calling the
+/// one before it, with `main` calling the last one twice.
+fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]u8 {
+    var source: std.ArrayList(u8) = .empty;
+    errdefer source.deinit(allocator);
+    for (0..count) |index| {
+        const def = if (index == 0)
+            try std.fmt.allocPrint(allocator, "f0 : I64 -> I64\nf0 = |x| x + 1\n\n", .{})
+        else
+            try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| f{d}(x) * 2 + f{d}(x + 1)\n\n", .{ index, index, index - 1, index - 1 });
+        defer allocator.free(def);
+        try source.appendSlice(allocator, def);
+    }
+    const main = try std.fmt.allocPrint(allocator, "main : I64\nmain = f{d}(3) + f{d}(4)\n", .{ count - 1, count - 1 });
+    defer allocator.free(main);
+    try source.appendSlice(allocator, main);
+    return try source.toOwnedSlice(allocator);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13498
+// Functions that neither take, return, capture nor build callables, and make
+// only direct calls to such functions, need no lambda-set solving: Lambda
+// Solved does not generalize them into schemes, instantiate them at their
+// direct call sites, or solve their bodies into solved types. So a program
+// made only of them solves to the same number of solved types, scheme nodes
+// and instantiations however many such functions and calls it has.
+test "issue 13498: pure first-order functions bypass lambda-set solving" {
+    const allocator = std.testing.allocator;
+    var sizes: [3]SolvedSize = undefined;
+    for ([_]usize{ 4, 8, 16 }, &sizes) |count, *out| {
+        const source = try firstOrderChainSource(allocator, count);
+        defer allocator.free(source);
+        out.* = try inspectSolved(source, SolvedSize, solvedSize, .none);
+    }
+    var all_constant = true;
+    inline for (@typeInfo(SolvedSize).@"struct".field_names) |field_name| {
+        const small = @field(sizes[0], field_name);
+        const medium = @field(sizes[1], field_name);
+        const large = @field(sizes[2], field_name);
+        const constant = small == medium and medium == large;
+        if (!constant) std.debug.print("issue 13498 {s} grew with first-order functions: {d}->{d}->{d}\n", .{ field_name, small, medium, large });
+        all_constant = all_constant and constant;
+    }
+    try std.testing.expect(all_constant);
+}
+
 /// How the instances of a definer group classify the references its bodies
 /// make to one callee group (`Instances.referenceEnv`).
 const NamedInstances = struct {
