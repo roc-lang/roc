@@ -32,7 +32,7 @@ EFFECTFUL FUNCTION NAME - effectful_annotation_recursive_no_name_warning.md:11:1
 		(title "Effectful Function Name")
 		(region (start 11 1) (end 11 7))
 		(headline
-			(reflow "This function calls an effectful function, so its name must end in `!`."))
+			(reflow "This function calls an effectful function, so there must be a `!` at the end of its name."))
 		(document
 			(source-region (file "effectful_annotation_recursive_no_name_warning.md") (start 11 1) (end 11 7) (annotation warning) (line-text "caller = |n| recurse(n)"))
 			(line-break)
