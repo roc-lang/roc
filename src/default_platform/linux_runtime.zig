@@ -263,7 +263,8 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
+    // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     // Allocator alignment is a base-2 exponent. Compute it directly so x86
     // baseline builds use BSR, without LLVM's REP-prefixed BSF encoding.
     std.debug.assert(std.math.isPowerOfTwo(byte_alignment));
@@ -279,7 +280,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const prefix = allocationHeaderValue(old_user, 0);
     const old_raw_len = allocationHeaderValue(old_user, 1);
     const raw_alignment: std.mem.Alignment = @fromBackingInt(@intCast(allocationHeaderValue(old_user, 2)));
-    const new_raw_len = prefix + new_length;
+    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
     const old_raw = (old_user - prefix)[0..old_raw_len];
     if (heap.rawResize(old_raw, raw_alignment, new_raw_len, @returnAddress())) {
         allocationHeaderPtr(old_user, 1).* = new_raw_len;

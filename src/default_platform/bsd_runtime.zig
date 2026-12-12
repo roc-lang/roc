@@ -218,7 +218,8 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
+    // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     const raw = heapAlloc(raw_len) orelse outOfMemory();
     const user = raw + prefix;
     storeAllocationHeader(user, prefix, raw_len);
@@ -229,7 +230,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const old_user: [*]u8 = @ptrCast(ptr);
     const prefix = allocationHeaderValue(old_user, 0);
     const old_raw_len = allocationHeaderValue(old_user, 1);
-    const new_raw_len = prefix + new_length;
+    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
     if (heapResizeInPlace(old_raw_len, new_raw_len)) {
         allocationHeaderPtr(old_user, 1).* = new_raw_len;
         return ptr;

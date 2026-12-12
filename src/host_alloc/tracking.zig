@@ -29,7 +29,8 @@ pub fn basePtr(ptr: *anyopaque, alignment: usize) [*]u8 {
 /// in, returning null on OOM.
 pub fn alloc(backing: std.mem.Allocator, length: usize, alignment: usize) ?*anyopaque {
     const size_storage_bytes = sizeStorageBytes(alignment);
-    const total_size = length + size_storage_bytes;
+    // `length` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const total_size = std.math.add(usize, size_storage_bytes, length) catch return null;
 
     const base_ptr = backing.rawAlloc(total_size, backingAlignment(alignment), @returnAddress()) orelse
         return null;
@@ -57,7 +58,7 @@ pub fn realloc(backing: std.mem.Allocator, ptr: *anyopaque, new_length: usize, a
     const size_storage_bytes = sizeStorageBytes(alignment);
     const old_total_size = storedTotalSize(ptr);
     const old_base_ptr = basePtr(ptr, alignment);
-    const new_total_size = new_length + size_storage_bytes;
+    const new_total_size = std.math.add(usize, size_storage_bytes, new_length) catch return null;
 
     const new_base_ptr = backing.rawAlloc(new_total_size, backingAlignment(alignment), @returnAddress()) orelse
         return null;

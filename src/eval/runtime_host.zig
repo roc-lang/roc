@@ -506,7 +506,9 @@ fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) *Header {
         1, 2, 4, 8, 16 => {},
         else => std.debug.panic("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
     }
-    const block = runtime_bytes_allocator.alignedAlloc(u8, Header.block_alignment, Header.header_region + Header.payloadSkew(alignment) + size) catch oom("roc_alloc");
+    // `size` is Roc-controlled and can be anywhere up to `maxInt(usize)`.
+    const block_len = std.math.add(usize, Header.header_region + Header.payloadSkew(alignment), size) catch oom("roc_alloc");
+    const block = runtime_bytes_allocator.alignedAlloc(u8, Header.block_alignment, block_len) catch oom("roc_alloc");
     const header: *Header = @ptrCast(@alignCast(block.ptr));
     header.* = .{ .prev = null, .next = self.live_blocks, .size = size, .alignment = alignment };
     if (std.debug.runtime_safety) {

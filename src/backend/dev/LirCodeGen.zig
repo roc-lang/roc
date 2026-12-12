@@ -24363,7 +24363,7 @@ const TestRocOps = struct {
         const self: *TestRocOps = @ptrCast(@alignCast(ops.env));
         const align_enum = std.mem.Alignment.fromByteUnits(alignment);
         const meta = metaBytes(alignment);
-        const total = length + meta;
+        const total = std.math.add(usize, meta, length) catch @panic("TestRocOps alloc failed");
         const alloc_base = self.allocator.rawAlloc(total, align_enum, @returnAddress()) orelse
             @panic("TestRocOps alloc failed");
         const size_ptr: *usize = @ptrFromInt(@intFromPtr(alloc_base) + meta - @sizeOf(usize));
@@ -24387,7 +24387,7 @@ const TestRocOps = struct {
         const old_total_ptr: *const usize = @ptrFromInt(@intFromPtr(ptr) - @sizeOf(usize));
         const old_total = old_total_ptr.*;
         const old_base: [*]u8 = @ptrFromInt(@intFromPtr(ptr) - meta);
-        const new_total = new_length + meta;
+        const new_total = std.math.add(usize, meta, new_length) catch @panic("TestRocOps realloc failed");
         const align_enum = std.mem.Alignment.fromByteUnits(alignment);
         const new_base = self.allocator.rawAlloc(new_total, align_enum, @returnAddress()) orelse
             @panic("TestRocOps realloc failed");

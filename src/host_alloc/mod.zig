@@ -191,6 +191,18 @@ test "alloc stores a size dealloc and realloc can read back" {
     dealloc(backing, grown, 16);
 }
 
+test "a length whose size prefix overflows usize is an allocation failure" {
+    const backing = std.testing.allocator;
+    const length = std.math.maxInt(usize) - 3;
+
+    try std.testing.expect(alloc(backing, length, 8) == null);
+
+    const live = alloc(backing, 8, 8).?;
+    try std.testing.expect(realloc(backing, live, length, 8) == null);
+    try std.testing.expectEqual(@as(usize, 8 + 8), storedTotalSize(live));
+    dealloc(backing, live, 8);
+}
+
 test "small alignments still keep the size prefix aligned" {
     const backing = std.testing.allocator;
 
