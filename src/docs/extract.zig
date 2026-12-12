@@ -3766,7 +3766,7 @@ const AllocatedBytesCounter = struct {
 };
 
 /// Bytes allocated while extracting docs for one type with `method_count` methods.
-fn bytesToExtractTypeWithMethods(method_count: usize) !usize {
+fn bytesToExtractTypeWithMethods(method_count: usize) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);

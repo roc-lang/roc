@@ -139,7 +139,7 @@ test "document store leaves the document unchanged when a later change in a batc
 /// How many bytes of text a batch of `line_count` one-character inserts
 /// touches, in each order a client may send them: bottom to top (as editors
 /// send multi-cursor edits), top to bottom, and right to left along one line.
-fn textBytesTouchedForEditCount(line_count: usize) !usize {
+fn textBytesTouchedForEditCount(line_count: usize) (std.mem.Allocator.Error || error{ NoChanges, DocumentNotFound, InvalidRange, InvalidPosition, MissingDocument, TestUnexpectedResult })!usize {
     const allocator = std.testing.allocator;
     var store = DocumentStore.init(allocator);
     defer store.deinit();
@@ -203,7 +203,7 @@ test "a batch of edits touches text linear in the document size" {
 /// The document after `changes`, applied one at a time by scanning each
 /// position's line from the start of the document, or the error the batch
 /// fails with.
-fn referenceApply(allocator: std.mem.Allocator, original: []const u8, changes: []const DocumentStore.ContentChange) ![]u8 {
+fn referenceApply(allocator: std.mem.Allocator, original: []const u8, changes: []const DocumentStore.ContentChange) (std.mem.Allocator.Error || error{ InvalidRange, InvalidPosition })![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(allocator);
     try text.appendSlice(allocator, original);
@@ -232,7 +232,7 @@ fn referenceOffset(text: []const u8, line: usize, character: usize) error{Invali
     return line_start + column;
 }
 
-fn randomText(random: std.Random, buffer: *std.ArrayList(u8), max_pieces: usize) !void {
+fn randomText(random: std.Random, buffer: *std.ArrayList(u8), max_pieces: usize) std.mem.Allocator.Error!void {
     const pieces = [_][]const u8{ "a", "b", " ", "\n", "\n", "\r\n", "\r", "é", "€", "😀", "\xff", "\xe2\x82", "\xf0\x9f" };
     buffer.clearRetainingCapacity();
     for (0..random.uintAtMost(usize, max_pieces)) |_| {

@@ -5892,7 +5892,7 @@ test "Str.reserve hands back only a string nobody else holds" {
 /// one byte and delimiters of `len / 4` bytes that differ from the haystack
 /// only in their first or only in their last byte, so every alignment matches
 /// all but one delimiter byte.
-fn searchComparisonsForLength(len: usize) !usize {
+fn searchComparisonsForLength(len: usize) (std.mem.Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!usize {
     var test_env = TestEnv.init(std.testing.allocator);
     defer test_env.deinit();
     const ops = test_env.getOps();
