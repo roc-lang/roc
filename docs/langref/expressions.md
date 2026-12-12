@@ -15,7 +15,7 @@ can't be wrapped in parentheses without causing an error. Some examples:
 Another way to think of an expression is that you can always assign it to a name—so, you
 can always put it after an `=` sign.
 
-## [Types of Expressions](#types-of-expressions) {#types-of-expressions}
+## Types of Expressions {#types-of-expressions}
 
 Here are all the different types of expressions in Roc:
 
@@ -33,11 +33,11 @@ Here are all the different types of expressions in Roc:
 
 There are no other types of expressions in the language.
 
-## [Values](#values) {#values}
+## Values {#values}
 
 A Roc value is a semantically immutable piece of data.
 
-### [Value Identity](#value-identity) {#value-identity}
+### Value Identity {#value-identity}
 
 Since values take up memory at runtime, each value has a [memory address](https://en.wikipedia.org/wiki/Memory_address).
 Roc treats memory addresses as behind-the-scenes implementation details that should not affect
@@ -51,7 +51,7 @@ This implies that Roc has no concept of [value identity](https://en.wikipedia.or
 > whether it's a good idea for users of their platform to start needing to think about memory
 > addresses, when the rest of the language is designed to keep them behind the scenes.
 
-### [Reference Counting](#reference-counting) {#reference-counting}
+### Reference Counting {#reference-counting}
 
 Heap-allocated Roc values are automatically [reference-counted](https://en.wikipedia.org/wiki/Reference_counting).
 
@@ -66,11 +66,11 @@ for thread-safety. Atomic updates are slower than ordinary ones, so when the com
 that a value never reaches the host (for example, a list that a function builds up and then
 only uses internally), it updates that value's reference count without atomic instructions.
 
-### [Reference Cycles](#reference-cycles) {#reference-cycles}
+### Reference Cycles {#reference-cycles}
 
 Other languages support [reference cycles](https://en.wikipedia.org/wiki/Reference_counting#Dealing_with_reference_cycles), which create problems for reference counting systems. Solutions to these problems include runtime tracing garbage collectors for cycles, or a concept of [weak references](https://en.wikipedia.org/wiki/Weak_reference). By design, Roc has no way to express reference cycles, so none of these solutions are necessary.
 
-### [Opportunistic Mutation](#opportunistic-mutation) {#opportunistic-mutation}
+### Opportunistic Mutation {#opportunistic-mutation}
 
 Roc's compiler does _opportunistic mutation_ using the [Perceus](https://www.microsoft.com/en-us/research/wp-content/uploads/2020/11/perceus-tr-v4.pdf) "functional-but-in-place" reference counting system. The way this works is:
 
@@ -105,7 +105,7 @@ old version anywhere.
 > and embedded in the compiled program, and they're never freed. If you update one of
 > those at runtime, the update starts with a copy.
 
-## [Block Expressions](#block-expressions) {#block-expressions}
+## Block Expressions {#block-expressions}
 
 A _block expression_ is an expression with some optional [statements](statements)
 before the expression. It has its own scope, so anything assigned in it can't be accessed
@@ -128,7 +128,7 @@ x = if foo {
 > record like `{ x: x }`. Single-field records are much less common than blocks in
 > conditional branches.
 
-## [Evaluation](#evaluation) {#evaluation}
+## Evaluation {#evaluation}
 
 Evaluation is the process of an expression becoming a value.
 
@@ -139,7 +139,7 @@ Expressions that are already values (such as `4`, `"foo"`, etc.) evaluate to the
 More complex expressions, such as function calls or [block expressions](#block-expressions)
 may require multiple steps to evaluate to a value.
 
-### [Side Effects during evaluation](#side-effects-during-evaluation) {#side-effects-during-evaluation}
+### Side Effects during evaluation {#side-effects-during-evaluation}
 
 Normally, only evaluating [effectful functions](functions#effectful-functions) can
 cause [side effects](functions#side-effects), but evaluating any other type of expression cannot.
@@ -159,7 +159,7 @@ The only other exception to the rule is [`expect` statements](statements#expect)
 > has no observable effect on the program (unless allocation fails), which means these side
 > effects may be optimized away differently between patch releases of the compiler.
 
-### [Compile-Time Evaluation](#compile-time-evaluation) {#compile-time-evaluation}
+### Compile-Time Evaluation {#compile-time-evaluation}
 
 When possible, Roc's compiler will evaluate expressions at compile-time instead of at runtime.
 
