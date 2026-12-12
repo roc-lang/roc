@@ -27,7 +27,6 @@
 //! each other's representations.
 const std = @import("std");
 const lir = @import("lir");
-const OptionalU32 = @import("collections").OptionalU32;
 
 const Allocator = std.mem.Allocator;
 const CFStmtId = lir.CFStmtId;
@@ -680,14 +679,16 @@ view_work: std.ArrayList(LocalId) = .empty,
 deferred: std.AutoHashMapUnmanaged(u32, void) = .empty,
 /// Whole-value copies between locals, as (source, target).
 copies: std.ArrayList([2]LocalId) = .empty,
+/// The statement of each entry of `copies`.
+copy_stmts: std.ArrayList(CFStmtId) = .empty,
+/// By stack-plan node, the index in `copies` of the copy it plans; filled
+/// only while carried values are placed.
+copy_nodes: std.AutoHashMapUnmanaged(u32, u32) = .empty,
 /// Construction operands the emitter could define in place, in walk order.
 part_candidates: std.ArrayList(PartCandidate) = .empty,
 /// Whole-value writes whose value could live in its target's storage, in
 /// walk order.
 carry_candidates: std.ArrayList(CarryCandidate) = .empty,
-/// By stack-plan node, the statement it plans; meaningful only while
-/// carried values are placed.
-node_stmts: std.ArrayList(OptionalU32) = .empty,
 /// The most parts any `str_from_parts` of the procedure concatenates.
 max_str_parts: u32 = 0,
 /// By local id, the next member of its storage owner's group, or
@@ -756,7 +757,8 @@ pub fn deinit(self: *Self) void {
     self.copies.deinit(self.allocator);
     self.part_candidates.deinit(self.allocator);
     self.carry_candidates.deinit(self.allocator);
-    self.node_stmts.deinit(self.allocator);
+    self.copy_stmts.deinit(self.allocator);
+    self.copy_nodes.deinit(self.allocator);
     self.group_next.deinit(self.allocator);
     self.group_tail.deinit(self.allocator);
     self.group_first.deinit(self.allocator);
@@ -867,6 +869,8 @@ pub fn clear(self: *Self) void {
     self.str_literal_defs.clearRetainingCapacity();
     self.deferred.clearRetainingCapacity();
     self.copies.clearRetainingCapacity();
+    self.copy_stmts.clearRetainingCapacity();
+    self.copy_nodes.clearRetainingCapacity();
     self.part_candidates.clearRetainingCapacity();
     self.carry_candidates.clearRetainingCapacity();
     self.max_str_parts = 0;
@@ -959,7 +963,7 @@ pub fn plan(
                     self.view_states.items[@backingInt(view.source)] = .candidate;
                 }
                 switch (assign.op.kind) {
-                    .local, .list_reinterpret, .nominal => try self.copies.append(self.allocator, .{ assign.op.source, assign.target }),
+                    .local, .list_reinterpret, .nominal => try self.noteCopy(id, assign.op.source, assign.target),
                     .discriminant, .field, .tag_payload, .tag_payload_struct => {},
                 }
                 // Only a copy walked after its source's definition is
@@ -969,7 +973,7 @@ pub fn plan(
                 }
             },
             .set_local => |assign| {
-                try self.copies.append(self.allocator, .{ assign.value, assign.target });
+                try self.noteCopy(id, assign.value, assign.target);
                 if (assign.value != assign.target and ops.carries(assign.target, assign.value)) {
                     self.view_states.items[@backingInt(assign.target)] = .candidate;
                     self.view_states.items[@backingInt(assign.value)] = .candidate;
@@ -1049,6 +1053,11 @@ pub fn plan(
     } else false;
     if (self.ssa_locals.items.len == 0 and !has_memory_candidates and self.str_literal_defs.items.len == 0) return;
     try self.classify(store, params, param_count, root, ops);
+}
+
+fn noteCopy(self: *Self, stmt: CFStmtId, source: LocalId, target: LocalId) Allocator.Error!void {
+    try self.copies.append(self.allocator, .{ source, target });
+    try self.copy_stmts.append(self.allocator, stmt);
 }
 
 fn notePartCandidate(self: *Self, target: LocalId, part: LocalId, construction: Construction, ops: anytype) Allocator.Error!void {
@@ -1167,7 +1176,7 @@ fn planMemory(self: *Self, store: *const LirStore, stack: *StackPlan, params: Lo
         }
     }
     try self.placeParts(store, stack, ops);
-    try self.placeCarries(store, stack, entry, ops);
+    try self.placeCarries(stack, entry, ops);
 }
 
 /// Define construction operands in place, inside the storage their record or
@@ -1299,17 +1308,18 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
 /// `set T := L` itself, or `L` copying `T`'s current value, becomes a no-op.
 /// When the owner is a procedure argument, the prologue writes it on entry,
 /// where no reader of the value's group may be live.
-fn placeCarries(self: *Self, store: *const LirStore, stack: *StackPlan, entry: u32, ops: anytype) Allocator.Error!void {
+fn placeCarries(self: *Self, stack: *StackPlan, entry: u32, ops: anytype) Allocator.Error!void {
     if (self.carry_candidates.items.len == 0) return;
-    try self.node_stmts.resize(self.allocator, stack.nodes.items.len);
-    @memset(self.node_stmts.items, .none);
-    for (self.planned.items) |stmt| self.node_stmts.items[self.indexes.nodeOf(stmt).?] = .some(@backingInt(stmt));
+    try self.copy_nodes.ensureTotalCapacity(self.allocator, @intCast(self.copy_stmts.items.len));
+    for (self.copy_stmts.items, 0..) |stmt, index| {
+        self.copy_nodes.putAssumeCapacity(self.indexes.nodeOf(stmt).?, @intCast(index));
+    }
     for (self.carry_candidates.items) |candidate| {
-        try self.placeCarry(store, stack, entry, candidate.target, candidate.value, ops);
+        try self.placeCarry(stack, entry, candidate.target, candidate.value, ops);
     }
 }
 
-fn placeCarry(self: *Self, store: *const LirStore, stack: *StackPlan, entry: u32, target: LocalId, value: LocalId, ops: anytype) Allocator.Error!void {
+fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value: LocalId, ops: anytype) Allocator.Error!void {
     if (self.place(value) != .slot) return;
     switch (self.place(target)) {
         .slot, .carried => {},
@@ -1323,8 +1333,8 @@ fn placeCarry(self: *Self, store: *const LirStore, stack: *StackPlan, entry: u32
 
     const accesses = stack.sortedAccesses();
     if (self.view_states.items[@backingInt(root)] == .parameter and self.groupLiveIn(stack, accesses, value, entry)) return;
-    if (self.groupsInterfere(store, stack, accesses, root, value)) return;
-    if (self.groupsInterfere(store, stack, accesses, value, root)) return;
+    if (self.groupsInterfere(stack, accesses, root, value)) return;
+    if (self.groupsInterfere(stack, accesses, value, root)) return;
 
     var cursor = @backingInt(value);
     while (cursor != no_member) : (cursor = self.group_next.items[cursor]) {
@@ -1333,8 +1343,10 @@ fn placeCarry(self: *Self, store: *const LirStore, stack: *StackPlan, entry: u32
             .slot => .{ .carried = .{ .source = root, .offset = 0 } },
             .view => |view| .{ .view = .{ .source = root, .offset = view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = view.offset } },
-            // The value is a slot of its own, and only views and parts share it.
-            .parameter, .carried => unreachable,
+            .carried => |view| .{ .carried = .{ .source = root, .offset = view.offset } },
+            // The value is a slot of its own, and only views, parts, and
+            // values carried into it share it.
+            .parameter => unreachable,
         };
     }
     self.appendMember(root, value);
@@ -1362,7 +1374,7 @@ fn groupLiveIn(self: *const Self, stack: *const StackPlan, accesses: []const Sta
 /// Whether a member of `readers`' storage group is live on entry to a
 /// statement that writes `writers`' storage group, other than a copy that
 /// would read and write the same bytes once the two groups share storage.
-fn groupsInterfere(self: *const Self, store: *const LirStore, stack: *const StackPlan, accesses: []const StackPlan.Access, readers: LocalId, writers: LocalId) bool {
+fn groupsInterfere(self: *const Self, stack: *const StackPlan, accesses: []const StackPlan.Access, readers: LocalId, writers: LocalId) bool {
     var writer = @backingInt(writers);
     while (writer != no_member) : (writer = self.group_next.items[writer]) {
         const local: LocalId = @fromBackingInt(@intCast(writer));
@@ -1373,7 +1385,7 @@ fn groupsInterfere(self: *const Self, store: *const LirStore, stack: *const Stac
         const span = self.value_accesses.items[stack.localIndex(local).?];
         for (accesses[span.start..span.end]) |access| {
             if (!access.write) continue;
-            if (self.isMergedSelfCopy(store, access.node, readers, writers)) continue;
+            if (self.isMergedSelfCopy(access.node, readers, writers)) continue;
             if (self.groupLiveIn(stack, accesses, readers, access.node)) return true;
         }
     }
@@ -1383,16 +1395,9 @@ fn groupsInterfere(self: *const Self, store: *const LirStore, stack: *const Stac
 /// Whether the statement at node `at` copies a whole value between two
 /// locals of the storage groups of `a` and `b` that sit at the same offset
 /// once the groups share storage: the copy writes the bytes it reads.
-fn isMergedSelfCopy(self: *const Self, store: *const LirStore, at: u32, a: LocalId, b: LocalId) bool {
-    const stmt_id: CFStmtId = @fromBackingInt(self.node_stmts.items[at].get() orelse return false);
-    const target, const source = switch (store.getCFStmt(stmt_id)) {
-        .set_local => |assign| .{ assign.target, assign.value },
-        .assign_ref => |assign| switch (assign.op.kind) {
-            .local, .nominal, .list_reinterpret => .{ assign.target, assign.op.source },
-            .discriminant, .field, .tag_payload, .tag_payload_struct => return false,
-        },
-        else => return false,
-    };
+fn isMergedSelfCopy(self: *const Self, at: u32, a: LocalId, b: LocalId) bool {
+    const index = self.copy_nodes.get(at) orelse return false;
+    const source, const target = self.copies.items[index];
     return self.inGroups(target, a, b) and self.inGroups(source, a, b) and
         self.storageOffset(target) == self.storageOffset(source);
 }
