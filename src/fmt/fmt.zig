@@ -8748,7 +8748,10 @@ test "issue 13541: formatting a file that runs out of memory leaves the file unt
             break;
         } else |err| {
             // The in-memory writer reports its allocation failures as WriteFailed.
-            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            switch (err) {
+                error.OutOfMemory, error.WriteFailed => {},
+                else => return err,
+            }
             try std.testing.expect(failing.has_induced_failure);
             try std.testing.expectEqualStrings(source, after);
         }
