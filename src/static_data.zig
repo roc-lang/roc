@@ -23,6 +23,20 @@ pub const StaticDataSymbolId = lir.Program.StaticDataSymbolId;
 pub const StaticDataExport = lir.Program.StaticDataExport;
 pub const StaticDataRelocation = lir.Program.StaticDataRelocation;
 
+/// Debug-only counts of the work static data's walks do, read by the scaling
+/// tests that pin their growth.
+pub const work_counts = struct {
+    /// Frozen nodes whose identity `mergeIdenticalNodes` hashes.
+    pub var merge_node_hashes: u64 = 0;
+    /// Dependencies a static value's evaluation checks for readiness: parts
+    /// children and initializer statements.
+    pub var static_dependency_checks: u64 = 0;
+};
+
+fn countWork(counter: *u64) void {
+    if (builtin.mode == .debug) counter.* += 1;
+}
+
 /// Deterministic cross-object symbol for an atomic generated RC helper.
 pub fn atomicRcHelperSymbolName(allocator: Allocator, layouts: *const layout.Store, helper: layout.RcHelperKey) Allocator.Error![]u8 {
     return try layout.rc_helper.symbolName(allocator, layouts, helper, .atomic);
@@ -593,6 +607,7 @@ const StaticInitializerMachine = struct {
             const definition = self.lowered.lir_result.static_data_values.items[raw];
             if (definition.parts) |parts| {
                 const dependency = for (parts.children) |child| {
+                    countWork(&work_counts.static_dependency_checks);
                     if (try self.readyStatic(child) == null) break child;
                 } else null;
                 if (dependency) |child| {
@@ -674,6 +689,7 @@ const StaticInitializerMachine = struct {
     fn unevaluatedStaticRead(self: *StaticInitializerMachine, proc_id: lir.LIR.LirProcSpecId) MaterializationError!?lir.LIR.StaticDataId {
         var current = self.store().getProcSpecImmediate(proc_id).body.get() orelse staticDataInvariant("static initializer procedure had no body");
         while (true) {
+            countWork(&work_counts.static_dependency_checks);
             current = switch (self.store().getCFStmt(current)) {
                 .assign_literal => |assign| blk: {
                     switch (assign.value) {
@@ -2593,6 +2609,7 @@ fn resolveCanonical(canonical: []const u32, index: u32) u32 {
 /// the symbols they name; a merge pass recomputes it after relocations are
 /// redirected to the nodes they resolve to.
 fn nodeContentHash(item: StaticDataExport) u64 {
+    countWork(&work_counts.merge_node_hashes);
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(item.bytes);
     hasher.update(std.mem.asBytes(&item.alignment));
@@ -2717,6 +2734,156 @@ test "merging a large image keeps distinct nodes and folds every copy into its f
     for (merged[0].relocations, 0..) |relocation, index| {
         try std.testing.expectEqual(@as(u32, @intCast(1 + index)), @backingInt(relocation.target.data_symbol));
     }
+}
+
+/// Whether three counts measured at sizes growing by the same factor twice
+/// grow no faster than the size: the second increase is at most the factor
+/// times the first, plus the count at the smallest size for fixed costs.
+fn expectGrowsLinearly(name: []const u8, sizes: [3]usize, counts: [3]u64) error{TestUnexpectedResult}!void {
+    const first_increase = counts[1] -| counts[0];
+    const second_increase = counts[2] -| counts[1];
+    const factor = (sizes[2] - sizes[1]) / (sizes[1] - sizes[0]);
+    if (second_increase > factor * first_increase + counts[0]) {
+        std.debug.print("{s} at sizes {any}: {any}\n", .{ name, sizes, counts });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn emptyLoweredProgramForTest(width: @import("base").target.TargetUsize) Allocator.Error!lir.CheckedPipeline.LoweredProgram {
+    return .{
+        .lir_result = try lir.Program.Result.init(std.testing.allocator, width),
+        .main_proc = null,
+        .target_usize = width,
+        .runtime_value_schemas = lir.CheckedPipeline.RuntimeValueSchemaStore.init(std.testing.allocator),
+    };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating a list of unevaluated parts checks each part a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const lengths = [_]usize{ 16, 32, 64 };
+    var checks: [lengths.len]u64 = undefined;
+    for (lengths, &checks) |length, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+        const list_layout = try program.layouts.insertList(.opaque_ptr);
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        for (words[0..length], 0..) |*word, i| word.* = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+        const list = try addCompletedValueForTest(program, list_layout, .{ .list = length }, words[0..length]);
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(list);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..length]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of list parts", lengths, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "evaluating an initializer that reads unevaluated values walks each statement a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const reads = [_]usize{ 16, 32, 64 };
+    var checks: [reads.len]u64 = undefined;
+    for (reads, &checks) |read_count, *count| {
+        var lowered = try emptyLoweredProgramForTest(.u64);
+        defer lowered.deinit();
+        const program = &lowered.lir_result;
+
+        // The initializer reads `read_count` word values in turn, each one
+        // evaluated only when the initializer first needs it, and returns
+        // the last.
+        var words: [64]lir.LIR.StaticDataId = undefined;
+        var locals: [64]lir.LIR.LocalId = undefined;
+        for (0..read_count) |i| {
+            words[i] = try addCompletedValueForTest(program, .opaque_ptr, .{ .word = i }, &.{});
+            locals[i] = try program.store.addLocal(.{ .layout_idx = .opaque_ptr });
+        }
+        var body = try program.store.addCFStmt(.{ .ret = .{ .value = locals[read_count - 1] } }, .test_fixture);
+        var i = read_count;
+        while (i > 0) {
+            i -= 1;
+            body = try program.store.addCFStmt(.{ .assign_literal = .{
+                .target = locals[i],
+                .value = .{ .static_data = .{ .id = words[i] } },
+                .next = body,
+            } }, .test_fixture);
+        }
+        const initializer = try program.store.addProcSpec(.{
+            .identity = lir.LIR.ProcIdentity.forTest(0),
+            .name = program.store.freshSyntheticSymbol(),
+            .args = .empty(),
+            .frame_locals = try program.store.addLocalSpan(locals[0..read_count]),
+            .join_points = .empty(),
+            .body = .some(body),
+            .ret_layout = .opaque_ptr,
+            .abi = .roc,
+        }, .none);
+        const root: lir.LIR.StaticDataId = @fromBackingInt(@intCast(program.static_data_values.items.len));
+        try program.static_data_values.append(allocator, .{
+            .initializer = .some(initializer),
+            .layout_idx = .opaque_ptr,
+        });
+
+        var machine = try StaticInitializerMachine.init(allocator, &lowered, .{}, .u64);
+        defer machine.deinit();
+        const before = work_counts.static_dependency_checks;
+        _ = try machine.evaluateStatic(root);
+        count.* = work_counts.static_dependency_checks - before;
+        for (words[0..read_count]) |word| try std.testing.expect(machine.static_roots[@backingInt(word)] != null);
+    }
+    try expectGrowsLinearly("static dependency checks of initializer statements", reads, checks);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "merging two identical chains hashes each node a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const allocator = std.testing.allocator;
+    const depths = [_]usize{ 16, 32, 64 };
+    var hashes: [depths.len]u64 = undefined;
+    for (depths, &hashes) |depth, *count| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const nodes_per_chain = depth + 2;
+        const nodes = try arena.allocator().alloc(StaticDataExport, 2 * nodes_per_chain);
+        // Each chain is a root naming its top node, which names the next one
+        // down, ending in a leaf; the two chains are copies of each other.
+        for (0..2) |chain| {
+            const first = chain * nodes_per_chain;
+            for (0..nodes_per_chain) |position| {
+                const index = first + position;
+                const is_leaf = position == nodes_per_chain - 1;
+                const relocations: []const StaticDataRelocation = if (is_leaf) &.{} else blk: {
+                    const relocation = try arena.allocator().alloc(StaticDataRelocation, 1);
+                    relocation[0] = .{ .offset = 0, .target_symbol_name = "next", .target = .{ .data_symbol = @fromBackingInt(@intCast(index + 1)) } };
+                    break :blk relocation;
+                };
+                nodes[index] = .{
+                    .symbol_name = try std.fmt.allocPrint(arena.allocator(), "chain_{d}_{d}", .{ chain, position }),
+                    .bytes = if (is_leaf) "leaf" else &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+                    .alignment = 8,
+                    .is_exported = false,
+                    .relocations = relocations,
+                };
+            }
+            nodes[first].value_id = @fromBackingInt(@intCast(chain));
+        }
+        const owned = try cloneStaticData(allocator, nodes);
+        const before = work_counts.merge_node_hashes;
+        const merged = try mergeIdenticalNodes(allocator, owned);
+        defer deinitStaticData(allocator, merged);
+        count.* = work_counts.merge_node_hashes - before;
+
+        // The two roots stay, and both name the first chain's top node.
+        try std.testing.expectEqual(nodes_per_chain + 1, merged.len);
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[0].relocations[0].target.data_symbol));
+        try std.testing.expectEqual(@as(u32, 1), @backingInt(merged[nodes_per_chain].relocations[0].target.data_symbol));
+    }
+    try expectGrowsLinearly("merge node hashes", depths, hashes);
 }
 
 const StaticDataBuilder = struct {

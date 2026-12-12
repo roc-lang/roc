@@ -1,6 +1,7 @@
 //! Stores Layout values by index.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const TypeDigestHasher = @import("base").TypeDigestHasher;
 const recursive_digest = @import("base").recursive_digest;
 const Allocator = std.mem.Allocator;
@@ -39,6 +40,21 @@ const TagUnionInfo = layout_mod.TagUnionInfo;
 const LayoutGraph = graph_mod.Graph;
 const GraphNodeId = graph_mod.NodeId;
 const GraphRef = graph_mod.Ref;
+
+/// Debug-only counts of the work this store's walks do, read by the scaling
+/// tests that pin their growth.
+pub const work_counts = struct {
+    /// Layout pairs `Store.acceptsAtHoles` compares.
+    pub var accepts_at_holes_pairs: u64 = 0;
+    /// Struct fields read while numbering ownership slots.
+    pub var ownership_slot_field_reads: u64 = 0;
+    /// Children a graph commit checks while resolving nodes on a cycle's path.
+    pub var commit_graph_child_checks: u64 = 0;
+};
+
+fn countWork(counter: *u64) void {
+    if (builtin.mode == .debug) counter.* += 1;
+}
 
 /// The local nodes a graph node refers to, in field and variant order.
 const GraphChildren = struct {
@@ -2240,6 +2256,7 @@ pub const Store = struct {
                 switch (self_resolver.graph.getNode(node_id)) {
                     .pending, .committed => unreachable, // commitGraph builds this working graph with committed leaves as canonical refs and every reserved node filled
                     .nominal => |child| {
+                        countWork(&work_counts.commit_graph_child_checks);
                         if (!self_resolver.isValueReady(child)) return false;
                         const child_value_idx = self_resolver.valueIdx(child);
                         self_resolver.store.setCommitLayout(
@@ -2286,6 +2303,7 @@ pub const Store = struct {
                             try fields.ensureTotalCapacity(self_resolver.allocator, graph_fields.len);
 
                             for (graph_fields) |field| {
+                                countWork(&work_counts.commit_graph_child_checks);
                                 const field_layout = if (self_resolver.shouldBoxRecursiveSlotEdge(node_id, field.child))
                                     try self_resolver.recursiveSlotLayout(field.child)
                                 else blk: {
@@ -2315,6 +2333,7 @@ pub const Store = struct {
                             try variants.ensureTotalCapacity(self_resolver.allocator, graph_refs.len);
 
                             for (graph_refs) |variant_ref| {
+                                countWork(&work_counts.commit_graph_child_checks);
                                 const variant_layout = if (self_resolver.shouldBoxRecursiveSlotEdge(node_id, variant_ref))
                                     try self_resolver.recursiveSlotLayout(variant_ref)
                                 else blk: {
@@ -2564,6 +2583,7 @@ pub const Store = struct {
         defer pending.deinit(allocator);
         try pending.append(allocator, .{ actual, expected });
         while (pending.pop()) |pair| {
+            countWork(&work_counts.accepts_at_holes_pairs);
             if (pair[0] == pair[1]) continue;
             const actual_layout = self.getLayout(pair[0]);
             const expected_layout = self.getLayout(pair[1]);
@@ -3116,6 +3136,7 @@ pub const Store = struct {
         const info = self.getStructInfo(l);
         var slot_base = field_index;
         for (0..info.fields.len) |i| {
+            countWork(&work_counts.ownership_slot_field_reads);
             const field = info.fields.get(@intCast(i));
             if (field.index >= field_index or field.is_padding) continue;
             slot_base += self.ownershipSlotCount(field.layout) - 1;
@@ -3167,6 +3188,7 @@ pub const Store = struct {
     ) std.mem.Allocator.Error!void {
         const info = self.getStructInfo(self.getLayout(struct_layout_idx));
         for (0..info.fields.len) |i| {
+            countWork(&work_counts.ownership_slot_field_reads);
             const field = info.fields.get(@intCast(i));
             if (field.is_padding) continue;
             const field_layout = self.getLayout(field.layout);
@@ -4755,6 +4777,120 @@ test "a list or box of holes accepts any list or box, alone or inside a struct" 
     });
     try testing.expect(try store.acceptsAtHoles(testing.allocator, concrete, shaped));
     try testing.expect(!try store.acceptsAtHoles(testing.allocator, mismatched, shaped));
+}
+
+/// Whether three counts measured at sizes growing by the same factor twice
+/// grow no faster than the size: the second increase is at most the factor
+/// times the first, plus the count at the smallest size for fixed costs.
+fn testGrowsLinearly(name: []const u8, sizes: [3]usize, counts: [3]u64) error{TestUnexpectedResult}!void {
+    const first_increase = counts[1] -| counts[0];
+    const second_increase = counts[2] -| counts[1];
+    const factor = (sizes[2] - sizes[1]) / (sizes[1] - sizes[0]);
+    if (second_increase > factor * first_increase + counts[0]) {
+        std.debug.print("{s} at sizes {any}: {any}\n", .{ name, sizes, counts });
+        return error.TestUnexpectedResult;
+    }
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "acceptsAtHoles compares each distinct pair of a doubling struct once" {
+    if (builtin.mode != .debug) return;
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .u64);
+    defer store.deinit();
+
+    const list_of_holes = try store.insertList(try store.insertLayout(Layout.hole()));
+    const list_of_strs = try store.insertList(.str);
+
+    // `S_0 = List(_)` and `S_{k+1} = { x: S_k, y: S_k }` is D + 1 distinct
+    // layouts, though S_D has 2^D paths to its leaf.
+    const depths = [_]usize{ 5, 10, 20 };
+    var pairs: [depths.len]u64 = undefined;
+    for (depths, &pairs) |depth, *count| {
+        const actual = try testDoublingStruct(&store, list_of_strs, depth);
+        const expected = try testDoublingStruct(&store, list_of_holes, depth);
+        const before = work_counts.accepts_at_holes_pairs;
+        try testing.expect(try store.acceptsAtHoles(testing.allocator, actual, expected));
+        count.* = work_counts.accepts_at_holes_pairs - before;
+    }
+    try testGrowsLinearly("acceptsAtHoles pairs", depths, pairs);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "numbering a wide struct's ownership slots reads each field a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const testing = std.testing;
+    var store = try Store.init(testing.allocator, .u64);
+    defer store.deinit();
+
+    // Every field is a refcounted struct, so each one expands into two slots.
+    const inner = try store.putStructFields(&.{
+        .{ .index = 0, .layout = .str },
+        .{ .index = 1, .layout = .str },
+    });
+    const widths = [_]usize{ 16, 32, 64 };
+    var reads: [widths.len]u64 = undefined;
+    for (widths, &reads) |width, *count| {
+        var fields: [64]StructField = undefined;
+        for (fields[0..width], 0..) |*field, i| field.* = .{ .index = @intCast(i), .layout = inner };
+        const outer = try store.putStructFields(fields[0..width]);
+
+        var slots = std.ArrayList(Store.RcSlot).empty;
+        defer slots.deinit(testing.allocator);
+        const before = work_counts.ownership_slot_field_reads;
+        try store.appendRcSlots(testing.allocator, outer, 0, &slots);
+        count.* = work_counts.ownership_slot_field_reads - before;
+
+        try testing.expectEqual(2 * width, slots.items.len);
+        for (slots.items, 0..) |slot, i| try testing.expectEqual(Store.RcSlot{ .slot = @intCast(i), .layout = .str }, slot);
+    }
+    try testGrowsLinearly("ownership slot field reads", widths, reads);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13531
+test "committing a wide struct whose fields reach a cycle checks each field a constant number of times" {
+    if (builtin.mode != .debug) return;
+    const testing = std.testing;
+
+    const widths = [_]usize{ 16, 32, 64 };
+    var checks: [widths.len]u64 = undefined;
+    for (widths, &checks) |width, *count| {
+        var store = try Store.init(testing.allocator, .u64);
+        defer store.deinit();
+        var graph = LayoutGraph{};
+        defer graph.deinit(testing.allocator);
+
+        // `wide` has one field per `reaching` struct. Each `reaching` struct
+        // holds the recursive record `cycle` and one field at an index of its
+        // own, so no two of them are interchangeable. The fields resolve one
+        // at a time, first field first.
+        const wide = try graph.reserveNode(testing.allocator);
+        const cycle = try graph.reserveNode(testing.allocator);
+        const cycle_fields = try graph.appendFields(testing.allocator, &.{
+            .{ .index = 0, .child = .{ .local = cycle } },
+            .{ .index = 1, .child = .{ .canonical = .str } },
+        });
+        graph.setNode(cycle, .{ .struct_ = cycle_fields });
+        var wide_fields: [64]graph_mod.Field = undefined;
+        for (0..width) |i| {
+            const reaching = try graph.reserveNode(testing.allocator);
+            const reaching_fields = try graph.appendFields(testing.allocator, &.{
+                .{ .index = 0, .child = .{ .local = cycle } },
+                .{ .index = @intCast(1 + i), .child = .{ .canonical = .u64 } },
+            });
+            graph.setNode(reaching, .{ .struct_ = reaching_fields });
+            wide_fields[width - 1 - i] = .{ .index = @intCast(width - 1 - i), .child = .{ .local = reaching } };
+        }
+        graph.setNode(wide, .{ .struct_ = try graph.appendFields(testing.allocator, wide_fields[0..width]) });
+
+        const before = work_counts.commit_graph_child_checks;
+        var commit = try store.commitGraph(&graph, .{ .local = wide });
+        defer commit.deinit(testing.allocator);
+        count.* = work_counts.commit_graph_child_checks - before;
+
+        try testing.expectEqual(width, store.getStructInfo(store.getLayout(commit.root_idx)).fields.len);
+    }
+    try testGrowsLinearly("commitGraph child checks", widths, checks);
 }
 
 test "RC helper plans are noop exactly for layouts without refcounted data" {
