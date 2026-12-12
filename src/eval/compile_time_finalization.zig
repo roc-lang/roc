@@ -412,19 +412,31 @@ const ModuleOwners = struct {
         errdefer positions.deinit(allocator);
         var next_alias = try ModulePositionColumn.initFilled(allocator, modules.len);
         errdefer next_alias.deinit(allocator);
-        for (lowering_modules, 0..) |key, lowering_index| {
-            var previous: ?usize = null;
-            for (modules, 0..) |entry, index| {
-                if (builtin.is_test) test_owner_probes += 1;
-                if (!entry.module.key.digest().eql(key)) continue;
-                const module_position: ModulePosition = @fromBackingInt(@as(u32, @intCast(index)));
-                if (previous) |prior| {
-                    next_alias.set(prior, module_position);
-                } else {
-                    positions.set(lowering_index, module_position);
-                }
-                previous = index;
+        // The artifacts of each identity the lowering names, chained in
+        // module order.
+        const Chain = struct { first: ?u32 = null, last: ?u32 = null };
+        var chains = std.AutoHashMapUnmanaged([32]u8, Chain).empty;
+        defer chains.deinit(allocator);
+        try chains.ensureTotalCapacity(allocator, @intCast(lowering_modules.len));
+        for (lowering_modules) |key| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const entry = chains.getOrPutAssumeCapacity(key.bytes);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+        }
+        for (modules, 0..) |entry, index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const chain = chains.getPtr(entry.module.key.digest().bytes) orelse continue;
+            if (chain.last) |prior| {
+                next_alias.set(prior, @fromBackingInt(@as(u32, @intCast(index))));
+            } else {
+                chain.first = @intCast(index);
             }
+            chain.last = @intCast(index);
+        }
+        for (lowering_modules, 0..) |key, lowering_index| {
+            if (builtin.is_test) test_owner_probes += 1;
+            const first = chains.get(key.bytes).?.first orelse continue;
+            positions.set(lowering_index, @fromBackingInt(first));
         }
         return .{ .modules = modules, .positions = positions, .next_alias = next_alias, .lowering_modules = lowering_modules };
     }
@@ -2916,17 +2928,34 @@ const ModuleEvaluations = struct {
         defer members.deinit(allocator);
         var reads = std.ArrayList(u32).empty;
         defer reads.deinit(allocator);
+        // Whether the evaluation being built already reads each other one.
+        // Only its `reads` are set, and they are cleared after it.
         const read = try allocator.alloc(bool, count);
         defer allocator.free(read);
+        @memset(read, false);
+        // The roots grouped by evaluation, ascending within each: those of
+        // evaluation `e` are `by_evaluation[starts[e]..starts[e + 1]]`.
+        const starts = try allocator.alloc(u32, count + 1);
+        defer allocator.free(starts);
+        @memset(starts, 0);
+        for (roots) |root| starts[@backingInt(of_module.get(root.module).?) + 1] += 1;
+        for (1..starts.len) |position| starts[position] += starts[position - 1];
+        const by_evaluation = try allocator.alloc(u32, roots.len);
+        defer allocator.free(by_evaluation);
+        const next = try allocator.dupe(u32, starts[0..count]);
+        defer allocator.free(next);
+        for (roots, 0..) |root, ordinal| {
+            const position = @backingInt(of_module.get(root.module).?);
+            by_evaluation[next[position]] = @intCast(ordinal);
+            next[position] += 1;
+        }
         for (modules, 0..) |_, module_index| {
             const position: u32 = @backingInt(of_module.get(module_index) orelse continue);
             members.clearRetainingCapacity();
             reads.clearRetainingCapacity();
-            @memset(read, false);
-            for (roots, 0..) |root, ordinal| {
+            for (by_evaluation[starts[position]..starts[position + 1]]) |ordinal| {
                 if (builtin.is_test) test_evaluation_root_visits += 1;
-                if (root.module != module_index) continue;
-                try members.append(allocator, @intCast(ordinal));
+                try members.append(allocator, ordinal);
                 // Every module waits for its immediate producers, which
                 // themselves wait for theirs before they can complete.
                 for (graph.deps[ordinal]) |edge| {
@@ -2945,6 +2974,7 @@ const ModuleEvaluations = struct {
                 .reads = try allocator.dupe(u32, reads.items),
             };
             modules_initialized = module_index + 1;
+            for (reads.items) |other| read[other] = false;
         }
         return .{ .allocator = allocator, .items = items, .of_module = of_module, .remaining = count };
     }
@@ -4382,19 +4412,40 @@ fn Evaluation(comptime ProgramPtr: type) type {
             defer root_ids.deinit(allocator);
             var plans = std.ArrayList(LirProgram.ConstRootPlan).empty;
             defer plans.deinit(allocator);
-            for (0..self.modules.len) |module_index| {
+            // The batch's checked roots by module, each module's in batch
+            // order, and the modules in ascending order.
+            const BatchRoot = struct {
+                module: usize,
+                position: usize,
+                ordinal: usize,
+
+                fn lessThan(_: void, a: @This(), b: @This()) bool {
+                    return if (a.module != b.module) a.module < b.module else a.position < b.position;
+                }
+            };
+            var batch_roots = std.ArrayList(BatchRoot).empty;
+            defer batch_roots.deinit(allocator);
+            for (producers, 0..) |ordinal, position| {
+                if (ordinal >= self.roots.len) continue;
+                try batch_roots.append(allocator, .{ .module = self.roots[ordinal].module, .position = position, .ordinal = ordinal });
+            }
+            std.sort.pdq(BatchRoot, batch_roots.items, {}, BatchRoot.lessThan);
+            var run_start: usize = 0;
+            while (run_start < batch_roots.items.len) {
+                const module_index = batch_roots.items[run_start].module;
+                var run_end = run_start;
+                while (run_end < batch_roots.items.len and batch_roots.items[run_end].module == module_index) : (run_end += 1) {}
                 requests.clearRetainingCapacity();
                 root_ids.clearRetainingCapacity();
                 plans.clearRetainingCapacity();
-                for (producers) |ordinal| {
-                    if (ordinal >= self.roots.len) continue;
-                    if (self.roots[ordinal].module != module_index) continue;
+                for (batch_roots.items[run_start..run_end]) |batch_root| {
+                    const ordinal = batch_root.ordinal;
                     try requests.append(allocator, self.published.by_module[module_index][self.roots[ordinal].request]);
                     try root_ids.append(allocator, self.rootId(ordinal));
                     try plans.append(allocator, self.rootPlan(ordinal));
                 }
-                if (requests.items.len == 0) continue;
                 try self.evaluateModuleRoots(module_index, requests.items, root_ids.items, plans.items);
+                run_start = run_end;
             }
             for (producers) |ordinal| {
                 if (ordinal < self.roots.len) continue;

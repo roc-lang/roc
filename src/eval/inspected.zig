@@ -2811,8 +2811,9 @@ fn boolRootWorker(args: *BoolRootWorkerArgs) void {
         if (index >= state.calls.len) break;
 
         const call = state.calls[index];
-        const worker_start = args.worker_index * state.worker_expect_stride;
-        const expect_start = worker_start + call.expect_site_base;
+        // A worker runs one call at a time, and the call's counters are
+        // cleared once read, so each call counts from the worker's start.
+        const expect_start = args.worker_index * state.worker_expect_stride;
         const expect_end = expect_start + call.expect_site_count;
         state.results[index] = callBoolRoot(
             state.allocator,
@@ -2883,12 +2884,14 @@ fn runBoolRootCalls(
 
     const worker_count = optimizedTestWorkerCount(calls.len, max_workers);
     var total_expect_sites: usize = 0;
+    var call_expect_sites: usize = 0;
     for (calls) |call| {
         const call_end = std.math.add(usize, call.expect_site_base, call.expect_site_count) catch return error.OutOfMemory;
         total_expect_sites = @max(total_expect_sites, call_end);
+        call_expect_sites = @max(call_expect_sites, call.expect_site_count);
     }
     const cache_line_words = std.atomic.cache_line / @sizeOf(u64);
-    const worker_expect_stride = std.mem.alignForward(usize, total_expect_sites, cache_line_words);
+    const worker_expect_stride = std.mem.alignForward(usize, call_expect_sites, cache_line_words);
     const worker_counter_len = std.math.mul(usize, worker_count, worker_expect_stride) catch return error.OutOfMemory;
     const worker_expect_passed = try allocator.alignedAlloc(
         u64,
