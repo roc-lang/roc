@@ -789,6 +789,43 @@ test "adapting follows a record plan's offsets and wraps, unwraps, and fills pre
     try testing.expectEqual(a, unwrapped.bytes[0]);
 }
 
+test "adapting a box of a zero-sized payload into a box of a sized payload allocates the new payload" {
+    var env = Env.init();
+    defer env.deinit();
+    const ops = env.ops();
+    const wide = desc_mod.scalarDesc(.u64);
+    const name_missing = name("#Missing");
+    const name_present = name("#Present");
+    const optional_wide = env.descs.presenceSlot(&name_missing, &name_present, wide);
+    // `Box({})` to `Box({ a ?: U64 })`: the source box holds no allocation.
+    const empty = env.descs.record(&.{});
+    const from = env.descs.box(empty);
+    const to_payload = env.descs.record(&.{.{ .name = &name_a, .desc = optional_wide }});
+    const to = env.descs.box(to_payload);
+    try testing.expectEqual(@as(u32, 0), empty.size);
+    try testing.expect(to_payload.size != 0);
+    const missing: desc_mod.AdaptPlan = .{ .kind = .missing, .count = 0, .discriminant = 0, .from = null, .to = optional_wide, .child = null, .entries = null };
+    const fields = [_]desc_mod.AdaptField{
+        .{ .to_offset = to_payload.fieldBySemanticIndex(0).offset, .from_offset = 0, .plan = &missing },
+    };
+    const record_plan: desc_mod.AdaptPlan = .{ .kind = .record, .count = fields.len, .discriminant = 0, .from = empty, .to = to_payload, .child = null, .entries = &fields };
+    const plan: desc_mod.AdaptPlan = .{ .kind = .box, .count = 0, .discriminant = 0, .from = from, .to = to, .child = &record_plan, .entries = null };
+    const baseline = env.allocations();
+
+    var source: Slot = .{};
+    compiled.buildBox(empty, @ptrCast(@alignCast(source.ptr())), source.ptr(), ops);
+    var target: Slot = .{};
+    compiled.adapt(&plan, target.ptr(), source.ptr(), ops);
+    try testing.expectEqual(baseline + 1, env.allocations());
+    const word = @as(*const usize, @ptrCast(@alignCast(target.ptr()))).* & ~utils.DATA_PTR_TAG_MASK;
+    try testing.expect(word != 0);
+    const payload: [*]u8 = @ptrFromInt(word);
+    try testing.expectEqual(@as(u32, 0), compiled.tagDiscriminant(optional_wide, payload + to_payload.fieldBySemanticIndex(0).offset, ops));
+    walk.decref(to, target.ptr(), ops);
+    walk.decref(from, source.ptr(), ops);
+    try testing.expectEqual(baseline, env.allocations());
+}
+
 test "single-payload tag construction initializes the exact byte image and releases boxed payloads" {
     var env = Env.init();
     defer env.deinit();
