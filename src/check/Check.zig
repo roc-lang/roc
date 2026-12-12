@@ -1568,6 +1568,19 @@ scratch_embed_memo: std.AutoHashMapUnmanaged(DispatchEmbedPair, DispatchEmbedGra
 /// began. A result computed below a cut is path-specific, so it is not
 /// memoized; this counter is how completed pairs detect that.
 scratch_embed_cut_count: usize = 0,
+/// Reusable scratch for the receiver-size pre-check of recursive-dispatch
+/// detection: each var on the current walk path, and the measure of each var
+/// whose walk completed. Sizes count types as trees, so the memo is what
+/// keeps a shared variable (such as an alias argument that its backing type
+/// repeats) from being walked once per path that reaches it. Cleared at each
+/// growth-rule invocation.
+scratch_size_memo: std.AutoHashMapUnmanaged(Var, DispatchSizeState) = .empty,
+/// Reusable stacks and row buffers of one receiver-size walk, cleared as
+/// each walk and each row begins.
+scratch_size_work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty,
+scratch_size_measures: std.ArrayListUnmanaged(DispatchMeasure) = .empty,
+scratch_size_fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty,
+scratch_size_tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty,
 /// Scratch buffer for the (scheme var → fresh var) pairs of one constrained
 /// scheme instantiation, flushed into `cir.scheme_uses`.
 scratch_evidence_pairs: std.ArrayListUnmanaged(ModuleEnv.SchemeUsePair) = .empty,
@@ -2258,6 +2271,11 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .scratch_embed_active_pairs = .scratch,
     .scratch_embed_memo = .scratch,
     .scratch_embed_cut_count = .scratch,
+    .scratch_size_memo = .scratch,
+    .scratch_size_work = .scratch,
+    .scratch_size_measures = .scratch,
+    .scratch_size_fields = .scratch,
+    .scratch_size_tags = .scratch,
     .scratch_evidence_pairs = .scratch,
     .scratch_evidence_pairs_sorted = .scratch,
     .scratch_generated_codec_calls = .scratch,
@@ -53891,16 +53909,17 @@ fn dispatchStateGrowsAlongLineage(
     self.scratch_embed_memo.clearRetainingCapacity();
     self.scratch_embed_active_pairs.clearRetainingCapacity();
     self.scratch_embed_cut_count = 0;
+    self.scratch_size_memo.clearRetainingCapacity();
 
-    // Embedding never shrinks the normalized walk, so a linear-cost size
-    // comparison on the receivers skips the pairwise embedding walks for
-    // every ancestor whose receiver cannot possibly embed—on a legal
-    // same-binding chain each requirement hop peels structure off the
-    // receiver, so every ancestor is larger and the walks never run. Equal
-    // sizes must fall through: a chain can hold its receiver fixed and pump
-    // the callable instead. A size walk that crossed cyclic structure has no
-    // reliable total, so it runs the embedding walk (which cuts cycles
-    // pairwise) instead of pruning.
+    // Embedding never shrinks the normalized walk's size or height, so a
+    // linear-cost comparison of the receivers' measures skips the pairwise
+    // embedding walks for every ancestor whose receiver cannot possibly
+    // embed—on a legal same-binding chain each requirement hop peels
+    // structure off the receiver, so every ancestor is larger and the walks
+    // never run. Equal measures must fall through: a chain can hold its
+    // receiver fixed and pump the callable instead. A receiver reaching
+    // cyclic structure has no finite measure, so it runs the embedding walk
+    // (which cuts cycles pairwise) instead of pruning.
     var dispatcher_size: ?DispatchSizeResult = null;
 
     var steps: usize = 0;
@@ -53918,8 +53937,14 @@ fn dispatchStateGrowsAlongLineage(
                 dispatcher_size = try self.dispatchReceiverSize(dispatcher_var);
             }
             const ancestor_size = try self.dispatchReceiverSize(ancestor.receiver_var);
-            const sizes_conclusive = !dispatcher_size.?.saw_cycle and !ancestor_size.saw_cycle;
-            if (!sizes_conclusive or ancestor_size.count <= dispatcher_size.?.count) {
+            const ancestor_cannot_embed = switch (ancestor_size) {
+                .cyclic => false,
+                .acyclic => |ancestor_measure| switch (dispatcher_size.?) {
+                    .cyclic => false,
+                    .acyclic => |dispatcher_measure| ancestor_measure.exceeds(dispatcher_measure),
+                },
+            };
+            if (!ancestor_cannot_embed) {
                 const receiver_grade = try self.dispatchReceiverEmbedGrade(ancestor.receiver_var, dispatcher_var);
                 if (receiver_grade != .none) {
                     const callable_grade = try self.dispatchReceiverEmbedGrade(ancestor.constraint_fn_var, constraint.fn_var);
@@ -53943,7 +53968,33 @@ const DispatchEmbedPair = struct { small: Var, big: Var };
 /// coupled a strictly embedded child, so the big receiver properly grew.
 const DispatchEmbedGrade = enum(u8) { none, equal, strict };
 
-const DispatchSizeResult = struct { count: u32, saw_cycle: bool };
+/// A receiver's measure, or `cyclic` when it reaches cyclic structure and so
+/// has no finite measure.
+const DispatchSizeResult = union(enum) { acyclic: DispatchMeasure, cyclic };
+
+/// Two measures of a receiver's tree that embedding never decreases: its
+/// node count and its height. Either one exceeding the other receiver's
+/// proves the receiver cannot embed. The count saturates at the top of
+/// `u64`, which keeps it sound (a saturated count is truly larger than any
+/// unsaturated one, and two saturated counts never prune); the height
+/// cannot overflow, since an acyclic receiver's height is bounded by its
+/// variable count, so it keeps pruning where the tree is too large to count
+/// (an alias whose backing type repeats its arguments doubles the tree at
+/// every level of nesting).
+const DispatchMeasure = struct {
+    count: u64,
+    height: u32,
+
+    const leaf: DispatchMeasure = .{ .count = 1, .height = 1 };
+
+    fn exceeds(self: DispatchMeasure, other: DispatchMeasure) bool {
+        return self.count > other.count or self.height > other.height;
+    }
+};
+
+/// One var's entry in the size memo: still on the walk path, or its
+/// completed measure.
+const DispatchSizeState = union(enum) { active, done: DispatchMeasure };
 
 const DispatchRowTailKind = enum { closed, open };
 
@@ -54398,9 +54449,9 @@ fn dispatchEmbedTagRowSteps(
     }
 }
 
-/// The big-side children `small_var` may embed into. The child set is exactly
-/// the structure the size walk counts, so a strict embedding always implies a
-/// strictly smaller size.
+/// The big-side children `small_var` may embed into. Each one is a child the
+/// size walk counts, so diving never lets an embedded receiver have a larger
+/// count or height.
 fn dispatchEmbedDiveSteps(
     self: *Self,
     steps: *std.ArrayListUnmanaged(DispatchEmbedStep),
@@ -54506,50 +54557,85 @@ fn dispatchCollectRow(
     }
 }
 
-/// Size of one receiver over exactly the structure the embedding walk can
+/// Measure of one receiver over exactly the structure the embedding walk can
 /// couple or dive through: identity leaves count one apiece (their attached
 /// callable relations are not receiver structure), aliases count their
-/// backing and arguments, rows count their normalized chain. Any strictly
-/// embedded receiver therefore has a strictly smaller size, which is what
-/// lets the size comparison prune the pairwise walk. Crossing an in-progress
-/// var means cyclic structure whose totals are path-dependent, so the result
-/// is flagged inconclusive.
+/// backing and arguments, rows count their normalized chain, and each record
+/// field counts its type and one presence leaf, whether its presence is a
+/// variable or a concrete required field (the walk couples the two by kind).
+/// Any embedded receiver therefore has no larger a count or height, which is
+/// what lets the comparison prune the pairwise walk.
+///
+/// The measure is of the receiver as a tree, but it is computed over the
+/// type graph: each var's measure is memoized once its walk completes, so the
+/// cost is linear in the vars reached even where the tree is exponentially
+/// larger. A completed var reached nothing on the walk path, so everything it
+/// reaches is acyclic and its measure is the same from any path. Reaching a
+/// var already on the walk path means cyclic structure, which has no finite
+/// measure.
 fn dispatchReceiverSize(self: *Self, var_: Var) Allocator.Error!DispatchSizeResult {
-    var active: std.ArrayListUnmanaged(Var) = .empty;
-    defer active.deinit(self.gpa);
-    var work: std.ArrayListUnmanaged(DispatchSizeItem) = .empty;
-    defer work.deinit(self.gpa);
-    var result: DispatchSizeResult = .{ .count = 0, .saw_cycle = false };
+    const work = &self.scratch_size_work;
+    const measures = &self.scratch_size_measures;
+    work.clearRetainingCapacity();
+    measures.clearRetainingCapacity();
     try work.append(self.gpa, .{ .visit = var_ });
     while (work.pop()) |item| {
         switch (item) {
-            // Every descendant of a var is popped before its exit marker, so
-            // `active` always holds exactly the vars on the current path.
-            .exit => _ = active.pop(),
-            .visit => |visit_var| try self.dispatchReceiverSizeVisit(&active, &work, visit_var, &result),
+            .leaf => try measures.append(self.gpa, .leaf),
+            .visit => |visit_var| {
+                const resolved = self.types.resolveVar(visit_var);
+                const entry = try self.scratch_size_memo.getOrPut(self.gpa, resolved.var_);
+                if (entry.found_existing) switch (entry.value_ptr.*) {
+                    .done => |measure| {
+                        try measures.append(self.gpa, measure);
+                        continue;
+                    },
+                    .active => {
+                        // The vars still on the walk path are exactly those
+                        // whose exit markers remain; none of them completed.
+                        for (work.items) |pending| switch (pending) {
+                            .exit => |exit| _ = self.scratch_size_memo.remove(exit.var_),
+                            .visit, .leaf => {},
+                        };
+                        return .cyclic;
+                    },
+                };
+                entry.value_ptr.* = .active;
+                // Every child is popped, and leaves its measure on
+                // `measures`, before this var's exit marker.
+                const exit_index = work.items.len;
+                try work.append(self.gpa, .{ .exit = .{ .var_ = resolved.var_, .children = 0 } });
+                try self.dispatchReceiverSizeChildren(resolved);
+                work.items[exit_index].exit.children = @intCast(work.items.len - exit_index - 1);
+            },
+            .exit => |exit| {
+                const children_start = measures.items.len - exit.children;
+                var measure: DispatchMeasure = .leaf;
+                for (measures.items[children_start..]) |child| {
+                    measure.count +|= child.count;
+                    measure.height = @max(measure.height, child.height + 1);
+                }
+                measures.shrinkRetainingCapacity(children_start);
+                self.scratch_size_memo.getPtr(exit.var_).?.* = .{ .done = measure };
+                try measures.append(self.gpa, measure);
+            },
         }
     }
-    return result;
+    std.debug.assert(measures.items.len == 1);
+    return .{ .acyclic = measures.items[0] };
 }
 
-const DispatchSizeItem = union(enum) { visit: Var, exit };
+const DispatchSizeItem = union(enum) {
+    visit: Var,
+    /// A record field's concrete required presence, which has no variable.
+    leaf,
+    exit: struct { var_: Var, children: u32 },
+};
 
-fn dispatchReceiverSizeVisit(
-    self: *Self,
-    active: *std.ArrayListUnmanaged(Var),
-    work: *std.ArrayListUnmanaged(DispatchSizeItem),
-    var_: Var,
-    result: *DispatchSizeResult,
-) Allocator.Error!void {
-    const resolved = self.types.resolveVar(var_);
-    result.count +|= 1;
-    if (dispatchVarInList(active.items, resolved.var_)) {
-        result.saw_cycle = true;
-        return;
-    }
-    try active.append(self.gpa, resolved.var_);
-    try work.append(self.gpa, .exit);
-
+/// Push one item per child the size walk counts below `resolved` onto the
+/// walk's work stack.
+fn dispatchReceiverSizeChildren(self: *Self, resolved: types_mod.ResolvedVarDesc) Allocator.Error!void {
+    const work = &self.scratch_size_work;
     switch (resolved.desc.content) {
         .flex, .rigid, .field_presence, .err => {},
         .alias => |alias| {
@@ -54577,21 +54663,22 @@ fn dispatchReceiverSizeVisit(
                 try work.append(self.gpa, .{ .visit = func.ret });
             },
             .record => {
-                var fields: std.ArrayListUnmanaged(DispatchRecordField) = .empty;
-                defer fields.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, &fields);
+                const fields = &self.scratch_size_fields;
+                fields.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchRecordField, resolved.var_, fields);
                 for (fields.items) |field| {
                     try work.append(self.gpa, .{ .visit = field.presence.typeVar() });
-                    if (field.presence.presenceVar()) |presence_var| {
-                        try work.append(self.gpa, .{ .visit = presence_var });
-                    }
+                    try work.append(self.gpa, if (field.presence.presenceVar()) |presence_var|
+                        .{ .visit = presence_var }
+                    else
+                        .leaf);
                 }
                 if (tail.kind == .open) try work.append(self.gpa, .{ .visit = tail.var_ });
             },
             .tag_union => {
-                var tags: std.ArrayListUnmanaged(DispatchUnionTag) = .empty;
-                defer tags.deinit(self.gpa);
-                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, &tags);
+                const tags = &self.scratch_size_tags;
+                tags.clearRetainingCapacity();
+                const tail = try self.dispatchCollectRow(DispatchUnionTag, resolved.var_, tags);
                 for (tags.items) |tag| {
                     for (self.types.sliceVars(tag.args)) |arg| {
                         try work.append(self.gpa, .{ .visit = arg });
@@ -54601,6 +54688,68 @@ fn dispatchReceiverSizeVisit(
             },
         },
     }
+}
+
+test "receiver measure counts a settled-required presence variable like a concrete required field" {
+    // The embedding walk couples the two fields by kind, so the receiver
+    // whose field carries a presence variable embeds into the one whose field
+    // is concretely required, and its measure must not prune that pair.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("ReceiverMeasurePresence", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    const field_name = try test_env.module_env.insertIdent(Ident.for_text("a"));
+    const value = try store.fresh();
+    const presence = try store.freshFromContent(.{ .field_presence = .required });
+    const with_variable = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = field_name, .presence = .unknown(presence, value) }}),
+        .ext = try store.freshFromContent(.{ .structure = .empty_record }),
+    } } });
+    const concrete = try store.freshFromContent(.{ .structure = .{ .record = .{
+        .fields = try store.appendRecordFields(&.{.{ .name = field_name, .presence = .required(value) }}),
+        .ext = try store.freshFromContent(.{ .structure = .empty_record }),
+    } } });
+
+    checker.scratch_embed_memo.clearRetainingCapacity();
+    checker.scratch_embed_active_pairs.clearRetainingCapacity();
+    checker.scratch_embed_cut_count = 0;
+    try std.testing.expectEqual(DispatchEmbedGrade.equal, try checker.dispatchReceiverEmbedGrade(with_variable, concrete));
+
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const small = (try checker.dispatchReceiverSize(with_variable)).acyclic;
+    const big = (try checker.dispatchReceiverSize(concrete)).acyclic;
+    try std.testing.expect(!small.exceeds(big));
+    try std.testing.expect(!big.exceeds(small));
+}
+
+test "receiver measure orders shared structure whose tree is too large to count" {
+    // Each level is a pair of the level below, so 80 levels are a tree of
+    // more than 2^80 nodes over 81 variables. The counts saturate; the
+    // heights still show that the shallower receiver cannot embed the deeper
+    // one's extra level.
+    const TestEnv = @import("test/TestEnv.zig");
+    var test_env = try TestEnv.initExprOpen("ReceiverMeasureShared", "1.U64");
+    defer test_env.deinit();
+    const checker = &test_env.checker;
+    const store = checker.types;
+    var shallow = try store.fresh();
+    for (0..80) |_| {
+        shallow = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+            .elems = try store.appendVars(&.{ shallow, shallow }),
+        } } });
+    }
+    const deep = try store.freshFromContent(.{ .structure = .{ .tuple = .{
+        .elems = try store.appendVars(&.{ shallow, shallow }),
+    } } });
+
+    checker.scratch_size_memo.clearRetainingCapacity();
+    const small = (try checker.dispatchReceiverSize(shallow)).acyclic;
+    const big = (try checker.dispatchReceiverSize(deep)).acyclic;
+    try std.testing.expectEqual(std.math.maxInt(u64), small.count);
+    try std.testing.expectEqual(@as(u32, 81), small.height);
+    try std.testing.expect(big.exceeds(small));
+    try std.testing.expect(!small.exceeds(big));
 }
 
 /// Return an already-selected target for this raw dispatch edge. Parent
