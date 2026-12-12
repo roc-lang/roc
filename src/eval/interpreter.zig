@@ -6155,6 +6155,12 @@ pub const Interpreter = struct {
             .num_int_mul_overflows,
             .num_int_mul_proven_cannot_overflow,
             => self.evalIntegerFamily(ll.op, args[0], args[1], ll.ret_layout, arg_layout),
+            .u128_mul_high => blk: {
+                const val = try self.alloc(ll.ret_layout);
+                const product = std.math.mulWide(u128, args[0].read(u128), args[1].read(u128));
+                val.write(u128, @truncate(product >> 128));
+                break :blk val;
+            },
             .num_float_add => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .add, null),
             .num_float_sub => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .sub, null),
             .num_float_mul, .dec_mul => self.numBinOp(args[0], args[1], ll.ret_layout, arg_layout, .mul, null),
