@@ -5755,7 +5755,7 @@ pub const ReportBuilder = struct {
         cause: EffectCause,
         advice: []const u8,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, title, "", .runtime_error);
+        var report = try Report.init(self.gpa, title, "", .runtime_error, .source);
         errdefer report.deinit();
         try report.headline.addReflowingText(subject);
         try self.addEffectCauseHeadline(&report, cause.kind, rest);
@@ -5831,7 +5831,7 @@ pub const ReportBuilder = struct {
         body: EffectfulBody,
         annotation_region: Region,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Effectful Function Annotated As Pure", "", .runtime_error);
+        var report = try Report.init(self.gpa, "Effectful Function Annotated As Pure", "", .runtime_error, .source);
         errdefer report.deinit();
         try report.headline.addReflowingText("This function is annotated as pure, but its body");
         try self.addEffectCauseHeadline(&report, body.cause.kind, ".");
