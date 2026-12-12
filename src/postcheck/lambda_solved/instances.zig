@@ -1548,7 +1548,7 @@ const Discovery = struct {
         return switch (store.get(set.ty)) {
             .lambda_set => |span| span,
             .erased => |erased| erased.members,
-            else => Common.invariant("a lambda-set member's set was not a callable set"),
+            .link, .unbound, .primitive, .named, .record, .tuple, .tag_union, .list, .box, .func, .zst, .hole, .mono, .image => Common.invariant("a lambda-set member's set was not a callable set"),
         };
     }
 

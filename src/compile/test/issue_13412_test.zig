@@ -10,7 +10,7 @@ const std = @import("std");
 const lir = @import("lir");
 const harness = @import("lower_to_lir_harness.zig");
 
-fn comparisons(handlers: usize) !usize {
+fn comparisons(handlers: usize) harness.LowerToLirHarnessError!usize {
     const gpa = std.testing.allocator;
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(gpa);
