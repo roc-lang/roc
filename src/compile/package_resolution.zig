@@ -558,6 +558,7 @@ pub const Sidecar = struct {
             return null;
         }
         if (kind == .package) {
+            errdefer allocator.free(deps);
             decoded.exposes = try readExposes(allocator, &reader) orelse {
                 decoded.freeArrays(allocator);
                 return null;
@@ -2343,8 +2344,10 @@ pub fn scanHeaderSource(
     const header = ast.store.getHeader(@fromBackingInt(@intCast(ast.root_node_idx)));
 
     // Only the header is scanned, so tokenizer problems past its end are the
-    // module's own business. A malformed header always carries a parse
-    // problem, so it is rejected through the parse diagnostics.
+    // module's own business, unless source policy rejects the file: then
+    // nothing it declares is acted on, and every problem is reported. A
+    // malformed header always carries a parse problem, so it is rejected
+    // through the parse diagnostics.
     const header_end_offset = ast.headerEndOffset(header);
     var rejected = ast.source_rejected or ast.parse_diagnostics.items.len > 0;
     for (ast.tokenize_diagnostics.items) |diagnostic| {

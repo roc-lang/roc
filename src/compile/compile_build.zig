@@ -2054,7 +2054,7 @@ pub const BuildEnv = struct {
             if (i == package_resolution.Resolved.root_index) continue;
             switch (package.kind) {
                 .package => {
-                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse return error.Internal;
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse base.invariant("every resolved package was registered above", .{});
                     const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
                     try self.setPackagePublicModules(child_pkg, exposes);
                     continue;
