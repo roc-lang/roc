@@ -195,7 +195,11 @@ fn repeated(comptime byte: u8, comptime len: usize) *const [len]u8 {
     return &bytes;
 }
 
-fn testArchive(build: *const fn (*std.tar.Writer) anyerror!void) ![]u8 {
+/// Everything building a test archive can fail with. `std.tar.Writer` does
+/// not export its error set, so its members are listed here.
+const ArchiveError = error{ WriteFailed, OctalOverflow, NameTooLong } || std.fmt.BufPrintError || std.mem.Allocator.Error;
+
+fn testArchive(build: *const fn (*std.tar.Writer) ArchiveError!void) ArchiveError![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
     var writer = std.tar.Writer{ .underlying_writer = &out.writer };
@@ -207,7 +211,7 @@ fn testArchive(build: *const fn (*std.tar.Writer) anyerror!void) ![]u8 {
 test "reads what std.tar.Writer writes, long names included" {
     const long_name = "d/" ++ repeated('n', 300);
     const bytes = try testArchive(struct {
-        fn build(w: *std.tar.Writer) anyerror!void {
+        fn build(w: *std.tar.Writer) ArchiveError!void {
             try w.writeDir("d", .{ .mtime = 0 });
             try w.writeFileBytes("d/a.roc", "hello", .{ .mtime = 0 });
             try w.writeFileBytes("d/" ++ repeated('n', 300), "long", .{ .mtime = 0 });
@@ -248,9 +252,9 @@ test "reads what std.tar.Writer writes, long names included" {
 
 /// A one-entry archive whose header bytes `patch` edits; the checksum is
 /// recomputed afterwards unless `keep_checksum` is set.
-fn patchedArchive(patch: []const struct { usize, []const u8 }, keep_checksum: bool) ![]u8 {
+fn patchedArchive(patch: []const struct { usize, []const u8 }, keep_checksum: bool) ArchiveError![]u8 {
     const bytes = try testArchive(struct {
-        fn build(w: *std.tar.Writer) anyerror!void {
+        fn build(w: *std.tar.Writer) ArchiveError!void {
             try w.writeFileBytes("a.roc", "x", .{ .mtime = 0 });
         }
     }.build);
@@ -264,7 +268,7 @@ fn patchedArchive(patch: []const struct { usize, []const u8 }, keep_checksum: bo
     return bytes;
 }
 
-fn expectRejected(bytes: []const u8) !void {
+fn expectRejected(bytes: []const u8) error{ TestExpectedError, TestUnexpectedError }!void {
     var in = std.Io.Reader.fixed(bytes);
     var name_buffer: [1024]u8 = undefined;
     var link_buffer: [1024]u8 = undefined;
@@ -312,7 +316,7 @@ test "rejects PAX headers, hard links, bad magic and bad checksums" {
 
 test "rejects a long name larger than the name buffer" {
     const bytes = try testArchive(struct {
-        fn build(w: *std.tar.Writer) anyerror!void {
+        fn build(w: *std.tar.Writer) ArchiveError!void {
             try w.writeFileBytes(repeated('n', 2000), "x", .{ .mtime = 0 });
         }
     }.build);
