@@ -45,8 +45,9 @@ pub fn listRetainedBytes(list: anytype) usize {
 /// bookkeeping.
 pub fn denseRetainedBytes(map: anytype) usize {
     const Map = @TypeOf(map);
-    var bytes = listRetainedBytes(map.sparse_chunks) + listRetainedBytes(map.active_keys) + listRetainedBytes(map.values);
-    bytes += (map.allocated_chunks + map.spareChunkCount()) * Map.chunk_bytes;
+    var bytes = listRetainedBytes(map.sparse_chunks) + listRetainedBytes(map.placed) +
+        listRetainedBytes(map.active_keys) + listRetainedBytes(map.values);
+    bytes += (map.placedChunkCount() + map.spareChunkCount()) * Map.chunk_bytes;
     return bytes;
 }
 

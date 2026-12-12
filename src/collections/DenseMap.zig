@@ -48,14 +48,19 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         };
 
         allocator: Allocator,
+        /// The chunk-pointer array. A slot is non-null exactly when its
+        /// chunk number is in `placed`, so once a clear has taken every
+        /// chunk out the whole array is null and can be moved to any key
+        /// range without touching it.
         sparse_chunks: std.ArrayList(?*SparseChunk) = .empty,
         /// Chunk index of `sparse_chunks.items[0]`. The chunk-pointer array
         /// spans only the touched chunk range, so a map holding a few entries
         /// with large IDs costs a few slots rather than a slot for every
         /// chunk between ID zero and the highest touched ID.
         chunk_base: usize = 0,
-        /// The number of chunks the chunk-pointer array holds.
-        allocated_chunks: usize = 0,
+        /// The chunk numbers of the chunks in the chunk-pointer array, in the
+        /// order they were placed there.
+        placed: std.ArrayList(usize) = .empty,
         /// Chunks a clear took out of the chunk-pointer array, linked
         /// through their first words and otherwise all zero. A first touch
         /// of a page takes one before allocating, so a map reused for key
@@ -75,6 +80,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.freeChunks();
             self.freeSpareChunks();
             self.sparse_chunks.deinit(self.allocator);
+            self.placed.deinit(self.allocator);
             self.active_keys.deinit(self.allocator);
             self.values.deinit(self.allocator);
             self.* = undefined;
@@ -90,6 +96,11 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
         /// The size of one page of the key-to-position index.
         pub const chunk_bytes = @sizeOf(SparseChunk);
+
+        /// How many pages the chunk-pointer array holds.
+        pub fn placedChunkCount(self: *const Self) usize {
+            return self.placed.items.len;
+        }
 
         /// How many pages a clear set aside for later first touches.
         pub fn spareChunkCount(self: *const Self) usize {
@@ -213,17 +224,16 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         pub fn clone(self: *const Self) Allocator.Error!Self {
             var copy = Self.init(self.allocator);
             errdefer copy.deinit();
-            try copy.sparse_chunks.ensureTotalCapacityPrecise(self.allocator, self.sparse_chunks.items.len);
-            for (self.sparse_chunks.items) |chunk| {
-                const copied: ?*SparseChunk = if (chunk) |source| blk: {
-                    const fresh = try self.allocator.create(SparseChunk);
-                    copy.allocated_chunks += 1;
-                    fresh.* = source.*;
-                    break :blk fresh;
-                } else null;
-                copy.sparse_chunks.appendAssumeCapacity(copied);
-            }
+            try copy.sparse_chunks.appendNTimes(self.allocator, null, self.sparse_chunks.items.len);
             copy.chunk_base = self.chunk_base;
+            try copy.placed.ensureTotalCapacityPrecise(self.allocator, self.placed.items.len);
+            for (self.placed.items) |chunk_index| {
+                const slot_index = chunk_index - self.chunk_base;
+                const fresh = try self.allocator.create(SparseChunk);
+                fresh.* = self.sparse_chunks.items[slot_index].?.*;
+                copy.sparse_chunks.items[slot_index] = fresh;
+                copy.placed.appendAssumeCapacity(chunk_index);
+            }
             try copy.active_keys.appendSlice(self.allocator, self.active_keys.items);
             try copy.values.appendSlice(self.allocator, self.values.items);
             return copy;
@@ -240,13 +250,16 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         }
 
         /// Empty the map, keeping its storage for the next use. Its pages
-        /// become spares rather than staying at their keys' positions, so
-        /// the next use starts a fresh chunk-pointer array over its own keys.
+        /// become spares rather than staying at their keys' positions, so the
+        /// next use places them over its own keys, wherever those lie.
         pub fn clearRetainingCapacity(self: *Self) void {
             for (self.active_keys.items) |key| self.sparseSlotPtr(keyIndex(key)).?.* = empty_position;
-            self.detachChunks(.keep);
-            self.chunk_base = 0;
-            self.sparse_chunks.clearRetainingCapacity();
+            for (self.placed.items) |chunk_index| {
+                const slot = &self.sparse_chunks.items[chunk_index - self.chunk_base];
+                self.keepSpareChunk(slot.*.?);
+                slot.* = null;
+            }
+            self.placed.clearRetainingCapacity();
             self.active_keys.clearRetainingCapacity();
             self.values.clearRetainingCapacity();
         }
@@ -256,6 +269,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.freeSpareChunks();
             self.chunk_base = 0;
             self.sparse_chunks.clearAndFree(self.allocator);
+            self.placed.clearAndFree(self.allocator);
             self.active_keys.clearAndFree(self.allocator);
             self.values.clearAndFree(self.allocator);
         }
@@ -354,7 +368,13 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             if (self.sparse_chunks.items.len == 0) {
                 try self.sparse_chunks.append(self.allocator, null);
                 self.chunk_base = chunk_index;
-            } else if (chunk_index < self.chunk_base) {
+            } else if (self.placed.items.len == 0) {
+                // Every slot is null, so the array moves to this key's range
+                // for free: centered on the key, it already covers a range as
+                // wide as an earlier use needed, on both sides.
+                self.chunk_base = chunk_index -| (self.sparse_chunks.items.len / 2);
+            }
+            if (chunk_index < self.chunk_base) {
                 // Grow toward low IDs by at least the current span so
                 // alternating low/high inserts stay amortized O(1) per slot.
                 const needed = self.chunk_base - chunk_index;
@@ -376,13 +396,14 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
             const slot_index = chunk_index - self.chunk_base;
             if (self.sparse_chunks.items[slot_index] == null) {
+                try self.placed.ensureUnusedCapacity(self.allocator, 1);
                 const chunk = self.takeSpareChunk() orelse blk: {
                     const fresh = try self.allocator.create(SparseChunk);
                     fresh.* = @splat(empty_position);
                     break :blk fresh;
                 };
                 self.sparse_chunks.items[slot_index] = chunk;
-                self.allocated_chunks += 1;
+                self.placed.appendAssumeCapacity(chunk_index);
             }
 
             return &self.sparse_chunks.items[slot_index].?[index & chunk_mask];
@@ -419,50 +440,24 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.sparseSlotPtr(index).?.* = empty_position;
         }
 
+        /// Free every chunk in the chunk-pointer array, leaving it all null.
         fn freeChunks(self: *Self) void {
-            self.detachChunks(.free);
-        }
-
-        /// What `detachChunks` does with each chunk it takes out.
-        const Detach = enum { free, keep };
-
-        /// Take every chunk out of the chunk-pointer array, freeing it or
-        /// keeping it as a spare. A chunk holding a live key is found through
-        /// that key, so a map whose keys spread over a wide range costs its
-        /// live keys rather than the array's span; only chunks whose keys
-        /// were all removed are found by walking the array. A kept chunk must
-        /// already be all zero: its live keys' slots were cleared first.
-        fn detachChunks(self: *Self, comptime detach: Detach) void {
-            var remaining = self.allocated_chunks;
-            for (self.active_keys.items) |key| {
-                if (remaining == 0) break;
-                const slot = &self.sparse_chunks.items[(keyIndex(key) >> chunk_shift) - self.chunk_base];
-                const chunk = slot.* orelse continue;
-                self.dropChunk(chunk, detach);
+            for (self.placed.items) |chunk_index| {
+                const slot = &self.sparse_chunks.items[chunk_index - self.chunk_base];
+                self.allocator.destroy(slot.*.?);
                 slot.* = null;
-                remaining -= 1;
             }
-            if (remaining != 0) {
-                for (self.sparse_chunks.items) |*slot| {
-                    const chunk = slot.* orelse continue;
-                    self.dropChunk(chunk, detach);
-                    slot.* = null;
-                }
-            }
-            self.allocated_chunks = 0;
+            self.placed.clearRetainingCapacity();
         }
 
-        fn dropChunk(self: *Self, chunk: *SparseChunk, comptime detach: Detach) void {
-            switch (detach) {
-                .free => self.allocator.destroy(chunk),
-                .keep => {
-                    if (std.debug.runtime_safety) {
-                        for (chunk) |slot| std.debug.assert(slot == empty_position);
-                    }
-                    chunk[0..link_words].* = @bitCast(@intFromPtr(self.spare_chunks));
-                    self.spare_chunks = chunk;
-                },
+        /// Set aside a chunk taken out of the chunk-pointer array. It must
+        /// already be all zero: its live keys' slots were cleared first.
+        fn keepSpareChunk(self: *Self, chunk: *SparseChunk) void {
+            if (std.debug.runtime_safety) {
+                for (chunk) |slot| std.debug.assert(slot == empty_position);
             }
+            chunk[0..link_words].* = @bitCast(@intFromPtr(self.spare_chunks));
+            self.spare_chunks = chunk;
         }
 
         /// The leading slots of a spare chunk that hold the next spare's address.
@@ -838,7 +833,7 @@ test "DenseMapPool reuses released map storage and supports nested acquires" {
 
     var outer = pool.acquire();
     try outer.put(@fromBackingInt(@intCast(5_000)), 1);
-    const outer_chunks = outer.allocated_chunks;
+    const outer_chunks = outer.placedChunkCount();
 
     var inner = pool.acquire();
     try inner.put(@fromBackingInt(@intCast(5_000)), 2);
@@ -860,7 +855,7 @@ test "DenseMapPool reuses released map storage and supports nested acquires" {
 /// key range of its own and then cleared, as a map reused from one procedure
 /// to the next sees procedures whose ids lie in different ranges of a
 /// store-wide domain.
-fn liveBytesAfterDisjointUses(uses: usize) !usize {
+fn liveBytesAfterDisjointUses(uses: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var map = DenseMap(u32, u32).init(counted.allocator());
     defer map.deinit();
@@ -931,13 +926,13 @@ test "DenseMap getOrPut finds, fills an existing page, and opens a missing one" 
     var map = DenseMap(u32, void).init(std.testing.allocator);
     defer map.deinit();
     try std.testing.expect(!(try map.getOrPut(3)).found_existing);
-    try std.testing.expectEqual(@as(usize, 1), map.allocated_chunks);
+    try std.testing.expectEqual(@as(usize, 1), map.placedChunkCount());
     try std.testing.expect((try map.getOrPut(3)).found_existing);
     // Same page as key 3: no new page.
     try std.testing.expect(!(try map.getOrPut(60)).found_existing);
-    try std.testing.expectEqual(@as(usize, 1), map.allocated_chunks);
+    try std.testing.expectEqual(@as(usize, 1), map.placedChunkCount());
     try std.testing.expect(!(try map.getOrPut(64)).found_existing);
-    try std.testing.expectEqual(@as(usize, 2), map.allocated_chunks);
+    try std.testing.expectEqual(@as(usize, 2), map.placedChunkCount());
     try std.testing.expectEqual(@as(usize, 3), map.count());
     map.clearRetainingCapacity();
     try std.testing.expect(!(try map.getOrPut(60)).found_existing);
