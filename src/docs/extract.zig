@@ -1501,7 +1501,6 @@ const EntryLevel = struct {
             }
         }
         level.entries.shrinkRetainingCapacity(kept);
-        @memset(level.taken.items, false);
         const result = try level.entries.toOwnedSlice(gpa);
         level.deinit(gpa);
         return result;
@@ -3559,9 +3558,8 @@ fn joinLines(gpa: Allocator, lines: []const []const u8) Allocator.Error![]u8 {
     return result;
 }
 
-/// Append a child entry to a parent's children slice, reallocating in place.
-/// This replaces the repeated pattern of: create ArrayList, copy all old children,
-/// append new child, free old slice, toOwnedSlice.
+/// Moves `entry` out under the name `short_name`, leaving behind a husk
+/// that still owns only its original name.
 fn moveEntryForReparenting(
     gpa: Allocator,
     entry: *DocModel.DocEntry,
