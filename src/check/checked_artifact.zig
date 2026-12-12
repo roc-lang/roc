@@ -34536,6 +34536,9 @@ pub const ExportedConstTemplateTable = struct {
             });
         }
 
+        // Rows are in constant template order, so `fillStoredConst` finds
+        // one by binary search.
+        std.mem.sort(ImportedConstTemplateView, templates.items, {}, exportedConstTemplateLessThan);
         return .{
             .templates = .fromOwnedSlice(try templates.toOwnedSlice(allocator)),
             .closure_pool = closure_pool,
@@ -34566,11 +34569,18 @@ pub const ExportedConstTemplateTable = struct {
         ref: ConstRef,
         template: StoredConstTemplate,
     ) void {
-        for (self.templates.items()) |*entry| {
-            if (!constRefEql(entry.const_ref, ref)) continue;
-            entry.template.state = .{ .stored_const = template };
-            return;
-        }
+        const rows = self.templates.items();
+        const index = std.sort.lowerBound(ImportedConstTemplateView, rows, @backingInt(ref.template), struct {
+            fn order(target: u32, row: ImportedConstTemplateView) std.math.Order {
+                return std.math.order(target, @backingInt(row.const_ref.template));
+            }
+        }.order);
+        if (index == rows.len or !constRefEql(rows[index].const_ref, ref)) return;
+        rows[index].template.state = .{ .stored_const = template };
+    }
+
+    fn exportedConstTemplateLessThan(_: void, a: ImportedConstTemplateView, b: ImportedConstTemplateView) bool {
+        return @backingInt(a.const_ref.template) < @backingInt(b.const_ref.template);
     }
 };
 
