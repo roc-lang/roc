@@ -63,7 +63,7 @@ fn expectAppRunsSuccessfully(lowered: *const lir.CheckedPipeline.LoweredProgram)
 // list must leave `base` as `[1, 1, 1]`: `main!` returns `Ok({})` (exit 0)
 // only when `base` is unchanged and the updated list holds the new value.
 fn appBody(comptime noop_expr: []const u8, comptime elem: []const u8) []const u8 {
-    return 
+    return
     \\main! = |args| {
     \\    base = List.repeat(1.
     ++ elem ++
