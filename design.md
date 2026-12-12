@@ -31084,9 +31084,12 @@ else branches, against a literal or a value the body never defines,
 continuing while the counter is unequal to, below or above it; every back
 edge steps the counter by one toward that value and nothing else defines
 it, so the remaining iterations are exactly the distance between them. Each
-chain's spare, its limit less its list's length, divided by the appends one
-iteration performs on it, must cover that distance; a counter already past
-its limit wraps the distance to one no spare covers. When every chain
+chain's spare, its limit less its list's length, must first hold the appends
+on paths of a pass that never returns to the head, whether they leave the
+loop or never end, since at most one such pass runs; what remains, divided
+by the appends one returning iteration performs on it, must cover that
+distance. A counter already past its limit wraps the distance to one no
+spare covers. When every chain
 fits, the head enters a copy of the body in which each append site is the
 unchecked append with its limit carried through, and whose back edges
 return to the copy, since consuming one iteration and its appends keeps the
