@@ -9124,6 +9124,86 @@ test "RC cross-unit field-take convention owns conditional partial consumers" {
     }
 }
 
+test "RC join param passed to a cross-unit field-take convention owns the unit it hands over" {
+    const Boundary = enum { private, program_worker, exported };
+    for (std.enums.values(Boundary)) |boundary| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+        const pair_layout = try f.layouts.putStructFields(&.{
+            .{ .index = 0, .layout = f.list_i64 },
+            .{ .index = 1, .layout = f.list_i64 },
+        });
+        // worker(pair, condition): switch condition { changed = mutate(pair.0); ret changed } default { ret [] }
+        const pair = try f.local(pair_layout);
+        const condition = try f.local(.i64);
+        const field = try f.local(f.list_i64);
+        const changed = try f.local(f.list_i64);
+        const empty = try f.local(f.list_i64);
+        const consuming = try f.assignRefField(field, pair, 0, try f.assignLowLevel(
+            changed,
+            &.{field},
+            LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+            try f.ret(changed),
+        ));
+        const untouched = try f.assignList(empty, &.{}, try f.ret(empty));
+        const worker = try f.addProc(&.{ pair, condition }, try f.switchStmt(condition, consuming, untouched, null), f.list_i64);
+        f.store.getProcSpecPtr(worker).exported = boundary == .exported;
+        f.store.getProcSpecPtr(worker).module_worker = boundary != .private;
+
+        // item = 7; left = { [item], [item] }; right = { [item], [item] }
+        // join j(chosen) { flag = 1; result = worker(chosen, flag); ret result }
+        // remainder: switch cond { chosen = left; jump j } default { chosen = right; jump j }
+        const item = try f.local(.i64);
+        const left_items = try f.local(f.list_i64);
+        const left_depths = try f.local(f.list_i64);
+        const left = try f.local(pair_layout);
+        const right_items = try f.local(f.list_i64);
+        const right_depths = try f.local(f.list_i64);
+        const right = try f.local(pair_layout);
+        const cond = try f.local(.i64);
+        const chosen = try f.local(pair_layout);
+        const flag = try f.local(.i64);
+        const result = try f.local(f.list_i64);
+        const join_id = f.freshJoinPointId();
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .proc = worker,
+            .target = result,
+            .args = try f.span(&.{ chosen, flag }),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const body = try f.assignI64(flag, 1, call);
+        const jump_left = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_left = try f.setLocal(chosen, left, .initialize_join_param, jump_left);
+        const jump_right = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+        const init_right = try f.setLocal(chosen, right, .initialize_join_param, jump_right);
+        const branch = try f.switchStmt(cond, init_left, init_right, null);
+        const remainder = try f.assignI64(cond, 1, branch);
+        const join = try f.store.addCFStmt(.{ .join = .{
+            .id = join_id,
+            .params = try f.span(&.{chosen}),
+            .body = body,
+            .remainder = remainder,
+        } }, .test_fixture);
+        const make_right = try f.assignStruct(right, &.{ right_items, right_depths }, join);
+        const make_right_depths = try f.assignList(right_depths, &.{item}, make_right);
+        const make_right_items = try f.assignList(right_items, &.{item}, make_right_depths);
+        const make_left = try f.assignStruct(left, &.{ left_items, left_depths }, make_right_items);
+        const make_left_depths = try f.assignList(left_depths, &.{item}, make_left);
+        const make_left_items = try f.assignList(left_items, &.{item}, make_left_depths);
+        const start = try f.assignI64(item, 7, make_left_items);
+        _ = try f.addProc(&.{}, start, f.list_i64);
+        _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+        // A worker another module may call commits its field-taking position
+        // owned after borrow inference. The joined pair then owns the unit of
+        // whichever pair the path chose and hands it over, rather than
+        // borrowing it and retaining it at the call.
+        const borrowed: u64 = @intFromBool(boundary == .private);
+        try testing.expectEqual(borrowed, f.store.getProcSpecImmediate(worker).rc_borrowed_params);
+        try testing.expectEqual(@as(usize, 0), f.countRc(chosen, .incref) + f.countRc(left, .incref) + f.countRc(right, .incref));
+    }
+}
+
 test "RC exported field-take convention preserves a borrowed result lender" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

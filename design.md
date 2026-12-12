@@ -28317,6 +28317,13 @@ rules, when:
   bindings (a consumed value read out of the aggregate's payload, say);
 - a procedure whose return is owned returns it, or a borrowed binding that
   borrows through it;
+- it, or a borrowed binding that borrows through it, is an argument at a
+  borrowed position of a worker another module may call, other than a
+  borrowed return's lender or a demand hole: dismantle analysis selects that
+  worker's cross-unit convention after this solve and may commit the
+  position owned (see "Mode Specialization"), and an owned position
+  takes the unit an owned merged borrow holds, exactly as an importer that
+  sees the committed signature gives it that unit;
 - its single lender is an owned local whose place is not read after some
   read of the aggregate, the dead-lender rule that slices follow: the borrow
   would keep the lender alive past its own last use, where an owned

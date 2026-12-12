@@ -3745,7 +3745,12 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 /// - a demanded binding that borrows through it, directly or through other
 ///   borrowed bindings;
 /// - a return of it, or of a borrowed binding that borrows through it, by a
-///   proc whose return is owned.
+///   proc whose return is owned;
+/// - an argument of it, or of a borrowed binding that borrows through it, at
+///   a borrowed position of a worker another module may call that dismantle
+///   analysis may still commit owned (`openWorkerParams`): that convention is
+///   selected after this solve, and an owned position takes the unit the
+///   merged borrow can hold.
 ///
 /// A demand can flip a parameter to owned, which can make another proc's
 /// return owned in turn, so the caller settles the demands to a fixpoint.
@@ -3773,6 +3778,15 @@ fn demandConsumedMergedBorrows(
             try work.append(allocator, solver.domain.indexOfRaw(value_local) orelse continue);
         }
     }
+    for (solver.direct_calls.items) |call| {
+        const mask = openWorkerParams(solver, call.callee);
+        if (mask == 0) continue;
+        const args = solver.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if ((mask & arc_sig.paramBit(position).?) == 0) continue;
+            try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
+        }
+    }
     for (0..solver.demand.len) |index| {
         if (!solver.demand[index]) continue;
         try appendDefSources(solver, @intCast(index), &work);
@@ -3788,6 +3802,27 @@ fn demandConsumedMergedBorrows(
         }
         try appendDefSources(solver, source, &work);
     }
+}
+
+/// The borrowed parameter positions of a worker another module may call
+/// (`LIR.LirProcSpec.exported` or `module_worker`) that dismantle analysis
+/// may still commit owned (design.md "Mode Specialization", the
+/// cross-unit convention): every borrowed position of an unpinned worker
+/// except a borrowed return's lenders and a position holding a demand hole.
+fn openWorkerParams(solver: *const Solver, proc: LIR.LirProcSpecId) arc_sig.ParamMask {
+    const index = @backingInt(proc);
+    if (solver.pinned.isSet(index)) return 0;
+    const spec = solver.store.getProcSpecImmediate(proc);
+    if (!spec.exported and !spec.module_worker) return 0;
+    const sig = solver.sigs[index];
+    var mask = sig.borrowed_params;
+    if (sig.ret_mode == .borrowed) mask &= ~sig.ret_lenders;
+    const params = solver.store.getLocalSpan(spec.args);
+    for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+        const bit = arc_sig.paramBit(position).?;
+        if ((mask & bit) != 0 and solver.layouts.layoutHoldsHole(solver.store.getLocal(GuardedList.at(params, position)).layout_idx)) mask &= ~bit;
+    }
+    return mask;
 }
 
 /// Turns each borrowed return whose returned values no longer all borrow
