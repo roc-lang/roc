@@ -8,7 +8,7 @@ const wasm_runner = @import("../wasm_runner.zig");
 
 fn readStrHeaderPastU32Max() void {
     var mem: [64]u8 = @splat(0);
-    _ = wasm_runner.readWasmStr(&mem, std.math.maxInt(u32) - 4);
+    std.mem.doNotOptimizeAway(wasm_runner.readWasmStr(&mem, std.math.maxInt(u32) - 4));
 }
 
 fn readStrBytesPastU32Max() void {
@@ -18,7 +18,7 @@ fn readStrBytesPastU32Max() void {
     std.mem.writeInt(u32, mem[0..4], 0xFFFF_FFF0, .little);
     std.mem.writeInt(u32, mem[4..8], 0, .little);
     std.mem.writeInt(u32, mem[8..12], 0x20, .little);
-    _ = wasm_runner.readWasmStr(&mem, 0);
+    std.mem.doNotOptimizeAway(wasm_runner.readWasmStr(&mem, 0));
 }
 
 test "readWasmStr reports a RocStr header that extends past u32 max as an invariant violation" {
