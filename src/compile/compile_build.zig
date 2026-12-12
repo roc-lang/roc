@@ -162,11 +162,19 @@ pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, N
     return error.NoCacheDir;
 }
 
+/// An environment variable's value, or null when it is unset or empty. An
+/// empty value counts as unset (as the XDG spec says), since joining it would
+/// put the cache in whatever directory the compiler runs from.
 fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    return fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.EnvironmentVariableMissing => null,
+    const value = fs.getEnvVar(key, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableMissing => return null,
     };
+    if (value.len == 0) {
+        allocator.free(value);
+        return null;
+    }
+    return value;
 }
 
 // Rooted path + normalization helper

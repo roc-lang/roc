@@ -810,6 +810,7 @@ pub fn unbundle(
     io: std.Io,
     filename: []const u8,
     error_context: ?*ErrorContext,
+    options: StreamOptions,
 ) UnbundleError!void {
     if (!std.mem.endsWith(u8, filename, TAR_EXTENSION)) {
         return error.InvalidFilename;
@@ -821,5 +822,5 @@ pub fn unbundle(
 
     var dir_writer = DirExtractWriter.init(extract_dir, io, allocator);
     defer dir_writer.deinit();
-    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, .{});
+    _ = try unbundleStream(allocator, input_reader, dir_writer.extractWriter(), &expected_hash, error_context, options);
 }

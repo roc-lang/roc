@@ -2791,13 +2791,17 @@ pub const CtxFetcher = struct {
         const sidecar_bytes = try sidecar.encode(allocator);
         defer allocator.free(sidecar_bytes);
 
-        // Write via a temp file and rename so readers never see a partial
-        // sidecar. Concurrent writers race benignly: the content is a pure
-        // function of the (content-addressed) bundle, so any writer's file
-        // is correct.
-        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{sidecar_path});
-        try self.fs.writeFile(tmp_path, sidecar_bytes);
-        try self.fs.rename(tmp_path, sidecar_path);
+        // Write via an exclusively created temp file of our own and rename it
+        // so readers never see a partial sidecar and no other process can
+        // write into ours. Concurrent writers race benignly: the content is a
+        // pure function of the (content-addressed) bundle, so any writer's
+        // file is correct.
+        const tmp_path = try self.fs.writeTempFile(allocator, sidecar_path, sidecar_bytes);
+        defer allocator.free(tmp_path);
+        self.fs.rename(tmp_path, sidecar_path) catch |err| {
+            self.fs.deleteFile(tmp_path) catch {};
+            return err;
+        };
     }
 };
 

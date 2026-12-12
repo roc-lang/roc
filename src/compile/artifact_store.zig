@@ -12,6 +12,11 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 
+/// Cache entries and scratch directories belong to the user running the
+/// compiler alone, like extracted packages and downloads.
+const private_dir_permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+const private_file_permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+
 /// Separates direct files from the retired indexed store, and names the
 /// file framing: version 2 files of framed families begin and end with their
 /// length.
@@ -154,7 +159,7 @@ pub const Store = struct {
             var nonce: [16]u8 = undefined;
             self.io.random(&nonce);
             const path = try std.fmt.allocPrint(self.allocator, "{s}.{s}.pending", .{ destination, std.fmt.bytesToHex(nonce, .lower) });
-            const file = Dir.cwd().createFile(self.io, path, .{ .exclusive = true }) catch |err| {
+            const file = Dir.cwd().createFile(self.io, path, .{ .exclusive = true, .permissions = private_file_permissions }) catch |err| {
                 self.allocator.free(path);
                 switch (err) {
                     error.PathAlreadyExists => continue,
@@ -272,7 +277,7 @@ pub const Scratch = struct {
             var nonce: [16]u8 = undefined;
             io.random(&nonce);
             const directory = try std.fs.path.join(allocator, &.{ root, &std.fmt.bytesToHex(nonce, .lower) });
-            Dir.cwd().createDir(io, directory, .default_dir) catch |err| {
+            Dir.cwd().createDir(io, directory, private_dir_permissions) catch |err| {
                 allocator.free(directory);
                 switch (err) {
                     error.PathAlreadyExists => continue,
