@@ -544,11 +544,11 @@ pub const Writer = struct {
         // function of its type alone: its plan holds no function, or holds
         // `.boxy` functions, which every layout holds as erased callables
         // (an `.lss` function's layout is its lambda set's, which its type
-        // does not decide), and its type is closed (a part of a `.boxy`
-        // capture of a polymorphic function may hold a variable in its
-        // functions' types).
+        // does not decide), and its type holds no variable (a part of a
+        // `.boxy` capture of a polymorphic function may hold one, even in a
+        // function type alone, as an empty list of functions does).
         const functions = try self.planFunctions(request.plan);
-        const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsClosed(request.ty);
+        const imaged = functions != .lss and !try self.valueHoldsFunction(request) and self.partTypeIsVariableFree(request.ty);
         if (imaged) return self.fillPartImage(node, request.plan, layout_idx, request.ty, part);
         const requests_start = self.store_requests.items.len;
         const children = &self.store_requests;
@@ -675,12 +675,12 @@ pub const Writer = struct {
     }
 
     /// Whether a part of type `ty` can be stored at its type: every stored
-    /// type is closed, and a `.boxy` capture's part is when its type holds
-    /// no variable.
-    fn partTypeIsClosed(self: *const Writer, ty: PartType) bool {
+    /// type holds no variable, and a `.boxy` capture's part does when its
+    /// type holds none.
+    fn partTypeIsVariableFree(self: *const Writer, ty: PartType) bool {
         return switch (ty) {
             .stored => true,
-            .boxy => |boxy| self.boxyFunctions().retained.typeIsClosed(self.boxyFunctions().result, boxy),
+            .boxy => |boxy| self.boxyFunctions().retained.typeIsVariableFree(self.boxyFunctions().result, boxy),
         };
     }
 

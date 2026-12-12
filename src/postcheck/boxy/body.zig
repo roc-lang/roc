@@ -7225,10 +7225,12 @@ pub const Builder = struct {
     /// its components first.
     pub fn restoreStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, raw_ty: TypeId, root: ?checked.ComptimeRootId) Allocator.Error!void {
         const const_store = self.program.constStore(source);
-        const store = &self.program.store;
         // Every restore starts at a closed type (`pushStoredRestore`), and a
-        // closed type's components are closed.
-        if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
+        // closed type's components are closed. A completed function's
+        // capture is restored at its own type, which may name a variable
+        // its representation never stores (a phantom or function-only
+        // nominal argument); its nominal's backing no longer names it.
+        if (!try self.closed(raw_ty)) invariant("a stored value is restored at a type whose representation is open");
         const ty = try self.structuralType(raw_ty);
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
         if (const_store.imageOf(node)) |image| return try self.restoreImageStep(source, node, image, raw_ty);
@@ -7374,7 +7376,7 @@ pub const Builder = struct {
     fn restorePartStep(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, raw_ty: TypeId) Allocator.Error!void {
         const const_store = self.program.constStore(source);
         const store = &self.program.store;
-        if (!store.isClosed(raw_ty)) invariant("a stored value is restored at an open type");
+        if (!try self.closed(raw_ty)) invariant("a stored value is restored at a type whose representation is open");
         const ty = try self.structuralType(raw_ty);
         const key: lower.Program.StoredValueKey = .{ .module = source.module, .node = node, .ty = raw_ty };
         if (self.program.stored_value_slots.get(key)) |slot| return try self.static_parts.append(self.allocator, slot);

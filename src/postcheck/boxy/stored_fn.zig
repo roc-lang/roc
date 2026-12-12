@@ -455,12 +455,13 @@ pub const Retained = struct {
         };
     }
 
-    /// Whether `ty` holds no type variable.
-    pub fn typeIsClosed(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
+    /// Whether `ty` holds no type variable, a function type's included:
+    /// its stored type names every type it holds.
+    pub fn typeIsVariableFree(self: *Retained, result: *LirProgram.Result, ty: TypeId) bool {
         const program = self.program;
         program.result = result.*;
         defer result.* = program.result;
-        return program.store.isClosed(ty);
+        return program.store.isVariableFree(ty);
     }
 
     /// The stored type of a part of type `ty` holding no function, in
