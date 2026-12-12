@@ -208,6 +208,9 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
         data_virtual_size += view.bssSize();
     }
     const data_index = try addSection(gpa, &sections, data_section_name, data_rva, data_virtual_size, data_size, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+    // The image's addresses are relative to its base, so its code and data
+    // lie within the span from address 0.
+    if (sections.items[data_index].end() > jump_window.maxSpan(arm64)) return error.ProgramTooLarge;
     // The exception directory: the host's entries, each placed image's
     // entries, then the unwind information the entries name.
     const unwind_rva = sections.items[data_index].end();

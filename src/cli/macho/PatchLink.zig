@@ -172,8 +172,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     }
     const data_filesize = std.mem.alignForward(u64, rw_file_size, page_size);
     const data_vmsize = std.mem.alignForward(u64, rw_mem_size, page_size);
-    // Page-relative references reach 4 GiB.
-    if (data_vmaddr + data_vmsize - host_text.vmaddr > (@as(u64, 1) << 32)) return error.ProgramTooLarge;
+    if (data_vmaddr + data_vmsize - host_text.vmaddr > jump_window.maxSpan(arm64)) return error.ProgramTooLarge;
 
     // The debug segment: abbrev, info and line, each the images' fragments
     // in placement order.
