@@ -56,7 +56,7 @@ pub fn serve(
     var docs_dir = try std.Io.Dir.cwd().openDir(io, docs_dir_path, .{});
     defer docs_dir.close(io);
 
-    var address = std.Io.net.IpAddress.parse("127.0.0.1", port) catch unreachable;
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(port) };
     var server = try address.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
 
@@ -86,7 +86,9 @@ fn handleConnection(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_
     };
 }
 
-fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir) !void {
+const RespondError = Allocator.Error || std.Io.net.Stream.Reader.Error || error{WriteFailed};
+
+fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.Io.Dir) RespondError!void {
     var read_buffer: [4096]u8 = undefined;
     var conn_reader = stream.reader(io, &read_buffer);
 
@@ -101,7 +103,7 @@ fn respond(gpa: Allocator, io: std.Io, stream: std.Io.net.Stream, docs_dir: std.
         const n = std.Io.Reader.readVec(&conn_reader.interface, &slices) catch |err| switch (err) {
             // The client closed the connection before finishing its request.
             error.EndOfStream => return,
-            error.ReadFailed => return conn_reader.err orelse error.Unexpected,
+            error.ReadFailed => return conn_reader.err orelse unreachable, // the stream reader records its error before reporting ReadFailed
         };
         head_len += n;
     };
@@ -275,7 +277,7 @@ fn sendResponse(
 
 const testing = std.testing;
 
-fn expectResolved(target: []const u8, expected: ?[]const u8) !void {
+fn expectResolved(target: []const u8, expected: ?[]const u8) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
     const resolved = try resolveFilePath(testing.allocator, target);
     defer if (resolved) |r| testing.allocator.free(r);
     if (expected) |e| {

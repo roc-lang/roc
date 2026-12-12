@@ -1861,15 +1861,17 @@ test "renderDocComment nests lists and blockquotes" {
     );
 }
 
+const DeepNestingTestError = RenderError || std.Thread.SpawnError || error{ TestUnexpectedResult, TestExpectedEqual };
+
 /// Runs `func` on a thread whose stack is far too small for rendering that
 /// recursed once per level of the deeply nested inputs below.
-fn runOnSmallStack(comptime func: fn () anyerror!void) anyerror!void {
+fn runOnSmallStack(comptime func: fn () DeepNestingTestError!void) DeepNestingTestError!void {
     const Runner = struct {
-        fn run(result: *anyerror!void) void {
+        fn run(result: *DeepNestingTestError!void) void {
             result.* = func();
         }
     };
-    var result: anyerror!void = {};
+    var result: DeepNestingTestError!void = {};
     const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Runner.run, .{&result});
     thread.join();
     return result;
@@ -1877,7 +1879,7 @@ fn runOnSmallStack(comptime func: fn () anyerror!void) anyerror!void {
 
 const deep_nesting = 10_000;
 
-fn renderDeeplyNestedBlockquotes() anyerror!void {
+fn renderDeeplyNestedBlockquotes() DeepNestingTestError!void {
     const gpa = testing.allocator;
     var doc = std.ArrayList(u8).empty;
     defer doc.deinit(gpa);
@@ -1891,7 +1893,7 @@ fn renderDeeplyNestedBlockquotes() anyerror!void {
     try testing.expect(std.mem.find(u8, html, "<p>deep</p>") != null);
 }
 
-fn renderDeeplyNestedLists() anyerror!void {
+fn renderDeeplyNestedLists() DeepNestingTestError!void {
     const gpa = testing.allocator;
     // Each level needs its own, deeper-indented line, so the input grows with
     // the square of the depth; a shallower nest still overflows recursion.
@@ -1910,7 +1912,7 @@ fn renderDeeplyNestedLists() anyerror!void {
     try testing.expectEqual(depth, std.mem.count(u8, html, "</li>"));
 }
 
-fn renderDeeplyNestedInlines() anyerror!void {
+fn renderDeeplyNestedInlines() DeepNestingTestError!void {
     const gpa = testing.allocator;
     var doc = std.ArrayList(u8).empty;
     defer doc.deinit(gpa);
