@@ -1037,6 +1037,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 /// The stack plan position just past the last read in the
                 /// live range that the definition starts.
                 end: u32,
+                /// That live range is the local's only one, so nothing
+                /// reads the local at or after `end`.
+                only_range: bool,
                 /// The home slot already holds the value.
                 stored: bool,
                 /// A location naming it was handed out while emitting the
@@ -5436,6 +5439,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             switch (loc) {
                 .stack_i128 => |offset| try self.codegen.emitLoadStackV128(result, offset),
                 .stack => |stack_loc| try self.codegen.emitLoadStackV128(result, stack_loc.offset),
+                .resident => |key| try self.codegen.emitLoadStackV128(result, stableLocationStackOffset(try self.residentHome(key))),
                 .immediate_i128 => |imm| {
                     const value = imm.get();
                     self.codegen.freeFloat(result);
@@ -5445,7 +5449,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .general_reg,
                 .float_reg,
                 .vector_reg,
-                .resident,
                 .stack_str,
                 .list_stack,
                 .immediate_i64,
@@ -16347,7 +16350,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// Set up residency for the statement about to be emitted: drop the
         /// residents whose live range ended before it, and if it ends its
-        /// block, write every remaining resident home first.
+        /// block, write home every resident that may be read after it. A
+        /// resident whose last read is this statement stays in its registers
+        /// through it; if a branch environment capture releases it partway,
+        /// that capture writes it home.
         fn beginStmtResidency(self: *Self, stmt_id: CFStmtId) Allocator.Error!void {
             const r = &self.residency;
             const facts = r.stmts.get(@backingInt(stmt_id)) orelse base.invariant(
@@ -16366,7 +16372,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             }
             r.ends_block = facts.ends_block;
             r.adopting = !facts.ends_block;
-            if (facts.ends_block) try self.storeAllResidents();
+            if (facts.ends_block) {
+                for (r.residents.items, 0..) |resident, index| {
+                    const dead_after = resident.only_range and resident.end <= facts.position + 1;
+                    if (!dead_after) try self.storeResidentAt(index);
+                }
+            }
         }
 
         /// A statement that ends its block leaves no residents behind.
@@ -16460,6 +16471,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .key = key,
                 .value = value,
                 .end = end,
+                .only_range = span.len == 1,
                 .stored = false,
                 .read_in_stmt = false,
             });
@@ -19518,7 +19530,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.codegen.freeGeneral(tmp);
                     break :blk slot;
                 },
-                .float_reg, .vector_reg, .resident, .immediate_f32, .immediate_f64, .immediate_i128, .noreturn => unexpectedLocation("ensureValueOnStackForRc", value_loc),
+                .resident => |key| stableLocationStackOffset(try self.residentHome(key)),
+                .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .immediate_i128, .noreturn => unexpectedLocation("ensureValueOnStackForRc", value_loc),
             };
         }
 
