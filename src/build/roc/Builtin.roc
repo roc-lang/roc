@@ -6623,9 +6623,9 @@ Builtin :: [].{
 		remove : Dict(k, v), k -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		remove = |dict, key| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
-				Missing(_) => dict
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, .. }) => HashMap(dict_remove_bucket_data(next_data, bucket_index))
+				Missing({ data: next_data, .. }) => HashMap(next_data)
 			}
 		}
 
@@ -7017,19 +7017,52 @@ Builtin :: [].{
 		update : Dict(k, v), k, (Try(v, [Missing]) -> Try(v, [Missing])) -> Dict(k, v)
 			where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 		update = |dict, key, alter| match dict {
-			HashMap(data) => match dict_find(data, key) {
-				Found(found) =>
-					match alter(Try.Ok(found.value)) {
-						Try.Ok(new_value) => {
-							entries = list_set_unsafe(data.entries, found.entry_index, (key, new_value))
-							HashMap({ entries, buckets: data.buckets, max_entries_before_grow: data.max_entries_before_grow, shifts: data.shifts })
+			HashMap(data) => match dict_find_for_insert(data, key) {
+				Found({ data: next_data, bucket_index, entry_index }) => {
+					# A uniquely owned entries list hands the present value to `alter`
+					# by moving its entry out of the slot, as `List.update` does, so
+					# `alter` can mutate a refcounted value in place. A shared list
+					# reads the value and leaves the original entries unchanged.
+					prepared = list_map_prepare_reuse(next_data.entries)
+					match list_owned_unique(prepared) {
+						1 => {
+							(_, found_value) = list_move_out_unsafe(prepared, entry_index)
+							match alter(Try.Ok(found_value)) {
+								Try.Ok(new_value) => {
+									entries = list_move_in_unsafe(prepared, entry_index, (key, new_value))
+									HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
+								}
+								Try.Err(Missing) =>
+									HashMap(
+										dict_remove_vacated_bucket_data(
+											{ entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts },
+											bucket_index,
+										),
+									)
+							}
 						}
-						Try.Err(Missing) => HashMap(dict_remove_bucket_data(data, found.bucket_index))
+						_ => {
+							(_, found_value) = list_get_unsafe(prepared, entry_index)
+							match alter(Try.Ok(found_value)) {
+								Try.Ok(new_value) => {
+									entries = list_set_unsafe(prepared, entry_index, (key, new_value))
+									HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
+								}
+								Try.Err(Missing) =>
+									HashMap(
+										dict_remove_bucket_data(
+											{ entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts },
+											bucket_index,
+										),
+									)
+							}
+						}
 					}
-				Missing(missing) =>
+				}
+				Missing({ data: next_data, bucket_index, dist_and_fingerprint }) =>
 					match alter(Try.Err(Missing)) {
-						Try.Ok(new_value) => HashMap(dict_insert_absent_data(data, missing, key, new_value))
-						Try.Err(Missing) => dict
+						Try.Ok(new_value) => HashMap(dict_insert_absent_data(next_data, { bucket_index, dist_and_fingerprint }, key, new_value))
+						Try.Err(Missing) => HashMap(next_data)
 					}
 			}
 		}
@@ -24428,34 +24461,21 @@ dict_insert_new_data = |data, bucket_index, dist_and_fingerprint, key, value| {
 dict_remove_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]
 dict_remove_bucket_data = |data, bucket_index| {
-	removed_bucket = list_get_unsafe(data.buckets, bucket_index)
-	removed_entry_index = removed_bucket.entry_index
-	removed_entry_index_u64 = U32.to_u64(removed_entry_index)
-
-	removed = dict_remove_bucket_from_probe(data.buckets, bucket_index)
-	buckets_without_removed = list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket)
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
 
 	last_entry_index = List.len(data.entries) - 1
 	if removed_entry_index_u64 == last_entry_index {
 		{
 			entries: List.drop_last(data.entries, 1),
-			buckets: buckets_without_removed,
+			buckets: unlinked.buckets,
 			max_entries_before_grow: data.max_entries_before_grow,
 			shifts: data.shifts,
 		}
 	} else {
 		entries_swapped = list_swap_unsafe(data.entries, removed_entry_index_u64, last_entry_index)
 		(moved_key, _) = list_get_unsafe(entries_swapped, removed_entry_index_u64)
-		moved_hash = dict_hash_key(moved_key, data.shifts)
-		moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, data.shifts)
-		moved_entry_index = dict_entry_index_from_u64(last_entry_index)
-		moved_bucket_index = dict_scan_for_entry_index(buckets_without_removed, moved_base_bucket_index, moved_entry_index)
-		moved_bucket = list_get_unsafe(buckets_without_removed, moved_bucket_index)
-		buckets = list_set_unsafe(
-			buckets_without_removed,
-			moved_bucket_index,
-			{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: removed_entry_index },
-		)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
 
 		{
 			entries: List.drop_last(entries_swapped, 1),
@@ -24464,6 +24484,68 @@ dict_remove_bucket_data = |data, bucket_index| {
 			shifts: data.shifts,
 		}
 	}
+}
+
+# Removes the entry that the bucket at `bucket_index` names, when the entries
+# list is uniquely owned and that entry has already been moved out of its slot.
+# The last entry moves into the vacated slot and the length is cut, so no entry
+# is released here: the moved-out entry belongs to whoever moved it out.
+dict_remove_vacated_bucket_data : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_remove_vacated_bucket_data = |data, bucket_index| {
+	unlinked = dict_unlink_bucket(data.buckets, bucket_index)
+	removed_entry_index_u64 = U32.to_u64(unlinked.entry_index)
+
+	vacated = data.entries
+	last_entry_index = List.len(vacated) - 1
+	if removed_entry_index_u64 == last_entry_index {
+		{
+			entries: list_set_len_unsafe(vacated, last_entry_index),
+			buckets: unlinked.buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	} else {
+		filled = list_move_in_unsafe(vacated, removed_entry_index_u64, list_move_out_unsafe(vacated, last_entry_index))
+		entries = list_set_len_unsafe(filled, last_entry_index)
+		(moved_key, _) = list_get_unsafe(entries, removed_entry_index_u64)
+		buckets = dict_relink_moved_entry(unlinked.buckets, moved_key, data.shifts, last_entry_index, unlinked.entry_index)
+
+		{
+			entries,
+			buckets,
+			max_entries_before_grow: data.max_entries_before_grow,
+			shifts: data.shifts,
+		}
+	}
+}
+
+# Takes the bucket at `bucket_index` out of its probe sequence, returning the
+# bucket table without it and the index of the entry it named.
+dict_unlink_bucket : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), entry_index : U32 }
+dict_unlink_bucket = |buckets, bucket_index| {
+	removed_bucket = list_get_unsafe(buckets, bucket_index)
+	removed = dict_remove_bucket_from_probe(buckets, bucket_index)
+	{
+		buckets: list_set_unsafe(removed.buckets, removed.empty_bucket_index, dict_empty_bucket),
+		entry_index: removed_bucket.entry_index,
+	}
+}
+
+# Points the bucket that names the entry at `from_index`, whose key is
+# `moved_key`, at `to_index` instead, after that entry moved there.
+dict_relink_moved_entry : List(Dict.DictBucket), k, U8, U64, U32 -> List(Dict.DictBucket)
+	where [k.to_hash : k, Hasher -> Hasher]
+dict_relink_moved_entry = |buckets, moved_key, shifts, from_index, to_index| {
+	moved_hash = dict_hash_key(moved_key, shifts)
+	moved_base_bucket_index = dict_bucket_index_from_hash(moved_hash, shifts)
+	moved_bucket_index = dict_scan_for_entry_index(buckets, moved_base_bucket_index, dict_entry_index_from_u64(from_index))
+	moved_bucket = list_get_unsafe(buckets, moved_bucket_index)
+	list_set_unsafe(
+		buckets,
+		moved_bucket_index,
+		{ dist_and_fingerprint: moved_bucket.dist_and_fingerprint, entry_index: to_index },
+	)
 }
 
 dict_remove_bucket_from_probe : List(Dict.DictBucket), U64 -> { buckets : List(Dict.DictBucket), empty_bucket_index : U64 }
