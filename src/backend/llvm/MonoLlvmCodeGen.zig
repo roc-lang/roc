@@ -3053,7 +3053,7 @@ pub const MonoLlvmCodeGen = struct {
         }
         for (self.value_plan.inventory.items) |local| {
             const view = switch (self.value_plan.place(local)) {
-                .view, .part => |view| view,
+                .view, .part, .carried => |view| view,
                 .slot, .parameter => continue,
             };
             const sa = self.sizeAlignOf(self.localLayout(local));
@@ -3223,6 +3223,15 @@ pub const MonoLlvmCodeGen = struct {
                     return 0;
                 },
             }
+        }
+
+        /// A whole-value write of a static, nonempty layout copies exactly
+        /// its target's bytes when both sides have that layout.
+        pub fn carries(self: PlanOps, target: LocalId, value: LocalId) bool {
+            const cg = self.codegen;
+            if (cg.localDyn(target) != null or cg.localDyn(value) != null) return false;
+            const target_layout = cg.localLayout(target);
+            return cg.localLayout(value) == target_layout and cg.layoutByteSize(target_layout) != 0;
         }
 
         pub fn slotSize(self: PlanOps, local: LocalId) u32 {
@@ -5454,6 +5463,12 @@ pub const MonoLlvmCodeGen = struct {
         }
     };
 
+    /// Whether `a` and `b` name the same bytes of the same storage.
+    fn sameBytes(self: *MonoLlvmCodeGen, a: LocalId, b: LocalId) bool {
+        const plan = &self.value_plan;
+        return plan.storageRoot(a) == plan.storageRoot(b) and plan.storageOffset(a) == plan.storageOffset(b);
+    }
+
     /// Whether the storage of `a` and `b` overlaps.
     fn sharesBytes(self: *MonoLlvmCodeGen, a: LocalId, b: LocalId) bool {
         const plan = &self.value_plan;
@@ -6039,7 +6054,7 @@ pub const MonoLlvmCodeGen = struct {
     fn definedInPlace(self: *const MonoLlvmCodeGen, operand: LocalId, target: LocalId, offset: u32) bool {
         const part = switch (self.value_plan.place(operand)) {
             .part => |part| part,
-            .slot, .parameter, .view => return false,
+            .slot, .parameter, .view, .carried => return false,
         };
         return part.source == self.value_plan.storageRoot(target) and part.offset == self.value_plan.storageOffset(target) + offset;
     }
@@ -10425,6 +10440,8 @@ pub const MonoLlvmCodeGen = struct {
         }
         const target_slot = self.slot(target);
         if (target_slot.size == 0) return;
+        // A value carried into its target's storage is already there.
+        if (self.sameBytes(target, source)) return;
         if (try self.propagateDeferredStrCapture(target, source)) return;
         try self.materializeLocalIfDeferred(source);
         try self.prepareLocalWrite(target);
