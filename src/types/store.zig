@@ -472,6 +472,9 @@ pub const Store = struct {
     /// The members of the frozen class `detachOccurrence` is splitting.
     /// Runtime-only scratch, reused across detaches.
     detach_members_scratch: std.ArrayListUnmanaged(Var) = .empty,
+    /// Slots `detachOccurrence` has examined, counted in tests to bound its
+    /// work.
+    detach_work: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     /// Classes callers' memos depend on. Runtime-only: never serialized,
     /// cloned, or relocated.
@@ -4718,6 +4721,7 @@ pub const Store = struct {
         var raw_var: u32 = 0;
         while (raw_var < self.len()) : (raw_var += 1) {
             const candidate: Var = @fromBackingInt(@intCast(raw_var));
+            if (builtin.is_test) self.detach_work += 1;
             if (self.resolveStorageRoot(candidate).storage_var == class.storage_var) {
                 try class_members.append(self.gpa, candidate);
             }
@@ -6633,6 +6637,36 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(joined_first).?);
     try std.testing.expectEqual(other_plan, store.derivedMapPlan(callable).?);
     try std.testing.expectEqual(@as(usize, 2), store.derived_map_plans.items().len);
+}
+
+fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) !usize {
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    const flex_desc: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost };
+    for (0..unrelated_vars) |_| _ = try store.fresh();
+
+    const checked = try store.fresh();
+    var occurrences: [16]Var = undefined;
+    for (&occurrences) |*occurrence| {
+        occurrence.* = try store.fresh();
+        try store.union_(occurrence.*, checked, flex_desc);
+    }
+
+    const before = store.detach_work;
+    for (occurrences) |occurrence| try store.poisonOccurrence(occurrence);
+    return store.detach_work - before;
+}
+
+test "poisoning an occurrence does work independent of the variables outside its class" {
+    // Detaching an occurrence from its class reads the class, not the whole
+    // store: the same class poisoned in a store with four times as many
+    // unrelated variables costs the same.
+    const small = try detachWorkForPoisonedOccurrences(1_000);
+    const large = try detachWorkForPoisonedOccurrences(4_000);
+    if (large > small) {
+        std.debug.print("detach work: 1000 unrelated vars {d}; 4000 unrelated vars {d}\n", .{ small, large });
+    }
+    try std.testing.expect(large <= small);
 }
 
 test "a discarded probe restores the derived map plans and a freed class forgets its plan" {
