@@ -26707,17 +26707,21 @@ one of them would be rewritten; within a segment, each phase the shapes
 exclude is checked on every procedure no earlier phase of the segment changed.
 
 Phases run in segments. Consecutive phases that read no other procedure's
-body, allocate no fresh join identities, and prepare no layouts from an earlier
-phase's output (branch expectation, TRMC, join scalarization and join-parameter
-pruning, `ProcPasses.fusible`) form one segment; every other phase is a
-segment boundary. A
+body and prepare no layouts from an earlier phase's output
+(`ProcPasses.fusible`: every phase but loop append promotion) form one
+segment. TRMC and box reuse prepare their layouts from procedure signatures,
+which no phase changes. A segment holding a phase that allocates fresh join
+identities (tag-case fusion, range proving) inventories the join-ID domain
+once; each later phase of a task continues from the identities the earlier
+ones took, and the commit rebases every one of them. A
 segment clones each procedure once, runs each of its phases the procedure's
 shapes admit on that one shard, checking admission against the shapes the
 shard has gained, and commits once: each phase therefore reads exactly what
 the commit of the phase before it would have left, and the output is the
 output of running the phases one at a time. Loop append promotion reads the
-bodies of the procedures a loop calls, so it starts a segment of its own after
-every procedure's earlier phases committed.
+bodies of the procedures a loop calls, so it is a segment of its own between
+two others: every phase before it commits first, and every phase after it
+reads its output.
 
 The same patch boundary applies with one worker. A segment with workers is
 one ordered run ("Ordered Runs") whose items rewrite and whose own commit does
