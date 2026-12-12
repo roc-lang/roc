@@ -183,25 +183,48 @@ const Transform = struct {
             box_stmt_id = self.nextOf(box_stmt_id) orelse return false;
         } else return false;
 
+        return try self.rewriteUpdateRegion(unbox_stmt_id, unbox_stmt, boxed, box_stmt_id, box_stmt, payload_value, ret_stmt_id, &.{}) != null;
+    }
+
+    /// Shared validation and rewrite for every update-wrapper shape: `boxed` is
+    /// unboxed at `unbox_stmt_id`, the region produces `payload_value`, and
+    /// `box_stmt_id` reboxes it into the returned `box_stmt.target`.
+    /// `extra_payload_locals` are the shape's intermediate payload locals,
+    /// which must all carry the payload layout. Returns the payload pointer
+    /// local on success and null when the rewrite is declined.
+    fn rewriteUpdateRegion(
+        self: *Transform,
+        unbox_stmt_id: CFStmtId,
+        unbox_stmt: @FieldType(LIR.CFStmt, "assign_low_level"),
+        boxed: LocalId,
+        box_stmt_id: CFStmtId,
+        box_stmt: @FieldType(LIR.CFStmt, "assign_low_level"),
+        payload_value: LocalId,
+        ret_stmt_id: CFStmtId,
+        extra_payload_locals: []const LocalId,
+    ) ResourceError!?LocalId {
         const result_box = box_stmt.target;
-        if (boxed == result_box) return false;
+        if (boxed == result_box) return null;
 
         const box_layout = self.store.getLocal(boxed).layout_idx;
-        if (self.store.getLocal(result_box).layout_idx != box_layout) return false;
-        if (self.store.getProcSpecImmediate(self.proc_id).ret_layout != box_layout) return false;
+        if (self.store.getLocal(result_box).layout_idx != box_layout) return null;
+        if (self.store.getProcSpecImmediate(self.proc_id).ret_layout != box_layout) return null;
 
         const box_layout_value = self.layouts.getLayout(box_layout);
-        if (box_layout_value.tag != .box) return false;
+        if (box_layout_value.tag != .box) return null;
         const payload_layout = box_layout_value.getIdx();
-        if (payloadNeedsOwnedUnbox(self.layouts, payload_layout)) return false;
-        if (self.store.getLocal(unbox_stmt.target).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(payload_value).layout_idx != payload_layout) return false;
+        if (payloadNeedsOwnedUnbox(self.layouts, payload_layout)) return null;
+        if (self.store.getLocal(unbox_stmt.target).layout_idx != payload_layout) return null;
+        if (self.store.getLocal(payload_value).layout_idx != payload_layout) return null;
+        for (extra_payload_locals) |local| {
+            if (self.store.getLocal(local).layout_idx != payload_layout) return null;
+        }
 
         // `box_prepare_update` consumes `boxed`, and moving the result-box
         // definition to the start of the region is valid only when neither
         // local has another observable consumer.
-        if (self.reads.get(boxed) != 1) return false;
-        if (self.reads.get(result_box) != 1) return false;
+        if (self.reads.get(boxed) != 1) return null;
+        if (self.reads.get(result_box) != 1) return null;
 
         const ptr_layout = self.layouts.getPtr(payload_layout).?;
         const payload_ptr = try self.addLocal(ptr_layout);
@@ -226,7 +249,7 @@ const Transform = struct {
             .next = ret_stmt_id,
         } }, reuseOrigin(self.store.stmtOrigin(box_stmt_id)));
 
-        return true;
+        return payload_ptr;
     }
 
     fn rewriteJoinedBoxAt(
@@ -279,47 +302,7 @@ const Transform = struct {
         const jump_stmt = jump_node.jump;
         if (jump_stmt.target != join_stmt.id) return false;
 
-        const result_box = box_stmt.target;
-        if (boxed == result_box) return false;
-
-        const box_layout = self.store.getLocal(boxed).layout_idx;
-        if (self.store.getLocal(result_box).layout_idx != box_layout) return false;
-        if (self.store.getProcSpecImmediate(self.proc_id).ret_layout != box_layout) return false;
-
-        const box_layout_value = self.layouts.getLayout(box_layout);
-        if (box_layout_value.tag != .box) return false;
-        const payload_layout = box_layout_value.getIdx();
-        if (payloadNeedsOwnedUnbox(self.layouts, payload_layout)) return false;
-        if (self.store.getLocal(unbox_stmt.target).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(prelude.value).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(call_prelude.value).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(join_payload).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(payload_value).layout_idx != payload_layout) return false;
-
-        const ptr_layout = self.layouts.getPtr(payload_layout).?;
-        const payload_ptr = try self.addLocal(ptr_layout);
-        const store_unit = try self.addLocal(.zst);
-
-        const load_stmt_id = try self.store.addLowLevelStmt(unbox_stmt.target, .ptr_load, &.{payload_ptr}, unbox_stmt.next, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-        const cast_stmt_id = try self.store.addLowLevelStmt(payload_ptr, .ptr_cast, &.{result_box}, load_stmt_id, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-
-        try self.store.replaceCFStmt(unbox_stmt_id, .{ .assign_low_level = .{
-            .target = result_box,
-            .op = .box_prepare_update,
-            .rc_effect = try self.store.addRcEffect(LowLevelOp.box_prepare_update.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{boxed}),
-            .next = cast_stmt_id,
-        } }, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-
-        try self.store.replaceCFStmt(box_stmt_id, .{ .assign_low_level = .{
-            .target = store_unit,
-            .op = .ptr_store,
-            .rc_effect = try self.store.addRcEffect(LowLevelOp.ptr_store.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{ payload_ptr, payload_value }),
-            .next = ret_stmt_id,
-        } }, reuseOrigin(self.store.stmtOrigin(box_stmt_id)));
-
-        return true;
+        return try self.rewriteUpdateRegion(unbox_stmt_id, unbox_stmt, boxed, box_stmt_id, box_stmt, payload_value, ret_stmt_id, &.{ prelude.value, call_prelude.value, join_payload }) != null;
     }
 
     fn rewriteJoinBoxAt(self: *Transform, join_stmt_id: CFStmtId) ResourceError!bool {
@@ -375,44 +358,8 @@ const Transform = struct {
         if (jump_stmt.target != join_stmt.id) return false;
         if (try self.jumpCountToJoin(join_stmt.id) != 1) return false;
 
+        const payload_ptr = try self.rewriteUpdateRegion(unbox_stmt_id, unbox_stmt, boxed, box_stmt_id, box_stmt, payload_value, ret_stmt_id, &.{ call_prelude.value, join_payload }) orelse return false;
         const result_box = box_stmt.target;
-        if (boxed == result_box) return false;
-
-        const box_layout = self.store.getLocal(boxed).layout_idx;
-        if (self.store.getLocal(result_box).layout_idx != box_layout) return false;
-        if (self.store.getProcSpecImmediate(self.proc_id).ret_layout != box_layout) return false;
-
-        const box_layout_value = self.layouts.getLayout(box_layout);
-        if (box_layout_value.tag != .box) return false;
-        const payload_layout = box_layout_value.getIdx();
-        if (payloadNeedsOwnedUnbox(self.layouts, payload_layout)) return false;
-        if (self.store.getLocal(unbox_stmt.target).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(call_prelude.value).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(join_payload).layout_idx != payload_layout) return false;
-        if (self.store.getLocal(payload_value).layout_idx != payload_layout) return false;
-
-        const ptr_layout = self.layouts.getPtr(payload_layout).?;
-        const payload_ptr = try self.addLocal(ptr_layout);
-        const store_unit = try self.addLocal(.zst);
-
-        const load_stmt_id = try self.store.addLowLevelStmt(unbox_stmt.target, .ptr_load, &.{payload_ptr}, unbox_stmt.next, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-        const cast_stmt_id = try self.store.addLowLevelStmt(payload_ptr, .ptr_cast, &.{result_box}, load_stmt_id, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-
-        try self.store.replaceCFStmt(unbox_stmt_id, .{ .assign_low_level = .{
-            .target = result_box,
-            .op = .box_prepare_update,
-            .rc_effect = try self.store.addRcEffect(LowLevelOp.box_prepare_update.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{boxed}),
-            .next = cast_stmt_id,
-        } }, reuseOrigin(self.store.stmtOrigin(unbox_stmt_id)));
-
-        try self.store.replaceCFStmt(box_stmt_id, .{ .assign_low_level = .{
-            .target = store_unit,
-            .op = .ptr_store,
-            .rc_effect = try self.store.addRcEffect(LowLevelOp.ptr_store.rcEffect()),
-            .args = try self.store.addLocalSpan(&.{ payload_ptr, payload_value }),
-            .next = ret_stmt_id,
-        } }, reuseOrigin(self.store.stmtOrigin(box_stmt_id)));
 
         self.store.getCFStmtPtr(join_stmt_id).* = .{ .join = .{
             .id = join_stmt.id,
