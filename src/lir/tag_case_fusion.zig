@@ -647,206 +647,206 @@ const Discovery = struct {
     /// The next join in the walk that fusion accepts, or null when the round
     /// has decided every join.
     fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Candidate {
-    const store = self.store;
-    const layouts = self.layouts;
-    const proc = self.proc;
-    const stats = self.stats;
-    const analysis = self.analysis;
-    const body = rewritableProcBody(store, proc).?;
-    const tag_targets = &self.tag_targets;
-    const predecessors = &self.predecessors;
-    const successors = &self.successors;
-    const walk = &self.walk;
-    while (try walk.next()) |join_stmt| {
-        stats.discovery_statement_visits += 1;
-        const node = store.getCFStmtImmediate(join_stmt);
-        if (node.* != .join) continue;
-        if (!self.decides(join_stmt)) continue;
-        const join = node.join;
-        const params = store.getLocalSpan(join.params);
-        if (params.len != 1 or !store.stmtRowOrDefault(join.extra).maybe_uninitialized_params.isEmpty()) continue;
-        if (store.getLocalSpan(store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
-        const param = GuardedList.at(params, 0);
-        const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
-        if (param_layout.tag != .tag_union) continue;
-        if (!tag_targets.contains(param)) continue;
+        const store = self.store;
+        const layouts = self.layouts;
+        const proc = self.proc;
+        const stats = self.stats;
+        const analysis = self.analysis;
+        const body = rewritableProcBody(store, proc).?;
+        const tag_targets = &self.tag_targets;
+        const predecessors = &self.predecessors;
+        const successors = &self.successors;
+        const walk = &self.walk;
+        while (try walk.next()) |join_stmt| {
+            stats.discovery_statement_visits += 1;
+            const node = store.getCFStmtImmediate(join_stmt);
+            if (node.* != .join) continue;
+            if (!self.decides(join_stmt)) continue;
+            const join = node.join;
+            const params = store.getLocalSpan(join.params);
+            if (params.len != 1 or !store.stmtRowOrDefault(join.extra).maybe_uninitialized_params.isEmpty()) continue;
+            if (store.getLocalSpan(store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
+            const param = GuardedList.at(params, 0);
+            const param_layout = layouts.getLayout(store.getLocal(param).layout_idx);
+            if (param_layout.tag != .tag_union) continue;
+            if (!tag_targets.contains(param)) continue;
 
-        var wrappers = std.ArrayList(LIR.CFStmtId).empty;
-        var keep_wrappers = false;
-        defer if (!keep_wrappers) wrappers.deinit(allocator);
-        var match_start = join.body;
-        while (store.getCFStmtImmediate(match_start).* == .join) {
-            try wrappers.append(allocator, match_start);
-            match_start = store.getCFStmtImmediate(match_start).join.remainder;
-        }
-
-        var matched_value = param;
-        var match_stmt = match_start;
-        var alias_sources = std.ArrayList(LIR.LocalId).empty;
-        defer alias_sources.deinit(allocator);
-        while (true) {
-            const alias_node = store.getCFStmtImmediate(match_stmt);
-            if (alias_node.* != .assign_ref or alias_node.assign_ref.op.kind != .local) break;
-            if (alias_node.assign_ref.op.source != matched_value) break;
-            try alias_sources.append(allocator, matched_value);
-            matched_value = alias_node.assign_ref.target;
-            match_stmt = alias_node.assign_ref.next;
-        }
-
-        const match_node = store.getCFStmtImmediate(match_stmt);
-        const switch_stmt = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
-            const discriminant = match_node.assign_ref;
-            if (discriminant.op.source != matched_value) continue;
-            const switch_node = store.getCFStmtImmediate(discriminant.next);
-            if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) continue;
-            break :blk discriminant.next;
-        } else if (match_node.* == .switch_stmt and match_node.switch_stmt.cond == matched_value)
-            match_stmt
-        else
-            continue;
-        const switch_node = store.getCFStmt(switch_stmt);
-        if (switch_node.switch_stmt.continuation != null) continue;
-
-        var union_locals = std.ArrayList(LIR.LocalId).empty;
-        errdefer union_locals.deinit(allocator);
-        try union_locals.append(allocator, param);
-        for (alias_sources.items) |source| {
-            if (source != param) try union_locals.append(allocator, source);
-        }
-        if (matched_value != param) try union_locals.append(allocator, matched_value);
-
-        // The consumer may re-enter the match with a new value, jumping back
-        // to the union join from an arm or from later code. Such an edge is a
-        // producer the union join must still receive, and it lies inside the
-        // region the hoisted continuations would enclose, so fusion cannot
-        // keep every jump in scope; the join stays as lowered.
-        var body_facts = try RegionFacts.init(store, join.body, stats, allocator, analysis);
-        defer body_facts.deinit();
-        if (body_facts.jump_targets.contains(join.id)) {
-            union_locals.deinit(allocator);
-            continue;
-        }
-
-        const join_reads = &body_facts.reads;
-        const release_reads = &body_facts.releases;
-        var aliases_are_linear = true;
-        for (alias_sources.items) |source| {
-            if (join_reads.get(source) != 1 + release_reads.get(source)) {
-                aliases_are_linear = false;
-                break;
+            var wrappers = std.ArrayList(LIR.CFStmtId).empty;
+            var keep_wrappers = false;
+            defer if (!keep_wrappers) wrappers.deinit(allocator);
+            var match_start = join.body;
+            while (store.getCFStmtImmediate(match_start).* == .join) {
+                try wrappers.append(allocator, match_start);
+                match_start = store.getCFStmtImmediate(match_start).join.remainder;
             }
-        }
-        if (!aliases_are_linear) {
-            union_locals.deinit(allocator);
-            continue;
-        }
-        if (match_node.* == .assign_ref and join_reads.get(match_node.assign_ref.target) != 1) {
-            union_locals.deinit(allocator);
-            continue;
-        }
 
-        var builds = std.ArrayList(BuildSite).empty;
-        errdefer builds.deinit(allocator);
-        var variants = Variants.init(allocator);
-        var keep_variants = false;
-        defer if (!keep_variants) variants.deinit();
-        var consistent_payloads = true;
-        var jump_count: usize = 0;
-        predecessors.clearRetainingCapacity();
-        successors.clearRetainingCapacity();
-        var remainder_walk = try body_clone.ReachableStmts.initWithScratch(store, join.remainder, analysis);
-        defer remainder_walk.deinit();
-        stats.inventory_walks += 1;
-        while (try remainder_walk.next()) |stmt_id| {
-            stats.inventory_statement_visits += 1;
+            var matched_value = param;
+            var match_stmt = match_start;
+            var alias_sources = std.ArrayList(LIR.LocalId).empty;
+            defer alias_sources.deinit(allocator);
+            while (true) {
+                const alias_node = store.getCFStmtImmediate(match_stmt);
+                if (alias_node.* != .assign_ref or alias_node.assign_ref.op.kind != .local) break;
+                if (alias_node.assign_ref.op.source != matched_value) break;
+                try alias_sources.append(allocator, matched_value);
+                matched_value = alias_node.assign_ref.target;
+                match_stmt = alias_node.assign_ref.next;
+            }
+
+            const match_node = store.getCFStmtImmediate(match_stmt);
+            const switch_stmt = if (match_node.* == .assign_ref and match_node.assign_ref.op.kind == .discriminant) blk: {
+                const discriminant = match_node.assign_ref;
+                if (discriminant.op.source != matched_value) continue;
+                const switch_node = store.getCFStmtImmediate(discriminant.next);
+                if (switch_node.* != .switch_stmt or switch_node.switch_stmt.cond != discriminant.target) continue;
+                break :blk discriminant.next;
+            } else if (match_node.* == .switch_stmt and match_node.switch_stmt.cond == matched_value)
+                match_stmt
+            else
+                continue;
+            const switch_node = store.getCFStmt(switch_stmt);
+            if (switch_node.switch_stmt.continuation != null) continue;
+
+            var union_locals = std.ArrayList(LIR.LocalId).empty;
+            errdefer union_locals.deinit(allocator);
+            try union_locals.append(allocator, param);
+            for (alias_sources.items) |source| {
+                if (source != param) try union_locals.append(allocator, source);
+            }
+            if (matched_value != param) try union_locals.append(allocator, matched_value);
+
+            // The consumer may re-enter the match with a new value, jumping back
+            // to the union join from an arm or from later code. Such an edge is a
+            // producer the union join must still receive, and it lies inside the
+            // region the hoisted continuations would enclose, so fusion cannot
+            // keep every jump in scope; the join stays as lowered.
+            var body_facts = try RegionFacts.init(store, join.body, stats, allocator, analysis);
+            defer body_facts.deinit();
+            if (body_facts.jump_targets.contains(join.id)) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+
+            const join_reads = &body_facts.reads;
+            const release_reads = &body_facts.releases;
+            var aliases_are_linear = true;
+            for (alias_sources.items) |source| {
+                if (join_reads.get(source) != 1 + release_reads.get(source)) {
+                    aliases_are_linear = false;
+                    break;
+                }
+            }
+            if (!aliases_are_linear) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+            if (match_node.* == .assign_ref and join_reads.get(match_node.assign_ref.target) != 1) {
+                union_locals.deinit(allocator);
+                continue;
+            }
+
+            var builds = std.ArrayList(BuildSite).empty;
+            errdefer builds.deinit(allocator);
+            var variants = Variants.init(allocator);
+            var keep_variants = false;
+            defer if (!keep_variants) variants.deinit();
+            var consistent_payloads = true;
+            var jump_count: usize = 0;
+            predecessors.clearRetainingCapacity();
             successors.clearRetainingCapacity();
-            try body_clone.appendSuccessors(store, successors, stmt_id, self.allocator);
-            for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
-            const stmt = store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
-            if (stmt.* != .assign_tag) continue;
-            const assign = stmt.assign_tag;
-            if (assign.target != param) continue;
-            const edge_jump = producerEdgeJump(store, assign.next, param, assign.payload, join.id) orelse continue;
-            const build: BuildSite = .{
-                .stmt = stmt_id,
-                .edge_jump = edge_jump,
-                .variant_index = assign.variant_index,
-                .discriminant = assign.discriminant,
-                .payload = .of(assign.payload),
-            };
-            try builds.append(allocator, build);
-            if (!try variants.add(build, stats)) consistent_payloads = false;
-            // Every producer's payload must be checked, including duplicates
-            // of a variant whose consumer only needs to be analyzed once.
-            const payload_layout = variantPayloadLayout(store, layouts, param, build.variant_index);
-            if (payload_layout) |expected| {
-                if (build.payload.get()) |payload| {
-                    if (store.getLocal(payload).layout_idx != expected) consistent_payloads = false;
-                }
-            } else consistent_payloads = false;
-        }
-        if (builds.items.len == 0 or builds.items.len != jump_count) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        // A producer edge's statements may also be reached from elsewhere:
-        // lowering shares a jump between a constructor's continuation and the
-        // body of a join it declared for the same result. Redirecting the
-        // constructor's edge leaves that other path arriving at the union
-        // join with whatever it holds, so the join must stay for it.
-        var shared_edge = false;
-        {
-            for (builds.items) |build| {
-                var current = store.getCFStmtImmediate(build.stmt).assign_tag.next;
-                while (true) {
-                    if ((predecessors.get(current) orelse 0) != 1) shared_edge = true;
-                    if (current == build.edge_jump) break;
-                    current = edgeStmt(store, current).next;
+            var remainder_walk = try body_clone.ReachableStmts.initWithScratch(store, join.remainder, analysis);
+            defer remainder_walk.deinit();
+            stats.inventory_walks += 1;
+            while (try remainder_walk.next()) |stmt_id| {
+                stats.inventory_statement_visits += 1;
+                successors.clearRetainingCapacity();
+                try body_clone.appendSuccessors(store, successors, stmt_id, self.allocator);
+                for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
+                if (stmt.* != .assign_tag) continue;
+                const assign = stmt.assign_tag;
+                if (assign.target != param) continue;
+                const edge_jump = producerEdgeJump(store, assign.next, param, assign.payload, join.id) orelse continue;
+                const build: BuildSite = .{
+                    .stmt = stmt_id,
+                    .edge_jump = edge_jump,
+                    .variant_index = assign.variant_index,
+                    .discriminant = assign.discriminant,
+                    .payload = .of(assign.payload),
+                };
+                try builds.append(allocator, build);
+                if (!try variants.add(build, stats)) consistent_payloads = false;
+                // Every producer's payload must be checked, including duplicates
+                // of a variant whose consumer only needs to be analyzed once.
+                const payload_layout = variantPayloadLayout(store, layouts, param, build.variant_index);
+                if (payload_layout) |expected| {
+                    if (build.payload.get()) |payload| {
+                        if (store.getLocal(payload).layout_idx != expected) consistent_payloads = false;
+                    }
+                } else consistent_payloads = false;
+            }
+            if (builds.items.len == 0 or builds.items.len != jump_count) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            // A producer edge's statements may also be reached from elsewhere:
+            // lowering shares a jump between a constructor's continuation and the
+            // body of a join it declared for the same result. Redirecting the
+            // constructor's edge leaves that other path arriving at the union
+            // join with whatever it holds, so the join must stay for it.
+            var shared_edge = false;
+            {
+                for (builds.items) |build| {
+                    var current = store.getCFStmtImmediate(build.stmt).assign_tag.next;
+                    while (true) {
+                        if ((predecessors.get(current) orelse 0) != 1) shared_edge = true;
+                        if (current == build.edge_jump) break;
+                        current = edgeStmt(store, current).next;
+                    }
                 }
             }
+            if (!consistent_payloads) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            var branch_facts = RegionCache.init(allocator, analysis);
+            var keep_branch_facts = false;
+            defer if (!keep_branch_facts) branch_facts.deinit();
+            try variants.resolveTargets(store, switch_node.switch_stmt, stats);
+            if (!try branchesUseOnlyPayloads(store, layouts, matched_value, param, &variants, &branch_facts, stats)) {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            }
+            const known_edges_cover = classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
+                builds.deinit(allocator);
+                union_locals.deinit(allocator);
+                continue;
+            };
+            const complete = known_edges_cover and !shared_edge;
+            const shared_wrappers = try hasExternalWrapperEntry(store, body, join_stmt, join.body, wrappers.items, stats, allocator);
+            keep_wrappers = true;
+            keep_variants = true;
+            keep_branch_facts = true;
+            return .{
+                .proc = proc,
+                .join_stmt = join_stmt,
+                .param = param,
+                .matched_value = matched_value,
+                .builds = builds,
+                .variants = variants,
+                .branch_facts = branch_facts,
+                .union_locals = union_locals,
+                .wrappers = wrappers,
+                .shared_wrappers = shared_wrappers,
+                .match_start = match_start,
+                .complete = complete,
+            };
         }
-        if (!consistent_payloads) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        var branch_facts = RegionCache.init(allocator, analysis);
-        var keep_branch_facts = false;
-        defer if (!keep_branch_facts) branch_facts.deinit();
-        try variants.resolveTargets(store, switch_node.switch_stmt, stats);
-        if (!try branchesUseOnlyPayloads(store, layouts, matched_value, param, &variants, &branch_facts, stats)) {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        }
-        const known_edges_cover = classifyJoinTagUses(store, layouts, &body_facts, matched_value, match_stmt, &variants, stats) orelse {
-            builds.deinit(allocator);
-            union_locals.deinit(allocator);
-            continue;
-        };
-        const complete = known_edges_cover and !shared_edge;
-        const shared_wrappers = try hasExternalWrapperEntry(store, body, join_stmt, join.body, wrappers.items, stats, allocator);
-        keep_wrappers = true;
-        keep_variants = true;
-        keep_branch_facts = true;
-        return .{
-            .proc = proc,
-            .join_stmt = join_stmt,
-            .param = param,
-            .matched_value = matched_value,
-            .builds = builds,
-            .variants = variants,
-            .branch_facts = branch_facts,
-            .union_locals = union_locals,
-            .wrappers = wrappers,
-            .shared_wrappers = shared_wrappers,
-            .match_start = match_start,
-            .complete = complete,
-        };
-    }
-    return null;
+        return null;
     }
 };
 

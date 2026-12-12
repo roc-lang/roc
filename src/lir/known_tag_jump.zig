@@ -1165,7 +1165,7 @@ const FlagLoopSwitch = struct {
     }
 };
 
-fn testThreadingWork(count: usize) !WorkStats {
+fn testThreadingWork(count: usize) (ResourceError || error{TestExpectedEqual})!WorkStats {
     var loops = try FlagLoopSwitch.init(count, .steps);
     defer loops.deinit();
     var stats: WorkStats = .{};
@@ -1186,7 +1186,7 @@ test "known tag jump work grows linearly with the edges it threads" {
     try testing.expect(large.statement_visits * 2 <= medium.statement_visits * 5);
 }
 
-fn testRejectingScratch(count: usize) !usize {
+fn testRejectingScratch(count: usize) ResourceError!usize {
     var loops = try FlagLoopSwitch.init(count, .done);
     defer loops.deinit();
     var peak: PeakBytesAllocator = .{ .child = testing.allocator };
