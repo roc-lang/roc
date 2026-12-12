@@ -329,6 +329,16 @@ pub const FinishError = Allocator.Error || error{
     HostTooLarge,
 };
 
+/// The index of the app's data segment in a patched executable: the app's
+/// text takes `__LINKEDIT`'s index, and the data follows it.
+pub fn appDataSegment(exe: Executable) usize {
+    return exe.linkedit + 1;
+}
+
+/// The highest segment index dyld's rebase and bind opcodes can name, in
+/// their four-bit immediate.
+const max_opcode_segment = 15;
+
 /// Make the host executable LLD linked from `linkObject(provides, keep)` and
 /// the platform's inputs into a host record.
 pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, keep: []const []const u8) FinishError![]align(16) u8 {
@@ -338,6 +348,7 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     if (image.first_content < image.commands_end + app_load_commands) return error.UnexpectedHostLayout;
     if (@as(u64, signature.dataoff) + signature.datasize != exe.len) return error.UnexpectedHostLayout;
     if (image.chained_fixups or image.dyld_info == null or image.symtab == null or image.dysymtab == null) return error.UnexpectedHostLayout;
+    if (appDataSegment(image) > max_opcode_segment) return error.UnexpectedHostLayout;
     const host_size: u64 = signature.dataoff;
     const page_size = pageSize(image.arm64);
     const trampoline_size = trampolineSize(image.arm64);
@@ -890,4 +901,63 @@ test "a host record round-trips its trailer" {
     defer allocator.free(bytes);
     @memset(bytes, 0);
     try std.testing.expectError(error.InvalidRecord, View.init(bytes));
+}
+
+/// A Mach-O executable of `segment_count` empty segments, `__TEXT` first and
+/// `__LINKEDIT` last, with the load commands a host needs and no content.
+fn testSegmentsExecutable(allocator: Allocator, segment_count: u32) Allocator.Error![]u8 {
+    const commands_size: u32 = segment_count * 72 + 24 + 80 + 48 + 16;
+    const linkedit_offset: u32 = (segment_count - 1) * 0x1000;
+    const signature_offset = linkedit_offset + 0x100;
+    const bytes = try allocator.alloc(u8, signature_offset + 16);
+    @memset(bytes, 0);
+    std.mem.writeInt(u32, bytes[0..4], macho.MH_MAGIC_64, .little);
+    std.mem.writeInt(u32, bytes[4..8], macho.CPU_TYPE_ARM64, .little);
+    std.mem.writeInt(u32, bytes[12..16], macho.MH_EXECUTE, .little);
+    std.mem.writeInt(u32, bytes[16..20], segment_count + 4, .little);
+    std.mem.writeInt(u32, bytes[20..24], commands_size, .little);
+    var at: u32 = 32;
+    for (0..segment_count) |index| {
+        const command = bytes[at..][0..72];
+        std.mem.writeInt(u32, command[0..4], @backingInt(macho.LC.SEGMENT_64), .little);
+        std.mem.writeInt(u32, command[4..8], 72, .little);
+        const name = if (index == 0) "__TEXT" else if (index == segment_count - 1) "__LINKEDIT" else "__OTHER";
+        @memcpy(command[8..][0..name.len], name);
+        const start: u64 = @as(u64, index) * 0x1000;
+        std.mem.writeInt(u64, command[24..32], start, .little);
+        std.mem.writeInt(u64, command[32..40], 0x1000, .little);
+        std.mem.writeInt(u64, command[40..48], start, .little);
+        std.mem.writeInt(u64, command[48..56], if (index == segment_count - 1) 0x110 else 0x1000, .little);
+        at += 72;
+    }
+    std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.SYMTAB), .little);
+    std.mem.writeInt(u32, bytes[at + 4 ..][0..4], 24, .little);
+    at += 24;
+    std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.DYSYMTAB), .little);
+    std.mem.writeInt(u32, bytes[at + 4 ..][0..4], 80, .little);
+    at += 80;
+    std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.DYLD_INFO_ONLY), .little);
+    std.mem.writeInt(u32, bytes[at + 4 ..][0..4], 48, .little);
+    at += 48;
+    std.mem.writeInt(u32, bytes[at..][0..4], @backingInt(macho.LC.CODE_SIGNATURE), .little);
+    std.mem.writeInt(u32, bytes[at + 4 ..][0..4], 16, .little);
+    std.mem.writeInt(u32, bytes[at + 8 ..][0..4], signature_offset, .little);
+    std.mem.writeInt(u32, bytes[at + 12 ..][0..4], 16, .little);
+    return bytes;
+}
+
+test "a host whose app data segment dyld's opcodes cannot name is not admitted" {
+    const allocator = std.testing.allocator;
+    // With fifteen segments the app's data segment is 15, the last index a
+    // rebase or bind opcode holds.
+    const fifteen = try testSegmentsExecutable(allocator, 15);
+    defer allocator.free(fifteen);
+    var parsed: Executable.Parsed = undefined;
+    try std.testing.expectEqual(@as(usize, max_opcode_segment), appDataSegment(try parsed.parse(fifteen)));
+    // With sixteen it would be 16, which the opcode's four bits would turn
+    // into a different opcode.
+    const sixteen = try testSegmentsExecutable(allocator, 16);
+    defer allocator.free(sixteen);
+    try std.testing.expectEqual(@as(usize, max_opcode_segment + 1), appDataSegment(try parsed.parse(sixteen)));
+    try std.testing.expectError(error.UnexpectedHostLayout, finish(allocator, sixteen, &.{}, &.{}));
 }

@@ -270,7 +270,7 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
     defer rebases.deinit(gpa);
     var binds: std.ArrayList(Bind) = .empty;
     defer binds.deinit(gpa);
-    const data_segment_index: u8 = @intCast(exe.linkedit + 1);
+    const data_segment_index: u8 = @intCast(HostPrelink.appDataSegment(exe)); // the host record was admitted only with this index in dyld's opcode range
     for (order.items) |index| {
         const view = images.items[index].view;
         const place = places[index];
