@@ -11,32 +11,26 @@
 //!
 //! The link line separates its arguments with spaces but does not quote them,
 //! so a cache path containing a space cannot be told apart by splitting the
-//! line. The files sit in Zig's global cache instead, which `zig env` reports,
-//! so a requested file is the text `<global cache>/o/<hex digest>/<name>`,
-//! starting the line or after a space and ending at a space or the end of
-//! the line. A link line that names a requested file other than exactly once
-//! fails the tool, printing the link line, rather than copying a wrong file.
+//! line. The files sit in Zig's global cache, which `zig env` reports, so the
+//! tool finds each one by its place there: the text
+//! `<global cache>/o/<hex digest>/<name>`, starting the line or after a space
+//! and ending at a space or the end of the line. A link line that names a
+//! requested file other than exactly once fails the tool, printing the link
+//! line, rather than copying a wrong file.
 //!
 //! Usage: zig_libc_runtime <zig executable> <target triple> <output directory> <file name>...
 
 const std = @import("std");
+const zig_env = @import("zig_env.zig");
 
 const hex_digest_len = std.Build.Cache.hex_digest_len;
 
-const MainError = std.process.Args.ToSliceError || std.process.RunError || std.process.CurrentPathAllocError || std.Io.Dir.CreateDirPathError ||
+const MainError = std.process.Args.ToSliceError || zig_env.Error || std.process.CurrentPathAllocError || std.Io.Dir.CreateDirPathError ||
     std.Io.Dir.WriteFileError || std.Io.Dir.CopyFileError || error{
     ExpectedZigTargetOutputAndFiles,
-    ZigEnvFailed,
-    ParseZon,
     ZigLinkFailed,
     LinkLineMissing,
     RuntimeFileNotNamedOnce,
-    OutOfMemory,
-};
-
-/// The part of `zig env`'s output this tool reads.
-const ZigEnv = struct {
-    global_cache_dir: []const u8,
 };
 
 /// Link an empty C program for the target and copy the named runtime files
@@ -75,11 +69,7 @@ pub fn main(init: std.process.Init) MainError!void {
         .stdout_limit = .limited(16 * 1024 * 1024),
         .stderr_limit = .limited(16 * 1024 * 1024),
     });
-    const linked = switch (result.term) {
-        .exited => |code| code == 0,
-        .signal, .stopped, .unknown => false,
-    };
-    if (!linked) {
+    if (!result.term.success()) {
         std.debug.print("{s}\n{s}\n", .{ result.stdout, result.stderr });
         return error.ZigLinkFailed;
     }
@@ -90,7 +80,7 @@ pub fn main(init: std.process.Init) MainError!void {
     };
     // `zig env` prints directories under the cwd relative to it, so it runs
     // where the link did and prints the cache the way the link line does.
-    const env = try zigEnv(init.gpa, arena, io, init.environ_map, zig, work);
+    const env = try zig_env.read(init.gpa, arena, io, zig, .{ .cwd = .{ .path = work }, .environ_map = init.environ_map });
     for (wanted) |name| {
         const path = namedOnce(link_line, env.global_cache_dir, std.fs.path.sep_str, name) orelse {
             std.debug.print("the link line names {s} other than exactly once:\n{s}\n", .{ name, link_line });
@@ -109,41 +99,6 @@ fn finalLinkLine(stderr: []const u8) ?[]const u8 {
         if (std.mem.find(u8, line, "ld.lld") != null) last = line;
     }
     return last;
-}
-
-/// Zig's own report of its directories, read from `zig env` run in `cwd` with
-/// `environ_map`.
-fn zigEnv(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    zig_exe: []const u8,
-    cwd: []const u8,
-) MainError!ZigEnv {
-    const result = try std.process.run(arena, io, .{
-        .argv = &.{ zig_exe, "env" },
-        .cwd = .{ .path = cwd },
-        .environ_map = environ_map,
-    });
-    if (!result.term.success()) {
-        std.debug.print("{s}\n{s}\n", .{ result.stdout, result.stderr });
-        return error.ZigEnvFailed;
-    }
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(ZigEnv, .{
-        .gpa = gpa,
-        .arena = arena,
-        .source = try arena.dupeSentinel(u8, result.stdout, 0),
-        .diagnostics = &diagnostics,
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.ParseZon => {
-            diagnostics.log("zig env");
-            return err;
-        },
-        error.OutOfMemory => return err,
-    };
 }
 
 /// The one file of `line` at `<cache>/o/<hex digest>/<name>`, or null when
@@ -203,14 +158,28 @@ test "the final link line is the last ld.lld command, and namedOnce finds its fi
     try std.testing.expectEqual(@as(?[]const u8, null), finalLinkLine("info: nothing linked\n"));
 }
 
-test "a file the link line does not name is not found" {
-    const line = "ld.lld -o main /c/o/0123456789abcdef0123456789abcdef/crt1.o main.o /c/o/22222222222222222222222222222222/libc.a";
-    try std.testing.expectEqual(@as(?[]const u8, null), namedOnce(line, "/c", "/", "Scrt1.o"));
-}
-
-test "a file the link line names twice is not found" {
-    const line = "ld.lld /c/o/0123456789abcdef0123456789abcdef/libc.a /c/o/22222222222222222222222222222222/libc.a";
-    try std.testing.expectEqual(@as(?[]const u8, null), namedOnce(line, "/c", "/", "libc.a"));
+test "a file the link line does not name once at its place in the cache is not found" {
+    const cases = [_]struct { line: []const u8, name: []const u8 }{
+        // not named
+        .{ .line = "ld.lld -o main /c/o/0123456789abcdef0123456789abcdef/crt1.o main.o /c/o/22222222222222222222222222222222/libc.a", .name = "Scrt1.o" },
+        // named twice
+        .{ .line = "ld.lld /c/o/0123456789abcdef0123456789abcdef/libc.a /c/o/22222222222222222222222222222222/libc.a", .name = "libc.a" },
+        // outside the global cache
+        .{ .line = "ld.lld -o main main.o /usr/lib/libc.a", .name = "libc.a" },
+        // the cache not at the start of an argument
+        .{ .line = "ld.lld -o main main.o -L/c/o/0123456789abcdef0123456789abcdef/libc.a", .name = "libc.a" },
+        // a digest with an uppercase hex digit
+        .{ .line = "ld.lld -o main main.o /c/o/0123456789ABCDEF0123456789abcdef/libc.a", .name = "libc.a" },
+        // a digest shorter than a cache directory name
+        .{ .line = "ld.lld -o main main.o /c/o/0123/libc.a", .name = "libc.a" },
+        // the name only a prefix of the file's
+        .{ .line = "ld.lld -o main main.o /c/o/0123456789abcdef0123456789abcdef/libc.a.o", .name = "libc.a" },
+        // under the cache but not in `o`
+        .{ .line = "ld.lld -o main main.o /c/h/0123456789abcdef0123456789abcdef/libc.a", .name = "libc.a" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(@as(?[]const u8, null), namedOnce(case.line, "/c", "/", case.name));
+    }
 }
 
 test "a global cache path with a space names the whole file" {
