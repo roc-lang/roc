@@ -463,9 +463,9 @@ DECLARATION HAS NO VALUE - fuzz_crash_022.md:5:1:5:20
 			(annotated symbol-unqualified "id")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_id")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_022.md") (start 6 12) (end 6 14) (annotation error) (line-text "getUser = |id| if (id > 1!) \"big\" else \"l\""))))
 	(report

@@ -43,9 +43,9 @@ UNUSED VARIABLE - fmt_var_in_record_field.md:1:10:1:11
 			(annotated symbol-unqualified "c")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_c")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fmt_var_in_record_field.md") (start 1 10) (end 1 11) (annotation error) (line-text "f=||{var c:[]}")))))
 ~~~

@@ -51,9 +51,9 @@ MOD NOT IMPORTED - type_undeclared_usage.md:8:15:8:34
 			(annotated symbol-unqualified "value")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_value")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_undeclared_usage.md") (start 4 17) (end 4 22) (annotation error) (line-text "processValue = |value| {"))))
 	(report
