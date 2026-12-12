@@ -424,8 +424,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             if (span <= old_len) {
                 self.slideTo(low -| ((old_len - span) / 2));
             } else if (chunk_index < self.chunk_base) {
-                // Grow toward low IDs by at least the current span so
-                // alternating low/high inserts stay amortized O(1) per slot.
+                // Grow by at least the current span in either direction, so
+                // the scan above and the moves stay amortized O(1) per slot.
                 const needed = self.chunk_base - chunk_index;
                 const grow = @min(self.chunk_base, @max(needed, old_len));
                 try self.sparse_chunks.resize(self.allocator, old_len + grow);
@@ -437,7 +437,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
                 @memset(self.sparse_chunks.items[0..grow], null);
                 self.chunk_base -= grow;
             } else {
-                try self.sparse_chunks.resize(self.allocator, chunk_index - self.chunk_base + 1);
+                const needed = chunk_index - self.chunk_base + 1 - old_len;
+                try self.sparse_chunks.resize(self.allocator, old_len + @max(needed, old_len));
                 @memset(self.sparse_chunks.items[old_len..], null);
             }
         }
