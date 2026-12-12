@@ -16562,6 +16562,47 @@ test "RC borrow: returned sublist transfers a dying caller buffer" {
     try f.expectRc(list, 0, 0, 0);
 }
 
+test "RC borrow: a sublist one branch writes into the returned local transfers the caller's buffer" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_i64);
+    const condition = try f.local(.i64);
+    const range = try f.local(.i64);
+    const slice = try f.local(f.list_i64);
+    const result = try f.local(f.list_i64);
+    // Each branch writes `result` and returns it, as lowering does for an
+    // `if` or `match` whose value the procedure returns, so `result` is bound
+    // once per branch and the returned sublist reaches it through one write.
+    const alias = try f.assignRefLocal(result, slice, try f.ret(result));
+    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ param, range }),
+        .next = alias,
+    } }, .test_fixture);
+    const sliced = try f.assignI64(range, 0, sublist);
+    const empty = try f.assignList(result, &.{}, try f.ret(result));
+    const callee = try f.addProc(&.{ param, condition }, try f.switchStmt(condition, sliced, empty, null), f.list_i64);
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.i64);
+    const returned = try f.local(f.list_i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = returned,
+        .proc = callee,
+        .args = try f.span(&.{ list, flag }),
+        .next = try f.ret(returned),
+    } }, .test_fixture);
+    const caller = try f.addProc(&.{}, try f.assignList(list, &.{}, try f.assignI64(flag, 1, call)), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(callee).rc_borrowed_params & 1);
+    // The sublist takes the parameter's unit, so only the branch that drops
+    // the parameter releases it, and nothing retains the slice or the list.
+    try f.expectRc(param, 0, 1, 0);
+    try f.expectRc(slice, 0, 0, 0);
+    try f.expectRc(list, 0, 0, 0);
+}
+
 test "RC borrow: owned sublist consumes its parameter without retaining" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

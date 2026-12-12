@@ -120,9 +120,11 @@ test "issue 12030: Str passed where a number is needed has no conversion hint" {
         \\```
         \\                 ^^^^^
         \\
-        \\The type was determined to be:
+        \\Other code expects this to have the type:
         \\
         \\    U64
+        \\
+        \\String literals can only have the type `Str`, or another type with a `from_quote` method.
         \\
         \\
     );

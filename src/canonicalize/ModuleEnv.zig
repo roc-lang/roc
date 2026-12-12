@@ -2317,7 +2317,13 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.headline.addReflowingText("Nothing is named ");
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" in this scope.");
-            try report.document.addReflowingText("Is it misspelled, or is there an import missing?");
+            if (data.suggestion.isNone()) {
+                try report.document.addReflowingText("Is it misspelled, or is there an import missing?");
+            } else {
+                try report.document.addReflowingText("Did you mean ");
+                try report.document.addUnqualifiedSymbol(try report.addOwnedString(self.getIdent(data.suggestion)));
+                try report.document.addReflowingText("?");
+            }
             try report.document.addLineBreaks(2);
             try self.addOwnedSourceRegionTo(&report, region_info, .error_highlight, filename);
 

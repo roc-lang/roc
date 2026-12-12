@@ -36,6 +36,7 @@ UNUSED VARIABLE - list_patterns.md:3:15:3:19
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[first, .. as rest]")
