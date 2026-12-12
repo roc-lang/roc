@@ -20410,3 +20410,85 @@ test "issue 13499: localizing single-use tail-recursive workers does linear work
         return error.TestUnexpectedResult;
     }
 }
+
+/// Whether a moved body that keeps (or drops) its reference into a mutually
+/// recursive pair leaves the pair reached, checked against a fresh count. A
+/// root calls `caller`, whose one call is to `callee`, whose body calls
+/// `first`; `first` and `second` call each other.
+fn movedBodyReachForTest(moved_keeps_reference: bool) !void {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const unit_ty = try program.types.add(.zst);
+    var fns: [5]Ast.FnId = undefined;
+    for (&fns, 0..) |*fn_id, index| {
+        fn_id.* = try program.addFn(.{
+            .shapes = program.finishFnShapes(.{}),
+            .symbol = @fromBackingInt(@intCast(1 + index)),
+            .args = Ast.Span(Ast.TypedLocal).empty(),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) },
+            .ret = unit_ty,
+        });
+    }
+    const root, const caller, const callee, const first, const second = fns;
+    const calls = [_][2]Ast.FnId{ .{ root, caller }, .{ caller, callee }, .{ callee, first }, .{ first, second }, .{ second, first } };
+    var bodies: [calls.len]Ast.ExprId = undefined;
+    for (calls, &bodies) |edge, *body| {
+        body.* = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = edge[1] },
+            .args = Ast.Span(Ast.ExprId).empty(),
+        } } });
+        var owner = program.getFn(edge[0]);
+        owner.body = .{ .roc = body.* };
+        program.setFn(edge[0], owner);
+    }
+    try program.addRoot(.{
+        .fn_id = root,
+        .request = .{
+            .order = 0,
+            .module_idx = 0,
+            .kind = .dev_expr,
+            .source = undefined, // Use counting never reads a root's checked source.
+            .checked_type = undefined, // Use counting never reads a root's checked type.
+            .abi = .roc,
+            .exposure = .private,
+        },
+        .owner = .first,
+    });
+
+    var usage = try ProgramProcedureUsage.collect(allocator, &program);
+    defer usage.deinit();
+    try std.testing.expect(usage.reached.isSet(@backingInt(second)));
+
+    // The callee's body moves to its call site; it calls `first` again only
+    // when the move keeps that reference.
+    const call_expr = bodies[1];
+    program.setExprData(call_expr, if (moved_keeps_reference) .{ .call_proc = .{
+        .callee = .{ .lifted = first },
+        .args = Ast.Span(Ast.ExprId).empty(),
+    } } else .unit);
+    try usage.moveCalledBody(&program, callee, caller, call_expr, bodies[2], call_expr);
+    try usage.verifyFresh(&program);
+
+    try std.testing.expect(!usage.reached.isSet(@backingInt(callee)));
+    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(first)));
+    try std.testing.expectEqual(moved_keeps_reference, usage.reached.isSet(@backingInt(second)));
+    const first_use = usage.use(&program, first);
+    if (moved_keeps_reference) {
+        try std.testing.expectEqual(@as(usize, 2), first_use.external_calls);
+        try std.testing.expectEqual(@as(?Ast.FnId, first), usage.use(&program, second).external_call_owner);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), first_use.external_calls);
+        try std.testing.expectEqual(@as(usize, 0), usage.use(&program, second).external_calls);
+    }
+}
+
+test "moving a body that drops its only reference to a recursive pair unreaches the pair" {
+    try movedBodyReachForTest(false);
+}
+
+test "moving a body that keeps its reference to a recursive pair keeps the pair reached" {
+    try movedBodyReachForTest(true);
+}
