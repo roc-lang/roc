@@ -258,6 +258,16 @@ pub const BuildEnv = struct {
     cwd: []const u8,
     /// Whether to retain exact source byte states for watch-mode refreshes.
     track_watch_inputs: bool = false,
+    /// Local package-header inputs recorded in consumption order across
+    /// discovery, resolution, and materialization when `track_watch_inputs` is
+    /// set. Entries survive failed discovery so repair inputs stay watched.
+    /// Immutable URL roots never appear here.
+    resolution_inputs: std.ArrayList(watch_inputs.Input) = .empty,
+    /// Deterministic boundary after resolver consumption, before materialization.
+    after_resolution: ?struct {
+        ctx: *anyopaque,
+        call: *const fn (*anyopaque) Allocator.Error!void,
+    } = null,
     /// Set by an embedder that abandons builds whose result it no longer
     /// needs (the LSP, when a newer edit arrives). Compilation reads it
     /// between units of work and fails with `error.Canceled` once it is set;
@@ -441,6 +451,8 @@ pub const BuildEnv = struct {
     }
 
     pub fn deinit(self: *BuildEnv) void {
+        for (self.resolution_inputs.items) |input| self.gpa.free(input.path);
+        self.resolution_inputs.deinit(self.gpa);
         if (comptime trace_build) {
             std.debug.print("[DEINIT] BuildEnv.deinit starting\n", .{});
         }
@@ -1057,10 +1069,14 @@ pub const BuildEnv = struct {
 
         try self.addWorkspaceRoot(root_dir);
 
-        var header_info = if (takeDiscoveredParse(&unused_root_parse)) |parsed|
-            try self.headerInfo(parsed)
-        else
-            try self.parseHeaderDeps(root_abs);
+        const root_provenance = self.discoveryRootProvenance();
+        var header_info = if (takeDiscoveredParse(&unused_root_parse)) |parsed| blk: {
+            self.observeHeaderInput(root_provenance, parsed.path, parsed.source_file_state) catch |err| {
+                parsed.deinit();
+                return err;
+            };
+            break :blk try self.headerInfo(parsed);
+        } else try self.parseHeaderDeps(root_abs, root_provenance);
         defer header_info.deinit(self.gpa);
         replaceDiscoveredParse(&self.discovered_root_parse, takeDiscoveredParse(&header_info.parsed));
 
@@ -1147,7 +1163,7 @@ pub const BuildEnv = struct {
         const root_dir = if (std.fs.path.dirname(root_abs)) |d| try std.fs.path.resolve(self.gpa, &.{d}) else try self.gpa.dupe(u8, ".");
         self.discovered_root_dir = root_dir;
 
-        var header_info = try self.parseHeaderDeps(root_abs);
+        var header_info = try self.parseHeaderDeps(root_abs, self.discoveryRootProvenance());
         defer header_info.deinit(self.gpa);
 
         try self.ensurePackageCacheDir();
@@ -1579,12 +1595,41 @@ pub const BuildEnv = struct {
         info.public_surface = surface;
     }
 
+    /// Distinguishes mutable local headers, which watch mode records, from
+    /// immutable URL package roots.
+    const HeaderProvenance = enum { local, url };
+
+    /// Classifies the discovery root as `.url` when `root_url` names an
+    /// immutable URL bundle, and `.local` otherwise.
+    fn discoveryRootProvenance(self: *const BuildEnv) HeaderProvenance {
+        return if (self.root_url == null) .local else .url;
+    }
+
+    /// Record a local header read's consumed state before header validation can
+    /// fail, keeping the repair input on discovery failure.
+    fn observeHeaderInput(self: *BuildEnv, provenance: HeaderProvenance, path: []const u8, state: ?watch_inputs.State) Allocator.Error!void {
+        if (!self.track_watch_inputs) return;
+        switch (provenance) {
+            .url => return,
+            .local => {},
+        }
+        const consumed = state orelse
+            base.invariant("build env invariant violated: tracked local header read has no file state: {s}", .{path});
+        try observeResolutionInput(self, path, consumed);
+    }
+
     /// Read and parse `file_path` in full, then read its header. A file that
-    /// cannot be read is reported here.
-    fn parseHeaderDeps(self: *BuildEnv, file_path: []const u8) BuildError!HeaderInfo {
+    /// cannot be read is reported here. Records a local file's consumed state
+    /// before reporting read errors or validating the header.
+    fn parseHeaderDeps(self: *BuildEnv, file_path: []const u8, provenance: HeaderProvenance) BuildError!HeaderInfo {
         const file_abs = try std.fs.path.resolve(self.gpa, &.{file_path});
         defer self.gpa.free(file_abs);
         const source_read = self.readSourceFile(file_abs) catch |err| {
+            switch (err) {
+                error.OutOfMemory => {},
+                error.FileNotFound => try self.observeHeaderInput(provenance, file_abs, .missing),
+                error.AccessDenied, error.IoError, error.StreamTooLong => try self.observeHeaderInput(provenance, file_abs, .unreadable),
+            }
             const report = blk: switch (err) {
                 error.FileNotFound => {
                     var report = try Report.initWithPath(self.gpa, "File Not Found", "I could not find the file ", file_abs, ".", .fatal);
@@ -1609,7 +1654,12 @@ pub const BuildEnv = struct {
             self.sink.tryEmit();
             return err;
         };
-        return try self.headerInfo(try self.parseSource(file_abs, source_read));
+        const parsed = try self.parseSource(file_abs, source_read);
+        self.observeHeaderInput(provenance, file_abs, parsed.source_file_state) catch |err| {
+            parsed.deinit();
+            return err;
+        };
+        return try self.headerInfo(parsed);
     }
 
     /// Read the kind and dependencies from the header of `parsed`, which the
@@ -1926,12 +1976,20 @@ pub const BuildEnv = struct {
         }
     }
 
+    fn observeResolutionInput(ctx: *anyopaque, path: []const u8, state: watch_inputs.State) Allocator.Error!void {
+        const self: *BuildEnv = @ptrCast(@alignCast(ctx));
+        const owned = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned);
+        try self.resolution_inputs.append(self.gpa, .{ .path = owned, .state = state });
+    }
+
     fn resolutionFetcher(self: *BuildEnv) package_resolution.CtxFetcher {
         return .{
             .fs = self.filesystem,
             .gpa = self.gpa,
             .cache_packages_dir = self.package_cache_dir,
             .compiler_owned_source_dir = self.compiler_owned_source_dir,
+            .input_observer = if (self.track_watch_inputs) .{ .ctx = self, .observe = observeResolutionInput } else null,
         };
     }
 
@@ -1969,7 +2027,15 @@ pub const BuildEnv = struct {
         };
         defer resolved.deinit();
 
+        if (self.after_resolution) |hook| try hook.call(hook.ctx);
         try self.materializeResolved(root_pkg_name, &resolved);
+    }
+
+    fn resolvedInputState(self: *BuildEnv, path: []const u8) watch_inputs.State {
+        for (self.resolution_inputs.items) |input| {
+            if (std.mem.eql(u8, input.path, path)) return input.state;
+        }
+        base.invariant("build env invariant violated: resolved local header has no consumed input state: {s}", .{path});
     }
 
     fn materializeResolved(self: *BuildEnv, root_pkg_name: []const u8, resolved: *const package_resolution.Resolved) BuildError!void {
@@ -2004,7 +2070,7 @@ pub const BuildEnv = struct {
             } else null;
             const root_file_state: ?watch_inputs.State = if (self.track_watch_inputs)
                 if (url_view == null)
-                    try self.currentFileWatchState(package.root_file)
+                    self.resolvedInputState(package.root_file)
                 else
                     // Resolution records the root digest of every URL package.
                     .{ .hash = package.root_source_hash.? }
@@ -2033,7 +2099,7 @@ pub const BuildEnv = struct {
             if (i == package_resolution.Resolved.root_index) continue;
             if (package.kind != .package and package.kind != .platform) continue;
 
-            var child_info = try self.parseHeaderDeps(package.root_file);
+            var child_info = try self.parseHeaderDeps(package.root_file, if (package.url == null) .local else .url);
             defer child_info.deinit(self.gpa);
             if (resolved.selected_platform_index == @as(u32, @intCast(i))) {
                 replaceDiscoveredParse(&self.discovered_platform_parse, takeDiscoveredParse(&child_info.parsed));
@@ -2684,7 +2750,11 @@ pub const BuildEnv = struct {
         path: []const u8,
         state: watch_inputs.State,
     ) Allocator.Error!void {
-        if (seen.contains(path)) return;
+        if (seen.contains(path)) {
+            for (inputs.items) |input| {
+                if (std.mem.eql(u8, input.path, path) and std.meta.eql(input.state, state)) return;
+            }
+        }
         const owned = try self.gpa.dupe(u8, path);
         errdefer self.gpa.free(owned);
         try inputs.append(self.gpa, .{ .path = owned, .state = state });
@@ -2729,6 +2799,10 @@ pub const BuildEnv = struct {
         var seen = std.StringHashMapUnmanaged(void){};
         defer seen.deinit(self.gpa);
 
+        for (self.resolution_inputs.items) |input| {
+            try self.appendWatchInputState(&inputs, &seen, input.path, input.state);
+        }
+
         var build_pkg_it = self.packages.iterator();
         while (build_pkg_it.next()) |entry| {
             const pkg = entry.value_ptr.*;
@@ -2744,6 +2818,10 @@ pub const BuildEnv = struct {
                 const pkg = entry.value_ptr.*;
                 if (pkg.url != null) continue;
                 for (pkg.modules.items) |*mod| {
+                    switch (mod.source_input_consumption) {
+                        .pending => continue,
+                        .consumed => {},
+                    }
                     const state = mod.source_file_state orelse
                         base.invariant("build env invariant violated: coordinator module {s} has no source_file_state", .{mod.name});
                     try self.appendWatchInputState(&inputs, &seen, mod.path, state);
@@ -3976,6 +4054,326 @@ pub const BuildEnv = struct {
     };
 };
 
+test "ROC-12252 early source failure exports consumed inputs without pending modules" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const missing_path = try std.fs.path.join(allocator, &.{ cwd, "Missing.roc" });
+    defer allocator.free(missing_path);
+    const pending_path = try std.fs.path.join(allocator, &.{ cwd, "Pending.roc" });
+    defer allocator.free(pending_path);
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    const coord = try allocator.create(Coordinator);
+    coord.* = try Coordinator.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), env.builtin_modules, build_options.compiler_compatibility_id, null, env.filesystem, .lss);
+    env.coordinator = coord;
+    coord.setWatchInputTracking(true);
+    const pkg = try coord.ensurePackage("pkg", cwd);
+    const missing = try pkg.ensureModule(allocator, "Missing", missing_path);
+    const pending = try pkg.ensureModule(allocator, "Pending", pending_path);
+    pkg.remaining_modules = 2;
+    coord.total_remaining = 2;
+    try coord.enqueueParseTask(pkg.name, missing);
+    try coord.enqueueParseTask(pkg.name, pending);
+    try coord.start();
+    try testing.expectError(error.FileNotFound, coord.coordinatorLoop());
+    try testing.expectEqual(.consumed, pkg.getModule(missing).?.source_input_consumption);
+    try testing.expectEqual(.pending, pkg.getModule(pending).?.source_input_consumption);
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    try testing.expectEqual(@as(usize, 1), inputs.len);
+    try testing.expectEqualStrings(missing_path, inputs[0].path);
+    try testing.expect(inputs[0].state == .missing);
+}
+
+test "ROC-12252 local resolution failure exports repair inputs" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const dep = try std.fs.path.join(allocator, &.{ cwd, "missing", "main.roc" });
+    defer allocator.free(dep);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./missing/main.roc\" }\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    for (inputs) |input| {
+        if (std.mem.eql(u8, input.path, dep)) {
+            try testing.expect(input.state == .missing);
+            return;
+        }
+    }
+    return error.MissingRepairInput;
+}
+
+test "ROC-12252 invalid local package and platform export raw repair states" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    inline for (.{ "", "platform " }) |modifier| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+        defer allocator.free(cwd);
+        const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+        defer allocator.free(main);
+        const dep = try std.fs.path.join(allocator, &.{ cwd, "dep.roc" });
+        defer allocator.free(dep);
+        const source = "package [] { dep: " ++ modifier ++ "\"./dep.roc\" }\n";
+        const invalid = "package [\r\n";
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = source });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = invalid });
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+        defer env.deinit();
+        env.setWatchInputTracking(true);
+        try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
+        const inputs = try env.collectWatchInputStates();
+        defer env.freeWatchInputStates(inputs);
+        var found = false;
+        for (inputs) |input| {
+            if (std.mem.eql(u8, input.path, dep)) {
+                try testing.expect(std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(invalid))));
+                found = true;
+            }
+        }
+        try testing.expect(found);
+    }
+}
+
+test "ROC-12252 resolved header mutation preserves consumed provenance" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const dep = try std.fs.path.join(allocator, &.{ cwd, "dep.roc" });
+    defer allocator.free(dep);
+    const before = "package [] {}\r\n";
+    const after = "package [] {}\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./dep.roc\" }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = before });
+    const Mutation = struct {
+        dir: std.Io.Dir,
+        called: bool = false,
+        fn call(ctx: *anyopaque) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = after }) catch return;
+            self.called = true;
+        }
+    };
+    var mutation = Mutation{ .dir = tmp.dir };
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    env.after_resolution = .{ .ctx = &mutation, .call = Mutation.call };
+    try env.discoverDependencies(main);
+    try testing.expect(mutation.called);
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    var saw_before = false;
+    var saw_after = false;
+    for (inputs) |input| {
+        if (!std.mem.eql(u8, input.path, dep)) continue;
+        saw_before = saw_before or std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(before)));
+        saw_after = saw_after or std.meta.eql(input.state, watch_inputs.fileState(base.SourceDigest.of(after)));
+    }
+    try testing.expect(saw_before);
+    try testing.expect(saw_after);
+}
+
+fn expectRecordedWatchInput(env: *BuildEnv, path: []const u8, expected: watch_inputs.State) !void {
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    for (inputs) |input| {
+        if (std.mem.eql(u8, input.path, path) and std.meta.eql(input.state, expected)) return;
+    }
+    return error.MissingRepairInput;
+}
+
+test "ROC-12252 selected owner with invalid header retains consumed state" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const helper = try std.fs.path.join(allocator, &.{ cwd, "Helper.roc" });
+    defer allocator.free(helper);
+    const broken = "package [\r\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = broken });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Helper.roc", .data = "module [x]\nx = 1\n" });
+    // Cover both ancestor-walk discovery and an explicit preferred main.
+    for ([_]?[]const u8{ null, main }) |preferred| {
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+        defer env.deinit();
+        env.setWatchInputTracking(true);
+        try testing.expectError(error.UnsupportedHeader, env.discoverResolvingMain(helper, preferred));
+        try expectRecordedWatchInput(&env, main, watch_inputs.fileState(base.SourceDigest.of(broken)));
+    }
+}
+
+test "ROC-12252 missing preferred owner records missing state" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const helper = try std.fs.path.join(allocator, &.{ cwd, "Helper.roc" });
+    defer allocator.free(helper);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Helper.roc", .data = "module [x]\nx = 1\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try testing.expectError(error.FileNotFound, env.discoverResolvingMain(helper, main));
+    try expectRecordedWatchInput(&env, main, .missing);
+}
+
+test "ROC-12252 rejected absolute platform path retains root consumed state" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const source = "app [main] { pf: platform \"/abs/platform.roc\" }\nmain = 1\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = source });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try testing.expectError(error.InvalidDependency, env.discoverDependencies(main));
+    try expectRecordedWatchInput(&env, main, watch_inputs.fileState(base.SourceDigest.of(source)));
+}
+
+test "ROC-12252 materialization header failure retains both consumed states" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    const dep = try std.fs.path.join(allocator, &.{ cwd, "dep.roc" });
+    defer allocator.free(dep);
+    const valid = "package [] {}\n";
+    const invalid = "package [\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./dep.roc\" }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = valid });
+    const Mutation = struct {
+        dir: std.Io.Dir,
+        data: ?[]const u8,
+        failed: bool = false,
+        fn call(ctx: *anyopaque) Allocator.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.data) |data| {
+                self.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = data }) catch {
+                    self.failed = true;
+                };
+            } else {
+                self.dir.deleteFile(testing.io, "dep.roc") catch {
+                    self.failed = true;
+                };
+            }
+        }
+    };
+    // Mutate or delete `dep.roc` after resolution so materialization rereads a
+    // broken or missing header.
+    for ([_]?[]const u8{ invalid, null }) |replacement| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = valid });
+        var mutation = Mutation{ .dir = tmp.dir, .data = replacement };
+        var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+        defer env.deinit();
+        env.setWatchInputTracking(true);
+        env.after_resolution = .{ .ctx = &mutation, .call = Mutation.call };
+        const result = env.discoverDependencies(main);
+        try testing.expect(!mutation.failed);
+        if (replacement) |_| {
+            try testing.expectError(error.UnsupportedHeader, result);
+            try expectRecordedWatchInput(&env, dep, watch_inputs.fileState(base.SourceDigest.of(invalid)));
+        } else {
+            try testing.expectError(error.FileNotFound, result);
+            try expectRecordedWatchInput(&env, dep, .missing);
+        }
+        try expectRecordedWatchInput(&env, dep, watch_inputs.fileState(base.SourceDigest.of(valid)));
+    }
+}
+
+test "ROC-12252 negative workspace-owner probe records no watch input" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    const sub = try tmp.dir.realPathFileAlloc(testing.io, "sub", allocator);
+    defer allocator.free(sub);
+    const helper = try std.fs.path.join(allocator, &.{ sub, "Helper.roc" });
+    defer allocator.free(helper);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/Helper.roc", .data = "module [x]\nx = 1\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), sub, testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    try env.discoverResolvingMain(helper, null);
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    for (inputs) |input| {
+        try testing.expect(std.mem.eql(u8, std.fs.path.basename(input.path), "Helper.roc"));
+    }
+}
+
+test "ROC-12252 untracked dependency resolution records no local root inputs" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", allocator);
+    defer allocator.free(cwd);
+    const main = try std.fs.path.join(allocator, &.{ cwd, "main.roc" });
+    defer allocator.free(main);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.roc", .data = "package [] { dep: \"./dep.roc\" }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.roc", .data = "package [] {}\r\n" });
+    var env = try BuildEnv.init(allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), cwd, testing.io, .lss);
+    defer env.deinit();
+    try env.discoverDependencies(main);
+    try testing.expectEqual(@as(usize, 0), env.resolution_inputs.items.len);
+}
+
+test "ROC-12252 conflicting consumed states are retained" {
+    const testing = std.testing;
+    var env = try BuildEnv.init(testing.allocator, .single_threaded, 1, roc_target.RocTarget.detectNative(), "/", testing.io, .lss);
+    defer env.deinit();
+    env.setWatchInputTracking(true);
+    const before = watch_inputs.fileState(base.SourceDigest.of("before\r\n"));
+    const after = watch_inputs.fileState(base.SourceDigest.of("after\n"));
+    try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", before);
+    try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", after);
+    try BuildEnv.observeResolutionInput(&env, "/pkg/main.roc", before);
+    const inputs = try env.collectWatchInputStates();
+    defer env.freeWatchInputStates(inputs);
+    try testing.expectEqual(@as(usize, 2), inputs.len);
+    try testing.expect(std.meta.eql(before, inputs[0].state));
+    try testing.expect(std.meta.eql(after, inputs[1].state));
+}
+
 test "BuildEnv coordinator initialization releases every failed allocation" {
     var builtins = try BuiltinModules.init(std.testing.allocator, std.testing.io);
     defer builtins.deinit();
@@ -4171,6 +4569,7 @@ test "BuildEnv collectWatchInputStates resolves file dependencies from module so
     const coord_module_id = try coord_pkg.ensureModule(allocator, "App", generated_app_path);
     const coord_mod = &coord_pkg.modules.items[coord_module_id];
     coord_mod.source_dir_override = try allocator.dupe(u8, real_src_dir);
+    coord_mod.source_input_consumption = .consumed;
     coord_mod.source_file_state = .{ .hash = @as([32]u8, @splat(2)) };
     try testing.expectEqualStrings(real_src_dir, coord_mod.canonicalSourceDir());
 
@@ -4226,7 +4625,7 @@ test "BuildEnv header watch state hashes raw CRLF source bytes" {
     defer env.deinit();
     env.setWatchInputTracking(true);
 
-    var header_info = try env.parseHeaderDeps(main_path);
+    var header_info = try env.parseHeaderDeps(main_path, .local);
     defer header_info.deinit(allocator);
 
     const expected_hash = base.SourceDigest.of(source).bytes;
