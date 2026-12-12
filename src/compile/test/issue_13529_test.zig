@@ -49,7 +49,7 @@ const InstructionCounter = struct {
     fn open() error{InstructionCounterUnavailable}!InstructionCounter {
         var attr: linux.perf_event_attr = .{
             .type = .HARDWARE,
-            .config = @intFromEnum(linux.PERF.COUNT.HW.INSTRUCTIONS),
+            .config = @backingInt(linux.PERF.COUNT.HW.INSTRUCTIONS),
             .flags = .{ .disabled = true, .exclude_kernel = true, .exclude_hv = true },
         };
         const rc = linux.perf_event_open(&attr, 0, -1, -1, linux.PERF.FLAG.FD_CLOEXEC);
