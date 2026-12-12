@@ -62,5 +62,5 @@ test "arm32 module imports" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(LinuxEmit);
     std.testing.refAllDecls(LinuxCodeGen);
-    _ = encoding_oracle_tests;
+    std.testing.refAllDecls(encoding_oracle_tests);
 }

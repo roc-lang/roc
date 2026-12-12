@@ -3264,6 +3264,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("ci/arm32_linked_tests.zig"),
         .target = hostToolTarget(b, .debug),
         .optimize = .debug,
+        .imports = &.{.{ .name = "arm32_link_smoke", .module = arm32_link_smoke_root }},
     });
     const arm32_linked_exe = b.addExecutable(.{ .name = "arm32-linked-tests", .root_module = arm32_linked_root });
     roc_modules.addAll(arm32_linked_exe);
