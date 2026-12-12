@@ -657,7 +657,13 @@ pub const PublicApiDependencies = struct {
 /// Checked artifacts that must be materialized for post-check lowering of this
 /// artifact's roots. The producer owns this semantic visibility set.
 pub const LoweringVisibility = struct {
+    /// Strictly ascending by key bytes, so each key appears once. Never holds
+    /// the artifact's own key or the builtin module's.
     module_ids: collections.SafeList(ModuleId) = .{},
+
+    pub fn contains(self: *const LoweringVisibility, key: ModuleId) bool {
+        return std.sort.binarySearch(ModuleId, self.module_ids.items(), key, orderCheckedArtifactKeys) != null;
+    }
 
     pub const Serialized = extern struct {
         module_ids: SerializedSlice(ModuleId) = .{},
@@ -34149,6 +34155,10 @@ pub const ExportedConstTemplateTable = struct {
 /// assertion, unreachable in release builds.
 pub fn checkedArtifactInvariant(comptime message: []const u8, args: anytype) noreturn {
     base.invariant("checked artifact invariant violated: " ++ message, args);
+}
+
+fn orderCheckedArtifactKeys(key: ModuleId, item: ModuleId) std.math.Order {
+    return std.mem.order(u8, &key.bytes, &item.bytes);
 }
 
 fn checkedArtifactKeyLessThan(_: void, a: ModuleId, b: ModuleId) bool {
