@@ -1378,8 +1378,8 @@ pub fn main(init: std.process.Init) anyerror!void {
         \\    }
         \\}
     ;
-    const cursor = std.mem.indexOf(u8, completion_source, "        val").? + "        val".len;
-    const unicode_start = std.mem.indexOf(u8, completion_source, "é").?;
+    const cursor = std.mem.find(u8, completion_source, "        val").? + "        val".len;
+    const unicode_start = std.mem.find(u8, completion_source, "é").?;
     const completion_steps = try allocator.alloc(MessageStep, 11);
     completion_steps[0] = .{ .message = .{ .type = "INIT" }, .expected_status = "SUCCESS" };
     completion_steps[1] = .{ .message = .{ .type = "GET_COMPLETIONS", .offset = 0 }, .expected_status = "INVALID_STATE" };
