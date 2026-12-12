@@ -1168,6 +1168,8 @@ pub fn devEvalTopLevelExpects(
     });
     defer cleanupParseAndCanonical(allocator, resources);
 
+    if (try parsedResourcesHaveErrorDiagnostics(allocator, &resources)) return error.TypeCheckError;
+
     var requests = std.ArrayList(check.CheckedArtifact.RootRequest).empty;
     defer requests.deinit(allocator);
     var test_plan = std.ArrayList(lir.CheckedPipeline.RootTestPlanMetadata).empty;
@@ -1184,6 +1186,11 @@ pub fn devEvalTopLevelExpects(
             .root_index = index,
         });
     }
+
+    if (requests.items.len == 0) return .{
+        .regions = &.{},
+        .batch = .{ .results = &.{}, .expect_counts = &.{} },
+    };
 
     const import_views = try parsedImportViews(allocator, &resources);
     defer allocator.free(import_views);
