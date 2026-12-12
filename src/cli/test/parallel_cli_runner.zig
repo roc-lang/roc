@@ -22907,12 +22907,15 @@ fn customDevUnitImageCache(io: std.Io, allocator: Allocator, env: *const CaseEnv
             else => &.{ "--opt=dev", "--specialize=no", "--no-color" },
         };
         const remaining = childCommandTimeoutMs(timer, timeout_ms) orelse return timeoutFailure(allocator, timer, .run, "dev unit image cache test timed out");
-        const result = runRocInEnv(io, allocator, &isolated, args, "test/echo/issue_12569_specialized_callables.roc", .relative, &.{}, null, remaining) catch |err|
+        const result = runRocInEnv(io, allocator, &isolated, args, "test/fx/hello_world.roc", .relative, &.{}, null, remaining) catch |err|
             return customInfraFailure(allocator, timer, "roc run ({s}): {}", .{ @tagName(mode), err });
         if (!processSucceeded(result.term)) return failureFromRun(allocator, timer, result, "the dev run failed");
-        if (!std.mem.eql(u8, result.stdout, "a captured string longer than inline storage: 8\n42\n")) return failureFromRun(allocator, timer, result, "the dev run printed the wrong output");
+        if (!std.mem.eql(u8, result.stdout, "Hello, world!\n")) return failureFromRun(allocator, timer, result, "the dev run printed the wrong output");
         const results = reportedTestResults(allocator, result.stderr) catch |err| return customInfraFailure(allocator, timer, "filter output: {}", .{err});
         if (std.mem.trim(u8, results, "\n").len != 0) return failureFromRun(allocator, timer, result, "the dev run wrote to stderr");
+        // Only a run built from unit images keys a unit for a platform module.
+        if (mode != .uncached and std.mem.find(u8, result.stderr, " keyed Stdout\n") == null)
+            return failureFromRun(allocator, timer, result, "the dev run did not build from unit images");
         switch (mode) {
             .uncached, .edited => {},
             .cold => if (std.mem.find(u8, result.stderr, built) == null) return failureFromRun(allocator, timer, result, "the cold dev run built no unit"),
