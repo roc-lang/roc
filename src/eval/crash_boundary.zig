@@ -1,9 +1,10 @@
 //! setjmp/longjmp boundary around Roc code that may crash.
 //!
-//! A host env owns a `jmp_buf` and an `active_jmp_buf` pointer; its
-//! `roc_crashed` callback longjmps to the active buffer. A boundary installs
-//! the env's buffer for the duration of one guarded run and restores the
-//! previous one afterwards, so boundaries nest.
+//! A host env owns an `active_jmp_buf` pointer; its `roc_crashed` callback
+//! longjmps to the active buffer. Each boundary owns its own buffer, installs
+//! it for the duration of one guarded run and restores the previous one
+//! afterwards, so boundaries nest: an inner boundary never overwrites the
+//! context an outer one returns to.
 
 const std = @import("std");
 const base = @import("base");
@@ -18,8 +19,7 @@ pub const longjmp = sljmp.longjmp;
 /// The message recorded when Roc code overflows its stack.
 pub const STACK_OVERFLOW_MESSAGE = base.stack_overflow.program_message;
 
-/// A boundary over `Env`, which must hold `jmp_buf: JmpBuf` and
-/// `active_jmp_buf: ?*JmpBuf`. With `catches_stack_overflow`, the boundary
+/// A boundary over `Env`, which must hold `active_jmp_buf: ?*JmpBuf`. With `catches_stack_overflow`, the boundary
 /// also registers itself as the thread's escape route for a native stack
 /// overflow inside the guarded code: the fault handler longjmps back here and
 /// `Env.noteStackOverflow` records the overflow as this run's crash instead of
@@ -30,14 +30,16 @@ pub fn CrashBoundary(comptime Env: type, comptime catches_stack_overflow: bool) 
 
         env: *Env,
         prev_jmp_buf: ?*JmpBuf,
+        /// The context a crash inside this boundary returns to. `set` makes
+        /// it the env's active buffer, so the boundary must not move after
+        /// `set`.
+        jmp_buf: JmpBuf = undefined,
         recovery: signal_handler.StackOverflowRecovery = undefined,
         prev_recovery: ?*const signal_handler.StackOverflowRecovery = null,
         recovery_registered: bool = false,
 
         pub fn init(env: *Env) Self {
-            const prev_jmp_buf = env.active_jmp_buf;
-            if (sljmp.supported) env.active_jmp_buf = &env.jmp_buf;
-            return .{ .env = env, .prev_jmp_buf = prev_jmp_buf };
+            return .{ .env = env, .prev_jmp_buf = env.active_jmp_buf };
         }
 
         pub fn deinit(self: *Self) void {
@@ -50,7 +52,8 @@ pub fn CrashBoundary(comptime Env: type, comptime catches_stack_overflow: bool) 
 
         pub inline fn set(self: *Self) c_int {
             if (!sljmp.supported) return 0;
-            const sj = setjmp(&self.env.jmp_buf);
+            self.env.active_jmp_buf = &self.jmp_buf;
+            const sj = setjmp(&self.jmp_buf);
             if (catches_stack_overflow) {
                 if (sj == 0) {
                     self.recovery = .{
@@ -114,7 +117,6 @@ pub fn CrashBoundary(comptime Env: type, comptime catches_stack_overflow: bool) 
 test "crash boundary retains its recovery frame across a tail-position callback" {
     if (!sljmp.supported or !base.eval_stack.supported) return error.SkipZigTest;
     const Env = struct {
-        jmp_buf: JmpBuf = undefined,
         active_jmp_buf: ?*JmpBuf = null,
         calls: usize = 0,
     };

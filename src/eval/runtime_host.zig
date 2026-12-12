@@ -246,7 +246,6 @@ pub const LeakError = error{MemoryLeak};
 
 allocator: std.mem.Allocator,
 roc_ops: ?RocOps = null,
-jmp_buf: JmpBuf = undefined,
 active_jmp_buf: ?*JmpBuf = null,
 termination: Termination = .returned,
 events: std.ArrayListUnmanaged(HostEvent) = .empty,

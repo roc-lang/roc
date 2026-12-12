@@ -121,10 +121,14 @@ fn allocFn(ctx: *anyopaque, n: usize, alignment: Alignment, _: usize) ?[*]u8 {
     return self.bump(n, alignment);
 }
 
+/// Whether `memory` is the most recent allocation: it lies in the current
+/// chunk and ends at the top. A slice ending at the top's address can also
+/// lie in an earlier chunk that ends where the current one begins.
 fn isTop(self: *const ValueStack, memory: []u8) bool {
     if (self.chunk_index >= self.chunks.items.len) return false;
     const chunk = self.chunks.items[self.chunk_index];
-    return @intFromPtr(memory.ptr) + memory.len == @intFromPtr(chunk.ptr) + self.offset;
+    return @intFromPtr(memory.ptr) >= @intFromPtr(chunk.ptr) and
+        @intFromPtr(memory.ptr) + memory.len == @intFromPtr(chunk.ptr) + self.offset;
 }
 
 fn resizeFn(ctx: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) bool {
@@ -192,4 +196,34 @@ test "the allocator interface frees and resizes only the most recent allocation"
     const top = try a.alloc(u8, 16);
     a.free(top);
     try std.testing.expectEqual(before, stack.mark());
+}
+
+test "freeing an allocation that ends where the next adjacent chunk begins leaves the top unchanged" {
+    // Chunk 1 sits immediately after chunk 0 and its top is at offset 0. An
+    // allocation ending exactly at the end of chunk 0 is not the top of the
+    // stack, so freeing it must leave the top where it is.
+    const backing = try std.testing.allocator.alloc(u8, 512 * 1024);
+    defer std.testing.allocator.free(backing);
+    var fba = std.heap.FixedBufferAllocator.init(backing);
+
+    var stack = ValueStack.init(fba.allocator());
+    defer stack.deinit();
+    const a = stack.allocator();
+
+    _ = try a.alloc(u8, min_chunk_size - 1);
+    const end_of_chunk0 = try a.alloc(u8, 1);
+    try std.testing.expectEqual(@as(usize, 1), stack.chunks.items.len);
+    const chunk0 = stack.chunks.items[0];
+    try std.testing.expectEqual(@intFromPtr(chunk0.ptr) + chunk0.len, @intFromPtr(end_of_chunk0.ptr) + end_of_chunk0.len);
+
+    const in_chunk1 = try a.alloc(u8, 1);
+    try std.testing.expectEqual(@as(usize, 2), stack.chunks.items.len);
+    try std.testing.expectEqual(@intFromPtr(chunk0.ptr) + chunk0.len, @intFromPtr(stack.chunks.items[1].ptr));
+
+    a.free(in_chunk1);
+    const top = stack.mark();
+    try std.testing.expectEqual(Mark{ .chunk_index = 1, .offset = 0 }, top);
+
+    a.free(end_of_chunk0);
+    try std.testing.expectEqual(top, stack.mark());
 }
