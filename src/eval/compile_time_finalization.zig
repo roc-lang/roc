@@ -2445,9 +2445,7 @@ fn evaluateRootsBoxy(
         allocator.free(states);
     }
     for (modules, states) |entry, *state| {
-        const requests = try entry.module.root_requests.compileTimeRequests().toOwnedSlice(allocator);
-        defer allocator.free(requests);
-        state.* = try RootCompletionState.init(allocator, entry.module, requests);
+        state.* = try RootCompletionState.initScheduled(allocator, entry.module);
         states_initialized += 1;
     }
 
@@ -2735,9 +2733,7 @@ pub const EarlyEvaluation = struct {
             allocator.free(states);
         }
         for (owned_modules, states) |program_module, *state| {
-            const requests = try program_module.module.root_requests.compileTimeRequests().toOwnedSlice(allocator);
-            defer allocator.free(requests);
-            state.* = try RootCompletionState.init(allocator, program_module.module, requests);
+            state.* = try RootCompletionState.initScheduled(allocator, program_module.module);
             states_initialized += 1;
         }
         if (Timing.detailOf(options.timing)) |timing| recordRootKinds(timing, artifacts, owned_roots);
@@ -5140,28 +5136,41 @@ const RootCompletionState = struct {
     /// absent when this module requests no evaluation of that root.
     request_index_by_root: RequestPositionColumn,
 
+    /// The completion state of `requests`, a subset of `module`'s
+    /// compile-time requests.
     fn init(
         allocator: Allocator,
         module: *checked.CheckedModuleArtifact,
         requests: []const checked.RootRequest,
     ) Allocator.Error!RootCompletionState {
+        var state = try initEmpty(allocator, module, requests.len);
+        for (requests, 0..) |request, i| state.recordRequest(i, request);
+        return state;
+    }
+
+    /// The completion state of all of `module`'s compile-time requests.
+    fn initScheduled(
+        allocator: Allocator,
+        module: *checked.CheckedModuleArtifact,
+    ) Allocator.Error!RootCompletionState {
+        const requests = module.root_requests.compileTimeRequests();
+        var state = try initEmpty(allocator, module, requests.len());
+        for (0..requests.len()) |i| state.recordRequest(i, requests.at(i));
+        return state;
+    }
+
+    fn initEmpty(
+        allocator: Allocator,
+        module: *checked.CheckedModuleArtifact,
+        request_count: usize,
+    ) Allocator.Error!RootCompletionState {
         const statuses = try allocator.alloc(RootStatus, module.compile_time_roots.roots.items().len);
         errdefer allocator.free(statuses);
         @memset(statuses, .pending);
 
-        const request_root_ids = try allocator.alloc(checked.ComptimeRootId, requests.len);
+        const request_root_ids = try allocator.alloc(checked.ComptimeRootId, request_count);
         errdefer allocator.free(request_root_ids);
-        var request_index_by_root = try RequestPositionColumn.initFilled(allocator, module.compile_time_roots.roots.items().len);
-        errdefer request_index_by_root.deinit(allocator);
-        for (requests, 0..) |request, i| {
-            const root_id = compileTimeRootForRequest(module, request);
-            const raw = @backingInt(root_id);
-            if (request_index_by_root.get(raw) != null) {
-                finalizationInvariant("compile-time root was requested more than once");
-            }
-            request_root_ids[i] = root_id;
-            request_index_by_root.set(raw, @fromBackingInt(@as(u32, @intCast(i))));
-        }
+        const request_index_by_root = try RequestPositionColumn.initFilled(allocator, module.compile_time_roots.roots.items().len);
 
         return .{
             .allocator = allocator,
@@ -5170,6 +5179,17 @@ const RootCompletionState = struct {
             .request_root_ids = request_root_ids,
             .request_index_by_root = request_index_by_root,
         };
+    }
+
+    /// Record `request` as the `index`th request.
+    fn recordRequest(self: *RootCompletionState, index: usize, request: checked.RootRequest) void {
+        const root_id = compileTimeRootForRequest(self.module, request);
+        const raw = @backingInt(root_id);
+        if (self.request_index_by_root.get(raw) != null) {
+            finalizationInvariant("compile-time root was requested more than once");
+        }
+        self.request_root_ids[index] = root_id;
+        self.request_index_by_root.set(raw, @fromBackingInt(@as(u32, @intCast(index))));
     }
 
     /// Position of a compile-time root in this module's request stream. The
