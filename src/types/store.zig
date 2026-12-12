@@ -2672,6 +2672,9 @@ pub const Store = struct {
         const slot_idx = self.slots.appendAssumeCapacity(.{ .redirect = var_ });
         const rank_idx = self.union_ranks.appendAssumeCapacity(0);
         std.debug.assert(@backingInt(rank_idx) == @backingInt(slot_idx));
+        // A variable something redirects to has a union rank of at least one
+        // (see `detachOccurrence`).
+        if (self.getUnionRank(var_) == 0) try self.setUnionRank(.plain, var_, 1);
         return Self.slotIdxToVar(slot_idx);
     }
 
@@ -4707,14 +4710,30 @@ pub const Store = struct {
     }
 
     /// Detach `occurrence`, a member of `class` other than its checked
-    /// representative, from the class. The remaining members are re-rooted and
-    /// flattened at the checked representative and keep the class descriptor.
-    /// `occurrence` is left as a rank-zero storage root whose slot the caller
-    /// assigns.
+    /// representative, from the class. `occurrence` is left as a rank-zero
+    /// storage root whose slot the caller assigns, and the rest of the class
+    /// keeps the class descriptor.
+    ///
+    /// In a store being written, a slot only ever redirects to a variable
+    /// whose union rank is at least one: linking raises the parent's rank,
+    /// and path compression and the flatten below only redirect to a root
+    /// that already has children. So a rank-zero occurrence is a leaf no
+    /// other member resolves through, and detaching it leaves the rest of the
+    /// class exactly as it is. Any other occurrence may have members
+    /// resolving through it, so the class is found by reading every slot and
+    /// re-rooted and flattened at the checked representative.
     fn detachOccurrence(self: *Self, class: ResolvedStorageRoot, occurrence: Var) Allocator.Error!void {
         std.debug.assert(!self.probe_open);
         const checked_var = class.meta.checked_var;
         std.debug.assert(occurrence != checked_var);
+
+        if (self.getUnionRank(occurrence) == 0) {
+            // The class has at least two members, so its storage root has a
+            // child and a rank of at least one.
+            std.debug.assert(occurrence != class.storage_var);
+            if (std.debug.runtime_safety) self.debugAssertNothingRedirectsTo(occurrence);
+            return;
+        }
 
         const class_members = &self.detach_members_scratch;
         class_members.clearRetainingCapacity();
@@ -4722,7 +4741,7 @@ pub const Store = struct {
         while (raw_var < self.len()) : (raw_var += 1) {
             const candidate: Var = @fromBackingInt(@intCast(raw_var));
             if (builtin.is_test) self.detach_work += 1;
-            if (self.resolveStorageRoot(candidate).storage_var == class.storage_var) {
+            if (self.findStorageRoot(candidate).storage_var == class.storage_var) {
                 try class_members.append(self.gpa, candidate);
             }
         }
@@ -4739,6 +4758,17 @@ pub const Store = struct {
         // `occurrence` has no remaining storage children after the exact class
         // flatten above, so its singleton structural rank is zero.
         try self.setUnionRank(.plain, occurrence, 0);
+    }
+
+    fn debugAssertNothingRedirectsTo(self: *const Self, target: Var) void {
+        var raw_var: u32 = 0;
+        while (raw_var < self.len()) : (raw_var += 1) {
+            const candidate: Var = @fromBackingInt(@intCast(raw_var));
+            switch (self.slots.get(Self.varToSlotIdx(candidate))) {
+                .redirect => |next| if (next == target) base.invariant("a rank-zero variable has a member redirecting to it", .{}),
+                .root => {},
+            }
+        }
     }
 
     // test helpers //
