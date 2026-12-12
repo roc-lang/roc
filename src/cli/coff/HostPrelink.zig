@@ -564,19 +564,60 @@ pub fn isDebugSection(name: []const u8) bool {
     return std.mem.startsWith(u8, name, ".debug_");
 }
 
-/// A section header's name: inline, or a "/decimal" offset into the string
-/// table.
+/// A section header's name: inline, or the offset of a longer one in the
+/// string table, as `writeLongSectionName` writes it.
 fn sectionName(field: *const [8]u8, strtab: []const u8) error{InvalidExecutable}![]const u8 {
     if (field[0] != '/') return std.mem.sliceTo(field, 0);
-    const digits = std.mem.sliceTo(field[1..], 0);
-    if (digits.len == 0) return error.InvalidExecutable;
-    var offset: u64 = 0;
-    for (digits) |digit| {
-        if (digit < '0' or digit > '9') return error.InvalidExecutable;
-        offset = offset * 10 + (digit - '0');
-    }
+    const offset = readLongSectionName(field) orelse return error.InvalidExecutable;
     if (offset >= strtab.len) return error.InvalidExecutable;
     return std.mem.sliceTo(strtab[@intCast(offset)..], 0);
+}
+
+/// The largest string table offset a section header's name field holds.
+pub const max_long_section_name_offset: u64 = (1 << 36) - 1;
+const max_decimal_section_name_offset: u64 = 9_999_999;
+const section_name_base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Write a section header's name field for a name at `offset` in the string
+/// table: "/" and the offset in decimal when seven digits hold it, otherwise
+/// "//" and the offset in six base-64 digits, as link.exe and LLVM write it.
+pub fn writeLongSectionName(field: *[8]u8, offset: u64) void {
+    std.debug.assert(offset <= max_long_section_name_offset);
+    @memset(field, 0);
+    field[0] = '/';
+    if (offset <= max_decimal_section_name_offset) {
+        _ = std.fmt.printInt(field[1..], offset, 10, .lower, .{});
+        return;
+    }
+    field[1] = '/';
+    var remaining = offset;
+    var at: usize = 8;
+    while (at > 2) {
+        at -= 1;
+        field[at] = section_name_base64[@intCast(remaining % 64)];
+        remaining /= 64;
+    }
+}
+
+/// The string table offset a section header's long name field holds, or
+/// null when the field is malformed.
+fn readLongSectionName(field: *const [8]u8) ?u64 {
+    std.debug.assert(field[0] == '/');
+    var offset: u64 = 0;
+    if (field[1] == '/') {
+        for (field[2..]) |digit| {
+            const value = std.mem.indexOfScalar(u8, section_name_base64, digit) orelse return null;
+            offset = offset * 64 + value;
+        }
+        return offset;
+    }
+    const digits = std.mem.sliceTo(field[1..], 0);
+    if (digits.len == 0) return null;
+    for (digits) |digit| {
+        if (digit < '0' or digit > '9') return null;
+        offset = offset * 10 + (digit - '0');
+    }
+    return offset;
 }
 
 fn findSorted(list: []const []const u8, wanted: []const u8) ?usize {
@@ -722,8 +763,7 @@ pub const TestExecutable = struct {
             if (section.name.len <= 8) {
                 @memcpy(header[0..section.name.len], section.name);
             } else {
-                header[0] = '/';
-                _ = std.fmt.printInt(header[1..8], strtab.items.len, 10, .lower, .{});
+                writeLongSectionName(header[0..8], strtab.items.len);
                 try strtab.appendSlice(allocator, section.name);
                 try strtab.append(allocator, 0);
             }
@@ -754,3 +794,17 @@ pub const TestExecutable = struct {
         return try out.toOwnedSlice(allocator);
     }
 };
+
+test "a long section name's offset round-trips in decimal and in base 64" {
+    for ([_]u64{ 0, 4, 9_999_999, 10_000_000, 1 << 32, max_long_section_name_offset }) |offset| {
+        var field: [8]u8 = undefined;
+        writeLongSectionName(&field, offset);
+        try std.testing.expectEqual(offset, readLongSectionName(&field).?);
+    }
+    var field: [8]u8 = undefined;
+    writeLongSectionName(&field, 9_999_999);
+    try std.testing.expectEqualSlices(u8, "/9999999", &field);
+    writeLongSectionName(&field, 10_000_000);
+    // 10,000,000 = 38 * 64^3 + 9 * 64^2 + 26 * 64 + 0.
+    try std.testing.expectEqualSlices(u8, "//AAmJaA", &field);
+}

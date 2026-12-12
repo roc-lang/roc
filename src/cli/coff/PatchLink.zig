@@ -419,8 +419,8 @@ pub fn link(gpa: Allocator, arena: Allocator, std_io: std.Io, inputs: Inputs, ou
             continue;
         }
         const offset = host_strtab.len + app_strings + long_names.items.len;
-        section.header_name[0] = '/';
-        _ = std.fmt.printInt(section.header_name[1..], offset, 10, .lower, .{});
+        if (offset > HostPrelink.max_long_section_name_offset) return error.ProgramTooLarge;
+        HostPrelink.writeLongSectionName(&section.header_name, offset);
         try long_names.appendSlice(gpa, section.name);
         try long_names.append(gpa, 0);
     }
