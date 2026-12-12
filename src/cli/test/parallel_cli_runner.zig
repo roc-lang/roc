@@ -19993,6 +19993,7 @@ fn oversizedUrlBundle(allocator: Allocator) (std.Io.Writer.Error || std.fmt.BufP
     _ = try std.fmt.bufPrint(header[124..135], "{o:0>11}", .{base.max_bundle_expanded_bytes + 512});
     @memset(header[148..156], ' ');
     header[156] = '0';
+    @memcpy(header[257..265], "ustar\x0000");
     var checksum: u32 = 0;
     for (header) |byte| checksum += byte;
     _ = try std.fmt.bufPrint(header[148..154], "{o:0>6}", .{checksum});
