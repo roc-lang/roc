@@ -6296,6 +6296,9 @@ const EarlySpecRequest = struct {
     fn_ty_digest: names.TypeDigest = .{},
     /// Each substitution slot's full digest, or null for a checked error.
     subst_digests: []?names.TypeDigest = &.{},
+    /// Checked types lowered into `types` while the coordinator shapes the
+    /// request.
+    checked_type_cache: CheckedTypeMemo(Type.TypeId) = .empty,
 
     fn init(allocator: Allocator) EarlySpecRequest {
         return .{
@@ -6322,6 +6325,7 @@ const EarlySpecRequest = struct {
 
     fn deinit(self: *EarlySpecRequest) void {
         if (self.relocation) |*relocation| relocation.deinit();
+        self.checked_type_cache.deinit(self.allocator);
         self.allocator.free(self.subst_digests);
         self.types.deinit();
         self.names.deinit();
@@ -6984,6 +6988,9 @@ const Builder = struct {
     /// The store an early body's request types live in, while a lane lowers
     /// it or the coordinator shapes it (`importRequestType`).
     early_request: ?*EarlySpecRequest = null,
+    /// The early request whose types the coordinator is demand-shaping: type
+    /// construction writes to its stores (`privateTypeDestination`).
+    shaping_early_request: ?*EarlySpecRequest = null,
     /// Set while a coordinator-domain scope is open; see
     /// `ProgramTypeDestination`.
     force_program_type_destination: bool = false,
@@ -7172,19 +7179,42 @@ const Builder = struct {
         }
     };
 
-    fn hasPrivateTypeDestination(self: *const Builder) bool {
-        if (self.force_program_type_destination) return false;
-        const draft = self.active_body_draft orelse return false;
-        const workspace = draft.spec_job_workspace orelse return false;
-        if (workspace.active_epoch == null) return false;
+    /// Stores other than the program's that type construction currently
+    /// writes to, with the memo of checked types lowered into them.
+    const PrivateTypeDestination = struct {
+        types: *Type.Store,
+        names: *names.NameStore,
+        checked_type_cache: *CheckedTypeMemo(Type.TypeId),
+    };
+
+    /// The active specialization workspace while a lane lowers a body, or
+    /// the early request the coordinator is shaping.
+    fn privateTypeDestination(self: *Builder) ?PrivateTypeDestination {
+        if (self.force_program_type_destination) return null;
+        if (self.shaping_early_request) |request| return .{
+            .types = &request.types,
+            .names = &request.names,
+            .checked_type_cache = &request.checked_type_cache,
+        };
+        const draft = self.active_body_draft orelse return null;
+        const workspace = draft.spec_job_workspace orelse return null;
+        if (workspace.active_epoch == null) return null;
         if (self.active_graph == null) {
             Common.compilerBug("active specialization workspace has no ordinary body destination");
         }
-        return true;
+        return .{
+            .types = &workspace.types,
+            .names = &workspace.name_store,
+            .checked_type_cache = &workspace.checked_type_cache,
+        };
+    }
+
+    fn hasPrivateTypeDestination(self: *Builder) bool {
+        return self.privateTypeDestination() != null;
     }
 
     fn activeTypeStore(self: *Builder) *Type.Store {
-        if (self.hasPrivateTypeDestination()) return &self.active_body_draft.?.spec_job_workspace.?.types;
+        if (self.privateTypeDestination()) |destination| return destination.types;
         return &self.program.types;
     }
 
@@ -7200,12 +7230,12 @@ const Builder = struct {
     }
 
     fn activeNameStore(self: *Builder) *names.NameStore {
-        if (self.hasPrivateTypeDestination()) return &self.active_body_draft.?.spec_job_workspace.?.name_store;
+        if (self.privateTypeDestination()) |destination| return destination.names;
         return &self.program.names;
     }
 
     fn activeCheckedTypeCache(self: *Builder) *CheckedTypeMemo(Type.TypeId) {
-        if (self.hasPrivateTypeDestination()) return &self.active_body_draft.?.spec_job_workspace.?.checked_type_cache;
+        if (self.privateTypeDestination()) |destination| return destination.checked_type_cache;
         return &self.type_cache;
     }
 
@@ -11487,6 +11517,9 @@ const Builder = struct {
         const saved_request = self.early_request;
         self.early_request = request;
         defer self.early_request = saved_request;
+        if (self.shaping_early_request != null) Common.compilerBug("Monotype shaped two early requests at once");
+        self.shaping_early_request = request;
+        defer self.shaping_early_request = null;
         const shaped: ?ShapedRequest = if (!spec.value_used)
             try self.demandShapedRequest(&request.types, &request.names, spec.template_ref, raw_fn_ty, raw_subst)
         else
