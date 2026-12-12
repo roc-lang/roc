@@ -34508,9 +34508,9 @@ or uninspectable archives fail the build. This check is unconditional across
 optimization modes and runs only in Roc's build graph: neither the released
 compiler nor user executables contain or execute the verifier. The focused
 archive test cross-builds all shipped native architectures and object formats.
-Compiler-private cache synchronization and stack probing are local to the
-shim; exported builtins payloads and the interpreter's assembly trampoline
-are not machine-code run-shim inputs.
+Compiler-private cache synchronization, stack probing, wide integer shifts, and
+ARM EABI integer/float conversion helpers are local to the shim; exported builtins payloads and the
+interpreter's assembly trampoline are not machine-code run-shim inputs.
 Compiler profiling is not a machine-code run-shim dependency either: the shim
 root disables Tracy instrumentation and its build never attaches the Tracy
 client, including when the compiler itself is built with profiling enabled.
@@ -34898,9 +34898,9 @@ object Roc emits uses, so one image serves every output kind.
 by composing images, with no LLD on the module path (`wasm_link.zig`). Two
 images join the units, each converted once from a `wasm-ld -r` composition
 (`backend.wasm.ObjectImage`) and filed under the `prelinked_host` family as
-a wasm record (`wasm_host_image.zig`): the support image (compiler-rt, the
-builtins, the Boxy runtime and the stack support functions for the target
-and stack-check mode, keyed by those and the objects' digests) and, for a
+a wasm record (`wasm_host_image.zig`): the support image (compiler-rt,
+builtins, Boxy runtime, `roc_hot_reload_generation` stub, and stack support
+functions, keyed by target, stack-check mode, and object digests) and, for a
 module, the host image (the platform's link inputs, keyed by the target, the
 link items, the inputs' digests or bundle hash and the platform's declared
 link configuration). Object images may define globals with constant initial
@@ -35343,6 +35343,61 @@ The payload's final-drop callback first runs the original capture-drop callback
 with the adjusted capture pointer, then releases the payload's retained image
 reference. That retained reference keeps an old image alive while a host stores
 a boxed Roc closure and later calls it after one or more hot reloads.
+
+Every build that Roc links defines exactly one C-ABI function
+`u64 roc_hot_reload_generation(void)`. In a build that links the machine-code
+dev shim, the function returns the latest generation that the shim read
+coherently from the hot-load control block. In every other build, it returns 0.
+The value increases. It can skip
+numbers. It reports *publication*, not *adoption*: returning generation `G`
+means the compiler finished publishing `G` to the control block, not that the
+shim loaded or activated `G`. Even in a hot-reload session, the function
+returns 0 until the first entrypoint call initializes the shim's runtime state.
+From then on, a hot-reload session always reports at least the generation of
+every image the shim has loaded, so a nonzero reading after the first
+entrypoint call confirms that hot reloading is active. Hosts declare the
+function with a plain `extern`, because every build defines it.
+
+Shim builds get `roc_hot_reload_generation` from the shim, and LLVM
+builds emit the zero-returning stub in the app object. Shim-free dev
+builds link a separate embedded stub object
+(`src/builtins/hot_reload_generation_stub.zig`) beside the extern
+builtins, and native fast dev links place its `UnitImage` as a separate
+unit. Every link roots `roc_hot_reload_generation`, while the native
+support image is placed whole; keeping the stub out of the builtins
+avoids placing unused builtins and forcing the host to satisfy their
+system imports.
+
+The shim attempts to adopt the newest published image at each entrypoint
+boundary. A host that retains boxed Roc closures reads
+`roc_hot_reload_generation()` immediately *before* each entrypoint call that
+constructs those closures and keeps that reading as its baseline, without
+reading again after the call returns. Between calls, the host polls the
+function without entering the shim; whenever the polled value exceeds the
+baseline, the host repeats the pre-call read and closure-rebuilding call. Any
+publication reflected in the pre-call baseline completed before the call
+begins, so that call either uses or adopts at least that generation, rejects
+it, or skips refresh only when a newer publication supersedes it during bounded
+snapshot retries. Any publication still in progress during the pre-call read or
+call, or completed after the pre-call read, finishes with a generation above
+the baseline, so a later poll detects it. Reading the baseline after the call
+instead could record a generation published after the shim's refresh check and
+miss that reload. Because the pre-bootstrap reading is 0, the initial baseline
+is 0, and the first poll in a hot-reload session triggers one extra rebuild
+even when no new image was published.
+
+Because the counter tracks publication rather than adoption, transient shim
+rejections can leave retained closures behind the active image until another
+publication arrives. Rejecting an image leaves its generation published in the
+control block while keeping the previous image active. After a permanent
+rejection (such as an invalid image or unresolved symbol), later entrypoint
+calls reject that generation again, so the active image and retained closures
+stay aligned. After a transient load failure (such as memory exhaustion while
+loading), a later entrypoint call retries that same published generation and
+may adopt it without changing `roc_hot_reload_generation()`. If that later call
+does not rebuild the host's closures, the counter still matches the host's
+baseline, and the retained closures remain stale on the older image (kept alive
+by their retained image references) until another generation is published.
 
 Because every generated erased-callable procedure skips the prefix, every
 erased callable value of a native dev program reserves it, including the ones
