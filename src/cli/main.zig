@@ -8270,17 +8270,14 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             => return err,
         };
 
-        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |_| {
+        if (cwd.openDir(ctx.io.std_io, dir_name, .{})) |existing| {
+            existing.close(ctx.io.std_io);
             try stderr.print("Error: Directory {s} already exists\n", .{dir_name});
             had_errors = true;
             continue;
         } else |_| {
             // Directory doesn't exist, proceed
         }
-
-        // Create the output directory
-        var output_dir = try cwd.createDirPathOpen(ctx.io.std_io, dir_name, .{});
-        defer output_dir.close(ctx.io.std_io);
 
         // Open the archive file
         const archive_file = cwd.openFile(ctx.io.std_io, archive_path, .{}) catch |err| {
@@ -8289,6 +8286,21 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             continue;
         };
         defer archive_file.close(ctx.io.std_io);
+
+        // The archive's hash is verified only once all of it has been read, so
+        // it is extracted into a staging directory beside the destination and
+        // published with a single rename once it has been verified. A failed
+        // extraction removes the staging directory and leaves nothing under
+        // the destination's name.
+        var staging_suffix: [8]u8 = undefined;
+        ctx.io.std_io.random(&staging_suffix);
+        const staging_name = try std.fmt.allocPrint(ctx.arena, ".{s}.unbundle-{s}", .{ dir_name, std.fmt.bytesToHex(staging_suffix, .lower) });
+        var output_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_name, .{});
+        var staging_published = false;
+        defer {
+            output_dir.close(ctx.io.std_io);
+            if (!staging_published) cwd.deleteTree(ctx.io.std_io, staging_name) catch {};
+        }
 
         // Unbundle the archive
         var error_ctx: unbundle.ErrorContext = undefined;
@@ -8341,6 +8353,16 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
             }
             continue; // Skip success message on error
         };
+
+        cwd.rename(staging_name, cwd, dir_name, ctx.io.std_io) catch |err| {
+            switch (err) {
+                error.DirNotEmpty, error.NotDir => try stderr.print("Error: Directory {s} already exists\n", .{dir_name}),
+                else => try stderr.print("Error unbundling {s}: {s}\n", .{ archive_path, @errorName(err) }),
+            }
+            had_errors = true;
+            continue;
+        };
+        staging_published = true;
 
         try stdout.print("Extracted: {s}\n", .{dir_name});
     }

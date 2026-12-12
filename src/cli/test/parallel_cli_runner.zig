@@ -788,6 +788,7 @@ const CustomCase = enum {
     build_issue_9435_hosted_nominal_return,
     bundle_complex_package,
     bundle_entrypoint_subdirectory,
+    unbundle_hash_mismatch_leaves_nothing,
     bundle_issue_12565_main_roc_root,
     bundle_file_imports,
     bundle_issue_11608_output_dir_cross_device,
@@ -6353,6 +6354,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle complex_package includes all transitively imported modules", .body = .{ .custom = .bundle_complex_package } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 11907 includes file imports and rejects missing files", .body = .{ .custom = .bundle_file_imports } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 10845 entry point in a subdirectory bundles relative to it", .body = .{ .custom = .bundle_entrypoint_subdirectory } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc unbundle with a hash mismatch leaves no extracted directory", .body = .{ .custom = .unbundle_hash_mismatch_leaves_nothing } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 12565 roots a platform at its main.roc whatever the argument order", .body = .{ .custom = .bundle_issue_12565_main_roc_root } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 11608 succeeds when --output-dir is on a different filesystem", .body = .{ .custom = .bundle_issue_11608_output_dir_cross_device } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle reports an --output-dir reached through a symlink relative to the working directory", .body = .{ .custom = .bundle_output_dir_through_symlink } },
@@ -7675,6 +7677,7 @@ fn runCustomCase(
         .bundle_complex_package => customBundleComplexPackage(io, allocator, &env, &timer, timeout_ms),
         .bundle_file_imports => customBundleFileImports(io, allocator, &env, &timer, timeout_ms),
         .bundle_entrypoint_subdirectory => customBundleEntrypointSubdirectory(io, allocator, &env, &timer, timeout_ms),
+        .unbundle_hash_mismatch_leaves_nothing => customUnbundleHashMismatchLeavesNothing(io, allocator, &env, &timer, timeout_ms),
         .bundle_issue_12565_main_roc_root => customBundleIssue12565MainRocRoot(io, allocator, &env, &timer, timeout_ms),
         .bundle_issue_11608_output_dir_cross_device => customBundleIssue11608OutputDirCrossDevice(io, allocator, &env, &timer, timeout_ms),
         .bundle_output_dir_through_symlink => customBundleOutputDirThroughSymlink(io, allocator, &env, &timer, timeout_ms),
@@ -19554,6 +19557,76 @@ fn customBundleEntrypointSubdirectory(io: std.Io, allocator: Allocator, env: *co
         return failureFromRun(allocator, timer, outside_result, "roc bundle did not explain the outside-root file error");
     }
 
+    return null;
+}
+
+/// Bundles a package twice, with different contents, then names the first
+/// archive's bytes after the second archive's hash. Unbundling that archive
+/// must fail without leaving any extracted files under the archive's name.
+fn customUnbundleHashMismatchLeavesNothing(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    const package_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-package") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create package dir: {}", .{err});
+    const out_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-out") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create bundle output dir: {}", .{err});
+    const extract_dir = createWorkSubdir(io, allocator, env, "unbundle-mismatch-extract") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create extract dir: {}", .{err});
+    const package_main = std.fs.path.join(allocator, &.{ package_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate main.roc path: {}", .{err});
+
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+
+    var archives: [2][]const u8 = undefined;
+    for ([_][]const u8{ "package [] {}\n", "package [] {}\n\n# second version\n" }, 0..) |contents, i| {
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = package_main, .data = contents }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to write main.roc: {}", .{err});
+        const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+            return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+        const bundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", out_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+            return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+        if (exitCode(bundle_result.term) != 0) {
+            return failureFromRun(allocator, timer, bundle_result, "roc bundle failed");
+        }
+        const created_prefix = "Created: ";
+        const created_idx = std.mem.find(u8, bundle_result.stdout, created_prefix) orelse
+            return failureFromRun(allocator, timer, bundle_result, "roc bundle did not report a created file");
+        const created_rest = bundle_result.stdout[created_idx + created_prefix.len ..];
+        const created_eol = std.mem.find(u8, created_rest, "\n") orelse created_rest.len;
+        const created = std.mem.trim(u8, created_rest[0..created_eol], " \r");
+        archives[i] = std.fs.path.join(allocator, &.{ out_dir, std.fs.path.basename(created) }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate archive path: {}", .{err});
+    }
+
+    const first_bytes = std.Io.Dir.cwd().readFileAlloc(io, archives[0], allocator, .unlimited) catch |err|
+        return customInfraFailure(allocator, timer, "failed to read first archive: {}", .{err});
+    const second_name = std.fs.path.basename(archives[1]);
+    const mismatched_path = std.fs.path.join(allocator, &.{ extract_dir, second_name }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate mismatched archive path: {}", .{err});
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mismatched_path, .data = first_bytes }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write mismatched archive: {}", .{err});
+
+    const unbundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before unbundling");
+    const unbundle_result = runRawInEnv(io, allocator, env, &.{ roc_abs, "unbundle", second_name }, extract_dir, null, unbundle_timeout) catch |err|
+        return customInfraFailure(allocator, timer, "unbundle spawn error: {}", .{err});
+    if (exitCode(unbundle_result.term) == 0) {
+        return failureFromRun(allocator, timer, unbundle_result, "roc unbundle accepted an archive whose contents do not match its hash");
+    }
+    if (std.mem.find(u8, unbundle_result.stderr, "Hash mismatch") == null) {
+        return failureFromRun(allocator, timer, unbundle_result, "roc unbundle did not report the hash mismatch");
+    }
+
+    var extract = std.Io.Dir.cwd().openDir(io, extract_dir, .{ .iterate = true }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open extract dir: {}", .{err});
+    defer extract.close(io);
+    var entries = extract.iterate();
+    while (entries.next(io) catch |err| return customInfraFailure(allocator, timer, "failed to list extract dir: {}", .{err})) |entry| {
+        if (std.mem.eql(u8, entry.name, second_name)) continue;
+        return customFailure(allocator, timer, "roc unbundle left {s} behind after the hash mismatch", .{entry.name});
+    }
     return null;
 }
 
