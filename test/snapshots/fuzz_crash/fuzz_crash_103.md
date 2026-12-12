@@ -43,7 +43,15 @@ INVALID NUMBER - fuzz_crash_103.md:2:4:2:12
 		(title "Effectful Function Name")
 		(region (start 1 1) (end 1 9))
 		(headline
-			(reflow "This function calls an effectful function, so there must be a `!` at the end of its name."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "fuzz_crash_103.md") (start 1 1) (end 1 9) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
 			(line-break)
@@ -63,7 +71,15 @@ INVALID NUMBER - fuzz_crash_103.md:2:4:2:12
 		(title "Effectful Function Name")
 		(region (start 1 31) (end 1 36))
 		(headline
-			(reflow "This function calls an effectful function, so there must be a `!` at the end of its name."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "fuzz_crash_103.md") (start 1 31) (end 1 36) (annotation warning) (line-text "topThunk=||echo!(\"\")main!=|_|{thunk=||echo!(\"\")thunk()topThunk()"))
 			(line-break)

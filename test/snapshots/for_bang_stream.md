@@ -55,7 +55,14 @@ EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 		(title "Effectful Function Annotated As Pure")
 		(region (start 14 12) (end 14 15))
 		(headline
-			(reflow "This function is annotated as pure, but its body runs a `for!` loop."))
+			(reflow "This function is annotated as pure, but its body")
+			(reflow " ")
+			(reflow "runs a")
+			(reflow " ")
+			(annotated code "for!")
+			(reflow " ")
+			(reflow "loop")
+			(reflow "."))
 		(document
 			(source-region (file "for_bang_stream.md") (start 14 12) (end 14 15) (annotation error) (line-text "pure_sum = |s| {"))
 			(line-break)
@@ -158,7 +165,14 @@ EFFECTFUL TOP LEVEL VALUE - for_bang_stream.md:31:13:37:2
 		(title "Effectful Top Level Value")
 		(region (start 31 13) (end 37 2))
 		(headline
-			(reflow "This top-level definition runs a `for!` loop while initializing."))
+			(reflow "This top-level definition")
+			(reflow " ")
+			(reflow "runs a")
+			(reflow " ")
+			(annotated code "for!")
+			(reflow " ")
+			(reflow "loop")
+			(reflow " while initializing."))
 		(document
 			(source-region (file "for_bang_stream.md") (start 31 13) (end 37 2) (annotation error) (line-text "top_level = {\n    var $total = 0\n    for! n in [1.U64, 2].iter() {\n        $total = $total + n\n    }\n    $total\n}"))
 			(line-break)

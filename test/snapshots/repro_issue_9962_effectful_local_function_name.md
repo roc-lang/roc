@@ -25,7 +25,15 @@ EFFECTFUL FUNCTION NAME - repro_issue_9962_effectful_local_function_name.md:4:5:
 		(title "Effectful Function Name")
 		(region (start 1 1) (end 1 9))
 		(headline
-			(reflow "This function calls an effectful function, so there must be a `!` at the end of its name."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "repro_issue_9962_effectful_local_function_name.md") (start 1 1) (end 1 9) (annotation warning) (line-text "topThunk = || echo!(\"top\")"))
 			(line-break)
@@ -45,7 +53,15 @@ EFFECTFUL FUNCTION NAME - repro_issue_9962_effectful_local_function_name.md:4:5:
 		(title "Effectful Function Name")
 		(region (start 4 5) (end 4 10))
 		(headline
-			(reflow "This function calls an effectful function, so there must be a `!` at the end of its name."))
+			(reflow "This function")
+			(reflow " ")
+			(reflow "calls an effectful function")
+			(reflow ",")
+			(reflow " so there must be a")
+			(reflow " ")
+			(annotated code "!")
+			(reflow " ")
+			(reflow "at the end of its name."))
 		(document
 			(source-region (file "repro_issue_9962_effectful_local_function_name.md") (start 4 5) (end 4 10) (annotation warning) (line-text "    thunk = || echo!(\"local\")"))
 			(line-break)
