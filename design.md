@@ -11557,7 +11557,12 @@ The explicit `InlineMode` controls the optional specialization work:
   every call is unreferenced, and its body is never lowered.
 - `.wrappers_and_source_single_use` makes the same wrapper decisions, and
   decides single use by the source instead of the program (below), giving
-  separately compiled callers the same inline decisions.
+  separately compiled callers the same inline decisions. A consumer
+  selecting it selects SpecConstr clone inlining `.no_calls`, which inlines
+  no call; requesting `.all_calls` with it is a compiler invariant violation:
+  a clone that inlined the function holding a body's one source
+  call at two calls in one body would copy that call, and the body would be
+  lowered twice in one procedure.
 - `.procedures` retains standalone procedures rather than substituting their
   bodies. Dev builds and compile-time evaluation select it so unchanged
   procedures remain eligible for early native-code reuse. The one exception
@@ -11752,8 +11757,12 @@ destination, and `local.dyn == null and local.product == .none`):
 2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
    pure total non-mutating non-refcount-observing low-levels (backed by
    `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
-   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
-   preserving ARC static uniqueness on refcounted containers;
+   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`)
+   whose results are non-refcounted. Two reads of one refcounted field stay
+   separate bindings: ARC decides each one's ownership on its own, so a read
+   that only borrows the field (`List.len`) never shares a binding with a
+   read that takes it out of its dying container (`List.set`), which would
+   make the shared binding owned and retained at the read;
 3. struct-field and tag discriminant/payload beta-reduction;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
@@ -27160,6 +27169,38 @@ that fit.
 The names state what happens rather than using "checked", which fails to
 distinguish three members that all check. `_overflows` is present tense because
 it asks about a hypothetical addition rather than reporting on one that ran.
+
+### Arithmetic on literal operands
+
+No target has a 128-bit divide instruction, so a general 128-bit division,
+remainder, or modulo calls a division routine, and a general Dec
+multiplication computes a 256-bit product and rescales it. When one operand is
+a literal, both have cheaper exact forms, and one LIR pass
+(`src/lir/constant_operands.zig`) rewrites them before ARC for every backend
+and optimization level, so no backend has a version of its own and every
+backend computes the same results. An operand is a literal when it is a local
+whose one definition in its procedure assigns a literal, directly or through
+`assign_ref .local` copies; that is the explicit LIR the pass reads, and
+nothing else.
+
+A division, remainder, or modulo of an `I128` or `U128` by a constant `d`
+other than 0 and, for `I128`, -1 becomes a multiply-high by a precomputed
+reciprocal and shifts (`src/lir/division_by_constant.zig`). A signed operation divides the
+magnitudes and restores the sign the operation specifies with masks, without
+branches. The divisors 0 and -1 keep the general operation, which decides
+division by zero and the one quotient, `lowest // -1`, that does not fit. The
+multiply-high is one LIR operation, `u128_mul_high`, which every backend
+computes inline.
+
+A Dec multiplication by a literal `±m / 10^k` (its digits with trailing zeros
+removed) is `|x| * m / 10^k` truncated toward zero, with the result's sign:
+one 128-bit multiply and one division by the constant `10^k`. That is exact
+while `|x| * m` fits in 128 bits and the quotient is at most the largest Dec,
+and the pass computes the largest `|x|` for which both hold. One comparison
+against it chooses between the scaled product and, on a cold branch, the
+general multiplication, which gives the result or the overflow crash for
+larger operands. The two branches meet at a join whose parameter is the
+multiplication's result.
 
 ### Plain arithmetic always crashes on overflow
 
