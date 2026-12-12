@@ -22,7 +22,7 @@ test "issue 13599: effectful function name warning highlights the effectful call
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertOneTypeWarning("Effectful Function Name");
-    try test_env.assertOneTypeProblemMsgContains("Effectful Function Name", "This function calls an effectful function, so its name must end in `!`.");
+    try test_env.assertOneTypeProblemMsgContains("Effectful Function Name", "This function calls an effectful function, so there must be a `!` at the end of its name.");
     try test_env.assertOneTypeProblemMsgContains("Effectful Function Name", "It calls an effectful function here:");
     // `echo!("Hello, ${name}!")` occupies line 2, columns 5 through 28.
     try test_env.assertOneTypeProblemAlsoHighlightsWithin(.{ .line = 2, .start_column = 5, .end_column = 29 });
@@ -70,7 +70,7 @@ test "issue 13599: pure annotation on an effectful function whose name ends in !
     const title = "Effectful Function Annotated As Pure";
     const rendered = try test_env.allocOneTypeProblemMsg(title);
     defer test_env.gpa.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "before its return type in its annotation.") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "in the annotation. Otherwise, remove the effect from its body.") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "to the end of its name") == null);
 }
 
@@ -88,7 +88,7 @@ test "issue 13599: effectful function name warning names a for! loop as the caus
     var test_env = try TestEnv.init("Test", source);
     defer test_env.deinit();
     try test_env.assertOneTypeWarning("Effectful Function Name");
-    try test_env.assertOneTypeProblemMsgContains("Effectful Function Name", "This function runs a `for!` loop, so its name must end in `!`.");
+    try test_env.assertOneTypeProblemMsgContains("Effectful Function Name", "This function runs a `for!` loop, so there must be a `!` at the end of its name.");
     // The loop's header, `for! n in s`, occupies line 4, columns 5 through 15.
     try test_env.assertOneTypeProblemAlsoHighlightsWithin(.{ .line = 4, .start_column = 5, .end_column = 16 });
 }

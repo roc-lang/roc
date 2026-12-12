@@ -5811,9 +5811,9 @@ pub const ReportBuilder = struct {
 
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{
-            D.bytes("The annotation uses"),
+            D.bytes("The annotation uses the"),
             D.bytes("->").withAnnotation(.inline_code),
-            D.bytes(", which means pure:").withNoPrecedingSpace(),
+            D.bytes("arrow before the function's return type, which means pure:"),
         }, self, &report);
         try report.document.addLineBreak();
         try self.addSourceRegionOf(&report.document, annotation_region, .error_highlight);
@@ -5832,21 +5832,21 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
         if (body.name_lacks_bang) {
             try D.renderSlice(&.{
-                D.bytes("If it's meant to be effectful, use"),
-                D.bytes("=>").withAnnotation(.inline_code),
-                D.bytes("instead of"),
+                D.bytes("If it should be effectful, replace this"),
                 D.bytes("->").withAnnotation(.inline_code),
-                D.bytes("before its return type in its annotation, and add"),
+                D.bytes("with"),
+                D.bytes("=>").withAnnotation(.inline_code),
+                D.bytes("in the annotation and add"),
                 D.bytes("!").withAnnotation(.inline_code),
-                D.bytes("to the end of its name."),
+                D.bytes("to the end of its name. Otherwise, remove the effect from its body."),
             }, self, &report);
         } else {
             try D.renderSlice(&.{
-                D.bytes("If it's meant to be effectful, use"),
-                D.bytes("=>").withAnnotation(.inline_code),
-                D.bytes("instead of"),
+                D.bytes("If it should be effectful, replace this"),
                 D.bytes("->").withAnnotation(.inline_code),
-                D.bytes("before its return type in its annotation."),
+                D.bytes("with"),
+                D.bytes("=>").withAnnotation(.inline_code),
+                D.bytes("in the annotation. Otherwise, remove the effect from its body."),
             }, self, &report);
         }
         return report;
@@ -5855,10 +5855,10 @@ pub const ReportBuilder = struct {
     fn buildEffectfulFunctionNameReport(self: *Self, data: EffectfulFunctionName) Allocator.Error!Report {
         const headline = switch (data.cause) {
             .body => |cause| switch (cause.kind) {
-                .effectful_call => "This function calls an effectful function, so its name must end in `!`.",
-                .stream_for_loop => "This function runs a `for!` loop, so its name must end in `!`.",
+                .effectful_call => "This function calls an effectful function, so there must be a `!` at the end of its name.",
+                .stream_for_loop => "This function runs a `for!` loop, so there must be a `!` at the end of its name.",
             },
-            .hosted => "This function is provided by the host, so its name must end in `!`.",
+            .hosted => "This function is provided by the host, so there must be a `!` at the end of its name.",
         };
         var report = try Report.init(self.gpa, "Effectful Function Name", headline, .warning);
         errdefer report.deinit();
