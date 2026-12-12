@@ -17102,3 +17102,163 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
 }
+
+/// Lower `source` as `--opt=speed` does, generate its LLVM module with `main`
+/// as the only entrypoint, and return LLVM's O3-optimized textual IR.
+fn issue12868OptimizedIr(allocator: Allocator, source: []const u8) TestError![]u8 {
+    const llvm_compile = @import("llvm_compile");
+    const bindings = llvm_compile.bindings;
+
+    var lowered_source = try lowerModule(allocator, source, .wrappers);
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const main_proc = try rootProc(lowered);
+    const arg_layouts = try mainProcArgLayouts(allocator, lowered);
+    defer allocator.free(arg_layouts);
+    const entrypoints = [_]llvm_compile.MonoLlvmCodeGen.Entrypoint{.{
+        .symbol_name = "issue_12868_main",
+        .proc = main_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = lowered.lir_result.store.getProcSpec(main_proc).ret_layout,
+    }};
+    var bitcode = generate: {
+        var codegen = llvm_compile.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, @import("builtin").target);
+        defer codegen.deinit();
+        codegen.layout_store = &lowered.lir_result.layouts;
+        break :generate codegen.generateEntrypointModule("issue_12868", &entrypoints) catch return error.TestUnexpectedResult;
+    };
+    defer bitcode.deinit();
+
+    bindings.initializeAllTargets();
+    const bytes = std.mem.sliceAsBytes(bitcode.bitcode);
+    const mem_buf = bindings.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, "issue_12868", bindings.Bool.False);
+    defer mem_buf.dispose();
+    const context = bindings.Context.create();
+    defer context.dispose();
+    var module: *bindings.Module = undefined;
+    if (context.parseBitcodeInContext2(mem_buf, &module).toBool()) return error.TestUnexpectedResult;
+    defer module.dispose();
+    const triple = module.getTargetTriple();
+    var target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(triple, &target, &error_message).toBool()) return error.TestUnexpectedResult;
+    const machine = bindings.TargetMachine.create(target, triple, null, null, .Aggressive, .Default, .Default, true, true, .Default, null, false);
+    defer machine.dispose();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator) catch return error.TestUnexpectedResult;
+    defer allocator.free(dir_path);
+    const ir_path = try std.fmt.allocPrintSentinel(allocator, "{s}/optimized.ll", .{dir_path}, 0);
+    defer allocator.free(ir_path);
+    const emit_options = bindings.TargetMachine.EmitOptions{
+        .is_debug = false,
+        .ir_opt_level = .O3,
+        .time_report_out = null,
+        .tsan = false,
+        .sancov = false,
+        .lto = .None,
+        .allow_fast_isel = false,
+        .allow_machine_outliner = true,
+        .asm_filename = null,
+        .bin_filename = null,
+        .llvm_ir_filename = ir_path.ptr,
+        .bitcode_filename = null,
+        .coverage = std.mem.zeroes(bindings.TargetMachine.EmitOptions.Coverage),
+        .no_target_libcalls = false,
+        .lower_memory_intrinsics_to_loops = false,
+    };
+    if (machine.emitToFile(module, &error_message, &emit_options)) return error.TestUnexpectedResult;
+    return tmp.dir.readFileAlloc(std.testing.io, "optimized.ll", allocator, .unlimited) catch return error.TestUnexpectedResult;
+}
+
+/// The number of `llvm.memcpy` calls of at least `min_bytes` in the module's
+/// one self-recursive function. LLVM writes textual IR with the host's text
+/// line endings, so each line drops a trailing carriage return.
+fn issue12868RecursiveFunctionCopies(ir: []const u8, min_bytes: u64) TestError!usize {
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    var name: []const u8 = "";
+    var self_call_buf: [256]u8 = undefined;
+    var self_call: []const u8 = "";
+    var copies: usize = 0;
+    var recursive = false;
+    var found: ?usize = null;
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        if (std.mem.startsWith(u8, line, "define ")) {
+            const at = std.mem.findScalar(u8, line, '@') orelse return error.TestUnexpectedResult;
+            const paren = std.mem.findScalarPos(u8, line, at, '(') orelse return error.TestUnexpectedResult;
+            name = line[at..paren];
+            self_call = std.fmt.bufPrint(&self_call_buf, "{s}(", .{name}) catch return error.TestUnexpectedResult;
+            copies = 0;
+            recursive = false;
+            continue;
+        }
+        if (name.len == 0) continue;
+        if (std.mem.eql(u8, line, "}")) {
+            if (recursive) {
+                if (found != null) return error.TestUnexpectedResult;
+                found = copies;
+            }
+            name = "";
+            continue;
+        }
+        if (std.mem.find(u8, line, "call ") != null and std.mem.find(u8, line, self_call) != null) recursive = true;
+        if (std.mem.find(u8, line, "@llvm.memcpy") == null) continue;
+        const tail = ", i1 false)";
+        const end = std.mem.find(u8, line, tail) orelse continue;
+        const start = (std.mem.findLast(u8, line[0..end], "i64 ") orelse continue) + "i64 ".len;
+        const len = std.fmt.parseInt(u64, line[start..end], 10) catch continue;
+        if (len >= min_bytes) copies += 1;
+    }
+    return found orelse error.TestUnexpectedResult;
+}
+
+const issue12868Main =
+    \\main : U64 -> Str
+    \\main = |seed| {
+    \\    q = (seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7)
+    \\    s = { pad: (q, q, q, q, q, q, q, q), now: seed }
+    \\    Str.inspect((advance(s, seed + 10), s))
+    \\}
+;
+
+// repro for https://github.com/roc-lang/roc/issues/12868
+// A function whose body is `if c { a } else { b }` returns each branch's value
+// the same way as the equivalent `if c { return a }` followed by `b`: the
+// 512-byte payload of the record `advance` returns is copied into the return
+// buffer once per path, not first into a stack temporary shared by both
+// branches and then again into the return buffer.
+test "issue 12868: an if/else body copies its large result no more than the early-return spelling" {
+    const allocator = std.testing.allocator;
+    const payload_bytes = 512;
+
+    const if_else = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| if target - s.now > 2 {
+        \\    { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\} else {
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(if_else);
+    const early_return = try issue12868OptimizedIr(allocator,
+        \\advance = |s, target| {
+        \\    if target - s.now > 2 {
+        \\        return { ..advance({ ..s, now: s.now + 2 }, target), now: s.now.bitwise_xor(target) }
+        \\    }
+        \\    { ..s, now: target }
+        \\}
+        \\
+    ++ issue12868Main);
+    defer allocator.free(early_return);
+
+    const if_else_copies = try issue12868RecursiveFunctionCopies(if_else, payload_bytes);
+    const early_return_copies = try issue12868RecursiveFunctionCopies(early_return, payload_bytes);
+    // The early-return spelling must still move its payload with a whole
+    // `llvm.memcpy`; otherwise the counts no longer measure the copies.
+    if (early_return_copies == 0 or if_else_copies > early_return_copies) {
+        std.debug.print("payload-sized copies in optimized `advance`: if/else {d}, early return {d}\n", .{ if_else_copies, early_return_copies });
+        return error.TestUnexpectedResult;
+    }
+}
