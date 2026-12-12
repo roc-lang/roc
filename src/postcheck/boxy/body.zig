@@ -7337,8 +7337,8 @@ pub const Builder = struct {
     }
 
     /// The tag name of stored constant `node` when it is a payload-free tag,
-    /// possibly inside nominal wrappers, of a closed `ty` whose committed
-    /// tag union stores its discriminant alone.
+    /// possibly inside nominal wrappers, of `ty`, whose representation is
+    /// closed, when its committed tag union stores its discriminant alone.
     fn storedEnumTag(self: *Builder, source: lower.ConstSource, node: checked.ConstNodeId, ty: TypeId) Allocator.Error!?types.NameId {
         const const_store = self.program.constStore(source);
         var current = node;
@@ -7351,8 +7351,8 @@ pub const Builder = struct {
         return try self.enumTagOf(ty, tag.tag_name);
     }
 
-    /// The payload-free tag `tag_name` of a closed `ty` when its committed
-    /// tag union stores its discriminant alone.
+    /// The payload-free tag `tag_name` of `ty`, whose representation is
+    /// closed, when its committed tag union stores its discriminant alone.
     fn enumTagOf(self: *Builder, ty: TypeId, tag_name: []const u8) Allocator.Error!?types.NameId {
         const layouts = &self.program.result.layouts;
         const committed = layouts.getLayout(try self.program.layouts.layoutOf(ty));
