@@ -25829,15 +25829,19 @@ difference fails the whole comparison, so equality is exact: the assumed
 pairs are a bisimulation. So that no occurrence is compared with every
 earlier instance, discovery first keys each occurrence by its scheme nodes'
 outer constructors and distinct lambda symbols, which equal occurrences share.
-An occurrence whose key no other shares is an instance of its own. The
-occurrences that share a key are partitioned exactly: everything they reach
-(types, occurrences, and members, each member set compared as a set) starts
-in classes of nodes that agree locally, and a class splits until every member
-has its children in the same classes. That is the greatest bisimulation, so
-it holds every pair a comparison can relate, and an occurrence is compared
-only with the instances of its own class, which it equals unless the
-comparison is less exact than the partition. Neither the key nor the
-partition decides equality: the comparison does. Equal occurrences are one
+An occurrence whose key no earlier one has is an instance of its own. The
+instances of one key are sorted into a decision tree by where they differ.
+When an occurrence equals none of the instances at a leaf, discovery walks it
+and the leaf's first instance in step, as the comparison does, to the nearest
+pair of parts that differ locally, entering a lambda's members only where
+each side holds that lambda once. The path to that pair splits the leaf: an
+occurrence reads a label along the path (what each part on it holds apart
+from its children, with a run of one lambda's members read as the set of
+what they read), and equal occurrences read equal labels, so an occurrence is
+compared only with the instances under its own label, and an occurrence
+whose label is new there is a new instance without comparison. Instances no
+path tells apart stay at one leaf and are compared in turn. Neither the key
+nor a label decides equality: the comparison does. Equal occurrences are one
 instance, and
 each pair of types their comparison related becomes one class.
 
