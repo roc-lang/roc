@@ -698,3 +698,21 @@ pub fn getCacheDirName() []const u8 {
 pub fn getCompilerVersionDir(allocator: Allocator) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "compat-{s}", .{build_options.compiler_compatibility_id});
 }
+
+/// Environment for the empty-variable cache test: every cache variable is set
+/// but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "getDefaultCacheDir treats empty environment variables as unset" {
+    if (comptime cacheOs(builtin.target.os.tag) != .other) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const config = CacheConfig{ .roc_ctx = ctx };
+    const dir = try config.getDefaultCacheDir(arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc", dir);
+}

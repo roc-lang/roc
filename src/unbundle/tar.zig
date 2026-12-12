@@ -190,6 +190,11 @@ fn octal(field: []const u8) Error!u64 {
 
 const testing = std.testing;
 
+fn repeated(comptime byte: u8, comptime len: usize) *const [len]u8 {
+    const bytes: [len]u8 = @splat(byte);
+    return &bytes;
+}
+
 fn testArchive(build: *const fn (*std.tar.Writer) anyerror!void) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
@@ -200,12 +205,12 @@ fn testArchive(build: *const fn (*std.tar.Writer) anyerror!void) ![]u8 {
 }
 
 test "reads what std.tar.Writer writes, long names included" {
-    const long_name = "d/" ++ "n" ** 300;
+    const long_name = "d/" ++ repeated('n', 300);
     const bytes = try testArchive(struct {
         fn build(w: *std.tar.Writer) anyerror!void {
             try w.writeDir("d", .{ .mtime = 0 });
             try w.writeFileBytes("d/a.roc", "hello", .{ .mtime = 0 });
-            try w.writeFileBytes("d/" ++ "n" ** 300, "long", .{ .mtime = 0 });
+            try w.writeFileBytes("d/" ++ repeated('n', 300), "long", .{ .mtime = 0 });
             try w.writeLink("d/link", "a.roc", .{ .mtime = 0 });
         }
     }.build);
@@ -270,7 +275,7 @@ fn expectRejected(bytes: []const u8) !void {
 test "rejects sizes the writer never produces, without overflow" {
     // GNU base-256 size of maxInt(u64): std.tar.Iterator overflows rounding
     // it up to a block.
-    const huge = [_]u8{ 0x80, 0, 0, 0 } ++ [_]u8{0xff} ** 8;
+    const huge = [_]u8{ 0x80, 0, 0, 0 } ++ repeated(0xff, 8).*;
     const base256 = try patchedArchive(&.{.{ 124, &huge }}, false);
     defer testing.allocator.free(base256);
     try expectRejected(base256);
@@ -308,7 +313,7 @@ test "rejects PAX headers, hard links, bad magic and bad checksums" {
 test "rejects a long name larger than the name buffer" {
     const bytes = try testArchive(struct {
         fn build(w: *std.tar.Writer) anyerror!void {
-            try w.writeFileBytes("n" ** 2000, "x", .{ .mtime = 0 });
+            try w.writeFileBytes(repeated('n', 2000), "x", .{ .mtime = 0 });
         }
     }.build);
     defer testing.allocator.free(bytes);

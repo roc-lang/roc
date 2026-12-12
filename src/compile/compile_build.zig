@@ -4780,3 +4780,20 @@ test "findModuleByQualifiedNameInPackage strictly preserves shorthand identity a
     const null_pkg_res = env.findModuleByQualifiedNameInPackage(null, "dep.RealModule");
     try std.testing.expect(null_pkg_res == null);
 }
+
+/// Environment for the empty-variable cache tests: every cache variable is
+/// set but empty, except HOME.
+fn emptyCacheEnvVar(_: ?*anyopaque, _: std.Io, key: []const u8, allocator: Allocator) CoreCtx.GetEnvVarError![]u8 {
+    if (std.mem.eql(u8, key, "HOME")) return allocator.dupe(u8, "/home/user");
+    return allocator.dupe(u8, "");
+}
+
+test "packagesCacheDir treats empty environment variables as unset" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = CoreCtx.testing(std.testing.allocator, arena.allocator());
+    ctx.vtable.getEnvVar = &emptyCacheEnvVar;
+    const dir = try packagesCacheDir(ctx, arena.allocator());
+    try std.testing.expectEqualStrings("/home/user/.cache/roc/packages", dir);
+}
