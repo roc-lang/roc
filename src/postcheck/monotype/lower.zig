@@ -5685,6 +5685,9 @@ pub const SpecJobWorkerId = union(enum) {
 /// views stay valid while the lane keeps lowering past them.
 const SpecJobStoreEpoch = struct {
     epoch: SpecJobEpoch,
+    /// The workspace's previous captured epoch, which the coordinator absorbs
+    /// first.
+    previous: ?SpecJobEpoch,
     /// The boundaries at which the workspace's previous epoch ended.
     begin_types: Type.Store.EpochBoundary,
     begin_names: names.NameStore.EpochBoundary,
@@ -5747,6 +5750,8 @@ const SpecJobWorkspace = struct {
     const_type_cache: ConstTypeMemo = .empty,
     captured_types: Type.Store.EpochBoundary,
     captured_names: names.NameStore.EpochBoundary,
+    /// The latest epoch whose stores were captured.
+    captured_epoch: ?SpecJobEpoch = null,
     program: ?*Ast.Program = null,
     program_to_workspace: ?Type.Store.TypeRelocation = null,
     workspace_to_program: ?Type.Store.TypeRelocation = null,
@@ -5807,6 +5812,7 @@ const SpecJobWorkspace = struct {
         try self.interface_summaries.sealSegment(epoch);
         const captured: SpecJobStoreEpoch = .{
             .epoch = epoch,
+            .previous = self.captured_epoch,
             .begin_types = self.captured_types,
             .begin_names = self.captured_names,
             .types = self.types.capturePrefix(self.captured_types),
@@ -5814,6 +5820,7 @@ const SpecJobWorkspace = struct {
         };
         self.captured_types = captured.types.boundary();
         self.captured_names = captured.names.boundary();
+        self.captured_epoch = epoch;
         // A backing replaced from now on may be read by this epoch's views,
         // so it stays alive until the coordinator absorbs a later epoch.
         self.superseded.generation = @backingInt(epoch) + 1;
@@ -6000,6 +6007,10 @@ const SpecJobCommitDomain = struct {
     /// The latest settled epoch (see `SpecJobReleases.settled`). Coordinator
     /// only.
     settled: ?SpecJobEpoch = null,
+    /// Epochs of arrived shards still waiting for an earlier epoch of the
+    /// lane to arrive. An executor may deliver one lane's completions out of
+    /// order. Coordinator only.
+    waiting: std.ArrayList(WaitingEpoch) = .empty,
     /// Epochs absorbed when their shards arrived whose summaries are not yet
     /// committed or discarded, ascending. A streaming shard is accepted in
     /// dispatch order, and an early body can be accepted after later epochs
@@ -6008,6 +6019,13 @@ const SpecJobCommitDomain = struct {
     unsettled: std.ArrayList(SpecJobEpoch) = .empty,
 
     const domain_name = "commit domain";
+
+    const WaitingEpoch = struct {
+        epoch: SpecJobStoreEpoch,
+        /// Its shard was discarded before the epoch was absorbed, so its
+        /// summaries settle as it is absorbed.
+        discarded: bool = false,
+    };
 
     fn init(allocator: Allocator) SpecJobCommitDomain {
         return .{
@@ -6028,6 +6046,45 @@ const SpecJobCommitDomain = struct {
         self.name_store = names.NameStore.borrowPrefix(self.allocator, epoch.names);
         self.absorbed = epoch.epoch;
         self.releases.noteAbsorbed(epoch.epoch);
+    }
+
+    /// Take an arrived shard's epoch, and absorb every arrived epoch whose
+    /// predecessor is absorbed, in the lane's epoch order. Each absorbed
+    /// epoch's summaries stay unsettled until its shard is accepted or
+    /// discarded.
+    fn receiveArrived(self: *SpecJobCommitDomain, epoch: *const SpecJobStoreEpoch) Allocator.Error!void {
+        try self.waiting.ensureUnusedCapacity(self.allocator, 1);
+        try self.unsettled.ensureUnusedCapacity(self.allocator, self.waiting.items.len + 1);
+        self.waiting.appendAssumeCapacity(.{ .epoch = epoch.* });
+        var index: usize = 0;
+        while (index < self.waiting.items.len) {
+            const next = self.waiting.items[index];
+            if (next.epoch.previous != self.absorbed) {
+                index += 1;
+                continue;
+            }
+            _ = self.waiting.swapRemove(index);
+            self.absorb(&next.epoch);
+            if (!next.discarded) self.unsettled.appendAssumeCapacity(next.epoch.epoch);
+            index = 0;
+        }
+    }
+
+    /// Whether `epoch`, received through `receiveArrived`, is absorbed.
+    fn absorbedThrough(self: *const SpecJobCommitDomain, epoch: SpecJobEpoch) bool {
+        const absorbed = self.absorbed orelse return false;
+        return @backingInt(epoch) <= @backingInt(absorbed);
+    }
+
+    /// Discard a received epoch's shard before the epoch is absorbed.
+    fn discardWaiting(self: *SpecJobCommitDomain, epoch: SpecJobEpoch) void {
+        for (self.waiting.items) |*waiting| {
+            if (waiting.epoch.epoch == epoch) {
+                waiting.discarded = true;
+                return;
+            }
+        }
+        Common.compilerBug("Monotype discarded an epoch that was neither absorbed nor waiting");
     }
 
     /// Settle `epoch`'s summaries, which the coordinator has committed or
@@ -6060,6 +6117,7 @@ const SpecJobCommitDomain = struct {
         if (self.workspace_to_program) |*relocation| relocation.deinit();
         self.releases.deinit(self.allocator);
         self.unsettled.deinit(self.allocator);
+        self.waiting.deinit(self.allocator);
         self.types.deinit();
         self.name_store.deinit();
         self.* = undefined;
@@ -6106,7 +6164,9 @@ const CompletedSpecJobShard = struct {
     pending: SealedPendingTemplateBody,
     diagnostics: ?*SpecJobDiagnostics,
     diagnostics_committed: bool = false,
-    store_epoch_absorbed: bool = false,
+    /// Its lane domain took `store_epoch`, absorbing it at once or once the
+    /// lane's earlier epochs arrive.
+    store_epoch_received: bool = false,
 
     fn deinit(self: *CompletedSpecJobShard) void {
         const allocator = self.body_draft.allocator;
@@ -8781,25 +8841,37 @@ const Builder = struct {
         if (commit_domain.settle(epoch)) self.unshared_summary_domains.appendAssumeCapacity(commit_domain);
     }
 
-    /// Read a streaming shard's lane domain through its epoch's views as soon
-    /// as the shard arrives. A lane runs its tasks one after another and files
-    /// each completion before it starts the next task, so arrival order is
-    /// the lane's epoch order, whichever order the shards are accepted in.
-    fn absorbArrivedShard(shard: *CompletedSpecJobShard) Allocator.Error!void {
-        if (shard.store_epoch_absorbed) Common.compilerBug("Monotype specialization shard store epoch was absorbed more than once");
-        const commit_domain = shard.commit_domain;
-        try commit_domain.unsettled.ensureUnusedCapacity(commit_domain.allocator, 1);
-        commit_domain.absorb(&shard.store_epoch);
-        shard.store_epoch_absorbed = true;
-        commit_domain.unsettled.appendAssumeCapacity(shard.store_epoch.epoch);
+    /// Hand a streaming shard's epoch to its lane domain as soon as the shard
+    /// arrives, so the coordinator reads the lane through it in the lane's
+    /// epoch order, whichever order the shards are accepted in.
+    fn receiveArrivedShard(shard: *CompletedSpecJobShard) Allocator.Error!void {
+        if (shard.store_epoch_received) Common.compilerBug("Monotype specialization shard store epoch arrived more than once");
+        try shard.commit_domain.receiveArrived(&shard.store_epoch);
+        shard.store_epoch_received = true;
     }
 
-    /// Absorb a shard's epoch unless it was absorbed on arrival, and queue its
-    /// summaries for sharing.
+    /// Whether the next ring entry in dispatch order can be accepted: its
+    /// body is lowered, and its lane domain can be read through its epoch.
+    fn specJobContextAcceptable(context: *const SpecJobTaskContext) bool {
+        if (!context.completed) return false;
+        const shard = if (context.shard) |*shard| shard else return true;
+        return shardEpochReady(shard);
+    }
+
+    /// Whether a shard's lane domain can be read through its epoch: every
+    /// earlier epoch of its lane has arrived.
+    fn shardEpochReady(shard: *const CompletedSpecJobShard) bool {
+        return !shard.store_epoch_received or shard.commit_domain.absorbedThrough(shard.store_epoch.epoch);
+    }
+
+    /// Absorb a shard's epoch unless it arrived through `receiveArrivedShard`,
+    /// and queue its summaries for sharing.
     fn acceptShardEpoch(self: *Builder, shard: *CompletedSpecJobShard) Allocator.Error!void {
-        if (!shard.store_epoch_absorbed) {
+        if (!shard.store_epoch_received) {
             shard.commit_domain.absorb(&shard.store_epoch);
-            shard.store_epoch_absorbed = true;
+            shard.store_epoch_received = true;
+        } else if (!shard.commit_domain.absorbedThrough(shard.store_epoch.epoch)) {
+            Common.compilerBug("Monotype accepted a shard before its lane epoch was absorbed");
         }
         try self.queueEpochSummaries(shard.commit_domain, shard.store_epoch.epoch);
     }
@@ -11083,7 +11155,7 @@ const Builder = struct {
             }
             // Accept one deterministic entry, then give free lanes the newly
             // discovered work before accepting another buffered successor.
-            if (accepted < submitted and contexts[accepted % capacity].completed) {
+            if (accepted < submitted and specJobContextAcceptable(&contexts[accepted % capacity])) {
                 const context = &contexts[accepted % capacity];
                 try self.runDeferredBodyCopy(&deferred_copy);
                 var commit_scope = ParallelCoordinatorTimingScope.begin(self.timing);
@@ -11210,7 +11282,7 @@ const Builder = struct {
         job.task.completed = true;
         if (job.task.shard) |*shard| {
             if (!shard.worker_id.isExecutor(completion.worker_id)) Common.compilerBug("post-check executor changed specialization worker ownership");
-            if (mode == .accepting) try absorbArrivedShard(shard);
+            if (mode == .accepting) try receiveArrivedShard(shard);
         }
         self.recordParallelWorkerWork(@as(*[1]SpecJobTaskContext, &job.task));
         if (job.adopted_slot) |slot| {
@@ -11228,7 +11300,13 @@ const Builder = struct {
     /// summaries, and free its slot.
     fn discardEarlySpecJob(self: *Builder, early: *EarlySpecJobs, job: *EarlySpecJob) Allocator.Error!void {
         if (job.task.shard) |*shard| {
-            if (shard.store_epoch_absorbed) try self.queueEpochSummaries(shard.commit_domain, shard.store_epoch.epoch);
+            if (shard.store_epoch_received) {
+                if (shard.commit_domain.absorbedThrough(shard.store_epoch.epoch)) {
+                    try self.queueEpochSummaries(shard.commit_domain, shard.store_epoch.epoch);
+                } else {
+                    shard.commit_domain.discardWaiting(shard.store_epoch.epoch);
+                }
+            }
         }
         if (self.timing) |timing| timing.parallel.specialization_tasks_discarded_early +%= 1;
         early.release(job, self.allocator);
@@ -11497,7 +11575,7 @@ const Builder = struct {
         context.completed = true;
         if (context.shard) |*shard| {
             if (!shard.worker_id.isExecutor(completion.worker_id)) Common.compilerBug("post-check executor changed specialization worker ownership");
-            if (mode == .accepting) try absorbArrivedShard(shard);
+            if (mode == .accepting) try receiveArrivedShard(shard);
         }
         self.recordParallelWorkerWork(contexts[completion.id..][0..1]);
         self.recordRetainedSpecShardPeak(contexts, accepted, submitted);
