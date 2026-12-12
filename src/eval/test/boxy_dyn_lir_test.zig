@@ -1,11 +1,10 @@
 //! Hand-built `.boxy` LIR programs: dynamic locals, type table reads,
 //! dynamic values, dictionaries, and list operations that take an item
 //! descriptor (design.md "`.boxy` Runtime Lowering"). Each runs on the
-//! interpreter, on the LLVM backend, and, where this host has a native code
-//! generator, on the dev backend, all in this process; every backend must
-//! produce the same result bytes. Each is built again at the wasm32 pointer
-//! width and run on the wasm backend, whose module merges the wasm32 Boxy
-//! runtime object.
+//! interpreter, and, where this host runs them, on the LLVM backend and on
+//! the dev backend, all in this process; every backend must produce the same
+//! result bytes. Each is built again at the wasm32 pointer width and run on
+//! the wasm backend, whose module merges the wasm32 Boxy runtime object.
 
 const std = @import("std");
 const base = @import("base");
@@ -14,6 +13,7 @@ const boxy = @import("boxy_runtime");
 const layout_mod = @import("layout");
 const lir = @import("lir");
 const backend = @import("backend");
+const eval_mod = @import("../mod.zig");
 const roc_target = @import("roc_target");
 const Interpreter = @import("../interpreter.zig").Interpreter;
 const RuntimeHostEnv = @import("../runtime_host.zig");
@@ -570,10 +570,12 @@ const Run = struct {
     }
 
     /// The interpreter's result, after checking the LLVM and dev backends'
-    /// match it.
+    /// match it, where this host runs them.
     fn eval(self: *Run, proc_id: LirProcSpecId, ret_layout: layout_mod.Idx) TestError!Interpreter.EvalResult {
         const result = try self.interpreter.eval(.{ .proc_id = proc_id, .ret_layout = ret_layout });
-        try self.expectSame(result, ret_layout, try self.runLlvm(proc_id, ret_layout));
+        if (comptime eval_mod.backendAvailable(.llvm)) {
+            try self.expectSame(result, ret_layout, try self.runLlvm(proc_id, ret_layout));
+        }
         if (comptime !backend.host_lir_codegen_available) return result;
         try self.expectSame(result, ret_layout, try self.runDev(proc_id, ret_layout));
         return result;

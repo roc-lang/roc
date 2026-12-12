@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const backend = @import("backend");
+const llvm_compile = @import("llvm_compile");
 
 /// Backend-neutral execution contract for inspect-wrapped LIR roots.
 pub const InspectedRun = @import("inspected_run.zig");
@@ -24,8 +25,16 @@ pub fn backendAvailable(backend_kind: EvalBackend) bool {
         // use bytebox.
         .wasm => builtin.target.os.tag == .freestanding or @sizeOf(usize) >= 8,
         .dev => backend.host_lir_codegen_available,
-        .llvm => builtin.target.os.tag != .freestanding,
+        .llvm => llvmRunsInProcessOn(builtin.target.os.tag, builtin.target.cpu.arch, builtin.target.ptrBitWidth()),
     };
+}
+
+/// Whether a host with this OS, architecture and pointer width can compile
+/// procedures with LLVM and run them in this process: it needs LLVM, which
+/// freestanding builds lack, and the LLVM backend must compile procedures for
+/// it (`MonoLlvmCodeGen.compilesProceduresFor`).
+fn llvmRunsInProcessOn(os_tag: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, ptr_bit_width: u16) bool {
+    return os_tag != .freestanding and llvm_compile.MonoLlvmCodeGen.compilesProceduresFor(arch, ptr_bit_width);
 }
 
 test "the wasm backend is available on hosted builds only when usize is 64-bit" {
@@ -34,6 +43,19 @@ test "the wasm backend is available on hosted builds only when usize is 64-bit" 
         try std.testing.expect(!backendAvailable(.wasm));
     } else {
         try std.testing.expect(backendAvailable(.wasm));
+    }
+}
+
+test "LLVM runs in process on hosted 64-bit hosts, not on 32-bit or freestanding ones" {
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, ptr_bit_width: u16, runs: bool }{
+        .{ .os_tag = .linux, .arch = .arm, .ptr_bit_width = 32, .runs = false },
+        .{ .os_tag = .linux, .arch = .x86, .ptr_bit_width = 32, .runs = false },
+        .{ .os_tag = .linux, .arch = .x86_64, .ptr_bit_width = 64, .runs = true },
+        .{ .os_tag = .macos, .arch = .aarch64, .ptr_bit_width = 64, .runs = true },
+        .{ .os_tag = .freestanding, .arch = .wasm32, .ptr_bit_width = 32, .runs = false },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.runs, llvmRunsInProcessOn(case.os_tag, case.arch, case.ptr_bit_width));
     }
 }
 
