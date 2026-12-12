@@ -14763,6 +14763,9 @@ const Builder = struct {
                 Common.invariant("checked modules disagreed on the builtin Try definition identity");
             }
         } else {
+            // An early request's name store is freed with the request, so a
+            // nominal seen while shaping one is not the one the builder keeps.
+            if (self.shaping_early_request) |request| if (name_store == &request.names) return;
             self.builtin_try_def = .{ .name_store = name_store, .def = def };
         }
     }
