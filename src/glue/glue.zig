@@ -52,6 +52,7 @@ const RocStr = builtins.str.RocStr;
 const RocList = builtins.list.RocList;
 
 const eval_mod = @import("eval");
+const unbundle = @import("unbundle");
 
 /// Backend used to execute the glue spec.
 pub const GlueOpt = enum {
@@ -361,21 +362,30 @@ fn rocGlueInner(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, 
         return;
     }
 
-    std.Io.Dir.cwd().createDirPath(std_io, args.output_dir) catch {
+    // Each name is a file to create in the output directory, so every name
+    // is checked before any file is written.
+    for (files) |file| {
+        if (!unbundle.isPortableFileName(file.name)) {
+            stderr.print("Error: The glue spec returned the file name \"{s}\", which is not a plain file name. Each file name must name a file directly inside the output directory.\n", .{file.name}) catch {};
+            return error.CompilationFailed;
+        }
+    }
+
+    var output_dir = std.Io.Dir.cwd().createDirPathOpen(std_io, args.output_dir, .{}) catch {
         printPath(gpa, stderr, "Error: Could not create output directory: {s}\n", args.output_dir, args.report_config) catch {};
         return error.CompilationFailed;
     };
+    defer output_dir.close(std_io);
 
     stdout.print("Glue spec returned {d} file(s):\n", .{files.len}) catch {};
     for (files) |file| {
-        const file_name = file.name;
-        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file_name }) catch {
+        const file_path = std.fs.path.join(gpa, &.{ args.output_dir, file.name }) catch {
             return error.OutOfMemory;
         };
         defer gpa.free(file_path);
 
-        std.Io.Dir.cwd().writeFile(std_io, .{
-            .sub_path = file_path,
+        output_dir.writeFile(std_io, .{
+            .sub_path = file.name,
             .data = file.content,
         }) catch {
             printPath(gpa, stderr, "Error: Could not write file '{s}'\n", file_path, args.report_config) catch {};
@@ -1009,7 +1019,27 @@ fn loadVerifiedGluePlugin(
     expected: *const GluePluginStampV1,
     report_errors: bool,
 ) GlueError!eval_mod.object_image.Image {
-    var image = eval_mod.object_image.load(gpa, plugin.bytes) catch |err| switch (err) {
+    var parse_arena = std.heap.ArenaAllocator.init(gpa);
+    defer parse_arena.deinit();
+    const parsed = eval_mod.object_image.parse(parse_arena.allocator(), plugin.bytes) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+
+    // The stamp is plain data, so it is compared before any of the plugin's
+    // code is mapped, let alone run.
+    const actual = parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1));
+    if (actual == null or !std.mem.eql(u8, actual.?, std.mem.asBytes(expected))) {
+        if (report_errors) {
+            stderr.print("Error verifying the compiled glue plugin stamp: GluePluginStampMismatch\n", .{}) catch {};
+        }
+        return error.GluePluginStampMismatch;
+    }
+
+    return eval_mod.object_image.loadParsed(gpa, parsed) catch |err|
+        return gluePluginLoadFailed(stderr, err, report_errors);
+}
+
+fn gluePluginLoadFailed(stderr: *std.Io.Writer, err: eval_mod.object_image.LoadError, report_errors: bool) GlueError {
+    switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedObject,
         error.MalformedObject,
@@ -1023,23 +1053,6 @@ fn loadVerifiedGluePlugin(
             }
             return error.GluePluginUnavailable;
         },
-    };
-    errdefer image.deinit();
-    verifyGluePluginStamp(&image, expected) catch |err| {
-        if (report_errors) {
-            stderr.print("Error verifying the compiled glue plugin stamp: {s}\n", .{@errorName(err)}) catch {};
-        }
-        return err;
-    };
-    return image;
-}
-
-fn verifyGluePluginStamp(image: *const eval_mod.object_image.Image, expected: *const GluePluginStampV1) GlueError!void {
-    const StampFn = *const fn () callconv(.c) *const GluePluginStampV1;
-    const stamp_fn = image.lookup(StampFn, "roc_plugin_stamp_v1") orelse return error.GluePluginStampMismatch;
-    const actual = stamp_fn();
-    if (!std.mem.eql(u8, std.mem.asBytes(actual), std.mem.asBytes(expected))) {
-        return error.GluePluginStampMismatch;
     }
 }
 
@@ -1098,6 +1111,41 @@ test "glue plugin output hash includes specialization strategy" {
     const lss_hash = gluePluginOutputHash(executable_identity, gluePluginStamp(executable_identity, .lss));
     const boxy_hash = gluePluginOutputHash(executable_identity, gluePluginStamp(executable_identity, .boxy));
     try std.testing.expect(!std.mem.eql(u8, &lss_hash, &boxy_hash));
+}
+
+// A plugin's stamp is data outside its code, so a plugin built for another
+// compiler is refused before any of its code is mapped or run.
+test "glue plugin stamp is read-only data checked before loading" {
+    if (builtin.target.os.tag == .freestanding) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var diagnostics = std.Io.Writer.Allocating.init(gpa);
+    defer diagnostics.deinit();
+    var spec = compileGlueSpec(gpa, &diagnostics.writer, "src/glue/src/DebugGlue.roc", true, reporting.ReportingConfig.initMarkdown(), .lss, std.testing.io) catch |err| {
+        std.debug.print("{s}", .{diagnostics.written()});
+        return err;
+    };
+    defer spec.deinit(gpa);
+    const stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .lss);
+    const plugin = BuiltGluePlugin{ .bytes = try buildGluePlugin(gpa, &spec.lowered, .{
+        .root = CheckedArtifact.loweringViewWithRelations(spec.root_artifact, spec.relation_artifacts),
+        .imports = spec.imported_artifacts,
+    }, spec.glue_proc, spec.arg_layouts, stamp, .size, std.testing.io) };
+    defer plugin.deinit(gpa);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = try eval_mod.object_image.parse(arena.allocator(), plugin.bytes);
+    for (parsed.symbols) |symbol| {
+        if (!std.mem.eql(u8, symbol.name, "roc_plugin_stamp_v1")) continue;
+        try std.testing.expect(symbol.kind == .defined and symbol.global);
+        try std.testing.expect(parsed.sections[symbol.section].kind == .readonly);
+    }
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&stamp), parsed.globalBytes("roc_plugin_stamp_v1", @sizeOf(GluePluginStampV1)).?);
+
+    var image = try loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &stamp, false);
+    image.deinit();
+    const other_stamp = gluePluginStamp(spec.root_artifact.executableIdentity(), .boxy);
+    try std.testing.expectError(error.GluePluginStampMismatch, loadVerifiedGluePlugin(gpa, &diagnostics.writer, plugin, &other_stamp, false));
 }
 
 fn hashTarget() [32]u8 {

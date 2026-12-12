@@ -153,6 +153,24 @@ pub const Parsed = struct {
     sections: []Section,
     symbols: []Symbol,
     relocations: []Relocation,
+
+    /// The `len` bytes the global symbol `name` defines, read from the object
+    /// without loading it. Null when the object defines no global of that
+    /// name, when the bytes are not all in its section's file bytes, or when
+    /// a relocation patches them, since then they are not the loaded value.
+    pub fn globalBytes(self: Parsed, name: []const u8, len: usize) ?[]const u8 {
+        for (self.symbols) |symbol| {
+            if (symbol.kind != .defined or !symbol.global or !std.mem.eql(u8, symbol.name, name)) continue;
+            const bytes = self.sections[symbol.section].bytes;
+            if (symbol.value > bytes.len or len > bytes.len - symbol.value) return null;
+            const start: usize = @intCast(symbol.value);
+            for (self.relocations) |reloc| {
+                if (reloc.section == symbol.section and reloc.offset >= start and reloc.offset < start + len) return null;
+            }
+            return bytes[start..][0..len];
+        }
+        return null;
+    }
 };
 
 pub const Format = enum { elf, macho, coff };
@@ -173,8 +191,13 @@ pub const Image = struct {
     pub fn load(gpa: Allocator, object_bytes: []const u8, resolver: Resolver) LoadError!Image {
         var parse_arena = std.heap.ArenaAllocator.init(gpa);
         defer parse_arena.deinit();
-        const parsed = try parse(parse_arena.allocator(), object_bytes);
+        return loadParsed(gpa, try parse(parse_arena.allocator(), object_bytes), resolver);
+    }
 
+    /// Load an object `parse` already read, binding its undefined symbols
+    /// through `resolver`. The parsed object and the bytes it was read from
+    /// are only read during the call.
+    pub fn loadParsed(gpa: Allocator, parsed: Parsed, resolver: Resolver) LoadError!Image {
         var loader = Loader{
             .gpa = gpa,
             .parsed = parsed,

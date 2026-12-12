@@ -379,6 +379,23 @@ pub fn pathHasUnbundleErr(path: []const u8) ?PathValidationError {
     return .{ .path = path, .reason = reason };
 }
 
+/// Whether `name` is a single file name, with no directory part, that the
+/// archive path rules accept, so that every supported OS can create it as a
+/// file inside a given directory.
+pub fn isPortableFileName(name: []const u8) bool {
+    if (std.mem.findAny(u8, name, "/\\") != null) return false;
+    return pathInvalidReason(name) == null;
+}
+
+test "isPortableFileName accepts only single portable file names" {
+    for ([_][]const u8{ "roc_platform_abi.h", ".gitignore", "a b.txt" }) |name| {
+        try std.testing.expect(isPortableFileName(name));
+    }
+    for ([_][]const u8{ "", ".", "..", "../x", "a/b", "a\\b", "/x", "C:x", "CON", "nul.txt", "x.", "x ", "a\x00b" }) |name| {
+        try std.testing.expect(!isPortableFileName(name));
+    }
+}
+
 fn pathInvalidReason(path: []const u8) ?PathValidationReason {
     if (path.len == 0) return .empty_path;
     if (path.len > format.TAR_PATH_MAX_LENGTH) return .path_too_long;

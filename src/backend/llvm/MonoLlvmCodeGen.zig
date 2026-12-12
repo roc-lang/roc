@@ -316,7 +316,9 @@ pub const MonoLlvmCodeGen = struct {
     /// Layout store for resolving composite type layouts (records, tuples).
     /// Set by the evaluator before calling generateCode.
     layout_store: ?*const layout.Store = null,
-    /// Optional compiler-plugin stamp bytes exported by generated shared libs.
+    /// Optional compiler-plugin stamp bytes, exported as the read-only data
+    /// symbol `roc_plugin_stamp_v1` so a loader can check them before it
+    /// runs any of the plugin's code.
     plugin_stamp_bytes: ?[]const u8 = null,
     plugin_stamp_alignment: u32 = 1,
 
@@ -1188,7 +1190,7 @@ pub const MonoLlvmCodeGen = struct {
             );
         }
 
-        try self.emitPluginStampFunction();
+        try self.emitPluginStamp();
 
         if (self.enable_default_platform_runtime) {
             try self.emitDefaultPlatformBacktraceTable();
@@ -3500,47 +3502,23 @@ pub const MonoLlvmCodeGen = struct {
         try self.finishCurrentWipFunction();
     }
 
-    fn emitPluginStampFunction(self: *MonoLlvmCodeGen) Error!void {
+    fn emitPluginStamp(self: *MonoLlvmCodeGen) Error!void {
         const stamp_bytes = self.plugin_stamp_bytes orelse return;
         const builder = self.builder orelse return error.CompilationFailed;
-        const ptr_ty = builder.ptrType(.default) catch return error.OutOfMemory;
         const stamp_ty = builder.arrayType(stamp_bytes.len, .i8) catch return error.OutOfMemory;
 
         const stamp_var = builder.addVariable(
-            builder.strtabString("roc_plugin_stamp_v1_bytes") catch return error.OutOfMemory,
+            try self.exportedFunctionName(builder, "roc_plugin_stamp_v1"),
             stamp_ty,
             .default,
         ) catch return error.OutOfMemory;
-        stamp_var.ptrConst(builder).global.setLinkage(.internal, builder);
+        stamp_var.ptrConst(builder).global.setLinkage(.external, builder);
         stamp_var.setMutability(.constant, builder);
         stamp_var.setAlignment(LlvmBuilder.Alignment.fromByteUnits(self.plugin_stamp_alignment), builder);
         stamp_var.setInitializer(
             builder.stringConst(builder.string(stamp_bytes) catch return error.OutOfMemory) catch return error.OutOfMemory,
             builder,
         ) catch return error.OutOfMemory;
-
-        const stamp_fn_ty = builder.fnType(ptr_ty, &.{}, .normal) catch return error.OutOfMemory;
-        const stamp_fn_name = try self.exportedFunctionName(builder, "roc_plugin_stamp_v1");
-        const stamp_fn = builder.addFunction(stamp_fn_ty, stamp_fn_name, .default) catch return error.OutOfMemory;
-        stamp_fn.setLinkage(.external, builder);
-        self.configureExportCallConv(stamp_fn, builder);
-
-        const outer_wip = self.wip;
-        const outer_rc_scratch = self.rc_arg_scratch;
-        defer {
-            self.wip = outer_wip;
-            self.rc_arg_scratch = outer_rc_scratch;
-        }
-
-        var wip = LlvmBuilder.WipFunction.init(builder, .{ .function = stamp_fn, .strip = builder.strip }) catch return error.OutOfMemory;
-        defer wip.deinit();
-        self.wip = &wip;
-        self.rc_arg_scratch = null;
-
-        const entry = wip.block(0, "entry") catch return error.OutOfMemory;
-        wip.cursor = .{ .block = entry };
-        _ = wip.ret(stamp_var.toValue(builder)) catch return error.OutOfMemory;
-        try self.finishCurrentWipFunction();
     }
 
     fn createBuilder(self: *MonoLlvmCodeGen, name: []const u8) Error!LlvmBuilder {

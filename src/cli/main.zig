@@ -7526,9 +7526,10 @@ fn urlDefaultOutputBasename(url: []const u8) ?[]const u8 {
     var it = std.mem.splitBackwardsScalar(u8, parsed.url_id.prefix(url), '/');
     while (it.next()) |segment| {
         if (segment.len == 0) continue;
-        // The host segment can carry a port; a colon is not a usable filename
-        // on Windows, so fall back to the module name instead.
-        if (std.mem.findScalar(u8, segment, ':') != null) return null;
+        // The output is created in the working directory under this name, so
+        // anything but a plain, visible file name (a host segment carrying a
+        // port, a backslash, `..`, a dotfile) falls back to the module name.
+        if (!unbundle.isPortableFileName(segment) or segment[0] == '.') return null;
         return segment;
     }
     return null;
@@ -7847,6 +7848,7 @@ fn formatPathValidationReason(reason: unbundle.PathValidationReason) []const u8 
 fn discoverAndAddBundleInputs(
     ctx: *CliCtx,
     abs_entry: []const u8,
+    bundle_root: []const u8,
     source_paths: *std.ArrayList([]const u8),
     stderr: anytype,
 ) CliMainError!void {
@@ -7914,6 +7916,23 @@ fn discoverAndAddBundleInputs(
                         env.fileDependencyRelativePath(dep),
                     });
                     if (bundled_set.contains(dep_path)) continue;
+                    // The bundle stores the file under its logical path but
+                    // packs the bytes found where that path really leads, so
+                    // a symlink must not lead out of the bundle root.
+                    const real_path = std.Io.Dir.cwd().realPathFileAlloc(ctx.io.std_io, dep_path, ctx.arena) catch |err| {
+                        try stderr.print("Error: Could not resolve file '{s}': {}\n", .{ dep_path, err });
+                        return error.InvalidPath;
+                    };
+                    _ = bundleArchivePath(ctx.arena, bundle_root, real_path) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidPath => {
+                            try stderr.print(
+                                "Error: Cannot bundle '{s}' because it is outside the entry point directory '{s}'.\n",
+                                .{ real_path, bundle_root },
+                            );
+                            return error.InvalidPath;
+                        },
+                    };
                     try source_paths.append(ctx.arena, dep_path);
                     try bundled_set.put(dep_path, {});
                 }
@@ -8056,7 +8075,7 @@ pub fn rocBundle(ctx: *CliCtx, args: cli_args.BundleArgs) CliMainError!void {
 
     // Discover transitive modules and their recorded file imports, including
     // modules exposed by a `package [...]` header, and add their source paths.
-    try discoverAndAddBundleInputs(ctx, entry_source_path, &source_paths, stderr);
+    try discoverAndAddBundleInputs(ctx, entry_source_path, bundle_root_path, &source_paths, stderr);
 
     var entries = std.ArrayList(bundle.Entry).empty;
     defer entries.deinit(ctx.arena);

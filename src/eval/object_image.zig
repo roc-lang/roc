@@ -15,10 +15,17 @@ const Allocator = std.mem.Allocator;
 
 pub const Image = relocatable_loader.Image;
 pub const LoadError = relocatable_loader.LoadError;
+pub const Parsed = relocatable_loader.Parsed;
+pub const parse = relocatable_loader.parse;
 
 /// Load `object_bytes` against this compiler's host.
 pub fn load(gpa: Allocator, object_bytes: []const u8) LoadError!Image {
     return Image.load(gpa, object_bytes, .{ .resolve = resolveHostSymbol });
+}
+
+/// Load an object `parse` already read against this compiler's host.
+pub fn loadParsed(gpa: Allocator, parsed: Parsed) LoadError!Image {
+    return Image.loadParsed(gpa, parsed, .{ .resolve = resolveHostSymbol });
 }
 
 fn resolveHostSymbol(_: ?*anyopaque, name: []const u8) ?usize {
