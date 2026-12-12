@@ -1592,11 +1592,6 @@ pub const Instantiator = struct {
         return machine.value_stack.pop().?;
     }
 
-    /// Copy the head of one var: resolve it, reuse an existing substitution,
-    /// share it when rank says so, and otherwise mint + register the
-    /// placeholder and either fill it immediately (contents with no children)
-    /// or push the frame that will fill it. Returns true when the result var
-    /// is already on the value stack; false when a frame was pushed.
     /// Request the copy of a record's or tag union's row `ext`, which is
     /// `kept_row_tail` itself when it is that variable.
     fn requestRowExt(self: *Self, ext: Var) std.mem.Allocator.Error!bool {
@@ -1609,6 +1604,11 @@ pub const Instantiator = struct {
         return self.requestVar(ext, false);
     }
 
+    /// Copy the head of one var: resolve it, reuse an existing substitution,
+    /// share it when rank says so, and otherwise mint + register the
+    /// placeholder and either fill it immediately (contents with no children)
+    /// or push the frame that will fill it. Returns true when the result var
+    /// is already on the value stack; false when a frame was pushed.
     fn requestVar(
         self: *Self,
         initial_var: Var,

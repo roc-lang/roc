@@ -17507,8 +17507,9 @@ const EvidencePass = struct {
         // exactly like an unpaired receiver.
         const fresh_fn = self.pairForResolved(pairs, fn_root) orelse param.constraint.fn_var;
         // A requirement a row variable holds is about the record or tag union
-        // that row ends: at this use, the value its method's copy is called on
-        // (design.md "Methods On Open Rows").
+        // that row ends: at this use, that value's copy, which is paired like
+        // a callable, so an unpaired value is shared with the use (design.md
+        // "Methods On Open Rows").
         if (param.constraint.openRowValue()) |value| {
             const fresh_value = self.pairForResolved(pairs, self.types.resolveVar(value).var_) orelse value;
             return try self.evidenceContext(param, fresh_value, fresh_fn);

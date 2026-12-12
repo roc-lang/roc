@@ -1915,33 +1915,33 @@ pub const StaticDispatchConstraint = struct {
         _,
 
         pub fn ofNumeral(idx: NumeralInfo.OptIdx) Extra {
-            return @enumFromInt(@intFromEnum(idx));
+            return @fromBackingInt(@intCast(@backingInt(idx)));
         }
 
         pub fn ofInterpolation(idx: InterpolationMetadata.OptIdx) Extra {
-            return @enumFromInt(@intFromEnum(idx));
+            return @fromBackingInt(@intCast(@backingInt(idx)));
         }
 
         pub fn ofOpenRowValue(value: Var) Extra {
-            return @enumFromInt(@intFromEnum(value));
+            return @fromBackingInt(@intCast(@backingInt(value)));
         }
     };
 
     /// A numeric literal conversion's facts, or `none` for any other kind.
     pub fn numeralIdx(self: Self) NumeralInfo.OptIdx {
-        return if (self.origin.literalKind() == .numeral) @enumFromInt(@intFromEnum(self.extra)) else .none;
+        return if (self.origin.literalKind() == .numeral) @fromBackingInt(@intCast(@backingInt(self.extra))) else .none;
     }
 
     /// An interpolated string conversion's metadata, or `none` for any other
     /// kind.
     pub fn interpolationIdx(self: Self) InterpolationMetadata.OptIdx {
-        return if (self.origin.literalKind() == .interpolation) @enumFromInt(@intFromEnum(self.extra)) else .none;
+        return if (self.origin.literalKind() == .interpolation) @fromBackingInt(@intCast(@backingInt(self.extra))) else .none;
     }
 
     /// The record or tag union a requirement a row variable holds is about;
     /// null for any other kind.
     pub fn openRowValue(self: Self) ?Var {
-        return if (self.receiver == .open_row_value) @enumFromInt(@intFromEnum(self.extra)) else null;
+        return if (self.receiver == .open_row_value) @fromBackingInt(@intCast(@backingInt(self.extra))) else null;
     }
 
     /// This constraint held by a row variable as a requirement about `value`.

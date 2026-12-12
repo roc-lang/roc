@@ -2649,7 +2649,6 @@ comptime {
     std.debug.assert(@sizeOf(SchemeRequirementCandidate) == 52);
 }
 
-/// The first and last candidates of one owner's chain.
 /// The type a scheme requirement candidate's codec is derived for: its
 /// receiver, or for a requirement a row variable holds, the record or tag
 /// union it is about (design.md "Methods On Open Rows").
@@ -2657,6 +2656,7 @@ fn schemeCandidateCodecReceiver(candidate: SchemeRequirementCandidate) Var {
     return candidate.constraint.openRowValue() orelse candidate.receiver_var;
 }
 
+/// The first and last candidates of one owner's chain.
 const SchemeRequirementCandidateChain = struct {
     first: u32,
     last: u32,

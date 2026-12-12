@@ -11,8 +11,13 @@ const roc_target = @import("roc_target");
 const compile_build = @import("../compile_build.zig");
 const BuildEnv = compile_build.BuildEnv;
 
+const CheckErrorsError = compile_build.InitError ||
+    compile_build.BuildRootError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    std.Io.Dir.WriteFileError;
+
 /// Check `source` as `file_name` and count the errors it reports.
-fn checkErrors(file_name: []const u8, source: []const u8) !usize {
+fn checkErrors(file_name: []const u8, source: []const u8) CheckErrorsError!usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
