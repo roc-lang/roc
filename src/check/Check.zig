@@ -38982,7 +38982,6 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
         if (self.erroneous_value_exprs.contains(expr_idx)) return .done;
 
         const cond_constructed_tags = try self.scrutineeConstructedTags(match.cond);
-        if (cond_constructed_tags) |constructed_tags| try self.closeFreeNeverConstructedPayloadVars(cond_var, constructed_tags, env, match_region);
 
         var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
         defer open_cache.deinit();
@@ -39020,7 +39019,7 @@ fn resumeMatchCheck(self: *Self, task: *ExprTask, state: *MatchCheck, env: *Env,
                     try branch_patterns.append(self.gpa, self.cir.store.getMatchBranchPattern(branch_pattern_idx).pattern);
                 }
             }
-            if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, env, match_region)) break attempt;
+            if (!try self.closeFreeUncoveredPayloadVars(branch_patterns.items, cond_constructed_tags, env, match_region)) break attempt;
         };
 
         try self.closeExhaustiveVars(result, env, match_region, expr_idx);
@@ -40637,19 +40636,27 @@ fn scrutineeConstructedTags(self: *Self, expr: CIR.Expr.Idx) Allocator.Error!?[]
 /// match or destructure leave uncovered, in every union they test, and return
 /// whether any closed (design.md "Free Payload Variables Close Per Use").
 /// Called for a match or destructure the exhaustiveness analysis found not
-/// exhaustive.
-fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, env: *Env, region: Region) Allocator.Error!bool {
+/// exhaustive. `constructed_tags` are the root tags the scrutinee's value
+/// expression constructs, when it is a tag construction: a root alternative
+/// it never constructs needs no branch, so its payload is left undecided.
+fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx, constructed_tags: ?[]const Ident.Idx, env: *Env, region: Region) Allocator.Error!bool {
     // The type of each tag pattern, nested ones included, is the union it
-    // tests. A pattern that binds or ignores a value tests nothing.
+    // tests. A pattern that binds or ignores a value tests nothing. A tag
+    // pattern reached without passing through another pattern's payload,
+    // element or field tests the scrutinee's own union.
     var tested_unions: std.ArrayListUnmanaged(Var) = .empty;
     defer tested_unions.deinit(self.gpa);
     var tested_tags: std.ArrayListUnmanaged(exhaustive.ExcludedTag) = .empty;
     defer tested_tags.deinit(self.gpa);
-    var pending: std.ArrayListUnmanaged(CIR.Pattern.Idx) = .empty;
+    var root_unions: std.ArrayListUnmanaged(Var) = .empty;
+    defer root_unions.deinit(self.gpa);
+    const Pending = struct { pattern: CIR.Pattern.Idx, root: bool };
+    var pending: std.ArrayListUnmanaged(Pending) = .empty;
     defer pending.deinit(self.gpa);
-    try pending.appendSlice(self.gpa, patterns);
-    while (pending.pop()) |pattern_idx| {
+    for (patterns) |pattern_idx| try pending.append(self.gpa, .{ .pattern = pattern_idx, .root = true });
+    while (pending.pop()) |item| {
         const store = &self.cir.store;
+        const pattern_idx = item.pattern;
         switch (store.patternKind(pattern_idx)) {
             .assign,
             .var_assign,
@@ -40665,39 +40672,39 @@ fn closeFreeUncoveredPayloadVars(self: *Self, patterns: []const CIR.Pattern.Idx,
             .runtime_error,
             .deferred_import_ref,
             => {},
-            .as => try pending.append(self.gpa, store.patternView(pattern_idx).as.get(.pattern)),
-            .nominal => try pending.append(self.gpa, store.patternView(pattern_idx).nominal.get(.backing_pattern)),
-            .nominal_external => try pending.append(self.gpa, store.patternView(pattern_idx).nominal_external.get(.backing_pattern)),
-            .list => try pending.appendSlice(self.gpa, store.slicePatterns(store.patternView(pattern_idx).list.get(.patterns))),
-            .tuple => try pending.appendSlice(self.gpa, store.slicePatterns(store.patternView(pattern_idx).tuple.get(.patterns))),
+            .as => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).as.get(.pattern), .root = item.root }),
+            .nominal => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).nominal.get(.backing_pattern), .root = item.root }),
+            .nominal_external => try pending.append(self.gpa, .{ .pattern = store.patternView(pattern_idx).nominal_external.get(.backing_pattern), .root = item.root }),
+            .list => for (store.slicePatterns(store.patternView(pattern_idx).list.get(.patterns))) |elem| {
+                try pending.append(self.gpa, .{ .pattern = elem, .root = false });
+            },
+            .tuple => for (store.slicePatterns(store.patternView(pattern_idx).tuple.get(.patterns))) |elem| {
+                try pending.append(self.gpa, .{ .pattern = elem, .root = false });
+            },
             .record_destructure => for (store.sliceRecordDestructs(store.patternView(pattern_idx).record_destructure.get(.destructs))) |destruct_idx| {
-                try pending.append(self.gpa, store.getRecordDestruct(destruct_idx).kind.toPatternIdx());
+                try pending.append(self.gpa, .{ .pattern = store.getRecordDestruct(destruct_idx).kind.toPatternIdx(), .root = false });
             },
             .applied_tag => {
                 const p = store.patternView(pattern_idx).applied_tag.decode();
-                try pending.appendSlice(self.gpa, store.slicePatterns(p.args));
+                for (store.slicePatterns(p.args)) |arg| try pending.append(self.gpa, .{ .pattern = arg, .root = false });
                 try tested_unions.append(self.gpa, ModuleEnv.varFrom(pattern_idx));
                 try tested_tags.append(self.gpa, .{ .union_var = ModuleEnv.varFrom(pattern_idx), .name = p.name });
+                if (item.root) try root_unions.append(self.gpa, ModuleEnv.varFrom(pattern_idx));
             },
         }
     }
     if (tested_unions.items.len == 0) return false;
-    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, env, region);
-}
-
-/// Close the free payload variables of each alternative of a scrutinee's
-/// union that its value expression, a tag construction, never constructs
-/// (design.md "Free Payload Variables Close Per Use").
-fn closeFreeNeverConstructedPayloadVars(self: *Self, value_var: Var, constructed_tags: []const Ident.Idx, env: *Env, region: Region) Allocator.Error!void {
-    var constructed: std.ArrayListUnmanaged(exhaustive.ExcludedTag) = .empty;
-    defer constructed.deinit(self.gpa);
-    for (constructed_tags) |name| try constructed.append(self.gpa, .{ .union_var = value_var, .name = name });
-    _ = try self.closeFreePayloadVars(&.{value_var}, constructed.items, env, region);
+    const constructed_root: ?exhaustive.ConstructedRoot = if (constructed_tags) |tags|
+        .{ .union_vars = root_unions.items, .tags = tags }
+    else
+        null;
+    return try self.closeFreePayloadVars(tested_unions.items, tested_tags.items, constructed_root, env, region);
 }
 
 /// Close each free payload variable of an alternative of `unions` that
-/// `excluded` does not name to the empty tag union, and return whether any
-/// closed.
+/// `excluded` does not name, and that is not a root alternative
+/// `constructed_root` never constructs, to the empty tag union, and return
+/// whether any closed.
 ///
 /// A constructor whose
 /// payload type is an unconstrained flex variable can only hold a value no one
@@ -40710,7 +40717,7 @@ fn closeFreeNeverConstructedPayloadVars(self: *Self, value_var: Var, constructed
 /// parked generated-codec relation (a method choice decides it). A rigid
 /// variable is an enclosing annotation's, so it is never free. Closing a free
 /// variable decides this use's own instance of it.
-fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, env: *Env, region: Region) Allocator.Error!bool {
+fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exhaustive.ExcludedTag, constructed_root: ?exhaustive.ConstructedRoot, env: *Env, region: Region) Allocator.Error!bool {
     self.tested_payload_vars.clearRetainingCapacity();
     {
         var arena = base.SingleThreadArena.init(self.gpa);
@@ -40723,6 +40730,7 @@ fn closeFreePayloadVars(self: *Self, unions: []const Var, excluded: []const exha
             self.exhaustiveBuiltinIdents(&open_cache),
             unions,
             excluded,
+            constructed_root,
             &self.tested_payload_vars,
         );
     }
@@ -40837,7 +40845,6 @@ fn checkPatternExhaustiveness(
     try self.judgeRecordDestructBinds(env);
 
     const value_constructed_tags = if (value_expr_idx) |value_expr| try self.scrutineeConstructedTags(value_expr) else null;
-    if (value_constructed_tags) |constructed_tags| try self.closeFreeNeverConstructedPayloadVars(value_var, constructed_tags, env, region);
 
     var open_cache = exhaustive.NominalOpenCache.initShared(self.gpa, self.sharedNominalDependencies(), &self.argless_inhabitedness);
     defer open_cache.deinit();
@@ -40863,7 +40870,7 @@ fn checkPatternExhaustiveness(
         };
         if (attempt.is_exhaustive or closed_free_payloads) break attempt;
         closed_free_payloads = true;
-        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, env, region)) break attempt;
+        if (!try self.closeFreeUncoveredPayloadVars(&.{pattern_idx}, value_constructed_tags, env, region)) break attempt;
     };
 
     try self.closeExhaustiveVars(result, env, region, null);

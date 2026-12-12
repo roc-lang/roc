@@ -2154,9 +2154,15 @@ fn ctorNeverConstructed(constructed_tags: ?[]const Ident.Idx, union_info: Union,
 /// One alternative, by name, of the union `union_var` is the type of.
 pub const ExcludedTag = struct { union_var: Var, name: Ident.Idx };
 
+/// The root tags a scrutinee's value expression constructs, when it is a tag
+/// construction, and the variables of the tag patterns that test the
+/// scrutinee's own union.
+pub const ConstructedRoot = struct { union_vars: []const Var, tags: []const Ident.Idx };
+
 /// The unconstrained flex variables that make some constructor's payload
 /// empty, for every alternative of each tag union in `unions` that no entry
-/// of `excluded` names.
+/// of `excluded` names and that is not a root alternative `constructed_root`
+/// never constructs.
 ///
 /// Each payload is resolved through the union's own type, not just the
 /// nominal backing type, so `Try(Str, e)` reports `e` as the blocker for
@@ -2167,6 +2173,7 @@ pub fn collectAlternativePayloadBlockers(
     builtin_idents: BuiltinIdents,
     unions: []const Var,
     excluded: []const ExcludedTag,
+    constructed_root: ?ConstructedRoot,
     out: *std.ArrayList(Var),
 ) error{OutOfMemory}!void {
     const type_store = builtin_idents.open_cache.reader(source_store);
@@ -2185,6 +2192,12 @@ pub fn collectAlternativePayloadBlockers(
                 if (excluded_tag.name.eql(alt_name) and source_store.resolveVar(excluded_tag.union_var).var_ == union_root) break true;
             } else false;
             if (alt_excluded) continue;
+            if (constructed_root) |root| {
+                const is_root = for (root.union_vars) |root_var| {
+                    if (source_store.resolveVar(root_var).var_ == union_root) break true;
+                } else false;
+                if (is_root and ctorNeverConstructed(root.tags, union_info, alt)) continue;
+            }
             const arg_types = try getCtorArgTypes(type_store, builtin_idents, union_var, alt.tag_id);
             for (0..arg_types.len()) |offset| {
                 const arg_type = arg_types.get(type_store, offset);

@@ -1281,8 +1281,8 @@ through their Roc backings, whose entries are a `List`. `Box(item)` declares
 exactly when `item` does, as a user wrapper `Wrapped(a) := [W(a)]` does.
 `Try(Str, Box([]))` therefore needs no `Err` branch, and an `Err` branch on it
 is unmatchable. Closing free payload variables reads the same declaration, so
-a free `_` in the `Box(_)` payload of an alternative a use leaves uncovered or
-never constructs closes to `[]` exactly as the `_` of any other wrapper's
+a free `_` in the `Box(_)` payload of an alternative a use leaves uncovered
+closes to `[]` exactly as the `_` of any other wrapper's
 payload does (Free Payload Variables Close Per Use). Nothing constructs or matches a
 `ProvidedByCompiler` tag; post-check stages take these types' representations
 from the compiler, not from the declaration, and Monotype's own
@@ -14648,7 +14648,8 @@ only when the variable is free at the use:
 - Otherwise the checker reads each tag union a tag pattern of the match or
   destructure tests, nested tag patterns included. A pattern that binds or
   ignores a value tests nothing. For every alternative of each such union
-  that no tag pattern of that union names, the unconstrained flex variables
+  that no tag pattern of that union names, other than a root alternative the
+  scrutinee never constructs (below), the unconstrained flex variables
   that make the alternative's payload empty under the constructor-payload
   policy (Potential Inhabitedness Queries) are the candidates
   (`collectAlternativePayloadBlockers`). An alternative a pattern names is
@@ -14693,17 +14694,22 @@ When the scrutinee's value expression is itself a tag construction (through
 blocks, conditionals, matches and nominal wrappers), the tags it constructs
 are a fact about that scrutinee alone: a root constructor it never constructs
 needs no branch (`exhaustive.checkMatch`'s `scrutinee_constructed_tags`).
-Such a constructor holds no value here, so before the analysis its payload
-variables close exactly as an uncovered alternative's do, and only when free
-(`Check.closeFreeNeverConstructedPayloadVars`): `Ok(y) = Err({})` gives `y`
-the type `[]`. A payload variable that is not free is left alone, since it
-may be shared with anything, such as a parameter bound by the pattern for it.
-In `f = |n| match Oops { Oops => n, Zero(p) => p }` the type of `p` is the
-type of `n`, `f` is `a -> a`, and the `Zero` branch is reported by
-Pattern-Only Tags.
+Since the analysis needs nothing decided about such a constructor, its payload
+variables are never closed by the match or destructure, even when the
+analysis finds the match not exhaustive for another reason. They may be shared
+with anything: a parameter, a local in scope, the match's result, or a later
+use of a variable the pattern binds, and a use relates none of those until
+after the match is checked. The variable keeps whatever the rest of the
+definition infers for it, so the result never depends on statement order. In
+`f = |n| match Oops { Oops => n, Zero(p) => p }` the type of `p` is the type
+of `n`, `f` is `a -> a`, and the `Zero` branch is reported by Pattern-Only
+Tags. In `{ e = [] _ = match Link { Link => e, Add(k) => [k] } lst(e) }`
+with `lst : List(I64) -> U64`, `k` is an `I64`. In `Ok(y) = Err({})` the type
+of `y` is whatever its uses make it, and a variable still unconstrained at
+final graph sealing becomes `[]` there.
 
 The accepted and rejected sides are pinned by the `issue 13236` and
-`issue 13237` tests in `src/check/test/repros_test.zig`, the inferred-hole
+`issue 13237` and `issue 13466` tests in `src/check/test/repros_test.zig`, the inferred-hole
 tests in `src/check/test/exhaustiveness_test.zig` and
 `src/check/test/issue_11248_test.zig`, and run by
 `test/cli/Issue13237AllOkErrorRow.roc` and
@@ -18136,11 +18142,11 @@ Other solved-graph mutations:
   Checking Effects And Const Roots. The immutable boundary formulas are solved
   together before any positive result is written; dispatch-call dependencies
   are checked by ordinary unification, not by a later graph repair.
-- `closeFreePayloadVars` (`closeFreeUncoveredPayloadVars`, `closeFreeNeverConstructedPayloadVars`)—policy: Free Payload Variables Close Per Use
+- `closeFreePayloadVars` (`closeFreeUncoveredPayloadVars`)—policy: Free Payload Variables Close Per Use
   (above). A probe of which payload variables are free at the use, among
   those of the alternatives a non-exhaustive match's or destructure's tag
-  patterns leave uncovered and those of the root alternatives a constructing
-  scrutinee never constructs, gates an ordinary unification of each with a
+  patterns leave uncovered (never a root alternative a constructing scrutinee
+  never constructs), gates an ordinary unification of each with a
   fresh empty tag union. It introduces no redirect rule and writes nothing outside
   unification. The accepted side (an `Ok`-only match on an all-`Ok`
   function's result, and on a local holding it) and the rejected side (an
