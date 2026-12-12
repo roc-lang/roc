@@ -705,12 +705,12 @@ const SourceAdapter = struct {
             try self.ident(sink, constraint.fn_name);
             try self.child(sink, constraint.fn_var);
             // One row variable holds a requirement per record or tag union
-            // ending in it, told apart by the value each is about.
+            // ending in it, told apart by the value each is about. Whether it
+            // is one shares a byte with the operator's negation.
             const open_row_value = constraint.openRowValue();
-            try sink.boolean(open_row_value != null);
             if (open_row_value) |value| try self.child(sink, value);
             try sink.text(@tagName(constraint.origin));
-            try sink.boolean(constraint.origin.binopNegated());
+            try sink.byte(@as(u8, @intFromBool(constraint.origin.binopNegated())) | @as(u8, @intFromBool(open_row_value != null)) << 1);
             const maybe_num_literal = self.store.constraintNumeralInfo(constraint);
             try sink.boolean(maybe_num_literal != null);
             if (maybe_num_literal) |num_literal| try sink.bytes(&num_literal.keyBytes());
