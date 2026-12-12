@@ -31531,6 +31531,23 @@ aggregate the target is itself a part of) is live on entry to any of those
 definitions. A box target's bytes live in a fresh heap cell, so its operands
 are never parts.
 
+A whole-value write `set T := L` (a join parameter's initialization, such as
+the next value of a loop parameter) is coalesced the same way: `L` is carried
+in the storage of `T`'s owner, so every definition of `L` writes the owner's
+bytes and the write copies nothing. The plan admits a carried value when both
+sides have the same static, nonempty layout, are immutable memory locals
+outside deferred captures, and the value is a slot of its own that is not a
+procedure parameter, and when the two storage groups never need different
+bytes at once: no reader of the owner's bytes (the owner, a view of it, or a
+part or value already carried into it) is live on entry to a statement that
+writes the value's group, and no reader of the value's group is live on entry
+to a statement that writes the owner's, nor on entry to the procedure when
+the owner is a parameter the prologue writes. A whole copy between the two
+groups that reads and writes the same bytes once they share storage
+interferes with nothing, which is how the write itself, and a value that
+copies the owner's current bytes (a loop parameter passed along unchanged
+through an alias), become no-ops.
+
 An ordinary indirect fast-call parameter with no body writes can use the
 caller's storage directly. Tail-group parameters keep their snapshots because
 frame-replacing calls overwrite shared argument storage. This changes neither

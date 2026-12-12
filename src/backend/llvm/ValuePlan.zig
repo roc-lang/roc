@@ -2015,9 +2015,10 @@ test "a construction operand keeps its own slot while the previous aggregate is 
     try std.testing.expectEqual(View{ .source = record, .offset = 0 }, value_plan.place(field).part);
 }
 
-/// A loop whose parameter `param` each iteration reads with `read_param`,
-/// replaces with `next` (defined by `define_next`), and writes back, in the
-/// order `body_order` gives.
+/// A loop whose parameter `param` each iteration passes to a call that
+/// defines `previous`, and replaces with `next`, which the iteration defines
+/// by a call or as a copy of `param`, before or after that read as `Order`
+/// says.
 const CarryLoop = struct {
     store: LirStore,
     input: LocalId,
