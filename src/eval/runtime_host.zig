@@ -458,7 +458,7 @@ fn rocCrashedFn(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void 
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     self.noteCrash(bytes[0..len]);
     const active_jmp_buf = self.active_jmp_buf orelse
-        base.invariant("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{bytes[0..len]});
+        std.debug.panic("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{bytes[0..len]});
     self.active_jmp_buf = null;
     longjmp(active_jmp_buf, 1);
 }
