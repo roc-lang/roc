@@ -973,7 +973,7 @@ test "serialized lists reject inconsistent extents" {
 // repro for https://github.com/roc-lang/roc/issues/13537
 // Cache validation walks serialized headers through
 // `validateSerializedRelocations`, which must reject columns whose row
-// counts disagree just as the columns' own `validateRelocations` does.
+// counts disagree.
 test "cache validation rejects serialized columns whose row counts disagree" {
     const serde_validation = @import("serde_validation.zig");
     const Columns = ReservedColumns(Row, .dense);
