@@ -679,8 +679,9 @@ pub fn recordFieldCompletionWithPartialFieldName() integration_spec.SpecError!vo
     );
     defer h.allocator.free(partial);
 
-    // Both fields returned—client-side filtering narrows to "of" prefix
-    const items = try h.getCompletions(partial, 5, 23);
+    // After `of` on line 6. Both fields returned—client-side filtering narrows
+    // to "of" prefix
+    const items = try h.getCompletions(partial, 6, 22);
     defer h.freeCompletions(items);
 
     try TestHarness.expectHasLabels(items, &.{ "foo", "bar" });
@@ -777,8 +778,8 @@ pub fn staticDispatchCompletionForChainedCall() integration_spec.SpecError!void 
     );
     defer h.allocator.free(incomplete);
 
-    // Line 12: "result = val.step()."—character 21 is right after the dot
-    const items = try h.getCompletions(incomplete, 12, 21);
+    // Line 12: "result = val.step()."—character 20 is right after the dot
+    const items = try h.getCompletions(incomplete, 12, 20);
     defer h.freeCompletions(items);
 
     try TestHarness.expectHasLabels(items, &.{"step"});

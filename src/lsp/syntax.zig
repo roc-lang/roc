@@ -1299,11 +1299,13 @@ pub const SyntaxChecker = struct {
         if (lookup_result_opt) |lookup_result| {
             switch (lookup_result) {
                 .expr => |lookup_expr_idx| {
-                    const method_type: ?MethodType = switch (module_env.store.getSourceExpr(lookup_expr_idx)) {
-                        .e_method_call => |method_call| methodDeclaredType(env, module_env, method_call.receiver, method_call.method_name),
-                        .e_dispatch_call => |method_call| methodDeclaredType(env, module_env, method_call.receiver, method_call.method_name),
-                        else => null,
-                    };
+                    const lookup_expr = module_env.store.getSourceExpr(lookup_expr_idx);
+                    const method_type: ?EnvType = if (lookup_expr == .e_method_call)
+                        methodDeclaredType(env, module_env, lookup_expr.e_method_call.receiver, lookup_expr.e_method_call.method_name)
+                    else if (lookup_expr == .e_dispatch_call)
+                        methodDeclaredType(env, module_env, lookup_expr.e_dispatch_call.receiver, lookup_expr.e_dispatch_call.method_name)
+                    else
+                        null;
                     if (method_type) |declared| {
                         hover_type_var = declared.type_var;
                         hover_type_env = declared.module_env;
@@ -1545,15 +1547,15 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
-    /// A method's declared type, and the checked environment it belongs to.
-    const MethodType = struct {
+    /// A type, and the checked environment it belongs to.
+    const EnvType = struct {
         module_env: *ModuleEnv,
         type_var: types.Var,
     };
 
     /// The declared type of the method `method_name` (an ident in
     /// `module_env`) that a call on `receiver` dispatches to.
-    fn methodDeclaredType(env: *BuildEnv, module_env: *ModuleEnv, receiver: CIR.Expr.Idx, method_name: base.Ident.Idx) ?MethodType {
+    fn methodDeclaredType(env: *BuildEnv, module_env: *ModuleEnv, receiver: CIR.Expr.Idx, method_name: base.Ident.Idx) ?EnvType {
         const method_owner = resolveMethodOwnerForLookup(module_env, ModuleEnv.varFrom(receiver)) orelse return null;
         const owner_env = methodOwnerModuleEnv(env, module_env, method_owner) orelse return null;
         const owner_method_name = owner_env.common.findIdentFrom(&module_env.common, method_name) orelse return null;
@@ -3501,6 +3503,7 @@ pub const SyntaxChecker = struct {
                 member.segment,
                 oom,
             ) orelse return null;
+            var type_env = resolved_env;
             var type_var = ModuleEnv.varFrom(def_info.pattern_idx);
             var namespace_prefix = std.ArrayList(u8).empty;
             defer namespace_prefix.deinit(self.allocator);
@@ -3514,6 +3517,7 @@ pub const SyntaxChecker = struct {
                 // Prefer namespace/member traversal for uppercase segments before
                 // falling back to structural field traversal.
                 if (findDefinitionByQualifiedPrefix(self.allocator, resolved_env, namespace_prefix.items, segment.segment, oom)) |next_def| {
+                    type_env = resolved_env;
                     type_var = ModuleEnv.varFrom(next_def.pattern_idx);
                     noteOom(oom, namespace_prefix.append(self.allocator, '.')) orelse return null;
                     noteOom(oom, namespace_prefix.appendSlice(self.allocator, segment.segment)) orelse return null;
@@ -3521,24 +3525,49 @@ pub const SyntaxChecker = struct {
                 }
                 if (oom.* != null) return null;
 
-                const next_var = builder.getFieldTypeVarFromTypeVar(resolved_env, type_var, segment.segment) orelse return null;
-                type_var = next_var;
+                const next = chainSegmentType(builder, module_lookup_env, type_env, type_var, segment.segment) orelse return null;
+                type_env = next.module_env;
+                type_var = next.type_var;
 
                 noteOom(oom, namespace_prefix.append(self.allocator, '.')) orelse return null;
                 noteOom(oom, namespace_prefix.appendSlice(self.allocator, segment.segment)) orelse return null;
             }
 
-            return .{ .module_env = resolved_env, .type_var = type_var };
+            return .{ .module_env = type_env, .type_var = type_var };
         }
 
+        var type_env = module_env;
         var type_var = resolveLocalBindingTypeVar(builder, module_env, first.segment, chain_start, oom) orelse return null;
         while (nextChainSegment(access_chain, idx)) |segment| {
             idx = segment.next;
-            const next_var = builder.getFieldTypeVarFromTypeVar(module_env, type_var, segment.segment) orelse return null;
-            type_var = next_var;
+            const next = chainSegmentType(builder, module_lookup_env, type_env, type_var, segment.segment) orelse return null;
+            type_env = next.module_env;
+            type_var = next.type_var;
         }
 
-        return .{ .module_env = module_env, .type_var = type_var };
+        return .{ .module_env = type_env, .type_var = type_var };
+    }
+
+    /// The type of `name` read off a value of type `type_var` (a type of
+    /// `module_env`): the record field of that name, or else the method of that
+    /// name its type declares. A method belongs to the module declaring the
+    /// type, so its type comes with that module's environment.
+    fn chainSegmentType(
+        builder: *completion_builder.CompletionBuilder,
+        env: *BuildEnv,
+        module_env: *ModuleEnv,
+        type_var: types.Var,
+        name: []const u8,
+    ) ?EnvType {
+        if (builder.getFieldTypeVarFromTypeVar(module_env, type_var, name)) |field_var| {
+            return .{ .module_env = module_env, .type_var = field_var };
+        }
+        const method_owner = resolveMethodOwnerForLookup(module_env, type_var) orelse return null;
+        const owner_env = methodOwnerModuleEnv(env, module_env, method_owner) orelse return null;
+        const method_name = owner_env.common.findIdent(name) orelse return null;
+        const qualified_ident = findMethodQualifiedIdent(owner_env, method_owner.owner, method_name) orelse return null;
+        const method_var = findTypeForQualifiedIdent(owner_env, qualified_ident) orelse return null;
+        return .{ .module_env = owner_env, .type_var = method_var };
     }
 
     /// Resolve a namespace member definition with progressively broader matching.
