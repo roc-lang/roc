@@ -26,6 +26,7 @@ RESERVED DEPENDENCY NAME - app_header__roc_version_reserved.md:1:15:1:42
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "pf: platform \"../platform/main.roc\"")
