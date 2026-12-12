@@ -828,52 +828,9 @@ pub const RocModules = struct {
 
         inline for (comptime std.enums.values(ModuleType)) |module_type| {
             if (comptime module_type.info().tests != .unit) continue;
-            const test_root = comptime module_type.info().tests.unit.root;
-            comptime std.debug.assert(!module_type.info().no_builtin or test_root != null);
-            const module = self.getModule(module_type);
             const filter_injection = ensureAggregatorFilters(b, module_type, test_filters);
             forced_passes += filter_injection.forced_count;
-            const test_step = b.addTest(.{
-                .name = b.fmt("{s}", .{@tagName(module_type)}),
-                .root_module = b.createModule(.{
-                    .root_source_file = if (test_root) |root| b.path(root) else module.root_source_file.?,
-                    .target = target,
-                    .optimize = optimize,
-                    // Zig 0.16 requires explicit link_libc on any compile unit that references
-                    // std.c.* (directly or transitively). Our modules use std.c in multiple
-                    // places—stack_overflow, CoreCtx, ExecutableMemory, channel.nanosleep,
-                    // download.getaddrinfo, server.zig, etc.—and most of the remaining
-                    // modules import ctx/unbundle transitively. It's simpler (and has no
-                    // practical cost for native-only tests) to enable link_libc uniformly.
-                    .link_libc = true,
-                }),
-                .filters = filter_injection.filters,
-            });
-            if (test_root != null) test_step.root_module.addImport(@tagName(module_type), module);
-
-            // The eval module's host-call trampoline is implemented in assembly;
-            // the test compile has its own root module, so it needs the file too.
-            if (module_type == .eval) {
-                test_step.root_module.addAssemblyFile(b.path("src/eval/host_trampoline.S"));
-            }
-
-            if (module_type == .watch) linkWatchPlatformLibs(test_step, target);
-
-            // Add only the necessary dependencies for each module test
-            self.addModuleDependencies(test_step, module_type);
-
-            // `unbundle` calls zstd's C library.
-            if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
-                if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
-            }
-
-            if (module_type == .bundle) {
-                if (zstd) |z| {
-                    test_step.root_module.addImport("zstd", self.bundle.import_table.get("zstd").?);
-                    test_step.root_module.linkLibrary(z.artifact("zstd"));
-                }
-            }
-
+            const test_step = self.createModuleTest(b, module_type, target, optimize, zstd, filter_injection.filters);
             tests.append(b.allocator, .{ .test_step = test_step }) catch @panic("OOM while creating module tests");
         }
 
@@ -881,6 +838,65 @@ pub const RocModules = struct {
             .tests = tests.items,
             .forced_passes = forced_passes,
         };
+    }
+
+    /// The unit-test binary of one module with `.unit` tests, for `target`.
+    /// `filters` must already hold the module's aggregators when it filters
+    /// at all (`ensureAggregatorFilters`).
+    pub fn createModuleTest(
+        self: RocModules,
+        b: *Build,
+        comptime module_type: ModuleType,
+        target: ResolvedTarget,
+        optimize: OptimizeMode,
+        zstd: ?*Dependency,
+        filters: []const []const u8,
+    ) *Step.Compile {
+        const test_root = comptime module_type.info().tests.unit.root;
+        comptime std.debug.assert(!module_type.info().no_builtin or test_root != null);
+        const module = self.getModule(module_type);
+        const test_step = b.addTest(.{
+            .name = b.fmt("{s}", .{@tagName(module_type)}),
+            .root_module = b.createModule(.{
+                .root_source_file = if (test_root) |root| b.path(root) else module.root_source_file.?,
+                .target = target,
+                .optimize = optimize,
+                // Zig 0.16 requires explicit link_libc on any compile unit that references
+                // std.c.* (directly or transitively). Our modules use std.c in multiple
+                // places—stack_overflow, CoreCtx, ExecutableMemory, channel.nanosleep,
+                // download.getaddrinfo, server.zig, etc.—and most of the remaining
+                // modules import ctx/unbundle transitively. It's simpler (and has no
+                // practical cost for native-only tests) to enable link_libc uniformly.
+                .link_libc = true,
+            }),
+            .filters = filters,
+        });
+        if (test_root != null) test_step.root_module.addImport(@tagName(module_type), module);
+
+        // The eval module's host-call trampoline is implemented in assembly;
+        // the test compile has its own root module, so it needs the file too.
+        if (module_type == .eval) {
+            test_step.root_module.addAssemblyFile(b.path("src/eval/host_trampoline.S"));
+        }
+
+        if (module_type == .watch) linkWatchPlatformLibs(test_step, target);
+
+        // Add only the necessary dependencies for each module test
+        self.addModuleDependencies(test_step, module_type);
+
+        // `unbundle` calls zstd's C library.
+        if (module_type == .unbundle or module_type == .compile or module_type == .lsp) {
+            if (zstd) |z| test_step.root_module.linkLibrary(z.artifact("zstd"));
+        }
+
+        if (module_type == .bundle) {
+            if (zstd) |z| {
+                test_step.root_module.addImport("zstd", self.bundle.import_table.get("zstd").?);
+                test_step.root_module.linkLibrary(z.artifact("zstd"));
+            }
+        }
+
+        return test_step;
     }
 };
 

@@ -46,6 +46,9 @@ const Case = struct {
     source: []const u8,
     /// What `Str.inspect` of the result prints.
     expected: []const u8,
+    /// An operation the lowered program must hold, so the case runs the
+    /// code it is there for instead of a value the compiler worked out.
+    lowers_to: ?base.LowLevel = null,
 };
 
 const cases = [_]Case{
@@ -82,6 +85,175 @@ const cases = [_]Case{
         ,
         .expected = "(\"big\", \"low word only\", \"other\")",
     },
+    // Wrapping 128-bit multiplies at the boundaries.
+    .{
+        .name = "U128 times_wrap at the boundaries",
+        .source =
+        \\{
+        \\    m = |a, b| U128.times_wrap(a, b)
+        \\    (m(0.U128, 340_282_366_920_938_463_463_374_607_431_768_211_455), m(340_282_366_920_938_463_463_374_607_431_768_211_455, 340_282_366_920_938_463_463_374_607_431_768_211_455), m(18_446_744_073_709_551_617, 18_446_744_073_709_551_615), m(340_282_366_920_938_463_463_374_607_431_768_211_455, 2))
+        \\}
+        ,
+        .expected = "(0, 1, 340282366920938463463374607431768211455, 340282366920938463463374607431768211454)",
+    },
+    .{
+        .name = "I128 times_wrap at the boundaries",
+        .source =
+        \\{
+        \\    m = |a, b| I128.times_wrap(a, b)
+        \\    (m(-170_141_183_460_469_231_731_687_303_715_884_105_728.I128, -1), m(170_141_183_460_469_231_731_687_303_715_884_105_727, 170_141_183_460_469_231_731_687_303_715_884_105_727), m(-3, 170_141_183_460_469_231_731_687_303_715_884_105_727), m(-170_141_183_460_469_231_731_687_303_715_884_105_728, -170_141_183_460_469_231_731_687_303_715_884_105_728))
+        \\}
+        ,
+        .expected = "(-170141183460469231731687303715884105728, 1, -170141183460469231731687303715884105725, 0)",
+    },
+    // 128-bit shifts take their count modulo 128 and move whole words for
+    // its bits 6 and 5.
+    .{
+        .name = "128-bit shifts at each word boundary",
+        .source =
+        \\{
+        \\    v = -0x0123456789abcdeffedcba9876543211.I128
+        \\    u = v.to_u128_wrap()
+        \\    counts = [0.U8, 1, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255]
+        \\    (List.map(counts, |n| v.shl_wrap(n)), List.map(counts, |n| v.shr_wrap(n)), List.map(counts, |n| v.shr_zf_wrap(n)), List.map(counts, |n| u.shl_wrap(n)), List.map(counts, |n| u.shr_wrap(n)))
+        \\}
+        ,
+        .expected = "([-1512366075204170947332355369683137041, -3024732150408341894664710739366274082, 78643035913609953250963228691020120064, 157286071827219906501926457382040240128, -25710223266498650459521692667687731200, 756183037602085464483798412595036160, 1512366075204170928967596825190072320, 3024732150408341857935193650380144640, -78643035953047971924730365628773302272, -157286071906095943849460731257546604544, -170141183460469231731687303715884105728, -1512366075204170947332355369683137041, -3024732150408341894664710739366274082, -170141183460469231731687303715884105728], [-1512366075204170947332355369683137041, -756183037602085473666177684841568521, -704250333460127444626928945, -352125166730063722313464473, -176062583365031861156732237, -163971058432973792, -81985529216486896, -40992764608243448, -38177488, -19088744, -1, -1512366075204170947332355369683137041, -756183037602085473666177684841568521, -1], [-1512366075204170947332355369683137041, 169385000422867146258021126031042537207, 157752074695068547742460971727, 78876037347534273871230485863, 39438018673767136935615242931, 36729517088986129440, 18364758544493064720, 9182379272246532360, 8551757104, 4275878552, 1, -1512366075204170947332355369683137041, 169385000422867146258021126031042537207, 1], [338770000845734292516042252062085074415, 337257634770530121568709896692401937374, 78643035913609953250963228691020120064, 157286071827219906501926457382040240128, 314572143654439813003852914764080480256, 756183037602085464483798412595036160, 1512366075204170928967596825190072320, 3024732150408341857935193650380144640, 261639330967890491538644241802994909184, 182996295014842519613913876174221606912, 170141183460469231731687303715884105728, 338770000845734292516042252062085074415, 337257634770530121568709896692401937374, 170141183460469231731687303715884105728], [338770000845734292516042252062085074415, 169385000422867146258021126031042537207, 157752074695068547742460971727, 78876037347534273871230485863, 39438018673767136935615242931, 36729517088986129440, 18364758544493064720, 9182379272246532360, 8551757104, 4275878552, 1, 338770000845734292516042252062085074415, 169385000422867146258021126031042537207, 1])",
+        .lowers_to = .num_shift_left_by,
+    },
+    // test/echo/issue_13120_wide_shifts.roc: every U8 amount, folded into
+    // the checksums every backend prints.
+    .{
+        .name = "128-bit shifts by every U8 amount",
+        .source =
+        \\{
+        \\    values = [0x0123456789abcdeffedcba9876543210.I128, -0x0123456789abcdeffedcba9876543211.I128, 1.I128, -1.I128]
+        \\    var $shl = 0.I128
+        \\    var $shr = 0.I128
+        \\    var $shr_zf = 0.I128
+        \\    var $u_shl = 0.U128
+        \\    var $u_shr = 0.U128
+        \\    for v in values {
+        \\        u = v.to_u128_wrap()
+        \\        for a in (0.U64).until(256) {
+        \\            n = a.to_u8_wrap()
+        \\            $shl = $shl.times_wrap(31).plus_wrap(v.shl_wrap(n))
+        \\            $shr = $shr.times_wrap(31).plus_wrap(v.shr_wrap(n))
+        \\            $shr_zf = $shr_zf.times_wrap(31).plus_wrap(v.shr_zf_wrap(n))
+        \\            $u_shl = $u_shl.times_wrap(31).plus_wrap(u.shl_wrap(n))
+        \\            $u_shr = $u_shr.times_wrap(31).plus_wrap(u.shr_wrap(n))
+        \\        }
+        \\    }
+        \\    ($shl, $shr, $shr_zf, $u_shl, $u_shr)
+        \\}
+        ,
+        .expected = "(-15080426235398308318112750724040316010, -73335779179178426420694955883914311746, 167050049959276225157369503892918882070, 325201940685540155145261856707727895446, 167050049959276225157369503892918882070)",
+        .lowers_to = .num_shift_right_zf_by,
+    },
+    // test/echo/issue_13120_constant_division.roc: a 128-bit division by a
+    // constant and a Dec multiplication by a literal become a multiply-high
+    // and shifts.
+    .{
+        .name = "128-bit division by constants and Dec multiplication by literals",
+        .source =
+        \\{
+        \\    var $x = 1311768467463790320.I128
+        \\    var $i128_div = 0.I128
+        \\    var $i128_rem = 0.I128
+        \\    var $i128_mod = 0.I128
+        \\    var $u128_div = 0.U128
+        \\    var $u128_rem = 0.U128
+        \\    var $dec = 0.I128
+        \\    for i in (0.U64).until(400) {
+        \\        $x = $x.times_wrap(6364136223846793005).plus_wrap(1442695040888963407).times_wrap(-2862933555777941757)
+        \\        s = $x.shr_wrap((i % 127).to_u8_wrap())
+        \\        u = $x.to_u128_wrap().shr_zf_wrap((i % 128).to_u8_wrap())
+        \\        $i128_div = $i128_div.plus_wrap(s // 100).plus_wrap(s // 7).plus_wrap(s // -3).plus_wrap(s // 1_000_000_000_000_000_000).plus_wrap(s // -64).plus_wrap(s // 12345678901234567890123).plus_wrap(s // 170141183460469231731687303715884105727).plus_wrap(s // -170141183460469231731687303715884105728).plus_wrap(s // 1)
+        \\        $i128_rem = $i128_rem.plus_wrap(s % 100).plus_wrap(s % 7).plus_wrap(s % -3).plus_wrap(s % 1_000_000_000_000_000_000).plus_wrap(s % -64).plus_wrap(s % 12345678901234567890123)
+        \\        $i128_mod = $i128_mod.plus_wrap(s.mod_by(100)).plus_wrap(s.mod_by(-7)).plus_wrap(s.mod_by(1_000_000_000_000_000_000)).plus_wrap(s.mod_by(-64)).plus_wrap(s.mod_by(-12345678901234567890123))
+        \\        $u128_div = $u128_div.plus_wrap(u // 100).plus_wrap(u // 3).plus_wrap(u // 10_000_000_000_000_000_000).plus_wrap(u // 170141183460469231731687303715884105729).plus_wrap(u // 340282366920938463463374607431768211455).plus_wrap(u // 4096).plus_wrap(u // 1)
+        \\        $u128_rem = $u128_rem.plus_wrap(u % 100).plus_wrap(u % 3).plus_wrap(u % 10_000_000_000_000_000_000).plus_wrap(u % 170141183460469231731687303715884105729).plus_wrap(u.mod_by(340282366920938463463374607431768211455))
+        \\        wide = Dec.from_attos($x.shr_wrap((1 + i % 126).to_u8_wrap()))
+        \\        narrow = Dec.from_attos($x.shr_wrap((2 + i % 125).to_u8_wrap()))
+        \\        small = Dec.from_attos($x.shr_wrap((18 + i % 109).to_u8_wrap()))
+        \\        $dec = $dec.plus_wrap((wide * 1.08).to_attos()).plus_wrap((1.08 * wide).to_attos()).plus_wrap((wide * 0.5).to_attos()).plus_wrap((narrow * 3.0).to_attos()).plus_wrap((narrow * -2.5).to_attos()).plus_wrap((small * 0.000001).to_attos()).plus_wrap((small * 123456.789).to_attos())
+        \\    }
+        \\    ($i128_div, $i128_rem, $i128_mod, $u128_div, $u128_rem, $dec)
+        \\}
+        ,
+        .expected = "(8560023612464098840356332485011982093, -47563564989796574423723, -2467113629631771880881254, 306601077135995524505870214127947545914, 100545767844800574170399395428677235505, -46929946535769473459149627193122369783)",
+        .lowers_to = .u128_mul_high,
+    },
+    // test/echo/issue_13120_dec_literal_bounds.roc: a Dec multiplication by a
+    // literal, at the largest operand the scaled product handles and just
+    // past it, where the general multiplication takes over.
+    .{
+        .name = "Dec multiplication by literals at the scaled product's bounds",
+        .source =
+        \\{
+        \\    var $p108 = []
+        \\    var $m25 = []
+        \\    var $micro = []
+        \\    var $p3 = []
+        \\    var $big = []
+        \\    for a in [3150762656675356143179394513257113069.I128, -3150762656675356143179394513257113069, 3150762656675356143179394513257113070, -3150762656675356143179394513257113070] {
+        \\        $p108 = $p108.append((Dec.from_attos(a) * 1.08).to_attos())
+        \\    }
+        \\    for a in [13611294676837538538534984297270728458.I128, -13611294676837538538534984297270728458, 13611294676837538538534984297270728459, -13611294676837538538534984297270728459] {
+        \\        $m25 = $m25.append((Dec.from_attos(a) * -2.5).to_attos())
+        \\    }
+        \\    for a in [170141183460469231731687303715884105727.I128, -170141183460469231731687303715884105728, 999999, -999999, 1000000] {
+        \\        $micro = $micro.append((Dec.from_attos(a) * 0.000001).to_attos())
+        \\    }
+        \\    for a in [56713727820156410577229101238628035242.I128, -56713727820156410577229101238628035242] {
+        \\        $p3 = $p3.append((Dec.from_attos(a) * 3.0).to_attos())
+        \\    }
+        \\    for a in [2756287197141815048043851257396.I128, -2756287197141815048043851257396, 2756287197141815048043851257397, -2756287197141815048043851257397] {
+        \\        $big = $big.append((Dec.from_attos(a) * 123456.789).to_attos())
+        \\    }
+        \\    ($p108, $m25, $micro, $p3, $big)
+        \\}
+        ,
+        .expected = "([3402823669209384634633746074317682114, -3402823669209384634633746074317682114, 3402823669209384634633746074317682115, -3402823669209384634633746074317682115], [-34028236692093846346337460743176821145, 34028236692093846346337460743176821145, -34028236692093846346337460743176821147, 34028236692093846346337460743176821147], [170141183460469231731687303715884, -170141183460469231731687303715884, 0, 0, 1], [170141183460469231731687303715884105726, -170141183460469231731687303715884105726], [340282366920938463463374607431722661, -340282366920938463463374607431722661, 340282366920938463463374607431846118, -340282366920938463463374607431846118])",
+        .lowers_to = .u128_mul_high,
+    },
+    // A checked negate or abs reads every word of an I128.
+    .{
+        .name = "I128 negate and abs next to the lowest value",
+        .source = "((-170_141_183_460_469_231_731_687_303_715_884_105_727.I128).negate(), (170_141_183_460_469_231_731_687_303_715_884_105_727.I128).negate(), (-170_141_183_460_469_231_713_240_559_642_174_554_112.I128).negate(), (-170_141_183_460_469_231_731_687_303_715_884_105_727.I128).abs(), (-79_228_162_514_264_337_593_543_950_336.I128).abs(), 0.I128.negate())",
+        .expected = "(170141183460469231731687303715884105727, -170141183460469231731687303715884105727, 170141183460469231713240559642174554112, 170141183460469231731687303715884105727, 79228162514264337593543950336, 0)",
+    },
+    // Narrow integers widened to 128 bits, and printed.
+    .{
+        .name = "narrow integers to I128 at the boundaries",
+        .source = "((-128.I8).to_i128(), (255.U8).to_i128(), (-32768.I16).to_i128(), (65535.U16).to_i128(), (-2_147_483_648.I32).to_i128(), (4_294_967_295.U32).to_i128(), 0.I32.to_i128(), (-1.I32).to_i128())",
+        .expected = "(-128, 255, -32768, 65535, -2147483648, 4294967295, 0, -1)",
+    },
+    .{
+        .name = "narrow integers to Str at the boundaries",
+        .source = "(List.map([-128.I8, 127], |x| x.to_str()), List.map([0.U8, 255], |x| x.to_str()), List.map([-32768.I16, 32767], |x| x.to_str()), List.map([0.U16, 65535], |x| x.to_str()), List.map([-2_147_483_648.I32, 2_147_483_647, 0], |x| x.to_str()), List.map([0.U32, 4_294_967_295], |x| x.to_str()))",
+        .expected = "([\"-128\", \"127\"], [\"0\", \"255\"], [\"-32768\", \"32767\"], [\"0\", \"65535\"], [\"-2147483648\", \"2147483647\", \"0\"], [\"0\", \"4294967295\"])",
+    },
+    // interleave_hi takes the high lanes of both vectors, in turn.
+    .{
+        .name = "interleave_hi with distinct lanes",
+        .source = "(U8x16.interleave_hi(U8x16.from_u128_bits(0x0f0e0d0c0b0a09080706050403020100), U8x16.from_u128_bits(0x737271706f6e6d6c6b6a696867666564)).to_list(), U16x8.interleave_hi(U16x8.from_u128_bits(0x0007_0006_0005_0004_0003_0002_0001_0000), U16x8.from_u128_bits(0x03ef_03ee_03ed_03ec_03eb_03ea_03e9_03e8)).to_list(), U32x4.interleave_hi(U32x4.from_u128_bits(0x00000003_00000002_00000001_00000000), U32x4.from_u128_bits(0xee6b2803_ee6b2802_ee6b2801_ee6b2800)).to_list())",
+        .expected = "([8, 108, 9, 109, 10, 110, 11, 111, 12, 112, 13, 113, 14, 114, 15, 115], [4, 1004, 5, 1005, 6, 1006, 7, 1007], [2, 4000000002, 3, 4000000003])",
+    },
+    // A string pattern on the longest small string and the shortest heap one.
+    .{
+        .name = "string patterns at the small-string boundary",
+        .source =
+        \\{
+        \\    pick = |s| match s {
+        \\        "ab${x}yz" => x
+        \\        _ => "miss"
+        \\    }
+        \\    (pick("ab1234567yz"), pick("ab12345678yz"), pick("ab"))
+        \\}
+        ,
+        .expected = "(\"1234567\", \"12345678\", \"miss\")",
+    },
     // Strings: small ones fit three words, bigger ones live on the heap.
     .{ .name = "a small string", .source = "\"hi\"", .expected = "\"hi\"" },
     .{ .name = "the longest small string", .source = "\"elevenchars\"", .expected = "\"elevenchars\"" },
@@ -107,6 +279,8 @@ const cases = [_]Case{
         .expected = "100000",
     },
     .{ .name = "List.get", .source = "(List.get([10.U32, 20, 30], 1), List.get([10.U32], 5))", .expected = "(Ok(20), Err(OutOfBounds))" },
+    // keep_oks cuts a unique list's length with a U64 count.
+    .{ .name = "List.keep_oks cuts a unique list's length", .source = "List.keep_oks([1.U64, 2, 3, 4, 5, 6, 7], |x| if x % 2 == 1 Ok(x) else Err({}))", .expected = "[1, 3, 5, 7]", .lowers_to = .list_set_len_unsafe },
     // Records, tags, boxes and closures.
     .{ .name = "a record of mixed widths", .source = "{ a: 1.U8, b: 5_000_000_000.U64, c: \"s\" }", .expected = "{ a: 1, b: 5000000000, c: \"s\" }" },
     // A closure that captures a value: under Boxy, a callable that never
@@ -389,7 +563,10 @@ fn runLinkSmoke(gpa: Allocator, io: Io, exe_path: []const u8, report: Report) !v
 
 fn runCase(gpa: Allocator, io: Io, paths: Paths, case: Case, index: usize, strategy: base.SpecializationStrategy, report: Report) !void {
     const label = try std.fmt.allocPrint(gpa, "{s} [{t}]", .{ case.name, strategy });
-    const object = compileCase(gpa, io, case, strategy) catch |err| return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) });
+    const object = compileCase(gpa, io, case, strategy) catch |err| switch (err) {
+        error.LowLevelMissing => return report.fail("FAIL {s}: the lowered program has no {t}", .{ label, case.lowers_to.? }),
+        else => return report.fail("FAIL {s}: compiling failed: {s}", .{ label, @errorName(err) }),
+    };
 
     const cwd = Io.Dir.cwd();
     const obj_path = try std.fmt.allocPrint(gpa, "{s}/case{d}-{t}.o", .{ paths.work_dir, index, strategy });
@@ -421,6 +598,12 @@ fn compileCase(gpa: Allocator, io: Io, case: Case, strategy: base.Specialization
     const main_proc = program.lowered.mainProc();
     const spec = view.store.getProcSpec(main_proc);
     std.debug.assert(view.store.getLocalSpan(spec.args).len == 0);
+    if (case.lowers_to) |op| {
+        const holds = for (view.store.getCFStmts()) |stmt| {
+            if (stmt == .assign_low_level and stmt.assign_low_level.op == op) break true;
+        } else false;
+        if (!holds) return error.LowLevelMissing;
+    }
 
     var compiler = backend.ObjectFileCompiler.init(gpa);
     var result = try compiler.compileToObjectFile(

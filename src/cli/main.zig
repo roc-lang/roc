@@ -24790,6 +24790,16 @@ test "the REPL reports CodeTooLarge with the arm32 code limit" {
     try std.testing.expectEqualStrings(expected, output.written());
 }
 
+test "a failed check reports CodeTooLarge with the arm32 code limit" {
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    try std.testing.expectError(error.CodeTooLarge, handleProcessFileError(error.CodeTooLarge, &output.writer, "app.roc"));
+    const expected = try std.fmt.allocPrint(std.testing.allocator, "Failed to check app.roc: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, output.written());
+}
+
 test "bidi controls in diagnostic summary paths remain visible" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();

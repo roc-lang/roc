@@ -1000,6 +1000,38 @@ fn runHasArtifactArg(run: *Step.Run, artifact: *Step.Compile) bool {
     return false;
 }
 
+/// The relocatable loader's unit tests, for `target`.
+fn addRelocatableLoaderTest(b: *std.Build, target: ResolvedTarget, optimize: OptimizeMode, filters: []const []const u8) *Step.Compile {
+    return b.addTest(.{
+        .name = "relocatable_loader",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("vendor/relocatable_loader/mod.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = filters,
+    });
+}
+
+/// The helper the `base` module's stack overflow tests run as a child process.
+fn addStackOverflowTestHelper(b: *std.Build, roc_modules: modules.RocModules, target: ResolvedTarget, optimize: OptimizeMode) *Step.Compile {
+    const exe = b.addExecutable(.{
+        .name = "stack_overflow_test_helper",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/stack_overflow_test_helper.zig"),
+            .target = target,
+            .optimize = optimize,
+            // stack_overflow.zig uses std.c.write/fork/pipe; Zig 0.16 requires explicit link_libc.
+            .link_libc = true,
+        }),
+    });
+    exe.root_module.addImport("base", roc_modules.base);
+    exe.root_module.addImport("sljmp", roc_modules.sljmp);
+    roc_modules.addModuleDependencies(exe, .base);
+    return exe;
+}
+
 /// Build step that checks for forbidden patterns in the type checker code.
 ///
 /// During type checking, we NEVER do string or byte comparisons because:
@@ -2469,6 +2501,7 @@ pub fn build(b: *std.Build) void {
     const run_check_arm32_link_smoke_step = b.step("run-check-arm32-link-smoke", "Check that an arm32 object links and its relocations resolve to their targets");
     const run_check_zig_libc_runtime_step = b.step("run-check-zig-libc-runtime-relative-cache", "Check that the C runtime copy tool works with a relative Zig global cache");
     const run_check_arm32_linked_step = b.step("run-check-arm32-linked", "Run small Roc programs the arm32 dev backend compiles, under qemu-arm-static");
+    const run_test_arm32_unit_step = b.step("run-test-arm32-unit", "Run the sljmp, base and relocatable loader unit tests for arm32musl, under qemu-arm-static");
     const run_check_str_eq_same_allocation_step = b.step("run-check-str-eq-same-allocation", "Check that comparing a string against itself does not read its bytes");
     const run_check_record_consumer_copies_step = b.step("run-check-record-consumer-copies", "Check that a record costs the same copies whether its consumer is applied to it or passed down to it");
     const build_snapshot_tool_step = b.step("build-snapshot-tool", "Build the snapshot tool");
@@ -4807,19 +4840,7 @@ pub fn build(b: *std.Build) void {
     const check_test_asset_coverage_inner = CheckTestAssetCoverageStep.create(b);
     run_check_test_asset_coverage_step.dependOn(&check_test_asset_coverage_inner.step);
 
-    const stack_overflow_test_helper_exe = b.addExecutable(.{
-        .name = "stack_overflow_test_helper",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/stack_overflow_test_helper.zig"),
-            .target = target,
-            .optimize = optimize,
-            // stack_overflow.zig uses std.c.write/fork/pipe; Zig 0.16 requires explicit link_libc.
-            .link_libc = true,
-        }),
-    });
-    stack_overflow_test_helper_exe.root_module.addImport("base", roc_modules.base);
-    stack_overflow_test_helper_exe.root_module.addImport("sljmp", roc_modules.sljmp);
-    roc_modules.addModuleDependencies(stack_overflow_test_helper_exe, .base);
+    const stack_overflow_test_helper_exe = addStackOverflowTestHelper(b, roc_modules, target, optimize);
     const install_stack_overflow_test_helper = b.addInstallArtifact(stack_overflow_test_helper_exe, .{});
     const stack_overflow_test_options = b.addOptions();
     stack_overflow_test_options.addOptionPathUntracked("helper_path", stack_overflow_test_helper_exe.getEmittedBin());
@@ -5103,6 +5124,51 @@ pub fn build(b: *std.Build) void {
         });
     }
 
+    // Relocatable loader unit tests: the loader is a vendored module the
+    // compiler imports, not a module with its own test step, so its test
+    // decls need a dedicated test compile. They call mprotect through libc.
+    const relocatable_loader_test = addRelocatableLoaderTest(b, target, optimize, test_filters);
+    test_suites.register(.{
+        .step_suffix = "relocatable-loader",
+        .description = "Run relocatable loader Zig unit tests",
+        .compile = relocatable_loader_test,
+    });
+
+    // The host runtime's arm32 paths (sljmp's setjmp and longjmp, base's
+    // evaluation stack and signal handler) and the relocatable loader's arm32
+    // relocations, as unit tests built for arm32musl and run under
+    // qemu-arm-static on the arm32 CPU floor. `QEMU_CPU` puts the child
+    // processes that base's stack overflow and death tests start on that
+    // floor too. The step needs qemu, so it stays out of the check list; CI
+    // runs it in the arm32 lane.
+    {
+        // arm32musl's CPU floor, with the hard-float musl ABI Zig provides
+        // libc for.
+        var arm32_query = roc_target.RocTarget.arm32musl.llvmTargetQuery();
+        arm32_query.abi = .musleabihf;
+        const arm32_target = b.resolveTargetQuery(arm32_query);
+        const arm32_stack_overflow_test_helper = addStackOverflowTestHelper(b, roc_modules, arm32_target, optimize);
+        const arm32_stack_overflow_test_options = b.addOptions();
+        arm32_stack_overflow_test_options.addOptionPath("helper_path", arm32_stack_overflow_test_helper.getEmittedBin());
+        const arm32_base_test = roc_modules.createModuleTest(b, .base, arm32_target, optimize, null, &.{});
+        arm32_base_test.root_module.addImport("compiler_version", compiler_version_module);
+        arm32_base_test.root_module.addImport("stack_overflow_test_options", arm32_stack_overflow_test_options.createModule());
+        const arm32_tests = [_]*Step.Compile{
+            roc_modules.createModuleTest(b, .sljmp, arm32_target, optimize, null, &.{}),
+            arm32_base_test,
+            addRelocatableLoaderTest(b, arm32_target, optimize, &.{}),
+        };
+        for (arm32_tests) |arm32_test| {
+            unit_test_runner.configure(arm32_test);
+            const run = b.addSystemCommand(&.{ "qemu-arm-static", "-cpu", "cortex-a9" });
+            run.setName(b.fmt("run test {s} under qemu-arm-static", .{arm32_test.name}));
+            run.addArtifactArg(arm32_test);
+            run.setEnvironmentVariable("QEMU_CPU", "cortex-a9");
+            run.has_side_effects = true;
+            run_test_arm32_unit_step.dependOn(&run.step);
+        }
+    }
+
     const lsp_integration_test_harness_module = createTestHarnessModule(b, roc_modules);
     const lsp_integration_runner_exe = b.addExecutable(.{
         .name = "parallel_lsp_integration_runner",
@@ -5193,6 +5259,33 @@ pub fn build(b: *std.Build) void {
         .step_suffix = "cli-runner-unit",
         .description = "Run CLI runner Zig unit tests",
         .compile = cli_runner_unit_test,
+    });
+
+    // Strategy differential runner unit tests: like parallel_cli_runner.zig
+    // above, the runner is an executable root, so its test decls need a
+    // dedicated test compile.
+    const strategy_differential_runner_unit_test = b.addTest(.{
+        .name = "strategy_differential_runner_unit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/eval/test/strategy_differential_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .filters = test_filters,
+    });
+    configureBackend(strategy_differential_runner_unit_test, target);
+    roc_modules.addAll(strategy_differential_runner_unit_test);
+    strategy_differential_runner_unit_test.root_module.addImport("compiled_builtins", compiled_builtins_module);
+    strategy_differential_runner_unit_test.root_module.addImport("bytebox", bytebox.module("bytebox"));
+    strategy_differential_runner_unit_test.root_module.addImport("test_harness", createTestHarnessModule(b, roc_modules));
+    strategy_differential_runner_unit_test.root_module.addImport("simd_test_sources", simd_test_sources_module);
+    strategy_differential_runner_unit_test.step.dependOn(&write_compiled_builtins.step);
+    llvm_support.add(strategy_differential_runner_unit_test);
+    test_suites.register(.{
+        .step_suffix = "strategy-differential-runner-unit",
+        .description = "Run strategy differential runner Zig unit tests",
+        .compile = strategy_differential_runner_unit_test,
     });
 
     // Tidy unit tests: ci/tidy.zig is an executable root, so like

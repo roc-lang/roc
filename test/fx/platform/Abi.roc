@@ -1,6 +1,10 @@
 ## Three I32s in declared order; the host reads it as `extern struct { a, b, c: i32 }`.
 Triple : { a : I32, b : I32, c : I32 }
 
+## Four F32s in declared order: a homogeneous float aggregate the host reads
+## as `extern struct { a, b, c, d: f32 }`.
+Quad : { a : F32, b : F32, c : F32, d : F32 }
+
 ## A Dec and a Bool. Roc lays out a record holding a Dec 16-aligned; the host
 ## reads it as `extern struct { value: i128 align(16), aligned: bool }`.
 WideSlot : { value : Dec, aligned : Bool }
@@ -34,6 +38,10 @@ Abi := [].{
 
     ## A 12-byte composite result, returned through a hidden result pointer.
     triple_from! : I32 => Triple
+
+    ## A homogeneous aggregate of four f32s, returned in registers: on arm32
+    ## s0-s3, one register for each field.
+    quad_from! : F32 => Quad
 
     ## An F64 to its I64 bit pattern, and back: an F64 -> I64 -> F64 round
     ## trip across the boundary.
