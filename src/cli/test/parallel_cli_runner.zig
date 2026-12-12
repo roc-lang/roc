@@ -840,6 +840,7 @@ const CustomCase = enum {
     glue_rust_include,
     glue_keyword_names,
     glue_unit_image_cache,
+    dev_unit_image_cache,
     glue_non_glue_spec_errors,
     glue_c_tests,
     glue_type_name_plan_tests,
@@ -863,6 +864,16 @@ const forced_ice_skip: Skip = if (builtin.mode == .debug) .never else .{ .always
 /// case checking what the composer reports runs only on Linux.
 const wasm_composed_link_skip: Skip = if (builtin.os.tag == .linux) .never else .{ .always = "the wasm dev build composes its output only on Linux hosts" };
 
+/// A dev run or test with a cache builds from unit images only where the
+/// compiler loads them into its own process (`backend.dev.UnitImageLoader`)
+/// and its host target has a fast dev link (`unitImageRunApplies` in
+/// src/cli/main.zig): a 64-bit x86 or ARM host other than OpenBSD.
+const dev_unit_image_skip: Skip = if ((builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos or builtin.os.tag == .windows or builtin.os.tag == .freebsd or builtin.os.tag == .netbsd))
+    .never
+else
+    .{ .always = "dev runs and tests build from unit images only on 64-bit x86 and ARM hosts with a fast dev link" };
+
 /// The roc binary under test is also built with this runner's
 /// `-Ddev-diagnostics`, so `build_options.dev_diagnostics` says whether it
 /// honors the developer-diagnostic environment variables. Each case listed
@@ -872,6 +883,7 @@ const dev_diagnostics_cases = [_]CustomCase{
     .native_build_excerpt_round_trip,
     .optimized_multi_module_compiles_once,
     .issue_12886_boxy_iter_step_allocations,
+    .dev_unit_image_cache,
 };
 
 fn devDiagnosticsSkip(custom: CustomCase) ?[]const u8 {
@@ -4052,6 +4064,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "issue 10620: optimized imported List.sublist test passes", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/issue_10620_optimized_sublist_import/Main.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (1) tests passed" }}, .not_contains = &.{ .{ .stream = .stdout, .text = "failed" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test expect_err reports across linked optimized modules", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/multi_module_expect_err/Main.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 2 tests" }, .{ .stream = .stderr, .text = "result = to_positive(-2)?" }, .{ .stream = .stderr, .text = "result = to_positive(-1)?" }, .{ .stream = .stderr, .text = "The value was: Err(IsNegative)" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "roc_expect_err_region" }, .{ .stream = .stderr, .text = "symbol multiply defined" }, .{ .stream = .stderr, .text = "panic" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "roc test crash in one optimized root does not pollute the next root", .backend = .speed, .body = .{ .command = .{ .args = &.{ "test", "--opt=speed", "--no-cache" }, .roc_file = "test/cli/MultiRootCrashIsolation.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 2 tests" }, .{ .stream = .stderr, .text = "passed" }, .{ .stream = .stderr, .text = "failed" }, .{ .stream = .stderr, .text = "Roc application crashed with this message:" }, .{ .stream = .stderr, .text = "first root crashed" } }, .not_contains = &.{ .{ .stream = .stderr, .text = "Segmentation fault" }, .{ .stream = .stderr, .text = "panic" } } } } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 12713: dev roc run and roc test restore every unit from a warm cache and print what an uncached run prints", .timeout_ms = 600_000, .backend = .dev, .skip = dev_unit_image_skip, .body = .{ .custom = .dev_unit_image_cache } },
     .{ .id = 0, .suite = .subcommands, .name = "issue 13186: nested expects run from test unit images", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev" }, .roc_file = "test/cli/Issue13186NestedExpect.roc", .exit = .success, .contains = &.{.{ .stream = .stdout, .text = "All (2) tests passed" }} } } },
     // With a cache, `roc test --specialize=no --opt=dev` runs its roots from test units' images.
     .{ .id = 0, .suite = .subcommands, .name = "roc test from test units: imported inline expects report and aggregate by declaring source", .backend = .dev, .body = .{ .command = .{ .args = &.{ "test", "--specialize=no", "--opt=dev" }, .roc_file = "test/cli/issue_11091_imported_inline_expect/Main.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stderr, .text = "Ran 3 tests" }, .{ .stream = .stderr, .text = "2 passed" }, .{ .stream = .stderr, .text = "1 failed" }, .{ .stream = .stderr, .text = "Helper.roc:4:" }, .{ .stream = .stderr, .text = "expect x == 2" }, .{ .stream = .stderr, .text = "This test ran 2 times: 0 passed, 2 failed" } }, .occurrences = &.{.{ .stream = .stderr, .text = "Helper.roc:4:", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "Main.roc:4:" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
@@ -7726,6 +7739,7 @@ fn runCustomCase(
         .glue_rust_include => customGlueRustInclude(io, allocator, &env, &timer, timeout_ms),
         .glue_keyword_names => customGlueKeywordNames(io, allocator, &env, &timer, timeout_ms),
         .glue_unit_image_cache => customGlueUnitImageCache(io, allocator, &env, &timer, timeout_ms),
+        .dev_unit_image_cache => customDevUnitImageCache(io, allocator, &env, &timer, timeout_ms),
         .glue_non_glue_spec_errors => customGlueNonGlueSpecErrors(io, allocator, &env, &timer, timeout_ms),
         .glue_c_tests => customGlueCTests(io, allocator, &env, &timer, timeout_ms),
         .glue_type_name_plan_tests => customGlueTypeNamePlanTests(io, allocator, &env, &timer, timeout_ms),
@@ -22850,6 +22864,113 @@ fn customGlueUnitImageCache(io: std.Io, allocator: Allocator, env: *const CaseEn
             .contains = &.{.{ .stream = .stdout, .text = "callable.txt" }},
         })) |failure| return failure;
         if (checkFrozenGlueOutput(io, allocator, timer, frozen_out)) |failure| return failure;
+    }
+    return null;
+}
+
+/// `stderr` without the developer-diagnostic trace lines a traced run prints
+/// and without the line reporting how long the tests took, so runs that did
+/// different work compare equal when they report the same results.
+fn reportedTestResults(allocator: Allocator, stderr: []const u8) Allocator.Error![]const u8 {
+    var kept: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "boxy-work:") or std.mem.startsWith(u8, line, "type-key-memory:") or std.mem.startsWith(u8, line, "Ran ")) continue;
+        try kept.appendSlice(allocator, line);
+        try kept.append(allocator, '\n');
+    }
+    return kept.items;
+}
+
+/// A dev `roc run` and `roc test` under `.boxy` with a cache build from
+/// per-module unit images (design.md "Caching Under `.boxy`"). Uncached,
+/// cold and warm runs print the same thing; a warm run restores every unit
+/// and lowers nothing; after an edit to the module under test, `roc test`
+/// rebuilds that module's unit alone and restores the rest.
+fn customDevUnitImageCache(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    var isolated = CaseEnv{ .dirs = env.dirs, .env_map = env.env_map.clone(allocator) catch |err| return customInfraFailure(allocator, timer, "clone environment: {}", .{err}) };
+    defer isolated.env_map.deinit();
+    const cache_root = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "dev_unit_image_cache_root" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the cache root: {}", .{err});
+    for ([_][]const u8{ "ROC_CACHE_DIR", "XDG_CACHE_HOME" }) |key| {
+        isolated.env_map.put(key, cache_root) catch |err| return customInfraFailure(allocator, timer, "failed to set the cache root: {}", .{err});
+    }
+    isolated.env_map.put("ROC_TRACE_BOXY_WORK", "1") catch |err| return customInfraFailure(allocator, timer, "set diagnostic: {}", .{err});
+
+    const Mode = enum { uncached, cold, warm, edited };
+    const lowered = "boxy-work: boxy lowering";
+    const built = "boxy-work: built ";
+
+    for ([_]Mode{ .uncached, .cold, .warm }) |mode| {
+        const args: []const []const u8 = switch (mode) {
+            .uncached => &.{ "--opt=dev", "--specialize=no", "--no-color", "--no-cache" },
+            else => &.{ "--opt=dev", "--specialize=no", "--no-color" },
+        };
+        const remaining = childCommandTimeoutMs(timer, timeout_ms) orelse return timeoutFailure(allocator, timer, .run, "dev unit image cache test timed out");
+        const result = runRocInEnv(io, allocator, &isolated, args, "test/echo/issue_12569_specialized_callables.roc", .relative, &.{}, null, remaining) catch |err|
+            return customInfraFailure(allocator, timer, "roc run ({s}): {}", .{ @tagName(mode), err });
+        if (!processSucceeded(result.term)) return failureFromRun(allocator, timer, result, "the dev run failed");
+        if (!std.mem.eql(u8, result.stdout, "a captured string longer than inline storage: 8\n42\n")) return failureFromRun(allocator, timer, result, "the dev run printed the wrong output");
+        const results = reportedTestResults(allocator, result.stderr) catch |err| return customInfraFailure(allocator, timer, "filter output: {}", .{err});
+        if (std.mem.trim(u8, results, "\n").len != 0) return failureFromRun(allocator, timer, result, "the dev run wrote to stderr");
+        switch (mode) {
+            .uncached, .edited => {},
+            .cold => if (std.mem.find(u8, result.stderr, built) == null) return failureFromRun(allocator, timer, result, "the cold dev run built no unit"),
+            .warm => if (std.mem.find(u8, result.stderr, built) != null or std.mem.find(u8, result.stderr, lowered) != null)
+                return failureFromRun(allocator, timer, result, "the warm dev run lowered or built a unit"),
+        }
+    }
+
+    const source_dir = createWorkSubdir(io, allocator, env, "dev_unit_image_cache_test") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create the source dir: {}", .{err});
+    for ([_][]const u8{ "Main.roc", "Helper.roc" }) |name| {
+        const from = std.fs.path.join(allocator, &.{ "test/cli/issue_11091_imported_inline_expect", name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate a fixture path: {}", .{err});
+        const to = std.fs.path.join(allocator, &.{ source_dir, name }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate a source path: {}", .{err});
+        std.Io.Dir.cwd().copyFile(from, std.Io.Dir.cwd(), to, io, .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to copy {s}: {}", .{ from, err });
+    }
+    const main_path = std.fs.path.join(allocator, &.{ source_dir, "Main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate the test path: {}", .{err});
+
+    var expected: ?[]const u8 = null;
+    for ([_]Mode{ .uncached, .cold, .warm, .edited }) |mode| {
+        if (mode == .edited) {
+            const original = std.Io.Dir.cwd().readFileAlloc(io, main_path, allocator, .limited(1024 * 1024)) catch |err|
+                return customInfraFailure(allocator, timer, "failed to read the test module: {}", .{err});
+            const edited = std.mem.concat(allocator, u8, &.{ original, "\n# edited\n" }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to edit the test module: {}", .{err});
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = main_path, .data = edited }) catch |err|
+                return customInfraFailure(allocator, timer, "failed to write the test module: {}", .{err});
+        }
+        const args: []const []const u8 = switch (mode) {
+            .uncached => &.{ "test", "--opt=dev", "--specialize=no", "--no-color", "--no-cache", main_path },
+            else => &.{ "test", "--opt=dev", "--specialize=no", "--no-color", main_path },
+        };
+        const remaining = childCommandTimeoutMs(timer, timeout_ms) orelse return timeoutFailure(allocator, timer, .run, "dev unit image cache test timed out");
+        const result = runRocInEnv(io, allocator, &isolated, args, null, .absolute, &.{}, null, remaining) catch |err|
+            return customInfraFailure(allocator, timer, "roc test ({s}): {}", .{ @tagName(mode), err });
+        if (!(result.term == .exited and result.term.exited == 1)) return failureFromRun(allocator, timer, result, "roc test did not report its failing test");
+        const results = reportedTestResults(allocator, result.stderr) catch |err| return customInfraFailure(allocator, timer, "filter output: {}", .{err});
+        if (std.mem.find(u8, results, "This test ran 2 times: 0 passed, 2 failed") == null) return failureFromRun(allocator, timer, result, "roc test reported the wrong results");
+        if (expected) |previous| {
+            if (!std.mem.eql(u8, previous, results)) return customFailure(allocator, timer, "the {s} roc test reported\n{s}\nbut the uncached one reported\n{s}", .{ @tagName(mode), results, previous });
+        } else expected = results;
+        switch (mode) {
+            .uncached => {},
+            .cold => for ([_][]const u8{ "boxy-work: built Helper ", "boxy-work: built Main " }) |unit| {
+                if (std.mem.find(u8, result.stderr, unit) == null) return failureFromRun(allocator, timer, result, "the cold roc test did not build every unit");
+            },
+            .warm => if (std.mem.find(u8, result.stderr, built) != null or std.mem.find(u8, result.stderr, lowered) != null)
+                return failureFromRun(allocator, timer, result, "the warm roc test lowered or built a unit"),
+            .edited => {
+                if (std.mem.find(u8, result.stderr, "boxy-work: built Main ") == null) return failureFromRun(allocator, timer, result, "roc test did not rebuild the edited module's unit");
+                if (std.mem.find(u8, result.stderr, "boxy-work: object cache hit for Helper ") == null) return failureFromRun(allocator, timer, result, "roc test did not restore the unedited module's unit");
+                if (std.mem.find(u8, result.stderr, "boxy-work: built Helper ") != null or std.mem.find(u8, result.stderr, "boxy-work: built Builtin ") != null)
+                    return failureFromRun(allocator, timer, result, "roc test rebuilt a unit whose module was not edited");
+            },
+        }
     }
     return null;
 }
