@@ -1852,16 +1852,14 @@ const TypeTable = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         checked_type: CheckedArtifact.CheckedTypeId,
     ) Allocator.Error!BoundSource {
-        var cur = BoundSource{ .artifact = artifact, .checked_type = checked_type };
-        // Follow the binding chain: a nested opening can bind a formal to an
-        // outer formal, which is bound in turn to a concrete argument.
-        while (self.template_bindings.count() != 0) {
-            const key = TypeTableKey{ .artifact_key = cur.artifact.key, .checked_type = cur.checked_type };
-            const bound = self.template_bindings.get(key) orelse break;
-            cur = bound;
-        }
-        cur.checked_type = try cur.artifact.typesView().canonicalId(cur.checked_type);
-        return cur;
+        // A binding already holds its argument resolved through the bindings
+        // in force where the application was opened (`bindNominalFormals`),
+        // so one lookup answers it. Following a bound source as a key again
+        // would read a formal of an outer opening as one of an inner opening
+        // of the same declaration.
+        const key = TypeTableKey{ .artifact_key = artifact.key, .checked_type = checked_type };
+        if (self.template_bindings.get(key)) |bound| return bound;
+        return .{ .artifact = artifact, .checked_type = try artifact.typesView().canonicalId(checked_type) };
     }
 
     fn bindNominalFormals(
@@ -1869,22 +1867,31 @@ const TypeTable = struct {
         artifact: *const CheckedArtifact.CheckedModuleArtifact,
         nominal: CheckedArtifact.CheckedNominalType,
         lookup: NominalDeclarationLookup,
+        resolved_args: []BoundSource,
         saved: []?BoundSource,
         bound_formals: []bool,
     ) Allocator.Error!void {
         const formals = lookup.declaration.formalArgs(&lookup.artifact.checked_types);
-        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue metadata opening", .{});
+        if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue nominal opening", .{});
 
-        for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
+        // Resolve every argument through the enclosing bindings before binding
+        // any formal: the substitution is simultaneous, so an argument that
+        // mentions a formal this opening rebinds still means the enclosing
+        // binding of it.
+        for (nominal.args, resolved_args) |arg, *resolved| {
+            resolved.* = try self.substituteFormal(artifact, arg);
+        }
+        for (formals, resolved_args, saved, bound_formals) |formal, resolved, *slot, *is_bound| {
             const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-            const resolved = try self.substituteFormal(artifact, arg);
+            // A polymorphic application binds a formal to itself; leaving it
+            // unbound resolves it as the rigid it is.
             if (checkedArtifactKeysEqual(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
                 is_bound.* = false;
                 continue;
             }
             is_bound.* = true;
             slot.* = self.template_bindings.get(fkey);
-            try self.template_bindings.put(fkey, .{ .artifact = resolved.artifact, .checked_type = resolved.checked_type });
+            try self.template_bindings.put(fkey, resolved);
         }
     }
 
@@ -2034,11 +2041,13 @@ const TypeTable = struct {
             .alias => |alias| return try self.collectRecordFieldsForRootBound(src.artifact, alias.backing, fields),
             .nominal => |nominal| {
                 const lookup = self.nominalDeclarationFor(src.artifact, nominal) orelse return false;
+                const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+                defer self.gpa.free(resolved_args);
                 const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
                 defer self.gpa.free(saved);
                 const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
                 defer self.gpa.free(bound_formals);
-                try self.bindNominalFormals(src.artifact, nominal, lookup, saved, bound_formals);
+                try self.bindNominalFormals(src.artifact, nominal, lookup, resolved_args, saved, bound_formals);
                 defer self.restoreNominalFormals(lookup, saved, bound_formals);
                 return try self.collectRecordFieldsForRootBound(lookup.artifact, lookup.declaration.backing, fields);
             },
@@ -3671,48 +3680,21 @@ const TypeTable = struct {
             // Open the declaration's backing TEMPLATE with the application's
             // args substituted for the declaration's formals (issue #9983).
             const decl = lookup.declaration;
-            const formals = decl.formalArgs(&lookup.artifact.checked_types);
-            if (formals.len != nominal.args.len) glueInvariant("nominal application arity disagreed with its declaration in glue backing opening", .{});
-
-            // Resolve the application's args through the CURRENT (outer)
-            // bindings before this open's bindings shadow anything, giving the
-            // open its concrete identity.
-            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, nominal.args.len);
-            defer self.gpa.free(resolved_arg_keys);
-            for (nominal.args, resolved_arg_keys) |arg, *arg_key| {
-                const resolved = try self.substituteFormal(artifact, arg);
-                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
-            }
-
-            const saved = try self.gpa.alloc(?BoundSource, formals.len);
+            const resolved_args = try self.gpa.alloc(BoundSource, nominal.args.len);
+            defer self.gpa.free(resolved_args);
+            const saved = try self.gpa.alloc(?BoundSource, nominal.args.len);
             defer self.gpa.free(saved);
-            const bound_formals = try self.gpa.alloc(bool, formals.len);
+            const bound_formals = try self.gpa.alloc(bool, nominal.args.len);
             defer self.gpa.free(bound_formals);
-            for (formals, nominal.args, saved, bound_formals) |formal, arg, *slot, *is_bound| {
-                const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                // A polymorphic application binds a formal to itself (arg == formal,
-                // a bare rigid). Skip it: leaving the formal unbound resolves it as
-                // a rigid in-context and avoids a self-referential binding cycle.
-                const resolved = try self.substituteFormal(artifact, arg);
-                if (std.meta.eql(resolved.artifact.key, fkey.artifact_key) and resolved.checked_type == fkey.checked_type) {
-                    is_bound.* = false;
-                    continue;
-                }
-                is_bound.* = true;
-                slot.* = self.template_bindings.get(fkey);
-                try self.template_bindings.put(fkey, .{ .artifact = artifact, .checked_type = arg });
-            }
-            defer {
-                for (formals, saved, bound_formals) |formal, slot, is_bound| {
-                    if (!is_bound) continue;
-                    const fkey = TypeTableKey{ .artifact_key = lookup.artifact.key, .checked_type = formal };
-                    if (slot) |prev| {
-                        const binding = self.template_bindings.getPtr(fkey) orelse unreachable; // the loop above put fkey, and nested bindings of it only overwrite it
-                        binding.* = prev;
-                    } else {
-                        _ = self.template_bindings.remove(fkey);
-                    }
-                }
+            try self.bindNominalFormals(artifact, nominal, lookup, resolved_args, saved, bound_formals);
+            defer self.restoreNominalFormals(lookup, saved, bound_formals);
+
+            // The arguments resolved through the enclosing bindings give the
+            // open its concrete identity.
+            const resolved_arg_keys = try self.gpa.alloc(TypeTableKey, resolved_args.len);
+            defer self.gpa.free(resolved_arg_keys);
+            for (resolved_args, resolved_arg_keys) |resolved, *arg_key| {
+                arg_key.* = .{ .artifact_key = resolved.artifact.key, .checked_type = resolved.checked_type };
             }
 
             const prev_ctx = self.open_ctx;

@@ -829,6 +829,7 @@ const CustomCase = enum {
     glue_boxed_iter_stream,
     glue_boxed_app_type,
     glue_generic_nominal_shapes,
+    glue_mutually_recursive_generics,
     glue_declared_name_collisions,
     glue_symbols_rust,
     glue_symbols_zig,
@@ -2939,6 +2940,7 @@ const glue_cases = [_]CliCase{
     .{ .id = 0, .suite = .glue, .name = "issue 12887: Box(Iter) and Box(Stream) are boxes of their backing record in every generator", .body = .{ .custom = .glue_boxed_iter_stream } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: a heap payload holding the app's type by value is opaque in every generator", .body = .{ .custom = .glue_boxed_app_type } },
     .{ .id = 0, .suite = .glue, .name = "glue regression: each instantiation of a generic nominal is its own type in every generator", .body = .{ .custom = .glue_generic_nominal_shapes } },
+    .{ .id = 0, .suite = .glue, .name = "issue 13538: recursive generic nominals that forward formals glue in every generator", .body = .{ .custom = .glue_mutually_recursive_generics } },
     .{ .id = 0, .suite = .glue, .name = "issue 13350: declared names stay distinct in every generator", .body = .{ .custom = .glue_declared_name_collisions } },
     .{ .id = 0, .suite = .glue, .name = "RustGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_rust } },
     .{ .id = 0, .suite = .glue, .name = "ZigGlue rejects a linker symbol it cannot declare", .body = .{ .custom = .glue_symbols_zig } },
@@ -7715,6 +7717,7 @@ fn runCustomCase(
         .glue_boxed_iter_stream => customGlueBoxedIterStream(io, allocator, &env, &timer, timeout_ms),
         .glue_boxed_app_type => customGlueBoxedAppType(io, allocator, &env, &timer, timeout_ms),
         .glue_generic_nominal_shapes => customGlueGenericNominalShapes(io, allocator, &env, &timer, timeout_ms),
+        .glue_mutually_recursive_generics => customGlueMutuallyRecursiveGenerics(io, allocator, &env, &timer, timeout_ms),
         .glue_declared_name_collisions => customGlueDeclaredNameCollisions(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_rust => customGlueSymbolsRust(io, allocator, &env, &timer, timeout_ms),
         .glue_symbols_zig => customGlueSymbolsZig(io, allocator, &env, &timer, timeout_ms),
@@ -22412,6 +22415,64 @@ fn customGlueGenericNominalShapes(io: std.Io, allocator: Allocator, env: *const 
             return customFailure(allocator, timer, "{s} declares {d} `Wrap` model fields of type U64, expected one struct at two pointer widths", .{ output.file, count });
         }
     }
+    return null;
+}
+
+fn customGlueMutuallyRecursiveGenerics(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    // Issue 13538: `A(U64, Str)` reaches `B(Str, U8)`, which reaches
+    // `A(U8, Str)` by forwarding its own formal `x` back into `A`, which
+    // reaches `B(Str, U8)` again; `S(U64, Str)` reaches `S(U64, U64)`, which
+    // reaches itself. Each opening binds its formals to the
+    // arguments as the enclosing opening resolves them, so every generator
+    // terminates and describes each of the three instantiations with its own
+    // payload types.
+    if (checkGlueOutput(io, allocator, env, timer, timeout_ms, "test/glue/mutually-recursive-generics/main.roc", .{
+        .zig = &.{},
+        .c = &.{},
+        .rust = &.{},
+        .zig_checks =
+        \\fn Param(comptime function: anytype, comptime index: usize) type {
+        \\    return @typeInfo(@TypeOf(function)).@"fn".param_types[index].?;
+        \\}
+        \\fn Result(comptime function: anytype) type {
+        \\    return @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+        \\}
+        \\fn Pointee(comptime Pointer: type) type {
+        \\    return @typeInfo(Pointer).pointer.child;
+        \\}
+        \\fn expectSame(comptime A: type, comptime B: type) void {
+        \\    if (A != B) @compileError("expected " ++ @typeName(A) ++ " and " ++ @typeName(B) ++ " to be one type");
+        \\}
+        \\fn expectDistinct(comptime A: type, comptime B: type) void {
+        \\    if (A == B) @compileError("expected two types, found " ++ @typeName(A) ++ " twice");
+        \\}
+        \\comptime {
+        \\    const AU64Str = Param(abi.take_a, 0);
+        \\    expectSame(@FieldType(Result(AU64Str.payload_adone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(AU64Str.payload_adone), "_1"), abi.RocStr);
+        \\
+        \\    const BStrU8 = Pointee(Result(AU64Str.payload_go_b));
+        \\    expectSame(@FieldType(Result(BStrU8.payload_bdone), "_0"), abi.RocStr);
+        \\    expectSame(@FieldType(Result(BStrU8.payload_bdone), "_1"), u8);
+        \\
+        \\    const AU8Str = Pointee(Result(BStrU8.payload_go_a));
+        \\    expectDistinct(AU8Str, AU64Str);
+        \\    expectSame(@FieldType(Result(AU8Str.payload_adone), "_0"), u8);
+        \\    expectSame(@FieldType(Result(AU8Str.payload_adone), "_1"), abi.RocStr);
+        \\    expectSame(Pointee(Result(AU8Str.payload_go_b)), BStrU8);
+        \\
+        \\    const SU64Str = Param(abi.take_s, 0);
+        \\    expectSame(@FieldType(Result(SU64Str.payload_sdone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(SU64Str.payload_sdone), "_1"), abi.RocStr);
+        \\
+        \\    const SU64U64 = Pointee(Result(SU64Str.payload_more));
+        \\    expectDistinct(SU64U64, SU64Str);
+        \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_0"), u64);
+        \\    expectSame(@FieldType(Result(SU64U64.payload_sdone), "_1"), u64);
+        \\    expectSame(Pointee(Result(SU64U64.payload_more)), SU64U64);
+        \\}
+        ,
+    })) |failure| return failure;
     return null;
 }
 
