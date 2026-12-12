@@ -5443,7 +5443,6 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
     for (program.modules.views.items) |*view| {
         if (!program.ownsModule(view.index)) continue;
         const module_index = view.index;
-        for (view.view.exported_procedure_templates.templates) |exported| try visit.template(module_index, exported.template);
         for (view.view.exported_procedure_bindings.bindings) |exported| try visit.binding(module_index, exported.body);
         for (view.view.callable_eval_templates.templates) |callable| {
             if (callable.forwarded_lookup.get()) |lookup| try visit.literalRoots(module_index, lookup);

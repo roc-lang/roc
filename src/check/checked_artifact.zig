@@ -11044,7 +11044,6 @@ const TestImportViewTables = struct {
     static_dispatch_plans: static_dispatch.StaticDispatchPlanTable = .{},
     hosted_procs: HostedProcTable = .{},
     hosted_bindings: HostedBindingTable = .{},
-    exported_procedure_templates: ExportedProcedureTemplateTable = .{},
     exported_procedure_bindings: ExportedProcedureBindingTable = .{},
     exported_const_templates: ExportedConstTemplateTable = .{},
     provided_exports: ProvidedExportTable = .{},
@@ -11109,7 +11108,6 @@ const TestImportViewTables = struct {
             .static_dispatch_plans = &self.static_dispatch_plans,
             .hosted_procs = &self.hosted_procs,
             .hosted_bindings = &self.hosted_bindings,
-            .exported_procedure_templates = self.exported_procedure_templates.view(),
             .exported_procedure_bindings = self.exported_procedure_bindings.view(),
             .exported_const_templates = self.exported_const_templates.view(),
             .provided_exports = &self.provided_exports,
@@ -24934,7 +24932,7 @@ fn buildPlatformAppRelationFromDeclarations(
                     app_artifact.exported_procedure_bindings.view(),
                     top_level,
                 );
-                const template_closure = exportedProcedureBindingClosureForAppValue(app_artifact, exported_binding);
+                const template_closure = app_artifact.exported_procedure_bindings.rowClosure(exported_binding);
 
                 break :blk .{ .procedure_value = .{
                     .procedure = platformRequiredProcedureUse(
@@ -25102,7 +25100,6 @@ pub const PlatformPairing = struct {
                 "has_expects",
                 "evaluation_diagnostics",
                 "checked_const_bodies",
-                "exported_procedure_templates",
                 "exported_procedure_bindings",
                 "method_registry",
                 "static_dispatch_plans",
@@ -25511,7 +25508,6 @@ pub fn pairCheckedPlatform(
         };
     }
     result.lowering_visibility = try collectLoweringVisibility(session, result.key.digest(), builtin_artifact, result.direct_import_module_keys.items(), result.public_api_dependencies, &result.checked_types, &result.checked_procedure_templates, &result.callable_eval_templates, &result.entry_wrappers, &result.const_templates, &result.resolved_value_refs, &result.top_level_procedure_bindings, &result.platform_required_bindings, &result.static_dispatch_plans, &result.root_requests, &.{}, available_artifacts, &relations, .{
-        .procedure_templates = &result.exported_procedure_templates,
         .procedure_bindings = &result.exported_procedure_bindings,
         .const_templates = &result.exported_const_templates,
     });
@@ -25711,21 +25707,6 @@ fn findTag(
     return null;
 }
 
-fn exportedProcedureBindingClosureForAppValue(
-    app_artifact: *const CheckedModuleArtifact,
-    binding: ImportedProcedureBindingView,
-) ImportedTemplateClosureView {
-    switch (binding.body) {
-        .direct_template => |direct| {
-            if (checkedTemplateFromCallableTemplateForClosure(direct.template)) |template_ref| {
-                return exportedProcedureTemplateClosureForRef(app_artifact, template_ref);
-            }
-        },
-        .callable_eval_template, .checked_error => {},
-    }
-    return app_artifact.exported_procedure_bindings.rowClosure(binding);
-}
-
 fn exportedProcedureBindingForAppValue(
     bindings: ExportedProcedureBindingView,
     app_value: TopLevelValueEntry,
@@ -25757,16 +25738,6 @@ fn platformRequiredProcedureUse(
         .intrinsic = null,
         .runtime_result_provenance = exported_binding.runtime_result_provenance,
     };
-}
-
-fn exportedProcedureTemplateClosureForRef(
-    app_artifact: *const CheckedModuleArtifact,
-    template_ref: canonical.ProcedureTemplateRef,
-) ImportedTemplateClosureView {
-    for (app_artifact.exported_procedure_templates.templates.items()) |template| {
-        if (canonical.procedureTemplateRefEql(template.template, template_ref)) return app_artifact.exported_procedure_templates.rowClosure(template);
-    }
-    checkedArtifactInvariant("platform-required app procedure template was not exported by the app artifact", .{});
 }
 
 fn exportedConstTemplateClosureForAppValue(
@@ -31820,11 +31791,6 @@ fn appendRelationArtifactExportedValueClosureKeysFromView(
                 if (exported.binding.pattern != binding.app_value.pattern) continue;
                 found = true;
                 try appendImportedTemplateClosureArtifactKeys(allocator, keys, relation_artifact.exported_procedure_bindings.rowClosure(exported));
-                for (relation_artifact.exported_procedure_templates.templates) |template| {
-                    if (template.def == exported.binding.def) {
-                        try appendImportedTemplateClosureArtifactKeys(allocator, keys, relation_artifact.exported_procedure_templates.rowClosure(template));
-                    }
-                }
             }
             if (!found) {
                 checkedArtifactInvariant("platform relation dependency collection could not find exported app procedure binding", .{});
@@ -31875,7 +31841,6 @@ fn collectPublicApiDependencies(
     platform_required_bindings: *const PlatformRequiredBindingTable,
     static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
     builtin_artifact: ModuleId,
-    exported_procedure_templates: *const ExportedProcedureTemplateTable,
     exported_procedure_bindings: *const ExportedProcedureBindingTable,
     exported_const_templates: *const ExportedConstTemplateTable,
 ) Allocator.Error!PublicApiDependencies {
@@ -31989,7 +31954,6 @@ fn collectPublicApiDependencies(
     );
     defer closure_dependencies.deinit();
 
-    try closure_dependencies.appendExportedProcedureTemplates(exported_procedure_templates);
     for (exported_procedure_bindings.bindings.items()) |binding| {
         try closure_dependencies.appendClosure(exported_procedure_bindings.rowClosure(binding));
     }
@@ -32269,15 +32233,6 @@ const PublicApiClosureDependencyCollector = struct {
         self.visited_callable_eval_templates.deinit();
         self.visited_consts.deinit();
         self.visited_templates.deinit();
-    }
-
-    fn appendExportedProcedureTemplates(
-        self: *PublicApiClosureDependencyCollector,
-        exported_procedure_templates: *const ExportedProcedureTemplateTable,
-    ) Allocator.Error!void {
-        for (exported_procedure_templates.templates.items()) |template| {
-            try self.appendClosure(exported_procedure_templates.rowClosure(template));
-        }
     }
 
     /// Collect every dependency key `closure` reaches. The walk is a
@@ -32780,7 +32735,6 @@ const LoweringVisibilityBuilder = struct {
 
 /// The export tables whose closures a lowering-visibility walk follows.
 const ExportedClosureTables = struct {
-    procedure_templates: *const ExportedProcedureTemplateTable,
     procedure_bindings: *const ExportedProcedureBindingTable,
     const_templates: *const ExportedConstTemplateTable,
 };
@@ -32860,7 +32814,6 @@ fn collectLoweringVisibility(
     }
 
     if (exported_closures) |tables| {
-        try closure_dependencies.appendExportedProcedureTemplates(tables.procedure_templates);
         for (tables.procedure_bindings.bindings.items()) |binding| {
             try closure_dependencies.appendClosure(tables.procedure_bindings.rowClosure(binding));
         }
@@ -32911,20 +32864,6 @@ fn dependencyViewByKey(
     return null;
 }
 
-/// Public `ExportedProcedureTemplate` declaration.
-pub const ExportedProcedureTemplate = struct {
-    export_name: OptionalId(canonical.ExportNameId),
-    def: CIR.Def.Idx,
-    source_scheme: CheckedTypeSchemeId,
-    template: canonical.ProcedureTemplateRef,
-    template_data: CheckedProcedureTemplate,
-    template_closure: StoredImportedTemplateClosure = .{},
-};
-
-comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(ExportedProcedureTemplate) == 304);
-}
-
 /// Read-only view of a closure-bearing export table: its rows plus the pool
 /// their stored closures index into.
 fn ClosureRowView(comptime View: type, comptime Row: type) type {
@@ -32959,87 +32898,7 @@ fn ClosureRowTable(comptime Table: type, comptime View: type, comptime Row: type
     };
 }
 
-/// Public `ExportedProcedureTemplateView` declaration.
-pub const ExportedProcedureTemplateView = struct {
-    templates: []const ExportedProcedureTemplate = &.{},
-    closure_pool: *const ClosurePool = &empty_closure_pool,
-
-    const Common = ClosureRowView(@This(), ExportedProcedureTemplate);
-    pub const rowClosure = Common.rowClosure;
-};
-
 const empty_closure_pool: ClosurePool = ClosurePool.empty;
-
-/// Public `ExportedProcedureTemplateTable` declaration.
-pub const ExportedProcedureTemplateTable = struct {
-    templates: collections.SafeList(ExportedProcedureTemplate) = .{},
-    closure_pool: ClosurePool = ClosurePool.empty,
-
-    pub fn fromModule(
-        closure_context: ImportedTemplateClosureContext,
-        module: TypedCIR.Module,
-        published_exports: []const CIR.Def.Idx,
-        names: *canonical.CanonicalNameStore,
-        checked_type_publication: *const CheckedTypePublication,
-    ) Allocator.Error!ExportedProcedureTemplateTable {
-        const allocator = closure_context.allocator;
-        const checked_templates = closure_context.checked_templates;
-        var templates = std.ArrayList(ExportedProcedureTemplate).empty;
-        var closure_pool = ClosurePool.empty;
-        errdefer {
-            templates.deinit(allocator);
-            closure_pool.deinit(allocator);
-        }
-
-        for (published_exports) |def_idx| {
-            const template = checked_templates.lookupByDef(def_idx) orelse continue;
-            const def = module.def(def_idx);
-            const export_name = if (def.patternName()) |name|
-                try names.internExportIdent(module.identStoreConst(), name)
-            else
-                null;
-            const source_scheme = checked_type_publication.schemeForSourceVar(module, module.defType(def_idx));
-            const template_data = checked_templates.get(template.template);
-            const stored_closure = try closure_pool.commit(
-                allocator,
-                try buildImportedTemplateClosure(closure_context, template, template_data),
-            );
-
-            try templates.append(allocator, .{
-                .export_name = .of(export_name),
-                .def = def_idx,
-                .source_scheme = source_scheme,
-                .template = template,
-                .template_data = template_data,
-                .template_closure = stored_closure,
-            });
-        }
-
-        return .{
-            .templates = .fromOwnedSlice(try templates.toOwnedSlice(allocator)),
-            .closure_pool = closure_pool,
-        };
-    }
-
-    const Common = ClosureRowTable(@This(), ExportedProcedureTemplateView, ExportedProcedureTemplate, "templates");
-    pub const view = Common.view;
-    pub const rowClosure = Common.rowClosure;
-    pub const deinit = Common.deinit;
-
-    /// Relocatable serialized form: the POD row slice plus the closure pool.
-    pub const Serialized = extern struct {
-        templates: SerializedSlice(ExportedProcedureTemplate) = .{},
-        closure_pool: ClosurePool.Serialized = .{},
-
-        comptime {
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 14);
-        }
-
-        const Serde = artifact_serialize.SliceStoreSerde(ExportedProcedureTemplateTable, @This());
-        pub const serialize = Serde.serialize;
-        pub const deserialize = Serde.deserialize;
-    };
-};
 
 fn buildImportedTemplateClosure(
     context: ImportedTemplateClosureContext,
@@ -34393,7 +34252,6 @@ pub const CheckedModuleArtifact = struct {
     exhaustiveness_sites: CheckedExhaustivenessSiteTable = .{},
     evaluation_diagnostics: EvaluationDiagnostics = .{},
     checked_const_bodies: CheckedConstBodyTable = .{},
-    exported_procedure_templates: ExportedProcedureTemplateTable = .{},
     exported_procedure_bindings: ExportedProcedureBindingTable = .{},
     exported_const_templates: ExportedConstTemplateTable = .{},
     provides_requires: ProvidesRequiresMetadata,
@@ -34698,7 +34556,6 @@ pub const CheckedModuleArtifact = struct {
         checked_const_bodies: CheckedConstBodyTable.Serialized,
         exhaustiveness_sites: CheckedExhaustivenessSiteTable.Serialized,
         evaluation_diagnostics: EvaluationDiagnostics.Serialized,
-        exported_procedure_templates: ExportedProcedureTemplateTable.Serialized,
         exported_procedure_bindings: ExportedProcedureBindingTable.Serialized,
         exported_const_templates: ExportedConstTemplateTable.Serialized,
         provides_requires: ProvidesRequiresMetadata.Serialized,
@@ -34751,7 +34608,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 241);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 227);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -36330,31 +36187,6 @@ pub const CheckedModuleArtifact = struct {
             if (site.checked_pattern.get()) |pattern| std.debug.assert(@backingInt(pattern) < self.moduleEnvConst().store.nodes.len());
         }
 
-        for (self.exported_procedure_templates.templates.items()) |exported| {
-            const closure = self.exported_procedure_templates.rowClosure(exported);
-            std.debug.assert(std.meta.eql(exported.template.artifact.bytes, self.key.bytes));
-            std.debug.assert(@backingInt(exported.template.template) < self.checked_procedure_templates.templates.items().len);
-            std.debug.assert(closure.checked_procedure_templates.len > 0);
-            std.debug.assert(closure.checked_type_roots.len > 0);
-            std.debug.assert(closure.checked_type_schemes.len > 0);
-            std.debug.assert(closure.interface_capabilities.len > 0);
-            for (closure.checked_bodies) |body_ref| {
-                if (closureArtifactRefIsLocal(self, body_ref.artifact)) {
-                    std.debug.assert(@backingInt(body_ref.body) < self.moduleEnvConst().store.nodes.len());
-                }
-            }
-            for (closure.checked_type_roots) |type_ref| {
-                if (closureArtifactRefIsLocal(self, type_ref.artifact)) {
-                    std.debug.assert(self.typesView().containsId(type_ref.ty));
-                }
-            }
-            for (closure.checked_type_schemes) |scheme_ref| {
-                if (closureArtifactRefIsLocal(self, scheme_ref.artifact)) {
-                    std.debug.assert(@backingInt(scheme_ref.scheme) < self.checked_types.schemes.items().len);
-                }
-            }
-        }
-
         for (self.exported_procedure_bindings.bindings.items()) |exported| {
             const closure = self.exported_procedure_bindings.rowClosure(exported);
             std.debug.assert(std.meta.eql(exported.binding.artifact.bytes, self.key.bytes));
@@ -36710,7 +36542,6 @@ pub const ImportedModuleView = struct {
     static_dispatch_plans: *const static_dispatch.StaticDispatchPlanTable,
     hosted_procs: *const HostedProcTable,
     hosted_bindings: *const HostedBindingTable,
-    exported_procedure_templates: ExportedProcedureTemplateView,
     exported_procedure_bindings: ExportedProcedureBindingView,
     exported_const_templates: ExportedConstTemplateView,
     provided_exports: *const ProvidedExportTable,
@@ -36848,7 +36679,6 @@ pub fn importedView(artifact: *const CheckedModuleArtifact) ImportedModuleView {
         .static_dispatch_plans = &artifact.static_dispatch_plans,
         .hosted_procs = &artifact.hosted_procs,
         .hosted_bindings = &artifact.hosted_bindings,
-        .exported_procedure_templates = artifact.exported_procedure_templates.view(),
         .exported_procedure_bindings = artifact.exported_procedure_bindings.view(),
         .exported_const_templates = artifact.exported_const_templates.view(),
         .provided_exports = &artifact.provided_exports,
@@ -39105,15 +38935,6 @@ pub fn publishFromTypedModule(
         .imports = inputs.imports,
         .available_artifacts = inputs.available_artifacts,
     };
-    var exported_procedure_templates = try ExportedProcedureTemplateTable.fromModule(
-        closure_context,
-        module,
-        exports,
-        &canonical_names,
-        &checked_type_publication,
-    );
-    errdefer exported_procedure_templates.deinit(allocator);
-
     var exported_procedure_bindings = try ExportedProcedureBindingTable.fromModule(
         closure_context,
         module,
@@ -39178,7 +38999,6 @@ pub fn publishFromTypedModule(
         &platform_required_bindings,
         &static_dispatch_plans,
         builtin_artifact,
-        &exported_procedure_templates,
         &exported_procedure_bindings,
         &exported_const_templates,
     );
@@ -39245,7 +39065,6 @@ pub fn publishFromTypedModule(
         .exhaustiveness_sites = exhaustiveness_sites,
         .evaluation_diagnostics = evaluation_diagnostics,
         .checked_const_bodies = checked_const_bodies,
-        .exported_procedure_templates = exported_procedure_templates,
         .exported_procedure_bindings = exported_procedure_bindings,
         .exported_const_templates = exported_const_templates,
         .provides_requires = .{
@@ -39456,7 +39275,6 @@ test "checked module owns post-check inputs at the checked boundary" {
     try std.testing.expect(@hasField(CheckedModuleArtifact, "checked_types"));
     try std.testing.expect(!@hasField(CheckedModuleArtifact, "checked_bodies"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "checked_const_bodies"));
-    try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_procedure_templates"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_procedure_bindings"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "exported_const_templates"));
     try std.testing.expect(@hasField(CheckedModuleArtifact, "method_registry"));
@@ -40423,7 +40241,6 @@ fn testVisibilityImportedView(
         .static_dispatch_plans = undefined,
         .hosted_procs = undefined,
         .hosted_bindings = undefined,
-        .exported_procedure_templates = undefined,
         .exported_procedure_bindings = undefined,
         .exported_const_templates = undefined,
         .provided_exports = undefined,
