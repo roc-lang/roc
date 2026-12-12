@@ -16069,7 +16069,6 @@ test "shared procedure scheduling preserves exact specialization demand" {
                     .return_reuse = .none,
                 },
                 .symbol = lowerer.symbols.fresh(),
-                .source = null,
                 .args = .empty(),
                 .ret = direct_ty,
                 .capture_arg_ty = .none,
