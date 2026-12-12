@@ -189,6 +189,11 @@ var zig_libc_runtime_tool: ?*Step.Compile = null;
 
 /// The tool that copies the C runtime files the pinned Zig links for a target
 /// (see src/build/zig_libc_runtime.zig).
+///
+/// Debug, like the archive member name tool: a run waits on the Zig link it
+/// starts, and the tool's own work is a scan of one link line and a few file
+/// copies, so a ReleaseSafe build would only add its LLVM compile time to
+/// every cold cache.
 fn zigLibcRuntimeTool(b: *std.Build) *Step.Compile {
     if (zig_libc_runtime_tool) |tool| return tool;
     const tool = b.addExecutable(.{
@@ -2168,7 +2173,7 @@ fn setupTestPlatforms(
         if (host_only and (cross_target.query.os_tag != target.result.os.tag or cross_target.query.cpu_arch != target.result.cpu.arch)) {
             continue;
         }
-        if (generateGlibcStub(b, b.resolveTargetQuery(cross_target.query), cross_target)) |stubs| {
+        if (generateGlibcStub(b, cross_target)) |stubs| {
             prepared_hosts_step.dependOn(&stubs.step);
         }
     }
@@ -9027,7 +9032,8 @@ fn compilerVersionForMode(b: *std.Build, mode: std.builtin.OptimizeMode, compile
 /// symbol coverage with proper versioning (e.g., symbol@@GLIBC_2.17). The abilists
 /// contains thousands of glibc symbols across different versions and architectures
 /// that could provide more complete stub coverage for complex applications.
-fn generateGlibcStub(b: *std.Build, target: ResolvedTarget, cross_target: CrossTarget) ?*Step.WriteFile {
+fn generateGlibcStub(b: *std.Build, cross_target: CrossTarget) ?*Step.WriteFile {
+    const target = b.resolveTargetQuery(cross_target.query);
     const target_name = cross_target.name;
 
     // Generate assembly stub with comprehensive symbols using the new build module

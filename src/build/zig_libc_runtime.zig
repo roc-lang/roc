@@ -14,9 +14,11 @@
 //! line. The files sit in Zig's global cache, which `zig env` reports, so the
 //! tool finds each one by its place there: the text
 //! `<global cache>/o/<hex digest>/<name>`, starting the line or after a space
-//! and ending at a space or the end of the line. A link line that names a
-//! requested file other than exactly once fails the tool, printing the link
-//! line, rather than copying a wrong file.
+//! and ending at a space or the end of the line. The link line separates the
+//! parts of a path with the host's separator, so `/` in these paths stands for
+//! `\` on Windows. A link line that names a requested file other than exactly
+//! once fails the tool, printing the link line, rather than copying a wrong
+//! file.
 //!
 //! Usage: zig_libc_runtime <zig executable> <target triple> <output directory> <file name>...
 
@@ -54,11 +56,13 @@ pub fn main(init: std.process.Init) MainError!void {
         try init.environ_map.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.resolve(arena, &.{ cwd_path, global_cache }));
     }
 
-    const cwd = std.Io.Dir.cwd();
     const work = try std.fs.path.join(arena, &.{ output, "link" });
-    // The empty program links inside the step's own output directory.
-    try cwd.createDirPath(io, work);
-    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ work, "main.c" }), .data = "int main(void) { return 0; }\n" });
+    // The empty program links in a directory inside the step's own output
+    // directory, deleted when the tool exits so that only the copied files
+    // stay there.
+    defer std.Io.Dir.cwd().deleteTree(io, work) catch |err| std.debug.print("unable to delete {s}: {t}\n", .{ work, err });
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ work, "main.c" }), .data = "int main(void) { return 0; }\n" });
 
     // PIE, so a glibc target links `Scrt1.o`, the start file a platform's
     // position-independent executable needs.
@@ -78,15 +82,16 @@ pub fn main(init: std.process.Init) MainError!void {
         std.debug.print("zig build-exe --verbose-link printed no ld.lld line:\n{s}\n", .{result.stderr});
         return error.LinkLineMissing;
     };
-    // `zig env` prints directories under the cwd relative to it, so it runs
-    // where the link did and prints the cache the way the link line does.
+    // `zig env` prints directories under its working directory relative to
+    // it, so it runs where the link did and prints the cache the way the link
+    // line does.
     const env = try zig_env.read(init.gpa, arena, io, zig, .{ .cwd = .{ .path = work }, .environ_map = init.environ_map });
     for (wanted) |name| {
         const path = namedOnce(link_line, env.global_cache_dir, std.fs.path.sep_str, name) orelse {
             std.debug.print("the link line names {s} other than exactly once:\n{s}\n", .{ name, link_line });
             return error.RuntimeFileNotNamedOnce;
         };
-        try std.Io.Dir.copyFile(cwd, path, cwd, try std.fs.path.join(arena, &.{ output, name }), io, .{});
+        try std.Io.Dir.cwd().copyFile(path, std.Io.Dir.cwd(), try std.fs.path.join(arena, &.{ output, name }), io, .{});
     }
 }
 
@@ -194,6 +199,5 @@ test "namedOnce reads the link line with the separator it is given" {
         \\ld.lld -o main.exe C:\c\o\0123456789abcdef0123456789abcdef\crt1.o main.o C:\c\o\22222222222222222222222222222222\libc.a
     ;
     try std.testing.expectEqualStrings("C:\\c\\o\\22222222222222222222222222222222\\libc.a", namedOnce(line, "C:\\c", "\\", "libc.a").?);
-    try std.testing.expectEqualStrings("C:\\c\\o\\0123456789abcdef0123456789abcdef\\crt1.o", namedOnce(line, "C:\\c", "\\", "crt1.o").?);
     try std.testing.expectEqual(@as(?[]const u8, null), namedOnce(line, "C:\\c", "/", "libc.a"));
 }

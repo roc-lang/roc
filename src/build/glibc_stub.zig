@@ -91,7 +91,7 @@ pub fn generateComprehensiveStub(
             switch (arch_class) {
                 .x86_64 => try writer.writeAll("    mov $1, %rdi\n    mov $60, %rax\n    syscall\n\n"),
                 .aarch64 => try writer.writeAll("    mov x0, #1\n    mov x8, #93\n    svc #0\n\n"),
-                // exit(1): system call 1 in the ARM EABI.
+                // exit with status 1 (r0): `exit` is system call 1 (r7) in the ARM EABI.
                 .arm => try writer.writeAll("    mov r0, #1\n    mov r7, #1\n    svc #0\n\n"),
                 .aarch64_be, .wasm32, .other => try writer.writeAll("    ret\n\n"),
             }
