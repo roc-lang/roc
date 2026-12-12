@@ -3508,7 +3508,7 @@ fn noteJoinDef(solver: *Solver, local: LIR.LocalId, kind: DefKind, call: Optiona
 fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow {
     return switch (fact) {
         .alias => |edge| if (solver.domain.indexOf(edge.target)) |target|
-            if (solver.defs[target] != .multi) edge else null
+            if (solver.defs[target] != .multi or solver.join_param.isSet(target)) edge else null
         else
             null,
         .consuming_result, .complete_projection, .aggregate_unit => |edge| edge,
@@ -3699,7 +3699,7 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
         for (graph.flow_offsets[local]..graph.flow_offsets[local + 1]) |edge| {
             const source = graph.flow_sources[edge];
             if (through_join and graph.flow_alias.isSet(edge)) {
-                if (solver.param_proc[source] != .none) continue;
+                if (aliasChainReachesParam(solver, source)) continue;
                 if (solver.demand[source]) continue;
                 solver.demand[source] = true;
                 solver.join_demand.set(source);
@@ -3708,6 +3708,19 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
             }
             try demandLocal(solver, source, demanded);
         }
+    }
+}
+
+/// Whether `local` is a procedure parameter or a pure same-value alias chain
+/// from one, other than a parameter that is itself a join parameter (a
+/// tail-call loop's parameter, which the loop's own demand reaches anyway).
+/// A join parameter's demand leaves such a chain undemanded as a whole: an
+/// owned alias of a borrowed parameter would be released with it.
+fn aliasChainReachesParam(solver: *const Solver, local: u32) bool {
+    var cursor = local;
+    while (true) {
+        if (solver.param_proc[cursor] != .none) return !solver.join_param.isSet(cursor);
+        cursor = solver.alias_source[cursor].get() orelse return false;
     }
 }
 
