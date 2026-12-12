@@ -575,7 +575,7 @@ test "aarch64 signed branch and page displacements preserve exact units" {
 }
 
 /// Apply `relocs` to `code` at `code_base`, resolving every name to `target`.
-fn applyWithTarget(code: []u8, code_base: usize, relocs: []const Relocation, target: usize) ApplyRelocationsError!void {
+pub fn applyWithTarget(code: []u8, code_base: usize, relocs: []const Relocation, target: usize) ApplyRelocationsError!void {
     const resolve = struct {
         fn resolve(ctx: *const anyopaque, _: []const u8) ?usize {
             return @as(*const usize, @ptrCast(@alignCast(ctx))).*;

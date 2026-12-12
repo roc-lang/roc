@@ -424,7 +424,7 @@ test "arm32 classify: deep nesting never becomes native call depth" {
     try testing.expectEqual(Class{ .words = .{ .count = 2, .fundamental = true } }, try classifyType(testing.allocator, &store, wrapper, .arg));
 }
 
-test "arm32 classify: a zero-sized field adds nothing" {
+test "arm32 classify: zero-sized fields are not aggregate members" {
     var store = try Store.init(testing.allocator, .u32);
     defer store.deinit();
 
@@ -435,43 +435,48 @@ test "arm32 classify: a zero-sized field adds nothing" {
     const words = try testStruct(&store, &.{ .zst, .u32, .u32 });
     const plain = try testStruct(&store, &.{ .u32, .u32 });
     try testing.expectEqual(try classifyType(testing.allocator, &store, plain, .arg), try classifyType(testing.allocator, &store, words, .arg));
-}
-
-test "arm32 classify: zero-sized padding is no float aggregate member" {
-    var store = try Store.init(testing.allocator, .u32);
-    defer store.deinit();
 
     // { x : F64, y : F64, _ : {} }: the zero-sized `_` only opts the record
     // into declared order. The host's struct has no such member, so the
-    // aggregate is the 2×f64 HFA of d0 and d1.
-    const declared_order = try store.putNominalStructFields(&.{
+    // aggregate is a 2×f64 HFA (two d registers).
+    const declared_order_floats = try store.putNominalStructFields(&.{
         .{ .index = 0, .layout = .f64 },
         .{ .index = 1, .layout = .f64 },
         .{ .index = 2, .layout = .zst, .is_padding = true },
     });
     const hfa: Class = .{ .float_array = .{ .count = 2, .elem_bits = 64 } };
-    try testing.expectEqual(hfa, try classifyType(testing.allocator, &store, declared_order, .arg));
-    try testing.expectEqual(hfa, try classifyType(testing.allocator, &store, declared_order, .ret));
+    try testing.expectEqual(hfa, try classifyType(testing.allocator, &store, declared_order_floats, .arg));
+    try testing.expectEqual(hfa, try classifyType(testing.allocator, &store, declared_order_floats, .ret));
 
-    // Contrast: padding that reserves bytes is no float member, so
+    // { v : U8x16, _ : {} } is the host's one-vector struct, one Q register.
+    const declared_order_vector = try store.putNominalStructFields(&.{
+        .{ .index = 0, .layout = .u8x16 },
+        .{ .index = 1, .layout = .zst, .is_padding = true },
+    });
+    try testing.expectEqual(Class{ .vector = .u8x16 }, try classifyType(testing.allocator, &store, declared_order_vector, .arg));
+    try testing.expectEqual(Class{ .vector = .u8x16 }, try classifyType(testing.allocator, &store, declared_order_vector, .ret));
+}
+
+test "arm32 classify: padding that reserves bytes makes an aggregate neither an HFA nor a vector" {
+    var store = try Store.init(testing.allocator, .u32);
+    defer store.deinit();
+
+    // Padding that reserves bytes is no float member, so
     // { a : F32, b : F32, _ : F32 } is three words, not a 3×f32 HFA.
-    const padded = try store.putNominalStructFields(&.{
+    const floats = try store.putNominalStructFields(&.{
         .{ .index = 0, .layout = .f32 },
         .{ .index = 1, .layout = .f32 },
         .{ .index = 2, .layout = .f32, .is_padding = true },
     });
-    try testing.expectEqual(Class{ .words = .{ .count = 3, .fundamental = false } }, try classifyType(testing.allocator, &store, padded, .arg));
-}
+    try testing.expectEqual(Class{ .words = .{ .count = 3, .fundamental = false } }, try classifyType(testing.allocator, &store, floats, .arg));
 
-test "arm32 classify: zero-sized padding is no vector aggregate member" {
-    var store = try Store.init(testing.allocator, .u32);
-    defer store.deinit();
-
-    // { v : U8x16, _ : {} } is the host's one-vector struct, passed in q0.
-    const declared_order = try store.putNominalStructFields(&.{
+    // Nor is it a vector member, so { v : U8x16, _ : U8 } is words as an
+    // argument and memory as a result, not the host's one-vector struct. Roc
+    // aligns a vector to 16 bytes, so the record is 32 bytes.
+    const vector = try store.putNominalStructFields(&.{
         .{ .index = 0, .layout = .u8x16 },
-        .{ .index = 1, .layout = .zst, .is_padding = true },
+        .{ .index = 1, .layout = .u8, .is_padding = true },
     });
-    try testing.expectEqual(Class{ .vector = .u8x16 }, try classifyType(testing.allocator, &store, declared_order, .arg));
-    try testing.expectEqual(Class{ .vector = .u8x16 }, try classifyType(testing.allocator, &store, declared_order, .ret));
+    try testing.expectEqual(Class{ .words = .{ .count = 8, .fundamental = false } }, try classifyType(testing.allocator, &store, vector, .arg));
+    try testing.expectEqual(Class.memory, try classifyType(testing.allocator, &store, vector, .ret));
 }
