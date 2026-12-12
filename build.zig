@@ -5763,6 +5763,25 @@ pub fn build(b: *std.Build) void {
     // corpus directory fails this step, not configuration.
     const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
     const build_repro_step = b.step("build-repro", "Build every fuzz target's repro executable");
+
+    // The typed fuzz generators look up Builtin.roc's associated functions at
+    // comptime. Scanning the megabyte of Builtin.roc natively here, once,
+    // replaces a comptime scan that took Zig's evaluator minutes in every
+    // fuzz target that compiles the generators.
+    const builtin_surface_gen_exe = b.addExecutable(.{
+        .name = "builtin_surface_gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzzing/builtin_surface_gen.zig"),
+            .target = hostToolTarget(b, .debug),
+            .optimize = .debug,
+        }),
+    });
+    configureBackend(builtin_surface_gen_exe, b.graph.host);
+    const builtin_surface_gen = b.addRunArtifact(builtin_surface_gen_exe);
+    builtin_surface_gen.addFileArg(b.path(builtin_roc_path));
+    const builtin_surface_table_module = b.createModule(.{
+        .root_source_file = builtin_surface_gen.addOutputFileArg("builtin_surface_table.zig"),
+    });
     for (names) |name| {
         const repro_exe = add_fuzz_target(
             b,
@@ -5778,6 +5797,7 @@ pub fn build(b: *std.Build) void {
             compiled_builtins_module,
             write_compiled_builtins,
             flag_enable_tracy,
+            builtin_surface_table_module,
             build_repro_step,
             name,
         );
@@ -5952,6 +5972,7 @@ fn add_fuzz_target(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    builtin_surface_table_module: *std.Build.Module,
     build_all_repro_step: *Step,
     name: []const u8,
 ) *Step.Compile {
@@ -5973,9 +5994,9 @@ fn add_fuzz_target(
         .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
     };
     // The main lane's repro executable replays the checked-in corpus.
-    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, build_all_repro_step, name, lanes[0]);
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lanes[0]);
     for (lanes[1..]) |lane| {
-        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, build_all_repro_step, name, lane);
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, builtin_surface_table_module, build_all_repro_step, name, lane);
     }
     return main_repro;
 }
@@ -6009,6 +6030,7 @@ fn addFuzzLane(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    builtin_surface_table_module: *std.Build.Module,
     build_all_repro_step: *Step,
     name: []const u8,
     lane: FuzzLane,
@@ -6041,6 +6063,7 @@ fn addFuzzLane(
     fuzz_obj.root_module.addImport("lowering_policy", createLoweringPolicyModule(b, roc_modules));
     fuzz_obj.root_module.addImport("cli_install", createInstallModule(b, roc_modules));
     fuzz_obj.root_module.addImport("test_outcome_file", createTestOutcomeFileModule(b, roc_modules));
+    fuzz_obj.root_module.addImport("builtin_surface_table", builtin_surface_table_module);
     fuzz_obj.step.dependOn(&write_compiled_builtins.step);
     add_tracy(b, roc_modules.build_options, fuzz_obj, target, false, tracy);
 
