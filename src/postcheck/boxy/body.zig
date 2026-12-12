@@ -2930,14 +2930,14 @@ pub const Builder = struct {
         // there is at least one explicit argument, an open one, and the body
         // reads each out of the record (`argsRecordField`), so the record's
         // release follows those reads.
-        const closed = try self.allClosed(worker.params);
-        const desc = if (closed) try self.argsDesc(1, try self.descWords(worker.params)) else try self.closedLocal(.opaque_ptr);
+        const closed_args = try self.allClosed(worker.params);
+        const desc = if (closed_args) try self.argsDesc(1, try self.descWords(worker.params)) else try self.closedLocal(.opaque_ptr);
         const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
         const prefix_desc = try self.argsDesc(1, &.{});
         const table = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         try self.beginTable(table);
-        if (!closed) {
+        if (!closed_args) {
             const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
             try self.emitEntry(.{ .assign_ref = .{ .target = desc, .op = LIR.RefOp.local(full_desc), .next = undefined } });
         }
