@@ -6,7 +6,7 @@ current-version: 3502.1.255
 compatibility-version: 150
 exports:
   - targets:         [ x86_64-macos, arm64-macos ]
-    symbols:         [ _CFArrayCreate, _CFRelease, _CFRunLoopGetCurrent, _CFRunLoopRun,
+    symbols:         [ _CFArrayCreate, _CFRelease, _CFRetain, _CFRunLoopGetCurrent, _CFRunLoopRun,
                        _CFRunLoopRunInMode, _CFRunLoopStop, _CFStringCreateWithCString,
                        _kCFRunLoopDefaultMode ]
 ...
