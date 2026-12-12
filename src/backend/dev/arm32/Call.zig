@@ -32,8 +32,9 @@ pub const SCRATCH_REG: GeneralReg = .ip;
 
 /// The register an out-of-range memory access forms its address in, and that
 /// holds a constant that does not fit an instruction. Every procedure saves LR
-/// in its prologue and returns by popping PC, so LR is free inside a body; the
-/// next instruction consumes its value, so it is never live across a call.
+/// in its prologue and reloads it in its epilogue before returning through it,
+/// so LR is free inside a body; the next instruction consumes its value, so it
+/// is never live across a call.
 /// Using LR rather than `SCRATCH_REG` leaves r12 usable as the base or the
 /// data register of any access.
 pub const ADDRESS_SCRATCH_REG: GeneralReg = LINK_REG;

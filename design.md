@@ -599,8 +599,9 @@ specialization key must agree on every identity derived from the same types.
 ### Native relocation identity
 
 Every linked function relocation carries the exact call encoding selected by
-its emitter: x86-64 `call rel32` or AArch64 `BL` with an imm26. The encoding
-defines the relocation's byte offset, PC base, displacement units, and patched
+its emitter: x86-64 `call rel32`, AArch64 `BL` with an imm26, or A32 `BL`
+with an imm24 whose REL addend sits in the instruction. The encoding defines
+the relocation's byte offset, PC base, displacement units, and patched
 bits. Named/indexed conversions, run images, and object writers
 preserve and consume it. Consumers never infer an encoding from code bytes or
 instruction lengths. Early returns are resolved by the target code generator's
@@ -34948,7 +34949,7 @@ describe the compiler's own machine. Word sizes and register bit counts use
 words (`ArgPlacer`). On a 4-byte-word target `wide64_width` and
 `scalar_width` are compile errors, and a 32-bit instruction set's
 `RegisterWidth` has no `w64` member, so a stray `.w64` is one too. There the
-driver holds a 64-bit value in two words (`wide64IntOnStack`) and an I128,
+driver holds a U64 or I64 in two words (`wide64IntOnStack`) and an I128,
 U128 or Dec in four (`wide128OnStack`).
 
 Outside code for one instruction set, the driver reads every register that
@@ -34958,14 +34959,16 @@ frame, stack and scratch registers (`BASE_PTR`, `STACK_PTR`, `SCRATCH_REG`),
 the C and Roc return registers (`RETURN_REGS`, `ROC_RET_REGS`), the register
 that holds an immediate result stored through the hidden return pointer
 (`RET_PTR_COPY_REG`), the register that holds a tail call's target
-(`TAIL_CALL_TARGET_REG`), the caller's stack-argument base and the incoming
-stack-argument offset (`CALLER_STACK_ARG_BASE_REG`,
-`INCOMING_STACK_ARG_BASE_OFFSET`), and the callee-saved registers the entry
+(`TAIL_CALL_TARGET_REG`), the incoming stack-argument offset
+(`INCOMING_STACK_ARG_BASE_OFFSET`), and the callee-saved registers the entry
 code keeps the result and `RocOps` pointers in (`RESULT_PTR_SAVE_REG`,
 `ROC_OPS_SAVE_REG`). A new instruction set supplies its roles by defining its
 `CC`. A role that only one instruction set has, such as AArch64's
 `TAIL_CALL_DELTA_REG`, is defined only in that instruction set's `CC` and read
-only in its code. The entry wrappers keep their own registers, because there
+only in its code. Only the 64-bit instruction sets have a register for the
+caller's stack-argument base (`CALLER_STACK_ARG_BASE_REG`). arm32 has none: it
+reads its incoming stack arguments through the entry sp its prologue saves
+(`ENTRY_SP_SLOT`). The entry wrappers keep their own registers, because there
 the roles differ from the `CC` names.
 
 An explicit reference-count statement on a stack value computes the value's
@@ -34987,9 +34990,13 @@ immediate load whose field a relocatable expect site's relocation names.
 The `arm32linux` (glibc) and `arm32musl` targets generate A32 code for one CPU
 floor: ARMv7-A with VFPv3-D32 and NEON, and no integer divide, because
 Cortex-A8 and Cortex-A9 have none (`RocTarget`'s CPU contract and its test).
-The dev backend generates no Thumb code. A Thumb function is reached only
-through the linker, which may turn a call into `blx` or route it through a
-veneer, and through the relocatable loader's stub.
+The dev backend generates no Thumb code, but its code can call a Thumb
+function, in one of three ways. A call through the linker may become `blx`
+or go through a veneer. A stub that loads the target into PC (the
+relocatable loader's, or the jump stubs `HostSplice` places after spliced
+code) and a `blx` on a register (an absolute call in the compiler's own
+process, or an indirect call) both switch to Thumb when the address has
+bit 0 set.
 
 The calling convention is AAPCS32's VFP variant (hard-float).
 `arm32/Call.zig` names the registers and their roles; which register or stack
@@ -34998,11 +35005,22 @@ generator (`arm32/CodeGen.zig`) allocates r0 to r10 as general temporaries,
 r0 to r3 first. r11 is the frame pointer and r12 the scratch register, and
 neither is ever allocated. A memory access whose offset its form cannot encode
 forms the address in LR first (`Call.ADDRESS_SCRATCH_REG`), so r12 can be the
-base or the data register of any access; LR also holds a constant or a shift
-count that does not fit an instruction. Float temporaries are d0, d2, d4 and
-d6, each also a Q register with S views, so one allocated `FloatReg` holds an
-F32, an F64 or a vector. Vectors also have q8 to q15, which have no S view, so
-only `allocVector` hands them out.
+base or the data register of any access; LR also holds a constant that does
+not fit an instruction. Float temporaries are d0, d2, d4 and d6, each also a
+Q register with S views, so one allocated `FloatReg` holds an F32, an F64 or
+a vector. Vectors also have q8 to q15, which have no S view, so only
+`allocVector` hands them out.
+
+Every frame is 16-aligned, because Roc lays out Dec, I128, U128 and vectors
+16-aligned and code outside Roc may rely on that for a slot Roc passes it.
+AAPCS32 only keeps sp 8-aligned, so the prologue moves sp down to a 16-byte
+boundary and saves the entry sp just below it, then pushes fp and LR and
+sets fp to sp. Locals and the saved callee-saved registers sit at fixed
+negative offsets from fp. The caller's stack arguments start at the entry
+sp, which is at a distance from fp known only at run time, so they are read
+through the saved copy at `[fp, #8]` (`ENTRY_SP_SLOT`). The epilogue
+restores the callee-saved registers, sets sp to fp, pops fp and LR, and
+reloads the entry sp.
 
 The encoder (`arm32/Emit.zig`) encodes exactly what it is asked to. An
 immediate A32 cannot encode is rejected by an argument type (`ModImm`) or an
@@ -35019,15 +35037,18 @@ Objects are ELF32 with REL relocations, so each addend is in the field it
 patches, and carry the hard-float attribute. The dev backend emits five
 relocation kinds: `R_ARM_CALL` for a call (the linker may turn it into `blx`
 for a Thumb target, which it may not do for `R_ARM_JUMP24`), `R_ARM_ABS32`
-for a pointer in data, the
-`R_ARM_MOVW_PREL_NC` and `R_ARM_MOVT_PREL` pair for a PC-relative address,
-and `R_ARM_REL32` for a function's address in `.eh_frame`.
+for an absolute word (a pointer in data, a relocatable expect site's literal
+in code, a four-byte DWARF field), the `R_ARM_MOVW_PREL_NC` and
+`R_ARM_MOVT_PREL` pair for a PC-relative address, and `R_ARM_REL32` for a
+function's address in `.eh_frame`.
 
 ### arm32 Testing
 
 No arm32 test needs arm32 hardware: the programs run on a Linux host under
-`qemu-arm-static -cpu cortex-a9`, which raises SIGILL for an instruction above
-the CPU floor.
+`qemu-arm-static -cpu cortex-a9`. It raises SIGILL for an integer divide, a
+VFPv4 instruction or an ARMv8 instruction, which are above the CPU floor. It
+does not catch an FP16 conversion (`vcvtb`, `vcvtt`): the floor leaves FP16
+out, but qemu's Cortex-A9 has it.
 
 - The assembler is the encoder's oracle. Each entry of
   `ci/arm32_encoding_oracle.s` pairs A32 assembly with the `Emit` call that
@@ -35036,12 +35057,17 @@ the CPU floor.
   test` needs no external tool, and `zig build
   run-check-arm32-encoding-oracle` checks that the file is current.
 - `zig build run-check-arm32-link-smoke` links an object that uses each
-  relocation kind with a C `main` and checks what the linker resolved.
+  relocation kind with a C `main` and checks what the linker resolved. It
+  also checks that the arm32 Boxy runtime object leaves nothing but `roc_*`
+  undefined, since a `roc app.roc` run links it without the extern builtins
+  object.
 - `zig build run-check-arm32-linked` compiles small Roc expressions for arm32
   with both specialization strategies, links each with a C host, and runs it
   under qemu (`ci/arm32_linked_tests.zig`). A case is an expression, never a
   module: compile-time evaluation computes a module's constant `main` on the
   host, so its object would only print a stored value.
+- `zig build run-test-arm32-unit` runs the sljmp, base and relocatable loader
+  unit tests, built for `arm32musl`, under qemu.
 - The eval test runner, built for `arm32musl` and run under qemu, runs the
   eval corpus on a 4-byte-word host, where compile-time evaluation runs native
   arm32 code.
@@ -35052,6 +35078,12 @@ the CPU floor.
 - The SIMD corpus (`test/simd/differential.roc`), built for `arm32musl` with
   the dev backend, runs under qemu and checks every SIMD operation against its
   scalar reference.
+- The fx stack alignment test (`test/fx/stack_alignment.roc`), built for
+  `arm32musl` with the dev backend, runs under qemu: its host reports
+  whether the result slot of a 16-aligned record is 16-aligned, at several
+  call depths.
+- `zig build run-test-cli -- --suite glue --glue-target arm32` runs the five
+  glue platforms' Zig, Rust and C hosts, built for `arm32musl`, under qemu.
 - `zig build run-test-cli -- --cross-target=arm32musl --cross-opt=dev` builds
   the CLI platform tests for arm32 locally.
 
@@ -35061,9 +35093,12 @@ MiniCI runs the encoding-oracle check and link smoke on every pull request.
 
 ### arm32 Limits
 
-arm32's branches reach only 32 MiB. A program that needs more is refused
-at compile time, by data earlier steps produced, before any of its
-branches is patched.
+arm32's branches reach only 32 MiB. A program with more code than its
+branches reach is refused at compile time with `error.CodeTooLarge`. A jump
+inside one procedure that does not reach its target is refused when it is
+patched (`CodeGen.patchJump`, passed up through `LirCodeGen.GenerateError`);
+the calls between procedures are checked against `arm32.code_limit` before
+any of them is patched.
 
 Both ways of building a program's object keep only the excerpts its
 roots reach (`CodeExcerpt.retainReachable`): composition of unit pieces
@@ -35105,14 +35140,20 @@ procedures are placed in one buffer, then the calls between them are
 patched (`NativeProcCompiler.run`). So the unit's compile checks that
 buffer first and returns `error.CodeTooLarge` when it is over the limit,
 even if a program would keep less of the unit. It then adds the unit's
-entrypoint wrappers and checks them as the whole-program compile does.
+entrypoint wrappers and checks them as the whole-program compile does. The
+whole-program compile makes the same first check: it places every procedure
+it compiles in one buffer (`NativeProcCompiler.run`) and checks that buffer
+before patching the calls between them, even if the program would keep less.
 
 ## Dev Backend Register Lifetimes
 
 `LirCodeGen` is the sole authority for LIR local locations. Every assigned
 LIR local has one authoritative stable location. Ordinary represented values
 use stack slots. A first-class 128-bit integer vector may instead occupy a
-`vector_reg` location for its straight-line live range. `LirCodeGen` owns the
+`vector_reg` location for its straight-line live range. Compiled procedures
+do not use this today: the native stack plan gives every local a stable stack
+slot (`StackPlanExtra.tracks`), so only hand-built code, such as a unit test,
+keeps a vector local in a register. `LirCodeGen` owns the
 live range, register assignment, spill slot, and every transition between the
 two; architecture-specific code generators own only the one
 floating-point/vector register-allocation mask and instruction encoding. They
@@ -35615,14 +35656,13 @@ generator for (`host_lir_codegen_available`), currently wasm32 and 32-bit x86.
 A 32-bit ARM compiler runs its generated arm32 code natively, at its own
 pointer width, like any native host. This decision is made from the
 compiler's own build target, under either strategy. The Roc program target
-selected by `roc --target` does not
-affect it. The interpreter evaluates at the compiler host's pointer
-width, and a program target of another width receives the completed values
-re-encoded at its own layouts, exactly as a 64-bit host's values reach a
-32-bit target. Roc exposes no pointer-width type, so a value means the same at
-either width; one too large for its destination's widths (a 32-bit target's
-lengths, or the ConstStore's) is `error.OutOfMemory`, as it would be on that
-target at runtime.
+selected by `roc --target` does not affect it. The interpreter evaluates at
+the compiler host's pointer width, and a program target of another width
+receives the completed values re-encoded at its own layouts, exactly as a
+64-bit host's values reach a 32-bit target. Roc exposes no pointer-width
+type, so a value means the same at either width; one too large for its
+destination's widths (a 32-bit target's lengths, or the ConstStore's) is
+`error.OutOfMemory`, as it would be on that target at runtime.
 
 Diagnostic behavior must be identical between the dev-backend evaluator and the
 host-restricted LIR interpreter. A mismatch in crashes, expect failures,
@@ -35853,18 +35893,19 @@ plan (`NativeRootExport.imageRoot` over `frozen_graph.ImageGraph`, the
 freezer static-data slots use): a list of scalars is one copy, and a shared
 allocation is copied once. That pass writes the 64-bit layout whatever the
 width of the evaluation, reading the evaluator's memory at its own width, so
-a 32-bit compiler host (the interpreter path) stores the images a 64-bit one
-does. A Solved program's root is stored at its declaring module's rows,
-which the program's row joins can widen past (`declaredRootType`); the root's
-plan then carries the stored type's shape (`ConstRootPlan.stored`), and the
-pass writes the image at that shape (`NativeRootExport.imageRootAt`): each
-tag as the stored union's variant of the same name, at the discriminant and
-payload layout the stored type gives it, and each part at its stored
-offsets. The declared row holds each of its labels once, and the value
-inhabits it, so a tag whose name the stored union lacks is a compiler bug. A
-part whose evaluated and stored shapes are one is copied by the ordinary
-pass. This is the inverse of a read's re-encoding below, so every image is at
-the layout of the type it is stored at, whichever program evaluated it.
+a 32-bit compiler host (arm32 natively, others through the interpreter)
+stores the images a 64-bit one does. A Solved program's root is stored at
+its declaring module's rows, which the program's row joins can widen past
+(`declaredRootType`); the root's plan then carries the stored type's
+shape (`ConstRootPlan.stored`), and the pass writes the image at that
+shape (`NativeRootExport.imageRootAt`): each tag as the stored union's
+variant of the same name, at the discriminant and payload layout the
+stored type gives it, and each part at its stored offsets. The declared
+row holds each of its labels once, and the value inhabits it, so a tag
+whose name the stored union lacks is a compiler bug. A part whose
+evaluated and stored shapes are one is copied by the ordinary pass. This
+is the inverse of a read's re-encoding below, so every image is at the
+layout of the type it is stored at, whichever program evaluated it.
 A value-form root (Value-Form Roots) is written as its image straight
 from its checked expression (`ConstStoreWriter.ValueFormImage`), part by
 part at the 64-bit layout exactly as the evaluation of the same expression
@@ -37705,13 +37746,13 @@ it and have no carrier. Each routine occupies its own section and the carrier
 has no debug info, so a link keeps only the routines it references.
 
 An object the compiler loads into its own process has no link at all: an
-optimized `roc test`, REPL evaluation or glue run compiles through LLVM and
-hands the object to the relocatable loader, and so does compile-time
-evaluation on a host without unit images, such as arm32, for each cached
-module's composed pieces. There the compiler is what completes the program,
-so the loader binds the same routines itself, the
-compiler-rt arithmetic helpers to the decomposed implementations the builtins
-already carry and the C routines to the definitions in the compiler binary. The
+optimized `roc test`, REPL evaluation or glue run compiles through LLVM
+and hands the object to the relocatable loader, and compile-time
+evaluation on a host without unit images, such as arm32, hands the loader
+each cached module's composed pieces. There the compiler is what completes
+the program, so the loader binds the same routines itself, the compiler-rt
+arithmetic helpers to the decomposed implementations the builtins already
+carry and the C routines to the definitions in the compiler binary. The
 C routines are named in one place, `shim_symbols.c_memory_set` and
 `shim_symbols.c_math_set`. The loader's resolver and the machine-code shim's
 permitted imports are both derived from those sets, so a routine code
@@ -39172,9 +39213,9 @@ data cannot outlive its code separately: the image records that its static
 data must live as long as its code, has no static pool chunk, and an
 accepted one stays loaded for the rest of the session, as an image whose
 static data names its code does. Because the host executable binary of such a run
-links no compiler-owned code, it is cached by the checked host identity and
-the link inputs, and the root program is lowered for it only when that
-cache misses.
+links no compiler-owned code, it is cached by the checked host identity, the
+link inputs and the hosted functions the program calls, and the root program
+is lowered for it only when that cache misses.
 
 The compiler parent process is the sole owner of committing candidate descriptor offsets
 and shared-memory image-byte reclamation. It keeps unbounded process-local lists of descriptor offsets,
@@ -39735,14 +39776,20 @@ Instead, each (architecture, OS) target has a static floor:
   unrelated architecture revisions. It covers every Apple Silicon Mac,
   every major ARM cloud chip, and Raspberry Pi 5. Raspberry Pi 3/4 lack these
   extensions.
+- **arm32:** ARMv7-A with VFPv3-D32 and NEON, and no integer divide, because
+  Cortex-A8 and Cortex-A9 have none. This covers Raspberry Pi 2 and every
+  later Pi running a 32-bit system, but not ARMv6 (Raspberry Pi 1 and Zero)
+  or ARMv7 parts without NEON. arm32 has one level: this floor is its
+  baseline, so its targets have no `v1` twin.
 - **wasm:** the `simd128` feature (universally shipped in engines since
   2021; the wasm backend already assumes it). wasm has no carryless
   multiply and no AES instructions, so those two operations get slower—
   but bit-identical—software lowerings on wasm.
 
-Under these floors both native architectures guarantee the same capability
-set: full 128-bit integer SIMD, a one-instruction byte shuffle, carryless
-multiply, and AES rounds. Floors only ever affect speed, never results.
+Under these floors both 64-bit native architectures guarantee the same
+capability set: full 128-bit integer SIMD, a one-instruction byte
+shuffle, carryless multiply, and AES rounds. Floors only ever affect
+speed, never results.
 
 Each `RocTarget` has one `CpuContract` in `src/target/mod.zig`. Its architecture
 baseline and explicit instruction features are the sole source for both the
@@ -39876,6 +39923,18 @@ and applies the target's C ABI:
   AAPCS64 register rule only C toolchains implement). Homogeneity and
   transparent-wrapper discovery recursively erase the same single-variant
   wrappers as generated glue.
+- Under AAPCS32 (the VFP hard-float variant), an f32 or f64, a homogeneous
+  float aggregate of one to four members, a direct 128-bit vector, and an
+  aggregate that transparently wraps exactly one vector are VFP register
+  candidates; a vector is one Q register. An aggregate with two or more
+  vector members is an ordinary composite: core-register words (which C.5
+  may split with the stack) as an argument, and memory as a result. This is
+  so even though AAPCS32 makes a homogeneous aggregate of two to four 128-bit
+  vectors a VFP register candidate. That is the contract hosts compile to:
+  generated C glue spells such an aggregate's members as vector/byte unions,
+  which clang passes as words and returns in memory; Zig rejects vectors in
+  an `extern struct`, and stable Rust has no 32-bit Arm vector types, so
+  neither declares one.
 - Under the WebAssembly Basic C ABI, a direct vector is `v128`. Transparent
   one-field aggregates retain the field's direct classification; other
   aggregates follow the WebAssembly aggregate rules. An erased callable is the
@@ -39891,7 +39950,13 @@ Generated glue makes the same contract usable without handwritten declarations.
 C glue selects the target's native integer-vector types, Zig glue uses
 lane-typed `@Vector` types with `callconv(.c)`, and Rust glue uses distinct
 `repr(transparent)` wrappers over the stable target-architecture SIMD types in
-C-ABI extern declarations together with `repr(C)` aggregates. All eight Roc
+C-ABI extern declarations together with `repr(C)` aggregates. On 32-bit Arm
+without NEON, C glue declares the vector types only for a platform that
+exchanges vectors, so a C host for any other platform still compiles there.
+On 32-bit Arm, stable Rust has no NEON vector types
+(`core::arch::arm` is unstable), and a byte-array stand-in would pass in
+core registers instead of Q registers, so Rust glue for a platform that
+exchanges vectors stops there at compile time with a message. All eight Roc
 vector names remain distinct binding names even where the target uses one
 underlying register type. C records expose their committed fields, and C tag
 unions expose named discriminants, concrete payload storage, and typed
@@ -39924,7 +39989,10 @@ additionally carry `alignstack(8)` for F32/F64 HFAs or `alignstack(16)` for
 vector aggregates; Mach-O and Windows use the same array carrier without that
 LLVM attribute. LLVM wrappers marshal exactly that carrier instead of
 flattening it and relying on a later stage to reconstruct argument identity.
-Structure returns retain each committed field's exact vector kind.
+Structure returns retain each committed field's exact vector kind. On arm32,
+a composite passed in core registers is one `[N x i32]`, or `[N x i64]` when
+it is 8-aligned; an I128, U128 or Dec argument is such a composite, not one
+`i128`.
 
 Concrete argument assignment accounts for each register class's remaining capacity,
 preserves a SysV SSE/SSEUP vector as one value, applies the base AAPCS64 and
@@ -40053,7 +40121,7 @@ combined size, and preserve inline storage whenever the complete result fits.
 
 The exhaustive bit-level SIMD evaluator in `src/builtins/simd.zig` is the
 correctness oracle for the interpreter, Lambda Mono evaluator, and differential
-tests. Both native dev backends instead dispatch exhaustively on the static LIR
+tests. The native dev backends instead dispatch exhaustively on the static LIR
 operation and its explicit source/destination lane kinds and emit native
 packed-integer instruction sequences. There is no compiled scalar evaluator,
 runtime operation descriptor, or fallback call. Missing native coverage is a
@@ -40065,7 +40133,9 @@ compares, the SSE4.1 min/max, multiply, and extension forms, horizontal adds,
 shuffles, shifts, and packs; a runtime-indexed lane read and `table_lookup`
 read through a stack spill. Carryless multiply on both x86-64 and AArch64
 `v1` is a fixed 64-step shift-and-xor loop in general-purpose registers,
-because PCLMULQDQ and 64-bit PMULL both come from crypto extensions. A Lambda Mono value that does not have an
+because PCLMULQDQ and 64-bit PMULL both come from crypto extensions. On arm32
+it is the same 64-step loop in NEON registers, because ARMv7 has no 64-bit
+polynomial multiply (`VMULL.P64`). A Lambda Mono value that does not have an
 integer bit representation is rejected explicitly rather than being replaced
 with zero. Wasm emits `v128` operations and exact helper sequences, including
 software carryless multiplication where simd128 has no instruction.
