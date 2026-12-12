@@ -28,6 +28,7 @@ const CoreCtx = can.CoreCtx;
 const check = @import("check");
 const unbundle = @import("unbundle");
 const fmt = @import("fmt");
+const completion = @import("lsp").completion;
 const WasmFilesystem = @import("WasmFilesystem.zig");
 
 // WASM filesystem context—module-level so it persists across compilations.
@@ -93,6 +94,7 @@ const MessageType = enum {
     QUERY_TYPES,
     QUERY_FORMATTED,
     GET_HOVER_INFO,
+    GET_COMPLETIONS,
     EVALUATE_TESTS,
     RESET,
     INIT_REPL,
@@ -108,6 +110,7 @@ const MessageType = enum {
         if (std.mem.eql(u8, str, "QUERY_TYPES")) return .QUERY_TYPES;
         if (std.mem.eql(u8, str, "QUERY_FORMATTED")) return .QUERY_FORMATTED;
         if (std.mem.eql(u8, str, "GET_HOVER_INFO")) return .GET_HOVER_INFO;
+        if (std.mem.eql(u8, str, "GET_COMPLETIONS")) return .GET_COMPLETIONS;
         if (std.mem.eql(u8, str, "EVALUATE_TESTS")) return .EVALUATE_TESTS;
         if (std.mem.eql(u8, str, "RESET")) return .RESET;
         if (std.mem.eql(u8, str, "INIT_REPL")) return .INIT_REPL;
@@ -588,6 +591,7 @@ fn handleStartState(message_type: MessageType, _: std.json.Value, response_buffe
         .QUERY_TYPES,
         .QUERY_FORMATTED,
         .GET_HOVER_INFO,
+        .GET_COMPLETIONS,
         .EVALUATE_TESTS,
         .RESET,
         .INIT_REPL,
@@ -668,6 +672,7 @@ fn handleReadyState(message_type: MessageType, root: std.json.Value, response_bu
         .QUERY_TYPES,
         .QUERY_FORMATTED,
         .GET_HOVER_INFO,
+        .GET_COMPLETIONS,
         .EVALUATE_TESTS,
         .REPL_STEP,
         .CLEAR_REPL,
@@ -702,6 +707,9 @@ fn handleLoadedState(message_type: MessageType, message_json: std.json.Value, re
         },
         .GET_HOVER_INFO => {
             try writeHoverInfoResponse(response_buffer, data, message_json);
+        },
+        .GET_COMPLETIONS => {
+            try writeCompletionsResponse(response_buffer, data, message_json);
         },
         .EVALUATE_TESTS => {
             try writeEvaluateTestsResponse(response_buffer, data);
@@ -798,7 +806,7 @@ fn handleReplState(message_type: MessageType, root: std.json.Value, response_buf
             };
             try writeFormattedResponse(response_buffer, data);
         },
-        .INIT, .LOAD_SOURCE, .EVALUATE_TESTS, .INIT_REPL => {
+        .INIT, .LOAD_SOURCE, .EVALUATE_TESTS, .INIT_REPL, .GET_COMPLETIONS => {
             try writeErrorResponse(response_buffer, .INVALID_STATE, "INVALID_STATE");
         },
     }
@@ -1933,6 +1941,39 @@ const HoverInfo = struct {
         }
     }
 };
+
+/// Local completions from the LSP's scope map and completion builder.
+fn writeCompletionsResponse(response_buffer: []u8, data: CompilerStageData, message_json: std.json.Value) ResponseWriteError!void {
+    const offset_value = message_json.object.get("offset") orelse {
+        try writeErrorResponse(response_buffer, .INVALID_MESSAGE, "Missing offset parameter");
+        return;
+    };
+    if (offset_value != .integer or offset_value.integer < 0 or offset_value.integer > data.module_env.common.source.len) {
+        try writeErrorResponse(response_buffer, .INVALID_MESSAGE, "Invalid UTF-8 byte offset");
+        return;
+    }
+    const offset: u32 = @intCast(offset_value.integer);
+    const source = data.module_env.common.source;
+    if (offset < source.len and source[offset] & 0xc0 == 0x80) {
+        try writeErrorResponse(response_buffer, .INVALID_MESSAGE, "Invalid UTF-8 byte offset");
+        return;
+    }
+    if (data.solver == null) {
+        try writeErrorResponse(response_buffer, .ERROR, "Type checking not completed.");
+        return;
+    }
+
+    const result = try completion.completeModuleLocals(allocator, data.module_env, offset);
+    defer result.deinit();
+    const limit = @min(result.items.len, 512);
+    var resp_writer = ResponseWriter.init(response_buffer);
+    resp_writer.pos = @sizeOf(u32);
+    try std.json.Stringify.value(.{
+        .status = "SUCCESS",
+        .completions = .{ .isIncomplete = result.items.len > limit, .items = result.items[0..limit] },
+    }, .{}, &resp_writer.interface);
+    try resp_writer.finalize();
+}
 
 /// Write hover info response for a specific position
 fn writeHoverInfoResponse(response_buffer: []u8, data: CompilerStageData, message_json: std.json.Value) (Allocator.Error || error{ OutOfBufferSpace, WriteFailed })!void {
