@@ -4263,11 +4263,9 @@ pub const ReportBuilder = struct {
         try D.renderSliceInto(&.{
             D.bytes("The default value for the"),
             D.ident(data.field_name).withAnnotation(.inline_code),
-            D.bytes(switch (data.cause.kind) {
-                .effectful_call => "field calls an effectful function, but a field default must be pure.",
-                .stream_for_loop => "field runs a `for!` loop, but a field default must be pure.",
-            }),
+            D.bytes("field"),
         }, self, &report, &report.headline);
+        try self.addEffectCauseHeadline(&report, data.cause.kind, ", but a field default must be pure.");
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
         if (data.cause.region.eq(data.region)) {
@@ -5731,44 +5729,36 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulTopLevelReport(self: *Self, data: EffectfulTopLevel) Allocator.Error!Report {
-        const headline = switch (data.cause.kind) {
-            .effectful_call => "This top-level definition calls an effectful function while initializing.",
-            .stream_for_loop => "This top-level definition runs a `for!` loop while initializing.",
-        };
-        return self.buildEffectCauseReport("Effectful Top Level Value", headline, data.region, data.cause, switch (data.cause.kind) {
+        return self.buildEffectCauseReport("Effectful Top Level Value", "This top-level definition", " while initializing.", data.region, data.cause, switch (data.cause.kind) {
             .effectful_call => "Move the call into a function body so it runs when the function is called.",
             .stream_for_loop => "Move the loop into a function body so it runs when the function is called.",
         });
     }
 
     fn buildEffectfulComptimeExpressionReport(self: *Self, data: EffectfulComptimeExpression) Allocator.Error!Report {
-        const headline = switch (data.cause.kind) {
-            .effectful_call => "This REPL expression calls an effectful function, but REPL expressions are evaluated at compile time.",
-            .stream_for_loop => "This REPL expression runs a `for!` loop, but REPL expressions are evaluated at compile time.",
-        };
-        return self.buildEffectCauseReport("Effectful Compile Time Expression", headline, data.region, data.cause, "Use a pure expression here, or run effectful code from a Roc application.");
+        return self.buildEffectCauseReport("Effectful Compile Time Expression", "This REPL expression", ", but REPL expressions are evaluated at compile time.", data.region, data.cause, "Use a pure expression here, or run effectful code from a Roc application.");
     }
 
     fn buildEffectfulExpectReport(self: *Self, data: EffectfulExpect) Allocator.Error!Report {
-        const headline = switch (data.cause.kind) {
-            .effectful_call => "This expect calls an effectful function while evaluating its condition.",
-            .stream_for_loop => "This expect runs a `for!` loop while evaluating its condition.",
-        };
-        return self.buildEffectCauseReport("Effectful Expect", headline, data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+        return self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
     }
 
-    /// A report on `region` that also shows its effect's cause, unless the
+    /// A report on `region` whose headline is `subject`, what makes it
+    /// effectful, then `rest`. It also shows the effect's cause, unless the
     /// cause is all of `region`, then `advice`.
     fn buildEffectCauseReport(
         self: *Self,
         title: []const u8,
-        headline: []const u8,
+        subject: []const u8,
+        rest: []const u8,
         region: Region,
         cause: EffectCause,
         advice: []const u8,
     ) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, title, headline, .runtime_error);
+        var report = try Report.init(self.gpa, title, "", .runtime_error);
         errdefer report.deinit();
+        try report.headline.addReflowingText(subject);
+        try self.addEffectCauseHeadline(&report, cause.kind, rest);
 
         try self.addSourceHighlightRegion(&report, region);
         if (!cause.region.eq(region)) try self.appendEffectCause(&report, cause, .error_highlight);
@@ -5776,6 +5766,22 @@ pub const ReportBuilder = struct {
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{D.bytes(advice)}, self, &report);
         return report;
+    }
+
+    /// Continue `report`'s headline with what makes the code effectful
+    /// ("calls an effectful function" or "runs a `for!` loop"), then `rest`,
+    /// which starts with its own space or punctuation.
+    fn addEffectCauseHeadline(self: *Self, report: *Report, kind: EffectCause.Kind, rest: []const u8) Allocator.Error!void {
+        try report.headline.addReflowingText(" ");
+        switch (kind) {
+            .effectful_call => try report.headline.addReflowingText("calls an effectful function"),
+            .stream_for_loop => try D.renderSliceInto(&.{
+                D.bytes("runs a"),
+                D.bytes("for!").withAnnotation(.inline_code),
+                D.bytes("loop"),
+            }, self, report, &report.headline),
+        }
+        try report.headline.addReflowingText(rest);
     }
 
     /// Show the operation that makes checked code effectful.
@@ -5825,12 +5831,10 @@ pub const ReportBuilder = struct {
         body: EffectfulBody,
         annotation_region: Region,
     ) Allocator.Error!Report {
-        const headline = switch (body.cause.kind) {
-            .effectful_call => "This function is annotated as pure, but its body calls an effectful function.",
-            .stream_for_loop => "This function is annotated as pure, but its body runs a `for!` loop.",
-        };
-        var report = try Report.init(self.gpa, "Effectful Function Annotated As Pure", headline, .runtime_error);
+        var report = try Report.init(self.gpa, "Effectful Function Annotated As Pure", "", .runtime_error);
         errdefer report.deinit();
+        try report.headline.addReflowingText("This function is annotated as pure, but its body");
+        try self.addEffectCauseHeadline(&report, body.cause.kind, ".");
 
         try self.addSourceHighlightRegion(&report, mismatch.actual_region);
 
@@ -5878,15 +5882,20 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulFunctionNameReport(self: *Self, data: EffectfulFunctionName) Allocator.Error!Report {
-        const headline = switch (data.cause) {
-            .body => |cause| switch (cause.kind) {
-                .effectful_call => "This function calls an effectful function, so there must be a `!` at the end of its name.",
-                .stream_for_loop => "This function runs a `for!` loop, so there must be a `!` at the end of its name.",
-            },
-            .hosted => "This function is provided by the host, so there must be a `!` at the end of its name.",
-        };
-        var report = try Report.init(self.gpa, "Effectful Function Name", headline, .warning);
+        var report = try Report.init(self.gpa, "Effectful Function Name", "", .warning);
         errdefer report.deinit();
+        switch (data.cause) {
+            .body => |cause| {
+                try report.headline.addReflowingText("This function");
+                try self.addEffectCauseHeadline(&report, cause.kind, ",");
+            },
+            .hosted => try report.headline.addReflowingText("This function is provided by the host,"),
+        }
+        try D.renderSliceInto(&.{
+            D.bytes(" so there must be a"),
+            D.bytes("!").withAnnotation(.inline_code),
+            D.bytes("at the end of its name."),
+        }, self, &report, &report.headline);
 
         try self.addSourceWarningRegion(&report, data.region);
         switch (data.cause) {
