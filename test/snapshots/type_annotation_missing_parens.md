@@ -30,6 +30,7 @@ DECLARATION HAS NO VALUE - type_annotation_missing_parens.md:1:1:1:12
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "List(U8)")

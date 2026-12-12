@@ -32,7 +32,7 @@ MISSING METHOD - loop_body_statement_value_requirement.md:4:3:4:7
 			(line-break)
 			(source-region (file "loop_body_statement_value_requirement.md") (start 2 14) (end 2 15) (annotation error) (line-text "\tg = |a| a + 0"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)

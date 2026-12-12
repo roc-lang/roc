@@ -2380,6 +2380,11 @@ pub fn encodeNeeds(allocator: Allocator, program: *Program, needs: Tables.Needs)
                 try encodeOperand(&encoder, plan.to);
             },
             .names_block => |block| try encodeOperand(&encoder, block.desc),
+            .rest_desc => |rest| {
+                try encodeOperand(&encoder, rest.desc);
+                try encoder.word(@intCast(rest.names.len));
+                for (rest.names) |name| try encoder.name(name);
+            },
         }
     }
     try encoder.word(@intCast(needs.slots.len));
@@ -2477,6 +2482,12 @@ pub fn decodeNeeds(program: *Program, bytes: []const u8) Allocator.Error!Tables.
                 break :blk .{ .adapt_plan = .{ .from = from, .to = try decodeOperand(&decoder) } };
             },
             .names_block => .{ .names_block = .{ .desc = try decodeOperand(&decoder) } },
+            .rest_desc => blk: {
+                const desc = try decodeOperand(&decoder);
+                const names = try arena.alloc(types.NameId, decoder.word());
+                for (names) |*name| name.* = try decoder.name();
+                break :blk .{ .rest_desc = .{ .desc = desc, .names = names } };
+            },
         };
     }
     const slots = try arena.alloc(Tables.RecipeId, decoder.word());
