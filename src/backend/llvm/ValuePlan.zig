@@ -72,7 +72,7 @@ pub const Access = enum {
 };
 
 /// The operand accesses of one low-level operation's emitter.
-pub const OpAccess = struct {
+const OpAccess = struct {
     /// Bit `i` is set when argument `i` is accessed by value.
     value_args: u64 = 0,
     value_target: bool = false,
@@ -98,7 +98,7 @@ pub const OpAccess = struct {
 /// other operand of every operation is read and written through its address,
 /// which is what the remaining emitters (and the builtins they call with
 /// pointers) require.
-pub fn lowLevelAccess(op: LowLevel) OpAccess {
+fn lowLevelAccess(op: LowLevel) OpAccess {
     if (numeric_conversion.getConversionSpec(op)) |spec| {
         // The wrapping float-to-integer builtin writes its result through a
         // pointer to the target.
@@ -126,6 +126,7 @@ pub fn lowLevelAccess(op: LowLevel) OpAccess {
         .num_int_mul_crash_on_overflow,
         .num_int_mul_overflows,
         .num_int_mul_proven_cannot_overflow,
+        .u128_mul_high,
         .num_float_add,
         .num_float_sub,
         .num_float_mul,

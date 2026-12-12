@@ -45,9 +45,9 @@ UNUSED VARIABLE - bound_type_var_no_annotation.md:19:5:19:9
 			(annotated symbol-unqualified "pair")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_pair")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "bound_type_var_no_annotation.md") (start 19 5) (end 19 9) (annotation error) (line-text "    pair = combine(num, text)")))))
 ~~~

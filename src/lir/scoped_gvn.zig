@@ -21,14 +21,15 @@
 //!   shared merge nodes (`pred_count >= 2`), and `switch_stmt.continuation`
 //!   suffixes never observe non-dominating bindings.
 //! - Preserves ARC static uniqueness: GVN deduplication of `assign_literal`,
-//!   `assign_struct`, `assign_tag`, and pure `assign_low_level` is restricted
+//!   `assign_struct`, `assign_tag`, pure `assign_low_level`, and `assign_ref`
+//!   field/payload reads is restricted
 //!   to non-refcounted target layouts (`!layouts.containsRefcounted(...)`) and
 //!   never deduplicates `box_unbox`, `assign_list`, or any `LowLevel` op that
 //!   is `.partial`, `.mutatesMemory()`, or `.observesRefcount()`. Copy
 //!   propagation, aggregate beta-reduction, and DCE apply to all layouts.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
-//!   `ProductShape.descriptors`, `JoinExtra` locals, `switch_initialized_payload`
+//!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
 //!   payloads, and hidden ABI locals are pinned and never deleted.
 //! - Strictly monotonic termination: a follow-up round runs only when a
 //!   `switch_stmt` was folded, a single-jump non-loop `join` was inlined, or a
@@ -1018,6 +1019,7 @@ fn processAssignRef(
                                 // the intermediate `assign_tag` can become dead.
                                 store.getCFStmtPtr(stmt_id).assign_ref.op = LIR.RefOp.field(payload, a.op.index);
                                 stats.beta_reductions += 1;
+                                if (layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) return;
                                 const field_key = ExprKey{
                                     .kind = .ref_op,
                                     .tag_a = @backingInt(LIR.RefOp.Kind.field),
@@ -1039,6 +1041,12 @@ fn processAssignRef(
         },
         .list_reinterpret, .nominal => {},
     }
+
+    // Two reads of one refcounted field are independent ownership decisions
+    // for ARC: one may borrow while the other takes the field out of a dying
+    // container. Merging them would give one binding both uses, and an owned
+    // binding read again from its container pays a retain at the read.
+    if (layouts.layoutContainsRefcounted(layouts.getLayout(target_layout))) return;
 
     const key = ExprKey{
         .kind = .ref_op,
@@ -2206,6 +2214,7 @@ fn isCommutativePureOp(op: LIR.LowLevel) bool {
         op == .num_int_mul_wrap or
         op == .num_int_add_overflows or
         op == .num_int_mul_overflows or
+        op == .u128_mul_high or
         op == .num_bitwise_and or
         op == .num_bitwise_or or
         op == .num_bitwise_xor;
@@ -2371,6 +2380,7 @@ fn pinLocalMetadata(s: *Scratch, store: *const LirStore, local_id: LocalId) Allo
     }
     if (local.product != .none) {
         try pinSpan(s, store, store.stmtRow(local.product).descriptors);
+        try pinSpan(s, store, store.stmtRow(local.product).positions);
     }
 }
 
@@ -2903,6 +2913,44 @@ test "ScopedGvn respects soundness barriers: mutable locals, trapping ops, guard
         try testing.expectEqual(@as(usize, 0), stats.gvn_hits);
         try testing.expectEqual(s2, store.getCFStmt(r2).ret.value);
     }
+}
+
+test "ScopedGvn merges repeated scalar field reads but keeps repeated refcounted field reads separate" {
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    // `{ list, count }` read twice per field. ARC solves the two list reads'
+    // ownership separately (one may borrow while the other takes the list
+    // out of the dying record), so only the scalar reads merge.
+    const list_u64 = try layouts.insertList(.u64);
+    const model_layout = try layouts.putCaptureStruct(&.{ list_u64, .u64 });
+    const out_layout = try layouts.putCaptureStruct(&.{ list_u64, list_u64, .u64, .u64 });
+    const model = try store.addLocal(.{ .layout_idx = model_layout });
+    const list1 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const count1 = try store.addLocal(.{ .layout_idx = .u64 });
+    const list2 = try store.addLocal(.{ .layout_idx = list_u64 });
+    const count2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const out = try store.addLocal(.{ .layout_idx = out_layout });
+
+    const ret_out = try store.addCFStmt(.{ .ret = .{ .value = out } }, .test_fixture);
+    const mk_out = try store.addCFStmt(.{ .assign_struct = .{ .target = out, .fields = try store.addLocalSpan(&.{ list1, list2, count1, count2 }), .next = ret_out } }, .test_fixture);
+    const read_count2 = try store.addCFStmt(.{ .assign_ref = .{ .target = count2, .op = LIR.RefOp.field(model, 1), .next = mk_out } }, .test_fixture);
+    const read_list2 = try store.addCFStmt(.{ .assign_ref = .{ .target = list2, .op = LIR.RefOp.field(model, 0), .next = read_count2 } }, .test_fixture);
+    const read_count1 = try store.addCFStmt(.{ .assign_ref = .{ .target = count1, .op = LIR.RefOp.field(model, 1), .next = read_list2 } }, .test_fixture);
+    const read_list1 = try store.addCFStmt(.{ .assign_ref = .{ .target = list1, .op = LIR.RefOp.field(model, 0), .next = read_count1 } }, .test_fixture);
+    const proc_id = try addProc(&store, &.{model}, &.{ model, list1, count1, list2, count2, out }, &.{}, read_list1, out_layout);
+
+    const stats = try run(testing.allocator, &store, &layouts, null);
+    try testing.expectEqual(@as(usize, 1), stats.gvn_hits);
+    const fields = store.getLocalSpan(store.getCFStmt(mk_out).assign_struct.fields);
+    try testing.expectEqual(list1, GuardedList.at(fields, 0));
+    try testing.expectEqual(list2, GuardedList.at(fields, 1));
+    try testing.expectEqual(count1, GuardedList.at(fields, 2));
+    try testing.expectEqual(count1, GuardedList.at(fields, 3));
+
+    _ = try Arc.insert(&store, &layouts, .{ .roots = &.{proc_id} });
 }
 
 test "ScopedGvn collapses uniform multi-jump join params and passes ARC certify" {

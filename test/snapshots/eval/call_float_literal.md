@@ -21,7 +21,7 @@ TYPE MISMATCH - call_float_literal.md:1:5:1:10
 		(document
 			(source-region (file "call_float_literal.md") (start 1 5) (end 1 10) (annotation error) (line-text "x = 12.34()"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "call_float_literal.md") (start 1 5) (end 1 12) (annotation error) (line-text "x = 12.34()"))
 			(line-break)

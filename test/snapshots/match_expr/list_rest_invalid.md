@@ -43,6 +43,7 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[first, .. as rest]")
@@ -66,6 +67,7 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[first, .. as rest]")
@@ -88,6 +90,7 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(line-break)
 			(line-break)
 			(text "For example:")
+			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
@@ -118,9 +121,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "first")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_first")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 2 6) (end 2 11) (annotation error) (line-text "    [first, ..rest] => 0 # invalid rest pattern should error"))))
 	(report
@@ -132,9 +135,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 2 15) (end 2 19) (annotation error) (line-text "    [first, ..rest] => 0 # invalid rest pattern should error"))))
 	(report
@@ -146,9 +149,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 3 8) (end 3 12) (annotation error) (line-text "    [..rest, last] => 1 # invalid rest pattern should error"))))
 	(report
@@ -160,9 +163,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "last")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_last")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 3 14) (end 3 18) (annotation error) (line-text "    [..rest, last] => 1 # invalid rest pattern should error"))))
 	(report
@@ -174,9 +177,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "x")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_x")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 4 6) (end 4 7) (annotation error) (line-text "    [x, ..rest, y] => 2 # invalid rest pattern should error"))))
 	(report
@@ -188,9 +191,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 4 11) (end 4 15) (annotation error) (line-text "    [x, ..rest, y] => 2 # invalid rest pattern should error"))))
 	(report
@@ -202,9 +205,9 @@ UNUSED VARIABLE - list_rest_invalid.md:4:17:4:18
 			(annotated symbol-unqualified "y")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_y")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "list_rest_invalid.md") (start 4 17) (end 4 18) (annotation error) (line-text "    [x, ..rest, y] => 2 # invalid rest pattern should error")))))
 ~~~

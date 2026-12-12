@@ -625,10 +625,14 @@ fn debugBuildsWithSha(target: ResolvedTarget) bool {
 /// jobs recompiled the tools and most test binaries instead of reusing them.
 /// ci/tidy.zig bans compiling for `b.graph.host` for that reason.
 ///
-/// Other architectures keep the detected CPU, as the default target does.
+/// Other architectures keep the detected CPU with the floor `withSha256Floor`
+/// adds, as the default target does. On aarch64 the floor is what lets the
+/// tools hash at all, and it does not depend on detection finding the `sha2`
+/// extension: Zig's detection on Windows reports a generic CPU without it even
+/// on CPUs that have it.
 fn hostToolTarget(b: *std.Build, optimize: OptimizeMode) ResolvedTarget {
-    if (builtin.target.cpu.arch != .x86_64) return b.graph.host;
-    return withSha256Floor(b, b.resolveTargetQuery(.{ .cpu_model = .baseline }), optimize);
+    const query: std.Target.Query = if (builtin.target.cpu.arch == .x86_64) .{ .cpu_model = .baseline } else .{};
+    return withSha256Floor(b, b.resolveTargetQuery(query), optimize);
 }
 
 /// Raise an aarch64 compiler target's CPU floor to include the SHA-256
@@ -2176,6 +2180,12 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_12782_i128_narrow_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
     .{ .app = "issue_12782_i128_narrow_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "issue_12782_i128_narrow_size_static_lib_app.wasm", .run_args = &.{ "--expected", "u8=Ok(3) u16=Ok(3) i8=Ok(3) i16=Ok(3) u32=Ok(3) i64=Ok(3) neg_u8=Err(OutOfRange) neg_i8=Ok(-3) big_u8=Err(OutOfRange) big_u16=Ok(300) un_u8=Ok(3) un_i16=Ok(3)" } },
+    // 128-bit division by constants and Dec multiplication by literals give the general results.
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_static_lib_app.wasm", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_constant_division_v1_static_lib_app.wasm", .target = "wasm32v1", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_constant_division_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13120_constant_division_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "8560023612464098840356332485011982093 -47563564989796574423723 -2467113629631771880881254 306601077135995524505870214127947545914 100545767844800574170399395428677235505 -46929946535769473459149627193122369783" } },
+    .{ .app = "issue_13120_dec_literal_bounds_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13120_dec_literal_bounds_static_lib_app.wasm", .run_args = &.{ "--expected", "3402823669209384634633746074317682114 -3402823669209384634633746074317682114 3402823669209384634633746074317682115 -3402823669209384634633746074317682115 -34028236692093846346337460743176821145 34028236692093846346337460743176821145 -34028236692093846346337460743176821147 34028236692093846346337460743176821147 170141183460469231731687303715884 -170141183460469231731687303715884 0 0 1 170141183460469231731687303715884105726 -170141183460469231731687303715884105726 340282366920938463463374607431722661 -340282366920938463463374607431722661 340282366920938463463374607431846118 -340282366920938463463374607431846118" } },
+    .{ .app = "issue_13120_dec_literal_bounds_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13120_dec_literal_bounds_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "3402823669209384634633746074317682114 -3402823669209384634633746074317682114 3402823669209384634633746074317682115 -3402823669209384634633746074317682115 -34028236692093846346337460743176821145 34028236692093846346337460743176821145 -34028236692093846346337460743176821147 34028236692093846346337460743176821147 170141183460469231731687303715884 -170141183460469231731687303715884 0 0 1 170141183460469231731687303715884105726 -170141183460469231731687303715884105726 340282366920938463463374607431722661 -340282366920938463463374607431722661 340282366920938463463374607431846118 -340282366920938463463374607431846118" } },
     .{ .app = "issue_13017_empty_utf8_concat_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "issue_13017_empty_utf8_concat_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     .{ .app = "str_to_utf8_shapes_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "str_to_utf8_shapes_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
     .{ .app = "str_to_utf8_shapes_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "str_to_utf8_shapes_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },
@@ -2188,6 +2198,13 @@ const wasm_static_lib_carts = [_]WasmStaticLibCart{
     .{ .app = "issue_13020_empty_view_releases_source_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "issue_13020_empty_view_releases_source_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
     .{ .app = "drop_last_in_place_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "drop_last_in_place_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
     .{ .app = "drop_last_in_place_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "drop_last_in_place_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "2" } },
+    // Removing and reinserting a key in a dictionary held by one box reuses
+    // its lists. Each round allocates only `edit`'s boxes (two per round in
+    // dev and size, which keep `edit` a call); copying the entries on every
+    // reinsert would add at least one allocation per round.
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "dict_remove_reinsert_box_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "480" } },
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=size"}, .output = "dict_remove_reinsert_box_size_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "480" } },
+    .{ .app = "dict_remove_reinsert_box_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "dict_remove_reinsert_box_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "260" } },
     .{ .app = "list_rest_patterns_static_lib_app.roc", .options = &.{ "--opt=dev", "--specialize=yes" }, .output = "list_rest_patterns_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "4" } },
     .{ .app = "list_rest_patterns_static_lib_app.roc", .options = &.{"--opt=speed"}, .output = "list_rest_patterns_speed_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced", "--max-allocs", "4" } },
     .{ .app = "release_excess_capacity_static_lib_app.roc", .options = &.{"--opt=dev"}, .output = "release_excess_capacity_static_lib_app.wasm", .run_args = &.{ "--expected", "ok", "--assert-alloc-balanced" } },

@@ -402,7 +402,7 @@ pub const MonoLlvmCodeGen = struct {
     /// Per-function scratch slot RC-helper calls copy their argument into,
     /// so the argument local's own slot address never escapes into the call.
     /// Follows `wip`: saved and restored wherever the active function swaps.
-    rc_arg_scratch: ?LlvmBuilder.Value = null,
+    rc_arg_scratch: ?RcArgScratch = null,
     /// While a `decref_queued` helper's body is emitted: the drop queue it
     /// received, which it passes to each `decref_queued` child and each
     /// queued teardown. Null in every other body, which passes a null queue.
@@ -3091,7 +3091,7 @@ pub const MonoLlvmCodeGen = struct {
                 return error.CompilationFailed;
             };
             defer self.slot_lifetimes.clear();
-            try self.slot_lifetimes.plan(self.store, body, self.store.getLocalSpan(proc.args), AddressedCallLocals{ .codegen = self });
+            try self.slot_lifetimes.plan(self.store, body, self.store.getLocalSpan(proc.args), SlotOwners{ .codegen = self });
             try self.compileStmt(body);
             if (!self.currentBlockHasTerminator()) {
                 if (self.fast_ret_registers != null) {
@@ -4642,6 +4642,7 @@ pub const MonoLlvmCodeGen = struct {
         .num_int_mul_crash_on_overflow = .int128_mul_overflow,
         .num_int_mul_overflows = .int128_mul_overflow,
         .num_int_mul_proven_cannot_overflow = .inline_only,
+        .u128_mul_high = .inline_only,
         .num_float_add = .inline_only,
         .num_float_sub = .inline_only,
         .num_float_mul = .inline_only,
@@ -5135,7 +5136,13 @@ pub const MonoLlvmCodeGen = struct {
                     const desc = try self.wordValue(self.localDyn(assign.op.source).?.desc);
                     const bytes = try self.bytesAddress(assign.op.source);
                     switch (assign.op.kind) {
-                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{ desc, bytes, try self.intValue(.i32, assign.op.index) }),
+                        .field => _ = try self.callBoxyRuntime("roc_desc_field_release_box", .void, &.{ ptr_ty, ptr_ty, .i32 }, &.{
+                            desc, bytes,
+                            switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                                .index => |field_index| try self.dynIndexValue(field_index),
+                                .rest => unreachable, // the rest of an open row's record is never boxable
+                            },
+                        }),
                         .tag_payload_struct => _ = try self.callBoxyRuntime("roc_desc_tag_payload_release_box", .void, &.{ ptr_ty, ptr_ty }, &.{ desc, bytes }),
                         .local, .discriminant, .tag_payload, .list_reinterpret, .nominal => unreachable, // ARC stamps only field and whole-payload takes
                     }
@@ -5300,7 +5307,12 @@ pub const MonoLlvmCodeGen = struct {
 
     fn emitAssignRef(self: *MonoLlvmCodeGen, target: LocalId, op: lir.LIR.RefOp) Error!void {
         if (op.kind == .field and self.localDyn(op.source) != null) {
-            return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = .{ .immediate = op.index } } });
+            switch (self.store.dynFieldAccess(op.source, op.index)) {
+                .index => |field_index| return self.emitDyn(target, .{ .field_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .field_index = field_index } }),
+                // The rest of an open row's record is the record's own bytes
+                // (`LIR.ProductShape.positions`).
+                .rest => return self.bindComponentAddress(target, try self.bytesAddress(op.source)),
+            }
         }
         if (op.kind == .tag_payload_struct and self.localDyn(op.source) != null) {
             return self.emitDyn(target, .{ .tag_payload_addr = .{ .base = op.source, .desc = self.localDyn(op.source).?.desc, .payload_index = 0 } });
@@ -5414,80 +5426,32 @@ pub const MonoLlvmCodeGen = struct {
         return self.inline_everywhere.items.len > @backingInt(proc_id) and self.inline_everywhere.items[@backingInt(proc_id)];
     }
 
-    /// The local addresses passed to out-of-line procedures, explicit RC
-    /// helpers, and low-level operations. Procedure calls follow the fast
-    /// ABI; RC calls follow the same scratch-versus-local rule as emission;
-    /// low-level operations follow `ValuePlan.lowLevelAccess`. No ownership
-    /// is inferred here.
-    const AddressedCallLocals = struct {
+    /// The storage owners `SlotLifetimes` gives exact lifetimes.
+    const SlotOwners = struct {
         codegen: *MonoLlvmCodeGen,
 
-        pub const AppendError = Error;
-
-        pub fn storageRoot(self: AddressedCallLocals, local: LocalId) LocalId {
+        pub fn storageRoot(self: SlotOwners, local: LocalId) LocalId {
             return self.codegen.value_plan.storageRoot(local);
         }
 
-        pub fn ownerDefinition(self: AddressedCallLocals, local: LocalId) lir.StackPlan.AliasDefinition {
+        pub fn ownerDefinition(self: SlotOwners, local: LocalId) lir.StackPlan.AliasDefinition {
             return self.codegen.value_plan.ownerDefinition(local);
         }
 
-        pub fn isDeferredCapture(self: AddressedCallLocals, local: LocalId) bool {
+        /// Whether `local` has its own entry-block slot holding its bytes.
+        /// A dynamic local's slot holds an address that the backend sets
+        /// outside the statements accessing the local (its `frame_alloc`,
+        /// the defining `dyn` statement, or the prologue), and a `frame`
+        /// local's slot is an entry of the shared frame-slot array.
+        pub fn ownsSlot(self: SlotOwners, local: LocalId) bool {
+            const codegen = self.codegen;
+            if (codegen.isSsaLocal(local) or codegen.value_plan.place(local) != .slot) return false;
+            if (codegen.localDyn(local) != null) return false;
+            return codegen.layoutByteSize(codegen.localLayout(local)) != 0;
+        }
+
+        pub fn isDeferredCapture(self: SlotOwners, local: LocalId) bool {
             return self.codegen.value_plan.isDeferredCapture(local);
-        }
-
-        fn appendLowLevelOperand(self: AddressedCallLocals, local: LocalId, access: ValuePlan.Access, out: *std.ArrayList(LocalId)) AppendError!void {
-            const codegen = self.codegen;
-            if (access != .address or codegen.isSsaLocal(local) or codegen.localDyn(local) != null) return;
-            if (codegen.layoutByteSize(codegen.localLayout(local)) == 0) return;
-            try out.append(codegen.allocator, local);
-        }
-
-        pub fn appendAddressed(self: AddressedCallLocals, stmt: lir.LIR.CFStmt, out: *std.ArrayList(LocalId)) AppendError!void {
-            const codegen = self.codegen;
-            switch (stmt) {
-                inline .incref, .decref, .decref_if_initialized, .free => |rc| {
-                    if (codegen.localDyn(rc.value) == null and rcUsesLocalSlot(codegen.layoutByteSize(codegen.localLayout(rc.value)))) {
-                        try out.append(codegen.allocator, rc.value);
-                    }
-                    return;
-                },
-                .assign_call => {},
-                // A builtin reads and writes the operands it takes by address
-                // only during its own statement.
-                .assign_low_level => |assign| {
-                    if (codegen.store.stmtRowOrDefault(assign.extra).dyn_elem_desc) return;
-                    const access = ValuePlan.lowLevelAccess(assign.op);
-                    try self.appendLowLevelOperand(assign.target, access.target(), out);
-                    const args = codegen.store.getLocalSpan(assign.args);
-                    for (0..args.len) |i| try self.appendLowLevelOperand(GuardedList.at(args, i), access.arg(i), out);
-                    return;
-                },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .debug, .expect, .expect_err, .dyn, .runtime_error, .comptime_exhaustiveness_failed, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .jump, .ret, .crash => return,
-            }
-            const call = stmt.assign_call;
-            if (codegen.store.stmtRowOrDefault(call.extra).frame_call != .ordinary) return;
-            const proc = codegen.store.getProcSpec(call.proc);
-            if (proc.hosted.get() != null) return;
-            if (!codegen.enable_default_platform_diagnostics and codegen.inlineEverywhere(call.proc)) return;
-            if (codegen.fast_registry.get(@backingInt(call.proc)) == null) {
-                try out.append(codegen.allocator, call.target);
-                return;
-            }
-            const sig = codegen.fastSignatureOf(call.proc);
-            // A dynamic local's slot holds an address; the bytes it names
-            // live elsewhere.
-            if ((sig.lowered.ret == .indirect or sig.dyn_result_index != null) and codegen.localDyn(call.target) == null) try out.append(codegen.allocator, call.target);
-            const args = codegen.store.getLocalSpan(call.args);
-            const params = codegen.store.getLocalSpan(proc.args);
-            for (sig.lowered.args, 0..) |placement, i| {
-                const arg = GuardedList.at(args, i);
-                if (codegen.localDyn(GuardedList.at(params, i)) != null) {
-                    if (codegen.localDyn(arg) == null and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
-                    continue;
-                }
-                if (placement == .indirect and !sig.tail_args.stored[i]) try out.append(codegen.allocator, arg);
-            }
         }
     };
 
@@ -6033,10 +5997,37 @@ pub const MonoLlvmCodeGen = struct {
                 const dst = try self.offsetPtr(storage.ptr, offset);
                 try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
             }
-            written[written_len] = .{ .start = offset, .end = offset + field_size };
+            const written_size = try self.widenFieldDiscriminant(storage.ptr, offset, field_layout);
+            written[written_len] = .{ .start = offset, .end = offset + written_size };
             written_len += 1;
         }
         try self.zeroUnwritten(storage, written[0..written_len]);
+    }
+
+    /// For a tag union field at `offset` in `base`, whose bytes up to its
+    /// discriminant are already written, rewrite the discriminant together
+    /// with the padding after it as one store (see `discriminantStoreWidth`),
+    /// and return how many of the field's bytes are now written. Any other
+    /// field returns its data size unchanged.
+    fn widenFieldDiscriminant(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, offset: u32, field_layout: layout.Idx) Error!u32 {
+        const data_size = self.layoutDataSize(field_layout);
+        const lay = self.layoutValue(field_layout);
+        if (lay.tag != .tag_union) return data_size;
+        const data = self.layouts().getTagUnionData(lay.getTagUnion().idx);
+        if (data.discriminant_size == 0) return data_size;
+        const disc_offset = offset + data.discriminant_offset.get(self.layouts().targetUsize());
+        const field_alignment: u32 = @intCast(self.alignmentForLayout(field_layout).toByteUnits() orelse 1);
+        const width = discriminantStoreWidth(disc_offset, data.discriminant_size, offset + self.layoutByteSize(field_layout), field_alignment);
+        if (width == data.discriminant_size) return data_size;
+        if (builtin.mode == .debug and self.target.cpu.arch.endian() != .little) {
+            invariant("LLVM codegen invariant violated: widened discriminant store on a big-endian target", .{});
+        }
+        const wip = self.wip orelse return error.CompilationFailed;
+        const disc_ptr = try self.offsetPtr(base, disc_offset);
+        const disc = wip.load(.normal, intTypeForBytes(data.discriminant_size), disc_ptr, LlvmBuilder.Alignment.fromByteUnits(data.discriminant_size), "") catch return error.OutOfMemory;
+        const wide = wip.cast(.zext, disc, intTypeForBytes(@intCast(width)), "") catch return error.OutOfMemory;
+        _ = wip.store(.normal, wide, disc_ptr, LlvmBuilder.Alignment.fromByteUnits(width)) catch return error.OutOfMemory;
+        return disc_offset - offset + width;
     }
 
     fn emitTagLiteral(self: *MonoLlvmCodeGen, target: LocalId, discriminant: u32, payload: ?LocalId) Error!void {
@@ -6060,13 +6051,35 @@ pub const MonoLlvmCodeGen = struct {
         if (layout_val.tag == .tag_union and self.layoutByteSize(storage.layout_idx) > 0) {
             const data = self.layouts().getTagUnionData(layout_val.getTagUnion().idx);
             if (data.discriminant_size != 0) {
-                try self.writeTagDiscriminant(storage.ptr, storage.layout_idx, discriminant);
                 const offset = data.discriminant_offset.get(self.layouts().targetUsize());
-                written[written_len] = .{ .start = offset, .end = offset + data.discriminant_size };
+                const width = discriminantStoreWidth(offset, data.discriminant_size, storage.size, @intCast(self.alignmentForLayout(storage.layout_idx).toByteUnits() orelse 1));
+                if (builtin.mode == .debug and width > data.discriminant_size and self.target.cpu.arch.endian() != .little) {
+                    invariant("LLVM codegen invariant violated: widened discriminant store on a big-endian target", .{});
+                }
+                try self.storeRawInt(storage.ptr, offset, intTypeForBytes(@intCast(width)), discriminant, width);
+                written[written_len] = .{ .start = offset, .end = offset + width };
                 written_len += 1;
             }
         }
         try self.zeroUnwritten(storage, written[0..written_len]);
+    }
+
+    /// The byte width of the one store that writes a tag union's discriminant
+    /// at `offset` together with the padding after it: the widest aligned
+    /// power of two, up to 8 bytes and the union's alignment, that ends
+    /// within the union. 8 bytes is the widest field other than a 128-bit
+    /// number, so a wider store could join two 8-byte fields of another
+    /// variant into one piece. The discriminant follows every payload, so the bytes
+    /// after it are padding. Written separately, a 1-byte discriminant and
+    /// its 1-, 2- and 4-byte padding stores split the slot into byte-sized
+    /// pieces for SROA, and a wider field of another variant or of a value
+    /// sharing those bytes is then reassembled from them on every read. On a
+    /// little-endian target the zero-extended discriminant puts the same
+    /// bytes in memory.
+    fn discriminantStoreWidth(offset: u32, discriminant_size: u32, size: u32, alignment: u32) u32 {
+        var width = discriminant_size;
+        while (width * 2 <= @min(alignment, 8) and offset % (width * 2) == 0 and offset + width * 2 <= size) width *= 2;
+        return width;
     }
 
     /// Whether the value plan defined `operand` in place at `offset` in the
@@ -6245,6 +6258,7 @@ pub const MonoLlvmCodeGen = struct {
             .num_int_mul_crash_on_overflow,
             .num_int_mul_overflows,
             .num_int_mul_proven_cannot_overflow,
+            .u128_mul_high,
             .num_float_add,
             .num_float_sub,
             .num_float_mul,
@@ -7083,6 +7097,19 @@ pub const MonoLlvmCodeGen = struct {
             return;
         }
 
+        if (op == .u128_mul_high) {
+            const wide = builder.intType(256) catch return error.OutOfMemory;
+            const lhs = try self.loadLocalScalar(GuardedList.at(args, 0), .u128);
+            const rhs = try self.loadLocalScalar(GuardedList.at(args, 1), .u128);
+            const lhs_wide = wip.conv(.unsigned, lhs, wide, "") catch return error.OutOfMemory;
+            const rhs_wide = wip.conv(.unsigned, rhs, wide, "") catch return error.OutOfMemory;
+            const product = wip.bin(.@"mul nuw", lhs_wide, rhs_wide, "") catch return error.OutOfMemory;
+            const high = wip.bin(.lshr, product, builder.intValue(wide, 128) catch return error.OutOfMemory, "") catch return error.OutOfMemory;
+            const result = wip.conv(.unsigned, high, .i128, "") catch return error.OutOfMemory;
+            try self.storeLocalScalar(target, target_layout, result);
+            return;
+        }
+
         const checked_op: ?lir.LowLevel = if (CheckedArithmetic.uncheckedOp(op) != null) op else null;
         const plain_op = CheckedArithmetic.uncheckedOp(op) orelse op;
         if (target_layout == .dec) {
@@ -7240,7 +7267,7 @@ pub const MonoLlvmCodeGen = struct {
         const wip = self.wip orelse return error.CompilationFailed;
         const result_ty = self.scalarType(target_layout);
         if (operation == .mul and (target_layout == .i128 or target_layout == .u128)) {
-            return self.callI128MulOverflowBuiltin(lhs, rhs, target_layout == .u128);
+            return self.emitI128MulOverflow(lhs, rhs, target_layout == .u128);
         }
         const intrinsic: LlvmBuilder.Intrinsic = switch (operation) {
             .add => if (target_layout.isSigned()) .@"sadd.with.overflow" else .@"uadd.with.overflow",
@@ -7294,6 +7321,54 @@ pub const MonoLlvmCodeGen = struct {
         }
 
         return safe_rhs;
+    }
+
+    /// Checked 128-bit multiply. When both operands fit in 64 bits (sign- or
+    /// zero-extended to match the layout), one 64 x 64 -> 128 multiply is
+    /// exact and cannot overflow: the product's magnitude is at most 2^126
+    /// signed and below 2^128 unsigned. Every other pair takes the builtin as
+    /// the cold arm. The builtin stays a call rather than
+    /// `llvm.{s,u}mul.with.overflow.i128` because instruction selection lowers
+    /// those to compiler-rt libcalls (`__muloti4`) on some targets, which a
+    /// Roc object cannot link against (see `emitI128DivRem`).
+    fn emitI128MulOverflow(
+        self: *MonoLlvmCodeGen,
+        lhs: LlvmBuilder.Value,
+        rhs: LlvmBuilder.Value,
+        unsigned: bool,
+    ) Error!IntegerOverflowResult {
+        const builder, const wip = try self.builderAndWip();
+        const signed = !unsigned;
+        const lhs_narrow = try self.coerceScalar(lhs, .i64, false);
+        const rhs_narrow = try self.coerceScalar(rhs, .i64, false);
+        const lhs_wide = try self.coerceScalar(lhs_narrow, .i128, signed);
+        const rhs_wide = try self.coerceScalar(rhs_narrow, .i128, signed);
+        const lhs_fits = wip.icmp(.eq, lhs_wide, lhs, "") catch return error.OutOfMemory;
+        const rhs_fits = wip.icmp(.eq, rhs_wide, rhs, "") catch return error.OutOfMemory;
+        const both_fit = wip.bin(.@"and", lhs_fits, rhs_fits, "") catch return error.OutOfMemory;
+
+        const fast = wip.block(1, "mul128_fast") catch return error.OutOfMemory;
+        const slow = wip.block(1, "mul128_slow") catch return error.OutOfMemory;
+        const join = wip.block(2, "mul128_done") catch return error.OutOfMemory;
+        _ = wip.brCond(both_fit, fast, slow, .then_likely) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = fast };
+        const fast_value = wip.bin(if (signed) .@"mul nsw" else .@"mul nuw", lhs_wide, rhs_wide, "") catch return error.OutOfMemory;
+        _ = wip.br(join) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = slow };
+        self.enterInlineSlowArm();
+        const slow_result = try self.callI128MulOverflowBuiltin(lhs, rhs, unsigned);
+        self.leaveInlineSlowArm();
+        const slow_exit = wip.cursor.block;
+        _ = wip.br(join) catch return error.OutOfMemory;
+
+        wip.cursor = .{ .block = join };
+        const value = wip.phi(.i128, "") catch return error.OutOfMemory;
+        value.finish(&.{ fast_value, slow_result.value }, &.{ fast, slow_exit }, wip);
+        const overflowed = wip.phi(.i1, "") catch return error.OutOfMemory;
+        overflowed.finish(&.{ builder.intValue(.i1, 0) catch return error.OutOfMemory, slow_result.overflowed }, &.{ fast, slow_exit }, wip);
+        return .{ .value = value.toValue(), .overflowed = overflowed.toValue() };
     }
 
     fn callI128MulOverflowBuiltin(
@@ -13606,7 +13681,7 @@ pub const MonoLlvmCodeGen = struct {
             .list_clear => .clear,
             .list_release_excess_capacity => .release_excess_capacity,
             .list_reverse => .reverse,
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_len, .list_prefetched, .list_prefetch, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_map_prepare_reuse, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => null,
         };
     }
 
@@ -13633,7 +13708,7 @@ pub const MonoLlvmCodeGen = struct {
                 const src = try self.bytesAddress(GuardedList.at(all_args, 0));
                 return self.copyBytes(try self.targetAddress(target), src, list_size, self.targetPointerAlignment());
             },
-            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
+            .str_is_eq, .str_is_eq_static_small, .str_static_small_word_eq, .str_static_small_word_caseless_eq, .str_concat, .str_append, .str_contains, .str_trim, .str_trim_start, .str_trim_end, .str_caseless_ascii_equals, .str_with_ascii_lowercased, .str_with_ascii_uppercased, .str_starts_with, .str_ends_with, .str_repeat, .str_drop_prefix, .str_drop_prefix_caseless_ascii, .str_drop_suffix, .str_split_first, .str_split_last, .str_count_utf8_bytes, .str_get_utf8_byte_unsafe, .str_substring_unsafe, .str_with_capacity, .str_reserve, .str_release_excess_capacity, .str_to_utf8, .str_from_utf8_lossy, .str_from_utf8_validated, .str_from_utf16_le_short, .str_from_utf16_be_short, .str_from_utf32_le_short, .str_from_utf32_be_short, .str_from_utf8, .str_split_on, .str_join_with, .str_from_parts, .str_inspect, .u8_to_str, .i8_to_str, .u16_to_str, .i16_to_str, .u32_to_str, .i32_to_str, .u64_to_str, .i64_to_str, .u128_to_str, .i128_to_str, .dec_to_str, .f32_to_str, .f64_to_str, .list_capacity, .list_get_unsafe, .list_prefetched, .list_append_unsafe, .list_concat, .list_append_range_within, .list_copy_range_within, .list_append_range_within_unsafe, .list_append_sublist, .list_append_le_bytes, .list_append_le_bytes_unsafe, .list_slack_unique, .list_owned_unique, .list_set_in_place_unsafe, .list_with_capacity, .list_drop_at, .list_sublist, .list_sublist_borrowed, .list_set, .list_replace_unsafe, .list_swap, .list_prepend, .list_reverse, .list_reserve, .list_reserve_for_append, .list_release_excess_capacity, .list_clear, .list_map_can_reuse, .list_map_cast_unsafe, .list_map_extract_unsafe, .list_move_out_unsafe, .list_map_write_unsafe, .list_set_len_unsafe, .list_item_size_at_most, .bool_not, .bool_likely, .dict_pseudo_seed, .hasher_finish, .hasher_write_bool, .hasher_write_u8, .hasher_write_u16, .hasher_write_u32, .hasher_write_u64, .hasher_write_u128, .hasher_write_i8, .hasher_write_i16, .hasher_write_i32, .hasher_write_i64, .hasher_write_i128, .hasher_write_f32, .hasher_write_f64, .hasher_write_dec, .hasher_write_bytes, .hasher_write_str, .crypto_sha256_hash_bytes, .crypto_sha256_hasher_empty, .crypto_sha256_hasher_write, .crypto_sha256_hasher_finish, .crypto_blake3_hash_bytes, .crypto_blake3_hasher_empty, .crypto_blake3_hasher_write, .crypto_blake3_hasher_finish, .num_is_eq, .num_is_gt, .num_is_gte, .num_is_lt, .num_is_lte, .num_negate, .num_abs, .num_abs_diff, .num_plus, .num_minus, .num_times, .num_int_add_wrap, .num_int_add_crash_on_overflow, .num_int_add_overflows, .num_int_add_proven_cannot_overflow, .num_int_sub_wrap, .num_int_sub_crash_on_overflow, .num_int_sub_overflows, .num_int_sub_proven_cannot_overflow, .num_int_mul_wrap, .num_int_mul_crash_on_overflow, .num_int_mul_overflows, .num_int_mul_proven_cannot_overflow, .u128_mul_high, .num_float_add, .num_float_sub, .num_float_mul, .dec_mul, .num_div_by, .num_div_by_checked, .num_div_trunc_by, .num_div_trunc_by_checked, .num_rem_by, .num_rem_by_checked, .num_mod_by, .num_mod_by_checked, .num_negate_checked, .num_abs_checked, .num_pow, .num_atan2, .num_sqrt, .num_sin, .num_cos, .num_tan, .num_asin, .num_acos, .num_atan, .num_floor, .num_ceiling, .f32_to_bits, .f32_from_bits, .f64_to_bits, .f64_from_bits, .num_shift_left_by, .num_shift_right_by, .num_shift_right_zf_by, .num_bitwise_and, .num_bitwise_or, .num_bitwise_xor, .num_bitwise_not, .num_count_one_bits, .num_count_leading_zero_bits, .num_count_trailing_zero_bits, .num_from_le_bytes_unchecked, .simd_load_16_unchecked, .simd_store_16_unchecked, .simd_append_16, .simd_splat, .simd_get_lane_unchecked, .simd_with_lane_unchecked, .simd_to_u128_bits, .simd_from_u128_bits, .simd_add_wrap, .simd_sub_wrap, .simd_add_sat, .simd_sub_sat, .simd_neg_wrap, .simd_abs_wrap, .simd_min, .simd_max, .simd_abs_diff, .simd_avg_rounded, .simd_mul_wrap, .simd_mul_high, .simd_mul_q15_sat, .simd_mul_wide_lo, .simd_mul_wide_hi, .simd_dot_pairs, .simd_dot_pairs_sat, .simd_sad, .simd_and, .simd_or, .simd_xor, .simd_not, .simd_bit_select, .simd_eq_lanes, .simd_gt_lanes, .simd_gte_lanes, .simd_bitmask, .simd_shl_wrap, .simd_shr_wrap, .simd_shr_zf_wrap, .simd_shr_rounded, .simd_interleave_lo, .simd_interleave_hi, .simd_even_lanes, .simd_odd_lanes, .simd_reverse_lanes, .simd_table_lookup, .simd_concat_shift_bytes, .simd_widen_lo, .simd_widen_hi, .simd_pairwise_add_widen, .simd_narrow_wrap, .simd_narrow_sat, .simd_sum_lanes, .simd_sum_lanes_wrap, .simd_clmul_lo, .simd_clmul_hi, .u8_from_str, .i8_from_str, .u16_from_str, .i16_from_str, .u32_from_str, .i32_from_str, .u64_from_str, .i64_from_str, .u128_from_str, .i128_from_str, .dec_from_str, .dec_to_attos, .dec_from_attos, .f32_from_str, .f64_from_str, .u8_from_str_prefix, .u8_from_utf8_prefix, .i8_from_str_prefix, .i8_from_utf8_prefix, .u16_from_str_prefix, .u16_from_utf8_prefix, .i16_from_str_prefix, .i16_from_utf8_prefix, .u32_from_str_prefix, .u32_from_utf8_prefix, .i32_from_str_prefix, .i32_from_utf8_prefix, .u64_from_str_prefix, .u64_from_utf8_prefix, .i64_from_str_prefix, .i64_from_utf8_prefix, .u128_from_str_prefix, .u128_from_utf8_prefix, .i128_from_str_prefix, .i128_from_utf8_prefix, .dec_from_str_prefix, .dec_from_utf8_prefix, .f32_from_str_prefix, .f32_from_utf8_prefix, .f64_from_str_prefix, .f64_from_utf8_prefix, .u8_to_i8_wrap, .u8_to_i8_try, .u8_to_i16, .u8_to_i32, .u8_to_i64, .u8_to_i128, .u8_to_u16, .u8_to_u32, .u8_to_u64, .u8_to_u128, .u8_to_f32, .u8_to_f64, .u8_to_dec, .i8_to_i16, .i8_to_i32, .i8_to_i64, .i8_to_i128, .i8_to_u8_wrap, .i8_to_u8_try, .i8_to_u16_wrap, .i8_to_u16_try, .i8_to_u32_wrap, .i8_to_u32_try, .i8_to_u64_wrap, .i8_to_u64_try, .i8_to_u128_wrap, .i8_to_u128_try, .i8_to_f32, .i8_to_f64, .i8_to_dec, .u16_to_i8_wrap, .u16_to_i8_try, .u16_to_i16_wrap, .u16_to_i16_try, .u16_to_i32, .u16_to_i64, .u16_to_i128, .u16_to_u8_wrap, .u16_to_u8_try, .u16_to_u32, .u16_to_u64, .u16_to_u128, .u16_to_f32, .u16_to_f64, .u16_to_dec, .i16_to_i8_wrap, .i16_to_i8_try, .i16_to_i32, .i16_to_i64, .i16_to_i128, .i16_to_u8_wrap, .i16_to_u8_try, .i16_to_u16_wrap, .i16_to_u16_try, .i16_to_u32_wrap, .i16_to_u32_try, .i16_to_u64_wrap, .i16_to_u64_try, .i16_to_u128_wrap, .i16_to_u128_try, .i16_to_f32, .i16_to_f64, .i16_to_dec, .u32_to_i8_wrap, .u32_to_i8_try, .u32_to_i16_wrap, .u32_to_i16_try, .u32_to_i32_wrap, .u32_to_i32_try, .u32_to_i64, .u32_to_i128, .u32_to_u8_wrap, .u32_to_u8_try, .u32_to_u16_wrap, .u32_to_u16_try, .u32_to_u64, .u32_to_u128, .u32_to_f32, .u32_to_f64, .u32_to_dec, .i32_to_i8_wrap, .i32_to_i8_try, .i32_to_i16_wrap, .i32_to_i16_try, .i32_to_i64, .i32_to_i128, .i32_to_u8_wrap, .i32_to_u8_try, .i32_to_u16_wrap, .i32_to_u16_try, .i32_to_u32_wrap, .i32_to_u32_try, .i32_to_u64_wrap, .i32_to_u64_try, .i32_to_u128_wrap, .i32_to_u128_try, .i32_to_f32, .i32_to_f64, .i32_to_dec, .u64_to_i8_wrap, .u64_to_i8_try, .u64_to_i16_wrap, .u64_to_i16_try, .u64_to_i32_wrap, .u64_to_i32_try, .u64_to_i64_wrap, .u64_to_i64_try, .u64_to_i128, .u64_to_u8_wrap, .u64_to_u8_try, .u64_to_u16_wrap, .u64_to_u16_try, .u64_to_u32_wrap, .u64_to_u32_try, .u64_to_u128, .u64_to_f32, .u64_to_f64, .u64_to_dec, .i64_to_i8_wrap, .i64_to_i8_try, .i64_to_i16_wrap, .i64_to_i16_try, .i64_to_i32_wrap, .i64_to_i32_try, .i64_to_i128, .i64_to_u8_wrap, .i64_to_u8_try, .i64_to_u16_wrap, .i64_to_u16_try, .i64_to_u32_wrap, .i64_to_u32_try, .i64_to_u64_wrap, .i64_to_u64_try, .i64_to_u128_wrap, .i64_to_u128_try, .i64_to_f32, .i64_to_f64, .i64_to_dec, .u128_to_i8_wrap, .u128_to_i8_try, .u128_to_i16_wrap, .u128_to_i16_try, .u128_to_i32_wrap, .u128_to_i32_try, .u128_to_i64_wrap, .u128_to_i64_try, .u128_to_i128_wrap, .u128_to_i128_try, .u128_to_u8_wrap, .u128_to_u8_try, .u128_to_u16_wrap, .u128_to_u16_try, .u128_to_u32_wrap, .u128_to_u32_try, .u128_to_u64_wrap, .u128_to_u64_try, .u128_to_f32, .u128_to_f64, .u128_to_dec_try_unsafe, .i128_to_i8_wrap, .i128_to_i8_try, .i128_to_i16_wrap, .i128_to_i16_try, .i128_to_i32_wrap, .i128_to_i32_try, .i128_to_i64_wrap, .i128_to_i64_try, .i128_to_u8_wrap, .i128_to_u8_try, .i128_to_u16_wrap, .i128_to_u16_try, .i128_to_u32_wrap, .i128_to_u32_try, .i128_to_u64_wrap, .i128_to_u64_try, .i128_to_u128_wrap, .i128_to_u128_try, .i128_to_f32, .i128_to_f64, .i128_to_dec_try_unsafe, .f32_to_i8_trunc, .f32_to_i8_try_unsafe, .f32_to_i16_trunc, .f32_to_i16_try_unsafe, .f32_to_i32_trunc, .f32_to_i32_try_unsafe, .f32_to_i64_trunc, .f32_to_i64_try_unsafe, .f32_to_i128_trunc, .f32_to_i128_try_unsafe, .f32_to_u8_trunc, .f32_to_u8_try_unsafe, .f32_to_u16_trunc, .f32_to_u16_try_unsafe, .f32_to_u32_trunc, .f32_to_u32_try_unsafe, .f32_to_u64_trunc, .f32_to_u64_try_unsafe, .f32_to_u128_trunc, .f32_to_u128_try_unsafe, .f32_to_f64, .f64_to_i8_trunc, .f64_to_i8_try_unsafe, .f64_to_i16_trunc, .f64_to_i16_try_unsafe, .f64_to_i32_trunc, .f64_to_i32_try_unsafe, .f64_to_i64_trunc, .f64_to_i64_try_unsafe, .f64_to_i128_trunc, .f64_to_i128_try_unsafe, .f64_to_u8_trunc, .f64_to_u8_try_unsafe, .f64_to_u16_trunc, .f64_to_u16_try_unsafe, .f64_to_u32_trunc, .f64_to_u32_try_unsafe, .f64_to_u64_trunc, .f64_to_u64_try_unsafe, .f64_to_u128_trunc, .f64_to_u128_try_unsafe, .f64_to_f32_wrap, .f64_to_f32_try_unsafe, .dec_to_i8_trunc, .dec_to_i8_try_unsafe, .dec_to_i16_trunc, .dec_to_i16_try_unsafe, .dec_to_i32_trunc, .dec_to_i32_try_unsafe, .dec_to_i64_trunc, .dec_to_i64_try_unsafe, .dec_to_i128_trunc, .dec_to_u8_trunc, .dec_to_u8_try_unsafe, .dec_to_u16_trunc, .dec_to_u16_try_unsafe, .dec_to_u32_trunc, .dec_to_u32_try_unsafe, .dec_to_u64_trunc, .dec_to_u64_try_unsafe, .dec_to_u128_trunc, .dec_to_u128_try_unsafe, .dec_to_f32_wrap, .dec_to_f32_try_unsafe, .dec_to_f64, .box_box, .box_unbox, .box_unbox_borrowed, .box_prepare_update, .erased_capture_load, .erased_capture_load_borrowed, .erased_capture_take, .ptr_alloca, .box_alloc_zeroed, .ptr_store, .ptr_load, .ptr_cast, .compare, .crash => {},
         }
         const list_op = boxyListOp(op) orelse llvmInvariantFmt("low-level {s} has no element-descriptor form", .{@tagName(op)});
         if (list_op == .map_can_reuse and !extra.interchangeable.get(self.layouts().targetUsize())) {
@@ -13777,12 +13852,27 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitConcreteRcForLocal(helper.concrete, local, count, atomicity);
     }
 
-    /// Byte size of the shared scratch slot for RC-helper arguments; values
-    /// wider than this pass their own slot pointer as before.
-    const rc_arg_scratch_size = 64;
+    /// The current function's scratch slot for RC-helper arguments and its
+    /// byte size. An argument wider than the slot gets a new slot of exactly
+    /// its size, which becomes the function's scratch from then on.
+    const RcArgScratch = struct {
+        ptr: LlvmBuilder.Value,
+        size: u32,
+    };
 
-    fn rcUsesLocalSlot(size: u32) bool {
-        return size > rc_arg_scratch_size;
+    /// The scratch slot to copy a `size`-byte RC-helper argument into.
+    fn rcArgScratch(self: *MonoLlvmCodeGen, size: u32) Error!LlvmBuilder.Value {
+        if (self.rc_arg_scratch) |scratch| {
+            if (scratch.size >= size) return scratch.ptr;
+        }
+        const ptr = try self.allocEntryBlockSlot(
+            .i8,
+            size,
+            LlvmBuilder.Alignment.fromByteUnits(16),
+            "rc_arg_scratch",
+        );
+        self.rc_arg_scratch = .{ .ptr = ptr, .size = size };
+        return ptr;
     }
 
     fn emitRcForLocal(self: *MonoLlvmCodeGen, op: layout.RcOp, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
@@ -13820,22 +13910,12 @@ pub const MonoLlvmCodeGen = struct {
         // address escape, which forces every dominating store of the value
         // to stay in memory -- for a loop-carried value whose only RC traffic
         // sits on cold exit paths, that means refreshing the slot on every
-        // hot iteration. Copying into a shared per-function scratch slot at
-        // the call site keeps those stores next to the (usually cold) call,
-        // and the helpers only read through the pointer.
-        const rc_ptr = if (!rcUsesLocalSlot(slot_v.size)) blk: {
-            if (self.rc_arg_scratch == null) {
-                self.rc_arg_scratch = try self.allocEntryBlockSlot(
-                    .i8,
-                    rc_arg_scratch_size,
-                    LlvmBuilder.Alignment.fromByteUnits(16),
-                    "rc_arg_scratch",
-                );
-            }
-            const tmp = self.rc_arg_scratch.?;
-            try self.copyBytes(tmp, slot_v.ptr, slot_v.size, slot_v.alignment);
-            break :blk tmp;
-        } else slot_v.ptr;
+        // hot iteration. Copying into a per-function scratch slot at the call
+        // site keeps those stores next to the (usually cold) call, and the
+        // helpers only read through the pointer. This holds for a value of
+        // any size, such as an iterator's whole step result.
+        const rc_ptr = try self.rcArgScratch(slot_v.size);
+        try self.copyBytes(rc_ptr, slot_v.ptr, slot_v.size, slot_v.alignment);
 
         const builder = self.builder orelse return error.CompilationFailed;
         const count_value = if (helper_key.op == .incref)
@@ -17262,7 +17342,7 @@ test "issue 12505: large record tuple and tag payload projections borrow storage
     }
 }
 
-test "issue 12819: RC helper arguments have bounded slot lifetimes" {
+test "RC helpers read a scratch copy of an argument of any size, never its local's slot" {
     const gpa = std.testing.allocator;
     inline for (.{ .incref, .decref, .decref_if_initialized, .free }) |kind| {
         var store = lir.LirStore.init(gpa);
@@ -17310,8 +17390,19 @@ test "issue 12819: RC helper arguments have bounded slot lifetimes" {
         defer ir.deinit();
         try builder.print(&ir.writer);
         const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.start"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.end"));
+        // The 192-byte value is copied into a scratch slot of its own size
+        // (the only 16-byte-aligned one), and the helper reads that copy, so
+        // the value's own slot is never addressed.
+        const scratch_alloca = " = alloca i8,i32 192, align 16";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, scratch_alloca));
+        const scratch_end = std.mem.find(u8, function, scratch_alloca).?;
+        const scratch_start = std.mem.findScalarLast(u8, function[0..scratch_end], '%').?;
+        const scratch_name = function[scratch_start..scratch_end];
+        const helper_call = std.mem.find(u8, function, "@roc_llvm_rc_") orelse return error.TestUnexpectedResult;
+        const call_end = std.mem.findScalar(u8, function[helper_call..], ')') orelse return error.TestUnexpectedResult;
+        const expected_arg = try std.fmt.allocPrint(gpa, "(ptr {s}", .{scratch_name});
+        defer gpa.free(expected_arg);
+        try std.testing.expect(std.mem.find(u8, function[helper_call..][0..call_end], expected_arg) != null);
     }
 }
 
@@ -17370,14 +17461,64 @@ test "aggregate constructors write each byte of their slot once" {
     defer ir.deinit();
     try builder.print(&ir.writer);
     const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-    // Each constructor zeroes only the 7 bytes its fields, payload, and
-    // discriminant leave unwritten, never its whole slot. That padding is
-    // shorter than the aggregate's alignment, so aligned 1-, 2-, and 4-byte
-    // stores zero it.
+    // Each constructor zeroes only the bytes its fields, payload, and
+    // discriminant leave unwritten, never its whole slot. The record's 7
+    // bytes of padding are shorter than its alignment, so aligned 1-, 2-,
+    // and 4-byte stores zero them. The union's discriminant and the 7 bytes
+    // of padding after it are one 8-byte store of the discriminant.
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "call void @llvm.memset"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i8 0, ptr"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i16 0, ptr"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i32 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i64 1, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i32 0, ptr"));
+}
+
+test "a tag union field's discriminant and trailing padding are one store" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // A U64 payload, its discriminant at byte 8, and a 7-byte tail.
+    const union_layout = try layouts.putTagUnion(&.{ .zst, .u64 });
+    const record_layout = try layouts.putStructFields(&.{ .{ .index = 0, .layout = union_layout }, .{ .index = 1, .layout = .u64 } });
+    const tagged = try store.addLocal(.{ .layout_idx = union_layout });
+    const wide = try store.addLocal(.{ .layout_idx = .u64 });
+    const record = try store.addLocal(.{ .layout_idx = record_layout });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = wide } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_struct = .{
+        .target = record,
+        .fields = try store.addLocalSpan(&.{ tagged, wide }),
+        .next = ret,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{ tagged, wide }),
+        .frame_locals = try store.addLocalSpan(&.{record}),
+        .body = .some(body),
+        .ret_layout = .u64,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    try std.testing.expectEqual(@as(u32, 16), codegen.layoutByteSize(union_layout));
+    try std.testing.expectEqual(@as(u32, 9), codegen.layoutDataSize(union_layout));
+    var builder = try codegen.createBuilder("field_discriminant_store");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    // The field's discriminant is stored again zero-extended over the 7
+    // bytes of padding after it, so no 1-, 2-, or 4-byte store zeroes them.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "zext i8"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i32 0, ptr"));
 }
 
 test "issue 12819: large join parameter reads share storage" {

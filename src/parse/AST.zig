@@ -145,6 +145,10 @@ pub const ResolvedDiagnostic = struct {
     /// Unused by a tokenizer diagnostic, which records `.EndOfFile`.
     token_tag: u16,
     region: base.Region,
+    /// End offset of the diagnostic's first token, which starts at
+    /// `region.start`. Equal to `region.start` when the region holds no
+    /// token, and for a tokenizer diagnostic.
+    token_end: u32,
 
     /// Which parse stage produced a diagnostic.
     pub const Stage = enum(u8) { tokenize, parse };
@@ -157,6 +161,7 @@ pub fn resolveTokenizeDiagnostic(_: *AST, diagnostic: tokenize.Diagnostic) Resol
         .tag = @backingInt(diagnostic.tag),
         .token_tag = @backingInt(Token.Tag.EndOfFile),
         .region = diagnostic.region,
+        .token_end = diagnostic.region.start.offset,
     };
 }
 
@@ -164,19 +169,27 @@ pub fn resolveTokenizeDiagnostic(_: *AST, diagnostic: tokenize.Diagnostic) Resol
 pub fn resolveParseDiagnostic(self: *AST, diagnostic: Diagnostic) ResolvedDiagnostic {
     const raw_region = self.tokenizedRegionToRegion(diagnostic.region);
     const source_len = self.env.source.len;
-    const token_tag: Token.Tag = if (diagnostic.region.start < self.tokens.tokens.len)
+    const has_first_token = diagnostic.region.start < self.tokens.tokens.len;
+    const token_tag: Token.Tag = if (has_first_token)
         self.tokens.tokens.items(.tag)[@intCast(diagnostic.region.start)]
     else
         .EndOfFile;
+    const region_start = @min(raw_region.start.offset, source_len);
+    const region_end = @min(@max(raw_region.end.offset, raw_region.start.offset), source_len);
+    const first_token_end = if (has_first_token)
+        self.tokens.resolve(@intCast(diagnostic.region.start)).end.offset
+    else
+        region_start;
 
     return .{
         .stage = .parse,
         .tag = @backingInt(diagnostic.tag),
         .token_tag = @backingInt(token_tag),
         .region = .{
-            .start = .{ .offset = @min(raw_region.start.offset, source_len) },
-            .end = .{ .offset = @min(@max(raw_region.end.offset, raw_region.start.offset), source_len) },
+            .start = .{ .offset = region_start },
+            .end = .{ .offset = region_end },
         },
+        .token_end = std.math.clamp(first_token_end, region_start, region_end),
     };
 }
 
@@ -198,6 +211,7 @@ pub fn resolvedDiagnosticToReport(
                 .allocator = allocator,
                 .filename = filename,
                 .region = resolved.region,
+                .token_end = resolved.token_end,
             },
         ),
     };
@@ -334,10 +348,13 @@ const ParseReportContext = struct {
     allocator: Allocator,
     filename: []const u8,
     region: base.Region,
+    /// End offset of the diagnostic's first token; see `ResolvedDiagnostic.token_end`.
+    token_end: u32,
 
+    /// The source text of the diagnostic's first token.
     fn tokenText(self: ParseReportContext) []const u8 {
-        if (self.region.start.offset < self.region.end.offset and self.region.end.offset <= self.env.source.len) {
-            return self.env.source[self.region.start.offset..self.region.end.offset];
+        if (self.region.start.offset < self.token_end and self.token_end <= self.env.source.len) {
+            return self.env.source[self.region.start.offset..self.token_end];
         }
         return "";
     }
@@ -349,7 +366,7 @@ const ParseReportContext = struct {
 
 const ParseReportOptions = struct {
     example: ?[]const u8 = null,
-    show_found: bool = true,
+    show_token_note: bool = true,
 };
 
 fn finishParseReport(ctx: ParseReportContext, report: *reporting.Report) Allocator.Error!reporting.Report {
@@ -367,27 +384,21 @@ fn finishParseReport(ctx: ParseReportContext, report: *reporting.Report) Allocat
     return report.*;
 }
 
-fn addFoundSyntaxNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Error!void {
+fn addTokenNote(ctx: ParseReportContext, report: *reporting.Report) Allocator.Error!void {
     const token_text = ctx.tokenText();
 
-    try report.document.addLineBreaks(2);
-
     if (token_text.len == 0 or ctx.tokenTag() == .EndOfFile) {
+        try report.document.addLineBreaks(2);
         try report.document.addReflowingText("I reached the end of the file before this construct was complete.");
         return;
     }
 
-    const owned_token = try report.addOwnedString(token_text);
-    try report.document.addText("I found ");
-    try report.document.addInlineCode(owned_token);
-    try report.document.addText(" here.");
-
     const token_tag = ctx.tokenTag();
     if (token_tag == .UpperIdent or token_tag == .DotUpperIdent or token_tag == .NoSpaceDotUpperIdent) {
-        try report.document.addLineBreak();
+        try report.document.addLineBreaks(2);
         try report.document.addReflowingText("Names that start with uppercase letters are used for tags, type names, and module names in Roc.");
     } else if (token_tag == .LowerIdent or token_tag == .DotLowerIdent or token_tag == .NoSpaceDotLowerIdent) {
-        try report.document.addLineBreak();
+        try report.document.addLineBreaks(2);
         try report.document.addReflowingText("Names that start with lowercase letters are value names or record field names, depending on the surrounding syntax.");
     } else if (token_tag == .KwApp or
         token_tag == .KwAs or
@@ -423,14 +434,16 @@ fn addFoundSyntaxNote(ctx: ParseReportContext, report: *reporting.Report) Alloca
         token_tag == .KwWith or
         token_tag == .KwBreak)
     {
-        try report.document.addLineBreak();
-        try report.document.addReflowingText("That word is reserved by Roc, so it cannot be used as a name in this position.");
+        try report.document.addLineBreaks(2);
+        try report.document.addInlineCode(try report.addOwnedString(token_text));
+        try report.document.addReflowingText(" is reserved by Roc, so it cannot be used as a name in this position.");
     } else if (token_tag == .Comma) {
-        try report.document.addLineBreak();
+        try report.document.addLineBreaks(2);
         try report.document.addReflowingText("A comma separates items, but there must be a valid item on both sides of it.");
     } else if (token_tag == .CloseCurly or token_tag == .CloseRound or token_tag == .CloseSquare) {
-        try report.document.addLineBreak();
-        try report.document.addReflowingText("This closes the current construct, so the parser was looking for the missing item before it.");
+        try report.document.addLineBreaks(2);
+        try report.document.addInlineCode(try report.addOwnedString(token_text));
+        try report.document.addReflowingText(" closes the current construct, so the parser was looking for the missing item before it.");
     } else if (token_tag == .MalformedUnicodeIdent or
         token_tag == .MalformedDotUnicodeIdent or
         token_tag == .MalformedNoSpaceDotUnicodeIdent or
@@ -439,8 +452,9 @@ fn addFoundSyntaxNote(ctx: ParseReportContext, report: *reporting.Report) Alloca
         token_tag == .MalformedOpaqueNameWithoutName or
         token_tag == .MalformedUnknownToken)
     {
-        try report.document.addLineBreak();
-        try report.document.addReflowingText("This token is malformed, so it cannot be used as ordinary Roc syntax.");
+        try report.document.addLineBreaks(2);
+        try report.document.addInlineCode(try report.addOwnedString(token_text));
+        try report.document.addReflowingText(" is malformed, so it cannot be used as ordinary Roc syntax.");
     }
 
     if (reporting.CommonMisspellings.getTokenTip(token_text)) |tip| {
@@ -463,12 +477,12 @@ fn reportParseProblem(
     if (options.example) |example| {
         try report.document.addLineBreaks(2);
         try report.document.addText("For example:");
-        try report.document.addLineBreak();
+        try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(example);
     }
 
-    if (options.show_found) {
-        try addFoundSyntaxNote(ctx, &report);
+    if (options.show_token_note) {
+        try addTokenNote(ctx, &report);
     }
 
     return try finishParseReport(ctx, &report);
@@ -510,17 +524,18 @@ pub fn parseDiagnosticToReport(self: *AST, env: *const CommonEnv, diagnostic: Di
         .allocator = allocator,
         .filename = filename,
         .region = resolved.region,
+        .token_end = resolved.token_end,
     });
 }
 
 fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
     return switch (ctx.tag) {
         .multiple_platforms => reportParseProblem(ctx, "Multiple Platforms", "I was parsing an app or package header, and it names more than one platform.", "An app or package can use at most one `platform` entry. Keep the platform entry you want, and make every other dependency a normal package string.", .{ .example = "package [Api] { pf: platform \"../platform/main.roc\", json: \"../json/main.roc\" }" }),
-        .invalid_roc_version => reportParseProblem(ctx, "Invalid Roc Version", "I was parsing the `roc` entry of a header, and I did not recognize this version.", "The `roc` entry pins the version of the Roc compiler this file is written for. It must be a string holding either a nightly tag or a release version.", .{ .example = "roc: \"nightly-2026-08-05-24f0b47\"", .show_found = false }),
-        .duplicate_roc_version => reportParseProblem(ctx, "Duplicate Roc Version", "I was parsing a header, and it pins the `roc` version more than once.", "A header can pin at most one compiler version. Remove the extra `roc` entries.", .{ .example = "roc: \"nightly-2026-08-05-24f0b47\"", .show_found = false }),
-        .roc_version_key_is_reserved => reportParseProblem(ctx, "Reserved Dependency Name", "I was parsing a dependency record, and `roc` is used as the name of a platform or package.", "The `roc` name is reserved for pinning the compiler version, so it cannot name a dependency. Pick a different name for this one.", .{ .example = "pf: platform \"../platform/main.roc\"", .show_found = false }),
-        .dependency_source_not_plain => reportParseProblem(ctx, "Dependency Source Not Plain", "I was parsing a dependency entry, and its path or URL uses string interpolation or an escape sequence.", "Dependency sources are read exactly as they are written, so write the path or URL out in full, without `${...}` or `\\` escapes.", .{ .example = "json: \"../json/main.roc\"", .show_found = false }),
-        .duplicate_package_shorthand => reportParseProblem(ctx, "Duplicate Package Shorthand", "I was parsing a dependency record, and this name was already given to an earlier dependency in the same record.", "Each name in a dependency record refers to exactly one platform or package, so every entry needs its own name. Remove this entry, or rename one of the two.", .{ .example = "{ json: \"../json/main.roc\", json_old: \"../json_old/main.roc\" }", .show_found = false }),
+        .invalid_roc_version => reportParseProblem(ctx, "Invalid Roc Version", "I was parsing the `roc` entry of a header, and I did not recognize this version.", "The `roc` entry pins the version of the Roc compiler this file is written for. It must be a string holding either a nightly tag or a release version.", .{ .example = "roc: \"nightly-2026-08-05-24f0b47\"", .show_token_note = false }),
+        .duplicate_roc_version => reportParseProblem(ctx, "Duplicate Roc Version", "I was parsing a header, and it pins the `roc` version more than once.", "A header can pin at most one compiler version. Remove the extra `roc` entries.", .{ .example = "roc: \"nightly-2026-08-05-24f0b47\"", .show_token_note = false }),
+        .roc_version_key_is_reserved => reportParseProblem(ctx, "Reserved Dependency Name", "I was parsing a dependency record, and `roc` is used as the name of a platform or package.", "The `roc` name is reserved for pinning the compiler version, so it cannot name a dependency. Pick a different name for this one.", .{ .example = "pf: platform \"../platform/main.roc\"", .show_token_note = false }),
+        .dependency_source_not_plain => reportParseProblem(ctx, "Dependency Source Not Plain", "I was parsing a dependency entry, and its path or URL uses string interpolation or an escape sequence.", "Dependency sources are read exactly as they are written, so write the path or URL out in full, without `${...}` or `\\` escapes.", .{ .example = "json: \"../json/main.roc\"", .show_token_note = false }),
+        .duplicate_package_shorthand => reportParseProblem(ctx, "Duplicate Package Shorthand", "I was parsing a dependency record, and this name was already given to an earlier dependency in the same record.", "Each name in a dependency record refers to exactly one platform or package, so every entry needs its own name. Remove this entry, or rename one of the two.", .{ .example = "{ json: \"../json/main.roc\", json_old: \"../json_old/main.roc\" }", .show_token_note = false }),
         .missing_arrow => reportParseProblem(ctx, "Missing Arrow", "I was parsing a function type, and I expected an arrow here.", "Function types use `->` between arguments and return values. Add the missing arrow or wrap the surrounding type in parentheses if a different grouping was intended.", .{ .example = "Str -> U64" }),
         .expected_exposes => reportParseProblem(ctx, "Expected Exposes", "I was parsing a platform header, and I expected the `exposes` section.", "A platform header must list the values it exposes before the package and provides sections.", .{ .example = "exposes [main]" }),
         .expected_exposes_close_square => reportParseProblem(ctx, "Expected Closing Bracket", "I was parsing an `exposes` list, and I expected a closing `]`.", "Every exposes list starts with `[` and ends with `]`. Add the closing bracket after the last exposed name.", .{ .example = "exposes [main, helper]" }),
@@ -559,7 +574,7 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .header_expected_open_square => reportParseProblem(ctx, "Expected Exposing List", "I was parsing a package, app, platform, or hosted header, and I expected an opening `[`.", "The names exposed by this header are written in square brackets after the header keyword.", .{ .example = "package [Parser, parse]" }),
         .header_expected_close_square => reportParseProblem(ctx, "Expected Closing Bracket", "I was parsing a header exposing list, and I expected a closing `]`.", "Close the list after the final exposed name.", .{ .example = "package [Parser, parse]" }),
         .pattern_unexpected_token => reportParseProblem(ctx, "Unexpected Pattern Syntax", "I was parsing a pattern, and this token cannot start a pattern here.", "Patterns can be lowercase names, tags, literals, lists, records, tuples, underscores, or nested patterns.", .{ .example = "{ name, age }" }),
-        .pattern_list_rest_old_syntax => reportParseProblem(ctx, "Old List Rest Pattern", "I was parsing a list pattern, and this uses the old rest syntax.", "List rest patterns now use `.. as name`. The name is optional, but if it is present it must come after `as`.", .{ .example = "[first, .. as rest]", .show_found = false }),
+        .pattern_list_rest_old_syntax => reportParseProblem(ctx, "Old List Rest Pattern", "I was parsing a list pattern, and this uses the old rest syntax.", "List rest patterns now use `.. as name`. The name is optional, but if it is present it must come after `as`.", .{ .example = "[first, .. as rest]", .show_token_note = false }),
         .pattern_unexpected_eof => reportParseProblem(ctx, "Unfinished Pattern", "I was parsing a pattern, and the file ended before it was complete.", "Complete the pattern or remove the incomplete syntax.", .{ .example = "[first, second]" }),
         .bad_as_pattern_name => reportParseProblem(ctx, "Expected Pattern Name", "I was parsing an `as` pattern, and I expected a lowercase name after `as`.", "The name after `as` binds the whole matched value, so it must be a lowercase value name.", .{ .example = "Some(value) as whole" }),
         .ty_anno_unexpected_token => reportParseProblem(ctx, "Unexpected Type Syntax", "I was parsing a type annotation, and this token cannot start a type here.", "Types can be type variables, uppercase type names, function types, tuples, records, or tag unions.", .{ .example = "List(U64)" }),
@@ -574,7 +589,7 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .optional_unnamed_record_field => reportParseProblem(ctx, "Optional Padding Field", "I found an optional marker on an unnamed record field.", "Unnamed record fields are fixed layout padding and cannot be accessed, so their presence cannot be optional. Give the field a lowercase name or remove the `?` marker.", .{ .example = "{ value ?: U64, _padding : U32 }" }),
         .expected_colon_after_type_field_name => reportParseProblem(ctx, "Expected Field Type", "I was parsing a record type field, and I expected `:` after the field name.", "Record type fields use a colon between the field name and its type.", .{ .example = "{ name : Str }" }),
         .expected_arrow => reportParseProblem(ctx, "Expected Function Arrow", "I was parsing a function type, and I expected `->` or `=>` before the return type.", "Function types list argument types first, then an arrow, then the return type.", .{ .example = "Str, U64 -> Bool" }),
-        .multi_arrow_needs_parens => reportParseProblem(ctx, "Ambiguous Function Type", "I was parsing a function type, and multiple arrows need parentheses.", "Use parentheses to say whether the function returns another function or takes a function as an argument.", .{ .example = "a -> (b -> c)\n(a -> b) -> c", .show_found = false }),
+        .multi_arrow_needs_parens => reportParseProblem(ctx, "Ambiguous Function Type", "I was parsing a function type, and multiple arrows need parentheses.", "Use parentheses to say whether the function returns another function or takes a function as an argument.", .{ .example = "a -> (b -> c)\n(a -> b) -> c", .show_token_note = false }),
         .expected_ty_close_curly_or_comma => reportParseProblem(ctx, "Expected Record Type Separator", "I was parsing a record type, and I expected `,` or `}`.", "Separate record type fields with commas and close the record type with `}`.", .{ .example = "{ name : Str, age : U64 }" }),
         .expected_ty_close_square_or_comma => reportParseProblem(ctx, "Expected Tag Union Separator", "I was parsing a tag union type, and I expected `,` or `]`.", "Separate tag union alternatives with commas and close the tag union with `]`.", .{ .example = "[Ok(a), Err(Str)]" }),
         .expected_lower_name_after_exposed_item_as => reportParseProblem(ctx, "Expected Lowercase Alias", "I was parsing an exposed value alias, and I expected a lowercase name after `as`.", "Aliases for exposed lowercase values must also be lowercase value names.", .{ .example = "import Json exposing [decode as decode_json]" }),
@@ -594,7 +609,7 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .return_outside_function => reportParseProblem(ctx, "Return Outside Function", "I was parsing a statement, and `return` appeared outside a function body.", "`return` exits from the current function. Move it inside a function body, or remove it if this code is already the final expression.", .{ .example = "foo = |x| {\n    if x < 0 { return Err(Negative) }\n    Ok(x)\n}" }),
         .record_field_assignment => reportParseProblem(ctx, "Record Field Uses Assignment", "I found `=` where a record field needs `:`.", "Use a colon between a record field name and its value. Run `roc fmt` to correct this separator.", .{ .example = "{ name: \"Ada\", age: 36 }" }),
         .expected_expr_record_field_name => reportParseProblem(ctx, "Expected Record Field", "I was parsing a record expression, and I expected a lowercase field name.", "Record fields start with lowercase names. After the name, either write `: value` or omit the value to use field punning.", .{ .example = "{ name: \"Ada\", age }" }),
-        .optional_field_mark_after_colon => reportParseProblem(ctx, "Invalid Optional Field Syntax", "I was parsing a record type, and this optional field puts the `?` after the `:`.", "Optional fields are written with the `?` before the `:`: `?:` declares the field optional.", .{ .example = "{ name ?: Str }", .show_found = false }),
+        .optional_field_mark_after_colon => reportParseProblem(ctx, "Invalid Optional Field Syntax", "I was parsing a record type, and this optional field puts the `?` after the `:`.", "Optional fields are written with the `?` before the `:`: `?:` declares the field optional.", .{ .example = "{ name ?: Str }", .show_token_note = false }),
         .expected_ty_apply_close_round => reportParseProblem(ctx, "Expected Type Argument End", "I was parsing type arguments, and I expected `)`.", "Type applications put their arguments inside parentheses.", .{ .example = "Dict(Str, U64)" }),
         .expected_expr_apply_close_round => reportParseProblem(ctx, "Expected Call Argument End", "I was parsing function or method call arguments, and I expected `,` or `)`.", "Function call arguments go inside parentheses and are separated with commas.", .{ .example = "add(1, 2)" }),
         .optional_field_access_cannot_be_called_directly => reportParseProblem(ctx, "Optional Field Query Cannot Be Called Directly", "I found call arguments immediately after an optional field query.", "The `.?` operator queries a runtime-optional field and produces a `Try`, not the field value itself. Handle or propagate the query result first, then call the extracted function.", .{ .example = "call = |record, arg| record.?function?(arg)" }),
@@ -608,12 +623,12 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .invalid_type_arg => reportParseProblem(ctx, "Expected Type Argument", "I was parsing type parameters, and I expected a lowercase type variable or `_`.", "Type declaration parameters are lowercase names, named underscores, or `_`.", .{ .example = "Result(ok, err)" }),
         .expr_arrow_expects_ident => reportParseProblem(ctx, "Expected Arrow Target", "I was parsing an arrow expression, and I expected a name or parenthesized expression after the arrow.", "The right side of this arrow form must start with a value name, tag name, or parenthesized expression.", .{ .example = "value -> next" }),
         .expr_pipe_expects_ident => reportParseProblem(ctx, "Expected Pipe Target", "I was parsing a pipe expression, and I expected a name or parenthesized expression after `|>`.", "The right side of a pipe must start with a value name, tag name, or parenthesized expression.", .{ .example = "value |> next" }),
-        .expr_double_dot_is_not_range => reportParseProblem(ctx, "Not A Range Operator", "I was parsing an expression, and `..` is not a range operator.", "Use `..<` for an exclusive range or `..=` for an inclusive range.", .{ .example = "1..<10\n1..=10", .show_found = false }),
+        .expr_double_dot_is_not_range => reportParseProblem(ctx, "Not A Range Operator", "I was parsing an expression, and `..` is not a range operator.", "Use `..<` for an exclusive range or `..=` for an inclusive range.", .{ .example = "1..<10\n1..=10", .show_token_note = false }),
         .var_only_allowed_in_a_body => reportParseProblem(ctx, "Var Outside Body", "I was parsing a statement, and `var` appeared outside a function or block body.", "Mutable variables are local body statements. Move this `var` into a body, or use an ordinary top-level declaration.", .{ .example = "main = {\n    var $count = 0\n    $count\n}" }),
         .var_must_have_ident => reportParseProblem(ctx, "Expected Var Name", "I was parsing a `var` statement, and I expected a lowercase name.", "A mutable variable declaration starts with `var`, followed by the variable name.", .{ .example = "var $count = 0" }),
         .var_expected_equals => reportParseProblem(ctx, "Expected Var Initializer", "I was parsing a `var` statement, and I expected `=` before the initial value.", "Mutable variables must be initialized when they are declared.", .{ .example = "var $count = 0" }),
         .for_expected_in => reportParseProblem(ctx, "Expected In", "I was parsing a `for` expression or statement, and I expected `in` after the pattern.", "A `for` loop writes the pattern first, then `in`, then the collection being iterated.", .{ .example = "for item in items {\n    item\n}" }),
-        .match_branch_wrong_arrow => reportParseProblem(ctx, "Wrong Match Arrow", "I was parsing a match branch, and I found `->` where Roc uses `=>`.", "Match branches use a fat arrow between the pattern and the branch body.", .{ .example = "Ok(value) => value", .show_found = false }),
+        .match_branch_wrong_arrow => reportParseProblem(ctx, "Wrong Match Arrow", "I was parsing a match branch, and I found `->` where Roc uses `=>`.", "Match branches use a fat arrow between the pattern and the branch body.", .{ .example = "Ok(value) => value", .show_token_note = false }),
         .match_branch_missing_arrow => reportParseProblem(ctx, "Missing Match Arrow", "I was parsing a match branch, and I expected `=>` before the branch body.", "Add `=>` after the pattern or guard.", .{ .example = "Err(msg) => crash msg" }),
         .match_has_no_branches => reportParseProblem(ctx, "Empty Match", "I was parsing a match expression, but it has no branches.", "A match expression needs at least one branch inside the braces.", .{ .example = "match result {\n    Ok(value) => value\n}" }),
         .expected_ty_anno_close_round => reportParseProblem(ctx, "Expected Closing Parenthesis", "I was parsing a parenthesized type, and I expected `)`.", "Close the parenthesized type after the final type expression.", .{ .example = "(Str -> U64)" }),
@@ -621,7 +636,7 @@ fn parseReport(ctx: ParseReportContext) Allocator.Error!reporting.Report {
         .expected_expr_comma => reportParseProblem(ctx, "Expected Comma", "I was parsing a record update, and I expected `,` before the fields.", "A record update writes the base record after `..`, then a comma, then the updated fields.", .{ .example = "{ ..person, name: \"Ada\" }" }),
         .expected_expr_close_curly => reportParseProblem(ctx, "Expected Closing Brace", "I was parsing a block expression, and I expected `}` before the file ended.", "Close the block after its final statement or expression.", .{ .example = "{\n    answer = 42\n    answer\n}" }),
         .expr_dot_suffix_not_allowed => reportParseProblem(ctx, "Expected Record Accessor", "I was parsing access after `.`, and I expected a field name or tuple index.", "Required record access uses `.name`, optional record access uses `.?name`, and tuple access uses `.0`. Accessor names must be lowercase and adjacent to their punctuation.", .{ .example = "person.name\nmaybe_person.?name\npair.0" }),
-        .expr_type_suffix_on_parenthesized_literal => reportParseProblem(ctx, "Parenthesized Type Suffix", "I was parsing access after `.`, and I found a type suffix after parentheses.", "A type suffix like `.U64` is part of the literal it gives a type to, so it goes directly after the number or string, inside any parentheses around it.", .{ .example = "1.U64\n-12.34.Dec\n(1.U64)", .show_found = false }),
+        .expr_type_suffix_on_parenthesized_literal => reportParseProblem(ctx, "Parenthesized Type Suffix", "I was parsing access after `.`, and I found a type suffix after parentheses.", "A type suffix like `.U64` is part of the literal it gives a type to, so it goes directly after the number or string, inside any parentheses around it.", .{ .example = "1.U64\n-12.34.Dec\n(1.U64)", .show_token_note = false }),
         .incomplete_import => reportParseProblem(ctx, "Incomplete Import", "I was parsing an import, and the module path is incomplete.", "Imports must name a module, optionally with a qualifier and exposing list.", .{ .example = "import Json/Decode exposing [decode]" }),
         .file_import_expected_as => reportParseProblem(ctx, "Expected File Import Name", "I was parsing a file import, and I expected `as` after the path.", "File imports give the file contents a local name using `as`.", .{ .example = "import \"data.txt\" as data : Str" }),
         .file_import_expected_name => reportParseProblem(ctx, "Expected File Import Binding", "I was parsing a file import, and I expected a lowercase binding name.", "The name after `as` is the local value that will contain the imported file contents.", .{ .example = "import \"data.txt\" as data : Str" }),

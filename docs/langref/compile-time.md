@@ -69,6 +69,51 @@ An eligible call like `List.with_capacity(123)` will still be evaluated at compi
 
 Note that it's not `List.with_capacity` itself that's special-cased; rather, it's the empty builtin collections. You can still build nonempty lists at compile time by calling functions which use `List.with_capacity`; storing it in the binary is only skipped if its length is actually zero at the end of compile-time evaluation.
 
+## Patterns on Compile-Time Values {#patterns-on-compile-time-values}
+
+A pattern in an [assignment](statements#assignment-patterns) or a [`match`](pattern-matching#match)
+normally has to be [exhaustive](pattern-matching#exhaustiveness), meaning it handles every possible
+value of its type. When the value is computed at compile time, though, the compiler already knows
+exactly what it is, so the pattern only has to handle that one value:
+
+```roc
+primes = [2, 3, 5, 7]
+
+Ok(first_prime) = List.first(primes) # Allowed, because primes isn't empty.
+
+smallest_prime = match List.first(primes) {
+    Ok(prime) => prime # No Err branch needed, for the same reason.
+}
+```
+
+If the value doesn't match the pattern, you get an error at compile time:
+
+```roc
+no_primes : List(U64)
+no_primes = []
+
+Ok(first) = List.first(no_primes) # ERROR! List.first(no_primes) returns an Err.
+```
+
+This lets you skip handling cases that can't happen, without risking a crash at runtime: the
+compiler has already checked the pattern against the one value it will ever see, and if you
+change the code so that value no longer matches, compilation fails instead.
+
+The value doesn't need to be a top-level declaration. A [top-level equivalent expression](#top-level-equivalent-expressions)
+works too, and so does a value computed inside a top-level declaration's body:
+
+```roc
+main! = |_args| {
+    Ok(prime) = List.first(primes) # Allowed, because List.first(primes) is computed at compile time.
+    echo!(prime.to_str())
+    Ok({})
+}
+```
+
+This doesn't apply to a value a function receives as an argument, even if every call to the
+function passes a value known at compile time. The function's patterns have to handle every value
+its arguments' types allow, since nothing stops other code from calling it with a different one.
+
 ## Code With Errors
 
 Roc keeps doing useful work in a program that has compilation errors (such as type mismatches): the

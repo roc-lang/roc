@@ -578,6 +578,14 @@ pub const ProductShape = struct {
     /// value out of the slot and releases the box (`RefExtra`). Empty when
     /// no field's slot can be boxed.
     boxable: U32Span = .empty(),
+    /// Empty for a closed row's record or a tuple, whose field `i` is the
+    /// descriptor's field `i`. For an open row's record, one local per
+    /// field: each field the row names is at the descriptor position its
+    /// `u32` local holds, and the last field is the rest of the record, the
+    /// record's own bytes described by its `opaque_ptr` local, the record's
+    /// descriptor with the fields the row names as padding (also the last
+    /// of `descriptors`).
+    positions: LocalSpan = .empty(),
 };
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):
@@ -2000,7 +2008,13 @@ pub const ProcShapes = packed struct(u32) {
     erased_call: bool = false,
     /// A function value packing, which may be built in its frame.
     erased_pack: bool = false,
-    reserved: u14 = 0,
+    /// A 128-bit division, remainder or modulo, or a Dec multiplication,
+    /// whose operand may be a literal (`LirStore.isLiteralOperandCandidate`).
+    literal_operand_arithmetic: bool = false,
+    /// A 128-bit integer or Dec literal, which such an operation may take as
+    /// an operand.
+    wide_literal: bool = false,
+    reserved: u12 = 0,
 
     pub fn merged(self: ProcShapes, other: ProcShapes) ProcShapes {
         return @bitCast(@as(u32, @bitCast(self)) | @as(u32, @bitCast(other)));
