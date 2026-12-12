@@ -102,6 +102,10 @@ pub fn load(gpa: Allocator, io: std.Io, dir_path: []const u8) LoadError!LangRef 
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".md")) continue;
+        // Hidden files are not articles. This also guarantees every slug is a
+        // non-empty name other than `.` and `..`, so it is safe to use as the
+        // article's output directory.
+        if (entry.name[0] == '.') continue;
 
         const full_path = try std.fs.path.join(gpa, &.{ dir_path, entry.name });
         defer gpa.free(full_path);
@@ -218,8 +222,7 @@ fn computeOrder(gpa: Allocator, raw: []const Article) Allocator.Error![]usize {
 fn linkTargetSlug(target: []const u8) ?[]const u8 {
     if (target.len == 0) return null;
     if (target[0] == '#' or target[0] == '/') return null;
-    if (std.mem.find(u8, target, "://") != null) return null;
-    if (std.mem.startsWith(u8, target, "mailto:")) return null;
+    if (linkUrlScheme(target) != .none) return null;
 
     var path = target;
     if (std.mem.findScalar(u8, path, '#')) |hash| path = path[0..hash];
@@ -436,9 +439,41 @@ fn splitLines(gpa: Allocator, text: []const u8, out: *std.ArrayList([]const u8))
     }
 }
 
-fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
-    var i: usize = 0;
-    while (i < lines.len) {
+/// Renders a sequence of block-level elements.
+///
+/// A blockquote's content is rendered in place, without recursion: `open`
+/// holds one entry per enclosing blockquote, so nesting depth costs heap
+/// rather than stack.
+fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!void {
+    const Frame = struct {
+        lines: []const []const u8,
+        /// The next line to render.
+        next: usize,
+    };
+    // `open.items[0]` is `top_lines`; each later frame is the content of a
+    // blockquote, with its `>` markers stripped, which the frame owns.
+    var open = std.ArrayList(Frame).empty;
+    defer {
+        // Only an error leaves frames open here.
+        if (open.items.len > 1) {
+            for (open.items[1..]) |frame| rctx.gpa.free(frame.lines);
+        }
+        open.deinit(rctx.gpa);
+    }
+    try open.append(rctx.gpa, .{ .lines = top_lines, .next = 0 });
+
+    while (open.getLastOrNull()) |frame| {
+        const lines = frame.lines;
+        var i = frame.next;
+        if (i >= lines.len) {
+            _ = open.pop();
+            if (open.items.len > 0) {
+                rctx.gpa.free(lines);
+                try rctx.indent("</blockquote>\n");
+            }
+            continue;
+        }
+        defer open.items[open.items.len - 1].next = i;
         const line = lines[i];
 
         if (isBlank(line)) {
@@ -471,11 +506,19 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
             continue;
         }
 
-        // Blockquote.
+        // Blockquote: open it and render its content as the next frame.
         if (isBlockquote(line)) {
             const start = i;
             while (i < lines.len and isBlockquote(lines[i])) : (i += 1) {}
-            try renderBlockquote(rctx, lines[start..i]);
+            const inner = try blockquoteContent(rctx.gpa, lines[start..i]);
+            errdefer rctx.gpa.free(inner);
+            try rctx.indent("<blockquote>\n");
+            // Record this frame's progress before `append` can move it.
+            open.items[open.items.len - 1].next = i;
+            try open.append(rctx.gpa, .{ .lines = inner, .next = 0 });
+            // The deferred progress write now targets the new frame, which
+            // starts at its first line.
+            i = 0;
             continue;
         }
 
@@ -490,7 +533,7 @@ fn renderBlocks(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
 
         // List.
         if (listItemInfo(line) != null) {
-            i = try renderList(rctx, lines, i, indentOf(line));
+            i = try renderList(rctx, lines, i);
             continue;
         }
 
@@ -576,19 +619,17 @@ fn renderCodeBlock(rctx: *RenderCtx, lines: []const []const u8) RenderError!void
     try w.writeAll("</code></pre>\n");
 }
 
-fn renderBlockquote(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
-    var inner = std.ArrayList([]const u8).empty;
-    defer inner.deinit(rctx.gpa);
-    for (lines) |ln| {
+/// Returns a blockquote's lines with their `>` marker (and one following
+/// space) removed. Caller owns the returned slice.
+fn blockquoteContent(gpa: Allocator, lines: []const []const u8) Allocator.Error![]const []const u8 {
+    const inner = try gpa.alloc([]const u8, lines.len);
+    for (lines, inner) |ln, *content_line| {
         const t = std.mem.trimStart(u8, ln, " ");
         var content = t[1..]; // drop '>'
         if (content.len > 0 and content[0] == ' ') content = content[1..];
-        try inner.append(rctx.gpa, content);
+        content_line.* = content;
     }
-
-    try rctx.indent("<blockquote>\n");
-    try renderBlocks(rctx, inner.items);
-    try rctx.indent("</blockquote>\n");
+    return inner;
 }
 
 fn renderTable(rctx: *RenderCtx, lines: []const []const u8) RenderError!void {
@@ -653,66 +694,99 @@ fn renderTableCells(
     return cells;
 }
 
-/// Renders a list starting at `lines[start]` whose items are indented by
-/// `list_indent` spaces. Returns the index of the first line after the list.
-fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize, list_indent: usize) RenderError!usize {
+/// Renders the list starting at `lines[start]`, including any lists nested
+/// in its items. Returns the index of the first line after it.
+///
+/// Nested lists are rendered in place, without recursion: `open` holds one
+/// entry per enclosing list, so nesting depth costs heap rather than stack.
+fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderError!usize {
     const w = rctx.w;
-    const first = listItemInfo(lines[start]).?;
-    const ordered = first.ordered;
+    const List = struct {
+        /// How many spaces this list's items are indented by.
+        indent: usize,
+        ordered: bool,
+    };
+    var open = std.ArrayList(List).empty;
+    defer open.deinit(rctx.gpa);
 
-    try rctx.indent(if (ordered) "<ol>\n" else "<ul>\n");
+    const first = listItemInfo(lines[start]).?;
+    try rctx.indent(if (first.ordered) "<ol>\n" else "<ul>\n");
+    try open.append(rctx.gpa, .{ .indent = first.indent, .ordered = first.ordered });
 
     var i = start;
-    while (i < lines.len) {
-        if (isBlank(lines[i])) {
-            // A blank line continues the list only if a following line is part
-            // of it (same-level item or deeper-indented content).
-            const j = nextNonBlank(lines, i + 1) orelse break;
-            if (indentOf(lines[j]) < list_indent) break;
-            if (listItemInfo(lines[j]) == null and indentOf(lines[j]) <= list_indent) break;
-            i = j;
+    // Whether an item of the innermost open list is open, so the lines that
+    // follow may belong to it.
+    var in_item = false;
+    while (open.getLastOrNull()) |list| {
+        if (!in_item) {
+            if (nextListItem(lines, &i, list.indent, list.ordered)) |info| {
+                try rctx.indent("    <li>");
+                try renderInline(rctx, lines[i][info.content_start..]);
+                i += 1;
+                in_item = true;
+            } else {
+                _ = open.pop();
+                try rctx.indent(if (list.ordered) "</ol>\n" else "</ul>\n");
+                // Back in the enclosing list's item, if there is one.
+                in_item = true;
+            }
             continue;
         }
 
-        const info = listItemInfo(lines[i]) orelse break;
-        if (info.indent < list_indent) break;
-        if (info.indent > list_indent) break; // defensive; nested lists handled below
-        if (info.ordered != ordered) break; // a different list type starts a new list
-
-        try rctx.indent("    <li>");
-        try renderInline(rctx, lines[i][info.content_start..]);
-        i += 1;
-
-        // Gather any content belonging to this item: nested lists or
-        // continuation lines, all indented deeper than `list_indent`.
-        while (i < lines.len) {
+        // Gather the content belonging to the open item: nested lists or
+        // continuation lines, all indented deeper than the list.
+        const nested: ?ListItem = while (i < lines.len) {
             if (isBlank(lines[i])) {
-                const j = nextNonBlank(lines, i + 1) orelse break;
-                if (indentOf(lines[j]) <= list_indent) break;
+                const j = nextNonBlank(lines, i + 1) orelse break null;
+                if (indentOf(lines[j]) <= list.indent) break null;
                 i = j;
                 continue;
             }
             const child = listItemInfo(lines[i]);
-            if (child != null and child.?.indent > list_indent) {
-                try w.writeAll("\n");
-                i = try renderList(rctx, lines, i, child.?.indent);
-                continue;
-            }
-            if (child == null and indentOf(lines[i]) > list_indent) {
+            if (child) |c| {
+                if (c.indent > list.indent) break c;
+            } else if (indentOf(lines[i]) > list.indent) {
                 // Continuation text for the current item.
                 try w.writeAll(" ");
                 try renderInline(rctx, std.mem.trimStart(u8, lines[i], " "));
                 i += 1;
                 continue;
             }
-            break;
+            break null;
+        } else null;
+
+        if (nested) |child| {
+            try w.writeAll("\n");
+            try rctx.indent(if (child.ordered) "<ol>\n" else "<ul>\n");
+            try open.append(rctx.gpa, .{ .indent = child.indent, .ordered = child.ordered });
+            in_item = false;
+        } else {
+            try w.writeAll("</li>\n");
+            in_item = false;
         }
-
-        try w.writeAll("</li>\n");
     }
-
-    try rctx.indent(if (ordered) "</ol>\n" else "</ul>\n");
     return i;
+}
+
+/// Finds the next item of a list whose items are indented by `list_indent`,
+/// starting at `i.*`. A blank line continues the list only if a following line
+/// is part of it (a same-level item or deeper-indented content). On success
+/// `i.*` is the item's line; otherwise it is the first line after the list.
+fn nextListItem(lines: []const []const u8, i: *usize, list_indent: usize, ordered: bool) ?ListItem {
+    while (i.* < lines.len) {
+        if (isBlank(lines[i.*])) {
+            const j = nextNonBlank(lines, i.* + 1) orelse return null;
+            if (indentOf(lines[j]) < list_indent) return null;
+            if (listItemInfo(lines[j]) == null and indentOf(lines[j]) <= list_indent) return null;
+            i.* = j;
+            continue;
+        }
+        const info = listItemInfo(lines[i.*]) orelse return null;
+        if (info.indent != list_indent) return null;
+        if (info.ordered != ordered) return null; // a different list type starts a new list
+        return info;
+    }
+    return null;
 }
 
 fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
@@ -725,18 +799,37 @@ fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
 
 /// Renders inline Markdown: `code` spans, **strong**/_em_ emphasis, and
 /// `[label](url)` links (with relative links rewritten to article pages).
+///
+/// A link label or emphasized run is rendered in place, without recursion:
+/// `open` holds one entry per enclosing construct, so nesting depth costs heap
+/// rather than stack.
 fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
     const w = rctx.w;
+    var open = std.ArrayList(InlineFrame).empty;
+    defer open.deinit(rctx.gpa);
+
+    // Rendering is confined to `text[0..limit]`, the innermost open
+    // construct's content.
+    var limit = text.len;
     var i: usize = 0;
     var plain_start: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
-        switch (c) {
+    while (true) {
+        if (i >= limit) {
+            try reporting.writeEscapedHtml(w, text[plain_start..limit]);
+            const frame = open.pop() orelse break;
+            try w.writeAll(frame.close);
+            i = frame.resume_at;
+            plain_start = i;
+            limit = if (open.getLastOrNull()) |outer| outer.content_end else text.len;
+            continue;
+        }
+        const scope = text[0..limit];
+        switch (scope[i]) {
             '\\' => {
                 // Backslash escapes the next ASCII punctuation char.
-                if (i + 1 < text.len and isAsciiPunct(text[i + 1])) {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
-                    try reporting.writeEscapedHtml(w, text[i + 1 .. i + 2]);
+                if (i + 1 < scope.len and isAsciiPunct(scope[i + 1])) {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
+                    try reporting.writeEscapedHtml(w, scope[i + 1 .. i + 2]);
                     i += 2;
                     plain_start = i;
                 } else {
@@ -744,8 +837,8 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '`' => {
-                if (parseCodeSpan(text, i)) |span| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                if (parseCodeSpan(scope, i)) |span| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     try w.writeAll("<code>");
                     try reporting.writeEscapedHtml(w, span.content);
                     try w.writeAll("</code>");
@@ -756,22 +849,31 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '[' => {
-                if (parseLink(text, i)) |link| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
-                    try w.writeAll("<a href=\"");
-                    try writeLinkHref(rctx, link.url);
-                    try w.writeAll("\">");
-                    try renderInline(rctx, link.label);
-                    try w.writeAll("</a>");
-                    i = link.end;
+                if (parseLink(scope, i)) |link| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
+                    // A link whose URL has a disallowed scheme (such as
+                    // `javascript:`) renders as its label alone.
+                    const linked = linkUrlScheme(link.url) != .disallowed;
+                    if (linked) {
+                        try w.writeAll("<a href=\"");
+                        try writeLinkHref(rctx, link.url);
+                        try w.writeAll("\">");
+                    }
+                    try open.append(rctx.gpa, .{
+                        .content_end = link.label_end,
+                        .resume_at = link.end,
+                        .close = if (linked) "</a>" else "",
+                    });
+                    i = link.label_start;
                     plain_start = i;
+                    limit = link.label_end;
                 } else if (rctx.doc_comment) |refs| {
                     // The hook writes as it goes, so flush the pending plain
                     // text first. Resuming from `plain_start = i` leaves the
                     // `[` itself for the next flush when the hook declines.
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     plain_start = i;
-                    if (try refs.render(refs.ctx, w, text, i)) |end| {
+                    if (try refs.render(refs.ctx, w, scope, i)) |end| {
                         i = end;
                         plain_start = i;
                     } else {
@@ -782,13 +884,17 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '*', '_' => {
-                if (parseEmphasis(text, i)) |emph| {
-                    try reporting.writeEscapedHtml(w, text[plain_start..i]);
+                if (parseEmphasis(scope, i)) |emph| {
+                    try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     try w.writeAll(if (emph.strong) "<strong>" else "<em>");
-                    try renderInline(rctx, emph.content);
-                    try w.writeAll(if (emph.strong) "</strong>" else "</em>");
-                    i = emph.end;
+                    try open.append(rctx.gpa, .{
+                        .content_end = emph.content_end,
+                        .resume_at = emph.end,
+                        .close = if (emph.strong) "</strong>" else "</em>",
+                    });
+                    i = emph.content_start;
                     plain_start = i;
+                    limit = emph.content_end;
                 } else {
                     i += 1;
                 }
@@ -796,8 +902,18 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
             else => i += 1,
         }
     }
-    try reporting.writeEscapedHtml(w, text[plain_start..]);
 }
+
+/// A link label or emphasized run that inline rendering is inside of.
+const InlineFrame = struct {
+    /// Where the construct's content ends.
+    content_end: usize,
+    /// Where rendering continues once the content is done: just past the
+    /// construct's closing markup.
+    resume_at: usize,
+    /// The HTML that closes the construct.
+    close: []const u8,
+};
 
 const CodeSpan = struct { content: []const u8, end: usize };
 
@@ -829,7 +945,7 @@ fn parseCodeSpan(text: []const u8, start: usize) ?CodeSpan {
     return null;
 }
 
-const Link = struct { label: []const u8, url: []const u8, end: usize };
+const Link = struct { label_start: usize, label_end: usize, url: []const u8, end: usize };
 
 /// Parses a `[label](url)` link starting at `[`. Returns null when the pattern
 /// does not match (caller treats `[` as literal).
@@ -864,13 +980,14 @@ fn parseLink(text: []const u8, start: usize) ?Link {
     }
     if (k >= text.len) return null;
     return .{
-        .label = text[start + 1 .. label_end],
+        .label_start = start + 1,
+        .label_end = label_end,
         .url = text[label_end + 2 .. k],
         .end = k + 1,
     };
 }
 
-const Emphasis = struct { content: []const u8, strong: bool, end: usize };
+const Emphasis = struct { content_start: usize, content_end: usize, strong: bool, end: usize };
 
 /// Parses `*em*`, `_em_`, `**strong**`, or `__strong__` starting at `start`.
 /// Uses simplified CommonMark flanking rules so intraword underscores
@@ -898,7 +1015,8 @@ fn parseEmphasis(text: []const u8, start: usize) ?Emphasis {
                 const after = i + marker_len;
                 if (!(delim == '_' and after < text.len and isAsciiAlnum(text[after]))) {
                     return .{
-                        .content = text[content_start..i],
+                        .content_start = content_start,
+                        .content_end = i,
                         .strong = strong,
                         .end = i + marker_len,
                     };
@@ -925,12 +1043,9 @@ fn writeLinkHref(rctx: *RenderCtx, url: []const u8) RenderError!void {
         return;
     }
 
-    // Anchors, absolute paths, and external/scheme URLs pass through unchanged.
-    if (url[0] == '#' or url[0] == '/') {
-        try reporting.writeEscapedHtml(w, url);
-        return;
-    }
-    if (std.mem.find(u8, url, "://") != null or std.mem.startsWith(u8, url, "mailto:")) {
+    // Anchors, absolute paths, and URLs with a scheme pass through unchanged.
+    // (`renderInline` links only URLs whose scheme is allowed.)
+    if (url[0] == '#' or url[0] == '/' or linkUrlScheme(url) != .none) {
         try reporting.writeEscapedHtml(w, url);
         return;
     }
@@ -977,6 +1092,54 @@ fn writeLinkHref(rctx: *RenderCtx, url: []const u8) RenderError!void {
     try reporting.writeEscapedHtml(w, anchor);
 }
 
+const LinkUrlScheme = enum {
+    /// A relative URL: a path, a `?query` or a `#fragment`.
+    none,
+    /// `http:`, `https:` or `mailto:`.
+    allowed,
+    /// Any other scheme, including the script-capable `javascript:`,
+    /// `vbscript:` and `data:`.
+    disallowed,
+};
+
+/// Classifies a link URL by the scheme a browser would find in it. Only
+/// relative URLs and allowed schemes may be written into an `href`.
+///
+/// This follows the WHATWG URL parser, which is what decides the scheme of an
+/// `href`: it strips leading C0 controls and spaces, removes ASCII tabs and
+/// newlines anywhere, and then reads a scheme as an ASCII letter followed by
+/// letters, digits, `+`, `-` or `.`, ending at a `:`. Anything else before the
+/// first `:` makes the URL relative.
+fn linkUrlScheme(url: []const u8) LinkUrlScheme {
+    const allowed = [_][]const u8{ "http", "https", "mailto" };
+    const longest_allowed = 6;
+
+    var scheme_buf: [longest_allowed]u8 = undefined;
+    var scheme_len: usize = 0;
+    var started = false;
+    for (url) |c| {
+        if (!started and c <= 0x20) continue;
+        if (c == '\t' or c == '\n' or c == '\r') continue;
+        if (c == ':') {
+            if (!started) return .none;
+            if (scheme_len > longest_allowed) return .disallowed;
+            for (allowed) |scheme| {
+                if (std.ascii.eqlIgnoreCase(scheme_buf[0..scheme_len], scheme)) return .allowed;
+            }
+            return .disallowed;
+        }
+        const is_scheme_char = if (started)
+            isAsciiAlnum(c) or c == '+' or c == '-' or c == '.'
+        else
+            std.ascii.isAlphabetic(c);
+        if (!is_scheme_char) return .none;
+        started = true;
+        if (scheme_len < longest_allowed) scheme_buf[scheme_len] = c;
+        scheme_len += 1;
+    }
+    return .none;
+}
+
 /// Maps a link's slug to another article's slug. Used where the langref refers
 /// to a topic by a name that does not have its own page, so the link should
 /// land on the page that actually covers it.
@@ -995,16 +1158,32 @@ fn resolveSlugAlias(slug: []const u8) []const u8 {
 
 /// Produces the plain-text content of an inline Markdown string (formatting
 /// markers removed, link labels kept). Caller owns the returned slice.
+///
+/// Like `renderInline`, it walks link labels and emphasized runs in place
+/// rather than recursing: `resume_stack` holds, for each enclosing construct,
+/// where its content ends and where to continue after it.
 fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const Frame = struct { content_end: usize, resume_at: usize };
+    var resume_stack = std.ArrayList(Frame).empty;
+    defer resume_stack.deinit(gpa);
+
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
+    var limit = text.len;
     var i: usize = 0;
-    while (i < text.len) {
-        const c = text[i];
+    while (true) {
+        if (i >= limit) {
+            const frame = resume_stack.pop() orelse break;
+            i = frame.resume_at;
+            limit = if (resume_stack.getLastOrNull()) |outer| outer.content_end else text.len;
+            continue;
+        }
+        const scope = text[0..limit];
+        const c = scope[i];
         switch (c) {
             '\\' => {
-                if (i + 1 < text.len and isAsciiPunct(text[i + 1])) {
-                    try out.append(gpa, text[i + 1]);
+                if (i + 1 < scope.len and isAsciiPunct(scope[i + 1])) {
+                    try out.append(gpa, scope[i + 1]);
                     i += 2;
                 } else {
                     try out.append(gpa, c);
@@ -1012,7 +1191,7 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                 }
             },
             '`' => {
-                if (parseCodeSpan(text, i)) |span| {
+                if (parseCodeSpan(scope, i)) |span| {
                     try out.appendSlice(gpa, span.content);
                     i = span.end;
                 } else {
@@ -1020,21 +1199,19 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                 }
             },
             '[' => {
-                if (parseLink(text, i)) |link| {
-                    const inner = try plainText(gpa, link.label);
-                    defer gpa.free(inner);
-                    try out.appendSlice(gpa, inner);
-                    i = link.end;
+                if (parseLink(scope, i)) |link| {
+                    try resume_stack.append(gpa, .{ .content_end = link.label_end, .resume_at = link.end });
+                    i = link.label_start;
+                    limit = link.label_end;
                 } else {
                     i += 1;
                 }
             },
             '*', '_' => {
-                if (parseEmphasis(text, i)) |emph| {
-                    const inner = try plainText(gpa, emph.content);
-                    defer gpa.free(inner);
-                    try out.appendSlice(gpa, inner);
-                    i = emph.end;
+                if (parseEmphasis(scope, i)) |emph| {
+                    try resume_stack.append(gpa, .{ .content_end = emph.content_end, .resume_at = emph.end });
+                    i = emph.content_start;
+                    limit = emph.content_end;
                 } else {
                     try out.append(gpa, c);
                     i += 1;
@@ -1619,6 +1796,157 @@ test "Markdown links never emit a script-capable URL scheme into href" {
             }
         }
     }
+}
+
+test "a link with a disallowed URL scheme renders as its label alone" {
+    const gpa = testing.allocator;
+    try expectDocComment(gpa, "Click [here](javascript:alert(1)).\n", "<p>Click here.</p>");
+    try expectDocComment(gpa, "Click [**here**](vbscript:x).\n", "<p>Click <strong>here</strong>.</p>");
+    // Browsers ignore leading controls and spaces and drop tabs and newlines
+    // anywhere before reading the scheme.
+    try expectDocComment(gpa, "Click [here](\x01 java\tscript:alert(1)).\n", "<p>Click here.</p>");
+    try expectInline(gpa, "[here](javascript://%0aalert(1))", "here");
+    try expectInline(gpa, "[here](data:text/html,x)", "here");
+
+    // Allowed schemes and relative URLs still link.
+    try expectDocComment(gpa, "[a](https://roc-lang.org)\n", "<a href=\"https://roc-lang.org\">a</a>");
+    try expectDocComment(gpa, "[a](HTTP://roc-lang.org)\n", "<a href=\"HTTP://roc-lang.org\">a</a>");
+    try expectDocComment(gpa, "[a](mailto:x@y.z)\n", "<a href=\"mailto:x@y.z\">a</a>");
+    try expectDocComment(gpa, "[a](docs/a:b)\n", "<a href=\"docs/a:b\">a</a>");
+    try expectInline(gpa, "[a](https://roc-lang.org)", "<a href=\"https://roc-lang.org\">a</a>");
+}
+
+test "linkUrlScheme reads the scheme the way a browser does" {
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("types.md#nominal"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("#values"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("/Str"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("a/b:c"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("?q=a:b"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme("1http:x"));
+    try testing.expectEqual(LinkUrlScheme.none, linkUrlScheme(":x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("http://x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("HttpS://x"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme("mailto:a@b"));
+    try testing.expectEqual(LinkUrlScheme.allowed, linkUrlScheme(" \x00ht\ttp:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("javascript:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("\x0bjava\nscript:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("httpsx:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("data:x"));
+    try testing.expectEqual(LinkUrlScheme.disallowed, linkUrlScheme("x-y.z+w:x"));
+}
+
+test "renderDocComment nests lists and blockquotes" {
+    const gpa = testing.allocator;
+    try expectDocComment(
+        gpa,
+        "- a\n  - b\n    1. c\n  - d\n- e\n",
+        "<ul>\n    <li>a\n<ul>\n    <li>b\n<ol>\n    <li>c</li>\n</ol>\n</li>\n    <li>d</li>\n</ul>\n</li>\n    <li>e</li>\n</ul>\n",
+    );
+    try expectDocComment(
+        gpa,
+        "> outer\n> > inner\n> back\n",
+        "<blockquote>\n<p>outer</p>\n<blockquote>\n<p>inner</p>\n</blockquote>\n<p>back</p>\n</blockquote>\n",
+    );
+}
+
+/// Runs `func` on a thread whose stack is far too small for rendering that
+/// recursed once per level of the deeply nested inputs below.
+fn runOnSmallStack(comptime func: fn () anyerror!void) anyerror!void {
+    const Runner = struct {
+        fn run(result: *anyerror!void) void {
+            result.* = func();
+        }
+    };
+    var result: anyerror!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Runner.run, .{&result});
+    thread.join();
+    return result;
+}
+
+const deep_nesting = 10_000;
+
+fn renderDeeplyNestedBlockquotes() anyerror!void {
+    const gpa = testing.allocator;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    try doc.appendNTimes(gpa, '>', deep_nesting);
+    try doc.appendSlice(gpa, " deep\n");
+
+    const html = try renderDocCommentForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "<blockquote>"));
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "</blockquote>"));
+    try testing.expect(std.mem.find(u8, html, "<p>deep</p>") != null);
+}
+
+fn renderDeeplyNestedLists() anyerror!void {
+    const gpa = testing.allocator;
+    // Each level needs its own, deeper-indented line, so the input grows with
+    // the square of the depth; a shallower nest still overflows recursion.
+    const depth = 2_000;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    for (0..depth) |level| {
+        try doc.appendNTimes(gpa, ' ', level);
+        try doc.appendSlice(gpa, "- x\n");
+    }
+
+    const html = try renderDocCommentForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(depth, std.mem.count(u8, html, "<ul>"));
+    try testing.expectEqual(depth, std.mem.count(u8, html, "</ul>"));
+    try testing.expectEqual(depth, std.mem.count(u8, html, "</li>"));
+}
+
+fn renderDeeplyNestedInlines() anyerror!void {
+    const gpa = testing.allocator;
+    var doc = std.ArrayList(u8).empty;
+    defer doc.deinit(gpa);
+    try doc.appendNTimes(gpa, '[', deep_nesting);
+    try doc.appendSlice(gpa, "x");
+    for (0..deep_nesting) |_| try doc.appendSlice(gpa, "](u)");
+    try doc.appendSlice(gpa, " and **y**");
+
+    const html = try renderInlineForTest(gpa, doc.items);
+    defer gpa.free(html);
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "<a href=\"u/\">"));
+    try testing.expectEqual(deep_nesting, std.mem.count(u8, html, "</a>"));
+    try testing.expect(std.mem.find(u8, html, "<a href=\"u/\">x</a></a>") != null);
+    try testing.expect(std.mem.endsWith(u8, html, "</a></a> and <strong>y</strong>"));
+
+    const plain = try plainText(gpa, doc.items);
+    defer gpa.free(plain);
+    try testing.expectEqualStrings("x and y", plain);
+}
+
+test "deeply nested blockquotes render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedBlockquotes);
+}
+
+test "deeply nested lists render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedLists);
+}
+
+test "deeply nested links render without exhausting the stack" {
+    try runOnSmallStack(renderDeeplyNestedInlines);
+}
+
+test "load skips hidden files, whose names would not be safe article slugs" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "README.md", "types.md", ".md", "..md", "...md", ".notes.md" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "# Title\n" });
+    }
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_path);
+
+    var langref = try load(gpa, io, dir_path);
+    defer langref.deinit();
+    try testing.expectEqual(@as(usize, 2), langref.articles.len);
+    try testing.expectEqualStrings("README", langref.articles[0].slug);
+    try testing.expectEqualStrings("types", langref.articles[1].slug);
 }
 
 test "bidi controls render as visible text in documentation" {
