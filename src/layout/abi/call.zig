@@ -73,11 +73,12 @@ pub const RegisterCarrier = union(enum) {
     /// and transparent vector aggregates.
     array: ?u8,
     /// An AAPCS32 composite passed in core registers: one LLVM array of
-    /// integers this many bytes wide (4 or 8), as clang passes it. An
-    /// 8-byte-aligned composite is `[N x i64]`, which starts it at an even
-    /// core register (C.3) and an 8-aligned stack slot (C.7); any other is
-    /// `[N x i32]`. The pieces stay word-sized (the last may be shorter),
-    /// which is what physical-call consumers place.
+    /// integers this many bytes wide (4 or 8), as clang passes a composite of
+    /// up to 64 bytes (a larger one it passes `byval`, which the ARM backend
+    /// places the same way). An 8-byte-aligned composite is `[N x i64]`,
+    /// which starts it at an even core register (C.3) and an 8-aligned stack
+    /// slot (C.7); any other is `[N x i32]`. The pieces stay word-sized (the
+    /// last may be shorter), which is what physical-call consumers place.
     words: u8,
 };
 
