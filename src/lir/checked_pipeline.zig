@@ -900,10 +900,10 @@ pub const codegen_step_count = @typeInfo(CodegenStep).@"enum".field_names.len;
 /// A step of the specializing (`.lss`) stages that detailed timing
 /// itemizes.
 pub const LssStep = enum {
-    /// Lambda-set solving's analysis solve, which finds row-joined types.
-    lambda_analysis_solve,
+    /// Finding the row-joined types from the program's join edges.
+    lambda_row_joins,
     lambda_solver_setup,
-    /// The real lambda-set solve and its finishing passes.
+    /// The lambda-set solve and its finishing passes.
     lambda_solve,
 };
 
@@ -2026,7 +2026,7 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
     var solved = try postcheck.LambdaSolved.Solve.runTimed(allocator, lifted_input, if (solve_detail) |*detail| detail else null);
     if (solve_detail) |detail| {
         const timing = target.timing.?;
-        timing.lss_steps_ns[@backingInt(LssStep.lambda_analysis_solve)].add(detail.analysis_ns);
+        timing.lss_steps_ns[@backingInt(LssStep.lambda_row_joins)].add(detail.row_joins_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solver_setup)].add(detail.setup_ns);
         timing.lss_steps_ns[@backingInt(LssStep.lambda_solve)].add(detail.solve_ns);
     }

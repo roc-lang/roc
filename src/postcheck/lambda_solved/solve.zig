@@ -57,6 +57,7 @@ const can = @import("can");
 const check = @import("check");
 
 const Common = @import("../common.zig");
+const RowJoins = @import("row_joins.zig");
 const AnyAll = collections.AnyAll;
 const WriteFirstSlice = collections.WriteFirstSlice;
 const MonoType = @import("../monotype/type.zig");
@@ -237,9 +238,7 @@ const DeferredSpanPair = struct {
 
 /// Invocation-local work, collected only by tests or developer diagnostics.
 pub const WorkCounters = struct {
-    /// How many times the program's bodies were solved: twice when the
-    /// sharing solve recorded a row join (`solveProgram`). Every other
-    /// counter counts only the solve whose solution the program keeps.
+    /// How many times the program's bodies were solved (`solveProgram`).
     body_solves: u64 = 0,
     functions: u64 = 0,
     expansions: u64 = 0,
@@ -321,11 +320,11 @@ pub fn runInOrder(
 /// detailed timing.
 pub const Timing = struct {
     std_io: std.Io,
-    /// The analysis solve finding the row-joined types.
-    analysis_ns: u64 = 0,
-    /// Setting up the real solver.
+    /// Finding the row-joined types (`RowJoins.joinedTypes`).
+    row_joins_ns: u64 = 0,
+    /// Setting up the solver.
     setup_ns: u64 = 0,
-    /// The real solve and its finishing passes.
+    /// The solve and its finishing passes.
     solve_ns: u64 = 0,
 
     fn now(self: *const Timing) i96 {
@@ -402,55 +401,24 @@ fn verifyGroupOwnedLocals(allocator: Allocator, lifted: *const Lifted.Program, g
 ///
 /// A callable-free type whose rows no row join can change (design.md "Row
 /// Joins") solves to its Monotype's own rows wherever it occurs, so one clone
-/// serves all of its occurrences. Which Monotypes those are is found by
-/// solving: the sharing solve relates every body with one clone for every
-/// callable-free Monotype, and records both sides of every unification whose
-/// two types were instantiated from different Monotypes. Sharing a clone only
-/// adds relations, so every pair of different Monotypes a solve with fewer
-/// shared clones relates, the sharing solve relates too.
-///
-/// A sharing solve that records no row-bearing Monotype joined no row, so
-/// every clone it shared is one no row join can change, and its solution is
-/// the program's. Otherwise its solution is discarded, and the bodies are
-/// solved again with every row-joined Monotype (`closeRowJoinedTypes`) cloned
-/// per occurrence.
+/// serves all of its occurrences. Which Monotypes a join can change is found
+/// from the program's join edges before any body is solved
+/// (`RowJoins.joinedTypes`, closed by `closeRowJoinedTypes`), and every body
+/// is then solved once with each of those Monotypes cloned per occurrence.
 fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, counters: ?*WorkCounters, timing: ?*Timing) Common.LowerError!Solver {
     var step_started: i96 = if (timing) |active| active.now() else 0;
-    var row_joined = joins: {
-        var sharing = try Solver.init(allocator, program);
-        errdefer sharing.deinit();
-        sharing.counters = counters;
-        sharing.body_order = order;
-        sharing.generalizing = order != .fn_ids;
-        sharing.join_sides = try std.DynamicBitSetUnmanaged.initEmpty(allocator, sharing.lifted.types.types.len);
-        try sharing.solveBodies();
-        var sides = sharing.join_sides.?;
-        sharing.join_sides = null;
-        // Only a row can change under a join; a row-free type is one clone
-        // wherever it occurs whatever it meets.
-        sides.setIntersection(sharing.contains_tag_row);
-        if (sides.findFirstSet() == null) {
-            sides.deinit(allocator);
-            if (timing) |active| step_started = active.lap(step_started, &active.analysis_ns);
-            try sharing.finishSolve();
-            if (timing) |active| _ = active.lap(step_started, &active.solve_ns);
-            return sharing;
-        }
-        sharing.deinit();
-        break :joins sides;
-    };
     var solver = init: {
+        var row_joined = try RowJoins.joinedTypes(allocator, &program.lifted);
         errdefer row_joined.deinit(allocator);
-        program.resetSolution();
-        if (counters) |counted| counted.* = .{ .body_solves = counted.body_solves };
         try closeRowJoinedTypes(allocator, program, &row_joined);
-        if (timing) |active| step_started = active.lap(step_started, &active.analysis_ns);
-        break :init try Solver.init(allocator, program);
+        if (timing) |active| step_started = active.lap(step_started, &active.row_joins_ns);
+        var solver = try Solver.init(allocator, program);
+        solver.setRowJoined(row_joined);
+        break :init solver;
     };
     errdefer solver.deinit();
     solver.body_order = order;
     solver.generalizing = order != .fn_ids;
-    solver.setRowJoined(row_joined);
     solver.counters = counters;
     if (timing) |active| step_started = active.lap(step_started, &active.setup_ns);
     try solver.solve();
@@ -458,14 +426,17 @@ fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, c
     return solver;
 }
 
-/// Close the row-bearing Monotypes a sharing solve recorded (`solveProgram`)
-/// over structurally equal Monotypes and over every type containing one,
-/// giving the Monotypes whose rows a row join can change.
+/// Keep the row-bearing Monotypes of `found` (`RowJoins.joinedTypes`) and
+/// close them over structurally equal Monotypes and over every type
+/// containing one, giving the Monotypes whose rows a row join can change.
 fn closeRowJoinedTypes(allocator: Allocator, program: *Ast.Program, found: *std.DynamicBitSetUnmanaged) Common.LowerError!void {
     const lifted_types = &program.lifted.types;
     const view = lifted_types.view();
     var rows = try computeReachabilityMasks(allocator, view);
     defer rows.deinit(allocator);
+    // Only a row can change under a join; a row-free type is one clone
+    // wherever it occurs whatever it meets.
+    found.setIntersection(rows.contains_tag_row);
 
     // A structurally equal Monotype under another id is the same type to
     // unification, so it joins exactly where this one does.
@@ -539,9 +510,6 @@ const Solver = struct {
     /// from it (`solveProgram`). A callable-free type holding a tag row is
     /// clone-invariant exactly when no row join can change it.
     row_joined: std.DynamicBitSetUnmanaged,
-    /// Set only while the sharing solve of `solveProgram` relates bodies:
-    /// the Monotypes a unification related to a different Monotype.
-    join_sides: ?std.DynamicBitSetUnmanaged = null,
     /// Finalization's clone of each lifted Monotype, shared by every
     /// untouched leaf of it.
     shared_clones: collections.DenseMap(MonoType.TypeId, Type.TypeVarId),
@@ -839,7 +807,6 @@ const Solver = struct {
         self.reaches_cycle.deinit(self.allocator);
         self.shared_clones.deinit();
         self.leaf_origins.deinit();
-        if (self.join_sides) |*sides| sides.deinit(self.allocator);
         self.row_joined.deinit(self.allocator);
         self.contains_tag_row.deinit(self.allocator);
         self.contains_callable.deinit(self.allocator);
@@ -916,8 +883,6 @@ const Solver = struct {
                     try self.solveFn(group[index], self.lifted.fns[@backingInt(group[index])]);
                 }
             } else for (group) |fn_id| try self.solveFn(fn_id, self.lifted.fns[@backingInt(fn_id)]);
-            // A sharing solve finishes groups too: when it joins no row, its
-            // solution is the program's (`solveProgram`).
             // Expansion creates types the group's erasure must see.
             if (self.generalizing) try self.prepareGroupSignatures(group);
             try self.finishBindingGroup(group);
@@ -4501,7 +4466,7 @@ const Solver = struct {
         var a = self.program.types.rootCompressed(lhs);
         var b = self.program.types.rootCompressed(rhs);
         if (a == b) return;
-        if (self.join_sides != null or @import("builtin").mode == .debug) try self.noteMonotypePair(a, b);
+        if (@import("builtin").mode == .debug) try self.noteMonotypePair(a, b);
 
         const raw_left = self.program.types.get(a);
         const raw_right = self.program.types.get(b);
@@ -4558,20 +4523,18 @@ const Solver = struct {
     }
 
     /// Two classes instantiated from different Monotypes are a row join's
-    /// two sides. The sharing solve of `solveProgram` records both; no
-    /// other solve relates a shared row-bearing clone that way, since the
-    /// sharing solve relates every pair any other does.
+    /// two sides, so neither may be a shared row-bearing clone: the
+    /// row-joined set (`RowJoins.joinedTypes`) holds both. A named type
+    /// relating through its backing joins no row of its own; the relation of
+    /// its backing is checked when unification reaches it.
     fn noteMonotypePair(self: *Solver, a: Type.TypeVarId, b: Type.TypeVarId) Allocator.Error!void {
         const left = self.leafOrigin(a) orelse return;
         const right = self.leafOrigin(b) orelse return;
         if (left == right) return;
-        if (self.join_sides) |*sides| {
-            if (sides.isSet(@backingInt(left)) and sides.isSet(@backingInt(right))) return;
-            if (try self.sameMonoType(left, right)) return;
-            sides.set(@backingInt(left));
-            sides.set(@backingInt(right));
-            return;
-        }
+        const left_content = self.lifted.types.get(left);
+        const right_content = self.lifted.types.get(right);
+        if (RowJoins.backingRelation(left_content, right_content) != null or
+            RowJoins.backingRelation(right_content, left_content) != null) return;
         if (!self.isSharedRowClone(left) and !self.isSharedRowClone(right)) return;
         if (!try self.sameMonoType(left, right)) {
             Common.invariant("a shared row-bearing clone met a different Monotype in unification");
@@ -8018,9 +7981,9 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
     }
 }
 
-test "a program solves its bodies again only when a row join can change a row" {
-    // design.md "Row Joins": the sharing solve's solution is the program's
-    // unless it related a row-bearing Monotype to a different Monotype.
+test "a program solves its bodies once whether or not a row join can change a row" {
+    // design.md "Row Joins": the row-joined types are found from the
+    // program's join edges, so no body is solved to find them.
     const allocator = std.testing.allocator;
     for ([_]bool{ false, true }) |joins| {
         var lifted = emptyLiftedProgramForTest(allocator);
@@ -8048,7 +8011,7 @@ test "a program solves its bodies again only when a row join can change a row" {
         program.binding_groups = try program.lifted.bindingGroups(allocator);
         var solver = try solveProgram(allocator, &program, .binding_groups, &counters, null);
         defer solver.deinit();
-        try std.testing.expectEqual(@as(u64, if (joins) 2 else 1), counters.body_solves);
+        try std.testing.expectEqual(@as(u64, 1), counters.body_solves);
         try std.testing.expectEqual(@as(u64, 1), counters.functions);
         try std.testing.expectEqual(joins, solver.row_joined.isSet(@backingInt(narrow)));
         try std.testing.expectEqual(@as(usize, if (joins) 2 else 1), (try solver.shapeContent(solver.inferredExpr(value))).tag_union.count());
