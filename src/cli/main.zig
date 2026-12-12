@@ -7543,7 +7543,6 @@ test "urlDefaultOutputBasename derives the package segment" {
     try std.testing.expect(urlDefaultOutputBasename("not a url") == null);
 }
 
-// repro for https://github.com/roc-lang/roc/issues/13453
 // The derived output basename is joined onto the current directory, so it must
 // be a single plain filename: no backslash (a path separator on Windows) and no
 // leading dot (`..`-style traversal or a hidden dotfile). Unsafe segments fall
