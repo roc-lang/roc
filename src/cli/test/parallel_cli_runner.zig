@@ -22904,7 +22904,7 @@ fn customDevUnitImageCache(io: std.Io, allocator: Allocator, env: *const CaseEnv
     for ([_]Mode{ .uncached, .cold, .warm }) |mode| {
         const args: []const []const u8 = switch (mode) {
             .uncached => &.{ "--opt=dev", "--specialize=no", "--no-color", "--no-cache" },
-            else => &.{ "--opt=dev", "--specialize=no", "--no-color" },
+            .cold, .warm, .edited => &.{ "--opt=dev", "--specialize=no", "--no-color" },
         };
         const remaining = childCommandTimeoutMs(timer, timeout_ms) orelse return timeoutFailure(allocator, timer, .run, "dev unit image cache test timed out");
         const result = runRocInEnv(io, allocator, &isolated, args, "test/fx/hello_world.roc", .relative, &.{}, null, remaining) catch |err|
@@ -22949,7 +22949,7 @@ fn customDevUnitImageCache(io: std.Io, allocator: Allocator, env: *const CaseEnv
         }
         const args: []const []const u8 = switch (mode) {
             .uncached => &.{ "test", "--opt=dev", "--specialize=no", "--no-color", "--no-cache", main_path },
-            else => &.{ "test", "--opt=dev", "--specialize=no", "--no-color", main_path },
+            .cold, .warm, .edited => &.{ "test", "--opt=dev", "--specialize=no", "--no-color", main_path },
         };
         const remaining = childCommandTimeoutMs(timer, timeout_ms) orelse return timeoutFailure(allocator, timer, .run, "dev unit image cache test timed out");
         const result = runRocInEnv(io, allocator, &isolated, args, null, .absolute, &.{}, null, remaining) catch |err|
