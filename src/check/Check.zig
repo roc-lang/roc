@@ -821,9 +821,9 @@ checking_binding_rhs_pattern: ?CIR.Pattern.Idx = null,
 /// constant's (`topLevelConstantGeneralizes`): its frame generalizes over
 /// every type variable that carries no requirement.
 checking_constant_rhs: bool = false,
-/// The right-hand side of a platform-required value definition that is a
-/// bare alias (`platformRequiredValue`): its frame does not generalize, so
-/// the definition has one type throughout the application.
+/// The right-hand side of a platform-required value definition
+/// (`platformRequiredValue`): its frame does not generalize, even as a bare
+/// alias, so the definition has one type throughout the application.
 weak_required_alias_rhs: ?CIR.Expr.Idx = null,
 /// The outer RHS expression of the currently checked `_ = ...` discard binding,
 /// if any. Nested instantiations inside that RHS use this as their error target:

@@ -9,6 +9,13 @@ const compile_build = @import("../compile_build.zig");
 const harness = @import("lower_to_lir_harness.zig");
 const BuildEnv = compile_build.BuildEnv;
 
+const FixtureError = compile_build.InitError ||
+    compile_build.BuildRootError ||
+    std.Io.Dir.CreateDirPathError ||
+    std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    error{ TestUnexpectedResult, TestExpectedEqual };
+
 const platform_main =
     \\platform ""
     \\    requires { [State : state] for main : Program(state) }
@@ -52,7 +59,7 @@ const Fixture = struct {
     app_path: [:0]u8,
     cwd: [:0]u8,
 
-    fn init(app: []const u8) !Fixture {
+    fn init(app: []const u8) FixtureError!Fixture {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         var tmp_dir = std.testing.tmpDir(.{});
@@ -75,7 +82,7 @@ const Fixture = struct {
     }
 
     /// The titles of every report checking the app produces.
-    fn reportTitles(self: *Fixture, titles: *std.ArrayList([]const u8)) !void {
+    fn reportTitles(self: *Fixture, titles: *std.ArrayList([]const u8)) FixtureError!void {
         const gpa = std.testing.allocator;
         var build_env = try BuildEnv.init(gpa, .single_threaded, 1, roc_target.RocTarget.detectNative(), self.cwd, std.testing.io, .boxy);
         defer build_env.deinit();
@@ -88,7 +95,7 @@ const Fixture = struct {
     }
 };
 
-fn expectReports(app: []const u8, expected: []const []const u8) !void {
+fn expectReports(app: []const u8, expected: []const []const u8) FixtureError!void {
     const gpa = std.testing.allocator;
     var fixture = try Fixture.init(app);
     defer fixture.deinit();
