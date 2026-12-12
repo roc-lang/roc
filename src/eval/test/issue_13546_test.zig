@@ -52,8 +52,7 @@ const CountingAllocator = struct {
     }
 };
 
-fn passingRoot(ret: [*]u8, args: ?*anyopaque) callconv(.c) void {
-    _ = args;
+fn passingRoot(ret: [*]u8, _: ?*anyopaque) callconv(.c) void {
     ret[0] = 1;
 }
 
