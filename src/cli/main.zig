@@ -7464,7 +7464,7 @@ fn resolveUrlBundle(ctx: *CliCtx, url: []const u8) (CliError || error{OutOfMemor
         // the hash-named directory never exists half-written. Other processes
         // read this cache while we fill it, and a directory under the hash is
         // their only signal that the bundle is complete.
-        const staging_dir_path = try compile.package_resolution.packageStagingDirPath(ctx.io.std_io, ctx.arena, package_dir_path);
+        const staging_dir_path = try compile.package_resolution.cacheStagingPath(ctx.io.std_io, ctx.arena, package_dir_path);
         std.Io.Dir.cwd().createDir(ctx.io.std_io, staging_dir_path, .default_dir) catch |make_err| {
             return ctx.fail(.{ .directory_create_failed = .{
                 .path = staging_dir_path,

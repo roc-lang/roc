@@ -2476,7 +2476,7 @@ pub fn publishStagedPackage(
         // under whoever is already reading it, file by file. With two
         // renames the slot is only ever empty for the instant between
         // them.
-        const trash_dir = try packageStagingDirPath(fs.std_io, allocator, package_dir);
+        const trash_dir = try cacheStagingPath(fs.std_io, allocator, package_dir);
         fs.rename(package_dir, trash_dir) catch {};
         defer fs.deleteTree(trash_dir) catch {};
         fs.rename(staging_dir, package_dir) catch |rename_err| {
@@ -2495,44 +2495,53 @@ pub fn publishStagedPackage(
 const stale_staging_ns: i128 = 24 * std.time.ns_per_hour;
 
 /// Delete cache entries that nothing reads again and that only cost disk:
-/// package staging directories left behind by processes that died before
-/// publishing or cleaning up, and sidecar files in the format older
-/// compilers named `<hash>.deps.json`. Only staging directories older than
-/// `stale_staging_ns` go, since a younger one may belong to a download still
-/// in flight. Best effort: a sweep that fails costs nothing but the disk it
-/// would have freed.
+/// package staging directories and sidecar temp files left behind by
+/// processes that died before publishing or cleaning up, and sidecar files
+/// in the format older compilers named `<hash>.deps.json`. Only staging
+/// entries older than `stale_staging_ns` go, since a younger one may belong
+/// to a download or sidecar write still in flight. Best effort: a sweep that
+/// fails costs nothing but the disk it would have freed.
 pub fn sweepStalePackageCacheEntries(fs: CoreCtx, allocator: Allocator, cache_dir: []const u8) void {
-    // Staging directories and sidecars only ever sit directly under the
-    // cache directory, so the sweep never needs to walk into the cached
-    // packages themselves.
+    // Staging entries and sidecars only ever sit directly under the cache
+    // directory, so the sweep never needs to walk into the cached packages
+    // themselves.
     const entries = fs.listDirTop(cache_dir, allocator) catch return;
     const now = fs.timestampNow();
     for (entries) |entry| {
         switch (entry.kind) {
             .file => {
-                if (!std.mem.endsWith(u8, entry.path, Sidecar.json_file_suffix)) continue;
-                fs.deleteFile(entry.path) catch {};
+                if (std.mem.endsWith(u8, entry.path, Sidecar.json_file_suffix)) {
+                    fs.deleteFile(entry.path) catch {};
+                } else if (isStaleStagingEntry(fs, entry.path, now)) {
+                    fs.deleteFile(entry.path) catch {};
+                }
             },
             .directory => {
-                if (!std.mem.endsWith(u8, entry.path, ".tmp")) continue;
-                const info = fs.stat(entry.path) catch continue;
-                const mtime = info.mtime_ns orelse continue;
-                if (now - mtime <= stale_staging_ns) continue;
-                fs.deleteTree(entry.path) catch {};
+                if (isStaleStagingEntry(fs, entry.path, now)) fs.deleteTree(entry.path) catch {};
             },
             .other => {},
         }
     }
 }
 
-/// A staging path next to the final package directory, so publishing is a
-/// rename within a single directory rather than a copy across filesystems.
-/// The random component keeps concurrent downloads of the same package out
-/// of each other's way, and the `.tmp` suffix is what the stale sweep matches.
-pub fn packageStagingDirPath(std_io: std.Io, allocator: Allocator, package_dir: []const u8) Allocator.Error![]u8 {
+/// Whether `path` is a staging entry (named by `cacheStagingPath`) old enough
+/// that no live process can still be writing it.
+fn isStaleStagingEntry(fs: CoreCtx, path: []const u8, now: i128) bool {
+    if (!std.mem.endsWith(u8, path, ".tmp")) return false;
+    const info = fs.stat(path) catch return false;
+    const mtime = info.mtime_ns orelse return false;
+    return now - mtime > stale_staging_ns;
+}
+
+/// A staging path next to a cache entry's final path (a package directory
+/// or a sidecar file), so publishing is a rename within a single directory
+/// rather than a copy across filesystems. The random component keeps
+/// concurrent processes writing the same entry out of each other's way, and
+/// the `.tmp` suffix is what the stale sweep matches.
+pub fn cacheStagingPath(std_io: std.Io, allocator: Allocator, final_path: []const u8) Allocator.Error![]u8 {
     var suffix: [8]u8 = undefined;
     std_io.random(&suffix);
-    return std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ package_dir, std.fmt.bytesToHex(suffix, .lower) });
+    return std.fmt.allocPrint(allocator, "{s}.{s}.tmp", .{ final_path, std.fmt.bytesToHex(suffix, .lower) });
 }
 
 /// The production fetcher: downloads bundles through the CoreCtx vtable into
@@ -2659,7 +2668,7 @@ pub const CtxFetcher = struct {
         self.fs.makePath(cache_dir) catch return error.DownloadFailed;
         sweepStalePackageCacheEntries(self.fs, allocator, cache_dir);
 
-        const staging_dir = try packageStagingDirPath(self.fs.std_io, allocator, package_dir);
+        const staging_dir = try cacheStagingPath(self.fs.std_io, allocator, package_dir);
         self.fs.createDir(staging_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.DownloadFailed,
@@ -2791,11 +2800,14 @@ pub const CtxFetcher = struct {
         const sidecar_bytes = try sidecar.encode(allocator);
         defer allocator.free(sidecar_bytes);
 
-        // Write via a temp file and rename so readers never see a partial
-        // sidecar. Concurrent writers race benignly: the content is a pure
-        // function of the (content-addressed) bundle, so any writer's file
-        // is correct.
-        const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{sidecar_path});
+        // Write a temp file of this process's own and rename it into place,
+        // so readers never see a partial sidecar and concurrent writers never
+        // write into or rename away each other's temp files. Every writer's
+        // file is correct: the content is a pure function of the
+        // (content-addressed) bundle.
+        const tmp_path = try cacheStagingPath(self.fs.std_io, allocator, sidecar_path);
+        defer allocator.free(tmp_path);
+        errdefer self.fs.deleteFile(tmp_path) catch {};
         try self.fs.writeFile(tmp_path, sidecar_bytes);
         try self.fs.rename(tmp_path, sidecar_path);
     }
@@ -5390,6 +5402,46 @@ test "a staging directory younger than a day is not swept" {
 
     try std.testing.expect(try harness.hasEntry(gpa, orphan));
     try std.testing.expect(try harness.hasEntry(gpa, CacheTestHarness.hash));
+}
+
+test "a sidecar temp file abandoned by a dead process is swept after a day" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var harness = try CacheTestHarness.init(gpa);
+    defer harness.deinit();
+
+    // What a sidecar write whose process was killed leaves behind: a temp
+    // file that nothing will ever rename or delete.
+    const orphan = CacheTestHarness.hash ++ Sidecar.file_suffix ++ ".orphanorphanorph.tmp";
+    try harness.tmp.dir.writeFile(std.testing.io, .{ .sub_path = orphan, .data = "roc-package-deps" });
+
+    StubClock.now += 25 * std.time.ns_per_hour;
+
+    _ = try harness.fetch(gpa);
+
+    try std.testing.expect(!try harness.hasEntry(gpa, orphan));
+    try std.testing.expect(try harness.hasEntry(gpa, CacheTestHarness.hash ++ Sidecar.file_suffix));
+}
+
+test "a sidecar temp file younger than a day is not swept" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+
+    var harness = try CacheTestHarness.init(gpa);
+    defer harness.deinit();
+
+    // The same orphan, but young enough to be another process's sidecar
+    // write still in flight. Sweeping it would fail that write's rename.
+    const orphan = CacheTestHarness.hash ++ Sidecar.file_suffix ++ ".orphanorphanorph.tmp";
+    try harness.tmp.dir.writeFile(std.testing.io, .{ .sub_path = orphan, .data = "roc-package-deps" });
+
+    _ = try harness.fetch(gpa);
+
+    try std.testing.expect(try harness.hasEntry(gpa, orphan));
+    try std.testing.expect(try harness.hasEntry(gpa, CacheTestHarness.hash ++ Sidecar.file_suffix));
 }
 
 test "a sidecar round-trips aliases and specs containing any bytes" {

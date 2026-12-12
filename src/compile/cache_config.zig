@@ -584,7 +584,9 @@ pub const CacheConfig = struct {
 /// Statistics tracking for cache operations.
 ///
 /// This struct tracks cache performance metrics that can be
-/// displayed with the --verbose flag.
+/// displayed with the --verbose flag. A `CacheManager`'s stats are shared
+/// between the coordinator and worker threads, so they are only ever recorded
+/// through the manager's `record*For` methods, which hold its stats mutex.
 pub const CacheStats = struct {
     /// Checked-module cache counters. These keep their original meaning: they
     /// count only checked-artifact entries.
@@ -610,21 +612,6 @@ pub const CacheStats = struct {
     /// Which cache an operation belongs to. Every recording call names one, so
     /// no counter is shared between caches.
     pub const Kind = enum { checked, canonicalized };
-
-    /// Record a cache miss.
-    pub fn recordMiss(self: *Self) void {
-        self.recordMissFor(.checked);
-    }
-
-    /// Record a cache invalidation.
-    pub fn recordInvalidation(self: *Self) void {
-        self.recordInvalidationFor(.checked);
-    }
-
-    /// Record a failed cache store.
-    pub fn recordStoreFailure(self: *Self) void {
-        self.recordStoreFailureFor(.checked);
-    }
 
     /// Record a cache hit for one cache.
     pub fn recordHitFor(self: *Self, kind: Kind, bytes_read: u64) void {

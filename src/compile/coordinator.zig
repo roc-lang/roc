@@ -5710,7 +5710,7 @@ pub const Coordinator = struct {
         std.debug.assert(current_env.fileDependenciesSettled());
         if (!resolvedDirectImportsHaveCheckedOutput(current_env, imported_artifacts)) return false;
         const cache_key = self.checkedModuleCacheKey(current_env, imported_artifacts, platform_requirement_context, explicit_roots, mod.validation) catch {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5738,7 +5738,7 @@ pub const Coordinator = struct {
         if (!manager.config.enabled) return false;
 
         const entries_dir = self.cache_entry_dirs.checked orelse {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         };
 
@@ -5764,7 +5764,7 @@ pub const Coordinator = struct {
         };
         const expected_pin_validation = canonicalized_cache_entry.pinValidationHash(mod.has_source_version_pin, self.source_pin_version);
         if (!std.mem.eql(u8, &bodies.pin_validation_hash, &expected_pin_validation)) {
-            manager.stats.recordMiss();
+            manager.recordMissFor(.checked);
             return false;
         }
         if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) {
@@ -5784,7 +5784,7 @@ pub const Coordinator = struct {
         const old_had_artifact = mod.checkedArtifact() != null;
         const source = if (old_had_artifact)
             module_alloc.dupe(u8, current_env.common.source) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             }
         else
@@ -5798,7 +5798,7 @@ pub const Coordinator = struct {
             return false;
         };
         const cached_env = module_alloc.create(ModuleEnv) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         cached_env.* = serialized_ptr.deserializeInPlace(
@@ -5809,7 +5809,7 @@ pub const Coordinator = struct {
             .sealed,
         ) catch {
             module_alloc.destroy(cached_env);
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var cached_env_owned = true;
@@ -5820,14 +5820,14 @@ pub const Coordinator = struct {
         // The cached env is installed over `source`, whose digest the entry's
         // key hashed. An entry that records another digest is corrupt.
         if (!cached_env.source_digest.eql(current_env.source_digest)) {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         }
 
         // Restore the environment's runtime interner and method tables for
         // import checking and diagnostics. The checked columns remain frozen.
         check.TypedCIR.prepareRuntimeEnv(module_alloc, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         // Identical modules in different packages share this entry, so the
@@ -5850,7 +5850,7 @@ pub const Coordinator = struct {
         };
         const cached_reports = loadCachedReports(null, bodies.reports_body) catch |err| switch (err) {
             error.OutOfMemory => {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             },
             error.CorruptArtifact => {
@@ -5862,31 +5862,31 @@ pub const Coordinator = struct {
         // Reserve everything publication needs, so nothing after the artifact
         // takes ownership of the entry and source can fail.
         const artifact_ptr = module_alloc.create(CheckedModuleArtifact) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var artifact_ptr_owned = true;
         defer if (artifact_ptr_owned) module_alloc.destroy(artifact_ptr);
         if (old_had_artifact) {
             self.retired_checked_artifacts.ensureUnusedCapacity(self.gpa, 1) catch {
-                manager.stats.recordInvalidation();
+                manager.recordInvalidationFor(.checked);
                 return false;
             };
         }
         self.checked_artifact_index.ensureUnusedCapacity(1) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         const semantic = &(mod.semantic orelse
             coordinatorInvariant("checked cache install for module '{s}' without semantic state", .{mod.name}));
         const sealed_keys = check.CheckedArtifact.SealedTypeKeys.create(module_alloc, self.roc_ctx.std_io, cached_env) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var sealed_keys_owned = true;
         defer if (sealed_keys_owned) sealed_keys.destroy();
         const synthesized_keys = check.CheckedArtifact.SynthesizedTypeKeys.create(module_alloc, self.roc_ctx.std_io, @intCast(artifact_serialized.checked_types.roots.len)) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var synthesized_keys_owned = true;
@@ -5897,7 +5897,7 @@ pub const Coordinator = struct {
             cached_env,
             artifact_serialized.checked_procedure_templates.promoted.deserialize(@intFromPtr(artifact_buffer.ptr)),
         ) catch {
-            manager.stats.recordInvalidation();
+            manager.recordInvalidationFor(.checked);
             return false;
         };
         var body_analyses_owned = true;
