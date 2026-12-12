@@ -65,9 +65,9 @@ UNDECLARED TYPE - type_app_complex_nested.md:18:51:18:56
 			(annotated symbol-unqualified "maybeList")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_maybeList")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_app_complex_nested.md") (start 7 12) (end 7 21) (annotation error) (line-text "        Ok(maybeList) => []"))))
 	(report

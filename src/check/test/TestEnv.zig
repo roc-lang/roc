@@ -277,7 +277,13 @@ pub fn initWithExecutableRootNames(module_name: []const u8, source: []const u8, 
 /// `deepest_rank`, so a test reaches the nesting limit (`Rank.deepest` in
 /// every compiler build) with a few nested definitions.
 pub fn initWithDeepestRank(module_name: []const u8, source: []const u8, deepest_rank: types.Rank) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(module_name, source, &.{}, false, .sealed, deepest_rank);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, &.{}, false, .sealed, deepest_rank);
+}
+
+/// `init` with every compilation allocation made through `gpa`, so a test
+/// can count the allocations checking a file performs.
+pub fn initWithAllocator(gpa: std.mem.Allocator, module_name: []const u8, source: []const u8) TestEnvError!TestEnv {
+    return initConfiguredWithDeepestRank(gpa, module_name, source, &.{}, false, .sealed, .deepest);
 }
 
 fn initConfigured(
@@ -287,10 +293,11 @@ fn initConfigured(
     hosted: bool,
     comptime store_after_check: StoreAfterCheck,
 ) TestEnvError!TestEnv {
-    return initConfiguredWithDeepestRank(module_name, source, explicit_root_names, hosted, store_after_check, .deepest);
+    return initConfiguredWithDeepestRank(std.testing.allocator, module_name, source, explicit_root_names, hosted, store_after_check, .deepest);
 }
 
 fn initConfiguredWithDeepestRank(
+    gpa: std.mem.Allocator,
     module_name: []const u8,
     source: []const u8,
     explicit_root_names: []const []const u8,
@@ -298,8 +305,6 @@ fn initConfiguredWithDeepestRank(
     comptime store_after_check: StoreAfterCheck,
     deepest_rank: types.Rank,
 ) TestEnvError!TestEnv {
-    const gpa = std.testing.allocator;
-
     const roc_ctx = CoreCtx.testing(gpa, gpa);
 
     // Allocate our ModuleEnv and Can on the heap
