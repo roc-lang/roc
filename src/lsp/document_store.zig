@@ -1,8 +1,17 @@
 //! Document storage for tracking open text documents in the LSP server.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const position = @import("position.zig");
 const Allocator = std.mem.Allocator;
+
+/// Bytes of document text that edits have scanned or moved, counted in Debug
+/// builds so tests can check how the cost of a batch of changes grows.
+pub var text_bytes_touched: usize = 0;
+
+fn countTextBytesTouched(count: usize) void {
+    if (builtin.mode == .debug) _ = @atomicRmw(usize, &text_bytes_touched, .Add, count, .monotonic);
+}
 
 /// Stores the latest contents of each open text document.
 pub const DocumentStore = struct {
@@ -127,6 +136,7 @@ pub const DocumentStore = struct {
         const end_offset = try positionToOffset(text.items, range.end_line, range.end_character);
         if (start_offset > end_offset or end_offset > text.items.len) return error.InvalidRange;
 
+        countTextBytesTouched(text.items.len - end_offset + change.text.len);
         try text.replaceRange(self.allocator, start_offset, end_offset - start_offset, change.text);
     }
 
@@ -146,6 +156,7 @@ pub const DocumentStore = struct {
             newline_index + 1
         else
             text.len;
+        countTextBytesTouched(line_end);
         const line_text = position.trimEol(text[index..line_end]);
 
         // The same conversion the query path uses, in its strict mode: an edit
