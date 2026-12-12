@@ -11,7 +11,11 @@ const RocTarget = roc_target.RocTarget;
 /// instruction-set choice in the shared driver (`LirCodeGen`, `FrameBuilder`,
 /// `CallingConvention`) is an exhaustive `switch` on this, never `isa == .x`:
 /// adding an instruction set then makes each choice a compile error until it
-/// has an answer for the new one.
+/// has an answer for the new one. The one exception is a function that
+/// returns early with one instruction set's own lowering of the whole
+/// operation, under `if (comptime isa == .x)`, either as one `return` or as a
+/// block that ends in one. The function's switches then give `.x` an
+/// `unreachable` arm (design.md "Dev Backend Instruction Sets").
 pub const Isa = enum {
     x86_64,
     aarch64,

@@ -13172,7 +13172,7 @@ fn rocBuildNative(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResu
 /// What the CLI says for `error.CodeTooLarge`, formatted with
 /// `backend.dev.arm32_code_limit`. Only arm32 reports the error (design.md
 /// "arm32 Limits").
-const code_too_large_format = "This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes.";
+const code_too_large_format = "This program, or one module of it, has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.";
 
 /// Log why the dev backend could not build a program's object or its root
 /// module's pieces: `step` failed, or the program is one arm32 refuses

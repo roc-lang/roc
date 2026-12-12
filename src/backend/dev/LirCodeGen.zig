@@ -5224,12 +5224,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         fn generateSimdSplat(self: *Self, ll: anytype, args: anytype) Allocator.Error!ValueLocation {
             const kind = self.requireSimdKind(ll.ret_layout);
             const scalar_loc = try self.emitValueLocal(GuardedList.at(args, 0));
-            if (comptime isa == .arm32) {
-                if (kind.laneBits() == 64) {
+            switch (isa) {
+                .arm32 => if (kind.laneBits() == 64) {
                     const splat = try self.allocTempVector(0);
                     try self.emitSimdSplatWide64(splat, try self.wide64IntOnStack(scalar_loc, if (kind.isSigned()) .i64 else .u64));
                     return .{ .vector_reg = .{ .reg = splat, .kind = kind } };
-                }
+                },
+                .aarch64, .x86_64 => {},
             }
             const scalar = try self.ensureInGeneralReg(scalar_loc);
             defer self.codegen.freeGeneral(scalar);
@@ -5653,7 +5654,6 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         if (high) neonHigh(src) else src,
                         0,
                     );
-                    return;
                 },
                 .aarch64 => {
                     const size_opcode: u32 = switch (source_kind.laneBits()) {

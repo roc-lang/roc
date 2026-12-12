@@ -553,7 +553,7 @@ fn isIsaSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
 
 /// A `switch (isa)` statement after which only one instruction set runs on:
 /// one arm for a single instruction set is an empty block, and every other
-/// arm ends in `return`.
+/// arm ends in `return` or is an arm no build reaches (`isUnreachedArm`).
 fn isTailSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     var empty_arms: usize = 0;
     for ((tree.fullSwitch(node) orelse unreachable).ast.cases) |case_node| {
@@ -574,8 +574,9 @@ fn isTailSwitch(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     return empty_arms == 1;
 }
 
-/// `comptime switch (isa) { ... }` whose arms are all `false` but one, as
-/// an `if` condition: its body runs for that one instruction set.
+/// `comptime switch (isa) { ... }` whose arms are all `false` or unreached
+/// (`isUnreachedArm`) but one, as an `if` condition: its body runs for that
+/// one instruction set.
 fn comptimeIsaCondition(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     if (tree.nodeTag(node) != .@"comptime") return false;
     const switch_node = tree.nodeData(node).node;

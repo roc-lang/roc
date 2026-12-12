@@ -1062,7 +1062,7 @@ pub const ElfWriter = struct {
                     .kind = switch (self.arch) {
                         .x86_64 => try UnitImage.classifyX86_64Reloc(rel.reloc_type),
                         .aarch64 => try UnitImage.classifyAarch64Reloc(rel.reloc_type),
-                        .arm32 => unreachable, // returned above
+                        .arm32 => unreachable, // the invariant at the top stops arm32 writers
                     },
                     .symbol = rel.symbol_idx + writer_symbol_offset,
                     .addend = rel.addend,

@@ -150,7 +150,7 @@ pub fn rocGlue(gpa: Allocator, stderr: *std.Io.Writer, stdout: *std.Io.Writer, a
             error.TempDirCreation => stderr.print("Error: Could not create temp directory\n", .{}),
             error.BuildEnvInit => stderr.print("Error: Failed to initialize build environment\n", .{}),
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
-            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}),
+            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
             error.DevBackendUnavailable => stderr.print("Error: The dev backend is not available for this host.\n", .{}),
             error.LlvmBackendUnavailable => stderr.print(
                 "Error: roc glue --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
@@ -647,7 +647,7 @@ pub fn buildGlueSpecPluginFile(
             error.GlueSpecNotFound => printPath(gpa, stderr, "Error: Glue spec file not found: '{s}'\n", glue_spec, report_config),
             error.BuildEnvInit => stderr.print("Error: Failed to initialize build environment\n", .{}),
             error.CompilationFailed => stderr.print("Error: Compilation failed\n", .{}),
-            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes.\n", .{backend.dev.arm32_code_limit}),
+            error.CodeTooLarge => stderr.print("Error: The glue program has more code than arm32's branches reach: at most {d} bytes, or less when the compiler runs the code itself.\n", .{backend.dev.arm32_code_limit}),
             error.LlvmBackendUnavailable => stderr.print(
                 "Error: Building a glue plugin with --opt={s} requires a 64-bit host, but this {s} host has {d}-bit pointers.\n",
                 .{ @tagName(opt), @tagName(host_arch), host_ptr_bit_width },

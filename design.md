@@ -34889,11 +34889,18 @@ The dev backend's shared driver (`LirCodeGen`, `FrameBuilder`,
 `switch (isa)` that names each instruction set's answer. The driver never
 compares `isa` with `==` or `!=` and never gives a `switch (isa)` an `else`
 prong: adding an instruction set must make every choice a compile error until
-it has an answer for the new one. A `bool` may hold an instruction-set choice
-only when an exhaustive `switch (isa)` computes it, as `use_swar` does; a
-`bool` set from `isa == .x86_64` would silently answer for the new instruction
-set. Code that builds a backend for a specific target asks `isaOfOrNull`, so
-the list of instruction sets lives only in `isa.zig`. Code that runs generated
+it has an answer for the new one. One comparison is allowed: a function may
+return early with one instruction set's own lowering of the whole operation,
+as in `if (comptime isa == .arm32) return self.generateSimdMultiplyNeon(...);`.
+The code after it serves the other instruction sets, every choice it makes is
+still an exhaustive `switch (isa)`, and that function's switches give the
+instruction set that returned an `unreachable` arm whose reason is the early
+return. A new instruction set still meets every one of those switches. A
+`bool` may hold an instruction-set choice only when an exhaustive
+`switch (isa)` computes it, as `use_swar` does; a `bool` set from
+`isa == .x86_64` would silently answer for the new instruction set. Code that
+builds a backend for a specific target asks `isaOfOrNull`, so the list of
+instruction sets lives only in `isa.zig`. Code that runs generated
 code in-process asks `isa.host`, never `RocTarget.detectNative`, which maps an
 architecture without a code generator to one that has one.
 
@@ -35124,7 +35131,8 @@ included, is more than the limit. In a linked program, calls to the host
 and to linked builtins go through the linker, which can add range thunks,
 so they set no limit.
 
-On an arm32 compiler the same limit applies to the code it runs itself:
+On an arm32 compiler the same limit applies to the code it runs itself,
+and the stubs that code calls the compiler through can lower it (below):
 compile-time evaluation composes each cached module's pieces, and the
 REPL, `roc test`, glue and dev runs compile programs. Too much code is a
 property of the user's program, not a compiler bug, so each of them
@@ -35132,12 +35140,13 @@ carries `error.CodeTooLarge` to the user as a report
 (`CompileTimeFinalizer.Error`, the inspected evaluator's errors, glue's
 errors and the CLI's process errors), never as an invariant.
 
-Code spliced into the compiler's own process (`HostSplice.link`) has no
-linker and no range thunks: its calls to the compiler's functions go
-through jump stubs placed right after the code. Any `bl` in the code may
-call any stub, so before patching any call `link` checks that a `bl` at
-the first code byte reaches the farthest stub, and returns
-`error.CodeTooLarge` when it does not.
+Code spliced into the compiler's own process is linked by
+`HostSplice.link`, which adds no range thunks: its calls to the compiler's
+functions go through jump stubs placed right after the code. Any `bl` in
+the code may call any stub, so before patching any call `link` checks that
+a `bl` at the first code byte reaches the farthest stub, and returns
+`error.CodeTooLarge` when it does not, which can happen to code a little
+under `arm32.code_limit`.
 
 A unit's own compile patches calls too, before any program keeps it: its
 procedures are placed in one buffer, then the calls between them are
