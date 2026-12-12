@@ -28356,6 +28356,18 @@ rules, when:
   bindings (a consumed value read out of the aggregate's payload, say);
 - a procedure whose return is owned returns it, or a borrowed binding that
   borrows through it;
+- a procedure returns it, or a borrowed binding that borrows through it,
+  and some caller consumes the borrowed result of a call to that procedure
+  (the result, or a borrowed binding that borrows through it, meets one of
+  these consumptions): that caller would retain the result and release the
+  argument it lent, where an owned return takes the argument's unit through
+  the merged borrow, as before these rules;
+- it, or a borrowed binding that borrows through it, is an argument at a
+  borrowed position of a procedure in the caller's emission unit whose
+  parameter a demanded binding reads through (the procedure retains a
+  field or payload it reads out of the parameter): dismantle analysis may
+  give that call an owned variant that takes the read instead (see "Mode
+  Specialization"), and that variant takes the unit its argument holds;
 - it, or a borrowed binding that borrows through it, is an argument at a
   borrowed position of a worker another module may call, other than a
   borrowed return's lender or a demand hole: dismantle analysis selects that

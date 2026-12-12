@@ -9210,6 +9210,93 @@ test "RC join param passed to a cross-unit field-take convention owns the unit i
     }
 }
 
+test "RC wrapper returned to a caller that consumes it owns its operand's unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // wrap(items): count = 0; wrapped = { items, count }; ret wrapped
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const wrap = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, try f.ret(wrapped))), wrapped_layout);
+
+    // item = 7; fresh = [item]; result = wrap(fresh); ret result
+    const item = try f.local(.i64);
+    const fresh = try f.local(f.list_i64);
+    const result = try f.local(wrapped_layout);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = wrap,
+        .target = result,
+        .args = try f.span(&.{fresh}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(item, 7, try f.assignList(fresh, &.{item}, call)), wrapped_layout);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // The caller returns the wrapper, so a borrowed return would make it
+    // retain the result and release its fresh list. The wrapper owns the
+    // list's unit instead, and the caller moves the list into the call.
+    const emitted = f.store.getProcSpecImmediate(wrap);
+    try testing.expectEqual(@as(u64, 0), emitted.rc_borrowed_params);
+    try testing.expect(!emitted.rc_ret_borrowed);
+    try testing.expectEqual(@as(usize, 0), f.countRc(result, .incref) + f.countRc(fresh, .incref) + f.countRc(fresh, .decref));
+}
+
+test "RC wrapper passed to a field-taking position owns its operand's unit" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const wrapped_layout = try f.layouts.putStructFields(&.{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    // take(wrapped): field = wrapped.0; changed = mutate(field); ret changed
+    const taken = try f.local(wrapped_layout);
+    const field = try f.local(f.list_i64);
+    const changed = try f.local(f.list_i64);
+    const take = try f.addProc(&.{taken}, try f.assignRefField(field, taken, 0, try f.assignLowLevel(
+        changed,
+        &.{field},
+        LIR.LowLevel.RcEffect.runtimeUniqueness(1),
+        try f.ret(changed),
+    )), f.list_i64);
+
+    // wrap_and_take(items): count = 0; wrapped = { items, count }; result = take(wrapped); ret result
+    const items = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const wrapped = try f.local(wrapped_layout);
+    const result = try f.local(f.list_i64);
+    const take_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = take,
+        .target = result,
+        .args = try f.span(&.{wrapped}),
+        .next = try f.ret(result),
+    } }, .test_fixture);
+    const wrap_and_take = try f.addProc(&.{items}, try f.assignI64(count, 0, try f.assignStruct(wrapped, &.{ items, count }, take_call)), f.list_i64);
+
+    // item = 7; fresh = [item]; out = wrap_and_take(fresh); ret out
+    const item = try f.local(.i64);
+    const fresh = try f.local(f.list_i64);
+    const out = try f.local(f.list_i64);
+    const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .proc = wrap_and_take,
+        .target = out,
+        .args = try f.span(&.{fresh}),
+        .next = try f.ret(out),
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignI64(item, 7, try f.assignList(fresh, &.{item}, outer_call)), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = false });
+
+    // `take` retains the field it consumes, so the call selects its owned
+    // variant, which takes the field instead. The wrapper therefore owns the
+    // list's unit and hands it over, and `wrap_and_take` owns its parameter
+    // rather than retaining the borrowed wrapper at the call.
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(wrap_and_take).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 0), f.countRc(wrapped, .incref) + f.countRc(items, .incref) + f.countRc(fresh, .incref));
+}
+
 test "RC exported field-take convention preserves a borrowed result lender" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

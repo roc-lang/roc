@@ -1405,9 +1405,11 @@ pub fn solveWithOptions(
     {
         var merged_borrows = try mergedBorrowTargets(&solver);
         defer merged_borrows.deinit(allocator);
+        const call_of_target = try callOfTarget(&solver);
+        defer allocator.free(call_of_target);
         while (true) {
             changed.clearRetainingCapacity();
-            try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, &changed);
+            try demandConsumedMergedBorrows(&solver, &binding, &merged_borrows, call_of_target, &changed);
             if (changed.items.len == 0) break;
             try propagateDemands(&solver, &param_graph, &changed);
             try updateBindings(&solver, &borrow_dependents, &binding, changed.items);
@@ -3743,12 +3745,19 @@ fn appendDefSources(solver: *const Solver, index: u32, sources: *std.ArrayList(u
 /// payload) can take that unit, which never costs more. A merged borrow the
 /// solve leaves owned (no lender qualifies) is demanded too, so its sources
 /// move their units into it as an owned aggregate or join parameter always
-/// does. Two consumptions demand a borrowed merged borrow:
+/// does. These consumptions demand a borrowed merged borrow:
 ///
 /// - a demanded binding that borrows through it, directly or through other
 ///   borrowed bindings;
 /// - a return of it, or of a borrowed binding that borrows through it, by a
 ///   proc whose return is owned;
+/// - a return of it, or of a borrowed binding that borrows through it, by a
+///   proc whose borrowed result a caller consumes (`appendLentReturns`);
+/// - an argument of it, or of a borrowed binding that borrows through it, at
+///   a borrowed position of a proc in the caller's emission unit whose
+///   parameter a demanded binding reads through (`retainedReadParams`):
+///   dismantle analysis may give that call an owned variant that takes the
+///   read, and that variant takes the unit the merged borrow can hold;
 /// - an argument of it, or of a borrowed binding that borrows through it, at
 ///   a borrowed position of a worker another module may call that dismantle
 ///   analysis may still commit owned (`openWorkerParams`): that convention is
@@ -3762,6 +3771,7 @@ fn demandConsumedMergedBorrows(
     solver: *Solver,
     binding: *const BindingResult,
     merged_borrows: *const std.bit_set.DynamicBitSetUnmanaged,
+    call_of_target: []const OptionalU32,
     demanded: *std.ArrayList(u32),
 ) SolveError!void {
     const allocator = solver.allocator;
@@ -3790,6 +3800,19 @@ fn demandConsumedMergedBorrows(
             try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
         }
     }
+    var retained_reads = try retainedReadParams(solver, binding);
+    defer retained_reads.deinit(allocator);
+    for (solver.direct_calls.items) |call| {
+        if (solver.pinned.isSet(@backingInt(call.callee))) continue;
+        if (!sharesEmissionUnit(solver.store, @fromBackingInt(call.caller), call.callee)) continue;
+        const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(call.callee).args);
+        const args = solver.store.getLocalSpan(call.args);
+        for (0..@min(GuardedList.borrowLen(args), GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
+            const param = solver.domain.indexOf(GuardedList.at(params, position)) orelse continue;
+            if (!retained_reads.isSet(param)) continue;
+            try work.append(allocator, solver.domain.indexOf(GuardedList.at(args, position)) orelse continue);
+        }
+    }
     for (0..solver.demand.len) |index| {
         if (!solver.demand[index]) continue;
         try appendDefSources(solver, @intCast(index), &work);
@@ -3804,6 +3827,76 @@ fn demandConsumedMergedBorrows(
             continue;
         }
         try appendDefSources(solver, source, &work);
+        try appendLentReturns(solver, call_of_target, source, &work);
+    }
+}
+
+/// The borrowed parameters, by dense index, that a demanded binding reads
+/// through: a field or payload read of the parameter, or a borrow of such a
+/// read, that the procedure consumes. The base procedure retains that read;
+/// dismantle analysis, after this solve, may give a caller in the same
+/// emission unit an owned variant that takes it instead (design.md "Mode
+/// Specialization"), and that variant takes the unit its argument holds.
+fn retainedReadParams(solver: *const Solver, binding: *const BindingResult) Allocator.Error!std.bit_set.DynamicBitSetUnmanaged {
+    var result = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, solver.demand.len);
+    for (0..solver.demand.len) |index| {
+        if (!solver.demand[index]) continue;
+        var cursor: u32 = switch (solver.defs[index]) {
+            .borrow_capable => |source| source,
+            .none, .multi, .fresh, .immortal, .borrow_many => continue,
+        };
+        var steps: usize = 0;
+        while (true) : (steps += 1) {
+            if (steps > solver.demand.len) solveInvariant("ARC borrow-source chain contained a cycle");
+            if (paramIsBorrowed(solver, cursor)) {
+                result.set(cursor);
+                break;
+            }
+            if (!binding.borrowed.isSet(cursor)) break;
+            cursor = switch (solver.defs[cursor]) {
+                .borrow_capable => |source| source,
+                .none, .multi, .fresh, .immortal, .borrow_many => break,
+            };
+        }
+    }
+    return result;
+}
+
+/// The direct call that defines each ARC local, by dense index: the call a
+/// once-bound result names, absent for every other local. A join parameter's
+/// call definitions are its `JoinDef.call`s.
+fn callOfTarget(solver: *const Solver) Allocator.Error![]OptionalU32 {
+    const result = try solver.allocator.alloc(OptionalU32, solver.demand.len);
+    @memset(result, .none);
+    for (solver.unique_calls.items, 0..) |call, call_index| {
+        const target = solver.domain.indexOf(call.target) orelse continue;
+        if (solver.defs[target] == .multi) continue;
+        result[target] = .some(@intCast(call_index));
+    }
+    return result;
+}
+
+/// Appends the values the callee of each call defining `index` returns, when
+/// that callee returns a borrow: a consumed result consumes what the callee
+/// hands back through it, so a merged borrow the callee returns would be
+/// retained by this caller rather than owning the unit its sources could
+/// move into it.
+fn appendLentReturns(solver: *const Solver, call_of_target: []const OptionalU32, index: u32, sources: *std.ArrayList(u32)) Allocator.Error!void {
+    if (solver.join_param.isSet(index)) {
+        for (solver.join_defs.items[solver.join_def_offsets[index]..solver.join_def_offsets[index + 1]]) |def| {
+            try appendCalleeReturns(solver, def.call, sources);
+        }
+        return;
+    }
+    try appendCalleeReturns(solver, call_of_target[index], sources);
+}
+
+fn appendCalleeReturns(solver: *const Solver, call: OptionalU32, sources: *std.ArrayList(u32)) Allocator.Error!void {
+    const call_index = call.get() orelse return;
+    const callee: usize = @backingInt(solver.unique_calls.items[call_index].callee);
+    if (solver.sigs[callee].ret_mode != .borrowed) return;
+    for (solver.proc_returns.of(callee)) |value_local| {
+        try sources.append(solver.allocator, solver.domain.indexOfRaw(value_local) orelse continue);
     }
 }
 
