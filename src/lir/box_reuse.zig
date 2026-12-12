@@ -1171,6 +1171,70 @@ test "box reuse rejects a platform-style join remainder whose call also reads th
     try std.testing.expectEqual(@as(usize, 1), store.getLocalSpan(store.getCFStmtImmediate(join).join.params).len);
 }
 
+// The result box is already read before the region (LIR locals may be
+// reassigned), so hoisting its definition to the unbox would clobber the value
+// the call reads. The rewrite must decline.
+test "box reuse rejects a join remainder whose call reads the result box" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+
+    const box_u64 = try layouts.insertBox(.u64);
+
+    const callee_old = try testLocal(&store, .u64);
+    const callee_box = try testLocal(&store, box_u64);
+    const callee = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(34),
+        .args = try store.addLocalSpan(&.{ callee_old, callee_box }),
+        .frame_locals = try store.addLocalSpan(&.{ callee_old, callee_box }),
+        .ret_layout = .u64,
+    }, .none);
+
+    const boxed_arg = try testLocal(&store, box_u64);
+    const old_payload = try testLocal(&store, .u64);
+    const join_payload = try testLocal(&store, .u64);
+    const result_box = try testLocal(&store, box_u64);
+
+    var next_join_point: u32 = 0;
+    const join_id = testFreshJoinPointId(&next_join_point);
+
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result_box } }, .test_fixture);
+    const rebox = try testLowLevel(&store, result_box, .box_box, &.{join_payload}, ret);
+
+    const jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = join_payload,
+        .proc = callee,
+        .args = try store.addLocalSpan(&.{ old_payload, result_box }),
+        .next = jump,
+    } }, .test_fixture);
+    const unbox = try testLowLevel(&store, old_payload, .box_unbox, &.{boxed_arg}, call);
+
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{join_payload}),
+        .body = rebox,
+        .remainder = unbox,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(35),
+        .args = try store.addLocalSpan(&.{ boxed_arg, result_box }),
+        .frame_locals = try store.addLocalSpan(&.{ boxed_arg, old_payload, join_payload, result_box }),
+        .body = .some(join),
+        .ret_layout = box_u64,
+    }, .none);
+
+    try run(&store, &layouts);
+
+    try std.testing.expectEqual(LowLevelOp.box_unbox, store.getCFStmtImmediate(unbox).assign_low_level.op);
+    try std.testing.expectEqual(LowLevelOp.box_box, store.getCFStmtImmediate(rebox).assign_low_level.op);
+    try std.testing.expectEqual(@as(usize, 1), store.getLocalSpan(store.getCFStmtImmediate(join).join.params).len);
+}
+
 test "erased callable reuse rewrites adjacent same-shape repack" {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
