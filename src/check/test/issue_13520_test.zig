@@ -70,7 +70,7 @@ fn countForeignQuery(context: *const anyopaque, _: DependencyGraph.ForeignCallee
 
 /// Check `source`, then run the checked strict-demand analysis over it again
 /// with counting inputs.
-fn measure(source: []const u8) !Measurement {
+fn measure(source: []const u8) TestEnv.TestEnvError!Measurement {
     var env = try TestEnv.init("Test", source);
     defer env.deinit();
     try env.assertNoErrors();
@@ -90,7 +90,7 @@ fn measure(source: []const u8) !Measurement {
 
 /// `x = apply(apply(...(leaf)...))`, `depth` calls deep, where `apply` calls
 /// its argument and returns it, and the leaf makes one imported call.
-fn nestedApplySource(gpa: std.mem.Allocator, depth: usize) ![]u8 {
+fn nestedApplySource(gpa: std.mem.Allocator, depth: usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
@@ -110,7 +110,7 @@ fn nestedApplySource(gpa: std.mem.Allocator, depth: usize) ![]u8 {
 
 /// `v0 = if pred(0) v1 else [f0]`, ..., `v{n-1} = [f{n-1}]`: each value
 /// reads the next one in source order and holds the function values it does.
-fn valueChainSource(gpa: std.mem.Allocator, n: usize) ![]u8 {
+fn valueChainSource(gpa: std.mem.Allocator, n: usize) (std.Io.Writer.Error || std.mem.Allocator.Error)![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
