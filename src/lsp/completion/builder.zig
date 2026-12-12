@@ -100,14 +100,16 @@ pub const CompletionBuilder = struct {
     /// Allocates the accepted items and every string they hold. Owned by the
     /// request, which frees them together once the response is sent.
     strings: Allocator,
-    std_io: std.Io,
+    std_io: ?std.Io = null,
     items: *std.ArrayList(CompletionItem),
     /// Accepted labels, borrowing the copies in `strings`.
     seen_labels: std.StringHashMapUnmanaged(void) = .empty,
     builtin_module_env: ?*ModuleEnv,
-    /// The handle owning the document module the completions are built for,
-    /// which holds that module's scope map.
-    module_handle: *BuildEnvHandle,
+    /// Scope bindings owned by the native document build or a single-module embedder.
+    scopes: union(enum) {
+        document: *BuildEnvHandle,
+        module: struct { env: *ModuleEnv, bindings: []const scope_map.Binding },
+    },
     debug: DebugFlags = .{},
     log_file: ?std.Io.File = null,
 
@@ -129,7 +131,7 @@ pub const CompletionBuilder = struct {
             .std_io = std_io,
             .items = items,
             .builtin_module_env = builtin_module_env,
-            .module_handle = module_handle,
+            .scopes = .{ .document = module_handle },
             .debug = debug,
             .log_file = log_file,
         };
@@ -142,17 +144,24 @@ pub const CompletionBuilder = struct {
 
     /// The scope bindings of the document module `module_env`.
     pub fn scopeBindings(self: *CompletionBuilder, module_env: *ModuleEnv) Allocator.Error![]const scope_map.Binding {
-        return self.module_handle.scopeBindings(module_env);
+        return switch (self.scopes) {
+            .document => |handle| handle.scopeBindings(module_env),
+            .module => |module| blk: {
+                std.debug.assert(module.env == module_env);
+                break :blk module.bindings;
+            },
+        };
     }
 
     fn logDebug(self: *CompletionBuilder, comptime fmt: []const u8, args: anytype) void {
         if (!self.debug.completion) return;
+        const std_io = self.std_io orelse return;
         var log_file = self.log_file orelse return;
         var buffer: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(&buffer, fmt, args) catch return;
-        log_file.writeStreamingAll(self.std_io, msg) catch return;
-        log_file.writeStreamingAll(self.std_io, "\n") catch {};
-        log_file.sync(self.std_io) catch {};
+        log_file.writeStreamingAll(std_io, msg) catch return;
+        log_file.writeStreamingAll(std_io, "\n") catch {};
+        log_file.sync(std_io) catch {};
     }
 
     /// Add a completion item, returning true if it was added (not a duplicate).

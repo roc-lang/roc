@@ -48,6 +48,8 @@ const WasmMessage = struct {
     line: ?u32 = null,
     /// The column number (1-based), used by "GET_HOVER_INFO".
     ch: ?u32 = null,
+    /// UTF-8 byte offset into the loaded source for "GET_COMPLETIONS".
+    offset: ?i64 = null,
 };
 
 /// Represents a response received from the WASM playground module.
@@ -62,6 +64,17 @@ const WasmResponse = struct {
     diagnostics: ?Diagnostics = null,
     /// Present after "GET_HOVER_INFO" with hover details for an identifier.
     hover_info: ?HoverInfo = null,
+    completions: ?struct {
+        isIncomplete: bool,
+        items: []const struct {
+            label: []const u8,
+            kind: ?u32 = null,
+            detail: ?[]const u8 = null,
+            documentation: ?[]const u8 = null,
+            sortText: ?[]const u8 = null,
+            insertText: ?[]const u8 = null,
+        },
+    } = null,
     /// Present after "INIT_REPL" with REPL initialization details.
     repl_info: ?ReplInfo = null,
     /// Present after "REPL_STEP" with REPL evaluation details.
@@ -180,6 +193,12 @@ const MessageStep = struct {
     expected_data_contains: ?[]const u8 = null,
     /// An optional substring expected to be in the response `hover_info`.
     expected_hover_info_contains: ?[]const u8 = null,
+    expected_completions: ?struct {
+        present: []const []const u8 = &.{},
+        absent: []const []const u8 = &.{},
+        typed: ?[]const u8 = null,
+        detail: ?[]const u8 = null,
+    } = null,
     /// An optional substring expected to be in the REPL result `output`.
     expected_result_output_contains: ?[]const u8 = null,
     /// Expected REPL result type ("expression", "definition", "error").
@@ -925,6 +944,33 @@ fn runTestSteps(
             }
         }
 
+        if (step.expected_completions) |expected| {
+            const completions = response.completions orelse
+                return .{ .result = .failed, .failure_message = "Missing completion list" };
+            if (completions.isIncomplete)
+                return .{ .result = .failed, .failure_message = "Unexpectedly truncated completion list" };
+            for (expected.present) |label| {
+                var count: usize = 0;
+                for (completions.items) |item| {
+                    if (std.mem.eql(u8, item.label, label)) count += 1;
+                }
+                if (count != 1)
+                    return .{ .result = .failed, .failure_message = "Expected one completion for visible binding" };
+            }
+            for (completions.items) |item| {
+                for (expected.absent) |label| {
+                    if (std.mem.eql(u8, item.label, label))
+                        return .{ .result = .failed, .failure_message = "Completion leaked an out-of-scope binding" };
+                }
+                if (expected.typed) |label| {
+                    if (std.mem.eql(u8, item.label, label)) {
+                        if (item.kind != 6 or !std.mem.eql(u8, item.detail orelse "", expected.detail.?))
+                            return .{ .result = .failed, .failure_message = "Completion lost its variable kind or checked type" };
+                    }
+                }
+            }
+        }
+
         if (step.expected_result_output_contains) |contains| {
             if (expectResultOutputContains(response.result, contains)) |_| {} else |_| {
                 logDebug("  Step {}: Assertions failed. Printing WASM internal debug log:\n", .{i + 1});
@@ -1320,6 +1366,42 @@ pub fn main(init: std.process.Init) anyerror!void {
         .steps = happy_path_steps,
     });
 
+    const completion_source =
+        \\Solution :: [].{
+        \\    other = |hidden| hidden
+        \\    solve : List(I64) -> List(I64)
+        \\    solve = |values| {
+        \\        label = "é😀"
+        \\        nested = |inside| inside
+        \\        val
+        \\        []
+        \\    }
+        \\}
+    ;
+    const cursor = std.mem.indexOf(u8, completion_source, "        val").? + "        val".len;
+    const unicode_start = std.mem.indexOf(u8, completion_source, "é").?;
+    const completion_steps = try allocator.alloc(MessageStep, 11);
+    completion_steps[0] = .{ .message = .{ .type = "INIT" }, .expected_status = "SUCCESS" };
+    completion_steps[1] = .{ .message = .{ .type = "GET_COMPLETIONS", .offset = 0 }, .expected_status = "INVALID_STATE" };
+    completion_steps[2] = .{ .message = .{ .type = "LOAD_SOURCE", .source = completion_source }, .expected_status = "SUCCESS" };
+    completion_steps[3] = .{
+        .message = .{ .type = "GET_COMPLETIONS", .offset = @intCast(cursor) },
+        .expected_status = "SUCCESS",
+        .expected_completions = .{ .present = &.{"values"}, .absent = &.{ "hidden", "inside" }, .typed = "values", .detail = "List(I64)" },
+    };
+    completion_steps[4] = .{ .message = .{ .type = "GET_COMPLETIONS", .offset = -1 }, .expected_status = "INVALID_MESSAGE" };
+    completion_steps[5] = .{ .message = .{ .type = "GET_COMPLETIONS", .offset = completion_source.len + 1 }, .expected_status = "INVALID_MESSAGE" };
+    completion_steps[6] = .{ .message = .{ .type = "GET_COMPLETIONS", .offset = @intCast(unicode_start + 1) }, .expected_status = "INVALID_MESSAGE" };
+    completion_steps[7] = .{ .message = .{ .type = "GET_COMPLETIONS" }, .expected_status = "INVALID_MESSAGE" };
+    completion_steps[8] = .{ .message = .{ .type = "RESET" }, .expected_status = "SUCCESS" };
+    completion_steps[9] = .{ .message = .{ .type = "LOAD_SOURCE", .source = "Solution :: [].{ solve = |entries| {\n ent\n []\n} }" }, .expected_status = "SUCCESS" };
+    completion_steps[10] = .{
+        .message = .{ .type = "GET_COMPLETIONS", .offset = "Solution :: [].{ solve = |entries| {\n ent".len },
+        .expected_status = "SUCCESS",
+        .expected_completions = .{ .present = &.{"entries"}, .absent = &.{"values"} },
+    };
+    try test_cases.append(allocator, .{ .name = "Scoped completions for an incomplete module", .steps = completion_steps });
+
     // Diagnostics over the playground protocol.
     const syntax_error_code_val = try TestData.syntaxErrorRocCode(allocator);
     try test_cases.append(allocator, try createSimpleTest(allocator, "Syntax Error - Mismatched Braces", syntax_error_code_val, .{ .min_errors = 1, .error_messages = &.{"EXPECTED LIST SEPARATOR"} }, true));
@@ -1336,7 +1418,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     // rejection must stop before type checking even when the rest is valid.
     for ([_]bool{ false, true }) |rejected| {
         const source = if (rejected) "value = 42 # \u{202e}\n" else "value = 0X42\n";
-        const steps = try allocator.alloc(MessageStep, 3);
+        const steps = try allocator.alloc(MessageStep, 4);
         steps[0] = .{ .message = .{ .type = "INIT" }, .expected_status = "SUCCESS" };
         steps[1] = .{
             .message = .{ .type = "LOAD_SOURCE", .source = source },
@@ -1350,6 +1432,10 @@ pub fn main(init: std.process.Init) anyerror!void {
             .{ .message = .{ .type = "QUERY_TYPES" }, .expected_status = "ERROR", .expected_message_contains = "Type checking not completed" }
         else
             .{ .message = .{ .type = "QUERY_TYPES" }, .expected_status = "SUCCESS", .expected_data_contains = "inferred-types" };
+        steps[3] = .{
+            .message = .{ .type = "GET_COMPLETIONS", .offset = 0 },
+            .expected_status = if (rejected) "ERROR" else "SUCCESS",
+        };
         try test_cases.append(allocator, .{
             .name = if (rejected) "Tokenizer policy rejection blocks type queries" else "Tokenizer recovery preserves type queries",
             .steps = steps,
