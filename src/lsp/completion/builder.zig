@@ -228,6 +228,7 @@ pub const CompletionBuilder = struct {
     pub fn addModuleMemberCompletions(
         self: *CompletionBuilder,
         env: *BuildEnv,
+        importer_path: []const u8,
         module_name: []const u8,
         module_env_opt: ?*ModuleEnv,
     ) Allocator.Error!void {
@@ -237,11 +238,11 @@ pub const CompletionBuilder = struct {
             try self.addModuleMemberCompletionsFromModuleEnv(env.builtin_modules.builtin_module.env, module_name);
         }
 
-        // Try to find the module in imported modules.
-        if (env.findModuleByName(module_name)) |module_state| {
-            if (module_state.moduleEnv()) |imported_env| {
-                try self.addModuleMemberCompletionsFromModuleEnv(imported_env, module_name);
-            }
+        // Resolve module qualifiers through the import edge the checker selected
+        // for this document. A global module-name lookup cannot represent package
+        // qualifiers or aliases and does not identify which module this import used.
+        if (env.importedModuleEnv(importer_path, module_name)) |imported_env| {
+            try self.addModuleMemberCompletionsFromModuleEnv(imported_env, imported_env.module_name);
             return;
         }
 

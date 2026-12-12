@@ -7709,7 +7709,7 @@ fn importAliased(
         .s_import = .{
             .module_name_tok = module_name,
             .qualifier_tok = null,
-            .alias_tok = null,
+            .alias_tok = alias,
             .exposes = exposed_items_span,
         },
     };
