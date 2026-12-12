@@ -606,7 +606,7 @@ fn readLongSectionName(field: *const [8]u8) ?u64 {
     var offset: u64 = 0;
     if (field[1] == '/') {
         for (field[2..]) |digit| {
-            const value = std.mem.indexOfScalar(u8, section_name_base64, digit) orelse return null;
+            const value = std.mem.findScalar(u8, section_name_base64, digit) orelse return null;
             offset = offset * 64 + value;
         }
         return offset;
