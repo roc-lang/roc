@@ -1780,7 +1780,7 @@ test "issue 12819 cyclic alias proposals retain independent storage" {
 /// Lifetime probes `appendLifetimeBoundaries` makes for `value_count` values
 /// that are each written by the first node of a straight-line chain of
 /// `chain_len` statements and read by its last node.
-fn straightLineBoundaryProbes(chain_len: u32, value_count: u32) !u64 {
+fn straightLineBoundaryProbes(chain_len: u32, value_count: u32) (Allocator.Error || error{TestExpectedEqual})!u64 {
     var plan = init(std.testing.allocator);
     defer plan.deinit();
     for (0..chain_len + 1) |_| _ = try plan.node();
