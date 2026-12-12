@@ -791,6 +791,7 @@ const CustomCase = enum {
     bundle_file_imports,
     bundle_issue_11608_output_dir_cross_device,
     bundle_output_dir_through_symlink,
+    bundle_file_import_symlink_escape,
     install_run_roundtrip,
     install_hash_mismatch,
     url_bundle_expanded_limit,
@@ -6333,6 +6334,7 @@ const subcommand_cases = [_]CliCase{
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 12565 roots a platform at its main.roc whatever the argument order", .body = .{ .custom = .bundle_issue_12565_main_roc_root } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle issue 11608 succeeds when --output-dir is on a different filesystem", .body = .{ .custom = .bundle_issue_11608_output_dir_cross_device } },
     .{ .id = 0, .suite = .subcommands, .name = "roc bundle reports an --output-dir reached through a symlink relative to the working directory", .body = .{ .custom = .bundle_output_dir_through_symlink } },
+    .{ .id = 0, .suite = .subcommands, .name = "roc bundle refuses a file import whose symlink leaves the package", .body = .{ .custom = .bundle_file_import_symlink_escape } },
     .{ .id = 0, .suite = .subcommands, .name = "a destructure whose pattern rejects its value crashes at runtime instead of panicking the compiler", .backend = .dev, .body = .{ .command = .{ .args = &.{}, .roc_file = "test/cli/destructure_pattern_mismatch.roc", .exit = .failure, .contains = &.{ .{ .stream = .stderr, .text = "type mismatch" }, .{ .stream = .stdout, .text = "before" }, .{ .stream = .stderr, .text = "crashed" } }, .not_contains = &.{.{ .stream = .stderr, .text = "panic:" }} } } },
     .{ .id = 0, .suite = .subcommands, .name = "failed inline expect exits with code 1 and continues program (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{}, .roc_file = "test/cli/failed_inline_expect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "Hello, World!" }, .{ .stream = .stderr, .text = "expect failed" } } } } },
     .{ .id = 0, .suite = .subcommands, .name = "failed inline expect exits with code 1 and continues program (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{"--opt=interpreter"}, .roc_file = "test/cli/failed_inline_expect.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "Hello, World!" }, .{ .stream = .stderr, .text = "Expect failed" } } } } },
@@ -7654,6 +7656,7 @@ fn runCustomCase(
         .bundle_issue_12565_main_roc_root => customBundleIssue12565MainRocRoot(io, allocator, &env, &timer, timeout_ms),
         .bundle_issue_11608_output_dir_cross_device => customBundleIssue11608OutputDirCrossDevice(io, allocator, &env, &timer, timeout_ms),
         .bundle_output_dir_through_symlink => customBundleOutputDirThroughSymlink(io, allocator, &env, &timer, timeout_ms),
+        .bundle_file_import_symlink_escape => customBundleFileImportSymlinkEscape(io, allocator, &env, &timer, timeout_ms),
         .install_run_roundtrip => customInstallRunRoundtrip(io, allocator, &env, &timer, timeout_ms),
         .install_hash_mismatch => customInstallHashMismatch(io, allocator, &env, &timer, timeout_ms),
         .url_bundle_expanded_limit => customUrlBundleExpandedLimit(io, allocator, &env, &timer, timeout_ms),
@@ -19626,6 +19629,79 @@ fn customBundleIssue11608OutputDirCrossDevice(io: std.Io, allocator: Allocator, 
 /// symlink sits at a different depth from its target, so comparing a resolved
 /// working directory with an unresolved output path would climb to the wrong
 /// directory.
+// A file import is bundled from where it really lives, so a symlink inside
+// the package that leads out of it is refused like any other file outside
+// the entry point directory, while one that stays inside the package is kept.
+fn customBundleFileImportSymlinkEscape(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
+    if (builtin.os.tag == .windows) {
+        return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "symlinked bundle fixture requires POSIX symlinks" };
+    }
+    const package_dir = createWorkSubdir(io, allocator, env, "bundle-escape/pkg") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create package dir: {}", .{err});
+    _ = createWorkSubdir(io, allocator, env, "bundle-escape/pkg/data") catch |err|
+        return customInfraFailure(allocator, timer, "failed to create data dir: {}", .{err});
+    const files = [_]struct { path: []const u8, contents: []const u8 }{
+        .{ .path = "bundle-escape/outside.txt", .contents = "outside the package\n" },
+        .{ .path = "bundle-escape/pkg/data/inside.txt", .contents = "inside the package\n" },
+        .{ .path = "bundle-escape/pkg/main.roc", .contents = "package [Helper] {}\n" },
+        .{ .path = "bundle-escape/pkg/Helper.roc", .contents = "import \"linked.txt\" as linked : Str\nHelper :: [].{\n    size : {} -> U64\n    size = |_| linked.count_utf8_bytes()\n}\n" },
+    };
+    for (files) |file| {
+        const path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, file.path }) catch |err|
+            return customInfraFailure(allocator, timer, "fixture path: {}", .{err});
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file.contents }) catch |err|
+            return customInfraFailure(allocator, timer, "write fixture: {}", .{err});
+    }
+    var pkg = std.Io.Dir.openDirAbsolute(io, package_dir, .{}) catch |err|
+        return customInfraFailure(allocator, timer, "failed to open package dir: {}", .{err});
+    defer pkg.close(io);
+
+    const roc_abs = if (std.fs.path.isAbsolute(roc_binary_path))
+        roc_binary_path
+    else
+        std.fs.path.join(allocator, &.{ project_root_path, roc_binary_path }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to allocate roc path: {}", .{err});
+
+    const cases = [_]struct { target: []const u8, out: []const u8, escapes: bool }{
+        .{ .target = "data/inside.txt", .out = "bundle-escape/out-inside", .escapes = false },
+        .{ .target = "../outside.txt", .out = "bundle-escape/out-outside", .escapes = true },
+    };
+    for (cases) |case| {
+        pkg.deleteFile(io, "linked.txt") catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return customInfraFailure(allocator, timer, "failed to remove symlink: {}", .{err}),
+        };
+        pkg.symLink(io, case.target, "linked.txt", .{}) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create symlink: {}", .{err});
+        const out_dir = createWorkSubdir(io, allocator, env, case.out) catch |err|
+            return customInfraFailure(allocator, timer, "failed to create bundle output dir: {}", .{err});
+
+        const bundle_timeout = childCommandTimeoutMs(timer, timeout_ms) orelse
+            return timeoutFailure(allocator, timer, .run, "case timeout exhausted before bundling");
+        const result = runRawInEnv(io, allocator, env, &.{ roc_abs, "bundle", "--output-dir", out_dir, "main.roc" }, package_dir, null, bundle_timeout) catch |err|
+            return customInfraFailure(allocator, timer, "bundle spawn error: {}", .{err});
+
+        var out = std.Io.Dir.openDirAbsolute(io, out_dir, .{ .iterate = true }) catch |err|
+            return customInfraFailure(allocator, timer, "failed to open bundle output dir: {}", .{err});
+        defer out.close(io);
+        var it = out.iterate();
+        const wrote_archive = (it.next(io) catch |err|
+            return customInfraFailure(allocator, timer, "failed to list bundle output dir: {}", .{err})) != null;
+
+        if (case.escapes) {
+            if (exitCode(result.term) == 0 or wrote_archive) {
+                return failureFromRun(allocator, timer, result, "roc bundle packed a file import whose symlink leads outside the package");
+            }
+            if (std.mem.find(u8, result.stderr, "outside.txt") == null) {
+                return failureFromRun(allocator, timer, result, "roc bundle did not name the file outside the package");
+            }
+        } else if (exitCode(result.term) != 0 or !wrote_archive) {
+            return failureFromRun(allocator, timer, result, "roc bundle refused a file import whose symlink stays inside the package");
+        }
+    }
+    return null;
+}
+
 fn customBundleOutputDirThroughSymlink(io: std.Io, allocator: Allocator, env: *const CaseEnv, timer: *harness.Timer, timeout_ms: u64) ?TestResult {
     if (builtin.os.tag == .windows) {
         return .{ .status = .skip, .phase = .setup, .duration_ns = timer.read(), .message = "symlinked bundle fixture requires POSIX symlinks" };

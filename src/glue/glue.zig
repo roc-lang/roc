@@ -5426,6 +5426,65 @@ test "Str.from_utf8 in a dev glue plugin accepts well-formed text and rejects il
     try std.testing.expectEqualStrings(&expected, result);
 }
 
+// A `File` names a file to create in the output directory, so a name that
+// reaches outside it is refused, and no file of the result is written.
+test "glue refuses file names that leave the output directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.roc", .data =
+        \\platform "names-probe"
+        \\    requires {} { main : U64 -> U64 }
+        \\    exposes []
+        \\    packages {}
+        \\    provides { "roc_probe": probe }
+        \\    targets: {}
+        \\
+        \\probe : U64 -> U64
+        \\probe = |n| main(n)
+    });
+    const platform_path = try tmp.dir.realPathFileAlloc(io, "main.roc", gpa);
+    defer gpa.free(platform_path);
+    try tmp.dir.createDirPath(io, "out");
+    const out_dir = try tmp.dir.realPathFileAlloc(io, "out", gpa);
+    defer gpa.free(out_dir);
+
+    for ([_][]const u8{ "../escaped.txt", "sub/../../escaped.txt", "..\\\\escaped.txt" }) |name| {
+        var spec_source = std.Io.Writer.Allocating.init(gpa);
+        defer spec_source.deinit();
+        try spec_source.writer.print(
+            \\app [make_glue] {{ pf: platform glue }}
+            \\
+            \\import pf.Types
+            \\import pf.File
+            \\
+            \\make_glue : List(Types) -> Try(List(File), Str)
+            \\make_glue = |_| Ok([{{ name: "kept.txt", content: "kept" }}, {{ name: "{s}", content: "escaped" }}])
+        , .{name});
+        try tmp.dir.writeFile(io, .{ .sub_path = "Spec.roc", .data = spec_source.written() });
+        const spec_path = try tmp.dir.realPathFileAlloc(io, "Spec.roc", gpa);
+        defer gpa.free(spec_path);
+
+        var stderr = std.Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+        var stdout = std.Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        try std.testing.expectError(error.CompilationFailed, rocGlue(gpa, &stderr.writer, &stdout.writer, .{
+            .glue_spec = spec_path,
+            .output_dir = out_dir,
+            .platform_path = platform_path,
+            .report_config = reporting.ReportingConfig.initMarkdown(),
+            .opt = .dev,
+            .no_cache = true,
+        }, io));
+
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/..\\escaped.txt", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/kept.txt", .{}));
+    }
+}
+
 // Lock the schema-directed marshaller against the actual checked glue platform.
 // No Zig extern record mirror participates in this boundary.
 test "glue platform marshalling schema matches checked Roc records" {

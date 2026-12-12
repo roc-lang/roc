@@ -7542,6 +7542,16 @@ test "urlDefaultOutputBasename derives the package segment" {
     try std.testing.expect(urlDefaultOutputBasename("not a url") == null);
 }
 
+// repro for https://github.com/roc-lang/roc/issues/13453
+// The derived output basename is joined onto the current directory, so it must
+// be a single plain filename: no backslash (a path separator on Windows) and no
+// leading dot (`..`-style traversal or a hidden dotfile). Unsafe segments fall
+// back to the module name, signalled by `null`.
+test "urlDefaultOutputBasename rejects backslashes and leading dots" {
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/..\\..\\evil/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
+    try std.testing.expectEqual(@as(?[]const u8, null), urlDefaultOutputBasename("https://example.com/.bashrc/AQmoxbAY7eQfXMbi9XUxBvBGZcxZCs1tdNeFriRRkwSc.tar.zst"));
+}
+
 /// A staging directory older than this cannot belong to a live install and
 /// is safe to reclaim.
 const stale_staging_max_age_ns: i128 = std.time.ns_per_day;
