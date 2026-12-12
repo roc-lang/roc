@@ -115,8 +115,7 @@ cd "$repo_root"
 # since its capacity word keeps a bit for the seamless-slice tag. The fixture's
 # `List.repeat` length is only known at run time, so its allocation tests that
 # bound: on x64musl a sign test on the length and a cold call to the crash,
-# 110 to 113. arm64musl lays out the setup differently, 93 to 91. The compare
-# loop is unchanged.
+# 110 to 113, with the compare loop unchanged. arm64musl goes from 93 to 91.
 expectations=(
     "x64musl:113"
     "arm64musl:91"
