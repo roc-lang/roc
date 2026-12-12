@@ -245,8 +245,8 @@ const AppendSite = struct {
 /// fill limit and how many appends the rest of the loop can perform on it.
 /// Entered with `remaining` iterations left, the body runs at most
 /// `remaining` passes that end in a back edge and then one pass that leaves
-/// the loop or never ends, and each pass runs each append site at most once, so at most
-/// `back_appends * remaining + exit_appends` appends follow.
+/// the loop or never ends, and each pass runs each append site at most once,
+/// so at most `back_appends * remaining + exit_appends` appends follow.
 const SlackChain = struct {
     list_param: LocalId,
     limit_param: LocalId,
@@ -2996,10 +2996,9 @@ const Pass = struct {
     /// when one pass can run a site more than once (the site sits in a loop
     /// nested in the body), or when its body holds any other chain operation
     /// or a list entering the chain, since neither keeps the limit the head
-    /// measured; a chain with element
-    /// overwrites or ownership queries carries owned flags and versions on
-    /// those instead. An ownership transfer hands its list on unchanged, so
-    /// a carried one counts as an alias does.
+    /// measured; a chain with element overwrites or ownership queries carries
+    /// owned flags and versions on those instead. An ownership transfer hands
+    /// its list on unchanged, so a carried one counts as an alias does.
     fn noteSlackChains(self: *Pass, scan: *const Scan, chain_params: *collections.DenseMap(LocalId, CFStmtId), slack_params: *const collections.DenseMap(LocalId, LocalId), threads_owned: bool) ResourceError!void {
         var body_stmts = collections.DenseMap(CFStmtId, void).init(self.allocator);
         defer body_stmts.deinit();
@@ -3168,10 +3167,9 @@ const Pass = struct {
     /// Whether the loop's body is one slack versioning may copy: every
     /// append site it holds belongs to a chain the head checks, no other
     /// promoted loop is nested in it (each level of nesting would double the
-    /// copied code). Unlike
-    /// flag versioning, a procedure call in the body is no obstacle: the
-    /// copy removes a carried limit and a branch per append whether or not
-    /// the backend can schedule the loop as one block.
+    /// copied code). Unlike flag versioning, a procedure call in the body is
+    /// no obstacle: the copy removes a carried limit and a branch per append
+    /// whether or not the backend can schedule the loop as one block.
     fn slackVersionable(self: *Pass, loop_stmt: CFStmtId, promoted: []const CFStmtId) ResourceError!bool {
         const join = self.store.getCFStmtImmediate(loop_stmt).join;
         var checked_sites: u32 = 0;
@@ -3237,12 +3235,12 @@ const Pass = struct {
     /// The loop head tests one `u64` parameter `c` against `n`, a literal or
     /// a value the body never defines, before anything else branches, and
     /// exactly one arm of that test can reach a back edge, counting jumps
-    /// into joins declared in the body: the loop continues
-    /// while `c != n`, `c < n` or `c > n`. Every back edge writes `c` from
-    /// `c + 1` or `c - 1`, all in the direction that approaches `n`, and
-    /// nothing else in the body defines `c`. The remaining iterations are then
-    /// exactly `|c - n|` at the head, and no append site lies before the
-    /// test, so an iteration that exits performs none.
+    /// into joins declared in the body: the loop continues while `c != n`,
+    /// `c < n` or `c > n`. Every back edge writes `c` from `c + 1` or
+    /// `c - 1`, all in the direction that approaches `n`, and nothing else in
+    /// the body defines `c`. The remaining iterations are then exactly
+    /// `|c - n|` at the head, and no append site lies before the test, so an
+    /// iteration that exits performs none.
     fn tripBound(self: *Pass, loop_stmt: CFStmtId) ResourceError!?TripBound {
         const allocator = self.allocator;
         const join = self.store.getCFStmtImmediate(loop_stmt).join;
