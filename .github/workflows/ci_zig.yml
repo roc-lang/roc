@@ -20,7 +20,7 @@ permissions: {}
 jobs:
   # Nightly-only Linux checks. Everything that PR CI already runs (the
   # `zig build minici` phases, the static-checks job, and the checks promoted
-  # to PRs: `-Dno-bin -Dfuzz -Dtracy`, linking the cheap fuzz executables,
+  # to PRs: the `-Dno-bin -Dtracy` check, linking the cheap fuzz executables,
   # run-test-repl-wasm, run-test-echo-wasm)
   # is deliberately NOT repeated here; this job keeps only work PR CI does not
   # do.

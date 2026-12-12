@@ -334,9 +334,7 @@ jobs:
     needs: check-changes
     if: needs.check-changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
-    # `-Dno-bin -Dfuzz` analyses the whole compiler once per fuzz target's
-    # repro executable, and took 26-55 minutes with eight targets.
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # ratchet:actions/checkout@v6.0.2
@@ -366,9 +364,15 @@ jobs:
           repository: wolfpld/tracy
           ref: v0.11.0
 
-      # Keeps the fuzz and Tracy build configurations compiling.
+      # Type-checks, with Tracy enabled, the executables whose code depends
+      # on Tracy (`roc` and the snapshot tool) and every fuzz target's repro
+      # executable, which no other PR job compiles. Naming these steps keeps
+      # out the rest of the default install step, which builds the web
+      # artifacts and test hosts for real even under `-Dno-bin`. `-Dfuzz` is
+      # left out because it changes only instrumentation and AFL++ linking,
+      # which `-Dno-bin` skips; `fuzz-link-check` covers those.
       - name: Check the fuzz and Tracy configurations
-        run: zig build -Dno-bin -Dfuzz -Dtracy=./tracy
+        run: zig build -Dno-bin -Dtracy=./tracy roc build-snapshot-tool build-repro
 
   # `-Dno-bin` links nothing, so it cannot catch a fuzz link failure like
   # the one that left every Linux fuzzer unbuildable from October to

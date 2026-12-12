@@ -1108,8 +1108,7 @@ fn createAndRunBuiltinCompiler(
             .optimize = .debug,
             // ctx.CoreCtx reads env vars via std.c.getenv; Zig 0.16 requires
             // link_libc=true on any compile unit that references std.c.*.
-            // (add_tracy below also sets this when tracy is enabled, but tracy is
-            // always disabled for the build-time builtin compiler.)
+            // (add_tracy below also sets this when tracy is enabled.)
             .link_libc = true,
         }),
     });
@@ -5763,6 +5762,7 @@ pub fn build(b: *std.Build) void {
     // target's repro executable (see test/fuzzing/README.md). A target without a
     // corpus directory fails this step, not configuration.
     const run_test_fuzz_corpus_step = b.step("run-test-fuzz-corpus", "Replay the checked-in fuzz corpus through every fuzz target's repro executable");
+    const build_repro_step = b.step("build-repro", "Build every fuzz target's repro executable");
     for (names) |name| {
         const repro_exe = add_fuzz_target(
             b,
@@ -5778,6 +5778,7 @@ pub fn build(b: *std.Build) void {
             compiled_builtins_module,
             write_compiled_builtins,
             flag_enable_tracy,
+            build_repro_step,
             name,
         );
         if (!no_bin) {
@@ -5951,6 +5952,7 @@ fn add_fuzz_target(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    build_all_repro_step: *Step,
     name: []const u8,
 ) *Step.Compile {
     // Two lanes per target. The main lane (`fuzz-<name>`, `repro-<name>`)
@@ -5971,9 +5973,9 @@ fn add_fuzz_target(
         .{ .suffix = "-debug", .fuzz_optimize = .debug, .repro_optimize = .debug, .default_build = false },
     };
     // The main lane's repro executable replays the checked-in corpus.
-    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lanes[0]);
+    const main_repro = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, build_all_repro_step, name, lanes[0]);
     for (lanes[1..]) |lane| {
-        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, name, lane);
+        _ = addFuzzLane(b, fuzz, build_afl, use_system_afl, vendored_afl, no_bin, run_args, target, roc_modules, compiled_builtins_module, write_compiled_builtins, tracy, build_all_repro_step, name, lane);
     }
     return main_repro;
 }
@@ -5988,9 +5990,9 @@ const FuzzLane = struct {
     fuzz_optimize: OptimizeMode,
     /// The optimize mode of the repro executable's own command line driver.
     repro_optimize: OptimizeMode,
-    /// Whether `zig build` installs this lane's repro executable and
-    /// `zig build -Dfuzz` its AFL++ executable. Otherwise only the lane's own
-    /// `build-*` and `run-*` steps build them.
+    /// Whether `zig build` and `zig build build-repro` install this lane's
+    /// repro executable and `zig build -Dfuzz` its AFL++ executable. Otherwise
+    /// only the lane's own `build-*` and `run-*` steps build them.
     default_build: bool,
 };
 
@@ -6007,6 +6009,7 @@ fn addFuzzLane(
     compiled_builtins_module: *std.Build.Module,
     write_compiled_builtins: *Step.WriteFile,
     tracy: ?[]const u8,
+    build_all_repro_step: *Step,
     name: []const u8,
     lane: FuzzLane,
 ) *Step.Compile {
@@ -6060,6 +6063,7 @@ fn addFuzzLane(
 
     if (lane.default_build) {
         _ = install_and_run(b, no_bin, repro_exe, null, build_repro_step, run_repro_step, run_args);
+        build_all_repro_step.dependOn(build_repro_step);
     } else {
         // Only this lane's own steps build it, so a plain `zig build` (and a
         // `-Dno-bin` check, which would type-check the same sources again)
