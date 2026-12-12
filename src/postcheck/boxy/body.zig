@@ -1170,11 +1170,10 @@ pub const Builder = struct {
 
     /// Whether tail `if` or `match` expression `construct` returns a closed
     /// tag that every one of its branches constructs. Such a construct joins
-    /// its branches and returns the join's value parameter, as `.lss` lowers
-    /// it, so the procedure returns one local whose definition on each path
-    /// is that path's tag construction (design.md "Outcome-Conditioned
-    /// Argument Restitution"). No branch ends in a call, so no tail call is
-    /// given up.
+    /// its branches and returns the join's value parameter, so the procedure
+    /// returns one local whose definition on each path is that path's tag
+    /// construction (design.md "Outcome-Conditioned Argument Restitution").
+    /// No branch ends in a call, so no tail call is given up.
     fn returnsConstructedTag(self: *Builder, construct: ExprId) Allocator.Error!bool {
         if (self.result_local != null) return false;
         switch (self.bodies().exprDataKind(construct)) {
@@ -10801,7 +10800,7 @@ pub const Builder = struct {
         }
         try ctx.noteScrutinee(scrutinee, scrutinee_ty);
         const built = try Match.Compiler.build(arena, ctx, scrutinee_ty, rows.items);
-        state.emitter = try Match.Compiler.Emitter.begin(arena, ctx, built, scrutinee, state.done);
+        state.emitter = try Match.Compiler.Emitter.begin(arena, ctx, built, scrutinee);
         try self.push(.{ .match_advance = .{ .state = state, .input = null } });
     }
 
@@ -10811,10 +10810,10 @@ pub const Builder = struct {
     pub fn matchAdvance(self: *Builder, state: *Match.State, input: ?CFStmtId) Allocator.Error!void {
         switch (try state.emitter.advance(input)) {
             .request => |request| switch (request) {
-                .body => |requested| {
-                    const shared = (state.alternatives.get(requested.body) orelse 1) > 1;
+                .body => |body| {
+                    const shared = (state.alternatives.get(body) orelse 1) > 1;
                     if (shared) {
-                        if (state.shared_bodies.get(requested.body)) |join| {
+                        if (state.shared_bodies.get(body)) |join| {
                             const jump = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, self.origin(.lowering_glue));
                             return try self.push(.{ .match_advance = .{ .state = state, .input = jump } });
                         }
@@ -10825,15 +10824,15 @@ pub const Builder = struct {
                         // Several patterns' rows share the one lowering:
                         // each jumps to it, its binders bound on every path.
                         const join = self.freshJoin();
-                        try state.shared_bodies.put(state.arena.allocator(), requested.body, join);
+                        try state.shared_bodies.put(state.arena.allocator(), body, join);
                         try state.shared_joins.append(state.arena.allocator(), .{ .id = join, .body = body_hole });
                         answer = try self.store.addCFStmt(.{ .jump = .{ .target = join } }, self.origin(.lowering_glue));
                     }
                     try self.push(.{ .match_advance = .{ .state = state, .input = answer } });
                     try self.pushBranchEnd(if (state.tail) null else state.done);
-                    try self.push(.{ .expr = requested.body });
+                    try self.push(.{ .expr = body });
                     // A guarded body starts from the versions its guard leaves.
-                    if (state.guard_versions.get(requested.body)) |versions| try self.push(.{ .bind_guard_versions = versions });
+                    if (state.guard_versions.get(body)) |versions| try self.push(.{ .bind_guard_versions = versions });
                     if (state.merge) |m| try self.push(.{ .restore_merge = m });
                     try self.push(.{ .set_reuse_available = state.reuse_start });
                     try self.push(.{ .resume_at = body_hole });
