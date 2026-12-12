@@ -399,3 +399,72 @@ test "checked dependency summaries preserve function-valued constant reads" {
         \\second = chosen(2.I64)
     , &.{});
 }
+
+test "polymorphic constant instances read no instance that reads them back" {
+    const allocator = std.testing.allocator;
+    // `program`'s canonical instance requires a `description` instance of
+    // its own type, and its body reads `store` at `store`'s canonical type,
+    // whose instance reads a `description` instance in turn.
+    var parsed = try Inspected.parseProgram(allocator, .module,
+        \\module [program]
+        \\description = Hidden
+        \\store = { d: description }
+        \\program = {
+        \\    a: [store.d, Shown],
+        \\    b: match store.d {
+        \\        Hidden => "hidden"
+        \\    },
+        \\}
+    , &.{}, .{ .io = std.testing.io, .roots = .published_only });
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.checker.problems.problems.items.len);
+    var modules = std.ArrayList(*const checked.CheckedModuleArtifact).empty;
+    defer modules.deinit(allocator);
+    try modules.append(allocator, &parsed.checked_artifact);
+    for (parsed.import_artifacts) |*artifact| try modules.append(allocator, artifact);
+    var roots = std.ArrayList(Root).empty;
+    defer roots.deinit(allocator);
+    var instances: usize = 0;
+    for (modules.items, 0..) |module, index| {
+        for (module.root_requests.compile_time_requests.items()) |request| {
+            const root = request.compile_time_root.get().?;
+            if (module.compile_time_roots.root(root).literal_argument) |argument| {
+                if (argument.site.kind == .constant_instance) instances += 1;
+            }
+            try roots.append(allocator, .{ .module = @intCast(index), .root = root, .request = request });
+        }
+    }
+    // The canonical instance of each constant, and the instances other
+    // frames require.
+    try std.testing.expect(instances > 3);
+    var graph = try graph_mod.build(allocator, modules.items, roots.items);
+    defer graph.deinit(allocator);
+    // Depth-first search for a cycle: 0 unvisited, 1 on the stack, 2 done.
+    const states = try allocator.alloc(u8, roots.items.len);
+    defer allocator.free(states);
+    @memset(states, 0);
+    const Frame = struct { root: u32, next: u32 };
+    var stack = std.ArrayList(Frame).empty;
+    defer stack.deinit(allocator);
+    for (0..roots.items.len) |start| {
+        if (states[start] != 0) continue;
+        states[start] = 1;
+        try stack.append(allocator, .{ .root = @intCast(start), .next = 0 });
+        while (stack.items.len != 0) {
+            const top = &stack.items[stack.items.len - 1];
+            const deps = graph.deps[top.root];
+            if (top.next == deps.len) {
+                states[top.root] = 2;
+                _ = stack.pop();
+                continue;
+            }
+            const producer = deps[top.next].producer;
+            top.next += 1;
+            try std.testing.expect(states[producer] != 1);
+            if (states[producer] == 0) {
+                states[producer] = 1;
+                try stack.append(allocator, .{ .root = producer, .next = 0 });
+            }
+        }
+    }
+}

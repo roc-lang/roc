@@ -303,10 +303,10 @@ pub const Walker = struct {
         const wrapper = root.request.procedure_template orelse
             base.invariant("compile-time finalization invariant violated: a compile-time root has no checked wrapper template", .{});
         try self.pushTemplate(wrapper);
-        if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| {
-            try self.walkLiteralEdge(root.module, argument.edge);
-            if (argument.site.kind == .constant_instance) try self.walkConstantInstance(root.module, argument);
-        }
+        if (self.modules[root.module].compile_time_roots.root(root.root).literal_argument) |argument| switch (argument.site.kind) {
+            .numeral, .quote, .interpolation => try self.walkLiteralEdge(root.module, argument.edge),
+            .constant_instance => try self.walkConstantInstance(root.module, argument),
+        };
         while (self.pending.pop()) |next| try self.walkTemplate(next);
         std.sort.pdq(Read, self.reads.items, {}, Read.lessThan);
         var count: usize = 0;
@@ -340,16 +340,21 @@ pub const Walker = struct {
     }
 
     /// A polymorphic constant's instance root `argument` of `module`: its
-    /// evaluation runs the constant's entry wrapper in the frame of the
-    /// scheme its edge instantiates. When that scheme is the constant's own,
-    /// the wrapper's body reads the other instances the edge supplies, the
-    /// ones it forwards (`mk(empty)` for `wrap = mk(empty)`), so the root
-    /// reads every other root the edge names. Whatever frame the wrapper is
-    /// called in, it reads an instance of each other polymorphic constant
-    /// its scheme requires: the one its frame names, through edges it is
+    /// evaluation runs the constant's entry wrapper at the instance's type.
+    /// The scheme its edge instantiates only supplies that frame: an
+    /// instance another constant's scheme requires (a canonical instance's
+    /// derived requirement) runs none of that scheme's body, so the root
+    /// does not walk it. When the edge's scheme is the constant's own, the
+    /// wrapper's body reads the other instances the edge supplies, the ones
+    /// it forwards (`mk(empty)` for `wrap = mk(empty)`), so the root reads
+    /// every other root the edge names. Whatever frame the wrapper is called
+    /// in, it reads an instance of each other polymorphic constant its
+    /// scheme requires: the one its frame names, through edges it is
     /// forwarded along, or derives from the frame's types (a canonical
     /// instance's sealed types). The root reads every instance of each such
-    /// constant, which includes that one.
+    /// constant, which includes that one; constants require one another
+    /// only as their definitions read one another, which checking keeps
+    /// acyclic, so these reads close no cycle.
     fn walkConstantInstance(self: *Walker, module: u32, argument: checked.LiteralArgumentRoot) Allocator.Error!void {
         const site_module = self.moduleOf(argument.site.module) orelse return;
         const wrapper = self.rootWrapper(site_module, argument.site.constantRoot()) orelse return;
