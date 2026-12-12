@@ -3646,3 +3646,107 @@ test "issue 11592: inferred nested function tag payloads stay compact" {
         try std.testing.expectEqual(@as(usize, 1), tag.args.len);
     }
 }
+
+/// Counts every byte an allocation or an in-place growth hands out, so the
+/// total measures the work of building the extracted entries.
+const AllocatedBytesCounter = struct {
+    child: Allocator,
+    total_bytes: usize = 0,
+
+    fn allocator(self: *AllocatedBytesCounter) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawAlloc(len, alignment, ret_addr);
+        if (result != null) self.total_bytes += len;
+        return result;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (new_len > memory.len) self.total_bytes += new_len - memory.len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (result != null and new_len > memory.len) self.total_bytes += new_len - memory.len;
+        return result;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *AllocatedBytesCounter = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Bytes allocated while extracting docs for one type with `method_count` methods.
+fn bytesToExtractTypeWithMethods(method_count: usize) !usize {
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "Builtin :: [].{\n    Owner :: [OwnerTag].{\n");
+    for (0..method_count) |i| {
+        try source.print(gpa, "        m{d:0>5} : Owner -> Owner\n", .{i});
+        try source.print(gpa, "        m{d:0>5} = |value| value\n", .{i});
+    }
+    try source.appendSlice(gpa, "    }\n}\n");
+
+    var env = try ModuleEnv.init(gpa, source.items);
+    defer env.deinit();
+    const ast = try @import("parse").file(gpa, &env.common);
+    defer ast.deinit();
+    try std.testing.expectEqual(0, ast.tokenize_diagnostics.items.len);
+    try std.testing.expectEqual(0, ast.parse_diagnostics.items.len);
+    try env.initCIRFields("Builtin");
+    var can = try @import("can").Can.initBuiltin(@import("can").CoreCtx.testing(gpa, gpa), &env, ast);
+    defer can.deinit();
+    try can.canonicalizeFile();
+    try can.validateForChecking();
+    const diagnostics = try env.getDiagnostics();
+    defer gpa.free(diagnostics);
+    try std.testing.expectEqual(0, diagnostics.len);
+
+    var counter: AllocatedBytesCounter = .{ .child = gpa };
+    var docs = try extractModuleDocsWithOptions(counter.allocator(), &env, "Builtin", null, .{});
+    defer docs.deinit(counter.allocator());
+
+    try std.testing.expectEqual(1, docs.entries.len);
+    try std.testing.expectEqualStrings("Owner", docs.entries[0].name);
+    try std.testing.expectEqual(method_count, docs.entries[0].children.len);
+    return counter.total_bytes;
+}
+
+// Reproduces the quadratic reparenting from the tooling scaling report.
+// Moving each method under its owning type must cost the same for every
+// method, so doubling the methods at most doubles the bytes extraction
+// allocates. Growing the owner's children by one element per method copies
+// the whole list each time, which makes the total quadratic.
+test "issue 13547: reparenting methods under their type allocates linearly in the method count" {
+    const small = try bytesToExtractTypeWithMethods(128);
+    const medium = try bytesToExtractTypeWithMethods(256);
+    const large = try bytesToExtractTypeWithMethods(512);
+
+    const first_increase = medium - small;
+    const second_increase = large - medium;
+    std.testing.expect(second_increase <= 2 * first_increase) catch |err| {
+        std.debug.print(
+            "extraction allocated {d} / {d} / {d} bytes for 128 / 256 / 512 methods; " ++
+                "increases {d} then {d}\n",
+            .{ small, medium, large, first_increase, second_increase },
+        );
+        return err;
+    };
+}

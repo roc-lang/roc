@@ -9,6 +9,7 @@
 //! - Methods (for static dispatch)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const base = @import("base");
 const can = @import("can");
 const types = @import("types");
@@ -29,6 +30,14 @@ const BuildEnvHandle = @import("../build_env_handle.zig").BuildEnvHandle;
 
 const CompletionItem = completion_handler.CompletionItem;
 const CompletionItemKind = completion_handler.CompletionItemKind;
+
+/// Debug-only count of definitions and statements examined while resolving
+/// the type and documentation of each completed method.
+pub var method_resolution_visits: usize = 0;
+
+fn countMethodResolutionVisit() void {
+    if (builtin.mode == .debug) _ = @atomicRmw(usize, &method_resolution_visits, .Add, 1, .monotonic);
+}
 
 const MethodOwnerLookup = struct {
     owner: CIR.Statement.Idx,
@@ -1227,6 +1236,7 @@ pub const CompletionBuilder = struct {
         // Search all_defs for a matching definition.
         const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
         for (defs_slice) |def_idx| {
+            countMethodResolutionVisit();
             const def = module_env.store.getDef(def_idx);
             const pattern = module_env.store.getSourcePattern(def.pattern);
 
@@ -1245,6 +1255,7 @@ pub const CompletionBuilder = struct {
         // Fall back to statements (apps use s_decl/s_var for definitions).
         const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
         for (statements_slice) |stmt_idx| {
+            countMethodResolutionVisit();
             const stmt = module_env.store.getSourceStatement(stmt_idx);
             const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
 
@@ -1270,6 +1281,7 @@ pub const CompletionBuilder = struct {
         // Look through definitions to find the method
         const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
         for (defs_slice) |def_idx| {
+            countMethodResolutionVisit();
             const def = module_env.store.getDef(def_idx);
             const pattern = module_env.store.getSourcePattern(def.pattern);
 
@@ -1283,6 +1295,7 @@ pub const CompletionBuilder = struct {
         // Also check statements
         const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
         for (statements_slice) |stmt_idx| {
+            countMethodResolutionVisit();
             const stmt = module_env.store.getSourceStatement(stmt_idx);
             const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
 
