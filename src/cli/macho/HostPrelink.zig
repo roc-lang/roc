@@ -812,9 +812,9 @@ pub const Executable = struct {
                 if (!fits(last.fileoff, segment.fileoff, segment.filesize) or !fits(last.vmaddr, segment.vmaddr, segment.vmsize)) return error.InvalidExecutable;
             }
             if (exe.first_content < exe.commands_end) return error.InvalidExecutable;
-            // Every `__LINKEDIT` piece lies in the file.
+            // Every `__LINKEDIT` piece lies in the bytes; the code signature,
+            // which a host record leaves out of them, is never read.
             if (exe.linkeditEnd() > bytes.len) return error.InvalidExecutable;
-            if (exe.code_signature) |data| if (!fits(bytes.len, data.dataoff, data.datasize)) return error.InvalidExecutable;
             return exe;
         }
     };
