@@ -149,3 +149,35 @@ test "crash boundary retains its recovery frame across a tail-position callback"
     try std.testing.expectEqual(@as(usize, 3), env.calls);
     try std.testing.expect(env.active_jmp_buf == null);
 }
+
+test "a crash after an inner boundary returns lands in the outer boundary" {
+    if (!sljmp.supported) return error.SkipZigTest;
+    const Env = struct {
+        active_jmp_buf: ?*JmpBuf = null,
+    };
+    const Inner = struct {
+        // Sets and leaves a boundary in a frame that is gone by the time
+        // the outer boundary's code crashes.
+        noinline fn run(env: *Env) void {
+            var boundary = CrashBoundary(Env, false).init(env);
+            defer boundary.deinit();
+            if (boundary.set() != 0) unreachable; // nothing inside crashes
+        }
+
+        noinline fn crash(env: *Env) void {
+            longjmp(env.active_jmp_buf.?, 5);
+        }
+    };
+    var env: Env = .{};
+    var outer = CrashBoundary(Env, false).init(&env);
+    defer outer.deinit();
+    var landed: c_int = 0;
+    const sj = outer.set();
+    if (sj == 0) {
+        Inner.run(&env);
+        Inner.crash(&env);
+    } else {
+        landed = sj;
+    }
+    try std.testing.expectEqual(@as(c_int, 5), landed);
+}
