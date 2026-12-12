@@ -2444,6 +2444,8 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
     var requests = std.ArrayList(RootRequest).empty;
     defer requests.deinit(gpa);
 
+    // Scheduling reads no checked type or scheme, so those fields stay
+    // undefined.
     for (0..count) |i| {
         const index: u32 = @intCast(i);
         // f_i's one lookup is the call of f_(i-1).
@@ -2456,7 +2458,7 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
                     .binding = .{ .top_level = .{ .artifact = digest, .binding = callee } },
                     .runtime_result_provenance = null,
                 } },
-                .checked_ty = @fromBackingInt(0),
+                .checked_ty = undefined,
             });
             resolved = .{ .start = @intCast(refs.template_refs.len()), .len = 1 };
             _ = try refs.template_refs.append(gpa, ref_id);
@@ -2465,8 +2467,8 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
             .proc_base = @fromBackingInt(index),
             .template_id = @fromBackingInt(index),
             .body = .{ .entry_wrapper = @fromBackingInt(index) },
-            .checked_fn_scheme = @fromBackingInt(0),
-            .checked_fn_root = @fromBackingInt(0),
+            .checked_fn_scheme = undefined,
+            .checked_fn_root = undefined,
             .static_dispatch_plans = .{},
             .direct_dispatch_plans = .{},
             .dispatch_relations = .{},
@@ -2476,7 +2478,7 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
             .target = .comptime_only,
         });
         const template = templates.templateRef(digest, @fromBackingInt(index));
-        _ = try bindings.appendDirect(gpa, @fromBackingInt(0), .{ .artifact = digest, .proc_base = template.proc_base }, template);
+        _ = try bindings.appendDirect(gpa, undefined, .{ .artifact = digest, .proc_base = template.proc_base }, template);
 
         const root_id: ComptimeRootId = @fromBackingInt(index);
         const source: RootSource = .{ .expr = @fromBackingInt(@as(u32, @intCast(count + i))) };
@@ -2487,7 +2489,7 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
             .source = source,
             .pattern = .none,
             .expr = .none,
-            .checked_type = @fromBackingInt(0),
+            .checked_type = undefined,
             .request_eligibility = .eligible,
             .payload = .pending,
         });
@@ -2497,7 +2499,7 @@ fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpe
             .kind = .compile_time_constant,
             .source = source,
             .compile_time_root = .some(root_id),
-            .checked_type = @fromBackingInt(0),
+            .checked_type = undefined,
             .abi = .compile_time,
             .exposure = .private,
             .procedure_template = template,
