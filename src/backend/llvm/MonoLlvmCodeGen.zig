@@ -6038,12 +6038,12 @@ pub const MonoLlvmCodeGen = struct {
         var written_len: usize = 0;
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(storage.layout_idx, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 if (!self.definedInPlace(payload_local, target, 0)) {
                     try self.storeLocalToMemory(storage.ptr, payload_local, payload_size, self.alignmentForLayout(payload_layout));
                 }
-                written[written_len] = .{ .start = 0, .end = payload_size };
+                written[written_len] = .{ .start = 0, .end = try self.widenFieldDiscriminant(storage.ptr, 0, payload_layout) };
                 written_len += 1;
             }
         }
@@ -6177,7 +6177,7 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroBytes(dst, layout_size);
         if (payload) |payload_local| {
             const payload_layout = self.tagPayloadLayout(tag_layout, discriminant);
-            const payload_size = self.layoutByteSize(payload_layout);
+            const payload_size = self.layoutDataSize(payload_layout);
             if (payload_size > 0) {
                 try self.storeLocalToMemory(dst, payload_local, payload_size, self.alignmentForLayout(payload_layout));
             }
