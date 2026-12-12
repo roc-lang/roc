@@ -6531,6 +6531,16 @@ fn writeDevRunImageFromSource(
     };
 }
 
+/// Report an error from writing a dev run's image that was not reported where
+/// it was raised. `error.CodeTooLarge` is the only such error the user can act
+/// on.
+fn reportDevRunImageError(stderr: *std.Io.Writer, err: CliMainError) std.Io.Writer.Error!void {
+    switch (err) {
+        error.CodeTooLarge => try stderr.print("Error: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit}),
+        else => {},
+    }
+}
+
 fn publishDevRunImage(
     ctx: *CliCtx,
     selected_target: RocTarget,
@@ -6558,7 +6568,10 @@ fn publishDevRunImage(
             .append_offset = @sizeOf(SharedMemoryAllocator.Header),
         };
     } else null;
-    const publication = try writeDevRunImageFromSource(ctx, &shm, selected_target, source, hot_reload_allocation);
+    const publication = writeDevRunImageFromSource(ctx, &shm, selected_target, source, hot_reload_allocation) catch |err| {
+        try reportDevRunImageError(ctx.io.stderr(), err);
+        return err;
+    };
     if (enable_hot_reload) {
         ipc.hot_reload.init(
             ipc.hot_reload.controlFromBase(shm.base_ptr),
@@ -24787,6 +24800,16 @@ test "the REPL reports CodeTooLarge with the arm32 code limit" {
     try std.testing.expectEqualStrings(expected, output.written());
 
     try std.testing.expect(!try reportReplStepError(&output.writer, error.Crash));
+    try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "a dev run reports CodeTooLarge with the arm32 code limit" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    try reportDevRunImageError(&output.writer, error.CodeTooLarge);
+    const expected = try std.fmt.allocPrint(std.testing.allocator, "Error: " ++ code_too_large_format ++ "\n", .{backend.dev.arm32_code_limit});
+    defer std.testing.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, output.written());
 }
 

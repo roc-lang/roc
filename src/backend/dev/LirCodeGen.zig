@@ -2016,7 +2016,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // No branch sites are recorded: B and BL need no islands.
                 .arm32, .x86_64 => {},
             }
-            self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
+            try self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
 
             // Patch early return jumps (if any) to the epilogue
@@ -15047,8 +15047,9 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         /// Emit a call instruction to a specific code offset.
         /// Records the call position so it can be re-patched if the surrounding
         /// code is shifted by deferred-prologue proc compilation.
-        fn emitCallToOffset(self: *Self, ref_target: CodeRefTarget, target_offset: usize) Allocator.Error!void {
+        fn emitCallToOffset(self: *Self, ref_target: CodeRefTarget, target_offset: usize) GenerateError!void {
             const current = self.codegen.currentOffset();
+            try checkCallReaches(current, target_offset);
 
             // Record this call so we can re-patch it after body shifts
             try self.internal_call_patches.append(self.allocator, .{
@@ -15090,7 +15091,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             body_end: usize,
             prologue_size: usize,
             current_entry_start: usize,
-        ) void {
+        ) GenerateError!void {
             const buf = self.codegen.emit.buf.items;
             // Logged references move with the body they were emitted in.
             for (self.code_refs.items[firstEntryAtOrAfter(@TypeOf(self.code_refs.items[0]), self.code_refs.items, "site", body_start)..]) |*ref| {
@@ -15119,6 +15120,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
                     // For targets outside the shifted body, or the current body's entry point,
                     // re-patch because only the call site moved.
+                    try checkCallReaches(patch.call_offset, patch.target_offset);
                     switch (isa) {
                         .arm32, .aarch64 => {
                             self.codegen.patchDirectCall(patch.call_offset, patch.target_offset);
@@ -15431,6 +15433,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
             for (self.pending_rc_calls.items) |ref| {
                 const offset = self.compiled_rc_helpers.get(ref.target_key) orelse base.invariant("LIR/codegen invariant violated: pending RC call targets uncompiled helper {d}", .{ref.target_key});
+                try checkCallReaches(ref.instr_offset, offset);
                 try self.patchCallTarget(ref.instr_offset, offset);
                 try self.internal_call_patches.append(self.allocator, .{ .call_offset = ref.instr_offset, .target_offset = offset });
                 try self.code_refs.append(self.allocator, .{ .site = ref.instr_offset, .form = .call, .target = .{ .rc_helper = ref.target_key } });
@@ -16272,7 +16275,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 // No branch sites are recorded: B and BL need no islands.
                 .arm32, .x86_64 => {},
             }
-            self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
+            try self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
             self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
 
             if (self.compiled_rc_helpers.getPtr(cache_key)) |entry| {
@@ -18529,7 +18532,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             args: []const ValueLocation,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
-        ) Allocator.Error!ValueLocation {
+        ) GenerateError!ValueLocation {
             return try self.generateRocCall(.{ .compiled = proc }, args, arg_layouts, ret_layout);
         }
 
@@ -18539,7 +18542,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             args: []const ValueLocation,
             arg_layouts: []const layout.Idx,
             ret_layout: layout.Idx,
-        ) Allocator.Error!ValueLocation {
+        ) GenerateError!ValueLocation {
             std.debug.assert(args.len == arg_layouts.len);
             const needs_ret_ptr = self.needsInternalReturnByPointer(ret_layout);
             const ret_buffer_offset = if (needs_ret_ptr) blk: {
@@ -22995,10 +22998,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             return value_loc;
         }
 
-        pub fn patchPendingCalls(self: *Self) Allocator.Error!void {
+        pub fn patchPendingCalls(self: *Self) GenerateError!void {
             for (self.pending_calls.items) |pending| {
                 const proc = self.proc_registry.get(@backingInt(pending.target_proc)) orelse base.invariant("LIR/codegen invariant violated: pending call targets uncompiled proc {d}", .{@backingInt(pending.target_proc)});
-                try self.patchCallTarget(pending.call_site, proc.code_start.get() orelse base.invariant("LIR/codegen invariant violated: pending call target proc {d} was never emitted", .{@backingInt(pending.target_proc)}));
+                const code_start = proc.code_start.get() orelse base.invariant("LIR/codegen invariant violated: pending call target proc {d} was never emitted", .{@backingInt(pending.target_proc)});
+                try checkCallReaches(pending.call_site, code_start);
+                try self.patchCallTarget(pending.call_site, code_start);
                 try self.code_refs.append(self.allocator, .{ .site = pending.call_site, .form = .call, .target = .{ .proc = pending.target_proc } });
             }
             self.pending_calls.clearRetainingCapacity();
@@ -23013,6 +23018,40 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             self.pending_proc_addrs.clearRetainingCapacity();
         }
 
+        /// Point each frame-replacing call recorded from `first_patch` on at
+        /// the shared tail exit: a jump on aarch64, and on x86_64 and arm32 a
+        /// call to the shared callee-saved restore, which returns to the call
+        /// site.
+        fn patchTailExits(self: *Self, first_patch: usize, prologue_size: usize, tail_exit: usize) GenerateError!void {
+            for (self.tail_exit_patches.items[first_patch..]) |body_site| {
+                const site = body_site + prologue_size;
+                switch (isa) {
+                    .arm32 => {
+                        try checkCallReaches(site, tail_exit);
+                        try self.codegen.patchCall(site, tail_exit);
+                    },
+                    .aarch64 => try self.codegen.patchJump(site, tail_exit),
+                    .x86_64 => {
+                        const rel: i32 = @intCast(@as(i64, @intCast(tail_exit)) - @as(i64, @intCast(site + 5)));
+                        self.codegen.patchCall(site, rel);
+                    },
+                }
+            }
+            self.tail_exit_patches.shrinkRetainingCapacity(first_patch);
+        }
+
+        /// Return `error.CodeTooLarge` when a BL at `call_site` would not
+        /// reach `target_offset`. A program can be that large only on arm32:
+        /// aarch64 adds veneers, and x86_64's CALL reaches 2 GiB.
+        fn checkCallReaches(call_site: usize, target_offset: usize) GenerateError!void {
+            switch (isa) {
+                .arm32 => if (!CodeGen.branchReaches(call_site, target_offset)) return error.CodeTooLarge,
+                .aarch64, .x86_64 => {},
+            }
+        }
+
+        /// Point the call at `call_site` to `target_offset`. On arm32 the
+        /// caller has checked that it reaches.
         fn patchCallTarget(self: *Self, call_site: usize, target_offset: usize) Allocator.Error!void {
             switch (isa) {
                 .arm32 => try self.codegen.patchCall(call_site, target_offset),
@@ -23206,7 +23245,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         pub fn compileStaticDataRcHelpers(
             self: *Self,
             helpers: []const RcHelperKey,
-        ) Allocator.Error!void {
+        ) GenerateError!void {
             self.assertImageOpen();
             for (helpers) |helper_key| {
                 if (self.layout_store.rcHelperPlan(helper_key) == .noop) {
@@ -23568,7 +23607,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 }
 
                 // Re-patch internal calls/addr whose targets are outside the shifted body
-                self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
+                try self.repatchInternalCalls(body_start, body_end, prologue_size, body_start);
                 self.repatchInternalAddrPatches(body_start, body_end, prologue_size, body_start);
 
                 // Patch return-stmt jumps to the shared epilogue
@@ -23582,24 +23621,8 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 self.early_return_patches.shrinkRetainingCapacity(saved_early_return_patches_len);
                 self.early_return_ret_layout = saved_early_return_ret_layout;
 
-                // Point each frame-replacing call at the shared tail exit: a
-                // jump on aarch64, and on x86_64 and arm32 a call to the
-                // shared callee-saved restore, which returns to the call site.
                 const final_tail_exit = body_tail_exit_offset - body_start + prologue_size + prologue_start;
-                for (self.tail_exit_patches.items[saved_tail_exit_patches_len..]) |site| {
-                    switch (isa) {
-                        .arm32 => try self.codegen.patchCall(site + prologue_size, final_tail_exit),
-                        .aarch64 => {
-                            try self.codegen.patchJump(site + prologue_size, final_tail_exit);
-                        },
-                        .x86_64 => {
-                            const call_site = site + prologue_size;
-                            const rel: i32 = @intCast(@as(i64, @intCast(final_tail_exit)) - @as(i64, @intCast(call_site + 5)));
-                            self.codegen.patchCall(call_site, rel);
-                        },
-                    }
-                }
-                self.tail_exit_patches.shrinkRetainingCapacity(saved_tail_exit_patches_len);
+                try self.patchTailExits(saved_tail_exit_patches_len, prologue_size, final_tail_exit);
 
                 // Update procedure registry with correct code_start (prologue_start)
                 if (self.proc_registry.getPtr(key)) |entry| {
@@ -27018,9 +27041,10 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
         }
 
         /// What generating code can fail with. On arm32 also
-        /// `error.CodeTooLarge`: a jump inside a procedure does not reach its
-        /// target (`CodeGen.patchJump`), so the code is larger than arm32's
-        /// branches reach.
+        /// `error.CodeTooLarge`: a jump inside a procedure
+        /// (`CodeGen.patchJump`) or a call (`checkCallReaches`) does not
+        /// reach its target, so the code is larger than arm32's branches
+        /// reach.
         pub const GenerateError = switch (isa) {
             .arm32 => Allocator.Error || error{CodeTooLarge},
             .aarch64, .x86_64 => Allocator.Error,
@@ -27149,15 +27173,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, placed_prologue_size);
                     self.shiftPendingMessageAddrs(body_start, body_end, placed_prologue_size);
                     self.shiftPendingRcRefs(body_start, body_end, placed_prologue_size);
-                    // The prologue moved the body forward, so a call back to
-                    // a procedure placed before the wrapper now spans more.
-                    // Check it still reaches before it is encoded again.
-                    for (self.internal_call_patches.items) |patch| {
-                        if (patch.call_offset < body_start or patch.call_offset >= body_end) continue;
-                        if (patch.target_offset >= body_start) continue;
-                        if (!CodeGen.branchReaches(patch.call_offset + placed_prologue_size, patch.target_offset)) return error.CodeTooLarge;
-                    }
-                    self.repatchInternalCalls(body_start, body_end, placed_prologue_size, body_start);
+                    try self.repatchInternalCalls(body_start, body_end, placed_prologue_size, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, placed_prologue_size, body_start);
 
                     for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
@@ -27246,7 +27262,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, prologue_size_val);
                     self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_val);
                     self.shiftPendingRcRefs(body_start, body_end, prologue_size_val);
-                    self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
+                    try self.repatchInternalCalls(body_start, body_end, prologue_size_val, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, prologue_size_val, body_start);
 
                     for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
@@ -27330,7 +27346,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     self.shiftPendingPatches(body_start, body_end, prologue_size_x86);
                     self.shiftPendingMessageAddrs(body_start, body_end, prologue_size_x86);
                     self.shiftPendingRcRefs(body_start, body_end, prologue_size_x86);
-                    self.repatchInternalCalls(body_start, body_end, prologue_size_x86, body_start);
+                    try self.repatchInternalCalls(body_start, body_end, prologue_size_x86, body_start);
                     self.repatchInternalAddrPatches(body_start, body_end, prologue_size_x86, body_start);
 
                     for (self.early_return_patches.items[saved_early_return_patches_len..]) |*patch| {
@@ -27481,14 +27497,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .pass_by_ptr = pbp_plan.slice,
                 .callee_owns_block = true,
             });
-            const code_start = compiled.code_start.get().?;
-            switch (isa) {
-                // The procedure is already placed, so the call is encoded at
-                // once and must reach it.
-                .arm32 => if (!CodeGen.branchReaches(self.codegen.currentOffset(), code_start)) return error.CodeTooLarge,
-                .aarch64, .x86_64 => {},
-            }
-            try self.emitCallToOffset(.{ .proc = compiled.id }, code_start);
+            try self.emitCallToOffset(.{ .proc = compiled.id }, compiled.code_start.get().?);
 
             if (placed_call.stack_spill_size > 0) {
                 try self.emitAddStackPtr(placed_call.stack_spill_size);
@@ -31501,7 +31510,7 @@ test "arm32 points internal calls and addresses at their targets after a prologu
             try cg.emitInternalCodeAddress(.{ .offset = 4 }, 4, .r2);
             try cg.emitInternalCodeAddress(.{ .offset = 8 }, 8, .r3);
             try cg.codegen.emit.buf.insertSlice(cg.allocator, 4, &.{ 0, 0, 0, 0 });
-            cg.repatchInternalCalls(4, 44, 4, 4);
+            try cg.repatchInternalCalls(4, 44, 4, 4);
             cg.repatchInternalAddrPatches(4, 44, 4, 4);
             for ([_]usize{ 8, 12, 24, 36 }, cg.code_refs.items) |site, ref| {
                 try std.testing.expectEqual(site, ref.site);
@@ -35174,6 +35183,129 @@ test "an arm32 entrypoint wrapper whose call would not reach its procedure retur
         const proc = try arm32WrapperAfter(&cg, &store, (32 << 20) - 1024);
         _ = try cg.generateEntrypointWrapper("reaches", proc, &.{}, .u32);
     }
+}
+
+/// A procedure that returns what `callee` returns, a u32.
+fn addArm32Caller(store: *LirStore, callee: lir.LIR.LirProcSpecId) Allocator.Error!lir.LIR.LirProcSpecId {
+    const result = try addLocal(store, .u32);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    return try addNoArgProc(store, try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = .empty(),
+        .next = ret,
+    } }, .test_fixture), .u32);
+}
+
+test "an arm32 image whose call back to a procedure would not reach it returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    const callee = try arm32WrapperAfter(&cg, &store, 32 << 20);
+    _ = try addArm32Caller(&store, callee);
+    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+}
+
+test "an arm32 image whose call is moved out of reach by its prologue returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+
+    // Where the BL sits in the caller's body, before the prologue moves it.
+    var near = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer near.deinit();
+    const callee = try arm32WrapperAfter(&near, &store, 0);
+    const caller = try addArm32Caller(&store, callee);
+    try near.compileAllProcSpecs(store.getProcSpecs());
+    const entry = near.proc_registry.get(@backingInt(caller)).?;
+    var bl_in_body: usize = 0;
+    while (near.codegen.getCode()[entry.code_start.get().? + entry.prologue_size + bl_in_body + 3] != 0xEB) bl_in_body += 4;
+
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    try cg.proc_registry.put(@backingInt(callee), near.proc_registry.get(@backingInt(callee)).?);
+    // The farthest BL that still reaches offset 0 is at 32 MiB - 8.
+    try cg.codegen.emit.buf.appendNTimes(allocator, 0, (32 << 20) - 8 - bl_in_body);
+    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+}
+
+test "an arm32 image whose call ahead to a procedure would not reach it returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const callee = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 7, .layout_idx = .u32 } }, .u32);
+    const caller = try addArm32Caller(&store, callee);
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    for ([_]lir.LIR.LirProcSpecId{ callee, caller }) |id| {
+        const proc = store.getProcSpec(id);
+        try cg.proc_registry.put(@backingInt(id), .{ .id = id, .code_start = .none, .code_end = 0, .name = proc.name, .args = proc.args });
+    }
+    // The caller is placed first, then 32 MiB of code, then the callee.
+    try cg.compileProcSpec(caller, store.getProcSpec(caller));
+    try cg.codegen.emit.buf.appendNTimes(allocator, 0, 32 << 20);
+    try std.testing.expectError(error.CodeTooLarge, cg.compileAllProcSpecs(store.getProcSpecs()));
+}
+
+test "an arm32 image whose reference-count helper call would not reach returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    const helper = RcHelperVariant{ .key = .{ .op = .decref, .layout_idx = .str }, .atomicity = .atomic };
+    try cg.compileStaticDataRcHelpers(&.{helper.key});
+    try cg.codegen.emit.buf.appendNTimes(allocator, 0, 32 << 20);
+    try cg.emitPendingRcCall(helper);
+    try std.testing.expectError(error.CodeTooLarge, cg.maybeDrainRcHelpers());
+}
+
+test "an arm32 frame-replacing call that would not reach the shared exit returns CodeTooLarge" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    const farthest = (32 << 20) + 4; // from the BL, counted from its own address
+    try cg.tail_exit_patches.append(allocator, try cg.codegen.emitCallPlaceholder());
+    try cg.patchTailExits(0, 0, farthest);
+    try cg.tail_exit_patches.append(allocator, try cg.codegen.emitCallPlaceholder());
+    try std.testing.expectError(error.CodeTooLarge, cg.patchTailExits(0, 0, 4 + farthest + 4));
+}
+
+test "an arm32 image compiles its procedures and static-data helpers through the image entry points" {
+    // Generating arm32 code can return CodeTooLarge (`GenerateError`), so
+    // the image-wide entry points pass it on.
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layout_store = try layout.Store.init(allocator, .u32);
+    defer layout_store.deinit();
+    const proc = try addLiteralProc(&store, .{ .i64_literal = .{ .value = 7, .layout_idx = .u32 } }, .u32);
+    var cg = try Arm32CodeGen.init(allocator, &store, &layout_store, .{}, .default);
+    defer cg.deinit();
+    cg.generation_mode = .object_file;
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    const helper = RcHelperKey{ .op = .decref, .layout_idx = .str };
+    try cg.compileStaticDataRcHelpers(&.{helper});
+    const entry = cg.proc_registry.get(@backingInt(proc)).?;
+    try std.testing.expect(entry.code_end > entry.code_start.get().?);
+    try std.testing.expect(cg.compiledStaticDataRcHelperOffset(helper).? >= entry.code_end);
 }
 
 test "arm32 entry points save arguments from registers, the stack or both" {

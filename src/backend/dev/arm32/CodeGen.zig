@@ -405,10 +405,10 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         // Control flow. A32 branches and calls reach ±32 MiB from PC+8.
         // A jump inside a procedure that does not reach its target makes
-        // `patchJump` return `error.CodeTooLarge`. Code larger than
-        // `code_limit` (mod.zig) is refused before the calls between its
-        // procedures are patched; behind those checks, `branchOffset` treats
-        // an out-of-reach distance as a compiler bug.
+        // `patchJump` return `error.CodeTooLarge`. `LirCodeGen` returns it
+        // before it encodes or patches a call that does not reach; behind
+        // those checks, `branchOffset` treats an out-of-reach distance as a
+        // compiler bug.
 
         /// The byte offset from the branch at `loc` to `target_loc`.
         fn branchOffset(loc: usize, target_loc: usize) i32 {

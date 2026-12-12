@@ -35096,9 +35096,13 @@ MiniCI runs the encoding-oracle check and link smoke on every pull request.
 arm32's branches reach only 32 MiB. A program with more code than its
 branches reach is refused at compile time with `error.CodeTooLarge`. A jump
 inside one procedure that does not reach its target is refused when it is
-patched (`CodeGen.patchJump`, passed up through `LirCodeGen.GenerateError`);
-the calls between procedures are checked against `arm32.code_limit` before
-any of them is patched.
+patched (`CodeGen.patchJump`, passed up through `LirCodeGen.GenerateError`),
+and a call that does not reach is refused before it is encoded or patched
+(`LirCodeGen.checkCallReaches`). Building an object also checks its whole code
+against `arm32.code_limit` before the calls between its procedures are
+patched, as described below. An image compiled whole to run in the compiler
+or the run shim (`LirCodeGen.compileAllProcSpecs`) has no such check, so there
+each call's own check is the one that refuses it.
 
 Both ways of building a program's object keep only the excerpts its
 roots reach (`CodeExcerpt.retainReachable`): composition of unit pieces
