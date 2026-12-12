@@ -137,35 +137,7 @@ pub fn run(store: *LirStore, layouts: *const layout_mod.Store) ResourceError!voi
     }
 }
 
-/// Frozen helper summaries shared by procedure workers. No worker classifies
-/// another procedure after rewrites have begun.
-pub const PreparedCallees = struct {
-    kinds: collections.DenseMap(LIR.LirProcSpecId, ?ProcKind),
-
-    pub fn deinit(self: *PreparedCallees) void {
-        self.kinds.deinit();
-    }
-};
-
-/// Classify the phase input before any procedure is rewritten.
-pub fn prepareCallees(store: *LirStore, allocator: Allocator) ResourceError!PreparedCallees {
-    var classifier = Pass.CalleeClassifier{
-        .store = store,
-        .allocator = allocator,
-        .append_kind = collections.DenseMap(LIR.LirProcSpecId, ?ProcKind).init(allocator),
-        .env = collections.DenseMap(LocalId, Pass.CalleeClassifier.Abstract).init(allocator),
-        .provenance = collections.DenseMap(LocalId, usize).init(allocator),
-    };
-    defer classifier.env.deinit();
-    defer classifier.provenance.deinit();
-    errdefer classifier.append_kind.deinit();
-    for (0..store.procSpecCount()) |i| {
-        _ = try classifier.classifyProc(@fromBackingInt(@intCast(i)));
-    }
-    return .{ .kinds = classifier.append_kind };
-}
-
-/// Rewrite one procedure using immutable, phase-wide helper summaries.
+/// Rewrite one procedure.
 pub fn runProc(store: *LirStore, layouts: *const layout_mod.Store, proc_id: LIR.LirProcSpecId, scratch_allocator: Allocator) ResourceError!void {
     var analysis = body_clone.AnalysisScratch.init(scratch_allocator);
     defer analysis.deinit();
@@ -2908,9 +2880,10 @@ const Pass = struct {
     /// first so an outer loop's copy carries the already-versioned inner one.
     fn versionLoops(self: *Pass, proc_body: CFStmtId, max_join_id: *u32, new_locals: *std.ArrayList(LocalId)) ResourceError!void {
         const allocator = self.allocator;
-        const Candidate = struct { stmt: CFStmtId, size: u32 };
-        var candidates = std.ArrayList(Candidate).empty;
+        var candidates = std.ArrayList(CFStmtId).empty;
         defer candidates.deinit(allocator);
+        var candidate_set = collections.DenseMap(CFStmtId, void).init(allocator);
+        defer candidate_set.deinit();
         var it = self.loop_versions.iterator();
         while (it.next()) |entry| {
             const version = entry.value_ptr;
@@ -2921,11 +2894,8 @@ const Pass = struct {
             // need that environment duplicated, which is not modeled here.
             if (self.store.getLocalSpan(self.store.stmtRowOrDefault(join.extra).retained).len != 0) continue;
             if (self.store.getLocalSpan(self.store.stmtRowOrDefault(join.extra).maybe_uninitialized_params).len != 0) continue;
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
-            defer stmts.deinit();
-            var size: u32 = 0;
-            while (try stmts.next()) |_| size += 1;
-            try candidates.append(allocator, .{ .stmt = entry.key_ptr.*, .size = size });
+            try candidates.append(allocator, entry.key_ptr.*);
+            try candidate_set.put(entry.key_ptr.*, {});
         }
         // Only leaf loops are versioned: promoted loops that contain neither
         // another promoted loop nor a procedure call. Versioning exists to
@@ -2935,16 +2905,14 @@ const Pass = struct {
         // cloning its body doubles the emitted code for every level of
         // nesting while removing one predictable branch per site next to a
         // call. Such a loop keeps its flag-dispatched sets.
-        var leaves = std.ArrayList(Candidate).empty;
+        var leaves = std.ArrayList(CFStmtId).empty;
         defer leaves.deinit(allocator);
         for (candidates.items) |candidate| {
             var leaf = true;
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(candidate.stmt).join.body, self.analysis);
+            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(candidate).join.body, self.analysis);
             defer stmts.deinit();
             while (try stmts.next()) |stmt_id| {
-                for (candidates.items) |other| {
-                    if (other.stmt != candidate.stmt and other.stmt == stmt_id) leaf = false;
-                }
+                if (stmt_id != candidate and candidate_set.contains(stmt_id)) leaf = false;
                 switch (self.store.getCFStmtImmediate(stmt_id).*) {
                     .assign_call, .assign_call_erased => leaf = false,
                     .init_uninitialized,
@@ -2983,7 +2951,7 @@ const Pass = struct {
             if (leaf) try leaves.append(allocator, candidate);
         }
         for (leaves.items) |candidate| {
-            try self.versionLoop(proc_body, candidate.stmt, max_join_id, new_locals);
+            try self.versionLoop(proc_body, candidate, max_join_id, new_locals);
         }
     }
 
@@ -4237,7 +4205,26 @@ const PromoteTest = struct {
     }
 };
 
-test "promote prepared summaries are frozen across long forward helper chains and cycles" {
+/// Every procedure's helper classification, as the pass's on-demand
+/// classifier computes it.
+fn classifyEveryProc(store: *LirStore, allocator: Allocator) ResourceError!collections.DenseMap(LIR.LirProcSpecId, ?ProcKind) {
+    var classifier = Pass.CalleeClassifier{
+        .store = store,
+        .allocator = allocator,
+        .append_kind = collections.DenseMap(LIR.LirProcSpecId, ?ProcKind).init(allocator),
+        .env = collections.DenseMap(LocalId, Pass.CalleeClassifier.Abstract).init(allocator),
+        .provenance = collections.DenseMap(LocalId, usize).init(allocator),
+    };
+    defer classifier.env.deinit();
+    defer classifier.provenance.deinit();
+    errdefer classifier.append_kind.deinit();
+    for (0..store.procSpecCount()) |i| {
+        _ = try classifier.classifyProc(@fromBackingInt(@intCast(i)));
+    }
+    return classifier.append_kind;
+}
+
+test "promote summaries classify long forward helper chains and reject cycles" {
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
@@ -4275,20 +4262,16 @@ test "promote prepared summaries are frozen across long forward helper chains an
         store.getProcSpecPtr(proc).args = args;
         store.getProcSpecPtr(proc).body = .some(call);
     }
-    var prepared = try prepareCallees(store, testing.allocator);
+    var prepared = try classifyEveryProc(store, testing.allocator);
     defer prepared.deinit();
-    for (wrappers) |proc| try testing.expectEqual(ProcKind.checked_append, prepared.kinds.get(proc).?.?);
+    for (wrappers) |proc| try testing.expectEqual(ProcKind.checked_append, prepared.get(proc).?.?);
 
-    // Phase input changes cannot change an already-prepared summary. A fresh
-    // preparation, however, must reject this recursive cycle exactly.
+    // Closing the chain into a cycle must reject every wrapper exactly.
     const last_body = store.getProcSpecImmediate(wrappers[wrappers.len - 1]).body.get().?;
     store.getCFStmtPtr(last_body).assign_call.proc = wrappers[0];
-    var recursive = try prepareCallees(store, testing.allocator);
+    var recursive = try classifyEveryProc(store, testing.allocator);
     defer recursive.deinit();
-    for (wrappers) |proc| {
-        try testing.expectEqual(ProcKind.checked_append, prepared.kinds.get(proc).?.?);
-        try testing.expectEqual(@as(?ProcKind, null), recursive.kinds.get(proc).?);
-    }
+    for (wrappers) |proc| try testing.expectEqual(@as(?ProcKind, null), recursive.get(proc).?);
 }
 
 test "promote summaries reject ignored recursive calls in either procedure order" {
@@ -4317,10 +4300,10 @@ test "promote summaries reject ignored recursive calls in either procedure order
         } }, .test_fixture);
         f.store.getProcSpecPtr(b).args = args;
         f.store.getProcSpecPtr(b).body = .some(recursive);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(a).?);
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(b).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(a).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(b).?);
     }
 }
 
@@ -4360,9 +4343,9 @@ test "promote summaries reject discarded operations before checked append" {
             } }, .test_fixture);
         };
         f.store.getProcSpecPtr(helper).body = .some(prefix);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
-        try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(helper).?);
+        try testing.expectEqual(@as(?ProcKind, null), prepared.get(helper).?);
     }
 }
 
@@ -4375,9 +4358,9 @@ test "promote summaries do not treat an exact reserve as an append's growth step
     try testing.expectEqual(LowLevelOp.list_reserve_for_append, reserve.assign_low_level.op);
     reserve.assign_low_level.op = .list_reserve;
     reserve.assign_low_level.rc_effect = try f.store.addRcEffect(LowLevelOp.list_reserve.rcEffect());
-    var prepared = try prepareCallees(&f.store, testing.allocator);
+    var prepared = try classifyEveryProc(&f.store, testing.allocator);
     defer prepared.deinit();
-    try testing.expectEqual(@as(?ProcKind, null), prepared.kinds.get(helper).?);
+    try testing.expectEqual(@as(?ProcKind, null), prepared.get(helper).?);
 }
 
 test "promote summaries preserve direct reserve and unsafe append wrappers" {
@@ -4409,11 +4392,11 @@ test "promote summaries preserve direct reserve and unsafe append wrappers" {
             .body = .some(wrapper_body),
             .ret_layout = f.list,
         }, .none);
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
         const expected: ProcKind = if (op == .list_reserve_for_append) .reserve else .append_unsafe;
-        try testing.expectEqual(expected, prepared.kinds.get(helper).?.?);
-        try testing.expectEqual(expected, prepared.kinds.get(wrapper).?.?);
+        try testing.expectEqual(expected, prepared.get(helper).?.?);
+        try testing.expectEqual(expected, prepared.get(wrapper).?.?);
     }
 }
 
@@ -4454,11 +4437,11 @@ test "promote summary provenance distinguishes aliased reserve siblings" {
             .next = ret,
         } }, .test_fixture);
         f.store.getCFStmtPtr(reserve.next).assign_low_level.next = return_alias;
-        var prepared = try prepareCallees(&f.store, testing.allocator);
+        var prepared = try classifyEveryProc(&f.store, testing.allocator);
         defer prepared.deinit();
         try testing.expectEqual(
             @as(?ProcKind, if (discard_sibling) null else .checked_append),
-            prepared.kinds.get(helper).?,
+            prepared.get(helper).?,
         );
     }
 }

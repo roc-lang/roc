@@ -636,6 +636,151 @@ const ParamSolver = struct {
     }
 };
 
+/// For `solveParams`' worklists: which candidates read each procedure's
+/// masks, which procedures publish one mask together, and the queue of
+/// candidates to examine again.
+const Dependents = struct {
+    /// Per procedure, the candidate slots whose uses read its masks (a
+    /// direct call of it, or a packing of it), in `readers[reader_start[p]..
+    /// reader_start[p + 1]]`.
+    reader_start: []u32,
+    readers: []u32,
+    /// Per procedure, the procedures it shares a published mask with.
+    partner_start: []u32,
+    partners: []u32,
+    queued: []bool,
+    queue: std.ArrayList(u32) = .empty,
+    head: usize = 0,
+    pending: std.ArrayList(u32) = .empty,
+
+    const Pair = struct { key: u32, value: u32 };
+
+    fn build(
+        allocator: Allocator,
+        store: *const LirStore,
+        proc_count: usize,
+        candidates: []const u32,
+        proc_uses: []const ProcUses,
+        published: []const PublishedPair,
+    ) Allocator.Error!Dependents {
+        var edges = std.ArrayList(Pair).empty;
+        defer edges.deinit(allocator);
+        for (proc_uses, 0..) |*uses, slot| {
+            for (uses.reads.stmts) |stmt_id| {
+                const stmt = store.getCFStmt(stmt_id);
+                const read: ProcId = if (stmt == .assign_call)
+                    stmt.assign_call.proc
+                else if (Packing.of(store, stmt_id) != null)
+                    packingProc(store, stmt_id)
+                else
+                    continue;
+                try edges.append(allocator, .{ .key = @backingInt(read), .value = @intCast(slot) });
+            }
+        }
+        var pairs = std.ArrayList(Pair).empty;
+        defer pairs.deinit(allocator);
+        for (published) |pair| {
+            try pairs.append(allocator, .{ .key = @backingInt(pair.worker), .value = @backingInt(pair.variant) });
+            try pairs.append(allocator, .{ .key = @backingInt(pair.variant), .value = @backingInt(pair.worker) });
+        }
+        var self: Dependents = .{
+            .reader_start = undefined,
+            .readers = undefined,
+            .partner_start = undefined,
+            .partners = undefined,
+            .queued = try allocator.alloc(bool, candidates.len),
+        };
+        errdefer allocator.free(self.queued);
+        @memset(self.queued, false);
+        self.reader_start, self.readers = try group(allocator, proc_count, edges.items);
+        errdefer allocator.free(self.reader_start);
+        errdefer allocator.free(self.readers);
+        self.partner_start, self.partners = try group(allocator, proc_count, pairs.items);
+        return self;
+    }
+
+    /// `items` grouped by key, each group sorted and without repeats.
+    fn group(allocator: Allocator, key_count: usize, items: []Pair) Allocator.Error!struct { []u32, []u32 } {
+        std.mem.sort(Pair, items, {}, struct {
+            fn lessThan(_: void, a: Pair, b: Pair) bool {
+                if (a.key != b.key) return a.key < b.key;
+                return a.value < b.value;
+            }
+        }.lessThan);
+        var count: usize = 0;
+        for (items, 0..) |item, index| {
+            if (index != 0 and std.meta.eql(items[index - 1], item)) continue;
+            items[count] = item;
+            count += 1;
+        }
+        const start = try allocator.alloc(u32, key_count + 1);
+        errdefer allocator.free(start);
+        const values = try allocator.alloc(u32, count);
+        var cursor: usize = 0;
+        for (0..key_count + 1) |key| {
+            start[key] = @intCast(cursor);
+            while (cursor < count and items[cursor].key == key) cursor += 1;
+        }
+        for (items[0..count], values) |item, *value| value.* = item.value;
+        return .{ start, values };
+    }
+
+    fn deinit(self: *Dependents, allocator: Allocator) void {
+        allocator.free(self.reader_start);
+        allocator.free(self.readers);
+        allocator.free(self.partner_start);
+        allocator.free(self.partners);
+        allocator.free(self.queued);
+        self.queue.deinit(allocator);
+        self.pending.deinit(allocator);
+    }
+
+    /// Queue every candidate, in order, for a fresh fixpoint.
+    fn queueAll(self: *Dependents, allocator: Allocator) Allocator.Error!void {
+        self.queue.clearRetainingCapacity();
+        self.head = 0;
+        for (0..self.queued.len) |slot| try self.queue.append(allocator, @intCast(slot));
+        @memset(self.queued, true);
+    }
+
+    fn next(self: *Dependents) ?u32 {
+        if (self.head == self.queue.items.len) return null;
+        const slot = self.queue.items[self.head];
+        self.head += 1;
+        self.queued[slot] = false;
+        return slot;
+    }
+
+    fn queueReaders(self: *Dependents, allocator: Allocator, proc: u32) Allocator.Error!void {
+        for (self.readers[self.reader_start[proc]..self.reader_start[proc + 1]]) |slot| {
+            if (self.queued[slot]) continue;
+            self.queued[slot] = true;
+            try self.queue.append(allocator, slot);
+        }
+    }
+
+    const Combine = enum { intersect, unite };
+
+    /// `masks[proc]` changed: carry the change to every procedure sharing
+    /// a published mask with it, and queue the readers of each.
+    fn changed(self: *Dependents, allocator: Allocator, masks: []u64, proc: u32, comptime combine: Combine) Allocator.Error!void {
+        self.pending.clearRetainingCapacity();
+        try self.pending.append(allocator, proc);
+        while (self.pending.pop()) |member| {
+            try self.queueReaders(allocator, member);
+            for (self.partners[self.partner_start[member]..self.partner_start[member + 1]]) |partner| {
+                const shared = switch (combine) {
+                    .intersect => masks[partner] & masks[member],
+                    .unite => masks[partner] | masks[member],
+                };
+                if (masks[partner] == shared) continue;
+                masks[partner] = shared;
+                try self.pending.append(allocator, partner);
+            }
+        }
+    }
+};
+
 /// The candidate positions of a procedure: its function-valued parameters
 /// within the mask's reach, other than the erased ABI's reuse input, which
 /// the body repacks or releases.
@@ -744,80 +889,69 @@ fn solveParamsCountingUses(
     };
     defer solver.deinit();
 
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (candidates.items, proc_uses.items) |index, *uses| {
-            const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
-            var remaining = masks[index];
-            while (remaining != 0) {
-                const position: u6 = @intCast(@ctz(remaining));
-                remaining &= remaining - 1;
-                if (try solver.escapes(uses, GuardedList.at(args, position), false)) {
-                    masks[index] &= ~(@as(u64, 1) << position);
-                    changed = true;
-                }
-            }
-            const deferred_ok = switch (store.getProcSpecImmediate(@fromBackingInt(index)).abi) {
-                .erased_callable, .erased_record => true,
-                .roc => false,
-            };
-            if (uses.fields) |fields| for (fields) |field| {
-                if (field.index >= mask_positions) continue;
-                const bit = @as(u64, 1) << @intCast(field.index);
-                if (field_masks[index] & bit == 0) continue;
-                if (try solver.escapes(uses, field.local, deferred_ok)) {
-                    field_masks[index] &= ~bit;
-                    changed = true;
-                }
-            };
-        }
-        for (published) |pair| {
-            const worker = @backingInt(pair.worker);
-            const variant = @backingInt(pair.variant);
-            const shared = masks[worker] & masks[variant];
-            if (masks[worker] != shared or masks[variant] != shared) {
-                masks[worker] = shared;
-                masks[variant] = shared;
-                changed = true;
+    var deps = try Dependents.build(allocator, store, proc_count, candidates.items, proc_uses.items, published);
+    defer deps.deinit(allocator);
+
+    // The greatest fixpoint: a candidate is examined again only when a mask
+    // its uses read loses a bit.
+    for (published) |pair| {
+        try deps.changed(allocator, masks, @backingInt(pair.worker), .intersect);
+        try deps.changed(allocator, masks, @backingInt(pair.variant), .intersect);
+    }
+    try deps.queueAll(allocator);
+    while (deps.next()) |slot| {
+        const index = candidates.items[slot];
+        const uses = &proc_uses.items[slot];
+        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
+        const old_mask = masks[index];
+        var remaining = old_mask;
+        while (remaining != 0) {
+            const position: u6 = @intCast(@ctz(remaining));
+            remaining &= remaining - 1;
+            if (try solver.escapes(uses, GuardedList.at(args, position), false)) {
+                masks[index] &= ~(@as(u64, 1) << position);
             }
         }
+        const deferred_ok = switch (store.getProcSpecImmediate(@fromBackingInt(index)).abi) {
+            .erased_callable, .erased_record => true,
+            .roc => false,
+        };
+        const old_field_mask = field_masks[index];
+        if (uses.fields) |fields| for (fields) |field| {
+            if (field.index >= mask_positions) continue;
+            const bit = @as(u64, 1) << @intCast(field.index);
+            if (field_masks[index] & bit == 0) continue;
+            if (try solver.escapes(uses, field.local, deferred_ok)) field_masks[index] &= ~bit;
+        };
+        if (field_masks[index] != old_field_mask) try deps.queueReaders(allocator, index);
+        if (masks[index] != old_mask) try deps.changed(allocator, masks, index, .intersect);
     }
 
-    changed = true;
-    while (changed) {
-        changed = false;
-        for (candidates.items, proc_uses.items) |index, *uses| {
-            const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
-            var remaining = candidate_masks[index] & ~reuse_masks[index];
-            while (remaining != 0) {
-                const position: u6 = @intCast(@ctz(remaining));
-                remaining &= remaining - 1;
-                if (try solver.reusesCapture(uses, GuardedList.at(args, position))) {
-                    reuse_masks[index] |= @as(u64, 1) << position;
-                    changed = true;
-                }
-            }
-            if (uses.fields) |fields| for (fields) |field| {
-                if (field.index >= mask_positions) continue;
-                const bit = @as(u64, 1) << @intCast(field.index);
-                if (field_reuse_masks[index] & bit != 0) continue;
-                if (try solver.reusesCapture(uses, field.local)) {
-                    field_reuse_masks[index] |= bit;
-                    changed = true;
-                }
-            };
-        }
-        for (published) |pair| {
-            const worker = @backingInt(pair.worker);
-            const variant = @backingInt(pair.variant);
-            const shared = reuse_masks[worker] | reuse_masks[variant];
-            if (reuse_masks[worker] != shared or reuse_masks[variant] != shared) {
-                reuse_masks[worker] = shared;
-                reuse_masks[variant] = shared;
-                changed = true;
+    // The least fixpoint, likewise examining a candidate again only when a
+    // reuse mask its uses read gains a bit.
+    try deps.queueAll(allocator);
+    while (deps.next()) |slot| {
+        const index = candidates.items[slot];
+        const uses = &proc_uses.items[slot];
+        const args = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(index)).args);
+        const old_mask = reuse_masks[index];
+        var remaining = candidate_masks[index] & ~old_mask;
+        while (remaining != 0) {
+            const position: u6 = @intCast(@ctz(remaining));
+            remaining &= remaining - 1;
+            if (try solver.reusesCapture(uses, GuardedList.at(args, position))) {
+                reuse_masks[index] |= @as(u64, 1) << position;
             }
         }
+        const old_field_mask = field_reuse_masks[index];
+        if (uses.fields) |fields| for (fields) |field| {
+            if (field.index >= mask_positions) continue;
+            const bit = @as(u64, 1) << @intCast(field.index);
+            if (field_reuse_masks[index] & bit != 0) continue;
+            if (try solver.reusesCapture(uses, field.local)) field_reuse_masks[index] |= bit;
+        };
+        if (field_reuse_masks[index] != old_field_mask) try deps.queueReaders(allocator, index);
+        if (reuse_masks[index] != old_mask) try deps.changed(allocator, reuse_masks, index, .unite);
     }
 
     for (0..proc_count) |index| {
@@ -956,7 +1090,7 @@ fn flowSuccessors(
 /// A qualifying packing and what rewriting it into a frame packing changes.
 const FrameSite = struct {
     pack: CFStmtId,
-    /// The packing's target and its aliases, sorted.
+    /// The packing's target and its aliases.
     group: []LocalId,
     /// The capture record, when it holds reference-counted data that the
     /// callable's death must release.
@@ -1058,7 +1192,10 @@ const SiteSolver = struct {
     layouts: *const layout_mod.Store,
     facts: *const ProcFacts,
     graph: *const FlowGraph,
+    /// The live statements of the packing last solved, as a set and as a
+    /// list. Between packings the set is empty.
     live: std.DynamicBitSetUnmanaged = .{},
+    live_nodes: std.ArrayList(u32) = .empty,
     work: std.ArrayList(u32) = .empty,
     group: std.ArrayList(LocalId) = .empty,
     /// Set by `usesQualify` when some use may hand the heap callable to a
@@ -1067,6 +1204,7 @@ const SiteSolver = struct {
 
     fn deinit(self: *SiteSolver) void {
         self.live.deinit(self.allocator);
+        self.live_nodes.deinit(self.allocator);
         self.work.deinit(self.allocator);
         self.group.deinit(self.allocator);
     }
@@ -1118,27 +1256,35 @@ const SiteSolver = struct {
 
     /// Solve where the callable `pack` builds is live: a statement is live
     /// when a path from it reaches a use of the group without passing the
-    /// packing again.
+    /// packing again. Fills `live_nodes` too; `clearLiveness` empties both
+    /// again.
     fn solveLiveness(self: *SiteSolver, pack_node: u32) Allocator.Error!void {
-        const count = self.graph.stmts.items.len;
-        try self.live.resize(self.allocator, count, false);
-        self.live.unsetAll();
+        try self.live.resize(self.allocator, self.graph.stmts.items.len, false);
         self.work.clearRetainingCapacity();
         for (self.group.items) |member| {
             for (self.facts.uses.of(member)) |stmt_id| {
                 const node = self.graph.index.get(stmt_id) orelse continue;
-                if (self.live.isSet(node)) continue;
-                self.live.set(node);
-                try self.work.append(self.allocator, node);
+                try self.markLive(node);
             }
         }
         while (self.work.pop()) |node| {
             for (self.graph.predecessors(node)) |pred| {
-                if (pred == pack_node or self.live.isSet(pred)) continue;
-                self.live.set(pred);
-                try self.work.append(self.allocator, pred);
+                if (pred == pack_node) continue;
+                try self.markLive(pred);
             }
         }
+    }
+
+    fn markLive(self: *SiteSolver, node: u32) Allocator.Error!void {
+        if (self.live.isSet(node)) return;
+        self.live.set(node);
+        try self.live_nodes.append(self.allocator, node);
+        try self.work.append(self.allocator, node);
+    }
+
+    fn clearLiveness(self: *SiteSolver) void {
+        for (self.live_nodes.items) |node| self.live.unset(node);
+        self.live_nodes.clearRetainingCapacity();
     }
 
     fn liveAfter(self: *const SiteSolver, node: u32) bool {
@@ -1155,6 +1301,7 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
     const graph = solver.graph;
     // A packing control never reaches builds nothing.
     const pack_node = graph.index.get(pack) orelse return null;
+    defer solver.clearLiveness();
     try solver.solveLiveness(pack_node);
 
     var release: ?LocalId = null;
@@ -1183,10 +1330,14 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
         }
     }
 
+    // The deaths leave the packing or a live statement, in no particular
+    // order: `rewriteSites` sorts them.
+    const live_nodes = solver.live_nodes.items;
+    const pack_live = solver.live.isSet(pack_node);
     var deaths = std.ArrayList([2]CFStmtId).empty;
-    for (graph.stmts.items, 0..) |stmt_id, node_index| {
-        const node: u32 = @intCast(node_index);
-        if (node != pack_node and !solver.live.isSet(node)) continue;
+    for (0..live_nodes.len + @intFromBool(!pack_live)) |position| {
+        const node = if (position < live_nodes.len) live_nodes[position] else pack_node;
+        const stmt_id = graph.stmts.items[node];
         const first = deaths.items.len;
         for (graph.successors(node)) |successor| {
             if (solver.live.isSet(successor)) continue;
@@ -1198,7 +1349,6 @@ fn solveSite(solver: *SiteSolver, arena: Allocator, pack: CFStmtId) Allocator.Er
         }
     }
     const group = try arena.dupe(LocalId, solver.group.items);
-    std.mem.sort(LocalId, group, {}, BodyClone.localIdLessThan);
     return .{ .pack = pack, .group = group, .release = release, .deaths = try deaths.toOwnedSlice(arena), .dynamic = packing.dynamic };
 }
 
@@ -1324,7 +1474,8 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
     std.mem.sort(Death, deaths.items, {}, struct {
         fn lessThan(_: void, a: Death, b: Death) bool {
             if (a.edge[0] != b.edge[0]) return @backingInt(a.edge[0]) < @backingInt(b.edge[0]);
-            return @backingInt(a.edge[1]) < @backingInt(b.edge[1]);
+            if (a.edge[1] != b.edge[1]) return @backingInt(a.edge[1]) < @backingInt(b.edge[1]);
+            return @backingInt(a.subject) < @backingInt(b.subject);
         }
     }.lessThan);
     var start: usize = 0;
@@ -1344,6 +1495,10 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         start = end;
     }
 
+    var site_locals = collections.DenseMapUnmanaged(LocalId, void).empty;
+    defer site_locals.deinit(allocator);
+    for (sites) |site| for (site.group) |local| try site_locals.put(allocator, local, {});
+
     var dropped = collections.DenseMapUnmanaged(CFStmtId, CFStmtId).empty;
     defer dropped.deinit(allocator);
     const body = store.getProcSpecImmediate(proc_id).body.get() orelse frameInvariant("rewriting the frame sites of a procedure with no body");
@@ -1353,10 +1508,10 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
         while (try walk.next()) |stmt_id| {
             const stmt = store.getCFStmt(stmt_id);
             switch (stmt) {
-                inline .incref, .decref, .free => |rc| if (siteOf(sites, rc.value) != null) try dropped.put(allocator, stmt_id, rc.next),
+                inline .incref, .decref, .free => |rc| if (site_locals.contains(rc.value)) try dropped.put(allocator, stmt_id, rc.next),
                 .assign_call_erased => |call_stmt| {
                     var call = store.stmtRow(call_stmt.data);
-                    if (siteOf(sites, call.closure) == null) continue;
+                    if (!site_locals.contains(call.closure)) continue;
                     if (!call.reuse_closure and !call.result_reuse) continue;
                     call.reuse_closure = false;
                     call.result_reuse = false;
@@ -1365,7 +1520,7 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
                 },
                 .dyn => |dyn_stmt| {
                     var op = store.stmtRow(dyn_stmt.data);
-                    if (op != .call_erased or siteOf(sites, op.call_erased.closure) == null) continue;
+                    if (op != .call_erased or !site_locals.contains(op.call_erased.closure)) continue;
                     if (!op.call_erased.reuse_closure and !op.call_erased.result_reuse) continue;
                     op.call_erased.reuse_closure = false;
                     op.call_erased.result_reuse = false;
@@ -1455,12 +1610,26 @@ fn rewriteSites(allocator: Allocator, store: *LirStore, proc_id: ProcId, sites: 
     }
 
     if (dropped.count() == 0) return;
+    // Point every dropped statement at the first kept statement after it,
+    // so a run of dropped statements is followed once.
+    {
+        var chain = std.ArrayList(*CFStmtId).empty;
+        defer chain.deinit(allocator);
+        var it = dropped.iterator();
+        while (it.next()) |entry| {
+            chain.clearRetainingCapacity();
+            var cursor = entry.value_ptr;
+            while (dropped.getPtr(cursor.*)) |next| {
+                try chain.append(allocator, cursor);
+                cursor = next;
+            }
+            for (chain.items) |link| link.* = cursor.*;
+        }
+    }
     const Resolve = struct {
         dropped: *const collections.DenseMapUnmanaged(CFStmtId, CFStmtId),
         fn call(self: @This(), id: CFStmtId) CFStmtId {
-            var target = id;
-            while (self.dropped.get(target)) |next| target = next;
-            return target;
+            return self.dropped.get(id) orelse id;
         }
     };
     const resolve: Resolve = .{ .dropped = &dropped };
@@ -1604,17 +1773,6 @@ fn releaseReuse(store: *LirStore, pack: CFStmtId, reuse: ?LocalId, next: CFStmtI
         .rc = try rcHelperRef(store, .decref, store.localLayout(local)),
         .next = next,
     } }, releaseOrigin(store, pack, local));
-}
-
-fn siteOf(sites: []const FrameSite, local: LocalId) ?*const FrameSite {
-    for (sites) |*site| {
-        if (std.sort.binarySearch(LocalId, site.group, local, struct {
-            fn order(needle: LocalId, item: LocalId) std.math.Order {
-                return std.math.order(@backingInt(needle), @backingInt(item));
-            }
-        }.order) != null) return site;
-    }
-    return null;
 }
 
 // Tests
