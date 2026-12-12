@@ -252,10 +252,9 @@ pub const TargetConfig = struct {
     /// consumers drop them and the rest keep them and skip the analysis.
     immortal_string_literals: bool = false,
     /// Direct-call inlining scope for SpecConstr's value-aware clones.
-    /// Optimized builds use `.all_calls`; dev builds use `.no_calls`
-    /// so post-check time and emitted program size stay bounded. Consulted
-    /// only when `inline_mode` is not `.none`, since that is what gates
-    /// SpecConstr itself.
+    /// Optimized builds use `.all_calls`. Consulted only when `inline_mode`
+    /// runs SpecConstr; `.wrappers_and_source_single_use` requires
+    /// `.no_calls` (`specConstrCloneInlining`).
     spec_constr_clone_inlining: SpecConstrCloneInlining = .all_calls,
     inline_expects: InlineExpectMode = .run,
     /// Whether ARC may consume a dead Box lender while unboxing.
@@ -1474,6 +1473,23 @@ pub const InlineMode = postcheck.SolvedInline.Mode;
 pub const SpecConstrCloneInlining = postcheck.MonotypeLifted.SpecConstr.CloneInlining;
 pub const InlineExpectMode = postcheck.SolvedLirLower.InlineExpectMode;
 
+/// SpecConstr's clone-inlining scope under `target`'s inline mode, or null
+/// when that mode runs no SpecConstr. `.wrappers_and_source_single_use`
+/// inlines a body at its module's one source call, which every program lowers
+/// once per specialization of the function holding it; a SpecConstr clone
+/// that inlined that function at several calls in one body would copy the
+/// call, so a consumer selecting that mode selects `.no_calls`.
+fn specConstrCloneInlining(target: TargetConfig) ?SpecConstrCloneInlining {
+    return switch (target.inline_mode) {
+        .none, .procedures => null,
+        .wrappers => target.spec_constr_clone_inlining,
+        .wrappers_and_source_single_use => switch (target.spec_constr_clone_inlining) {
+            .no_calls => .no_calls,
+            .all_calls => base.invariant("source single-use inlining requires SpecConstr clone inlining `.no_calls`", .{}),
+        },
+    };
+}
+
 /// One consumer's explicit share of a shared producer program: the producer
 /// root positions it is responsible for, and whether it materializes the
 /// producer's layout, static-data and runtime-schema requests.
@@ -2002,10 +2018,10 @@ pub fn prepareMonotypeToSolved(prepared: PreparedMonotype) Allocator.Error!Prepa
         .executor = target.post_check_executor,
         .metrics_out = spec_constr_metrics,
     };
-    var procedure_usage = if (target.inline_mode != .none and target.inline_mode != .procedures) blk: {
+    var procedure_usage = if (specConstrCloneInlining(target)) |clone_inlining| blk: {
         var spec_constr_timing_scope = PipelineStageScope.begin(target.timing, .spec_constr);
         defer spec_constr_timing_scope.end();
-        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, target.spec_constr_clone_inlining, spec_constr_options);
+        const usage = try postcheck.MonotypeLifted.SpecConstr.runAndCollectProcedureUsageWithOptions(allocator, &lifted, clone_inlining, spec_constr_options);
         spec_constr_timing_scope.end();
         break :blk usage;
     } else postcheck.MonotypeLifted.SpecConstr.OwnedProcedureUsage.empty(allocator);
