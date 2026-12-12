@@ -243,6 +243,7 @@ VAR NAME MISSING `$` - syntax_grab_bag.md:146:6:146:12
 NAME NOT IN SCOPE - syntax_grab_bag.md:147:9:147:13
 NAME NOT IN SCOPE - syntax_grab_bag.md:158:2:158:11
 NAME NOT IN SCOPE - syntax_grab_bag.md:178:63:178:69
+DUPLICATE DEFINITION - syntax_grab_bag.md:179:2:179:7
 NAME NOT IN SCOPE - syntax_grab_bag.md:179:42:179:48
 INVALID ASSIGNMENT TO ITSELF - syntax_grab_bag.md:179:50:179:55
 NAME NOT IN SCOPE - syntax_grab_bag.md:183:3:183:7
@@ -660,6 +661,27 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 178 63) (end 178 69) (annotation error) (line-text "\trecord = { foo: 123, bar: \"Hello\", baz: tag, qux: Ok(world), punned }"))))
 	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 179 2) (end 179 7))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "syntax_grab_bag.md") (start 179 2) (end 179 7) (annotation error) (line-text "\ttuple = (123, \"World\", tag, Ok(world), (nested, tuple), [1, 2, 3])"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "tuple")
+			(reflow " was already defined in ")
+			(source-location
+				(file "syntax_grab_bag.md")
+				(line 201)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "syntax_grab_bag.md") (start 201 1) (end 201 25) (annotation dim) (line-text "tuple : Value((a, b, c))"))))
+	(report
 		(severity runtime_error)
 		(title "Name Not In Scope")
 		(region (start 179 42) (end 179 48))
@@ -694,7 +716,9 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 			(annotated symbol-unqualified "tag1")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "tag")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "syntax_grab_bag.md") (start 183 3) (end 183 7) (annotation error) (line-text "\t\ttag1,"))))
@@ -984,13 +1008,23 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 		(document
 			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Green, Red]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
@@ -1000,13 +1034,23 @@ DECLARATION HAS NO VALUE - syntax_grab_bag.md:201:1:201:25
 		(document
 			(source-region (file "syntax_grab_bag.md") (start 99 3) (end 99 8) (annotation error) (line-text "\t\t\"foo\" => # After arrow comment"))
 			(line-break)
-			(reflow "The type was determined to be:")
+			(reflow "Other code expects this to have the type:")
 			(line-break)
 			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "[Blue, Green, Red, ..d] where [d.is_eq : d, d -> Bool]")
-			(annotation-end)))
+			(annotation-end)
+			(line-break)
+			(line-break)
+			(reflow "String literals can only have the type")
+			(reflow " ")
+			(annotated code "Str")
+			(reflow ", or another type with a")
+			(reflow " ")
+			(annotated code "from_quote")
+			(reflow " ")
+			(reflow "method.")))
 	(report
 		(severity runtime_error)
 		(title "Type Mismatch")
