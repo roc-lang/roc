@@ -2157,6 +2157,159 @@ const CompileTimeRequestScheduler = struct {
     }
 };
 
+/// `std.testing.allocator` with every in-place resize refused, counting the
+/// bytes it hands out: every growth allocates anew, the same way on every run.
+const NeverExtendingByteCounter = struct {
+    bytes: usize = 0,
+
+    fn allocator(self: *NeverExtendingByteCounter) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *NeverExtendingByteCounter = @ptrCast(@alignCast(raw));
+        self.bytes += len;
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Schedule a module of `count` procedures in which `f_i` calls `f_(i-1)`,
+/// with one compile-time root `c_i = f_i(0)` per procedure, and report the
+/// bytes the scheduler allocated.
+fn issue13523ChainScheduleBytes(count: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
+    if (!builtin.is_test) unreachable; // test scaffolding: only test blocks call this
+    const gpa = std.testing.allocator;
+    const key = testCheckedModuleKey(7);
+    const digest = key.digest();
+
+    var templates = CheckedProcedureTemplateTable{};
+    defer templates.deinit(gpa);
+    var bindings = TopLevelProcedureBindingTable.initEmpty();
+    defer bindings.deinit(gpa);
+    var refs = ResolvedValueRefTable{};
+    defer refs.deinit(gpa);
+    var roots = CompileTimeRootTable{};
+    defer roots.deinit(gpa);
+    var requests = std.ArrayList(RootRequest).empty;
+    defer requests.deinit(gpa);
+
+    for (0..count) |i| {
+        const index: u32 = @intCast(i);
+        // f_i's one lookup is the call of f_(i-1).
+        var resolved: ResolvedValueRefTableRef = .{};
+        if (i > 0) {
+            const callee: TopLevelProcedureBindingRef = @fromBackingInt(index - 1);
+            const ref_id = try refs.append(gpa, .{
+                .expr = @fromBackingInt(index),
+                .ref = .{ .top_level_proc = .{
+                    .binding = .{ .top_level = .{ .artifact = digest, .binding = callee } },
+                    .runtime_result_provenance = null,
+                } },
+                .checked_ty = @fromBackingInt(0),
+            });
+            resolved = .{ .start = @intCast(refs.template_refs.len()), .len = 1 };
+            _ = try refs.template_refs.append(gpa, ref_id);
+        }
+        try templates.appendTemplate(gpa, .{
+            .proc_base = @fromBackingInt(index),
+            .template_id = @fromBackingInt(index),
+            .body = .{ .entry_wrapper = @fromBackingInt(index) },
+            .checked_fn_scheme = @fromBackingInt(0),
+            .checked_fn_root = @fromBackingInt(0),
+            .static_dispatch_plans = .{},
+            .direct_dispatch_plans = .{},
+            .dispatch_relations = .{},
+            .resolved_value_refs = resolved,
+            .top_level_value_uses = .{},
+            .nested_proc_sites = .{},
+            .target = .comptime_only,
+        });
+        const template = templates.templateRef(digest, @fromBackingInt(index));
+        _ = try bindings.appendDirect(gpa, @fromBackingInt(0), .{ .artifact = digest, .proc_base = template.proc_base }, template);
+
+        const root_id: ComptimeRootId = @fromBackingInt(index);
+        const source: RootSource = .{ .expr = @fromBackingInt(@as(u32, @intCast(count + i))) };
+        _ = try roots.roots.append(gpa, .{
+            .id = root_id,
+            .module_idx = 0,
+            .kind = .constant,
+            .source = source,
+            .pattern = .none,
+            .expr = .none,
+            .checked_type = @fromBackingInt(0),
+            .request_eligibility = .eligible,
+            .payload = .pending,
+        });
+        try requests.append(gpa, .{
+            .order = index,
+            .module_idx = 0,
+            .kind = .compile_time_constant,
+            .source = source,
+            .compile_time_root = .some(root_id),
+            .checked_type = @fromBackingInt(0),
+            .abi = .compile_time,
+            .exposure = .private,
+            .procedure_template = template,
+        });
+    }
+
+    var static_dispatch_plans: static_dispatch.StaticDispatchPlanTable = .{};
+    var platform_required_bindings: PlatformRequiredBindingTable = .{};
+    var callable_eval_templates: CallableEvalTemplateTable = .{};
+    var hoisted_constants: HoistedConstTable = .{};
+    var const_templates: ConstTemplateTable = .{};
+
+    var counted: NeverExtendingByteCounter = .{};
+    const scheduled = try collectCompileTimeRootRequests(
+        counted.allocator(),
+        requests.items,
+        false,
+        0,
+        key,
+        &.{},
+        &roots,
+        &templates,
+        &static_dispatch_plans,
+        &refs,
+        &bindings,
+        &platform_required_bindings,
+        &callable_eval_templates,
+        &hoisted_constants,
+        &const_templates,
+    );
+    defer counted.allocator().free(scheduled);
+    // No root reads another, so every root keeps its declaration order.
+    try std.testing.expectEqual(count, scheduled.len);
+    for (scheduled, 0..) |request, i| try std.testing.expectEqual(@as(u32, @intCast(i)), request.order);
+    return counted.bytes;
+}
+
+test "issue 13523: compile-time request scheduling walks a shared call chain once" {
+    // https://github.com/roc-lang/roc/issues/13523
+    // Every root calls into one chain of procedures. Scheduling them must
+    // not walk the whole chain again for every root: quadrupling the chain
+    // and its roots must about quadruple the scheduler's work, with room for
+    // buffer growth, not multiply it by sixteen.
+    const small = try issue13523ChainScheduleBytes(256);
+    const large = try issue13523ChainScheduleBytes(1024);
+    if (large > small * 8) {
+        std.debug.print(
+            "compile-time request scheduling allocated {d} and {d} bytes for chains of 256 and 1024 procedures\n",
+            .{ small, large },
+        );
+        return error.CompileTimeRequestSchedulingGrewSuperlinearly;
+    }
+}
+
 fn compileTimeRootIdForRequest(
     compile_time_roots: *const CompileTimeRootTable,
     request: RootRequest,
@@ -22629,6 +22782,20 @@ fn literalRequirementTypeIdentity(
     return hasher.finalResult();
 }
 
+/// The root recorded for the literal requirement type identity `identity`,
+/// recording `ty` the first time the identity is seen. Two roots with one
+/// identity hold one type (`literalRequirementTypeIdentity`).
+fn typeRootForIdentity(
+    allocator: Allocator,
+    type_roots: *std.AutoHashMapUnmanaged([32]u8, CheckedTypeId),
+    identity: [32]u8,
+    ty: CheckedTypeId,
+) Allocator.Error!CheckedTypeId {
+    const slot = try type_roots.getOrPut(allocator, identity);
+    if (!slot.found_existing) slot.value_ptr.* = ty;
+    return slot.value_ptr.*;
+}
+
 /// Whether the scheme `key` names (a template's own, or a generalized local
 /// scope's) or one enclosing it quantifies the variable whose identity origin
 /// is `origin`.
@@ -22899,6 +23066,12 @@ fn publishLiteralArgumentRoots(
     var scope_states = std.AutoHashMapUnmanaged(ScopeKey, ScopeState).empty;
     var identity_orderer = CheckedIdentityOrderer.init(allocator, names, store);
     defer identity_orderer.deinit();
+    // The one root each literal requirement type identity is recorded at.
+    // Requirements forwarded along a chain of edges then name a few roots
+    // that each edge instantiates once, rather than one root per
+    // requirement that each edge clones again.
+    var type_roots = std.AutoHashMapUnmanaged([32]u8, CheckedTypeId).empty;
+    defer type_roots.deinit(allocator);
     defer {
         var it = scope_states.valueIterator();
         while (it.next()) |state| {
@@ -22975,10 +23148,11 @@ fn publishLiteralArgumentRoots(
                 .numeral, .quote => bodies.literalConversion(plan.node).ty,
                 .constant_instance => unreachable, // `literalKindOfPlan` names a literal's conversion
             };
-            const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = try literalRequirementTypeIdentity(store, &identity_orderer, ty) });
+            const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+            const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
             if (slot.found_existing) continue;
             slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
-            try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = ty, .edge = .literal, .callee_requirement = 0 });
+            try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
         }
     }
     // Each polymorphic constant's own value is a literal requirement of its
@@ -23036,10 +23210,11 @@ fn publishLiteralArgumentRoots(
         const entry = try scope_states.getOrPut(allocator, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const site: LiteralSite = .{ .module = owner_artifact, .node = @backingInt(root.id), .kind = .constant_instance };
-        const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = try literalRequirementTypeIdentity(store, &identity_orderer, ty) });
+        const identity = try literalRequirementTypeIdentity(store, &identity_orderer, ty);
+        const slot = try entry.value_ptr.index.getOrPut(allocator, .{ .site = site, .ty = identity });
         if (slot.found_existing) checkedArtifactInvariant("a polymorphic constant's own value was required twice", .{});
         slot.value_ptr.* = @intCast(entry.value_ptr.list.items.len);
-        try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = ty, .edge = .literal, .callee_requirement = 0 });
+        try entry.value_ptr.list.append(allocator, .{ .site = site, .ty = try typeRootForIdentity(allocator, &type_roots, identity, ty), .edge = .literal, .callee_requirement = 0 });
         try polymorphic_constants.append(allocator, .{
             .template = template_index,
             .requirement = slot.value_ptr.*,
@@ -23759,6 +23934,14 @@ fn publishLiteralArgumentRoots(
     }.get;
     var formals = std.ArrayListUnmanaged(CheckedTypeId).empty;
     defer formals.deinit(allocator);
+    const EdgeType = struct {
+        instance: ?LiteralRequirementInstance,
+        instantiated_is_flex: bool,
+        ty: CheckedTypeId,
+        identity: [32]u8,
+    };
+    var edge_types = collections.DenseMapUnmanaged(CheckedTypeId, EdgeType).empty;
+    defer edge_types.deinit(allocator);
     // The edges instantiating each of this module's scopes, so an edge is
     // revisited only when its callee's literal requirements grow.
     var callers = std.AutoHashMapUnmanaged(ScopeKey, std.ArrayListUnmanaged(u32)).empty;
@@ -23830,23 +24013,39 @@ fn publishLiteralArgumentRoots(
             for (callee.vars) |variable| try formals.append(allocator, if (projector) |p| try p.project(variable) else variable);
             var substitution: ?CheckedTypeSubstitution = if (edge.subst.len != 0) CheckedTypeSubstitution.init(allocator, formals.items, edge.subst) else null;
             defer if (substitution) |*s| s.deinit();
+            // The callee's requirements name few distinct types: each is
+            // instantiated and classified once for this edge.
+            edge_types.clearRetainingCapacity();
             var j: u32 = @intCast(args.items.len);
             // A self-recursive edge appends to the list it instantiates.
             while (j < liveObligations(callee, &scope_states).len) : (j += 1) {
                 const obligation = liveObligations(callee, &scope_states)[j];
-                const projected = if (projector) |p| try p.project(obligation.ty) else obligation.ty;
-                const instantiated = if (substitution) |*s| try store.cloneCheckedTypeRootSubstituting(allocator, projected, s) else projected;
-                // A type that names no variable is closed, and so is one
-                // whose every variable is decided at the edge: its root
-                // converts the literal at the type those variables seal to.
-                const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
-                    try literalRequirementInstance(store, &identity_orderer, templates, edge.scope, instantiated)
-                else
-                    null;
+                const edge_type = try edge_types.getOrPut(allocator, obligation.ty);
+                if (!edge_type.found_existing) {
+                    const projected = if (projector) |p| try p.project(obligation.ty) else obligation.ty;
+                    const instantiated = if (substitution) |*s| try store.cloneCheckedTypeRootSubstituting(allocator, projected, s) else projected;
+                    // A type that names no variable is closed, and so is one
+                    // whose every variable is decided at the edge: its root
+                    // converts the literal at the type those variables seal to.
+                    const instance: ?LiteralRequirementInstance = if (try store.rootContainsIdentityVariables(instantiated))
+                        try literalRequirementInstance(store, &identity_orderer, templates, edge.scope, instantiated)
+                    else
+                        null;
+                    const closed = instance == null or instance.? == .decided;
+                    const sealed_ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
+                    const identity = try literalRequirementTypeIdentity(store, &identity_orderer, sealed_ty);
+                    edge_type.value_ptr.* = .{
+                        .instance = instance,
+                        .instantiated_is_flex = store.payloadTag(instantiated) == .flex,
+                        .ty = try typeRootForIdentity(allocator, &type_roots, identity, sealed_ty),
+                        .identity = identity,
+                    };
+                }
+                const instance = edge_type.value_ptr.instance;
+                const ty = edge_type.value_ptr.ty;
                 const constant_instance = obligation.site.kind == .constant_instance;
                 const closed = instance == null or instance.? == .decided;
-                const ty = if (closed) try sealDecidedVariables(allocator, store, instantiated) else instantiated;
-                const key: ObligationKey = .{ .site = obligation.site, .ty = try literalRequirementTypeIdentity(store, &identity_orderer, ty) };
+                const key: ObligationKey = .{ .site = obligation.site, .ty = edge_type.value_ptr.identity };
                 // A variable that no scheme around the edge quantifies and
                 // that is not decided is fixed by no use. When that variable
                 // is the literal's own type, it is the conversion's
@@ -23858,7 +24057,7 @@ fn publishLiteralArgumentRoots(
                 // A polymorphic constant read at such a type is its
                 // instance at the sealed type, as a literal is converted
                 // there (design.md "Polymorphic Constants").
-                if (unfixed and !constant_instance and store.payloadTag(instantiated) == .flex) {
+                if (unfixed and !constant_instance and edge_type.value_ptr.instantiated_is_flex) {
                     try args.append(allocator, .unbound);
                     continue;
                 }
