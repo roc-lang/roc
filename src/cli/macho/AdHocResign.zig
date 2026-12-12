@@ -53,9 +53,15 @@ pub fn resign(io: std.Io, gpa: Allocator, arena: Allocator, path: []const u8) Er
     while (i < header.ncmds) : (i += 1) {
         if (offset + @sizeOf(macho.load_command) > cmds_buf.len) return error.UnexpectedEof;
         const lc: *align(8) macho.load_command = @ptrCast(@alignCast(cmds_buf.ptr + offset));
+        // Each command is a whole number of 8-byte words inside the
+        // commands, so the next one is aligned and every cast below reads
+        // only the command's own bytes.
+        if (lc.cmdsize < @sizeOf(macho.load_command) or lc.cmdsize % 8 != 0 or lc.cmdsize > cmds_buf.len - offset) return error.UnexpectedEof;
         if (lc.cmd == .CODE_SIGNATURE) {
+            if (lc.cmdsize < @sizeOf(macho.linkedit_data_command)) return error.UnexpectedEof;
             cs_cmd = @ptrCast(lc);
         } else if (lc.cmd == .SEGMENT_64) {
+            if (lc.cmdsize < @sizeOf(macho.segment_command_64)) return error.UnexpectedEof;
             const seg: *align(8) macho.segment_command_64 = @ptrCast(lc);
             if (std.mem.eql(u8, seg.segName(), "__TEXT")) {
                 text_seg = seg;

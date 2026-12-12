@@ -529,10 +529,13 @@ fn findPlatformSysroot(allocator: std.mem.Allocator, std_io: std.Io, platform_fi
     return sysroot_path;
 }
 
-/// Discover frameworks in a directory and add -framework flags for each.
+/// Discover frameworks in a directory and link the stub of each.
 /// This allows platforms to control their framework dependencies by choosing
 /// which frameworks to bundle in their sysroot.
 /// Only links frameworks that have a .tbd file (skips header-only frameworks).
+/// Each stub is passed by its path rather than by `-framework` and its name:
+/// the name is the platform's directory name, which LLD could read as a
+/// response file or an option, and a path can always be given literally.
 fn discoverAndLinkFrameworks(allocator: std.mem.Allocator, std_io: std.Io, args: *std.array_list.Managed([]const u8), frameworks_dir: []const u8) LinkError!void {
     var dir = std.Io.Dir.cwd().openDir(std_io, frameworks_dir, .{ .iterate = true }) catch {
         // No frameworks directory - that's fine, just skip
@@ -555,13 +558,28 @@ fn discoverAndLinkFrameworks(allocator: std.mem.Allocator, std_io: std.Io, args:
             const tbd_path1 = std.fs.path.join(allocator, &.{ frameworks_dir, entry.name, tbd_name }) catch return LinkError.OutOfMemory;
             const tbd_path2 = std.fs.path.join(allocator, &.{ frameworks_dir, entry.name, "Versions", "Current", tbd_name }) catch return LinkError.OutOfMemory;
 
-            const has_tbd = std.Io.Dir.cwd().access(std_io, tbd_path1, .{}) catch std.Io.Dir.cwd().access(std_io, tbd_path2, .{}) catch null;
-            if (has_tbd == null) continue; // Skip frameworks without TBD files
+            const tbd_path = if (std.Io.Dir.cwd().access(std_io, tbd_path1, .{})) tbd_path1 else |_| if (std.Io.Dir.cwd().access(std_io, tbd_path2, .{})) tbd_path2 else |_| continue; // Skip frameworks without TBD files
 
-            const fw_name_copy = allocator.dupe(u8, fw_name) catch return LinkError.OutOfMemory;
-            try args.append("-framework");
-            try args.append(fw_name_copy);
+            try args.append(try lldPath(allocator, tbd_path));
         }
+    }
+}
+
+/// `path` as an LLD argument that names that file and nothing else. LLD
+/// expands any argument starting with `@` as a response file, wherever it
+/// appears, and reads a positional argument starting with `-` as an option,
+/// so a path starting with either is given relative to `.` instead.
+fn lldPath(arena: std.mem.Allocator, path: []const u8) LinkError![]const u8 {
+    if (path.len == 0 or (path[0] != '@' and path[0] != '-')) return path;
+    return std.fmt.allocPrint(arena, "." ++ std.fs.path.sep_str ++ "{s}", .{path}) catch LinkError.OutOfMemory;
+}
+
+/// Every LLD argument roc builds is one roc means literally: no response
+/// file is ever passed, so none starts with `@`.
+fn assertNoResponseFiles(args: []const []const u8) void {
+    if (!std.debug.runtime_safety) return;
+    for (args) |arg| {
+        if (arg.len != 0 and arg[0] == '@') base.invariant("LLD argument {s} would be expanded as a response file", .{arg});
     }
 }
 
@@ -588,9 +606,9 @@ fn appendPlatformFile(
         try args.append(whole_arg);
     } else if (is_macos and try isStaticArchive(ctx.io.std_io, platform_file)) {
         try args.append("-force_load");
-        try args.append(platform_file);
+        try args.append(try lldPath(ctx.arena, platform_file));
     } else {
-        try args.append(platform_file);
+        try args.append(try lldPath(ctx.arena, platform_file));
     }
 }
 
@@ -617,6 +635,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
     const target_os = config.target_os orelse builtin.target.os.tag;
     const target_arch = config.target_arch orelse builtin.target.cpu.arch;
     const is_shared_lib = config.output_kind == .shared_lib;
+    const output_path = try lldPath(ctx.arena, config.output_path);
     const target_is_elf = switch (roc_target.classifyOs(target_os)) {
         .linux, .freebsd, .openbsd, .netbsd => true,
         .macos, .windows, .other => false,
@@ -637,7 +656,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Suppress LLD warnings
             if (suppress_linker_warnings) {
@@ -677,17 +696,17 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             const platform_sysroot = try findPlatformSysroot(ctx.arena, ctx.io.std_io, config.platform_files_dir);
             if (platform_sysroot) |sysroot| {
                 try args.append("-syslibroot");
-                try args.append(sysroot);
+                try args.append(try lldPath(ctx.arena, sysroot));
 
                 // Add framework search path to help linker resolve framework dependencies
                 const fw_path = std.fs.path.join(ctx.arena, &.{ sysroot, "System", "Library", "Frameworks" }) catch return LinkError.OutOfMemory;
                 try args.append("-F");
-                try args.append(fw_path);
+                try args.append(try lldPath(ctx.arena, fw_path));
 
                 // Add library path for libobjc and other usr/lib dependencies
                 const lib_path = std.fs.path.join(ctx.arena, &.{ sysroot, "usr", "lib" }) catch return LinkError.OutOfMemory;
                 try args.append("-L");
-                try args.append(lib_path);
+                try args.append(try lldPath(ctx.arena, lib_path));
 
                 // Auto-discover and link all frameworks bundled in the platform sysroot.
                 // This keeps the compiler generic - platforms explicitly control their
@@ -696,7 +715,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
                 try args.append("-lSystem");
             } else {
                 try args.append("-Z");
-                try args.append(try embeddedLinkInput(ctx, config, libsystem_tbd, libsystem_tbd_digest, "libSystem.tbd"));
+                try args.append(try lldPath(ctx.arena, try embeddedLinkInput(ctx, config, libsystem_tbd, libsystem_tbd_digest, "libSystem.tbd")));
             }
 
             // ELF resolves an undefined weak reference to null; Mach-O needs
@@ -717,7 +736,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Prevent hidden linker behaviour -- only explicit platfor mdependencies
             try args.append("-nostdlib");
@@ -867,14 +886,14 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
             // This is needed when linking Zig-compiled code (like platform hosts) that uses
             // the MinGW ABI, which requires ___chkstk_ms for functions with large stack frames.
             if (target_arch == .x86_64) {
-                try args.append(try embeddedLinkInput(ctx, config, &stack_probe.object, stack_probe.digest, "stack_probe.obj"));
+                try args.append(try lldPath(ctx.arena, try embeddedLinkInput(ctx, config, &stack_probe.object, stack_probe.digest, "stack_probe.obj")));
             }
         },
         .freebsd, .openbsd, .netbsd => {
             try args.append("ld.lld");
 
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Prevent hidden linker behaviour -- only explicit platform dependencies
             try args.append("-nostdlib");
@@ -929,7 +948,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Don't look for _start or _main entry point - we export specific functions
             try args.append("--no-entry");
@@ -1066,7 +1085,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
             // Add output argument
             try args.append("-o");
-            try args.append(config.output_path);
+            try args.append(output_path);
 
             // Suppress LLD warnings
             if (suppress_linker_warnings) {
@@ -1104,7 +1123,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
         }
         for (config.platform_files_pre) |platform_file| {
             if (config.lazy_platform_archives) {
-                try args.append(platform_file);
+                try args.append(try lldPath(ctx.arena, platform_file));
             } else {
                 try appendPlatformFile(ctx, &args, platform_file, is_macos, is_windows);
             }
@@ -1116,7 +1135,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
 
     // Add object files (Roc shim libraries - don't need --whole-archive)
     for (config.object_files) |obj_file| {
-        try args.append(obj_file);
+        try args.append(try lldPath(ctx.arena, obj_file));
     }
 
     // Add platform-provided files that come after object files
@@ -1134,7 +1153,7 @@ pub fn buildLinkArgs(ctx: *CliCtx, config: LinkConfig) LinkError!std.array_list.
         }
         for (config.platform_files_post) |platform_file| {
             if (lazy_post) {
-                try args.append(platform_file);
+                try args.append(try lldPath(ctx.arena, platform_file));
             } else {
                 try appendPlatformFile(ctx, &args, platform_file, is_macos, is_windows);
             }
@@ -1169,6 +1188,7 @@ pub fn link(ctx: *CliCtx, config: LinkConfig) LinkError!void {
         std.log.debug("  {s}", .{arg});
     }
 
+    assertNoResponseFiles(args.items);
     const lld_start = now(ctx.io.std_io);
     const outcome = try embedded_lld.link(ctx.gpa, config.target_format, args.items, .{
         .can_exit_early = config.can_exit_early,
@@ -1242,10 +1262,12 @@ pub fn linkWasmObjectsRelocatable(
     try args.append("-r");
     if (options.strip_debug) try args.append("--strip-debug");
     try args.append("-o");
-    try args.append(output_path);
+    try args.append(try lldPath(ctx.arena, output_path));
     if (options.whole_archive) try args.append("--whole-archive");
-    try args.appendSlice(input_paths);
+    for (input_paths) |input_path| try args.append(try lldPath(ctx.arena, input_path));
     if (options.whole_archive) try args.append("--no-whole-archive");
+
+    assertNoResponseFiles(args.items);
 
     const outcome = try embedded_lld.link(ctx.gpa, .wasm, args.items, .{
         .can_exit_early = false,
@@ -1802,6 +1824,54 @@ test "macOS platform archives use scoped force_load" {
     const force_idx = findArg(args.items, "-force_load") orelse return error.MissingForceLoad;
     try std.testing.expect(force_idx + 1 < args.items.len);
     try std.testing.expectEqualStrings(archive_path, args.items[force_idx + 1]);
+}
+
+test "paths starting with @ or - reach LLD as paths" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A platform sysroot bundling frameworks whose names LLD would otherwise
+    // read as a response file and as an option.
+    for ([_][]const u8{ "@evil", "-evil" }) |name| {
+        var buf: [128]u8 = undefined;
+        const tbd = try std.fmt.bufPrint(&buf, "macos-sysroot/System/Library/Frameworks/{s}.framework/{s}.tbd", .{ name, name });
+        try tmp.dir.createDirPath(std.testing.io, std.fs.path.dirname(tbd).?);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = tbd, .data = "" });
+    }
+    try tmp.dir.createDirPath(std.testing.io, "macos-sysroot/usr/lib");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "macos-sysroot/usr/lib/libSystem.tbd", .data = "" });
+    const files_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(files_dir);
+
+    var arena_instance = collections.SingleThreadArena.init(std.testing.allocator);
+    defer arena_instance.deinit();
+
+    var io = Io.create(std.testing.io);
+    var ctx = CliCtx.init(std.testing.allocator, arena_instance.allocator(), &io, .build);
+    ctx.initIo();
+    defer ctx.deinit();
+
+    const args = try buildLinkArgs(&ctx, .{
+        .target_format = .macho,
+        .target_os = .macos,
+        .target_arch = .x86_64,
+        .output_path = "@out",
+        .object_files = &.{"-app.o"},
+        .platform_files_dir = files_dir,
+    });
+
+    for (args.items) |arg| {
+        try std.testing.expect(arg.len == 0 or arg[0] != '@');
+    }
+    try std.testing.expect(findArg(args.items, "-framework") == null);
+    const sep = std.fs.path.sep_str;
+    const out_idx = findArg(args.items, "-o") orelse return error.MissingOutput;
+    try std.testing.expectEqualStrings("." ++ sep ++ "@out", args.items[out_idx + 1]);
+    _ = findArg(args.items, "." ++ sep ++ "-app.o") orelse return error.MissingObject;
+    for ([_][]const u8{ "@evil", "-evil" }) |name| {
+        const tbd = try std.fmt.allocPrint(ctx.arena, "{s}" ++ sep ++ "macos-sysroot" ++ sep ++ "System" ++ sep ++ "Library" ++ sep ++ "Frameworks" ++ sep ++ "{s}.framework" ++ sep ++ "{s}.tbd", .{ files_dir, name, name });
+        _ = findArg(args.items, tbd) orelse return error.MissingFramework;
+    }
 }
 
 test "macOS non-archive platform files are passed directly" {

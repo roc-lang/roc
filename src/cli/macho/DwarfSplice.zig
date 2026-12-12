@@ -111,7 +111,7 @@ pub fn spliceDwarf(gpa: Allocator, io: Io, exe_path: []const u8, obj_path: []con
     // Every defined symbol in the object's __text section, sorted by object
     // address. Each one anchors the byte range up to the next symbol; ranges
     // whose symbol did not survive into the executable were dead-stripped.
-    const obj_strtab_end = symtab.stroff + symtab.strsize;
+    const obj_strtab_end = @as(u64, symtab.stroff) + symtab.strsize;
     if (obj_strtab_end > obj_bytes.len) return SpliceError.UnexpectedEof;
     var text_symbols: std.ArrayList(TextSymbol) = .empty;
     defer text_symbols.deinit(gpa);
@@ -198,13 +198,36 @@ const LoadCommandWalker = struct {
         };
     }
 
+    /// The fewest bytes a well-formed `cmd` at the start of `bytes` takes:
+    /// its fixed fields and, for a segment, its section headers. Each
+    /// command is a whole number of 8-byte words, so the next one is
+    /// aligned.
+    fn minCommandSize(bytes: []const u8, cmd: macho.LC) u64 {
+        return switch (cmd) {
+            .SEGMENT_64 => if (bytes.len < seg_cmd_size) seg_cmd_size else seg_cmd_size + @as(u64, std.mem.bytesToValue(macho.segment_command_64, bytes[0..seg_cmd_size]).nsects) * sect_size,
+            .SYMTAB => @sizeOf(macho.symtab_command),
+            .DYSYMTAB => @sizeOf(macho.dysymtab_command),
+            .DYLD_INFO, .DYLD_INFO_ONLY => @sizeOf(macho.dyld_info_command),
+            .CODE_SIGNATURE,
+            .SEGMENT_SPLIT_INFO,
+            .FUNCTION_STARTS,
+            .DATA_IN_CODE,
+            .DYLIB_CODE_SIGN_DRS,
+            .LINKER_OPTIMIZATION_HINT,
+            .DYLD_EXPORTS_TRIE,
+            .DYLD_CHAINED_FIXUPS,
+            => @sizeOf(macho.linkedit_data_command),
+            else => @sizeOf(macho.load_command),
+        };
+    }
+
     fn next(self: *LoadCommandWalker) SpliceError!?Entry {
         if (self.remaining == 0) return null;
         if (self.offset + @sizeOf(macho.load_command) > self.end or self.end > self.bytes.len) {
             return SpliceError.UnexpectedEof;
         }
         const lc = std.mem.bytesToValue(macho.load_command, self.bytes[self.offset..][0..@sizeOf(macho.load_command)]);
-        if (lc.cmdsize < @sizeOf(macho.load_command) or self.offset + lc.cmdsize > self.end) {
+        if (lc.cmdsize < minCommandSize(self.bytes[self.offset..self.end], lc.cmd) or lc.cmdsize % 8 != 0 or lc.cmdsize > self.end - self.offset) {
             return SpliceError.UnexpectedEof;
         }
         const entry = Entry{
@@ -231,10 +254,10 @@ fn readNlists(gpa: Allocator, bytes: []const u8, symtab: macho.symtab_command) S
 
 fn strtabName(bytes: []const u8, symtab: macho.symtab_command, n_strx: u32) ?[]const u8 {
     if (n_strx == 0) return null;
-    const start: usize = symtab.stroff + n_strx;
+    const start = @as(u64, symtab.stroff) + n_strx;
     if (start >= bytes.len) return null;
-    const end = std.mem.findScalarPos(u8, bytes, start, 0) orelse return null;
-    if (end > symtab.stroff + symtab.strsize) return null;
+    const end = std.mem.findScalarPos(u8, bytes, @intCast(start), 0) orelse return null;
+    if (end > @as(u64, symtab.stroff) + symtab.strsize) return null;
     return bytes[start..end];
 }
 

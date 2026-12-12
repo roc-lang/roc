@@ -521,13 +521,24 @@ pub const View = struct {
         if (trailer.host_size > trailer_offset or trailer.linkedit_offset > trailer.host_size) return error.InvalidRecord;
         if (trailer.linkedit_offset % page_size != 0 or trailer.page_hash_count != trailer.linkedit_offset / page_size) return error.InvalidRecord;
         if (trailer.symbols_offset % 8 != 0 or trailer.provides_offset % 8 != 0 or trailer.page_hashes_offset % 16 != 0) return error.InvalidRecord;
-        if (trailer.symbols_offset + @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol) > trailer_offset) return error.InvalidRecord;
-        if (trailer.provides_offset + @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord) > trailer_offset) return error.InvalidRecord;
-        if (trailer.strings_offset + trailer.strings_size > trailer_offset or trailer.strings_size == 0) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.symbols_offset, @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.provides_offset, @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.strings_offset, trailer.strings_size) or trailer.strings_size == 0) return error.InvalidRecord;
         if (bytes[@intCast(trailer.strings_offset + trailer.strings_size - 1)] != 0) return error.InvalidRecord;
-        if (trailer.page_hashes_offset + @as(u64, trailer.page_hash_count) * 32 > trailer_offset) return error.InvalidRecord;
-        if (trailer.text_offset + trailer.text_size > trailer.linkedit_offset) return error.InvalidRecord;
-        return .{ .bytes = bytes, .trailer = trailer };
+        if (!fits(trailer_offset, trailer.page_hashes_offset, @as(u64, trailer.page_hash_count) * 32)) return error.InvalidRecord;
+        if (!fits(trailer.linkedit_offset, trailer.text_offset, trailer.text_size)) return error.InvalidRecord;
+        const view: View = .{ .bytes = bytes, .trailer = trailer };
+        // A patch link reads the host's load commands.
+        var parsed: Executable.Parsed = undefined;
+        _ = parsed.parse(view.host()) catch return error.InvalidRecord;
+        // Every name lies in the string table, which ends with a NUL.
+        for (view.symbols()) |symbol| {
+            if (symbol.name >= trailer.strings_size) return error.InvalidRecord;
+        }
+        for (view.provides()) |provide| {
+            if (provide.name >= trailer.strings_size) return error.InvalidRecord;
+        }
+        return view;
     }
 
     /// The host executable's bytes up to its code signature.
@@ -665,7 +676,7 @@ pub const Executable = struct {
             if ((cputype != macho.CPU_TYPE_ARM64 and cputype != macho.CPU_TYPE_X86_64) or (filetype != macho.MH_EXECUTE and filetype != macho.MH_DYLIB)) return error.InvalidExecutable;
             const ncmds = std.mem.readInt(u32, bytes[16..20], .little);
             const sizeofcmds = std.mem.readInt(u32, bytes[20..24], .little);
-            if (32 + @as(u64, sizeofcmds) > bytes.len) return error.InvalidExecutable;
+            if (!fits(bytes.len, 32, sizeofcmds) or sizeofcmds > std.math.maxInt(u32) - 32) return error.InvalidExecutable;
             var exe: Executable = .{
                 .header = .{ .ncmds = ncmds, .sizeofcmds = sizeofcmds, .flags = std.mem.readInt(u32, bytes[24..28], .little) },
                 .arm64 = cputype == macho.CPU_TYPE_ARM64,
@@ -689,14 +700,14 @@ pub const Executable = struct {
             var linkedit: ?usize = null;
             var at: u32 = 32;
             for (0..ncmds) |_| {
-                if (at + 8 > 32 + sizeofcmds) return error.InvalidExecutable;
+                if (!fits(exe.commands_end, at, 8)) return error.InvalidExecutable;
                 const cmd = std.mem.readInt(u32, bytes[at..][0..4], .little);
                 const cmdsize = std.mem.readInt(u32, bytes[at + 4 ..][0..4], .little);
-                if (cmdsize < 8 or at + cmdsize > 32 + sizeofcmds) return error.InvalidExecutable;
+                if (cmdsize < 8 or cmdsize % 8 != 0 or !fits(exe.commands_end, at, cmdsize)) return error.InvalidExecutable;
                 if (cmd == @backingInt(macho.LC.SEGMENT_64)) {
                     if (cmdsize < 72 or segment_count == max_segments) return error.InvalidExecutable;
                     const nsects = std.mem.readInt(u32, bytes[at + 64 ..][0..4], .little);
-                    if (cmdsize < 72 + nsects * 80 or section_count + nsects > max_sections) return error.InvalidExecutable;
+                    if (cmdsize < 72 + @as(u64, nsects) * 80 or nsects > max_sections - section_count) return error.InvalidExecutable;
                     const name = std.mem.sliceTo(bytes[at + 8 ..][0..16], 0);
                     self.segments[segment_count] = .{
                         .name = name,
@@ -721,7 +732,10 @@ pub const Executable = struct {
                             .offset = std.mem.readInt(u32, bytes[header + 48 ..][0..4], .little),
                             .segment = segment_count,
                         };
-                        if (section.offset != 0 and section.size != 0) exe.first_content = @min(exe.first_content, section.offset);
+                        if (section.offset != 0 and section.size != 0) {
+                            if (!fits(bytes.len, section.offset, section.size)) return error.InvalidExecutable;
+                            exe.first_content = @min(exe.first_content, section.offset);
+                        }
                         self.sections[section_count] = section;
                         section_count += 1;
                     }
@@ -795,9 +809,12 @@ pub const Executable = struct {
             const last = exe.segments[exe.linkedit];
             for (exe.segments, 0..) |segment, index| {
                 if (index == exe.linkedit) continue;
-                if (segment.fileoff + segment.filesize > last.fileoff or segment.vmaddr + segment.vmsize > last.vmaddr) return error.InvalidExecutable;
+                if (!fits(last.fileoff, segment.fileoff, segment.filesize) or !fits(last.vmaddr, segment.vmaddr, segment.vmsize)) return error.InvalidExecutable;
             }
             if (exe.first_content < exe.commands_end) return error.InvalidExecutable;
+            // Every `__LINKEDIT` piece lies in the file.
+            if (exe.linkeditEnd() > bytes.len) return error.InvalidExecutable;
+            if (exe.code_signature) |data| if (!fits(bytes.len, data.dataoff, data.datasize)) return error.InvalidExecutable;
             return exe;
         }
     };
@@ -822,6 +839,12 @@ pub const Executable = struct {
         return end;
     }
 };
+
+/// Whether `size` bytes at `offset` lie within `len` bytes, for any values:
+/// the check cannot overflow.
+fn fits(len: u64, offset: u64, size: u64) bool {
+    return offset <= len and len - offset >= size;
+}
 
 fn findSorted(list: []const []const u8, wanted: []const u8) ?usize {
     var low: usize = 0;
@@ -881,6 +904,44 @@ test "the host link object defines windows and trampolines" {
     try std.testing.expectEqual(@backingInt(UnitImage.SiteKind.pc32), alloc_site.kind);
     try std.testing.expectEqual(@as(u32, 25), alloc_site.offset);
     try std.testing.expectEqual(@as(i64, -4), alloc_site.addend);
+}
+
+test "an executable whose load commands or link-edit data overrun it does not parse" {
+    var bytes: [0x1100]u8 align(8) = @splat(0);
+    const Command = struct {
+        fn segment(out: []u8, name: []const u8, vmaddr: u64, fileoff: u64, size: u64) void {
+            std.mem.writeInt(u32, out[0..4], @backingInt(macho.LC.SEGMENT_64), .little);
+            std.mem.writeInt(u32, out[4..8], 72, .little);
+            @memcpy(out[8..][0..name.len], name);
+            std.mem.writeInt(u64, out[24..32], vmaddr, .little);
+            std.mem.writeInt(u64, out[32..40], size, .little);
+            std.mem.writeInt(u64, out[40..48], fileoff, .little);
+            std.mem.writeInt(u64, out[48..56], size, .little);
+        }
+    };
+    std.mem.writeInt(u32, bytes[0..4], macho.MH_MAGIC_64, .little);
+    std.mem.writeInt(u32, bytes[4..8], macho.CPU_TYPE_X86_64, .little);
+    std.mem.writeInt(u32, bytes[12..16], macho.MH_EXECUTE, .little);
+    std.mem.writeInt(u32, bytes[16..20], 3, .little);
+    std.mem.writeInt(u32, bytes[20..24], 72 + 72 + 24, .little);
+    Command.segment(bytes[32..], "__TEXT", 0, 0, 0x1000);
+    Command.segment(bytes[104..], "__LINKEDIT", 0x1000, 0x1000, 0x100);
+    const symtab = bytes[176..][0..24];
+    std.mem.writeInt(u32, symtab[0..4], @backingInt(macho.LC.SYMTAB), .little);
+    std.mem.writeInt(u32, symtab[4..8], 24, .little);
+    std.mem.writeInt(u32, symtab[16..20], 0x1000, .little);
+    std.mem.writeInt(u32, symtab[20..24], 0x100, .little);
+    var parsed: Executable.Parsed = undefined;
+    _ = try parsed.parse(&bytes);
+
+    // Strings past the end of the file.
+    std.mem.writeInt(u32, symtab[20..24], 0x101, .little);
+    try std.testing.expectError(error.InvalidExecutable, parsed.parse(&bytes));
+    std.mem.writeInt(u32, symtab[20..24], 0x100, .little);
+
+    // A command size that wraps the next command's offset around.
+    std.mem.writeInt(u32, bytes[32 + 4 ..][0..4], std.math.maxInt(u32) - 15, .little);
+    try std.testing.expectError(error.InvalidExecutable, parsed.parse(&bytes));
 }
 
 test "a host record round-trips its trailer" {

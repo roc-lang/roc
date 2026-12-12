@@ -234,10 +234,10 @@ pub fn finish(allocator: Allocator, exe: []const u8, provides: []const Provide, 
     // The symbol table and its strings end the file, after every section,
     // with only the file alignment's padding after them.
     if (image.symtab_offset < image.sectionsEnd()) return error.UnexpectedHostLayout;
-    const strtab_offset = image.symtab_offset + image.symbol_count * coff_symbol_size;
-    if (strtab_offset + 4 > exe.len) return error.UnexpectedHostLayout;
+    const strtab_offset: usize = @intCast(@as(u64, image.symtab_offset) + @as(u64, image.symbol_count) * coff_symbol_size);
+    if (!fits(exe.len, strtab_offset, 4)) return error.UnexpectedHostLayout;
     const strtab_size = std.mem.readInt(u32, exe[strtab_offset..][0..4], .little);
-    if (strtab_size < 4 or strtab_offset + strtab_size > exe.len) return error.UnexpectedHostLayout;
+    if (strtab_size < 4 or !fits(exe.len, strtab_offset, strtab_size)) return error.UnexpectedHostLayout;
     if (exe.len - (strtab_offset + strtab_size) >= page_size) return error.UnexpectedHostLayout;
     const strtab = exe[strtab_offset..][0..strtab_size];
     // The patch link moves the host's DWARF sections after the app, which
@@ -364,6 +364,12 @@ pub fn symbolName(field: *const [8]u8, strtab: []const u8) error{InvalidExecutab
     return std.mem.sliceTo(strtab[offset..], 0);
 }
 
+/// Whether `size` bytes at `offset` lie within `len` bytes, for any values:
+/// the check cannot overflow.
+fn fits(len: u64, offset: u64, size: u64) bool {
+    return offset <= len and len - offset >= size;
+}
+
 /// Why bytes are not a host record this compiler wrote.
 pub const ReadError = error{InvalidRecord};
 
@@ -380,11 +386,30 @@ pub const View = struct {
         if (trailer.total_size != bytes.len) return error.InvalidRecord;
         if (trailer.host_size > trailer_offset or trailer.sections_end > trailer.host_size) return error.InvalidRecord;
         if (trailer.symbols_offset % 8 != 0 or trailer.provides_offset % 8 != 0) return error.InvalidRecord;
-        if (trailer.symbols_offset + @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol) > trailer_offset) return error.InvalidRecord;
-        if (trailer.provides_offset + @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord) > trailer_offset) return error.InvalidRecord;
-        if (trailer.strings_offset + trailer.strings_size > trailer_offset or trailer.strings_size == 0) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.symbols_offset, @as(u64, trailer.symbol_count) * @sizeOf(HostSymbol))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.provides_offset, @as(u64, trailer.provide_count) * @sizeOf(ProvideRecord))) return error.InvalidRecord;
+        if (!fits(trailer_offset, trailer.strings_offset, trailer.strings_size) or trailer.strings_size == 0) return error.InvalidRecord;
         if (bytes[@intCast(trailer.strings_offset + trailer.strings_size - 1)] != 0) return error.InvalidRecord;
-        return .{ .bytes = bytes, .trailer = trailer };
+        const view: View = .{ .bytes = bytes, .trailer = trailer };
+        // A patch link reads the host's headers.
+        var parsed: Executable.Parsed = undefined;
+        const exe = parsed.parse(view.host()) catch return error.InvalidRecord;
+        if (exe.symtab_offset != trailer.sections_end) return error.InvalidRecord;
+        // The directories a patch link copies lie in a section's contents.
+        for ([_]usize{ Executable.exception_directory, Executable.base_relocation_directory }) |index| {
+            const directory = exe.directories[index];
+            if (directory.size == 0) continue;
+            const section = exe.sections[exe.sectionOf(directory.rva) orelse return error.InvalidRecord];
+            if (!fits(section.raw_size, directory.rva - section.rva, directory.size)) return error.InvalidRecord;
+        }
+        // Every name lies in the string table, which ends with a NUL.
+        for (view.symbols()) |symbol| {
+            if (symbol.name >= trailer.strings_size) return error.InvalidRecord;
+        }
+        for (view.provides()) |provide| {
+            if (provide.name >= trailer.strings_size) return error.InvalidRecord;
+        }
+        return view;
     }
 
     /// The host executable's bytes.
@@ -504,11 +529,11 @@ pub const Executable = struct {
             // Long section names are read through the string table.
             var strtab: []const u8 = &.{};
             if (exe.symtab_offset != 0) {
-                const strtab_offset = exe.symtab_offset + exe.symbol_count * coff_symbol_size;
-                if (@as(u64, strtab_offset) + 4 > bytes.len) return error.InvalidExecutable;
-                const strtab_size = std.mem.readInt(u32, bytes[strtab_offset..][0..4], .little);
-                if (strtab_size < 4 or @as(u64, strtab_offset) + strtab_size > bytes.len) return error.InvalidExecutable;
-                strtab = bytes[strtab_offset..][0..strtab_size];
+                const strtab_offset = @as(u64, exe.symtab_offset) + @as(u64, exe.symbol_count) * coff_symbol_size;
+                if (!fits(bytes.len, strtab_offset, 4)) return error.InvalidExecutable;
+                const strtab_size = std.mem.readInt(u32, bytes[@intCast(strtab_offset)..][0..4], .little);
+                if (strtab_size < 4 or !fits(bytes.len, strtab_offset, strtab_size)) return error.InvalidExecutable;
+                strtab = bytes[@intCast(strtab_offset)..][0..strtab_size];
             }
             var previous_end: u64 = 0;
             for (0..section_count) |index| {
@@ -523,7 +548,7 @@ pub const Executable = struct {
                 };
                 // Sections ascend without overlap in memory and in the file.
                 if (section.rva < previous_end) return error.InvalidExecutable;
-                previous_end = section.rva + @max(section.virtual_size, section.raw_size);
+                previous_end = @as(u64, section.rva) + @max(section.virtual_size, section.raw_size);
                 if (section.raw_size != 0 and (section.raw_offset < exe.size_of_headers or @as(u64, section.raw_offset) + section.raw_size > bytes.len)) return error.InvalidExecutable;
                 self.sections[index] = section;
             }
@@ -553,7 +578,7 @@ pub const Executable = struct {
     /// The section holding `rva`, if any.
     pub fn sectionOf(self: Executable, rva: u64) ?usize {
         for (self.sections, 0..) |section, index| {
-            if (rva >= section.rva and rva < section.rva + @max(section.virtual_size, section.raw_size)) return index;
+            if (rva >= section.rva and rva < @as(u64, section.rva) + @max(section.virtual_size, section.raw_size)) return index;
         }
         return null;
     }
@@ -670,6 +695,46 @@ test "a record reads back its symbols and provides" {
     try std.testing.expectEqual(@as(usize, 4), image.sections.len);
     try std.testing.expectEqualStrings(".debug_abbrev", image.sections[3].name);
     try std.testing.expectEqual(view.trailer.sections_end, image.sectionsEnd());
+}
+
+test "a corrupt record is not admitted" {
+    const allocator = std.testing.allocator;
+    const provides = [_]Provide{.{ .name = "roc__main", .kind = .procedure, .size = 0 }};
+    const keep = [_][]const u8{"WriteFile"};
+    const exe = try TestExecutable.encode(allocator, &.{
+        .{ .name = ".text", .bytes = &@as([16]u8, @splat(0x90)), .characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ },
+        .{ .name = procedure_section, .bytes = &@as([16]u8, @splat(0xcc)), .characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ },
+    }, &.{
+        .{ .name = "WriteFile", .section = 1, .value = 8 },
+        .{ .name = "roc__main", .section = 2, .value = 0 },
+    });
+    defer allocator.free(exe);
+    const record = try finish(allocator, exe, &provides, &keep);
+    defer allocator.free(record);
+    const view = try View.init(record);
+    const trailer_at = std.mem.alignBackward(usize, record.len - @sizeOf(Trailer), 16);
+
+    // A symbol's name outside the strings.
+    const symbol_name: usize = @intCast(view.trailer.symbols_offset + @offsetOf(HostSymbol, "name"));
+    const name = record[symbol_name..][0..4].*;
+    std.mem.writeInt(u32, record[symbol_name..][0..4], @intCast(view.trailer.strings_size), .little);
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+    record[symbol_name..][0..4].* = name;
+
+    // Strings whose end wraps around.
+    const strings_offset = trailer_at + @offsetOf(Trailer, "strings_offset");
+    const offset = record[strings_offset..][0..8].*;
+    std.mem.writeInt(u64, record[strings_offset..][0..8], std.math.maxInt(u64) - view.trailer.strings_size + 4, .little);
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+    record[strings_offset..][0..8].* = offset;
+
+    // A host whose headers do not parse.
+    const host_byte = record[0];
+    record[0] = 0;
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+    record[0] = host_byte;
+
+    _ = try View.init(record);
 }
 
 test "a host whose DWARF sections do not end its section table is not admitted" {

@@ -501,7 +501,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     const shnum = readU16(exe, 60);
     const shstrndx = readU16(exe, 62);
     if (phentsize != phdr_size or shentsize != 64 or shstrndx >= shnum) return error.UnexpectedHostLayout;
-    if (phoff + @as(u64, phnum) * phdr_size > exe.len or shoff + @as(u64, shnum) * 64 > exe.len) return error.UnexpectedHostLayout;
+    if (!fits(exe.len, phoff, @as(u64, phnum) * phdr_size) or !fits(exe.len, shoff, @as(u64, shnum) * 64)) return error.UnexpectedHostLayout;
     if (phnum + spare_phdrs > phdr_capacity) return error.UnexpectedHostLayout;
 
     // The first loadable segment maps file offset 0; the reserved table
@@ -517,7 +517,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
         const vaddr = readU64(exe, at + 16);
         const memsz = readU64(exe, at + 40);
         if (offset == 0 and first_delta == null) first_delta = vaddr;
-        host_end = @max(host_end, vaddr + memsz);
+        host_end = @max(host_end, std.math.add(u64, vaddr, memsz) catch return error.UnexpectedHostLayout);
     }
     const delta = first_delta orelse return error.UnexpectedHostLayout;
     if (host_end > app_base) return error.HostTooLarge;
@@ -542,7 +542,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
         const offset = readU64(exe, at + 24);
         const size = readU64(exe, at + 32);
         if (std.mem.eql(u8, name, reserve_section_name)) {
-            if (size != phdr_capacity * phdr_size or addr != offset + delta) return error.UnexpectedHostLayout;
+            if (size != phdr_capacity * phdr_size or addr != (std.math.add(u64, offset, delta) catch return error.UnexpectedHostLayout)) return error.UnexpectedHostLayout;
             reserve_offset = offset;
         } else if (std.mem.eql(u8, name, procedure_section_name)) {
             procedure_section = .{ addr, offset };
@@ -569,6 +569,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     }
     const table_offset = reserve_offset orelse return error.UnexpectedHostLayout;
     if (build_id_size == 0) return error.UnexpectedHostLayout;
+    if (!fits(exe.len, table_offset, phdr_capacity * phdr_size)) return error.UnexpectedHostLayout;
 
     // Move the program header table into the reserved space, with spares.
     const new_phnum = phnum + spare_phdrs;
@@ -706,7 +707,7 @@ pub fn finish(allocator: Allocator, exe: []u8, provides: []const []const u8, kee
     for (0..shnum) |index| {
         const at = index * 64;
         if (readU32(sht, at + 4) == SHT_NOBITS) continue;
-        if (readU64(sht, at + 24) + readU64(sht, at + 32) > shoff) return error.UnexpectedHostLayout;
+        if (!fits(shoff, readU64(sht, at + 24), readU64(sht, at + 32))) return error.UnexpectedHostLayout;
     }
     var host_len: u64 = shoff;
     var moved_strtab: ?[]const u8 = null;
@@ -825,26 +826,58 @@ pub const View = struct {
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic) or header.version != format_version) return error.InvalidRecord;
         if (header.total_size != bytes.len or header.host_offset != host_offset) return error.InvalidRecord;
-        if (host_offset + header.host_size > bytes.len) return error.InvalidRecord;
+        if (!fits(bytes.len, host_offset, header.host_size) or header.host_size < 64) return error.InvalidRecord;
+        const host_bytes = bytes[host_offset..][0..@intCast(header.host_size)];
         if (header.symbols_offset % 8 != 0 or header.provides_offset % 4 != 0) return error.InvalidRecord;
-        if (@as(u64, header.symbols_offset) + @as(u64, header.symbol_count) * @sizeOf(HostSymbol) > bytes.len) return error.InvalidRecord;
-        if (@as(u64, header.provides_offset) + @as(u64, header.provide_count) * 4 > bytes.len) return error.InvalidRecord;
-        if (@as(u64, header.strings_offset) + header.strings_size > bytes.len or header.strings_size == 0) return error.InvalidRecord;
+        if (!fits(bytes.len, header.symbols_offset, @as(u64, header.symbol_count) * @sizeOf(HostSymbol))) return error.InvalidRecord;
+        if (!fits(bytes.len, header.provides_offset, @as(u64, header.provide_count) * 4)) return error.InvalidRecord;
+        if (!fits(bytes.len, header.strings_offset, header.strings_size) or header.strings_size == 0) return error.InvalidRecord;
         if (bytes[header.strings_offset + header.strings_size - 1] != 0) return error.InvalidRecord;
-        if (header.phdr_offset + @as(u64, header.phnum) * phdr_size > header.host_size) return error.InvalidRecord;
-        if (header.sht_offset % 8 != 0 or header.sht_offset + @as(u64, header.shnum) * 64 > bytes.len) return error.InvalidRecord;
-        if (header.build_id_offset + header.build_id_size > header.host_size) return error.InvalidRecord;
+        if (!fits(header.host_size, header.phdr_offset, @as(u64, header.phnum) * phdr_size)) return error.InvalidRecord;
+        if (header.phnum < 2 or header.first_spare > header.phnum - 2) return error.InvalidRecord;
+        if (header.sht_offset % 8 != 0 or !fits(bytes.len, header.sht_offset, @as(u64, header.shnum) * 64)) return error.InvalidRecord;
+        if (!fits(header.host_size, header.build_id_offset, header.build_id_size)) return error.InvalidRecord;
         if (header.host_end_vaddr > app_base) return error.InvalidRecord;
         const kind = std.enums.fromInt(Kind, header.kind) orelse return error.InvalidRecord;
         if (kind.positionIndependent()) {
-            if (header.windows_offset % 8 != 0 or @as(u64, header.windows_offset) + @as(u64, header.provide_count) * @sizeOf(Window) > bytes.len) return error.InvalidRecord;
-            if (header.dynamic_offset >= header.host_size or header.rela_offset + header.rela_size > header.host_size or header.rela_section >= header.shnum) return error.InvalidRecord;
+            if (header.windows_offset % 8 != 0 or !fits(bytes.len, header.windows_offset, @as(u64, header.provide_count) * @sizeOf(Window))) return error.InvalidRecord;
+            if (!fits(header.host_size, header.rela_offset, header.rela_size) or header.rela_section >= header.shnum) return error.InvalidRecord;
+            const last_entry = @max(header.rela_entry, header.relasz_entry);
+            if (!fits(header.host_size, header.dynamic_offset, (@as(u64, last_entry) + 1) * 16)) return error.InvalidRecord;
         }
-        if (header.host_size < 64) return error.InvalidRecord;
-        const machine = readU16(bytes[host_offset..], 18);
+        const machine = readU16(host_bytes, 18);
         if (machine != EM_X86_64 and machine != EM_AARCH64) return error.InvalidRecord;
-        if (readU16(bytes[host_offset..], 16) != @as(u16, if (kind.positionIndependent()) ET_DYN else ET_EXEC)) return error.InvalidRecord;
-        return .{ .bytes = bytes, .header = header };
+        if (readU16(host_bytes, 16) != @as(u16, if (kind.positionIndependent()) ET_DYN else ET_EXEC)) return error.InvalidRecord;
+        const view: View = .{ .bytes = bytes, .header = header };
+
+        // The sections a patch link copies from: each must lie in the
+        // host's bytes, and the string table must end them.
+        if (header.shstrndx >= header.shnum or !view.sectionInHost(header.shstrndx)) return error.InvalidRecord;
+        for ([_]u32{ header.debug_line_index, header.debug_info_index, header.debug_abbrev_index }) |index| {
+            if (index != 0 and (index >= header.shnum or !view.sectionInHost(index))) return error.InvalidRecord;
+        }
+        if (header.symtab_index != 0) {
+            if (header.symtab_index >= header.shnum or header.strtab_index >= header.shnum) return error.InvalidRecord;
+            if (!view.sectionInHost(header.symtab_index)) return error.InvalidRecord;
+            const strtab = view.section(header.strtab_index);
+            if (strtab.offset > header.host_size or header.host_size - strtab.offset != strtab.size) return error.InvalidRecord;
+        }
+
+        // Every name lies in the string table, which ends with a NUL.
+        for (view.symbols()) |symbol| {
+            if (symbol.name >= header.strings_size) return error.InvalidRecord;
+        }
+        const name_offsets: [*]const u32 = @ptrCast(@alignCast(bytes.ptr + header.provides_offset));
+        for (name_offsets[0..header.provide_count]) |offset| {
+            if (offset >= header.strings_size) return error.InvalidRecord;
+        }
+        return view;
+    }
+
+    /// Whether section `index`'s contents lie in the host's bytes.
+    fn sectionInHost(self: View, index: u32) bool {
+        const header = self.section(index);
+        return header.type == SHT_NOBITS or fits(self.header.host_size, header.offset, header.size);
     }
 
     /// Whether the host is an AArch64 executable rather than an x86_64 one.
@@ -969,8 +1002,14 @@ fn findSorted(list: []const []const u8, wanted: []const u8) ?usize {
 }
 
 fn sliceAt(bytes: []const u8, offset: u64, size: u64) ?[]const u8 {
-    if (offset > bytes.len or bytes.len - offset < size) return null;
+    if (!fits(bytes.len, offset, size)) return null;
     return bytes[@intCast(offset)..][0..@intCast(size)];
+}
+
+/// Whether `size` bytes at `offset` lie within `len` bytes, for any values:
+/// the check cannot overflow.
+fn fits(len: u64, offset: u64, size: u64) bool {
+    return offset <= len and len - offset >= size;
 }
 
 fn readU16(bytes: []const u8, at: usize) u16 {
@@ -1021,6 +1060,54 @@ const STT_OBJECT = 1;
 const STT_FUNC = 2;
 const STT_SECTION = 3;
 const STV_HIDDEN = 2;
+
+test "a record whose ranges overrun it is not admitted" {
+    // A record of a fixed executable with four program headers, one
+    // (null) section and an empty string table.
+    const host_size = 64 + 4 * phdr_size;
+    const sht_offset = std.mem.alignForward(u64, host_offset + host_size, 8);
+    const strings_offset = sht_offset + 64;
+    const total = std.mem.alignForward(u64, strings_offset + 1, 16);
+    const record = try std.testing.allocator.alignedAlloc(u8, .@"16", total);
+    defer std.testing.allocator.free(record);
+    @memset(record, 0);
+    std.mem.writeInt(u16, record[host_offset + 16 ..][0..2], ET_EXEC, .little);
+    std.mem.writeInt(u16, record[host_offset + 18 ..][0..2], EM_X86_64, .little);
+    var header = std.mem.zeroes(Header);
+    header.magic = magic;
+    header.version = format_version;
+    header.host_offset = host_offset;
+    header.host_size = host_size;
+    header.phdr_offset = 64;
+    header.phnum = 4;
+    header.shnum = 1;
+    header.sht_offset = sht_offset;
+    header.strings_offset = @intCast(strings_offset);
+    header.strings_size = 1;
+    header.kind = @backingInt(Kind.executable);
+    header.total_size = total;
+    @memcpy(record[0..@sizeOf(Header)], std.mem.asBytes(&header));
+    _ = try View.init(record);
+
+    // A program header table whose end wraps around.
+    var wrapped = header;
+    wrapped.phdr_offset = std.math.maxInt(u64) - 8;
+    @memcpy(record[0..@sizeOf(Header)], std.mem.asBytes(&wrapped));
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+
+    // A build id whose end wraps around.
+    wrapped = header;
+    wrapped.build_id_offset = std.math.maxInt(u64);
+    wrapped.build_id_size = 2;
+    @memcpy(record[0..@sizeOf(Header)], std.mem.asBytes(&wrapped));
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+
+    // A section index past the section header table.
+    wrapped = header;
+    wrapped.shstrndx = 1;
+    @memcpy(record[0..@sizeOf(Header)], std.mem.asBytes(&wrapped));
+    try std.testing.expectError(error.InvalidRecord, View.init(record));
+}
 
 test "the host link object defines each provide at its window" {
     const allocator = std.testing.allocator;
