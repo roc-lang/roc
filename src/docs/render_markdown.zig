@@ -325,6 +325,13 @@ const RenderCtx = struct {
     /// Set once the first level-1 heading is skipped (it is rendered as the
     /// page title by `renderArticleBody`).
     h1_consumed: bool = false,
+    /// `renderInline`'s stack of open links and emphasis, kept here so its
+    /// capacity is reused across every inline run of the document.
+    inline_frames: std.ArrayList(InlineFrame) = .empty,
+
+    fn deinit(self: *RenderCtx) void {
+        self.inline_frames.deinit(self.gpa);
+    }
 
     /// Writes the block indent followed by `rest`, which carries both the
     /// extra spaces of any nesting inside another block element and the
@@ -359,6 +366,7 @@ pub fn renderTitleInline(
         .articles = articles,
         .slugger = &slugger,
     };
+    defer rctx.deinit();
     try renderInline(&rctx, article.title);
 }
 
@@ -382,6 +390,7 @@ pub fn renderArticleBody(
         .slugger = &slugger,
         .langref_base = langref_base,
     };
+    defer rctx.deinit();
 
     // Page title (rendered from the first `# ` heading; the heading itself is
     // skipped while rendering the body so it is not duplicated).
@@ -422,6 +431,7 @@ pub fn renderDocComment(
         .block_indent = block_indent,
         .doc_comment = refs,
     };
+    defer rctx.deinit();
     try renderBlocks(&rctx, lines.items);
 }
 
@@ -441,39 +451,39 @@ fn splitLines(gpa: Allocator, text: []const u8, out: *std.ArrayList([]const u8))
 
 /// Renders a sequence of block-level elements.
 ///
-/// A blockquote's content is rendered in place, without recursion: `open`
-/// holds one entry per enclosing blockquote, so nesting depth costs heap
+/// A blockquote's content is rendered in place, without recursion: `outer`
+/// holds where to resume each enclosing sequence, so nesting depth costs heap
 /// rather than stack.
 fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!void {
-    const Frame = struct {
+    const Resume = struct {
         lines: []const []const u8,
-        /// The next line to render.
+        /// The line after the blockquote.
         next: usize,
     };
-    // `open.items[0]` is `top_lines`; each later frame is the content of a
-    // blockquote, with its `>` markers stripped, which the frame owns.
-    var open = std.ArrayList(Frame).empty;
+    var outer = std.ArrayList(Resume).empty;
+    // The sequence being rendered: `top_lines`, or the content of the
+    // innermost open blockquote (its lines with the `>` markers stripped),
+    // which this function owns.
+    var lines = top_lines;
     defer {
-        // Only an error leaves frames open here.
-        if (open.items.len > 1) {
-            for (open.items[1..]) |frame| rctx.gpa.free(frame.lines);
+        // Only an error leaves blockquotes open here.
+        if (outer.items.len > 0) {
+            rctx.gpa.free(lines);
+            for (outer.items[1..]) |frame| rctx.gpa.free(frame.lines);
         }
-        open.deinit(rctx.gpa);
+        outer.deinit(rctx.gpa);
     }
-    try open.append(rctx.gpa, .{ .lines = top_lines, .next = 0 });
 
-    while (open.getLastOrNull()) |frame| {
-        const lines = frame.lines;
-        var i = frame.next;
+    var i: usize = 0;
+    while (true) {
         if (i >= lines.len) {
-            _ = open.pop();
-            if (open.items.len > 0) {
-                rctx.gpa.free(lines);
-                try rctx.indent("</blockquote>\n");
-            }
+            const enclosing = outer.pop() orelse break;
+            rctx.gpa.free(lines);
+            lines = enclosing.lines;
+            i = enclosing.next;
+            try rctx.indent("</blockquote>\n");
             continue;
         }
-        defer open.items[open.items.len - 1].next = i;
         const line = lines[i];
 
         if (isBlank(line)) {
@@ -506,19 +516,18 @@ fn renderBlocks(rctx: *RenderCtx, top_lines: []const []const u8) RenderError!voi
             continue;
         }
 
-        // Blockquote: open it and render its content as the next frame.
+        // Blockquote: open it and continue with its content.
         if (isBlockquote(line)) {
             const start = i;
             while (i < lines.len and isBlockquote(lines[i])) : (i += 1) {}
             const inner = try blockquoteContent(rctx.gpa, lines[start..i]);
-            errdefer rctx.gpa.free(inner);
-            try rctx.indent("<blockquote>\n");
-            // Record this frame's progress before `append` can move it.
-            open.items[open.items.len - 1].next = i;
-            try open.append(rctx.gpa, .{ .lines = inner, .next = 0 });
-            // The deferred progress write now targets the new frame, which
-            // starts at its first line.
+            {
+                errdefer rctx.gpa.free(inner);
+                try outer.append(rctx.gpa, .{ .lines = lines, .next = i });
+            }
+            lines = inner;
             i = 0;
+            try rctx.indent("<blockquote>\n");
             continue;
         }
 
@@ -697,8 +706,8 @@ fn renderTableCells(
 /// Renders the list starting at `lines[start]`, including any lists nested
 /// in its items. Returns the index of the first line after it.
 ///
-/// Nested lists are rendered in place, without recursion: `open` holds one
-/// entry per enclosing list, so nesting depth costs heap rather than stack.
+/// Nested lists are rendered in place, without recursion: `outer` holds the
+/// enclosing lists, so nesting depth costs heap rather than stack.
 fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderError!usize {
     const w = rctx.w;
     const List = struct {
@@ -706,18 +715,18 @@ fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderE
         indent: usize,
         ordered: bool,
     };
-    var open = std.ArrayList(List).empty;
-    defer open.deinit(rctx.gpa);
+    var outer = std.ArrayList(List).empty;
+    defer outer.deinit(rctx.gpa);
 
     const first = listItemInfo(lines[start]).?;
-    try rctx.indent(if (first.ordered) "<ol>\n" else "<ul>\n");
-    try open.append(rctx.gpa, .{ .indent = first.indent, .ordered = first.ordered });
+    var list: List = .{ .indent = first.indent, .ordered = first.ordered };
+    try rctx.indent(if (list.ordered) "<ol>\n" else "<ul>\n");
 
     var i = start;
-    // Whether an item of the innermost open list is open, so the lines that
-    // follow may belong to it.
+    // Whether an item of `list` is open, so the lines that follow may belong
+    // to it.
     var in_item = false;
-    while (open.getLastOrNull()) |list| {
+    while (true) {
         if (!in_item) {
             if (nextListItem(lines, &i, list.indent, list.ordered)) |info| {
                 try rctx.indent("    <li>");
@@ -725,9 +734,9 @@ fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderE
                 i += 1;
                 in_item = true;
             } else {
-                _ = open.pop();
                 try rctx.indent(if (list.ordered) "</ol>\n" else "</ul>\n");
                 // Back in the enclosing list's item, if there is one.
+                list = outer.pop() orelse return i;
                 in_item = true;
             }
             continue;
@@ -758,14 +767,13 @@ fn renderList(rctx: *RenderCtx, lines: []const []const u8, start: usize) RenderE
         if (nested) |child| {
             try w.writeAll("\n");
             try rctx.indent(if (child.ordered) "<ol>\n" else "<ul>\n");
-            try open.append(rctx.gpa, .{ .indent = child.indent, .ordered = child.ordered });
-            in_item = false;
+            try outer.append(rctx.gpa, list);
+            list = .{ .indent = child.indent, .ordered = child.ordered };
         } else {
             try w.writeAll("</li>\n");
-            in_item = false;
         }
+        in_item = false;
     }
-    return i;
 }
 
 /// Finds the next item of a list whose items are indented by `list_indent`,
@@ -801,12 +809,14 @@ fn nextNonBlank(lines: []const []const u8, from: usize) ?usize {
 /// `[label](url)` links (with relative links rewritten to article pages).
 ///
 /// A link label or emphasized run is rendered in place, without recursion:
-/// `open` holds one entry per enclosing construct, so nesting depth costs heap
-/// rather than stack.
+/// `rctx.inline_frames` holds one entry per enclosing construct, so nesting
+/// depth costs heap rather than stack.
 fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
     const w = rctx.w;
-    var open = std.ArrayList(InlineFrame).empty;
-    defer open.deinit(rctx.gpa);
+    const open = &rctx.inline_frames;
+    std.debug.assert(open.items.len == 0);
+    // An error can leave frames open; the next run starts empty regardless.
+    defer open.clearRetainingCapacity();
 
     // Rendering is confined to `text[0..limit]`, the innermost open
     // construct's content.
@@ -1449,6 +1459,7 @@ fn expectInline(gpa: Allocator, text: []const u8, expected: []const u8) (RenderE
         .articles = &[_]Article{},
         .slugger = &slugger,
     };
+    defer rctx.deinit();
     try renderInline(&rctx, text);
     try testing.expectEqualStrings(expected, aw.written());
 }
@@ -1464,6 +1475,7 @@ fn renderInlineForTest(gpa: Allocator, text: []const u8) RenderError![]u8 {
         .articles = &[_]Article{},
         .slugger = &slugger,
     };
+    defer rctx.deinit();
     try renderInline(&rctx, text);
     return aw.toOwnedSlice();
 }
