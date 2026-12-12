@@ -1605,8 +1605,25 @@ fn collectCompileTimeRootRequests(
     return try scheduler.sortedRequests();
 }
 
+/// Orders one module's compile-time requests ("Dependency-Ordered
+/// Compile-Time Evaluation"). Each reached local procedure template's direct
+/// dependencies are read once, and a request depends on whatever its graph
+/// reaches, so a call chain many roots share is walked once, not once per
+/// root.
+///
+/// The order graph's nodes are the requests and two nodes per reached
+/// template. A template's full node names every request and callee the
+/// template names. Its value node names only the requests whose root no
+/// top-level definition owns, and the callees' value nodes. A request whose
+/// root a top-level definition owns reaches its code through value nodes,
+/// and depends on other definitions' roots exactly as the module's strict
+/// demand relation says ("Function Values In Strict Demand"). Every other
+/// request reaches its code through full nodes. A request requires pairing
+/// when its code reaches a platform requirement's declaration, or a request
+/// that requires pairing, through full nodes.
 const CompileTimeRequestScheduler = struct {
     const RequestIndex = enum(u32) { _ };
+    const no_index = std.math.maxInt(u32);
     allocator: Allocator,
     module_idx: u32,
     artifact_key: CheckedModuleArtifactKey,
@@ -1622,14 +1639,31 @@ const CompileTimeRequestScheduler = struct {
     const_templates: *const ConstTemplateTable,
     entries: []CompileTimeRequestScheduleEntry,
     root_to_request_index: collections.OptionalIndexColumn(RequestIndex),
-    dependents: []std.ArrayList(usize),
-    pairing_dependents: []std.ArrayList(usize),
-    indegrees: []u32,
-    emitted: []bool,
-    visited_templates: collections.EpochSet(u32, .stamps, .internal),
-    seen_edges: std.AutoHashMap(u64, void),
-    current_request_index: usize = 0,
-    current_root_id: ComptimeRootId = undefined, // Set before dependency collection for each scheduled root.
+    /// The slot of each local procedure template the requests reach, or
+    /// `no_index`.
+    template_slots: []u32,
+    /// The template of each slot, in the order they were reached.
+    slot_templates: std.ArrayList(u32) = .empty,
+    /// The direct dependencies of each slot's template.
+    slot_facts: std.ArrayList(Facts) = .empty,
+    /// The direct dependencies of each request's own code.
+    request_facts: []Facts,
+    /// Templates the facts name, by template index.
+    fact_templates: std.ArrayList(u32) = .empty,
+    /// Requests the facts name, by request index.
+    fact_requests: std.ArrayList(u32) = .empty,
+    /// Whether the facts being read reach a platform requirement's
+    /// declaration.
+    reading_pairing: bool = false,
+
+    /// One template's or request's direct dependencies.
+    const Facts = struct {
+        templates_start: u32,
+        templates_len: u32,
+        requests_start: u32,
+        requests_len: u32,
+        pairing: bool,
+    };
 
     fn init(
         allocator: Allocator,
@@ -1651,24 +1685,12 @@ const CompileTimeRequestScheduler = struct {
         var root_to_request_index = try collections.OptionalIndexColumn(RequestIndex).initFilled(allocator, compile_time_roots.roots.items().len);
         errdefer root_to_request_index.deinit(allocator);
 
-        const dependents = try allocator.alloc(std.ArrayList(usize), entries.len);
-        errdefer allocator.free(dependents);
-        for (dependents) |*list| list.* = .empty;
+        const template_slots = try allocator.alloc(u32, procedure_templates.templates.items().len);
+        errdefer allocator.free(template_slots);
+        @memset(template_slots, no_index);
 
-        const pairing_dependents = try allocator.alloc(std.ArrayList(usize), entries.len);
-        errdefer allocator.free(pairing_dependents);
-        for (pairing_dependents) |*list| list.* = .empty;
-
-        const indegrees = try allocator.alloc(u32, entries.len);
-        errdefer allocator.free(indegrees);
-        @memset(indegrees, 0);
-
-        const emitted = try allocator.alloc(bool, entries.len);
-        errdefer allocator.free(emitted);
-        @memset(emitted, false);
-
-        var visited_templates = try collections.EpochSet(u32, .stamps, .internal).init(allocator, procedure_templates.templates.items().len);
-        errdefer visited_templates.deinit(allocator);
+        const request_facts = try allocator.alloc(Facts, entries.len);
+        errdefer allocator.free(request_facts);
 
         for (entries, 0..) |entry, i| {
             const root_index = @backingInt(entry.root_id);
@@ -1697,256 +1719,172 @@ const CompileTimeRequestScheduler = struct {
             .const_templates = const_templates,
             .entries = entries,
             .root_to_request_index = root_to_request_index,
-            .dependents = dependents,
-            .pairing_dependents = pairing_dependents,
-            .indegrees = indegrees,
-            .emitted = emitted,
-            .visited_templates = visited_templates,
-            .seen_edges = std.AutoHashMap(u64, void).init(allocator),
+            .template_slots = template_slots,
+            .request_facts = request_facts,
         };
     }
 
     fn deinit(self: *CompileTimeRequestScheduler) void {
-        self.seen_edges.deinit();
-        self.visited_templates.deinit(self.allocator);
-        self.allocator.free(self.emitted);
-        self.allocator.free(self.indegrees);
-        for (self.pairing_dependents) |*list| list.deinit(self.allocator);
-        self.allocator.free(self.pairing_dependents);
-        for (self.dependents) |*list| list.deinit(self.allocator);
-        self.allocator.free(self.dependents);
+        self.fact_requests.deinit(self.allocator);
+        self.fact_templates.deinit(self.allocator);
+        self.allocator.free(self.request_facts);
+        self.slot_facts.deinit(self.allocator);
+        self.slot_templates.deinit(self.allocator);
+        self.allocator.free(self.template_slots);
         self.root_to_request_index.deinit(self.allocator);
         self.* = undefined;
     }
 
     fn sortedRequests(self: *CompileTimeRequestScheduler) Allocator.Error![]RootRequest {
-        try self.buildEdges();
-        // Binding dependence includes captured values as well as strict demand
-        // edges. Propagate it separately from the acyclic evaluation schedule.
-        var pending = std.ArrayList(usize).empty;
-        defer pending.deinit(self.allocator);
+        try self.readFacts();
+        const request_count: u32 = @intCast(self.entries.len);
+        const node_count = request_count + 2 * @as(u32, @intCast(self.slot_templates.items.len));
+
+        try self.markPairing(node_count);
+
+        var order_graph = try self.buildGraph(node_count, .order);
+        defer order_graph.deinit(self.allocator);
+        var components = try StronglyConnected.compute(self.allocator, &order_graph);
+        defer components.deinit(self.allocator);
+        return try self.emitInOrder(&order_graph, &components);
+    }
+
+    /// Read each request's own direct dependencies, then those of every
+    /// local template they reach, each template once.
+    fn readFacts(self: *CompileTimeRequestScheduler) Allocator.Error!void {
         for (self.entries, 0..) |entry, i| {
-            if (entry.request.requires_pairing) try pending.append(self.allocator, i);
-        }
-        var pending_index: usize = 0;
-        while (pending_index < pending.items.len) : (pending_index += 1) {
-            for (self.pairing_dependents[pending.items[pending_index]].items) |dependent| {
-                if (self.entries[dependent].request.requires_pairing) continue;
-                self.entries[dependent].request.requires_pairing = true;
-                try pending.append(self.allocator, dependent);
-            }
-        }
-
-        var sorted = std.ArrayList(RootRequest).empty;
-        errdefer sorted.deinit(self.allocator);
-
-        // Every request whose indegree has reached zero, lowest index first.
-        // An indegree never rises again, so a request stays ready until it
-        // is emitted.
-        var ready = ReadyRequests.initContext({});
-        defer ready.deinit(self.allocator);
-        for (self.indegrees, 0..) |indegree, i| {
-            if (indegree == 0) try ready.push(self.allocator, i);
-        }
-
-        while (sorted.items.len < self.entries.len) {
-            // Hoisted roots can read each other ("Dependency-Ordered
-            // Compile-Time Evaluation"): with none ready, the next is a
-            // member of a group that depends on no other unemitted root.
-            const next = self.nextReadyRequestIndex(&ready) orelse try self.nextGroupRequestIndex();
-            self.emitted[next] = true;
-            try sorted.append(self.allocator, self.entries[next].request);
-
-            for (self.dependents[next].items) |dependent| {
-                if (self.indegrees[dependent] == 0) {
-                    checkedArtifactInvariant("compile-time root dependency edge underflowed during scheduling", .{});
-                }
-                self.indegrees[dependent] -= 1;
-                if (self.indegrees[dependent] == 0) try ready.push(self.allocator, dependent);
-            }
-        }
-
-        return try sorted.toOwnedSlice(self.allocator);
-    }
-
-    const ReadyRequests = std.PriorityQueue(usize, void, readyRequestOrder);
-
-    fn readyRequestOrder(_: void, a: usize, b: usize) std.math.Order {
-        return std.math.order(a, b);
-    }
-
-    /// The lowest-index unemitted request with no unemitted dependency.
-    fn nextReadyRequestIndex(self: *const CompileTimeRequestScheduler, ready: *ReadyRequests) ?usize {
-        // A request a group emitted while its indegree was nonzero is still
-        // queued once that indegree reaches zero.
-        while (ready.peek()) |i| {
-            if (!self.emitted[i]) break;
-            _ = ready.pop();
-        }
-        const next = ready.pop();
-        if (builtin.mode == .debug) std.debug.assert(next == self.scanReadyRequestIndex());
-        return next;
-    }
-
-    /// `nextReadyRequestIndex` by a scan of every request.
-    fn scanReadyRequestIndex(self: *const CompileTimeRequestScheduler) ?usize {
-        for (self.entries, 0..) |_, i| {
-            if (self.emitted[i]) continue;
-            if (self.indegrees[i] != 0) continue;
-            return i;
-        }
-        return null;
-    }
-
-    /// The first unemitted request of a group of roots that read each other
-    /// and depend on no root outside the group: a request with the fewest
-    /// unemitted requests reaching it, itself included. Any other request
-    /// is reached from such a group and so by strictly more.
-    fn nextGroupRequestIndex(self: *CompileTimeRequestScheduler) Allocator.Error!usize {
-        const dependencies = try self.allocator.alloc(std.ArrayList(u32), self.entries.len);
-        defer self.allocator.free(dependencies);
-        @memset(dependencies, .empty);
-        defer for (dependencies) |*list| list.deinit(self.allocator);
-        for (self.dependents, 0..) |list, dependency| {
-            if (self.emitted[dependency]) continue;
-            for (list.items) |dependent| try dependencies[dependent].append(self.allocator, @intCast(dependency));
-        }
-        var reached = try collections.EpochSet(u32, .stamps, .internal).init(self.allocator, self.entries.len);
-        defer reached.deinit(self.allocator);
-        var pending = std.ArrayList(u32).empty;
-        defer pending.deinit(self.allocator);
-        const Best = struct { start: usize, count: usize };
-        var best: ?Best = null;
-        for (self.emitted, 0..) |emitted, start| {
-            if (emitted) continue;
-            reached.reset();
-            reached.insert(@intCast(start));
-            var count: usize = 1;
-            try pending.append(self.allocator, @intCast(start));
-            while (pending.pop()) |request| {
-                for (dependencies[request].items) |dependency| {
-                    if (reached.testAndInsert(dependency)) continue;
-                    count += 1;
-                    try pending.append(self.allocator, dependency);
-                }
-            }
-            if (best == null or count < best.?.count) best = .{ .start = start, .count = count };
-        }
-        return (best orelse checkedArtifactInvariant("request scheduling looked for a group with every request emitted", .{})).start;
-    }
-
-    fn buildEdges(self: *CompileTimeRequestScheduler) Allocator.Error!void {
-        for (self.entries, 0..) |entry, i| {
-            self.current_request_index = i;
-            self.current_root_id = entry.root_id;
-
-            self.beginDependencyVisit();
+            const start = self.beginFacts();
             const template_ref = entry.request.procedure_template orelse {
                 checkedArtifactInvariant("compile-time root request had no entry wrapper template", .{});
             };
-            try self.collectTemplateDependencies(template_ref);
+            try self.addTemplateFact(template_ref);
             // A literal argument root converts in the scheme its edge
             // instantiates (design.md "Literal Arguments").
-            if (self.compile_time_roots.root(entry.root_id).literal_argument) |argument| try self.collectLiteralEdgeDependencies(argument.edge);
+            if (self.compile_time_roots.root(entry.root_id).literal_argument) |argument| try self.readLiteralEdgeFacts(argument.edge);
+            self.request_facts[i] = self.endFacts(start);
+            try self.reachFactTemplates(self.request_facts[i]);
+        }
+        var slot: usize = 0;
+        while (slot < self.slot_templates.items.len) : (slot += 1) {
+            const facts = try self.readTemplateFacts(self.slot_templates.items[slot]);
+            try self.slot_facts.append(self.allocator, facts);
+            try self.reachFactTemplates(facts);
         }
     }
 
-    /// Walk the scheme a literal argument root's edge instantiates.
-    fn collectLiteralEdgeDependencies(self: *CompileTimeRequestScheduler, edge: LiteralEdge) Allocator.Error!void {
-        switch (edge) {
-            .literal => {},
-            .node => |id| switch (self.static_dispatch_plans.evidenceNode(id).target.kind) {
-                .procedure => |procedure| try self.collectTemplateDependencies(procedure.template),
-                .callable_binding => |binding| if (binding.module.eql(self.artifact_key.digest())) {
-                    try self.addRootDependency(self.callable_eval_templates.get(binding.template).root);
-                },
-                .local_proc, .structural => {},
-            },
-            .use => |expr| {
-                const ref_id = self.resolved_value_refs.lookupIdByExpr(expr) orelse return;
-                const template_ref = (try self.collectResolvedRefDependency(self.resolved_value_refs.ref(ref_id))) orelse return;
-                try self.collectTemplateDependencies(template_ref);
-            },
-            .requirement => |requirement| try self.collectTemplateDependencies(self.procedure_templates.templateRef(self.artifact_key.digest(), requirement.template)),
-            .canonical => |template| try self.collectTemplateDependencies(self.procedure_templates.templateRef(self.artifact_key.digest(), template)),
+    const FactsStart = struct { templates: u32, requests: u32 };
+
+    fn beginFacts(self: *CompileTimeRequestScheduler) FactsStart {
+        self.reading_pairing = false;
+        return .{ .templates = @intCast(self.fact_templates.items.len), .requests = @intCast(self.fact_requests.items.len) };
+    }
+
+    fn endFacts(self: *const CompileTimeRequestScheduler, start: FactsStart) Facts {
+        return .{
+            .templates_start = start.templates,
+            .templates_len = @as(u32, @intCast(self.fact_templates.items.len)) - start.templates,
+            .requests_start = start.requests,
+            .requests_len = @as(u32, @intCast(self.fact_requests.items.len)) - start.requests,
+            .pairing = self.reading_pairing,
+        };
+    }
+
+    /// Give a slot to each template `facts` names that has none yet.
+    fn reachFactTemplates(self: *CompileTimeRequestScheduler, facts: Facts) Allocator.Error!void {
+        for (self.factTemplates(facts)) |template| {
+            if (self.template_slots[template] != no_index) continue;
+            self.template_slots[template] = @intCast(self.slot_templates.items.len);
+            try self.slot_templates.append(self.allocator, template);
         }
     }
 
-    fn beginDependencyVisit(self: *CompileTimeRequestScheduler) void {
-        self.visited_templates.reset();
+    fn factTemplates(self: *const CompileTimeRequestScheduler, facts: Facts) []const u32 {
+        return self.fact_templates.items[facts.templates_start..][0..facts.templates_len];
     }
 
-    /// Walk every local procedure template reachable from `root`, adding the
-    /// dependency edges each one's resolved refs name. Entered templates are
-    /// explicit frames, so a long call chain never becomes native call depth.
-    fn collectTemplateDependencies(
-        self: *CompileTimeRequestScheduler,
-        root: canonical.ProcedureTemplateRef,
-    ) Allocator.Error!void {
-        var frames: std.ArrayListUnmanaged(TemplateDependencyFrame) = .empty;
-        defer frames.deinit(self.allocator);
-        if (try self.enterTemplateDependencies(root)) |refs| try frames.append(self.allocator, .{ .refs = refs });
-        while (frames.items.len > 0) {
-            const frame = &frames.items[frames.items.len - 1];
-            if (frame.next == frame.refs.len) {
-                _ = frames.pop();
-                continue;
-            }
-            const ref_id = frame.refs[frame.next];
-            frame.next += 1;
-            const raw = @backingInt(ref_id);
-            if (raw >= self.resolved_value_refs.len()) {
-                checkedArtifactInvariant("compile-time request dependency ref id was outside the checked table", .{});
-            }
-            const template_ref = (try self.collectResolvedRefDependency(self.resolved_value_refs.ref(@fromBackingInt(@intCast(raw))))) orelse continue;
-            if (try self.enterTemplateDependencies(template_ref)) |refs| try frames.append(self.allocator, .{ .refs = refs });
-        }
+    fn factRequests(self: *const CompileTimeRequestScheduler, facts: Facts) []const u32 {
+        return self.fact_requests.items[facts.requests_start..][0..facts.requests_len];
     }
 
-    const TemplateDependencyFrame = struct {
-        refs: []const ResolvedValueRefId,
-        next: usize = 0,
-    };
-
-    /// The resolved refs of a local template not yet visited in this pass,
-    /// whose literal argument demand the current root then depends on
-    /// (design.md "Literal Arguments").
-    fn enterTemplateDependencies(
-        self: *CompileTimeRequestScheduler,
-        template_ref: canonical.ProcedureTemplateRef,
-    ) Allocator.Error!?[]const ResolvedValueRefId {
-        if (!template_ref.artifact.eql(self.artifact_key.digest())) return null;
-        const index = @backingInt(template_ref.template);
-        if (index >= self.visited_templates.len()) {
-            checkedArtifactInvariant("compile-time request dependency referenced an unknown local procedure template", .{});
-        }
-        if (self.visited_templates.testAndInsert(index)) return null;
-
-        const template = self.procedure_templates.get(template_ref.template);
-        for (self.procedure_templates.templateLiteralArgumentDemand(&template)) |root| try self.addRootDependency(root);
+    /// A local template's direct dependencies: the literal argument roots
+    /// it reads (design.md "Literal Arguments") and what each of its
+    /// resolved refs names.
+    fn readTemplateFacts(self: *CompileTimeRequestScheduler, template_index: u32) Allocator.Error!Facts {
+        const start = self.beginFacts();
+        const template = self.procedure_templates.get(@fromBackingInt(template_index));
+        for (self.procedure_templates.templateLiteralArgumentDemand(&template)) |root| try self.addRootFact(root);
         const refs = template.resolved_value_refs;
         const end = refs.start + refs.len;
         if (end > self.resolved_value_refs.template_refs.items().len) {
             checkedArtifactInvariant("compile-time request dependency ref span was outside the checked table", .{});
         }
-        return self.resolved_value_refs.template_refs.items()[refs.start..end];
+        for (self.resolved_value_refs.template_refs.items()[refs.start..end]) |ref_id| {
+            const raw = @backingInt(ref_id);
+            if (raw >= self.resolved_value_refs.len()) {
+                checkedArtifactInvariant("compile-time request dependency ref id was outside the checked table", .{});
+            }
+            const callee = (try self.readResolvedRefFacts(self.resolved_value_refs.ref(@fromBackingInt(@intCast(raw))))) orelse continue;
+            try self.addTemplateFact(callee);
+        }
+        return self.endFacts(start);
     }
 
-    /// Add the dependency one resolved ref names; returns the procedure
-    /// template the ref calls into, for the caller to walk.
-    fn collectResolvedRefDependency(
+    /// The facts of the scheme a literal argument root's edge instantiates.
+    fn readLiteralEdgeFacts(self: *CompileTimeRequestScheduler, edge: LiteralEdge) Allocator.Error!void {
+        switch (edge) {
+            .literal => {},
+            .node => |id| switch (self.static_dispatch_plans.evidenceNode(id).target.kind) {
+                .procedure => |procedure| try self.addTemplateFact(procedure.template),
+                .callable_binding => |binding| if (binding.module.eql(self.artifact_key.digest())) {
+                    try self.addRootFact(self.callable_eval_templates.get(binding.template).root);
+                },
+                .local_proc, .structural => {},
+            },
+            .use => |expr| {
+                const ref_id = self.resolved_value_refs.lookupIdByExpr(expr) orelse return;
+                const template_ref = (try self.readResolvedRefFacts(self.resolved_value_refs.ref(ref_id))) orelse return;
+                try self.addTemplateFact(template_ref);
+            },
+            .requirement => |requirement| try self.addTemplateFact(self.procedure_templates.templateRef(self.artifact_key.digest(), requirement.template)),
+            .canonical => |template| try self.addTemplateFact(self.procedure_templates.templateRef(self.artifact_key.digest(), template)),
+        }
+    }
+
+    fn addTemplateFact(self: *CompileTimeRequestScheduler, template_ref: canonical.ProcedureTemplateRef) Allocator.Error!void {
+        if (!template_ref.artifact.eql(self.artifact_key.digest())) return;
+        const index = @backingInt(template_ref.template);
+        if (index >= self.template_slots.len) {
+            checkedArtifactInvariant("compile-time request dependency referenced an unknown local procedure template", .{});
+        }
+        try self.fact_templates.append(self.allocator, index);
+    }
+
+    /// A root the code being read depends on. Only a requested root orders
+    /// anything.
+    fn addRootFact(self: *CompileTimeRequestScheduler, root: ComptimeRootId) Allocator.Error!void {
+        const raw = @backingInt(root);
+        if (raw >= self.root_to_request_index.len()) {
+            checkedArtifactInvariant("compile-time root dependency was outside the root table", .{});
+        }
+        const request = self.root_to_request_index.get(raw) orelse return;
+        try self.fact_requests.append(self.allocator, @backingInt(request));
+    }
+
+    /// Add the facts one resolved ref names; returns the procedure template
+    /// the ref calls into.
+    fn readResolvedRefFacts(
         self: *CompileTimeRequestScheduler,
         ref: ResolvedValueRef,
     ) Allocator.Error!?canonical.ProcedureTemplateRef {
         switch (ref) {
-            .platform_required_declaration => self.entries[self.current_request_index].request.requires_pairing = true,
-            .top_level_const => |const_use| try self.addConstUseDependency(const_use),
-            .selected_hoisted_const => |selected| try self.addConstUseDependency(selected.const_use),
+            .platform_required_declaration => self.reading_pairing = true,
+            .top_level_const => |const_use| try self.addConstUseFact(const_use),
+            .selected_hoisted_const => |selected| try self.addConstUseFact(selected.const_use),
             .top_level_proc,
             .promoted_top_level_proc,
-            => |procedure| return try self.collectProcedureUseDependencies(procedure),
-            .platform_required_const => |required| try self.addConstUseDependency(required.const_use),
-            .platform_required_proc => |required| return try self.collectProcedureUseDependencies(required.procedure),
+            => |procedure| return try self.readProcedureUseFacts(procedure),
+            .platform_required_const => |required| try self.addConstUseFact(required.const_use),
+            .platform_required_proc => |required| return try self.readProcedureUseFacts(required.procedure),
             .local_param,
             .local_value,
             .local_mutable_version,
@@ -1963,8 +1901,8 @@ const CompileTimeRequestScheduler = struct {
 
     /// Follow a procedure use through any chain of platform-required
     /// bindings and exact procedure aliases to the template it calls, adding
-    /// the dependencies it passes.
-    fn collectProcedureUseDependencies(
+    /// the facts it passes.
+    fn readProcedureUseFacts(
         self: *CompileTimeRequestScheduler,
         first: ProcedureUseTemplate,
     ) Allocator.Error!?canonical.ProcedureTemplateRef {
@@ -1976,10 +1914,11 @@ const CompileTimeRequestScheduler = struct {
                     const binding = self.top_level_procedure_bindings.get(top_level.binding);
                     const template_id = switch (binding.body) {
                         .callable_eval_template => |id| id,
-                        .direct_template, .checked_error => return try self.collectProcedureBindingDependencies(binding.body),
+                        .direct_template => |direct| return callableTemplateDependency(direct.template),
+                        .checked_error => return null,
                     };
                     const template = self.callable_eval_templates.get(template_id);
-                    try self.addRootDependency(template.root);
+                    try self.addRootFact(template.root);
                     // A call of an exact procedure alias is a call of the
                     // procedure its lookup forwards to.
                     const lookup = template.forwarded_lookup.get() orelse return null;
@@ -2002,7 +1941,7 @@ const CompileTimeRequestScheduler = struct {
                         .local_proc,
                         .platform_required_declaration,
                         .platform_required_checked_error,
-                        => return try self.collectResolvedRefDependency(ref),
+                        => return try self.readResolvedRefFacts(ref),
                     }
                 },
                 .platform_required => |required| {
@@ -2013,7 +1952,7 @@ const CompileTimeRequestScheduler = struct {
                     switch (binding.value_use) {
                         .procedure_value => |value| procedure = value.procedure,
                         .const_value => |const_value| {
-                            try self.addConstUseDependency(const_value.const_use);
+                            try self.addConstUseFact(const_value.const_use);
                             return null;
                         },
                     }
@@ -2025,22 +1964,7 @@ const CompileTimeRequestScheduler = struct {
         }
     }
 
-    fn collectProcedureBindingDependencies(
-        self: *CompileTimeRequestScheduler,
-        body: ProcedureBindingBody,
-    ) Allocator.Error!?canonical.ProcedureTemplateRef {
-        switch (body) {
-            .direct_template => |direct| return collectCallableTemplateDependencies(direct.template),
-            .checked_error => return null,
-            .callable_eval_template => |template_id| {
-                const template = self.callable_eval_templates.get(template_id);
-                try self.addRootDependency(template.root);
-                return null;
-            },
-        }
-    }
-
-    fn collectCallableTemplateDependencies(
+    fn callableTemplateDependency(
         template: canonical.CallableProcedureTemplateRef,
     ) canonical.ProcedureTemplateRef {
         return switch (template) {
@@ -2051,7 +1975,7 @@ const CompileTimeRequestScheduler = struct {
         };
     }
 
-    fn addConstUseDependency(
+    fn addConstUseFact(
         self: *CompileTimeRequestScheduler,
         const_use: ConstUseTemplate,
     ) Allocator.Error!void {
@@ -2059,12 +1983,7 @@ const CompileTimeRequestScheduler = struct {
         // publishes no compile-time root and contributes no dependency edge.
         if (self.constUseIsUnimplemented(const_use.const_ref)) return;
         const root_id = self.rootForConstRef(const_use.const_ref) orelse return;
-        const own_hoisted_root = switch (const_use.const_ref.owner) {
-            .hoisted_root => true,
-            .top_level_binding => false,
-        };
-        if (root_id == self.current_root_id and own_hoisted_root) return;
-        try self.addRootDependency(root_id);
+        try self.addRootFact(root_id);
     }
 
     fn constUseIsUnimplemented(self: *CompileTimeRequestScheduler, const_ref: ConstRef) bool {
@@ -2096,65 +2015,388 @@ const CompileTimeRequestScheduler = struct {
         };
     }
 
-    fn addRootDependency(
-        self: *CompileTimeRequestScheduler,
-        dependency_root: ComptimeRootId,
-    ) Allocator.Error!void {
-        if (dependency_root == self.current_root_id) return;
-        if (self.root_to_request_index.get(@backingInt(dependency_root))) |dependency_index| {
-            try self.pairing_dependents[@backingInt(dependency_index)].append(self.allocator, self.current_request_index);
-        }
-        if (!self.rootDependencyIsStrict(dependency_root)) return;
-        try self.addUnconditionalRootDependency(dependency_root);
-    }
-
-    fn addUnconditionalRootDependency(
-        self: *CompileTimeRequestScheduler,
-        dependency_root: ComptimeRootId,
-    ) Allocator.Error!void {
-        if (dependency_root == self.current_root_id) return;
-        const raw = @backingInt(dependency_root);
-        if (raw >= self.root_to_request_index.len()) {
-            checkedArtifactInvariant("compile-time root dependency was outside the root table", .{});
-        }
-        const dependency_index = @backingInt(self.root_to_request_index.get(raw) orelse return);
-        const edge_key = dependencyEdgeKey(dependency_index, self.current_request_index);
-        const edge = try self.seen_edges.getOrPut(edge_key);
-        if (edge.found_existing) return;
-        edge.value_ptr.* = {};
-        try self.dependents[dependency_index].append(self.allocator, self.current_request_index);
-        self.indegrees[self.current_request_index] += 1;
-    }
-
-    fn rootDependencyIsStrict(
-        self: *const CompileTimeRequestScheduler,
-        dependency_root: ComptimeRootId,
-    ) bool {
-        const dependent = self.compile_time_roots.root(self.current_root_id);
-        const dependency = self.compile_time_roots.root(dependency_root);
-        return switch (dependent.source) {
-            .def => |dependent_def| switch (dependency.source) {
-                .def => |dependency_def| can.DependencyGraph.hasDependency(
-                    self.top_level_demand_dependencies,
-                    dependent_def,
-                    dependency_def,
-                ),
-                .expr, .statement, .required_binding, .hoisted, .literal, .literal_argument => true,
-            },
-            .expr, .statement, .required_binding, .hoisted, .literal, .literal_argument => true,
+    fn requestDef(self: *const CompileTimeRequestScheduler, request: u32) ?CIR.Def.Idx {
+        return switch (self.compile_time_roots.root(self.entries[request].root_id).source) {
+            .def => |def| def,
+            .expr, .statement, .required_binding, .hoisted, .literal, .literal_argument => null,
         };
     }
 
-    fn dependencyEdgeKey(
-        dependency_index: usize,
-        dependent_index: usize,
-    ) u64 {
-        const dependency = std.math.cast(u32, dependency_index) orelse
-            checkedArtifactInvariant("compile-time dependency edge index exceeded scheduler key capacity", .{});
-        const dependent = std.math.cast(u32, dependent_index) orelse
-            checkedArtifactInvariant("compile-time dependency edge index exceeded scheduler key capacity", .{});
-        return (@as(u64, dependency) << 32) | dependent;
+    fn fullNode(request_count: u32, template: u32, slots: []const u32) u32 {
+        return request_count + 2 * slots[template];
     }
+
+    fn valueNode(request_count: u32, template: u32, slots: []const u32) u32 {
+        return request_count + 2 * slots[template] + 1;
+    }
+
+    const GraphKind = enum { order, pairing };
+
+    /// A graph in compressed rows: node `n`'s successors are
+    /// `targets[starts[n]..starts[n + 1]]`.
+    const Graph = struct {
+        starts: []u32,
+        targets: []u32,
+
+        fn successors(self: *const Graph, node: u32) []const u32 {
+            return self.targets[self.starts[node]..self.starts[node + 1]];
+        }
+
+        fn nodeCount(self: *const Graph) u32 {
+            return @intCast(self.starts.len - 1);
+        }
+
+        fn deinit(self: *Graph, allocator: Allocator) void {
+            allocator.free(self.targets);
+            allocator.free(self.starts);
+        }
+    };
+
+    /// The requests owned by each top-level definition, by definition.
+    const DefRequest = struct { def: u32, request: u32 };
+
+    fn defRequestLessThan(_: void, a: DefRequest, b: DefRequest) bool {
+        if (a.def != b.def) return a.def < b.def;
+        return a.request < b.request;
+    }
+
+    fn buildGraph(self: *const CompileTimeRequestScheduler, node_count: u32, kind: GraphKind) Allocator.Error!Graph {
+        const request_count: u32 = @intCast(self.entries.len);
+        const slots = self.template_slots;
+
+        var def_requests = std.ArrayList(DefRequest).empty;
+        defer def_requests.deinit(self.allocator);
+        if (kind == .order) {
+            for (0..request_count) |request| {
+                const def = self.requestDef(@intCast(request)) orelse continue;
+                try def_requests.append(self.allocator, .{ .def = @backingInt(def), .request = @intCast(request) });
+            }
+            std.mem.sort(DefRequest, def_requests.items, {}, defRequestLessThan);
+        }
+
+        const starts = try self.allocator.alloc(u32, node_count + 1);
+        errdefer self.allocator.free(starts);
+        var targets = std.ArrayList(u32).empty;
+        errdefer targets.deinit(self.allocator);
+
+        for (0..node_count) |raw_node| {
+            const node: u32 = @intCast(raw_node);
+            starts[node] = @intCast(targets.items.len);
+            if (node < request_count) {
+                const facts = self.request_facts[node];
+                const def = if (kind == .order) self.requestDef(node) else null;
+                if (def) |dependent| {
+                    for (self.factTemplates(facts)) |template| try targets.append(self.allocator, valueNode(request_count, template, slots));
+                    for (self.factRequests(facts)) |request| {
+                        if (self.requestDef(request) == null) try targets.append(self.allocator, request);
+                    }
+                    for (demandedDefs(self.top_level_demand_dependencies, dependent)) |dependency| {
+                        for (requestsOfDef(def_requests.items, @backingInt(dependency.dependency))) |owned| {
+                            try targets.append(self.allocator, owned.request);
+                        }
+                    }
+                } else {
+                    for (self.factTemplates(facts)) |template| try targets.append(self.allocator, fullNode(request_count, template, slots));
+                    try targets.appendSlice(self.allocator, self.factRequests(facts));
+                }
+                continue;
+            }
+            const slot = (node - request_count) / 2;
+            const facts = self.slot_facts.items[slot];
+            const is_value = (node - request_count) % 2 == 1;
+            if (is_value) {
+                if (kind == .pairing) continue;
+                for (self.factTemplates(facts)) |template| try targets.append(self.allocator, valueNode(request_count, template, slots));
+                for (self.factRequests(facts)) |request| {
+                    if (self.requestDef(request) == null) try targets.append(self.allocator, request);
+                }
+            } else {
+                for (self.factTemplates(facts)) |template| try targets.append(self.allocator, fullNode(request_count, template, slots));
+                try targets.appendSlice(self.allocator, self.factRequests(facts));
+            }
+        }
+        starts[node_count] = @intCast(targets.items.len);
+        return .{ .starts = starts, .targets = try targets.toOwnedSlice(self.allocator) };
+    }
+
+    /// The strict demand edges whose dependent is `dependent`.
+    fn demandedDefs(dependencies: []const TopLevelDemandDependency, dependent: CIR.Def.Idx) []const TopLevelDemandDependency {
+        const raw = @backingInt(dependent);
+        const first = std.sort.lowerBound(TopLevelDemandDependency, dependencies, raw, struct {
+            fn order(target: @TypeOf(raw), item: TopLevelDemandDependency) std.math.Order {
+                return std.math.order(target, @backingInt(item.dependent));
+            }
+        }.order);
+        var end = first;
+        while (end < dependencies.len and @backingInt(dependencies[end].dependent) == raw) end += 1;
+        return dependencies[first..end];
+    }
+
+    fn requestsOfDef(def_requests: []const DefRequest, def: u32) []const DefRequest {
+        const first = std.sort.lowerBound(DefRequest, def_requests, def, struct {
+            fn order(target: u32, item: DefRequest) std.math.Order {
+                return std.math.order(target, item.def);
+            }
+        }.order);
+        var end = first;
+        while (end < def_requests.len and def_requests[end].def == def) end += 1;
+        return def_requests[first..end];
+    }
+
+    /// Mark every request whose code reaches a platform requirement's
+    /// declaration or a request that requires pairing.
+    fn markPairing(self: *CompileTimeRequestScheduler, node_count: u32) Allocator.Error!void {
+        const request_count: u32 = @intCast(self.entries.len);
+        var graph = try self.buildGraph(node_count, .pairing);
+        defer graph.deinit(self.allocator);
+
+        // Predecessors in compressed rows.
+        const starts = try self.allocator.alloc(u32, node_count + 1);
+        defer self.allocator.free(starts);
+        @memset(starts, 0);
+        for (graph.targets) |target| starts[target + 1] += 1;
+        for (1..starts.len) |i| starts[i] += starts[i - 1];
+        const fill = try self.allocator.dupe(u32, starts[0..node_count]);
+        defer self.allocator.free(fill);
+        const predecessors = try self.allocator.alloc(u32, graph.targets.len);
+        defer self.allocator.free(predecessors);
+        for (0..node_count) |source| for (graph.successors(@intCast(source))) |target| {
+            predecessors[fill[target]] = @intCast(source);
+            fill[target] += 1;
+        };
+
+        const marked = try self.allocator.alloc(bool, node_count);
+        defer self.allocator.free(marked);
+        @memset(marked, false);
+        var pending = std.ArrayList(u32).empty;
+        defer pending.deinit(self.allocator);
+        for (0..request_count) |request| {
+            if (self.entries[request].request.requires_pairing or self.request_facts[request].pairing) {
+                marked[request] = true;
+                try pending.append(self.allocator, @intCast(request));
+            }
+        }
+        for (self.slot_facts.items, 0..) |facts, slot| {
+            if (!facts.pairing) continue;
+            const node = request_count + 2 * @as(u32, @intCast(slot));
+            marked[node] = true;
+            try pending.append(self.allocator, node);
+        }
+        while (pending.pop()) |node| {
+            for (predecessors[starts[node]..starts[node + 1]]) |predecessor| {
+                if (marked[predecessor]) continue;
+                marked[predecessor] = true;
+                try pending.append(self.allocator, predecessor);
+            }
+        }
+        for (self.entries, 0..) |*entry, request| entry.request.requires_pairing = marked[request];
+    }
+
+    /// Emit the requests so that each comes after every request its graph
+    /// reaches. Among the requests whose dependencies are all emitted, the
+    /// lowest-index one goes first. Hoisted roots can read each other
+    /// ("Dependency-Ordered Compile-Time Evaluation"): when no request is
+    /// ready, the requests of the ready group with the fewest requests, the
+    /// lowest-index group among equals, go next in index order.
+    fn emitInOrder(
+        self: *const CompileTimeRequestScheduler,
+        graph: *const Graph,
+        components: *const StronglyConnected,
+    ) Allocator.Error![]RootRequest {
+        const request_count: u32 = @intCast(self.entries.len);
+        const component_count = components.count;
+
+        // Each component's requests, in index order.
+        const member_starts = try self.allocator.alloc(u32, component_count + 1);
+        defer self.allocator.free(member_starts);
+        @memset(member_starts, 0);
+        for (0..request_count) |request| member_starts[components.of[request] + 1] += 1;
+        for (1..member_starts.len) |i| member_starts[i] += member_starts[i - 1];
+        const members = try self.allocator.alloc(u32, request_count);
+        defer self.allocator.free(members);
+        {
+            const fill = try self.allocator.dupe(u32, member_starts[0..component_count]);
+            defer self.allocator.free(fill);
+            for (0..request_count) |request| {
+                const component = components.of[request];
+                members[fill[component]] = @intCast(request);
+                fill[component] += 1;
+            }
+        }
+
+        // Each component's unemitted dependencies, and its dependents, one
+        // per edge between components.
+        const waiting = try self.allocator.alloc(u32, component_count);
+        defer self.allocator.free(waiting);
+        @memset(waiting, 0);
+        const dependent_starts = try self.allocator.alloc(u32, component_count + 1);
+        defer self.allocator.free(dependent_starts);
+        @memset(dependent_starts, 0);
+        for (0..graph.nodeCount()) |source| for (graph.successors(@intCast(source))) |target| {
+            const from = components.of[source];
+            const to = components.of[target];
+            if (from == to) continue;
+            waiting[from] += 1;
+            dependent_starts[to + 1] += 1;
+        };
+        for (1..dependent_starts.len) |i| dependent_starts[i] += dependent_starts[i - 1];
+        const dependents = try self.allocator.alloc(u32, dependent_starts[component_count]);
+        defer self.allocator.free(dependents);
+        {
+            const fill = try self.allocator.dupe(u32, dependent_starts[0..component_count]);
+            defer self.allocator.free(fill);
+            for (0..graph.nodeCount()) |source| for (graph.successors(@intCast(source))) |target| {
+                const from = components.of[source];
+                const to = components.of[target];
+                if (from == to) continue;
+                dependents[fill[to]] = from;
+                fill[to] += 1;
+            };
+        }
+
+        var sorted = std.ArrayList(RootRequest).empty;
+        errdefer sorted.deinit(self.allocator);
+        try sorted.ensureTotalCapacity(self.allocator, request_count);
+
+        // Ready components: those with no request complete at once, one
+        // request waits its turn by index, and a group waits until no
+        // request is ready.
+        var done = std.ArrayList(u32).empty;
+        defer done.deinit(self.allocator);
+        var ready = ReadyRequests.initContext({});
+        defer ready.deinit(self.allocator);
+        var groups = std.ArrayList(u32).empty;
+        defer groups.deinit(self.allocator);
+
+        const Ready = struct {
+            fn add(
+                allocator: Allocator,
+                component: u32,
+                starts: []const u32,
+                member_list: []const u32,
+                done_list: *std.ArrayList(u32),
+                ready_requests: *ReadyRequests,
+                group_list: *std.ArrayList(u32),
+            ) Allocator.Error!void {
+                switch (starts[component + 1] - starts[component]) {
+                    0 => try done_list.append(allocator, component),
+                    1 => try ready_requests.push(allocator, member_list[starts[component]]),
+                    else => try group_list.append(allocator, component),
+                }
+            }
+        };
+        for (0..component_count) |component| {
+            if (waiting[component] == 0) try Ready.add(self.allocator, @intCast(component), member_starts, members, &done, &ready, &groups);
+        }
+
+        while (true) {
+            while (done.pop()) |component| {
+                for (dependents[dependent_starts[component]..dependent_starts[component + 1]]) |dependent| {
+                    waiting[dependent] -= 1;
+                    if (waiting[dependent] == 0) try Ready.add(self.allocator, dependent, member_starts, members, &done, &ready, &groups);
+                }
+            }
+            if (ready.pop()) |request| {
+                sorted.appendAssumeCapacity(self.entries[request].request);
+                try done.append(self.allocator, components.of[request]);
+                continue;
+            }
+            if (groups.items.len == 0) break;
+            var best: usize = 0;
+            for (groups.items, 0..) |component, i| {
+                const best_component = groups.items[best];
+                const size = member_starts[component + 1] - member_starts[component];
+                const best_size = member_starts[best_component + 1] - member_starts[best_component];
+                if (size < best_size or (size == best_size and members[member_starts[component]] < members[member_starts[best_component]])) best = i;
+            }
+            const component = groups.swapRemove(best);
+            for (members[member_starts[component]..member_starts[component + 1]]) |request| {
+                sorted.appendAssumeCapacity(self.entries[request].request);
+            }
+            try done.append(self.allocator, component);
+        }
+        if (sorted.items.len != request_count) {
+            checkedArtifactInvariant("compile-time request scheduling left a request unemitted", .{});
+        }
+        return try sorted.toOwnedSlice(self.allocator);
+    }
+
+    const ReadyRequests = std.PriorityQueue(u32, void, readyRequestOrder);
+
+    fn readyRequestOrder(_: void, a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    /// The strongly connected components of a graph (Tarjan's algorithm,
+    /// with explicit frames). Components are numbered in the order they
+    /// complete: a component's successors complete before it.
+    const StronglyConnected = struct {
+        of: []u32,
+        count: u32,
+
+        fn deinit(self: *StronglyConnected, allocator: Allocator) void {
+            allocator.free(self.of);
+        }
+
+        fn compute(allocator: Allocator, graph: *const Graph) Allocator.Error!StronglyConnected {
+            const node_count = graph.nodeCount();
+            const of = try allocator.alloc(u32, node_count);
+            errdefer allocator.free(of);
+            @memset(of, no_index);
+            const order = try allocator.alloc(u32, node_count);
+            defer allocator.free(order);
+            @memset(order, no_index);
+            const low = try allocator.alloc(u32, node_count);
+            defer allocator.free(low);
+            var stack = std.ArrayList(u32).empty;
+            defer stack.deinit(allocator);
+            const Frame = struct { node: u32, next: u32 };
+            var frames = std.ArrayList(Frame).empty;
+            defer frames.deinit(allocator);
+            var next_order: u32 = 0;
+            var count: u32 = 0;
+
+            for (0..node_count) |raw_start| {
+                const start: u32 = @intCast(raw_start);
+                if (order[start] != no_index) continue;
+                order[start] = next_order;
+                low[start] = next_order;
+                next_order += 1;
+                try stack.append(allocator, start);
+                try frames.append(allocator, .{ .node = start, .next = graph.starts[start] });
+                while (frames.items.len > 0) {
+                    const frame = &frames.items[frames.items.len - 1];
+                    const node = frame.node;
+                    if (frame.next < graph.starts[node + 1]) {
+                        const target = graph.targets[frame.next];
+                        frame.next += 1;
+                        if (order[target] == no_index) {
+                            order[target] = next_order;
+                            low[target] = next_order;
+                            next_order += 1;
+                            try stack.append(allocator, target);
+                            try frames.append(allocator, .{ .node = target, .next = graph.starts[target] });
+                        } else if (of[target] == no_index) {
+                            low[node] = @min(low[node], order[target]);
+                        }
+                        continue;
+                    }
+                    _ = frames.pop();
+                    if (frames.items.len > 0) {
+                        const parent = frames.items[frames.items.len - 1].node;
+                        low[parent] = @min(low[parent], low[node]);
+                    }
+                    if (low[node] != order[node]) continue;
+                    while (stack.pop()) |member| {
+                        of[member] = count;
+                        if (member == node) break;
+                    }
+                    count += 1;
+                }
+            }
+            return .{ .of = of, .count = count };
+        }
+    };
 };
 
 /// `std.testing.allocator` with every in-place resize refused, counting the
