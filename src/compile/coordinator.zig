@@ -7155,12 +7155,14 @@ pub const Coordinator = struct {
         while (work.pop()) |ref| {
             const mod = ref.module();
             if (mod.reachable_from_roots) continue;
-            mod.reachable_from_roots = true;
             for (mod.imports.items) |edge| try work.append(self.gpa, .{ .pkg = ref.pkg, .module_id = edge.module_id });
             for (mod.external_imports.items) |edge| {
                 const resolved = edge.target orelse continue;
                 try work.append(self.gpa, resolved.module);
             }
+            // Marked only once every edge is queued, so a failed append
+            // leaves no mark whose edges were not followed.
+            mod.reachable_from_roots = true;
         }
     }
 
