@@ -192,6 +192,9 @@ pub const Walker = struct {
     /// can share evidence, and each summary must include all its references.
     evidence_visit: u32 = 0,
     summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
+    /// Each template's dispatch targets alone (`walkTemplateEvidence`),
+    /// decoded once into the same arrays as `summaries`.
+    evidence_summaries: std.AutoHashMapUnmanaged(TemplateKey, DirectDependencies) = .empty,
     summary_templates: std.ArrayList(TemplateKey) = .empty,
     summary_reads: std.ArrayList(Read) = .empty,
     pending: std.ArrayList(TemplateKey) = .empty,
@@ -291,6 +294,7 @@ pub const Walker = struct {
         freeStamps(self.allocator, self.visited_nodes);
         freeStamps(self.allocator, self.visited_derivations);
         self.summaries.deinit(self.allocator);
+        self.evidence_summaries.deinit(self.allocator);
         self.summary_templates.deinit(self.allocator);
         self.summary_reads.deinit(self.allocator);
         self.nodes.deinit(self.allocator);
@@ -396,6 +400,13 @@ pub const Walker = struct {
     /// reads: what a frame of the template passes to the schemes its edges
     /// enter, as `walkTemplate` walks them.
     fn walkTemplateEvidence(self: *Walker, key: TemplateKey) Allocator.Error!void {
+        if (self.evidence_summaries.get(key)) |summary| {
+            try self.pending.appendSlice(self.allocator, self.summary_templates.items[summary.templates_start..][0..summary.templates_len]);
+            try self.reads.appendSlice(self.allocator, self.summary_reads.items[summary.reads_start..][0..summary.reads_len]);
+            return;
+        }
+        const templates_start = self.pending.items.len;
+        const reads_start = self.reads.items.len;
         self.evidence_visit += 1;
         const module = self.modules[key.module];
         const template = module.checked_procedure_templates.get(key.template);
@@ -418,6 +429,15 @@ pub const Walker = struct {
             }
             try self.drainNodes(key.module);
         }
+        const summary: DirectDependencies = .{
+            .templates_start = @intCast(self.summary_templates.items.len),
+            .templates_len = @intCast(self.pending.items.len - templates_start),
+            .reads_start = @intCast(self.summary_reads.items.len),
+            .reads_len = @intCast(self.reads.items.len - reads_start),
+        };
+        try self.summary_templates.appendSlice(self.allocator, self.pending.items[templates_start..]);
+        try self.summary_reads.appendSlice(self.allocator, self.reads.items[reads_start..]);
+        try self.evidence_summaries.put(self.allocator, key, summary);
     }
 
     /// The template of a listed module that `ref` names.
