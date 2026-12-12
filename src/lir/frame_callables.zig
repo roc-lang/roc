@@ -516,6 +516,9 @@ const ParamSolver = struct {
     field_reuse_masks: []u64,
     members: collections.DenseMapUnmanaged(LocalId, void) = .empty,
     work: std.ArrayList(LocalId) = .empty,
+    /// Exact structural work for regression tests, independent of wall time:
+    /// every use statement `escapes` and `reusesCapture` examine.
+    use_visits: usize = 0,
 
     fn fieldMask(self: *const ParamSolver, proc: ProcId) u64 {
         // A procedure another object defines publishes no capture fields.
@@ -560,6 +563,7 @@ const ParamSolver = struct {
         try self.work.append(self.allocator, param);
         while (self.work.pop()) |member| {
             for (uses.of(member)) |stmt_id| {
+                self.use_visits += 1;
                 switch (classifyUse(self.store, stmt_id, member)) {
                     .rc => {},
                     .alias => |target| {
@@ -603,6 +607,7 @@ const ParamSolver = struct {
         try self.work.append(self.allocator, param);
         while (self.work.pop()) |member| {
             for (uses.of(member)) |stmt_id| {
+                self.use_visits += 1;
                 switch (classifyUse(self.store, stmt_id, member)) {
                     .rc, .escape => {},
                     .alias => |target| {
@@ -655,6 +660,16 @@ pub fn solveParams(
     layouts: *const layout_mod.Store,
     published: []const PublishedPair,
 ) Allocator.Error!void {
+    _ = try solveParamsCountingUses(allocator, store, layouts, published);
+}
+
+/// `solveParams`, returning how many use statements the fixpoints examined.
+fn solveParamsCountingUses(
+    allocator: Allocator,
+    store: *LirStore,
+    layouts: *const layout_mod.Store,
+    published: []const PublishedPair,
+) Allocator.Error!usize {
     const proc_count = store.procSpecCount();
     const masks = try allocator.alloc(u64, proc_count);
     defer allocator.free(masks);
@@ -811,6 +826,7 @@ pub fn solveParams(
         spec.nonescaping_fn_params = masks[index];
         spec.capture_reuse_fn_params = reuse_masks[index];
     }
+    return solver.use_visits;
 }
 
 /// One procedure's flow graph: its statements control reaches from the body,
@@ -1900,6 +1916,39 @@ test "recursion keeps a parameter unless some path lets it escape" {
         const expected: u64 = if (escape_on_one_path) 0 else 1;
         try testing.expectEqual(expected, f.mask(a));
         try testing.expectEqual(expected, f.mask(b));
+    }
+}
+
+/// Use statements `solveParams` examines for a chain of `depth` procedures
+/// `p_i(f) = p_{i-1}(f)`, where `p_0(f)` returns `f`.
+fn forwardingChainUseVisits(depth: usize) !usize {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var procs = std.ArrayList(ProcId).empty;
+    defer procs.deinit(testing.allocator);
+    const first_param = try f.fnLocal();
+    try procs.append(testing.allocator, try f.proc(&.{first_param}, try f.ret(first_param)));
+    for (1..depth) |index| {
+        const param = try f.fnLocal();
+        const result = try f.local(.u64);
+        const body = try f.call(procs.items[index - 1], &.{param}, result, try f.ret(result));
+        try procs.append(testing.allocator, try f.proc(&.{param}, body));
+    }
+    const visits = try solveParamsCountingUses(testing.allocator, &f.store, &f.layouts, &.{});
+    for (procs.items) |proc| try testing.expectEqual(@as(u64, 0), f.mask(proc));
+    return visits;
+}
+
+test "solving a forwarding chain examines a number of uses linear in its depth" {
+    const small = try forwardingChainUseVisits(16);
+    const medium = try forwardingChainUseVisits(32);
+    const large = try forwardingChainUseVisits(64);
+    // Doubling the chain at most doubles the work, so the second increase
+    // is at most twice the first.
+    try testing.expect(medium > small);
+    if (large - medium > 2 * (medium - small)) {
+        std.debug.print("use visits at depth 16, 32, 64: {d}, {d}, {d}\n", .{ small, medium, large });
+        return error.TestExpectedEqual;
     }
 }
 
