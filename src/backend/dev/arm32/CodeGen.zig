@@ -193,16 +193,20 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
 
         /// Emit the function prologue, with `stack_size` bytes of locals
         pub fn emitPrologueWithAlloc(self: *Self, stack_size: u32) Allocator.Error!void {
-            try self.emitPrologueWithAllocAndStackProbe(stack_size, false);
+            _ = try self.emitPrologueWithAllocAndStackProbe(stack_size, false, null);
         }
 
-        /// Emit the function prologue, probing each page of a frame of a page or more
-        pub fn emitPrologueWithAllocAndStackProbe(self: *Self, stack_size: u32, stack_probe_required: bool) Allocator.Error!void {
+        /// Emit the function prologue, probing each page of a frame of a page
+        /// or more, and recording its frame states in `marks` when given.
+        /// Returns the frame's size below fp.
+        pub fn emitPrologueWithAllocAndStackProbe(self: *Self, stack_size: u32, stack_probe_required: bool, marks: ?*FrameBuilderMod.FrameMarks) Allocator.Error!u32 {
             var builder = DeferredFrameBuilder.init();
             builder.setCalleeSavedMask(self.callee_saved_used);
             builder.setStackSize(stack_size);
             builder.setStackProbeRequired(stack_probe_required);
+            if (marks) |list| builder.setMarks(list, self.allocator);
             _ = try builder.emitPrologue(&self.emit);
+            return builder.actual_stack_alloc;
         }
 
         /// Emit function epilogue and return
@@ -400,9 +404,11 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         // Control flow. A32 branches and calls reach ±32 MiB from PC+8.
-        // Code larger than `code_limit` (mod.zig) is refused before the
-        // calls between its procedures are patched; behind that check,
-        // `branchOffset` treats an out-of-reach distance as a compiler bug.
+        // A jump inside a procedure that does not reach its target makes
+        // `patchJump` return `error.CodeTooLarge`. Code larger than
+        // `code_limit` (mod.zig) is refused before the calls between its
+        // procedures are patched; behind those checks, `branchOffset` treats
+        // an out-of-reach distance as a compiler bug.
 
         /// The byte offset from the branch at `loc` to `target_loc`.
         fn branchOffset(loc: usize, target_loc: usize) i32 {
@@ -445,8 +451,10 @@ pub fn CodeGen(comptime machine_abi: Abi) type {
         }
 
         /// Point the branch at `patch_loc` to `target_loc`, keeping its
-        /// condition.
-        pub fn patchJump(self: *Self, patch_loc: usize, target_loc: usize) Allocator.Error!void {
+        /// condition. Returns `error.CodeTooLarge` when a B does not reach
+        /// `target_loc`.
+        pub fn patchJump(self: *Self, patch_loc: usize, target_loc: usize) (Allocator.Error || error{CodeTooLarge})!void {
+            if (!branchReaches(patch_loc, target_loc)) return error.CodeTooLarge;
             const inst = self.readInst(patch_loc);
             std.debug.assert((inst >> 24) & 0xF == 0b1010); // B<cond>, not BL
             const cond: Condition = @fromBackingInt(@as(u4, @truncate(inst >> 28)));
@@ -879,7 +887,8 @@ test "the prologue saves the callee-saved registers the body used" {
     var cg = TestCodeGen.init(std.testing.allocator);
     defer cg.deinit();
     for (0..5) |_| _ = cg.allocGeneral(); // r0-r3, then r4
-    try cg.emitPrologueWithAlloc(16);
+    // The frame below fp: the callee-saved slots and the 16 bytes of locals.
+    try std.testing.expectEqual(@as(u32, 48), try cg.emitPrologueWithAllocAndStackProbe(16, false, null));
     try cg.emitEpilogue();
     try expectCode(&cg, struct {
         fn build(e: *TestEmit) Allocator.Error!void {
@@ -1015,6 +1024,16 @@ test "patchJump points a branch forward or backward and keeps its condition" {
             try e.b(-8); // back to the add
         }
     }.build);
+}
+
+test "patchJump reports a target out of B reach as CodeTooLarge" {
+    var cg = TestCodeGen.init(std.testing.allocator);
+    defer cg.deinit();
+    const jump = try cg.emitJump();
+    // The farthest target forward: PC+8 plus 2^23 - 1 words.
+    const farthest: usize = (1 << 25) + 4;
+    try cg.patchJump(jump, farthest);
+    try std.testing.expectError(error.CodeTooLarge, cg.patchJump(jump, farthest + 4));
 }
 
 test "f64 operations use D registers, f32 operations their low S halves" {

@@ -15,6 +15,7 @@ const std = @import("std");
 const Registers = @import("Registers.zig");
 const GeneralReg = Registers.GeneralReg;
 const FloatReg = Registers.FloatReg;
+const abi = @import("layout").abi;
 
 /// Frame pointer register.
 pub const BASE_PTR_REG: GeneralReg = .fp;
@@ -47,6 +48,12 @@ pub const GENERAL_RETURN_REGS = [_]GeneralReg{ .r0, .r1 };
 /// Registers that pass floating-point arguments, as D registers. An f32
 /// argument uses an S half of one of these.
 pub const FLOAT_PARAM_REGS = [_]FloatReg{ .d0, .d1, .d2, .d3, .d4, .d5, .d6, .d7 };
+
+// Each D register holds two of the S registers the classifier counts.
+comptime {
+    std.debug.assert(GENERAL_PARAM_REGS.len == abi.arm32_core_registers);
+    std.debug.assert(FLOAT_PARAM_REGS.len * 2 == abi.arm32_vfp_s_registers);
+}
 
 /// Registers that return floating-point values; a homogeneous floating-point
 /// aggregate uses up to four consecutive S or D registers.

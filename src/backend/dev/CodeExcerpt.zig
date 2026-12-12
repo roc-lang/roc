@@ -372,7 +372,7 @@ pub fn compileProcFragment(
     layout_store: *const layout.Store,
     string_exports: []const lir.Program.StaticDataExport,
     constant_exports: []const lir.Program.StaticDataExport,
-) ExtractError!Fragment {
+) (CG.GenerateError || ExtractError)!Fragment {
     try codegen.emitProcFragment(proc_id);
     return captureFragment(CG, allocator, codegen, proc_specs, layout_store, string_exports, constant_exports);
 }
@@ -400,7 +400,7 @@ pub fn compileProcFragmentPrepared(
     proc_specs: []const lir.LIR.LirProcSpec,
     layout_store: *const layout.Store,
     prepared: *const PreparedData,
-) ExtractError!Fragment {
+) (CG.GenerateError || ExtractError)!Fragment {
     try codegen.emitProcFragment(proc_id);
     return captureFragmentPrepared(CG, allocator, codegen, proc_specs, layout_store, prepared);
 }
@@ -414,7 +414,7 @@ pub fn compileRcHelperFragmentPrepared(
     proc_specs: []const lir.LIR.LirProcSpec,
     layout_store: *const layout.Store,
     prepared: *const PreparedData,
-) ExtractError!Fragment {
+) (CG.GenerateError || ExtractError)!Fragment {
     try codegen.emitRcHelperFragment(key);
     return captureFragmentPrepared(CG, allocator, codegen, proc_specs, layout_store, prepared);
 }

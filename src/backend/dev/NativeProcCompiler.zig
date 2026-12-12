@@ -254,7 +254,7 @@ fn Job(comptime CG: type) type {
         fragment: ?Excerpt.Fragment = null,
         reused: bool = false,
 
-        fn compile(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker) Excerpt.ExtractError!void {
+        fn compile(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker) (CG.GenerateError || Excerpt.ExtractError)!void {
             const source = shared.source;
             if (shared.timing) |timing| return self.compileTimed(shared, worker, timing, &timing.lanes[worker.id]);
             const cg = try shared.generator(worker);
@@ -266,7 +266,7 @@ fn Job(comptime CG: type) type {
 
         /// `compile`, attributing its time to setup, emission, and
         /// extraction in `lane`, and its code to the lane's histogram.
-        fn compileTimed(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker, timing: *const Timing, lane: *Timing.Lane) Excerpt.ExtractError!void {
+        fn compileTimed(self: *@This(), shared: *const Shared(CG), worker: tasks.Worker, timing: *const Timing, lane: *Timing.Lane) (CG.GenerateError || Excerpt.ExtractError)!void {
             const source = shared.source;
             var started = timing.now();
             const cg = try shared.generator(worker);
@@ -309,7 +309,7 @@ fn destroyStackPlanIndexes(opaque_indexes: *anyopaque) void {
 /// job before it is appended (`tasks.runOrdered`).
 fn Batch(comptime CG: type) type {
     return struct {
-        pub const Error = Allocator.Error;
+        pub const Error = RunError(CG);
 
         shared: *const Shared(CG),
         jobs: []Job(CG),
@@ -325,7 +325,14 @@ fn Batch(comptime CG: type) type {
         pub fn runItem(self: *@This(), index: usize, worker: tasks.Worker) Error!void {
             const job = &self.jobs[index];
             if (job.reused) return;
-            job.compile(self.shared, worker) catch |err| return invariant(err);
+            job.compile(self.shared, worker) catch |err| switch (comptime CG.code_abi.isa()) {
+                // A jump inside the procedure does not reach its target.
+                .arm32 => switch (err) {
+                    error.CodeTooLarge => return error.CodeTooLarge,
+                    else => |other| return invariant(other),
+                },
+                .aarch64, .x86_64 => return invariant(err),
+            };
         }
 
         pub fn commitItem(self: *@This(), index: usize) Error!void {
@@ -379,7 +386,7 @@ fn runBatch(
     committer: *Committer(CG),
     executor: ?tasks.Executor,
     sequential_lane: *tasks.LaneState,
-) Allocator.Error!void {
+) RunError(CG)!void {
     for (jobs) |job| if (!job.reused) {
         committer.metrics.tasks_submitted +|= 1;
     };
@@ -425,8 +432,9 @@ fn account(metrics: *Metrics, fragment: *const Excerpt.Fragment, reused: bool, h
     }
 }
 
-/// What `run` can fail with. On arm32 also `error.CodeTooLarge`: the
-/// placed code is larger than its calls reach (`arm32.code_limit`).
+/// What `run` can fail with. On arm32 also `error.CodeTooLarge`: a jump
+/// inside a procedure does not reach its target, or the placed code is
+/// larger than its calls reach (`arm32.code_limit`).
 pub fn RunError(comptime CG: type) type {
     return switch (CG.code_abi.isa()) {
         .arm32 => Allocator.Error || error{CodeTooLarge},
