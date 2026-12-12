@@ -14,7 +14,8 @@ const base = @import("base");
 const check = @import("check");
 const collections = @import("collections");
 const roc_target = @import("roc_target");
-const BuildEnv = @import("../compile_build.zig").BuildEnv;
+const compile_build = @import("../compile_build.zig");
+const BuildEnv = compile_build.BuildEnv;
 
 const CompactWriter = collections.CompactWriter;
 const CheckedModuleArtifact = check.CheckedArtifact.CheckedModuleArtifact;
@@ -22,7 +23,13 @@ const CheckedModuleArtifact = check.CheckedArtifact.CheckedModuleArtifact;
 /// Serialized artifact bytes one exported `fN = |x| x + N` may add.
 const max_bytes_per_export: usize = 2400;
 
-fn moduleSource(gpa: std.mem.Allocator, count: usize) ![]u8 {
+const SerializedArtifactBytesError = std.Io.Dir.WriteFileError ||
+    std.Io.Dir.RealPathFileAllocError ||
+    compile_build.InitError ||
+    compile_build.BuildRootError ||
+    error{ TestExpectedEqual, TestUnexpectedResult };
+
+fn moduleSource(gpa: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, "module [");
@@ -37,7 +44,7 @@ fn moduleSource(gpa: std.mem.Allocator, count: usize) ![]u8 {
 
 /// Check a module exporting `count` one-line functions and return the size of
 /// its serialized checked artifact.
-fn serializedArtifactBytes(count: usize) !usize {
+fn serializedArtifactBytes(count: usize) SerializedArtifactBytesError!usize {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

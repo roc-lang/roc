@@ -264,8 +264,12 @@ pub fn zig_fuzz_test_inner(buf: [*]u8, len: isize, debug: bool) void {
             .root = check.CheckedArtifact.loweringView(&resources.checked_artifact),
             .imports = import_views,
         };
+        const runtime_requests = resources.checked_artifact.root_requests.runtimeRequests().toOwnedSlice(gpa) catch |err| switch (err) {
+            error.OutOfMemory => @panic("OOM collecting eval fuzz runtime roots"),
+        };
+        defer gpa.free(runtime_requests);
         const roots: lir.CheckedPipeline.RootRequestSet = .{
-            .requests = resources.checked_artifact.root_requests.runtime_requests.items(),
+            .requests = runtime_requests,
         };
 
         for (opt_levels, 0..) |opt, opt_idx| {

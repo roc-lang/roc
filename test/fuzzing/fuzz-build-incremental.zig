@@ -525,7 +525,7 @@ fn runOneBuild(
     if (maybe_runtime_lowering) |runtime_lowering| {
         if (build_env.executable_artifacts_finalized) {
             const root_checked = build_env.executableRootCheckedArtifact();
-            const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtime_requests.items()) catch @panic("OOM selecting LIR roots");
+            const lir_roots = lir.CheckedPipeline.selectPlatformEntrypointRoots(gpa, root_checked.root_requests.runtimeRequests()) catch @panic("OOM selecting LIR roots");
             defer gpa.free(lir_roots);
 
             const session = build_env.runtimeProgramSession() orelse unreachable;
