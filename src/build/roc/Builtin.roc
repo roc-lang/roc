@@ -7024,37 +7024,24 @@ Builtin :: [].{
 					# `alter` can mutate a refcounted value in place. A shared list
 					# reads the value and leaves the original entries unchanged.
 					prepared = list_map_prepare_reuse(next_data.entries)
-					match list_owned_unique(prepared) {
-						1 => {
-							(_, found_value) = list_move_out_unsafe(prepared, entry_index)
-							match alter(Try.Ok(found_value)) {
-								Try.Ok(new_value) => {
-									entries = list_move_in_unsafe(prepared, entry_index, (key, new_value))
-									HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
-								}
-								Try.Err(Missing) =>
-									HashMap(
-										dict_remove_vacated_bucket_data(
-											{ entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts },
-											bucket_index,
-										),
-									)
+					unique = list_owned_unique(prepared)
+					(_, found_value) = match unique {
+						1 => list_move_out_unsafe(prepared, entry_index)
+						_ => list_get_unsafe(prepared, entry_index)
+					}
+					match alter(Try.Ok(found_value)) {
+						Try.Ok(new_value) => {
+							entries = match unique {
+								1 => list_move_in_unsafe(prepared, entry_index, (key, new_value))
+								_ => list_set_unsafe(prepared, entry_index, (key, new_value))
 							}
+							HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
 						}
-						_ => {
-							(_, found_value) = list_get_unsafe(prepared, entry_index)
-							match alter(Try.Ok(found_value)) {
-								Try.Ok(new_value) => {
-									entries = list_set_unsafe(prepared, entry_index, (key, new_value))
-									HashMap({ entries, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts })
-								}
-								Try.Err(Missing) =>
-									HashMap(
-										dict_remove_bucket_data(
-											{ entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts },
-											bucket_index,
-										),
-									)
+						Try.Err(Missing) => {
+							prepared_data = { entries: prepared, buckets: next_data.buckets, max_entries_before_grow: next_data.max_entries_before_grow, shifts: next_data.shifts }
+							match unique {
+								1 => HashMap(dict_remove_vacated_bucket_data(prepared_data, bucket_index))
+								_ => HashMap(dict_remove_bucket_data(prepared_data, bucket_index))
 							}
 						}
 					}

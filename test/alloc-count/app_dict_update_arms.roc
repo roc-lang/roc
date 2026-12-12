@@ -92,19 +92,23 @@ run! = |input| {
 	# are built before counting, since building one allocates.
 	var $dict = build(count)
 	var $keys = List.with_capacity(count)
-	for n in 0..<count {
-		$keys = $keys.append(key(n))
+	var $built = 0
+	while $built < count {
+		$keys = $keys.append(key($built))
+		$built = $built + 1
 	}
 	update_before = Host.alloc_count!()
-	for k in $keys {
+	var $again = 0
+	while $again < count {
 		$dict = Dict.update(
 			$dict,
-			k,
+			$keys.get($again) ?? "",
 			|r| match r {
 				Ok(xs) => Ok(xs.append(100))
 				Err(Missing) => Ok([200])
 			},
 		)
+		$again = $again + 1
 	}
 	update_allocs = Host.alloc_count!() - update_before
 	expect Dict.get($dict, key(0)) == Ok([0, 100])
