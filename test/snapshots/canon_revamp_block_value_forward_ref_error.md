@@ -38,9 +38,9 @@ UNUSED VARIABLE - canon_revamp_block_value_forward_ref_error.md:3:5:3:6
 			(annotated symbol-unqualified "y")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_y")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "canon_revamp_block_value_forward_ref_error.md") (start 3 5) (end 3 6) (annotation error) (line-text "    y = 5")))))
 ~~~

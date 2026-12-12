@@ -47,9 +47,9 @@ UNUSED VARIABLE - reporting_duplicate_pattern_binder.md:2:6:2:10
 			(annotated symbol-unqualified "from")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_from")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "reporting_duplicate_pattern_binder.md") (start 2 6) (end 2 10) (annotation error) (line-text "    (from, from) => True")))))
 ~~~
@@ -79,8 +79,7 @@ Variable from is defined here and then never used.
 (from, from) => True
  ^^^^
 
-If you don't need this variable, prefix it with an underscore like _from to
-suppress this warning.
+If this variable is intentionally unused, rename it to _from.
 
 ~~~
 # MARKDOWN
@@ -104,7 +103,7 @@ Each name in a pattern must be different. To check whether two values are equal,
 
 **Unused Variable**
 Variable `from` is defined here and then never used.
-If you don't need this variable, prefix it with an underscore like `_from` to suppress this warning.
+If this variable is intentionally unused, rename it to `_from`.
 ```roc
     (from, from) => True
 ```
@@ -133,7 +132,7 @@ Each name in a pattern must be different. To check whether two values are equal,
 <h1 class="report-title">unused variable</h1>
 <div class="report-content">
 Variable <span class="symbol-unqualified">from</span> is defined here and then never used.<br>
-If you don&#39;t need this variable, prefix it with an underscore like <span class="symbol-unqualified">_from</span> to suppress this warning.<br>
+If this variable is intentionally unused, rename it to <span class="symbol-unqualified">_from</span>.<br>
 <div class="source-region"><pre class="error">    (from, from) =&gt; True
      ^^^^
 </pre></div></div>
@@ -154,7 +153,7 @@ Each name in a pattern must be different. To check whether two values are equal,
   (a, b) if a == b => ...
 
 Variable from is defined here and then never used.
-If you don't need this variable, prefix it with an underscore like _from to suppress this warning.
+If this variable is intentionally unused, rename it to _from.
     (from, from) => True
      ^^^^
 ~~~
