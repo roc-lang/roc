@@ -20022,3 +20022,113 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
     pass.plans[@backingInt(callee)].used_args[0] = false;
     try std.testing.expectEqual(Cloner.DirectInlineAdmission.productive, try cloner.admitsDirectInline(call_expr, callee, call_data));
 }
+
+/// Bytes SpecConstr allocates while localizing `worker_count` single-use
+/// tail-recursive workers, each called once from its own root.
+fn localizationAllocatedBytesForTest(worker_count: usize) !usize {
+    const allocator = std.testing.allocator;
+    var program = emptyLiftedProgramForTest(allocator);
+    defer program.deinit();
+
+    const unit_ty = try program.types.add(.zst);
+    const roots = try allocator.alloc(Ast.FnId, worker_count);
+    defer allocator.free(roots);
+    var next_symbol: u32 = 1;
+    for (roots) |*root| {
+        root.* = try program.addFn(.{
+            .shapes = program.finishFnShapes(.{}),
+            .symbol = @fromBackingInt(next_symbol),
+            .args = Ast.Span(Ast.TypedLocal).empty(),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = try program.addExpr(.{ .ty = unit_ty, .data = .unit }) },
+            .ret = unit_ty,
+        });
+        next_symbol += 1;
+        try program.addRoot(.{
+            .fn_id = root.*,
+            .request = .{
+                .order = @intCast(next_symbol),
+                .module_idx = 0,
+                .kind = .dev_expr,
+                .source = undefined, // Localization never reads a root's checked source.
+                .checked_type = undefined, // Localization never reads a root's checked type.
+                .abi = .roc,
+                .exposure = .private,
+            },
+            .owner = .first,
+        });
+    }
+    const original_fn_count = program.fnCount();
+
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    var pass = try Pass.init(counting.allocator(), &program);
+    defer pass.deinit();
+
+    // Each specialized worker loops on itself in tail position and is called
+    // exactly once, from its own root.
+    for (roots) |root| {
+        const worker = try program.reserveFnSlot();
+        const arg = try program.addLocal(@fromBackingInt(next_symbol), unit_ty);
+        next_symbol += 1;
+        const worker_shapes = program.beginFnShapes(worker);
+        const arg_ref = try program.addExpr(.{ .ty = unit_ty, .data = .{ .local = arg } });
+        const self_call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = worker },
+            .args = try program.addExprSpan(&.{arg_ref}),
+            .captures = Ast.Span(Ast.CaptureOperand).empty(),
+        } } });
+        program.setFn(worker, .{
+            .shapes = program.finishFnShapes(worker_shapes),
+            .symbol = @fromBackingInt(next_symbol),
+            .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = unit_ty }}),
+            .captures = Ast.Span(Ast.TypedLocal).empty(),
+            .body = .{ .roc = self_call },
+            .ret = unit_ty,
+        });
+        next_symbol += 1;
+
+        const root_shapes = program.beginFnShapes(root);
+        const unit_arg = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
+        const call = try program.addExpr(.{ .ty = unit_ty, .data = .{ .call_proc = .{
+            .callee = .{ .lifted = worker },
+            .args = try program.addExprSpan(&.{unit_arg}),
+            .captures = Ast.Span(Ast.CaptureOperand).empty(),
+        } } });
+        var root_fn = program.getFn(root);
+        root_fn.shapes = program.finishFnShapes(root_shapes);
+        root_fn.body = .{ .roc = call };
+        program.setFn(root, root_fn);
+    }
+    pass.symbols.next = next_symbol;
+
+    const bytes_before = counting.allocated_bytes;
+    var usage = try pass.localizeSingleUseTailRecursiveWorkers(original_fn_count);
+    defer usage.deinit();
+    const bytes = counting.allocated_bytes - bytes_before;
+
+    // Every worker was localized into its root as a join point.
+    for (roots) |root| {
+        const body = switch (program.getFn(root).body) {
+            .roc => |body| body,
+            .hosted => unreachable,
+        };
+        try std.testing.expect(program.getExpr(body).data == .join_point);
+    }
+    return bytes;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13499
+// Localizing K single-use tail-recursive workers must cost work linear in the
+// program, not a fresh whole-program procedure-use walk after every worker.
+// Doubling the workers (and with them the program) may at most about double
+// the work: the increase from 16 to 32 workers may be at most 2.5 times the
+// increase from 8 to 16. A whole-program rescan per worker makes the work
+// quadratic, so that ratio approaches 4.
+test "issue 13499: localizing single-use tail-recursive workers does linear work" {
+    const small = try localizationAllocatedBytesForTest(8);
+    const medium = try localizationAllocatedBytesForTest(16);
+    const large = try localizationAllocatedBytesForTest(32);
+    std.debug.print("issue 13499 localization bytes: 8 workers={d} 16 workers={d} 32 workers={d}\n", .{ small, medium, large });
+    try std.testing.expect(medium > small);
+    try std.testing.expect((large - medium) * 2 <= (medium - small) * 5);
+}
