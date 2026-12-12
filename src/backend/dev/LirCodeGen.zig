@@ -27007,3 +27007,42 @@ test "dev stores an I8 result as its own byte" {
         try std.testing.expectEqual(expected, try runRootU8(&store, &test_state.layout_store, proc, .i8));
     }
 }
+
+/// Count the AArch64 load/store instructions in the procedure `proc`, given a
+/// code generator that has compiled it. Every AArch64 load/store encoding has
+/// bit 27 set and bit 25 clear.
+fn aarch64ProcLoadStoreCount(cg: anytype, proc: lir.LIR.LirProcSpecId) usize {
+    const registered = cg.proc_registry.get(@backingInt(proc)).?;
+    const start: usize = registered.code_start.get().?;
+    const code = cg.codegen.getCode()[start..registered.code_end];
+    std.debug.assert(code.len % 4 == 0);
+    var count: usize = 0;
+    var offset: usize = 0;
+    while (offset < code.len) : (offset += 4) {
+        const insn = std.mem.readInt(u32, code[offset..][0..4], .little);
+        if (insn & 0x0A00_0000 == 0x0800_0000) count += 1;
+    }
+    return count;
+}
+
+fn deadTempChainAArch64LoadStoreCount(temp_count: u32) Allocator.Error!usize {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var state = try TestLayoutState.init(allocator);
+    defer state.deinit();
+    const proc = try addDeadTempChainProc(&store, allocator, temp_count, 3);
+    var cg = try LirCodeGen(abiOf(.arm64linux)).init(allocator, &store, &state.layout_store, .{}, .default);
+    defer cg.deinit();
+    try cg.compileAllProcSpecs(store.getProcSpecs());
+    return aarch64ProcLoadStoreCount(&cg, proc);
+}
+
+// A branch-free chain of U64 additions keeps each intermediate total in a
+// register from its definition to its last use, so lengthening the chain adds
+// no loads or stores. Each added link must cost only register arithmetic.
+test "dev keeps a straight-line chain of integer additions in registers" {
+    const short_count = try deadTempChainAArch64LoadStoreCount(8);
+    const long_count = try deadTempChainAArch64LoadStoreCount(16);
+    try std.testing.expectEqual(short_count, long_count);
+}
