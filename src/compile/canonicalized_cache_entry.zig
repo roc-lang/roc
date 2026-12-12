@@ -41,7 +41,7 @@ const DeclIndex = AST.DeclIndex;
 
 /// Version of the layout below. Folded into the cache entry's version hash,
 /// so a format change invalidates every stored entry.
-pub const format_version: u32 = 5;
+pub const format_version: u32 = 6;
 
 /// A readable source pin was checked against this version. Null means the
 /// caller did not report a recognized release/nightly version, which skips
@@ -123,6 +123,7 @@ pub const StoredDiagnostic = extern struct {
     _padding: u16 = 0,
     region_start: u32,
     region_end: u32,
+    token_end: u32,
 };
 
 /// One parser-recorded local import.
@@ -174,6 +175,7 @@ pub fn write(record: ParseStageRecord, gpa: Allocator, writer: *CompactWriter) A
         .token_tag = diagnostic.token_tag,
         .region_start = diagnostic.region.start.offset,
         .region_end = diagnostic.region.end.offset,
+        .token_end = diagnostic.token_end,
     });
     var local_imports = try SafeList(StoredLocalImport).initCapacity(gpa, record.local_imports.len);
     for (record.local_imports) |local_import| _ = local_imports.appendAssumeCapacity(.{
@@ -253,11 +255,15 @@ pub const View = struct {
         const stage = enumFromIntChecked(AST.ResolvedDiagnostic.Stage, stored.stage) orelse
             return error.CorruptParseStageRecord;
         try validateDiagnosticTags(stage, stored.tag, stored.token_tag);
+        if (stored.region_start > stored.region_end or
+            stored.token_end < stored.region_start or
+            stored.token_end > stored.region_end) return error.CorruptParseStageRecord;
         return .{
             .stage = stage,
             .tag = stored.tag,
             .token_tag = stored.token_tag,
             .region = .{ .start = .{ .offset = stored.region_start }, .end = .{ .offset = stored.region_end } },
+            .token_end = stored.token_end,
         };
     }
 
@@ -322,12 +328,14 @@ test "parse-stage record round-trips every field" {
             .tag = @backingInt(parse.tokenize.Diagnostic.Tag.UnclosedString),
             .token_tag = @backingInt(AST.Token.Tag.EndOfFile),
             .region = .{ .start = .{ .offset = 3 }, .end = .{ .offset = 9 } },
+            .token_end = 3,
         },
         .{
             .stage = .parse,
             .tag = @backingInt(AST.Diagnostic.Tag.missing_arrow),
             .token_tag = @backingInt(AST.Token.Tag.LowerIdent),
             .region = .{ .start = .{ .offset = 11 }, .end = .{ .offset = 17 } },
+            .token_end = 14,
         },
     };
     const local_imports = [_]LocalImport{
@@ -355,6 +363,7 @@ test "parse-stage record round-trips every field" {
         try std.testing.expectEqual(expected.token_tag, actual.token_tag);
         try std.testing.expectEqual(expected.region.start.offset, actual.region.start.offset);
         try std.testing.expectEqual(expected.region.end.offset, actual.region.end.offset);
+        try std.testing.expectEqual(expected.token_end, actual.token_end);
     }
 
     try std.testing.expectEqual(local_imports.len, view.local_imports.len);
@@ -392,6 +401,7 @@ test "parse-stage record rejects truncated and corrupt bytes" {
         .tag = @backingInt(AST.Diagnostic.Tag.missing_arrow),
         .token_tag = @backingInt(AST.Token.Tag.LowerIdent),
         .region = .{ .start = .{ .offset = 1 }, .end = .{ .offset = 2 } },
+        .token_end = 2,
     }};
     const local_imports = [_]LocalImport{
         .{ .import_name = "Shared/Foo", .base = .importer, .parent_count = 0 },
@@ -426,6 +436,15 @@ test "parse-stage record rejects truncated and corrupt bytes" {
         const view = try View.init(bytes);
         const stored: *StoredDiagnostic = @constCast(&view.diagnostics[0]);
         stored.stage = 99;
+        try std.testing.expectError(error.CorruptParseStageRecord, view.diagnostic(0));
+    }
+
+    // A first token that ends outside its diagnostic's region is rejected.
+    {
+        const view = try View.init(bytes);
+        const stored: *StoredDiagnostic = @constCast(&view.diagnostics[0]);
+        stored.stage = @backingInt(AST.ResolvedDiagnostic.Stage.parse);
+        stored.token_end = stored.region_end + 1;
         try std.testing.expectError(error.CorruptParseStageRecord, view.diagnostic(0));
     }
 

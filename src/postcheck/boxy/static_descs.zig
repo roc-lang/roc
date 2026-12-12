@@ -107,6 +107,9 @@ pub const StaticDescs = struct {
     word_slots: std.HashMapUnmanaged(CaptureWord, LIR.StaticDataId, WordContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Each record update plan, by its base, result, and updated fields.
     update_plans: std.StringHashMapUnmanaged(ExportIndex) = .empty,
+    /// Each rest descriptor (`restDescriptor`), by its record's type and
+    /// scope and the fields its row names.
+    rest_descs: std.StringHashMapUnmanaged(ExportIndex) = .empty,
     /// Each coercion plan node, by the descriptors it converts between.
     adapt_plans: std.AutoHashMapUnmanaged(KeyPair, ExportIndex) = .empty,
     /// Whether each settled pair of descriptors represents its values alike
@@ -168,7 +171,10 @@ pub const StaticDescs = struct {
     pub const CapturedCallable = struct { identity: LIR.ProcIdentity, words: []const CaptureWord };
     pub const CapturedRecord = struct { leading: u32, elems: []const CaptureWord };
 
-    const Pending = struct { key: Key, node: ExportIndex };
+    /// A descriptor to fill: the descriptor of `key`, or for a rest
+    /// descriptor (`restDescriptor`) its record's with the fields `omit`
+    /// as padding.
+    const Pending = struct { key: Key, node: ExportIndex, omit: []const NameId = &.{} };
     const Demanded = struct { key: Key, op: DescOp };
 
     pub fn init(allocator: Allocator, store: *types.Store, layouts: *Layouts, result: *LirProgram.Result, target_usize: base.target.TargetUsize) StaticDescs {
@@ -221,12 +227,14 @@ pub const StaticDescs = struct {
         self.groups.deinit(self.allocator);
         self.word_slots.deinit(self.allocator);
         freeKeys(self.allocator, &self.update_plans);
+        freeKeys(self.allocator, &self.rest_descs);
         self.adapt_plans.deinit(self.allocator);
         self.alike_pairs.deinit(self.allocator);
         self.alike_path.deinit(self.allocator);
         self.alike_assumed.deinit(self.allocator);
         self.names_blocks.deinit(self.allocator);
         if (self.label_reachability) |*walk| walk.deinit();
+        for (self.pending.items) |item| self.allocator.free(item.omit);
         self.pending.deinit(self.allocator);
         self.demanded.deinit(self.allocator);
         self.demand_queue.deinit(self.allocator);
@@ -477,7 +485,7 @@ pub const StaticDescs = struct {
         var recursive = false;
         for (elems) |ty| recursive = recursive or try self.layouts.onSizeCycle(ty);
         const committed_layout = self.layouts.layouts.getLayout(committed);
-        try self.fillFields(reserved.node, &pointers, committed_layout, .{ .leading = leading, .types = elems, .scope = scope_id }, null, null);
+        try self.fillFields(reserved.node, &pointers, committed_layout, .{ .leading = leading, .types = elems, .scope = scope_id }, null, null, &.{});
         self.writeHeader(reserved.node, committed_layout, .{
             .kind = .tuple,
             .count = count,
@@ -1108,7 +1116,53 @@ pub const StaticDescs = struct {
     }
 
     fn drain(self: *StaticDescs) Allocator.Error!void {
-        while (self.pending.pop()) |item| try self.fill(item);
+        while (self.pending.pop()) |item| {
+            defer self.allocator.free(item.omit);
+            try self.fill(item);
+        }
+    }
+
+    /// The descriptor of the rest of an open row's record (design.md
+    /// "Resources Over Layouts"): the descriptor of the record `word`
+    /// describes with the fields `names` its row names as padding. The rest
+    /// is the record's own bytes, so its descriptor reads exactly the
+    /// record's remaining fields, each stored as the record stores it.
+    pub fn restDescriptor(self: *StaticDescs, word: CaptureWord, names: []const NameId) Allocator.Error!ExportIndex {
+        const described: TypeId, const scope: ScopeId = switch (word) {
+            .desc => |ty| .{ ty, .none },
+            .scoped_desc => |scoped| .{ scoped.ty, scoped.scope },
+            .callable, .table, .node, .zero, .int => types.invariant("a rest descriptor's record word is not a descriptor"),
+        };
+        // A nominal over a record stores its backing record's bytes.
+        const ty = try self.peelNominals(described);
+        switch (self.store.get(ty)) {
+            .record => {},
+            // A row naming no fields over the empty record: the rest is the
+            // whole empty record.
+            .empty_record => {
+                if (names.len != 0) types.invariant("an empty record's rest omits named fields");
+                return (try self.reserveDescriptor(.{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) })).node;
+            },
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a rest descriptor's record is not a record"),
+        }
+        var key: std.ArrayList(u8) = .empty;
+        defer key.deinit(self.allocator);
+        try appendKeyWord(self.allocator, &key, @backingInt(ty));
+        try appendKeyWord(self.allocator, &key, @backingInt(scope));
+        for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
+        if (self.rest_descs.get(key.items)) |existing| return existing;
+        const desc_layout = desc_format.TypeDesc.layout(self.width);
+        const reserved = try self.addSlotWithNode(desc_layout.size, desc_layout.alignment);
+        const pending_key: Key = .{ .ty = ty, .recursive_box = false, .scope = try self.restrictScope(scope, ty) };
+        const omit = try self.allocator.dupe(NameId, names);
+        self.pending.append(self.allocator, .{ .key = pending_key, .node = reserved.node, .omit = omit }) catch |err| {
+            self.allocator.free(omit);
+            return err;
+        };
+        const owned_key = try self.allocator.dupe(u8, key.items);
+        errdefer self.allocator.free(owned_key);
+        try self.rest_descs.put(self.allocator, owned_key, reserved.node);
+        return reserved.node;
     }
 
     /// The descriptor node of a component stored at `committed`, in the
@@ -1227,14 +1281,20 @@ pub const StaticDescs = struct {
                 const storage = try self.layouts.recordStorage(record);
                 defer self.allocator.free(storage);
                 count = @intCast(storage.len);
-                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null);
+                // A rest descriptor reads the fields its row names as padding.
+                const omitted = try self.allocator.alloc(bool, storage.len);
+                defer self.allocator.free(omitted);
+                @memset(omitted, false);
+                for (fields, omitted[0..fields.len]) |field, *omit| omit.* = std.mem.findScalar(NameId, item.omit, field.name) != null;
+                if (item.omit.len != 0) flags.contains_refcounted = try self.anyRefcountedField(storage[0..fields.len], omitted[0..fields.len]);
+                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = storage, .scope = scope_id }, fields.len, if (record.declared.get()) |declared| self.store.declaredSlots(declared) else null, omitted);
             },
             .tuple => |items_span| {
                 kind = .tuple;
                 const items = try self.allocator.dupe(TypeId, self.store.span(items_span));
                 defer self.allocator.free(items);
                 count = @intCast(items.len);
-                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = items, .scope = scope_id }, null, null);
+                try self.fillFields(item.node, &pointers, committed_layout, .{ .types = items, .scope = scope_id }, null, null, &.{});
             },
             .tag_union => |tag_union| {
                 kind = .tag_union;
@@ -1308,6 +1368,7 @@ pub const StaticDescs = struct {
         components: Components,
         named_count: ?usize,
         declared: ?[]const u32,
+        omitted: []const bool,
     ) Allocator.Error!void {
         const storage_len = components.len();
         if (storage_len == 0) return;
@@ -1320,7 +1381,7 @@ pub const StaticDescs = struct {
             var position: u32 = 0;
             while (position < memory_count) : (position += 1) {
                 const field = layouts.getStructField(struct_idx, position);
-                if (!field.is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) refcounted_count += 1;
+                if (!isPadding(field.is_padding, omitted, field.index) and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) refcounted_count += 1;
             }
         }
         const fields_size = field_layout.size * @as(u32, @intCast(storage_len));
@@ -1347,8 +1408,9 @@ pub const StaticDescs = struct {
                 const bytes = @constCast(self.exports.items[entries].bytes);
                 writeU32(bytes, base_offset + field_layout.of(.field_index), field.index);
                 writeU32(bytes, base_offset + field_layout.of(.offset), layouts.getStructFieldOffset(struct_idx, position));
-                writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(field.is_padding));
-                if (!field.is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) {
+                const is_padding = isPadding(field.is_padding, omitted, field.index);
+                writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(is_padding));
+                if (!is_padding and layouts.layoutContainsRefcounted(layouts.getLayout(field.layout))) {
                     writeU32(bytes, fields_size + next_refcounted * @sizeOf(u32), position);
                     next_refcounted += 1;
                 }
@@ -1365,7 +1427,7 @@ pub const StaticDescs = struct {
                 const bytes = @constCast(self.exports.items[entries].bytes);
                 writeU32(bytes, base_offset + field_layout.of(.field_index), @intCast(index));
                 writeU32(bytes, @as(u32, @intCast(index)) * field_layout.size + field_layout.of(.field_slot), @intCast(position));
-                const is_padding = if (named_count) |count| index >= count else false;
+                const is_padding = isPadding(if (named_count) |count| index >= count else false, omitted, @intCast(index));
                 writeU32(bytes, base_offset + field_layout.of(.is_padding), @intFromBool(is_padding));
                 const committed: layout.Idx = if (index < components.leading) .opaque_ptr else try self.layouts.layoutOf(components.types[index - components.leading]);
                 try entry_pointers.append(self.allocator, .{ .offset = base_offset + field_layout.of(.desc), .target = try self.componentAt(components, index, committed) });
@@ -1373,6 +1435,23 @@ pub const StaticDescs = struct {
         }
         try self.setRelocations(entries, entry_pointers.items);
         try pointers.append(self.allocator, .{ .offset = desc_format.TypeDesc.layout(self.width).of(.entries), .target = entries });
+    }
+
+    /// Whether a field entry is padding: a padded record's unnamed field, or
+    /// one a rest descriptor omits.
+    fn isPadding(padding: bool, omitted: []const bool, index: u32) bool {
+        return padding or (index < omitted.len and omitted[index]);
+    }
+
+    /// Whether a record's named field other than those `omitted` holds a
+    /// reference count. A padded record's unnamed fields are padding, which
+    /// reference counting never visits.
+    fn anyRefcountedField(self: *StaticDescs, storage: []const TypeId, omitted: []const bool) Allocator.Error!bool {
+        for (storage, omitted) |ty, omit| {
+            if (omit) continue;
+            if (self.layouts.layouts.layoutContainsRefcounted(self.layouts.layouts.getLayout(try self.layouts.layoutOf(ty)))) return true;
+        }
+        return false;
     }
 
     fn fillVariants(
@@ -1630,9 +1709,11 @@ pub const StaticDescs = struct {
         for (names) |name| try appendKeyWord(self.allocator, &key, @backingInt(name));
         if (self.update_plans.get(key.items)) |existing| return existing;
 
+        // An update can leave no field of an open row: its plan copies nothing.
         const result_fields = switch (self.store.get(result_record)) {
             .record => |record| try self.allocator.dupe(types.Field, self.store.fieldSpan(record.fields)),
-            .primitive, .empty_record, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
+            .empty_record => try self.allocator.alloc(types.Field, 0),
+            .primitive, .tuple, .tag_union, .list, .box, .nominal, .function, .variable => types.invariant("a record update's result is not a record"),
         };
         defer self.allocator.free(result_fields);
         const result_order = try self.memoryOrder(result_record);
@@ -1874,11 +1955,12 @@ pub const StaticDescs = struct {
 
     /// The plan converting descriptor `from`'s values to descriptor `to`'s,
     /// in the order the conversion checks the two sides: two descriptors
-    /// representing their values alike (`alike`) copy; a presence slot on
-    /// one side alone wraps or unwraps; a nominal on one side alone is its
-    /// backing; a tag union and Bool re-tag by the names `False` and
-    /// `True`; otherwise the two sides are one kind of value, converted
-    /// component by component. A pair of
+    /// representing their values alike (`alike`) copy; a recursion box on
+    /// one side alone unboxes or reboxes; a presence slot on one side alone
+    /// wraps or unwraps; a nominal on one side alone is its backing; a tag
+    /// union and Bool re-tag by the names `False` and `True`; otherwise the
+    /// two sides are one kind of value, converted component by component.
+    /// A pair of
     /// descriptors has one plan node, reserved before its components' plans
     /// are built, so a recursive type's plan reaches itself.
     fn planBetween(self: *StaticDescs, from: Key, to: Key) Allocator.Error!ExportIndex {
@@ -1887,6 +1969,19 @@ pub const StaticDescs = struct {
             const node = try self.reservePlanNode(.copy, 0, 0);
             try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
             try self.finishPlanNode(node, null, to, null, null);
+            return node;
+        }
+        // A recursion box on one side alone holds what the other side
+        // stores inline: the record holding it is on a size cycle and the
+        // other is not.
+        if (from.recursive_box != to.recursive_box) {
+            const node = try self.reservePlanNode(if (from.recursive_box) .unbox else .rebox, 0, 0);
+            try self.adapt_plans.put(self.allocator, .{ .from = from, .to = to }, node);
+            var from_value = from;
+            var to_value = to;
+            from_value.recursive_box = false;
+            to_value.recursive_box = false;
+            try self.finishPlanNode(node, from, to, try self.planBetween(from_value, to_value), null);
             return node;
         }
         const from_shape = try self.shapeOf(from);
