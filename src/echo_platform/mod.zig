@@ -396,3 +396,20 @@ test "sanitizeUtf8: empty input" {
     const result = try sanitizeUtf8(input, test_allocator);
     try testing.expectEqual(@as(usize, 0), result.len);
 }
+
+test "default RocOps allocations keep the requested alignment through realloc" {
+    var echo_env: EchoEnv = .{ .std_io = undefined };
+    var ops = makeDefaultRocOps(&echo_env, &.{});
+
+    for ([_]usize{ 1, 2, 4, 8, 16, 32 }) |alignment| {
+        const first: [*]u8 = @ptrCast(ops.roc_alloc(&ops, 24, alignment));
+        try testing.expectEqual(@as(usize, 0), @intFromPtr(first) % alignment);
+        for (0..24) |i| first[i] = @intCast(i);
+
+        const grown: [*]u8 = @ptrCast(ops.roc_realloc(&ops, first, 100, alignment));
+        try testing.expectEqual(@as(usize, 0), @intFromPtr(grown) % alignment);
+        for (0..24) |i| try testing.expectEqual(@as(u8, @intCast(i)), grown[i]);
+
+        ops.roc_dealloc(&ops, grown, alignment);
+    }
+}
