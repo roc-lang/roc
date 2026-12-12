@@ -30006,10 +30006,6 @@ const BodyContext = struct {
         node_uninhabited_scratch: NodeUninhabitedScan.Evaluation.Scratch = .{},
         pattern_uninhabited_scratch: PatternUninhabitedScan.Evaluation.Scratch = .{},
 
-        /// The chunk-directory span past which a released map gives up its
-        /// pages instead of keeping them for the next body.
-        const retained_chunks = 256;
-
         fn deinit(self: *Memos, allocator: Allocator) void {
             self.explicit_binding_memo.deinit(allocator);
             self.analysis_memo.deinit(allocator);
@@ -30041,9 +30037,7 @@ const BodyContext = struct {
         self.memos = null;
         const builder = self.builder;
         const allocator = builder.allocator;
-        // A pooled map keeps the pages of a body-sized key range, not every
-        // page any body ever touched.
-        memos.explicit_binding_memo.clearRetainingAtMost(allocator, Memos.retained_chunks);
+        memos.explicit_binding_memo.clearRetainingCapacity();
         memos.analysis_memo.proofs.resetForReuse(allocator);
         memos.analysis_memo.dependencies.clearRetainingCapacity();
         memos.analysis_memo.entries.clearRetainingCapacity();

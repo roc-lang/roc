@@ -56,6 +56,12 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         chunk_base: usize = 0,
         /// The number of chunks the chunk-pointer array holds.
         allocated_chunks: usize = 0,
+        /// Chunks a clear took out of the chunk-pointer array, linked
+        /// through their first words and otherwise all zero. A first touch
+        /// of a page takes one before allocating, so a map reused for key
+        /// ranges that differ from one use to the next holds the pages of
+        /// its largest single use rather than of every range it has seen.
+        spare_chunks: ?*SparseChunk = null,
         /// Live keys, parallel to `values`. Keys are stored as given rather
         /// than as computed positions, which keeps a 32-bit ID at 4 bytes.
         active_keys: std.ArrayList(K) = .empty,
@@ -67,6 +73,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
         pub fn deinit(self: *Self) void {
             self.freeChunks();
+            self.freeSpareChunks();
             self.sparse_chunks.deinit(self.allocator);
             self.active_keys.deinit(self.allocator);
             self.values.deinit(self.allocator);
@@ -79,6 +86,19 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
         pub fn capacity(self: *const Self) usize {
             return @min(self.active_keys.capacity, self.values.capacity);
+        }
+
+        /// The size of one page of the key-to-position index.
+        pub const chunk_bytes = @sizeOf(SparseChunk);
+
+        /// How many pages a clear set aside for later first touches.
+        pub fn spareChunkCount(self: *const Self) usize {
+            var spares: usize = 0;
+            var next = self.spare_chunks;
+            while (next) |chunk| : (spares += 1) {
+                next = @ptrFromInt(@as(usize, @bitCast(chunk[0..link_words].*)));
+            }
+            return spares;
         }
 
         pub fn contains(self: *const Self, key: K) bool {
@@ -219,25 +239,21 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             try self.values.ensureUnusedCapacity(self.allocator, additional_count);
         }
 
+        /// Empty the map, keeping its storage for the next use. Its pages
+        /// become spares rather than staying at their keys' positions, so
+        /// the next use starts a fresh chunk-pointer array over its own keys.
         pub fn clearRetainingCapacity(self: *Self) void {
             for (self.active_keys.items) |key| self.sparseSlotPtr(keyIndex(key)).?.* = empty_position;
+            self.detachChunks(.keep);
+            self.chunk_base = 0;
+            self.sparse_chunks.clearRetainingCapacity();
             self.active_keys.clearRetainingCapacity();
             self.values.clearRetainingCapacity();
         }
 
-        /// Empty the map, keeping its storage only while its chunk directory
-        /// spans at most `max_chunks` chunks; a map kept for reuse that once
-        /// reached far-apart ids would otherwise hold their pages forever.
-        pub fn clearRetainingAtMost(self: *Self, max_chunks: usize) void {
-            if (self.sparse_chunks.items.len > max_chunks) {
-                self.clearAndFree();
-            } else {
-                self.clearRetainingCapacity();
-            }
-        }
-
         pub fn clearAndFree(self: *Self) void {
             self.freeChunks();
+            self.freeSpareChunks();
             self.chunk_base = 0;
             self.sparse_chunks.clearAndFree(self.allocator);
             self.active_keys.clearAndFree(self.allocator);
@@ -360,8 +376,11 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
 
             const slot_index = chunk_index - self.chunk_base;
             if (self.sparse_chunks.items[slot_index] == null) {
-                const chunk = try self.allocator.create(SparseChunk);
-                chunk.* = @splat(empty_position);
+                const chunk = self.takeSpareChunk() orelse blk: {
+                    const fresh = try self.allocator.create(SparseChunk);
+                    fresh.* = @splat(empty_position);
+                    break :blk fresh;
+                };
                 self.sparse_chunks.items[slot_index] = chunk;
                 self.allocated_chunks += 1;
             }
@@ -400,29 +419,66 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.sparseSlotPtr(index).?.* = empty_position;
         }
 
-        /// Free every chunk, emptying the chunk-pointer array. A chunk holding
-        /// a live key is found through that key, so a map whose keys spread
-        /// over a wide range costs its live keys rather than the array's
-        /// span; only chunks whose keys were all removed are found by walking
-        /// the array.
         fn freeChunks(self: *Self) void {
+            self.detachChunks(.free);
+        }
+
+        /// What `detachChunks` does with each chunk it takes out.
+        const Detach = enum { free, keep };
+
+        /// Take every chunk out of the chunk-pointer array, freeing it or
+        /// keeping it as a spare. A chunk holding a live key is found through
+        /// that key, so a map whose keys spread over a wide range costs its
+        /// live keys rather than the array's span; only chunks whose keys
+        /// were all removed are found by walking the array. A kept chunk must
+        /// already be all zero: its live keys' slots were cleared first.
+        fn detachChunks(self: *Self, comptime detach: Detach) void {
             var remaining = self.allocated_chunks;
             for (self.active_keys.items) |key| {
                 if (remaining == 0) break;
                 const slot = &self.sparse_chunks.items[(keyIndex(key) >> chunk_shift) - self.chunk_base];
                 const chunk = slot.* orelse continue;
-                self.allocator.destroy(chunk);
+                self.dropChunk(chunk, detach);
                 slot.* = null;
                 remaining -= 1;
             }
             if (remaining != 0) {
                 for (self.sparse_chunks.items) |*slot| {
                     const chunk = slot.* orelse continue;
-                    self.allocator.destroy(chunk);
+                    self.dropChunk(chunk, detach);
                     slot.* = null;
                 }
             }
             self.allocated_chunks = 0;
+        }
+
+        fn dropChunk(self: *Self, chunk: *SparseChunk, comptime detach: Detach) void {
+            switch (detach) {
+                .free => self.allocator.destroy(chunk),
+                .keep => {
+                    if (std.debug.runtime_safety) {
+                        for (chunk) |slot| std.debug.assert(slot == empty_position);
+                    }
+                    chunk[0..link_words].* = @bitCast(@intFromPtr(self.spare_chunks));
+                    self.spare_chunks = chunk;
+                },
+            }
+        }
+
+        /// The leading slots of a spare chunk that hold the next spare's address.
+        const link_words = @sizeOf(usize) / @sizeOf(u32);
+
+        /// A spare chunk, all zero, or null when there is none.
+        fn takeSpareChunk(self: *Self) ?*SparseChunk {
+            const chunk = self.spare_chunks orelse return null;
+            const next: usize = @bitCast(chunk[0..link_words].*);
+            self.spare_chunks = @ptrFromInt(next);
+            chunk[0..link_words].* = @splat(empty_position);
+            return chunk;
+        }
+
+        fn freeSpareChunks(self: *Self) void {
+            while (self.takeSpareChunk()) |chunk| self.allocator.destroy(chunk);
         }
     };
 }
@@ -545,12 +601,6 @@ pub fn DenseMapUnmanaged(comptime K: type, comptime V: type) type {
 
         pub fn clearAndFree(self: *Self, gpa: Allocator) void {
             self.lend(gpa).clearAndFree();
-        }
-
-        /// Empty the map, keeping its storage only while its chunk directory
-        /// spans at most `max_chunks` chunks.
-        pub fn clearRetainingAtMost(self: *Self, gpa: Allocator, max_chunks: usize) void {
-            self.lend(gpa).clearRetainingAtMost(max_chunks);
         }
 
         pub fn iterator(self: *Self) Iterator {
@@ -788,7 +838,7 @@ test "DenseMapPool reuses released map storage and supports nested acquires" {
 
     var outer = pool.acquire();
     try outer.put(@fromBackingInt(@intCast(5_000)), 1);
-    const outer_chunks = outer.sparse_chunks.items.len;
+    const outer_chunks = outer.allocated_chunks;
 
     var inner = pool.acquire();
     try inner.put(@fromBackingInt(@intCast(5_000)), 2);
@@ -800,9 +850,59 @@ test "DenseMapPool reuses released map storage and supports nested acquires" {
     defer pool.release(&reused);
     try std.testing.expectEqual(@as(usize, 0), reused.count());
     try std.testing.expectEqual(@as(?u32, null), reused.get(@fromBackingInt(@intCast(5_000))));
-    try std.testing.expectEqual(outer_chunks, reused.sparse_chunks.items.len);
+    try std.testing.expectEqual(outer_chunks, reused.spareChunkCount());
     try reused.put(@fromBackingInt(@intCast(5_000)), 3);
+    try std.testing.expectEqual(@as(usize, 0), reused.spareChunkCount());
     try std.testing.expectEqual(@as(?u32, 3), reused.get(@fromBackingInt(@intCast(5_000))));
+}
+
+/// Bytes a map still holds after `uses` uses, each touching four pages in a
+/// key range of its own and then cleared, as a map reused from one procedure
+/// to the next sees procedures whose ids lie in different ranges of a
+/// store-wide domain.
+fn liveBytesAfterDisjointUses(uses: usize) !usize {
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var map = DenseMap(u32, u32).init(counted.allocator());
+    defer map.deinit();
+    for (0..uses) |use| {
+        const base: u32 = @intCast(use * 100_000);
+        for (0..4) |page| {
+            const key = base + @as(u32, @intCast(page * 64));
+            try map.put(key, key);
+            try std.testing.expectEqual(@as(?u32, key), map.get(key));
+        }
+        map.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(?u32, null), map.get(base));
+    }
+    return counted.allocated_bytes - counted.freed_bytes;
+}
+
+test "issue 13525: a map reused over disjoint key ranges keeps one use's pages" {
+    const after_ten = try liveBytesAfterDisjointUses(10);
+    const after_forty = try liveBytesAfterDisjointUses(40);
+    try std.testing.expectEqual(after_ten, after_forty);
+}
+
+test "DenseMap reuses spare pages after removals and clears" {
+    var map = DenseMap(u32, u32).init(std.testing.allocator);
+    defer map.deinit();
+    try map.put(10, 1);
+    try map.put(200, 2);
+    // A page whose only key was removed is still set aside on clear.
+    try std.testing.expect(map.remove(200));
+    map.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 2), map.spareChunkCount());
+    // Spare pages come back zeroed: no stale entry shows through.
+    for ([_]u32{ 7_000, 9_000 }) |key| {
+        try std.testing.expectEqual(@as(?u32, null), map.get(key));
+        try map.put(key, key);
+    }
+    try std.testing.expectEqual(@as(usize, 0), map.spareChunkCount());
+    try std.testing.expectEqual(@as(?u32, 7_000), map.get(7_000));
+    try std.testing.expectEqual(@as(?u32, null), map.get(7_001));
+    try std.testing.expectEqual(@as(?u32, null), map.get(7_000 + 63));
+    map.clearAndFree();
+    try std.testing.expectEqual(@as(usize, 0), map.spareChunkCount());
 }
 
 /// A violated compiler invariant (design.md): builds with runtime safety

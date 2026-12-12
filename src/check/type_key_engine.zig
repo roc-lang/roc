@@ -40,13 +40,13 @@ pub fn listRetainedBytes(list: anytype) usize {
     return list.capacity * @sizeOf(@TypeOf(list.items[0]));
 }
 
-/// Requested allocation bytes held by a dense map's columns and allocated sparse
-/// chunks, including spare capacity but excluding allocator bookkeeping.
+/// Requested allocation bytes held by a dense map's columns and its sparse
+/// chunks, placed or spare, including spare capacity but excluding allocator
+/// bookkeeping.
 pub fn denseRetainedBytes(map: anytype) usize {
+    const Map = @TypeOf(map);
     var bytes = listRetainedBytes(map.sparse_chunks) + listRetainedBytes(map.active_keys) + listRetainedBytes(map.values);
-    for (map.sparse_chunks.items) |chunk| if (chunk) |ptr| {
-        bytes += @sizeOf(@TypeOf(ptr.*));
-    };
+    bytes += (map.allocated_chunks + map.spareChunkCount()) * Map.chunk_bytes;
     return bytes;
 }
 
