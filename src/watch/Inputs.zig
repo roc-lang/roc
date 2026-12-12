@@ -47,11 +47,10 @@ pub const Node = struct {
 pub fn init(allocator: Allocator, io: std.Io, paths: []const []const u8) Error!Inputs {
     var self = Inputs{ .allocator = allocator, .io = io };
     errdefer self.deinit();
-    var links: std.StringHashMapUnmanaged(void) = .{};
-    defer links.deinit(allocator);
     for (paths, 0..) |path, input| {
         std.debug.assert(std.fs.path.isAbsolute(path));
-        if (try self.resolve(path, null, input, &links)) |resolved| allocator.free(resolved);
+        var hops: u8 = 0;
+        if (try self.resolve(path, null, input, &hops)) |resolved| allocator.free(resolved);
     }
     if (builtin.os.tag == .windows) {
         // Preserve distinct logical spellings, including on case-sensitive
@@ -157,10 +156,21 @@ fn nodeFor(self: *Inputs, path: []const u8, input: usize) Error!*Node {
     return node;
 }
 
+/// The most symlinks the operating system follows while resolving one path
+/// before it fails with `ELOOP` (Linux `MAXSYMLINKS`, the BSDs' and Darwin's
+/// `MAXSYMLINKS`, and Windows' reparse point limit).
+pub const max_symlink_hops: u8 = switch (builtin.os.tag) {
+    .linux => 40,
+    .windows => 63,
+    else => 32,
+};
+
 /// Resolve `path` through the input graph, growing one path buffer a
 /// component at a time. Returns the owned resolved path, or null when the
-/// path stops resolving.
-fn resolve(self: *Inputs, path: []const u8, base: ?[]const u8, input: usize, links: *std.StringHashMapUnmanaged(void)) Error!?[]const u8 {
+/// path stops resolving. `hops` counts the symlinks followed so far for the
+/// whole input path, nested targets included, so resolution stops where the
+/// operating system's own path lookup stops.
+fn resolve(self: *Inputs, path: []const u8, base: ?[]const u8, input: usize, hops: *u8) Error!?[]const u8 {
     var components = std.fs.path.componentIterator(path);
     var current = std.ArrayList(u8).empty;
     defer current.deinit(self.allocator);
@@ -185,16 +195,10 @@ fn resolve(self: *Inputs, path: []const u8, base: ?[]const u8, input: usize, lin
         const node = try self.nodeFor(current.items, input);
         if (node.kind == .sym_link) {
             node.topology = true;
-            if (node.link == null or links.contains(current.items)) return null;
-            // The buffer holds the link's path, and stays unchanged, until the
-            // link leaves `links` again.
-            try links.put(self.allocator, current.items, {});
-            const target = self.resolve(node.link.?, current.items[0..parent_len], input, links) catch |err| {
-                _ = links.remove(current.items);
-                return err;
-            };
-            _ = links.remove(current.items);
-            const resolved = target orelse return null;
+            const link = node.link orelse return null;
+            if (hops.* == max_symlink_hops) return null;
+            hops.* += 1;
+            const resolved = (try self.resolve(link, current.items[0..parent_len], input, hops)) orelse return null;
             current.deinit(self.allocator);
             current = .fromOwnedSlice(@constCast(resolved));
         }

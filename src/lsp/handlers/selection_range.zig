@@ -39,6 +39,10 @@ pub fn handler(comptime ServerType: type) type {
                 return;
             };
 
+            // Every position shares one parse of the document.
+            var parsed = try ParsedSource.init(self.allocator, text);
+            defer parsed.deinit();
+
             // Process each position
             var results: std.ArrayList(SelectionRange) = .empty;
             defer {
@@ -82,11 +86,10 @@ pub fn handler(comptime ServerType: type) type {
                     return;
                 };
 
-                const selection_range = computeSelectionRange(self.allocator, text, line, character) catch |err| switch (err) {
+                const selection_range = computeSelectionRange(self.allocator, &parsed, line, character) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.InvalidPosition,
                     error.NoRangeFound,
-                    error.ParseFailed,
                     => SelectionRange{
                         .range = .{
                             .start = .{ .line = line, .character = character },
@@ -129,22 +132,41 @@ fn freeSelectionRange(allocator: std.mem.Allocator, range: SelectionRange) void 
     allocator.free(parents[0..len]);
 }
 
+/// A document's line table and parse, shared by all positions of a request.
+const ParsedSource = struct {
+    allocator: std.mem.Allocator,
+    line_offsets: pos.LineOffsets,
+    /// Heap-allocated because `ast` refers to its source and identifiers.
+    module_env: *can.ModuleEnv,
+    ast: *AST,
+
+    fn init(allocator: std.mem.Allocator, source: []const u8) Allocator.Error!ParsedSource {
+        const line_offsets = try pos.LineOffsets.init(allocator, source);
+        errdefer line_offsets.deinit();
+        const module_env = try allocator.create(can.ModuleEnv);
+        errdefer allocator.destroy(module_env);
+        module_env.* = try can.ModuleEnv.init(allocator, source);
+        errdefer module_env.deinit();
+        const ast = try parse.file(allocator, &module_env.common);
+        return .{ .allocator = allocator, .line_offsets = line_offsets, .module_env = module_env, .ast = ast };
+    }
+
+    fn deinit(self: *ParsedSource) void {
+        self.ast.deinit();
+        self.module_env.deinit();
+        self.allocator.destroy(self.module_env);
+        self.line_offsets.deinit();
+    }
+};
+
 /// Compute selection range hierarchy for a position.
 /// Walks the AST to find all containing nodes (token, expression, statement, file).
-fn computeSelectionRange(allocator: std.mem.Allocator, source: []const u8, line: u32, character: u32) (Allocator.Error || error{ InvalidPosition, ParseFailed, NoRangeFound })!SelectionRange {
-    // Build line offset table
-    const line_offsets = try pos.LineOffsets.init(allocator, source);
-    defer line_offsets.deinit();
+fn computeSelectionRange(allocator: std.mem.Allocator, parsed: *const ParsedSource, line: u32, character: u32) (Allocator.Error || error{ InvalidPosition, NoRangeFound })!SelectionRange {
+    const line_offsets = &parsed.line_offsets;
+    const ast = parsed.ast;
 
     // Convert position to offset
     const target_offset = line_offsets.offsetAt(line, character) orelse return error.InvalidPosition;
-
-    // Parse to get AST
-    var module_env = try can.ModuleEnv.init(allocator, source);
-    defer module_env.deinit();
-
-    const ast = try parse.file(allocator, &module_env.common);
-    defer ast.deinit();
 
     // Collect all containing regions
     var containing_regions: std.ArrayList(ByteRange) = .empty;
@@ -210,8 +232,8 @@ fn computeSelectionRange(allocator: std.mem.Allocator, source: []const u8, line:
     for (parents, unique_regions[1..], 0..) |*parent, byte_range, k| {
         parent.* = .{
             .range = .{
-                .start = positionAt(byte_range.start, &line_offsets),
-                .end = positionAt(byte_range.end, &line_offsets),
+                .start = positionAt(byte_range.start, line_offsets),
+                .end = positionAt(byte_range.end, line_offsets),
             },
             .parent = if (k + 1 < parents.len) &parents[k + 1] else null,
         };
@@ -221,8 +243,8 @@ fn computeSelectionRange(allocator: std.mem.Allocator, source: []const u8, line:
     const innermost = unique_regions[0];
     return .{
         .range = .{
-            .start = positionAt(innermost.start, &line_offsets),
-            .end = positionAt(innermost.end, &line_offsets),
+            .start = positionAt(innermost.start, line_offsets),
+            .end = positionAt(innermost.end, line_offsets),
         },
         .parent = if (parents.len > 0) &parents[0] else null,
     };
@@ -469,7 +491,9 @@ fn positionAt(offset: u32, line_offsets: *const pos.LineOffsets) Position {
 
 test "selection ranges preserve flat field access prefixes" {
     const source = "main = root.first.?second.third\n";
-    const selection = try computeSelectionRange(std.testing.allocator, source, 0, 8);
+    var parsed = try ParsedSource.init(std.testing.allocator, source);
+    defer parsed.deinit();
+    const selection = try computeSelectionRange(std.testing.allocator, &parsed, 0, 8);
     defer freeSelectionRange(std.testing.allocator, selection);
 
     try std.testing.expectEqual(@as(u32, 7), selection.range.start.character);

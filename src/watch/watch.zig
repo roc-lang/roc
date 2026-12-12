@@ -146,6 +146,7 @@ const macos_externs = if (use_real_fsevents) struct {
         encoding: u32,
     ) ?CFStringRef;
 
+    extern "c" fn CFRetain(cf: *anyopaque) *anyopaque;
     extern "c" fn CFRelease(cf: ?*anyopaque) void;
 
     // Get the default run loop mode constant
@@ -224,6 +225,10 @@ const macos_stubs = struct {
         return null;
     }
 
+    fn CFRetain(cf: *anyopaque) *anyopaque {
+        return cf;
+    }
+
     fn CFRelease(_: ?*anyopaque) void {}
 
     const kCFRunLoopDefaultMode: CFStringRef = @ptrFromInt(1);
@@ -242,6 +247,7 @@ const CFRunLoopRunInMode = if (use_stubs) macos_stubs.CFRunLoopRunInMode else ma
 const CFRunLoopStop = if (use_stubs) macos_stubs.CFRunLoopStop else macos_externs.CFRunLoopStop;
 const CFArrayCreate = if (use_stubs) macos_stubs.CFArrayCreate else macos_externs.CFArrayCreate;
 const CFStringCreateWithCString = if (use_stubs) macos_stubs.CFStringCreateWithCString else macos_externs.CFStringCreateWithCString;
+const CFRetain = if (use_stubs) macos_stubs.CFRetain else macos_externs.CFRetain;
 const CFRelease = if (use_stubs) macos_stubs.CFRelease else macos_externs.CFRelease;
 fn getKCFRunLoopDefaultMode() CFStringRef {
     if (use_stubs) {
@@ -355,7 +361,9 @@ pub const Watcher = struct {
     },
 
     const MacOSData = struct {
-        stream: ?FSEventStreamRef,
+        /// The worker thread's run loop, retained so `stop` can wake it even
+        /// if the thread exits first. Written by the worker only before it
+        /// marks itself ready, and released by `stop` after the join.
         run_loop: ?CFRunLoopRef,
         exact: KqueueData,
     };
@@ -516,7 +524,6 @@ pub const Watcher = struct {
             .thread = null,
             .impl = switch (watcher_os) {
                 .macos => MacOSData{
-                    .stream = null,
                     .run_loop = null,
                     .exact = .{ .kq = -1, .watches = std.array_list.Managed(KqueueData.VnodeWatch).init(allocator) },
                 },
@@ -682,11 +689,10 @@ pub const Watcher = struct {
         self.signalWindowsStopEvent();
 
         if (self.thread) |thread| {
-            // Stop the run loop on macOS
-            if (builtin.os.tag == .macos) {
-                if (self.impl.run_loop) |rl| {
-                    CFRunLoopStop(rl);
-                }
+            // Wake the run loop on macOS. Its reference is published only
+            // once the worker is ready.
+            if (watcher_os == .macos) {
+                if (self.is_ready.load(.seq_cst)) if (self.impl.run_loop) |rl| CFRunLoopStop(rl);
             }
             thread.join();
             self.thread = null;
@@ -699,16 +705,10 @@ pub const Watcher = struct {
                     self.impl.exact.kq = -1;
                     self.clearKqueueWatchData();
                 }
-                if (self.impl.stream) |stream| {
-                    FSEventStreamStop(stream);
-                    if (self.impl.run_loop) |rl| {
-                        FSEventStreamUnscheduleFromRunLoop(stream, rl, getKCFRunLoopDefaultMode());
-                    }
-                    FSEventStreamInvalidate(stream);
-                    FSEventStreamRelease(stream);
-                    self.impl.stream = null;
+                if (self.impl.run_loop) |rl| {
+                    CFRelease(rl);
+                    self.impl.run_loop = null;
                 }
-                self.impl.run_loop = null;
             },
             .linux => {
                 if (self.impl.inotify_fd >= 0) {
@@ -839,7 +839,7 @@ pub const Watcher = struct {
         };
 
         // Create the event stream
-        self.impl.stream = FSEventStreamCreate(
+        const stream = FSEventStreamCreate(
             null, // allocator
             &fsEventsCallback,
             &context,
@@ -853,24 +853,26 @@ pub const Watcher = struct {
             return;
         };
 
-        // Get the current run loop
-        self.impl.run_loop = CFRunLoopGetCurrent();
+        // The stream lives on this thread's run loop, and this thread
+        // releases it before exiting.
+        const run_loop = CFRunLoopGetCurrent();
+        FSEventStreamScheduleWithRunLoop(stream, run_loop, getKCFRunLoopDefaultMode());
+        defer {
+            FSEventStreamUnscheduleFromRunLoop(stream, run_loop, getKCFRunLoopDefaultMode());
+            FSEventStreamInvalidate(stream);
+            FSEventStreamRelease(stream);
+        }
 
-        // Schedule the stream on the run loop
-        FSEventStreamScheduleWithRunLoop(
-            self.impl.stream.?,
-            self.impl.run_loop.?,
-            getKCFRunLoopDefaultMode(),
-        );
-
-        // Start the stream
-        if (!FSEventStreamStart(self.impl.stream.?)) {
+        if (!FSEventStreamStart(stream)) {
             std.log.warn("Failed to start FSEventStream", .{});
             self.markStartupFailed();
             return;
         }
+        defer FSEventStreamStop(stream);
 
-        // Signal that we're ready to receive events
+        // `stop` reads the run loop only after seeing the worker ready, and
+        // keeps it alive with this reference until after the join.
+        self.impl.run_loop = CFRetain(run_loop);
         self.markReady();
 
         // Run the run loop with periodic checks for stop signal
@@ -882,15 +884,6 @@ pub const Watcher = struct {
             } else if (run_result < 0) {
                 unreachable; // CFRunLoopRunInMode returns a CFRunLoopRunResult code, all of which are positive
             }
-        }
-
-        // Clean up after run loop exits
-        if (self.impl.stream) |stream| {
-            FSEventStreamStop(stream);
-            FSEventStreamUnscheduleFromRunLoop(stream, self.impl.run_loop.?, getKCFRunLoopDefaultMode());
-            FSEventStreamInvalidate(stream);
-            FSEventStreamRelease(stream);
-            self.impl.stream = null;
         }
     }
 
@@ -908,9 +901,7 @@ pub const Watcher = struct {
 
         // Check if we should stop
         if (self.should_stop.load(.seq_cst)) {
-            if (self.impl.run_loop) |rl| {
-                CFRunLoopStop(rl);
-            }
+            CFRunLoopStop(CFRunLoopGetCurrent());
             return;
         }
 
@@ -1677,9 +1668,8 @@ pub const Watcher = struct {
 
     fn setupWindowsWatch(self: *Watcher, path: []const u8) (Allocator.Error || error{ InvalidUtf8, FailedToOpenDirectory, FailedToCreateEvent })!void {
         // Convert path to wide string
-        var path_w_buf: [std.os.windows.PATH_MAX_WIDE]u16 = undefined;
-        const path_w_len = try std.unicode.utf8ToUtf16Le(path_w_buf[0..], path);
-        path_w_buf[path_w_len] = 0;
+        const path_w = try std.unicode.utf8ToUtf16LeAllocZ(self.allocator, path);
+        defer self.allocator.free(path_w);
 
         // Open directory handle
         const CreateFileW = struct {
@@ -1703,7 +1693,7 @@ pub const Watcher = struct {
         const FILE_FLAG_OVERLAPPED = 0x40000000;
 
         const dir_handle = CreateFileW(
-            path_w_buf[0..path_w_len :0].ptr,
+            path_w.ptr,
             GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null,
@@ -1988,6 +1978,71 @@ test "exact inputs track missing directory chains and symlink targets" {
     var cycle = try Inputs.init(a, io, &.{loop});
     defer cycle.deinit();
     try std.testing.expect(cycle.nodes.contains(loop));
+}
+
+test "exact inputs follow symlinks exactly as far as the operating system does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "target", .data = "" });
+    const target = try std.fs.path.join(a, &.{ root, "target" });
+    defer a.free(target);
+    // `c<i>` reaches the target through a chain of `i` symlinks.
+    var name_buf: [16]u8 = undefined;
+    var link_buf: [16]u8 = undefined;
+    for (1..Inputs.max_symlink_hops + 2) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{i});
+        const link = if (i == 1) "target" else try std.fmt.bufPrint(&link_buf, "c{d}", .{i - 1});
+        try tmp.dir.symLink(io, link, name, .{});
+    }
+    for ([_]usize{ Inputs.max_symlink_hops, Inputs.max_symlink_hops + 1 }) |hops| {
+        const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{hops});
+        const opens = if (tmp.dir.openFile(io, name, .{})) |file| opened: {
+            file.close(io);
+            break :opened true;
+        } else |err| switch (err) {
+            error.SymLinkLoop => false,
+            else => return err,
+        };
+        try std.testing.expectEqual(hops == Inputs.max_symlink_hops, opens);
+        const input = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(input);
+        var inputs = try Inputs.init(a, io, &.{input});
+        defer inputs.deinit();
+        try std.testing.expectEqual(opens, inputs.nodes.contains(target));
+    }
+}
+
+test "exact inputs resolve a symlink DAG without following each path through it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    // Each `l<i>` names `l<i+1>` twice, so the paths through `l0` double
+    // with every link: 2^60 of them, of which the lookup follows a bounded
+    // number before the hop limit stops it.
+    const depth = 60;
+    try tmp.dir.createDirPath(io, "end");
+    try tmp.dir.symLink(io, "end", "l" ++ std.fmt.comptimePrint("{d}", .{depth}), .{});
+    var name_buf: [16]u8 = undefined;
+    var link_buf: [40]u8 = undefined;
+    for (0..depth) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "l{d}", .{i});
+        const link = try std.fmt.bufPrint(&link_buf, "l{d}/../l{d}", .{ i + 1, i + 1 });
+        try tmp.dir.symLink(io, link, name, .{});
+    }
+    const input = try std.fs.path.join(a, &.{ root, "l0" });
+    defer a.free(input);
+    var inputs = try Inputs.init(a, io, &.{input});
+    defer inputs.deinit();
+    try std.testing.expect(inputs.nodes.contains(input));
 }
 
 test "exact inputs allocation failure releases partial plans" {
