@@ -24,7 +24,7 @@ const StatementScope = @import("open_rows.zig").StatementScope;
 /// Errors that can occur while formatting an already-parsed AST.
 pub const FormatAstError = Allocator.Error || std.Io.Writer.Error || error{ParsingFailed};
 /// Errors that can occur while formatting a Roc source file.
-pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || FormatAstError || error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
+pub const FormatFileError = Allocator.Error || std.Io.File.OpenError || std.Io.File.ReadPositionalError || std.Io.File.Writer.Error || FormatAstError || error{ NotRocFile, FileSizeChangedDuringRead, ReadFailed, ParsingFailed };
 /// Errors that can occur while walking and formatting a path.
 pub const FormatPathError = FormatFileError || std.Io.Dir.SelectiveWalker.Error;
 /// Errors that can occur while formatting source read from stdin.
@@ -283,29 +283,30 @@ pub fn formatFilePath(gpa: std.mem.Allocator, base_dir: std.Io.Dir, path: []cons
     const migrates_optional_field_syntax = migrations.optional_field_syntax;
     const migrates_record_assignments = migrations.record_assignments;
 
-    // Check if the file is formatted without actually formatting it
-    if (unformatted_files != null) {
-        var formatted: std.Io.Writer.Allocating = .init(gpa);
-        defer formatted.deinit();
-        try formatAstWithOptions(parse_ast.*, &formatted.writer, options);
-        if (!std.mem.eql(u8, formatted.written(), module_env.common.source)) {
-            const files = unformatted_files.?;
-            const owned_path = try files.allocator.dupe(u8, path);
-            errdefer files.allocator.free(owned_path);
-            try files.append(owned_path);
-        }
-    } else { // Otherwise actually format it
-        const output_file = try base_dir.createFile(io, path, .{});
-        defer output_file.close(io);
-        var output_buffer: [4096]u8 = undefined;
-        var output_writer = output_file.writer(io, &output_buffer);
-        try formatAstWithOptions(parse_ast.*, &output_writer.interface, options);
-        if (migrates_record_assignments) {
-            try stderr.print("Corrected record field separators `=` to `:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
-        }
-        if (migrates_optional_field_syntax) {
-            try stderr.print("Migrated legacy optional field syntax `:?` to `?:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
-        }
+    // Format into memory first, so a failure while formatting never touches
+    // the file on disk.
+    var formatted: std.Io.Writer.Allocating = .init(gpa);
+    defer formatted.deinit();
+    try formatAstWithOptions(parse_ast.*, &formatted.writer, options);
+    if (std.mem.eql(u8, formatted.written(), module_env.common.source)) return;
+
+    if (unformatted_files) |files| {
+        const owned_path = try files.allocator.dupe(u8, path);
+        errdefer files.allocator.free(owned_path);
+        try files.append(owned_path);
+        return;
+    }
+
+    // Overwrite the file in place, which keeps its permissions, ownership,
+    // symlinks and hard links.
+    const output_file = try base_dir.createFile(io, path, .{});
+    defer output_file.close(io);
+    try output_file.writeStreamingAll(io, formatted.written());
+    if (migrates_record_assignments) {
+        try stderr.print("Corrected record field separators `=` to `:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
+    }
+    if (migrates_optional_field_syntax) {
+        try stderr.print("Migrated legacy optional field syntax `:?` to `?:` in {f}.\n", .{base.bidi.Display{ .bytes = path }});
     }
 }
 
@@ -8711,6 +8712,36 @@ test "issue 11928: invalid string escapes never overwrite source or emit partial
             defer formatted.deinit();
             try std.testing.expectError(error.ParsingFailed, format(ast.*, &formatted.writer));
             try std.testing.expectEqualStrings("", formatted.written());
+        }
+    }
+}
+
+test "issue 13541: formatting a file that runs out of memory leaves the file untouched" {
+    const io = std.testing.io;
+    const source = "x  =   [1,2,\n  3]\ny={a:1,b:2}\n";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        const file = try tmp.dir.createFile(io, "main.roc", .{});
+        try file.writeStreamingAll(io, source);
+        file.close(io);
+
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var stderr = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer stderr.deinit();
+        const result = formatFilePath(failing.allocator(), tmp.dir, "main.roc", null, .{}, io, &stderr.writer);
+
+        const after = try tmp.dir.readFileAlloc(io, "main.roc", std.testing.allocator, .limited(1024));
+        defer std.testing.allocator.free(after);
+        if (result) |_| {
+            try std.testing.expect(failing.has_induced_failure == false);
+            try std.testing.expectEqualStrings("x = [1, 2, 3]\ny = { a: 1, b: 2 }\n", after);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqualStrings(source, after);
         }
     }
 }

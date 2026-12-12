@@ -3366,3 +3366,64 @@ test "search index preserves API anchors for packages, single modules, and built
         }
     }
 }
+
+test "issue 13541: a shorthand ref inside a link label leaves later refs matched" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const utf8_entry = DocModel.DocEntry{
+        .name = try gpa.dupe(u8, "Utf8"),
+        .kind = .alias,
+        .type_signature = null,
+        .doc_comment = null,
+        .children = try gpa.alloc(DocModel.DocEntry, 0),
+    };
+    const children = try gpa.alloc(DocModel.DocEntry, 1);
+    children[0] = utf8_entry;
+    const entries = try gpa.alloc(DocModel.DocEntry, 1);
+    entries[0] = .{
+        .name = try gpa.dupe(u8, "String"),
+        .type_header = try gpa.dupe(u8, "String"),
+        .kind = .@"opaque",
+        .type_signature = null,
+        .doc_comment = try gpa.dupe(u8, "Like [[Utf8]](other.html), see [Str] and [Utf8]."),
+        .children = children,
+        .doc_comment_start_line = 1,
+    };
+    var module = DocModel.ModuleDocs{
+        .name = try gpa.dupe(u8, "String"),
+        .package_name = try gpa.dupe(u8, "pkg"),
+        .kind = .type_module,
+        .module_doc = null,
+        .entries = entries,
+        .source_path = try gpa.dupe(u8, "/fake/pkg/String.roc"),
+    };
+    defer module.deinit(gpa);
+    const modules = try gpa.alloc(DocModel.ModuleDocs, 1);
+    modules[0] = module;
+    defer gpa.free(modules);
+    var package_docs = DocModel.PackageDocs{ .name = try gpa.dupe(u8, "pkg"), .modules = modules };
+    defer gpa.free(package_docs.name);
+    try package_docs.resolveDocRefs(gpa);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(tmp_path);
+    var broken_links: std.ArrayListUnmanaged(BrokenLink) = .empty;
+    defer {
+        for (broken_links.items) |bl| {
+            gpa.free(bl.label);
+            gpa.free(bl.resolved_anchor);
+        }
+        broken_links.deinit(gpa);
+    }
+    try renderPackageDocs(gpa, std.testing.io, &package_docs, tmp_path, &broken_links, null);
+    try testing.expectEqual(@as(usize, 0), broken_links.items.len);
+
+    const html = try tmp.dir.readFileAlloc(std.testing.io, "index.html", gpa, .limited(1024 * 1024));
+    defer gpa.free(html);
+    try testing.expect(std.mem.find(u8, html, "<a href=\"other.html\">[Utf8]</a>") != null);
+    try testing.expect(std.mem.find(u8, html, "href=\"https://roc-lang.org/docs/main/Str\"><code>Str</code></a>") != null);
+    try testing.expect(std.mem.find(u8, html, "href=\"#String.Utf8\"><code>Utf8</code></a>") != null);
+}

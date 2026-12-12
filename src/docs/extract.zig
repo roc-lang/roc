@@ -2713,7 +2713,12 @@ fn extractDocType(
             unique_constraints.deinit(gpa);
         }
 
-        for (ctx.constraints_list.items) |info| {
+        // Extracting a method's signature may append further constraints
+        // (from variables that appear only in signatures), so walk the list
+        // by index until no new ones arrive.
+        var info_idx: usize = 0;
+        while (info_idx < ctx.constraints_list.items.len) : (info_idx += 1) {
+            const info = ctx.constraints_list.items[info_idx];
             // Check for duplicate
             var is_dup = false;
             for (unique_constraints.items) |existing| {
@@ -2726,12 +2731,9 @@ fn extractDocType(
             }
             if (is_dup) continue;
 
-            // Extract the constraint function's type using a fresh context
-            // to avoid cycles with the main type's seen list.
-            var fn_ctx = ExtractContext.init(gpa, types, env, local_module_path, reference_routing);
-            defer fn_ctx.deinit();
-
-            const fn_type = try extractDocTypeInner(&fn_ctx, info.fn_var) orelse
+            // Extract the method's signature with the same context, so its
+            // variables keep the names they have in the main type.
+            const fn_type = try extractDocTypeInner(&ctx, info.fn_var) orelse
                 try allocDocType(gpa, .@"error");
 
             try unique_constraints.append(gpa, .{ .method = .{
@@ -2768,7 +2770,7 @@ fn extractDocType(
 }
 
 const ConstraintInfo = struct {
-    dispatcher_name: []const u8, // borrowed from idents store
+    dispatcher_name: []const u8, // borrowed from idents store or from the extracted DocType
     fn_name_text: []const u8, // borrowed from idents store
     fn_var: Var,
 };
@@ -3131,30 +3133,31 @@ fn extractRecord(
                 else
                     null;
 
-                // Collect constraints from the extension variable
-                const constraints = types.sliceStaticDispatchConstraints(flex.constraints);
-                if (constraints.len > 0) {
-                    const dispatcher_name = if (ident_text) |t| t else try ctx.getFlexVarName(ext_resolved.var_);
-                    for (constraints) |constraint| {
-                        if (constraint.origin != .from_literal) {
-                            try ctx.constraints_list.append(gpa, .{
-                                .dispatcher_name = dispatcher_name,
-                                .fn_name_text = idents.getText(constraint.fn_name),
-                                .fn_var = constraint.fn_var,
-                            });
-                        }
-                    }
-                }
-
                 is_open = true;
-                if (ident_text) |t| {
+                // The tail's display name; a generated name is owned by the
+                // tail's DocType, which outlives the constraints list.
+                const tail_name: []const u8 = if (ident_text) |t| blk: {
                     if (t.len == 0 or t[0] == '#') {
                         // Synthetic anonymous-open name—render as `..` with no name.
                     } else {
                         ext_doc_type = try allocDocType(gpa, .{ .type_var = try gpa.dupe(u8, t) });
                     }
-                } else {
-                    ext_doc_type = try allocDocType(gpa, .{ .type_var = try ctx.getFlexVarName(ext_resolved.var_) });
+                    break :blk t;
+                } else blk: {
+                    const name = try ctx.getFlexVarName(ext_resolved.var_);
+                    ext_doc_type = try allocDocType(gpa, .{ .type_var = name });
+                    break :blk name;
+                };
+
+                // Collect constraints from the extension variable
+                for (types.sliceStaticDispatchConstraints(flex.constraints)) |constraint| {
+                    if (constraint.origin != .from_literal) {
+                        try ctx.constraints_list.append(gpa, .{
+                            .dispatcher_name = tail_name,
+                            .fn_name_text = idents.getText(constraint.fn_name),
+                            .fn_var = constraint.fn_var,
+                        });
+                    }
                 }
                 break;
             },
@@ -3645,4 +3648,84 @@ test "issue 11592: inferred nested function tag payloads stay compact" {
         try std.testing.expectEqual(DocType.Layout.compact, tag.layout);
         try std.testing.expectEqual(@as(usize, 1), tag.args.len);
     }
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13541
+// An inferred `(a, b) -> c where [b.foo : b -> c]` must name the variables in
+// the where clause consistently with the outer signature, rather than
+// renumbering them from `a` (`where [b.foo : a -> b]`).
+test "issue 13541: inferred where clause shares flex var names with the signature" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.init(gpa);
+    defer store.deinit();
+    const a = try store.fresh();
+    const b = try store.fresh();
+    const c = try store.fresh();
+    const foo_fn = try store.freshFromContent(.{ .structure = .{ .fn_pure = .{ .args = try store.appendVars(&.{b}), .ret = c } } });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{
+        .fn_name = try env.getIdentStore().insert(gpa, Ident.for_text("foo")),
+        .fn_var = foo_fn,
+        .origin = .method_call,
+    }});
+    try store.setVarContent(b, .{ .flex = types_mod.Flex.init().withConstraints(constraints) });
+    const outer = try store.freshFromContent(.{ .structure = .{ .fn_pure = .{ .args = try store.appendVars(&.{ a, b }), .ret = c } } });
+
+    const doc = (try extractDocType(gpa, &store, &env, "Test", .{ .current = null, .all = &.{}, .page_name = "Test", .page_path = "Test" }, outer)).?;
+    defer {
+        doc.deinit(gpa);
+        gpa.destroy(doc);
+    }
+
+    const where_clause = doc.where_clause;
+    const signature = where_clause.type.function;
+    try std.testing.expectEqual(@as(usize, 2), signature.args.len);
+    const b_name = signature.args[1].type_var;
+    const c_name = signature.ret.type_var;
+    try std.testing.expect(!std.mem.eql(u8, signature.args[0].type_var, b_name));
+
+    try std.testing.expectEqual(@as(usize, 1), where_clause.constraints.len);
+    const method = where_clause.constraints[0].method;
+    try std.testing.expectEqualStrings("foo", method.method_name);
+    try std.testing.expectEqualStrings(b_name, method.type_var);
+    const method_fn = method.signature.function;
+    try std.testing.expectEqual(@as(usize, 1), method_fn.args.len);
+    try std.testing.expectEqualStrings(b_name, method_fn.args[0].type_var);
+    try std.testing.expectEqualStrings(c_name, method_fn.ret.type_var);
+}
+
+// An inferred open record whose unnamed tail carries a method constraint must
+// not leak the tail's generated name (the testing allocator reports leaks).
+test "issue 13541: inferred constrained open record tail does not leak its name" {
+    const gpa = std.testing.allocator;
+    var env = try ModuleEnv.init(gpa, "");
+    defer env.deinit();
+    var store = try TypeStore.init(gpa);
+    defer store.deinit();
+    const ext = try store.fresh();
+    const field_var = try store.fresh();
+    const foo_fn = try store.freshFromContent(.{ .structure = .{ .fn_pure = .{ .args = try store.appendVars(&.{ext}), .ret = field_var } } });
+    const constraints = try store.appendStaticDispatchConstraints(&.{.{
+        .fn_name = try env.getIdentStore().insert(gpa, Ident.for_text("foo")),
+        .fn_var = foo_fn,
+        .origin = .method_call,
+    }});
+    try store.setVarContent(ext, .{ .flex = types_mod.Flex.init().withConstraints(constraints) });
+    const fields = try store.appendRecordFields(&.{.{
+        .name = try env.getIdentStore().insert(gpa, Ident.for_text("x")),
+        .presence = types_mod.RecordField.Presence.required(field_var),
+    }});
+    const record = try store.freshFromContent(.{ .structure = .{ .record = .{ .fields = fields, .ext = ext } } });
+
+    const doc = (try extractDocType(gpa, &store, &env, "Test", .{ .current = null, .all = &.{}, .page_name = "Test", .page_path = "Test" }, record)).?;
+    defer {
+        doc.deinit(gpa);
+        gpa.destroy(doc);
+    }
+
+    const where_clause = doc.where_clause;
+    const ext_name = where_clause.type.record.ext.?.type_var;
+    try std.testing.expectEqual(@as(usize, 1), where_clause.constraints.len);
+    try std.testing.expectEqualStrings(ext_name, where_clause.constraints[0].method.type_var);
 }
