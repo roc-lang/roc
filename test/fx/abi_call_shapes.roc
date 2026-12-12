@@ -30,6 +30,10 @@ main! = || {
     triple = Abi.triple_from!(7)
     Stdout.line!("triple_from: ${Str.inspect(triple.a)} ${Str.inspect(triple.b)} ${Str.inspect(triple.c)}")
 
+    # Four f32s returned in four float registers.
+    quad = Abi.quad_from!(1.5)
+    Stdout.line!("quad_from: ${Str.inspect(quad.a)} ${Str.inspect(quad.b)} ${Str.inspect(quad.c)} ${Str.inspect(quad.d)}")
+
     # F64 -> I64 -> F64 across the boundary.
     bits = Abi.f64_bits!(-1.5)
     Stdout.line!("f64 round trip: ${Str.inspect(bits)} ${Str.inspect(Abi.f64_from_bits!(bits))}")

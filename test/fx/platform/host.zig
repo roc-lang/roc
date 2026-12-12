@@ -853,6 +853,13 @@ fn hostedAbiTripleFrom(n: i32) callconv(.c) AbiTriple {
     return .{ .a = n, .b = n * 2, .c = n * 3 };
 }
 
+/// `Abi.Quad`: four F32s in declared order.
+const AbiQuad = extern struct { a: f32, b: f32, c: f32, d: f32 };
+
+fn hostedAbiQuadFrom(x: f32) callconv(.c) AbiQuad {
+    return .{ .a = x, .b = x * 2, .c = x * 3, .d = x * 4 };
+}
+
 fn hostedAbiF64Bits(x: f64) callconv(.c) i64 {
     return @bitCast(x);
 }
@@ -1561,6 +1568,7 @@ comptime {
     @export(&hostedAbiF64FromBits, .{ .name = "roc_abi_f64_from_bits", .visibility = .hidden });
     @export(&hostedAbiI32I64, .{ .name = "roc_abi_i32_i64", .visibility = .hidden });
     @export(&hostedAbiNineF64, .{ .name = "roc_abi_nine_f64", .visibility = .hidden });
+    @export(&hostedAbiQuadFrom, .{ .name = "roc_abi_quad_from", .visibility = .hidden });
     @export(&hostedAbiThreeI32I64, .{ .name = "roc_abi_three_i32_i64", .visibility = .hidden });
     @export(&hostedAbiTripleFrom, .{ .name = "roc_abi_triple_from", .visibility = .hidden });
     @export(&hostedAbiTwoI32Triple, .{ .name = "roc_abi_two_i32_triple", .visibility = .hidden });

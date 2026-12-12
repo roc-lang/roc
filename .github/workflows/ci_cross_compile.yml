@@ -122,6 +122,12 @@ jobs:
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
         run: zig build run-check-arm32-linked
 
+      # The sljmp, base and relocatable loader unit tests, built for
+      # arm32musl and run under qemu on the CPU floor.
+      - name: Run the arm32 unit tests
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        run: zig build run-test-arm32-unit
+
       # `roc build` below reads the fx platform's hosts from the checkout.
       - name: Publish fx platform hosts into the checkout (arm32)
         if: matrix.target == 'arm32musl' && runner.os == 'Linux'
@@ -160,6 +166,15 @@ jobs:
           qemu-arm-static -cpu cortex-a9 ./stack-alignment-arm32 > stack-alignment.txt
           printf '%s\n' "1.0 True" "2.0 True." "3.0 True.." "4.0 True..." "5.0 True 1!" "6.0 True 2!!" > stack-alignment-expected.txt
           diff stack-alignment-expected.txt stack-alignment.txt
+
+      # Host.get_greeting!'s argument is a struct holding a struct, which
+      # the fx host receives through C on arm32.
+      - name: Run the hosted greeting on arm32
+        if: matrix.target == 'arm32musl' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          ./zig-out/bin/roc build --opt=dev --target=arm32musl --output=greeting-arm32 test/fx/hosted_effect_opaque_with_data.roc
+          qemu-arm-static -cpu cortex-a9 ./greeting-arm32 | grep -Fx "Hello, World!"
 
   # The eval corpus on a 32-bit host: the eval test runner built for
   # arm32musl and run under qemu on the arm32 CPU floor. A compiler on a

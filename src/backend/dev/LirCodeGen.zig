@@ -39164,29 +39164,33 @@ const ListOpRoot = struct {
         try std.testing.expectEqual(expected, out);
     }
 
-    /// Compile the root in object-file mode for one target of each native
-    /// architecture and report whether the code calls `function`.
-    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) (Allocator.Error || error{TestExpectedEqual})!bool {
-        const allocator = std.testing.allocator;
-        _ = try self.finish();
-        var found = [_]bool{ false, false };
-        inline for (.{ RocTarget.x64linux, RocTarget.arm64linux }, 0..) |target, t| {
-            var strings = try StaticStringData.build(allocator, self.store, target);
-            defer strings.deinit();
-            var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
-            defer codegen.deinit();
-            codegen.generation_mode = .object_file;
-            try codegen.compileAllProcSpecs(self.store.getProcSpecs());
-            for (codegen.getSymbolNames()) |name| {
-                if (std.mem.eql(u8, name, function.symbolName())) found[t] = true;
-            }
-        }
-        try std.testing.expectEqual(found[0], found[1]);
-        return found[0];
+    /// Compile the root in object-file mode for one target of each 64-bit
+    /// native architecture and report whether the code calls `function`.
+    fn callsBuiltin(self: *ListOpRoot, function: BuiltinFn) (Allocator.Error || error{ CodeTooLarge, TestExpectedEqual })!bool {
+        const on_x86_64 = try self.callsBuiltinOn(.x64linux, function);
+        try std.testing.expectEqual(on_x86_64, try self.callsBuiltinOn(.arm64linux, function));
+        return on_x86_64;
     }
 
-    /// Compile the root for every native target the dev backend supports, in
-    /// every generation mode, without running it.
+    /// Compile the root in object-file mode for `target`, whose word size the
+    /// layouts must have, and report whether the code calls `function`.
+    fn callsBuiltinOn(self: *ListOpRoot, comptime target: RocTarget, function: BuiltinFn) (Allocator.Error || error{CodeTooLarge})!bool {
+        const allocator = std.testing.allocator;
+        _ = try self.finish();
+        var strings = try StaticStringData.build(allocator, self.store, target);
+        defer strings.deinit();
+        var codegen = try LirCodeGen(abiOf(target)).init(allocator, self.store, self.layouts, strings.view(), .default);
+        defer codegen.deinit();
+        codegen.generation_mode = .object_file;
+        try codegen.compileAllProcSpecs(self.store.getProcSpecs());
+        for (codegen.getSymbolNames()) |name| {
+            if (std.mem.eql(u8, name, function.symbolName())) return true;
+        }
+        return false;
+    }
+
+    /// Compile the root for every 64-bit native target the dev backend
+    /// supports, in every generation mode, without running it.
     fn expectCompilesForAllTargets(self: *ListOpRoot) Allocator.Error!void {
         const allocator = std.testing.allocator;
         _ = try self.finish();
@@ -39514,6 +39518,33 @@ test "dev list low-levels call the builtin only for elements wider than the inli
         try r.check(try r.low(.u64, .list_len, &.{l}), 1);
         try r.decref(l, list_layout);
         try std.testing.expect(try r.callsBuiltin(append_fn));
+    }
+}
+
+test "arm32 appends up to the inline limit without a call, and calls the list uniqueness builtins" {
+    const allocator = std.testing.allocator;
+    const append_fn = LowLevelBuiltins.listOp(.list_append_unsafe);
+    for ([_]usize{ 4, 5 }) |field_count| {
+        var store = LirStore.init(allocator);
+        defer store.deinit();
+        var layouts = try layout.Store.init(allocator, .u32);
+        defer layouts.deinit();
+        var r = ListOpRoot.init(&store, &layouts);
+        defer r.deinit();
+        const field_layouts = [_]layout.Idx{ .u64, .u64, .u64, .u64, .u64 };
+        const elem = try layouts.putCaptureStruct(field_layouts[0..field_count]);
+        const list_layout = try layouts.insertLayout(layout.Layout.list(elem));
+        const one = try r.int(.u64, 1);
+        const fields = [_]LocalId{ one, one, one, one, one };
+        var l = try r.low(list_layout, .list_with_capacity, &.{one});
+        l = try r.low(list_layout, .list_append_unsafe, &.{ l, try r.record(elem, fields[0..field_count]) });
+        try r.check(try r.low(.u64, .list_owned_unique, &.{l}), 1);
+        try r.check(try r.low(.u64, .list_slack_unique, &.{l}), 0);
+        try r.decref(l, list_layout);
+        // Four U64s are the widest element appended inline.
+        try std.testing.expectEqual(field_count > 4, try r.callsBuiltinOn(.arm32linux, append_fn));
+        try std.testing.expect(try r.callsBuiltinOn(.arm32linux, LowLevelBuiltins.listOp(.list_owned_unique)));
+        try std.testing.expect(try r.callsBuiltinOn(.arm32linux, LowLevelBuiltins.listOp(.list_slack_unique)));
     }
 }
 

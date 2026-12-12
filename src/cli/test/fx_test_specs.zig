@@ -368,8 +368,8 @@ pub const io_spec_tests = [_]TestSpec{
     },
     .{
         .roc_file = "test/fx/string_pattern_captures.roc",
-        .io_spec = "1>L/R|1>-a-longer-left-part-/-right-|1>miss",
-        .description = "String patterns with captures, from small and heap sources",
+        .io_spec = "0<right-etc>|1>L/R|1>-a-longer-left-part-/-right-|1>miss|1>-a-much-longer-inner-left-part-|1>ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZright-etc>",
+        .description = "String patterns with captures, from small and heap sources and from a capture of an earlier match that outlives its source",
     },
 
     // Basic output tests
@@ -408,8 +408,8 @@ pub const io_spec_tests = [_]TestSpec{
 
     .{
         .roc_file = "test/fx/abi_call_shapes.roc",
-        .io_spec = "1>i32_i64: 35000000003 -35000000003|1>three_i32_i64: 4000000000321|1>two_i32_triple: 54321|1>f64_f32_f64: 336.5|1>f32_f64_f32: 335.5|1>nine_f64: 285|1>triple_from: 7 14 21|1>f64 round trip: -4613937818241073152 -1.5",
-        .description = "Hosted calls whose C signatures are the call shapes a native backend must place exactly (register pairs, stack spill, split records, float back-fill, hidden result pointer)",
+        .io_spec = "1>i32_i64: 35000000003 -35000000003|1>three_i32_i64: 4000000000321|1>two_i32_triple: 54321|1>f64_f32_f64: 336.5|1>f32_f64_f32: 335.5|1>nine_f64: 285|1>triple_from: 7 14 21|1>quad_from: 1.5 3 4.5 6|1>f64 round trip: -4613937818241073152 -1.5",
+        .description = "Hosted calls whose C signatures are the call shapes a native backend must place exactly (register pairs, stack spill, split records, float back-fill, hidden result pointer, four-float aggregate result)",
     },
 
     .{
