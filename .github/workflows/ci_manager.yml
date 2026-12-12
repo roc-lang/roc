@@ -366,7 +366,7 @@ jobs:
 
       # Type-checks, with Tracy enabled, the executables whose code depends
       # on Tracy (`roc` and the snapshot tool) and every fuzz target's repro
-      # executable, which no other PR job compiles. Naming these steps keeps
+      # executable, most of which no other PR job compiles. Naming these steps keeps
       # out the rest of the default install step, which builds the web
       # artifacts and test hosts for real even under `-Dno-bin`. `-Dfuzz` is
       # left out because it changes only instrumentation and AFL++ linking,

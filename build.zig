@@ -5765,9 +5765,9 @@ pub fn build(b: *std.Build) void {
     const build_repro_step = b.step("build-repro", "Build every fuzz target's repro executable");
 
     // The typed fuzz generators look up Builtin.roc's associated functions at
-    // comptime. Scanning the megabyte of Builtin.roc natively here, once,
-    // replaces a comptime scan that took Zig's evaluator minutes in every
-    // fuzz target that compiles the generators.
+    // comptime. Builtin.roc is scanned natively here, once, because Zig's
+    // comptime evaluator takes minutes to scan its megabyte of source, and
+    // would do so again in every fuzz target that compiles the generators.
     const builtin_surface_gen_exe = b.addExecutable(.{
         .name = "builtin_surface_gen",
         .root_module = b.createModule(.{
