@@ -17,6 +17,7 @@ const builtin_static = @import("can").BuiltinStatic;
 const Check = @import("../Check.zig");
 const TypedCIR = @import("../typed_cir.zig");
 const report_mod = @import("../report.zig");
+const reporting = @import("reporting");
 
 const testing = std.testing;
 // Allocators was removed in Zig 0.16 migration
@@ -954,6 +955,71 @@ pub fn assertOneTypeErrorHighlightsWithin(self: *TestEnv, expected_title: []cons
         );
         return error.TestUnexpectedResult;
     }
+}
+
+/// Assert that checking produced a single problem (error or warning) and that
+/// at least one of the source regions its report highlights, in any position
+/// within the report, lies within `within`. Unlike
+/// `assertOneTypeErrorHighlightsWithin`, this does not constrain the title or
+/// require the match to be the report's first highlight.
+pub fn assertOneTypeProblemAlsoHighlightsWithin(self: *TestEnv, within: SourceSpan) TestEnvError!void {
+    try self.assertNoParseProblems();
+
+    var report_builder = try self.initReportBuilder();
+    defer report_builder.deinit();
+
+    if (self.checker.problems.problems.items.len != 1) {
+        std.debug.print("expected exactly one type problem, but found {d}\n", .{self.checker.problems.problems.items.len});
+        return error.TestUnexpectedResult;
+    }
+
+    var report = try report_builder.build(self.checker.problems.problems.items[0]);
+    defer report.deinit();
+
+    if (elementsHighlightWithin(report.document.elements.items, within)) return;
+
+    var report_buf = try std.array_list.Managed(u8).initCapacity(self.gpa, 256);
+    defer report_buf.deinit();
+    try renderReportToMarkdownBuffer(&report_buf, &report);
+    std.debug.print(
+        "expected the report to highlight a region within line {d}, columns {d}-{d}, but it does not:\n{s}\n",
+        .{ within.line, within.start_column, within.end_column, report_buf.items },
+    );
+    return error.TestUnexpectedResult;
+}
+
+fn spanWithin(start_line: u32, start_column: u32, end_line: u32, end_column: u32, within: SourceSpan) bool {
+    return start_line == within.line and end_line == within.line and
+        start_column >= within.start_column and end_column <= within.end_column;
+}
+
+fn elementsHighlightWithin(elements: []const reporting.DocumentElement, within: SourceSpan) bool {
+    for (elements) |element| {
+        switch (element) {
+            .source_code_region => |r| if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true,
+            .source_code_with_underlines => |u| for (u.underline_regions) |r| {
+                if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true;
+            },
+            .source_code_multi_region => |m| for (m.regions) |r| {
+                if (spanWithin(r.start_line, r.start_column, r.end_line, r.end_column, within)) return true;
+            },
+            .vertical_stack, .horizontal_concat => |children| if (elementsHighlightWithin(children, within)) return true,
+            .text,
+            .annotated,
+            .line_break,
+            .indent,
+            .space,
+            .horizontal_rule,
+            .annotation_start,
+            .annotation_end,
+            .raw,
+            .reflowing_text,
+            .link,
+            .source_location,
+            => {},
+        }
+    }
+    return false;
 }
 
 /// Assert that checking produced a single problem (error or warning) with the
