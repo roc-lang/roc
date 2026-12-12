@@ -6,12 +6,12 @@ const std = @import("std");
 const death_test = @import("base").death_test;
 const wasm_runner = @import("../wasm_runner.zig");
 
-fn readStrHeaderPastU32Max() void {
+fn readStrHeaderPastU32Max() error{}!void {
     var mem: [64]u8 = @splat(0);
     std.mem.doNotOptimizeAway(wasm_runner.readWasmStr(&mem, std.math.maxInt(u32) - 4));
 }
 
-fn readStrBytesPastU32Max() void {
+fn readStrBytesPastU32Max() error{}!void {
     var mem: [64]u8 = @splat(0);
     // A heap RocStr at offset 0 whose bytes start at 0xFFFF_FFF0 and run for
     // 0x20 bytes, so the range's end does not fit in `u32`.
