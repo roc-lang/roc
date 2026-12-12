@@ -1,0 +1,167 @@
+//! Scaling regressions for the checked strict-demand analysis
+//! (`DependencyGraph.buildCheckedDependencyGraph`).
+//! repro for https://github.com/roc-lang/roc/issues/13520
+//!
+//! Both programs are valid Roc. The work the analysis does on them must grow
+//! no faster than the programs themselves:
+//!
+//! - Nesting a higher-order call `apply(apply(...(leaf)...))` D levels deep
+//!   must not re-walk the innermost argument once per path through the
+//!   nesting. The leaf holds one call of an imported function, and every
+//!   walk of that call asks the caller-supplied `ForeignCallees.invokes`
+//!   about it, so counting those questions counts the leaf's walks exactly.
+//! - Propagating function values through a chain of N value definitions that
+//!   each read the next must not re-expand every definition's demand on every
+//!   pass of a fixpoint over the whole module. Each definition here calls a
+//!   local function, so each expansion of its demand makes allocator calls,
+//!   and counting the analysis's allocator calls counts those expansions.
+
+const std = @import("std");
+const can = @import("can");
+const TestEnv = @import("./TestEnv.zig");
+
+const DependencyGraph = can.DependencyGraph;
+
+/// Forwards to `child`, counting every allocation, resize and remap request.
+const CountingAllocator = struct {
+    child: std.mem.Allocator,
+    calls: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+const Measurement = struct {
+    /// Questions asked of `ForeignCallees.invokes`.
+    foreign_queries: usize,
+    /// Allocator calls made by the analysis.
+    allocator_calls: usize,
+};
+
+fn countForeignQuery(context: *const anyopaque, _: DependencyGraph.ForeignCallee) std.mem.Allocator.Error!bool {
+    const queries: *usize = @ptrCast(@alignCast(@constCast(context)));
+    queries.* += 1;
+    return false;
+}
+
+/// Check `source`, then run the checked strict-demand analysis over it again
+/// with counting inputs.
+fn measure(source: []const u8) !Measurement {
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    try env.assertNoErrors();
+
+    var counting = CountingAllocator{ .child = std.testing.allocator };
+    var foreign_queries: usize = 0;
+    var demand = try DependencyGraph.buildCheckedDependencyGraph(
+        env.module_env,
+        env.module_env.all_defs,
+        &.{},
+        .{ .context = &foreign_queries, .invokes = countForeignQuery },
+        counting.allocator(),
+    );
+    demand.deinit(counting.allocator());
+    return .{ .foreign_queries = foreign_queries, .allocator_calls = counting.calls };
+}
+
+/// `x = apply(apply(...(leaf)...))`, `depth` calls deep, where `apply` calls
+/// its argument and returns it, and the leaf makes one imported call.
+fn nestedApplySource(gpa: std.mem.Allocator, depth: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\apply = |f| {
+        \\    _ = f(0.U64)
+        \\    f
+        \\}
+        \\x =
+    );
+    for (0..depth) |_| try w.writeAll("apply(");
+    try w.writeAll("if Str.is_empty(\"\") |n| n else |n| n");
+    for (0..depth) |_| try w.writeAll(")");
+    try w.writeAll("\n");
+    return out.toOwnedSlice();
+}
+
+/// `v0 = if pred(0) v1 else [f0]`, ..., `v{n-1} = [f{n-1}]`: each value
+/// reads the next one in source order and holds the function values it does.
+fn valueChainSource(gpa: std.mem.Allocator, n: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("pred = |_| True\n");
+    for (0..n) |i| try w.print("f{d} = |x| x\n", .{i});
+    for (0..n) |i| {
+        if (i + 1 == n) {
+            try w.print("v{d} = [f{d}]\n", .{ i, i });
+        } else {
+            try w.print("v{d} = if pred(0.U64) v{d} else [f{d}]\n", .{ i, i + 1, i });
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+test "issue 13520: nested higher-order calls walk the innermost argument a bounded number of times" {
+    const gpa = std.testing.allocator;
+    var queries: [2]usize = undefined;
+    for ([_]usize{ 8, 16 }, &queries) |depth, *count| {
+        const source = try nestedApplySource(gpa, depth);
+        defer gpa.free(source);
+        count.* = (try measure(source)).foreign_queries;
+    }
+    // Doubling the nesting depth at most doubles the walks of the one
+    // imported call in the leaf.
+    if (queries[1] > 2 * queries[0]) {
+        std.debug.print(
+            "leaf's imported call walked {d} times at depth 8 and {d} times at depth 16\n",
+            .{ queries[0], queries[1] },
+        );
+        return error.TestExpectedLinearGrowth;
+    }
+}
+
+test "issue 13520: function values propagate through a value chain in linear work" {
+    const gpa = std.testing.allocator;
+    var calls: [3]usize = undefined;
+    for ([_]usize{ 20, 40, 80 }, &calls) |n, *count| {
+        const source = try valueChainSource(gpa, n);
+        defer gpa.free(source);
+        count.* = (try measure(source)).allocator_calls;
+    }
+    // Each step doubles the chain, so linear work grows by about the same
+    // amount each step; the second increase may be at most twice the first.
+    const first_increase = calls[1] - calls[0];
+    const second_increase = calls[2] - calls[1];
+    if (second_increase > 2 * first_increase) {
+        std.debug.print(
+            "allocator calls for chains of 20, 40, 80 values: {d}, {d}, {d}\n",
+            .{ calls[0], calls[1], calls[2] },
+        );
+        return error.TestExpectedLinearGrowth;
+    }
+}
