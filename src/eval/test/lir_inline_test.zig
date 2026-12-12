@@ -161,6 +161,13 @@ const LowerModuleOptions = struct {
     imports: []const helpers.ModuleSource = &.{},
 };
 
+/// An inline mode with the SpecConstr clone-inlining scope it is lowered
+/// under. `.wrappers_and_source_single_use` requires `.no_calls`.
+const InlineSetting = struct {
+    mode: lir.CheckedPipeline.InlineMode,
+    clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining,
+};
+
 fn lowerModuleWithOptions(
     allocator: Allocator,
     source: []const u8,
@@ -3834,8 +3841,11 @@ test "single-use capturing lambda is inlined with its captures bound" {
     // wrapper, so it stays a procedure; the loop keeps `main` from being a
     // wrapper, which dev never inlines a source-single-use body into.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\callee : U64 -> U64
             \\callee = |x| {
             \\    y = x * 3
@@ -3853,7 +3863,7 @@ test "single-use capturing lambda is inlined with its captures bound" {
             \\    wrapper = |x| callee(x + offset)
             \\    wrapper($total) + callee(offset)
             \\}
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const root_calls = try collectAssignCallProcs(allocator, &lowered_source.lowered, try rootProc(&lowered_source.lowered));
@@ -3873,14 +3883,17 @@ test "issue 12029: recursion through an inlined capturing lambda is a loop" {
     // guard makes `capturing_lambda` a wrapper as well, and the two form a
     // cycle; rejecting only the wrapper leaves the lambda inlined.
     const allocator = std.testing.allocator;
-    for ([_]lir.CheckedPipeline.InlineMode{ .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
-        var lowered_source = try lowerModule(allocator,
+    for ([_]InlineSetting{
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    }) |setting| {
+        var lowered_source = try lowerModuleWithOptions(allocator,
             \\capturing_lambda : U64 -> U64
             \\capturing_lambda = |n| if n == 0 0 else 0 |> (|_| capturing_lambda(n - 1))
             \\
             \\main : U64
             \\main = capturing_lambda(10)
-        , inline_mode);
+        , setting.mode, .{ .spec_constr_clone_inlining = setting.clone_inlining });
         defer lowered_source.deinit(allocator);
 
         const target = try rootDirectCallTarget(allocator, &lowered_source.lowered);
@@ -16710,6 +16723,8 @@ test "a closure inlined into a closure of its own lambda clones its arguments un
     for (cases) |case| {
         inline for (.{ .none, .procedures, .wrappers, .wrappers_and_source_single_use }) |mode| {
             inline for (.{ .all_calls, .no_calls }) |clone_inlining| {
+                // Source single-use inlining requires SpecConstr to inline no call.
+                if (mode == .wrappers_and_source_single_use and clone_inlining == .all_calls) continue;
                 var lowered = try lowerModuleWithOptions(allocator, case.source, mode, .{ .spec_constr_clone_inlining = clone_inlining });
                 defer lowered.deinit(allocator);
                 var run = try runLoweredWithHostEvents(allocator, &lowered.lowered);
@@ -17101,6 +17116,46 @@ test "issue 13416 List.sort_with and List.map fold layout-resolved matches under
         try std.testing.expectEqual(@as(usize, 0), reuse_checks);
         try std.testing.expectEqual(@as(usize, 0), reuse_casts);
     }
+}
+
+// `shrink` has one source call site inside `step`, and `step` is called twice
+// from `main` with a known `Wrapped` value. Source single-use inlining runs
+// SpecConstr without call inlining, so `step` stays one procedure and
+// `shrink`'s body is lowered once in it.
+test "a source single-use body whose owner is called twice is lowered once per owner" {
+    const allocator = std.testing.allocator;
+    const source =
+        \\Payload : { xs : List(U64), ys : List(U64), n : U64 }
+        \\
+        \\Wrapped : [Wrapped(Payload), Missing]
+        \\
+        \\keep : Wrapped -> Wrapped
+        \\keep = |wrapped| wrapped
+        \\
+        \\shrink : Payload -> Payload
+        \\shrink = |payload| { xs: payload.xs.append(payload.n), ys: payload.ys.drop_last(1), n: payload.n }
+        \\
+        \\step : Wrapped, U8 -> Wrapped
+        \\step = |wrapped, kind| match kind {
+        \\    0 => keep(wrapped)
+        \\    _ => match wrapped {
+        \\        Wrapped(payload) => Wrapped(shrink(payload))
+        \\        Missing => wrapped
+        \\    }
+        \\}
+        \\
+        \\main : U64 -> U64
+        \\main = |n| {
+        \\    first = step(Wrapped({ xs: List.repeat(1, n), ys: List.repeat(2, n), n }), U64.to_u8_wrap(n))
+        \\    match step(first, U64.to_u8_wrap(n + 1)) {
+        \\        Wrapped({ xs, ys, .. }) => List.len(xs) + List.len(ys)
+        \\        Missing => 0
+        \\    }
+        \\}
+    ;
+
+    var lowered = try lowerModuleWithOptions(allocator, source, .wrappers_and_source_single_use, .{ .spec_constr_clone_inlining = .no_calls });
+    defer lowered.deinit(allocator);
 }
 
 /// Lower `source` as `--opt=speed` does, generate its LLVM module with `main`
