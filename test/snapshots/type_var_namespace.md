@@ -36,9 +36,9 @@ UNUSED VARIABLE - type_var_namespace.md:7:5:7:9
 			(annotated symbol-unqualified "item")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_item")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_namespace.md") (start 7 5) (end 7 9) (annotation error) (line-text "    item = 42")))))
 ~~~
