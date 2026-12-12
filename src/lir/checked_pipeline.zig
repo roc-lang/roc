@@ -2782,12 +2782,13 @@ fn collectLayoutRequests(
 /// Select ABI roots for native object/archive/shared-library outputs.
 pub fn selectPlatformExportRoots(
     allocator: Allocator,
-    requests: []const checked.RootRequest,
+    requests: checked.RootRequestSubset,
 ) Allocator.Error![]checked.RootRequest {
     var selected = std.ArrayList(checked.RootRequest).empty;
     errdefer selected.deinit(allocator);
 
-    for (requests) |request| {
+    var candidates = requests.iterator();
+    while (candidates.next()) |request| {
         if (request.kind != .provided_export) continue;
         try selected.append(allocator, request);
     }

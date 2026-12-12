@@ -1173,7 +1173,8 @@ fn evaluateBoxyValidationRoots(
     for (modules, 0..) |entry, index| {
         const entry_key = try canonical_modules.getOrPut(allocator, entry.module.key.digest().bytes);
         if (entry_key.found_existing) continue;
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(entry.module, request);
             const root = entry.module.compile_time_roots.root(root_id);
             if (root.payload != .pending) continue;
@@ -1324,7 +1325,8 @@ fn planRoots(
     var plan = RootPlan{};
     errdefer plan.deinit(allocator);
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             // A reopened artifact's roots that an earlier compilation
             // evaluated are read from its store like any other module's.
             const root_id = compileTimeRootForRequest(entry.module, request);
@@ -1397,7 +1399,8 @@ fn computeLiteralDemand(
     var declared = std.AutoHashMapUnmanaged(lir.CheckedPipeline.LiteralDemand.DeclaredRoot, void).empty;
     defer declared.deinit(allocator);
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             try declared.put(allocator, .{ .module = entry.module.key.digest(), .root = compileTimeRootForRequest(entry.module, request) }, {});
         }
     }
@@ -1643,7 +1646,8 @@ pub const BoxyObjectSource = struct {
 /// objects can be asked for as soon as the module is checked.
 pub fn evaluationLinksImportObjects(module: *const checked.CheckedModuleArtifact, value_form_roots: Options.ValueFormRoots) bool {
     if (module.platform_type_inputs.requirements.items().len != 0) return false;
-    for (module.root_requests.compile_time_requests.items()) |request| {
+    for (module.root_requests.compile_time_schedule.items()) |request_order| {
+        const request = module.root_requests.requests.items()[request_order];
         const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
         if (!root.needsEvaluation(.boxy)) continue;
         if (value_form_roots == .write and root.completion == .write_value) continue;
@@ -2140,7 +2144,8 @@ fn finalizeProgramBoxy(
     for (modules, 0..) |entry, index| {
         const entry_key = try canonical_modules.getOrPut(allocator, entry.module.key.digest().bytes);
         if (entry_key.found_existing) continue;
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(entry.module, request);
             if (!entry.module.compile_time_roots.root(root_id).needsEvaluation(.boxy)) continue;
             try roots.append(allocator, .{ .module = @intCast(index), .root = root_id, .request = request });
@@ -2227,7 +2232,8 @@ fn completeValueFormRoots(
         // reads.
         var readers = std.ArrayList(checked.RootRequest).empty;
         defer readers.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
             if (!valueFormRootPending(root, options.strategy)) continue;
             if (root.reads_constants) {
@@ -2439,7 +2445,9 @@ fn evaluateRootsBoxy(
         allocator.free(states);
     }
     for (modules, states) |entry, *state| {
-        state.* = try RootCompletionState.init(allocator, entry.module, entry.module.root_requests.compile_time_requests.items());
+        const requests = try entry.module.root_requests.compileTimeRequests().toOwnedSlice(allocator);
+        defer allocator.free(requests);
+        state.* = try RootCompletionState.init(allocator, entry.module, requests);
         states_initialized += 1;
     }
 
@@ -2682,7 +2690,8 @@ pub const EarlyEvaluation = struct {
         for (program_modules[1..]) |program_module| try source.completed(source.context, program_module.module);
         var roots = std.ArrayList(checked_root_graph.Root).empty;
         defer roots.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root_id = compileTimeRootForRequest(module, request);
             if (!module.compile_time_roots.root(root_id).needsEvaluation(.boxy)) continue;
             try roots.append(allocator, .{ .module = 0, .root = root_id, .request = request });
@@ -2726,7 +2735,9 @@ pub const EarlyEvaluation = struct {
             allocator.free(states);
         }
         for (owned_modules, states) |program_module, *state| {
-            state.* = try RootCompletionState.init(allocator, program_module.module, program_module.module.root_requests.compile_time_requests.items());
+            const requests = try program_module.module.root_requests.compileTimeRequests().toOwnedSlice(allocator);
+            defer allocator.free(requests);
+            state.* = try RootCompletionState.init(allocator, program_module.module, requests);
             states_initialized += 1;
         }
         if (Timing.detailOf(options.timing)) |timing| recordRootKinds(timing, artifacts, owned_roots);
@@ -2864,7 +2875,8 @@ pub const EarlyEvaluation = struct {
 /// Whether `module` has a value-form root still to complete under `.boxy`
 /// (`completeValueFormRoots`).
 fn hasPendingValueFormRoot(module: *const checked.CheckedModuleArtifact) bool {
-    for (module.root_requests.compile_time_requests.items()) |request| {
+    for (module.root_requests.compile_time_schedule.items()) |request_order| {
+        const request = module.root_requests.requests.items()[request_order];
         const root = module.compile_time_roots.root(compileTimeRootForRequest(module, request));
         if (root.completion == .write_value and root.needsEvaluation(.boxy)) return true;
     }
@@ -3680,11 +3692,11 @@ fn runBoxyModuleBatch(
         const previous_report_sites = owners.report_sites;
         owners.report_sites = false;
         defer owners.report_sites = previous_report_sites;
-        const alias_requests = alias_entry.module.root_requests.compile_time_requests.items();
+        const alias_requests = alias_entry.module.root_requests.compileTimeRequests();
         for (root_ids, plans) |id, plan| {
             if (!state.isDone(id)) continue;
             const request_index = alias_state.requestIndexForRoot(id);
-            _ = try evalProgramRoots(allocator, alias_entry.module, alias_requests[request_index..][0..1], alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, lowered, &.{plan}, program);
+            _ = try evalProgramRoots(allocator, alias_entry.module, &.{alias_requests.at(request_index)}, alias_state.request_root_ids[request_index..][0..1], alias_state, alias_entry.problem_store, owners, alias_options, lowered, &.{plan}, program);
         }
     }
 }
@@ -3755,7 +3767,8 @@ const PublishedRequests = struct {
         for (modules, self.by_module) |entry, *slot| {
             var list = std.ArrayList(checked.RootRequest).empty;
             errdefer list.deinit(allocator);
-            for (entry.module.root_requests.compile_time_requests.items()) |request| {
+            for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+                const request = entry.module.root_requests.requests.items()[request_order];
                 if (demanded.contains(.{ .module = entry.module.key.bytes, .root = compileTimeRootForRequest(entry.module, request) }))
                     try list.append(allocator, request);
             }
@@ -3869,7 +3882,8 @@ fn isLiteralArgumentRequest(
 /// later compilation that demands it evaluates it from.
 fn sealUndemandedRoots(modules: []const ProgramModule) void {
     for (modules) |entry| {
-        for (entry.module.root_requests.compile_time_requests.items()) |request| {
+        for (entry.module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = entry.module.root_requests.requests.items()[request_order];
             const root = compileTimeRootForRequest(entry.module, request);
             if (entry.module.compile_time_roots.root(root).payload == .pending) {
                 entry.module.compile_time_roots.fillPayload(root, .unevaluated);
@@ -5046,9 +5060,9 @@ fn finalize(
 ) FinalizeError!void {
     const raw_options = context orelse finalizationInvariant("the checking finalizer was installed without its options");
     const options = @as(*const Options, @ptrCast(@alignCast(raw_options))).*;
-    const requests = module.root_requests.compile_time_requests.items();
-    const total_started_ns = if (requests.len != 0) if (options.timing) |timing| timing.start() else 0 else 0;
-    if (requests.len != 0) {
+    const request_count = module.root_requests.compile_time_schedule.items().len;
+    const total_started_ns = if (request_count != 0) if (options.timing) |timing| timing.start() else 0 else 0;
+    if (request_count != 0) {
         const lowering_imports = try finalizationImports(allocator, &checked.importedView(module), imports, available_modules);
         defer allocator.free(lowering_imports);
 
@@ -5074,7 +5088,7 @@ fn finalize(
     }
 
     try module.const_store.verifyComplete();
-    if (requests.len != 0) {
+    if (request_count != 0) {
         if (options.timing) |timing| timing.finish(total_started_ns, .total);
     }
 }

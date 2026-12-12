@@ -1260,24 +1260,73 @@ comptime {
     if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(RootRequest) == 244);
 }
 
+/// An ordered subset of a `RootRequestTable`'s requests, by their `order`s.
+pub const RootRequestSubset = struct {
+    requests: []const RootRequest = &.{},
+    orders: []const u32 = &.{},
+
+    pub fn len(self: RootRequestSubset) usize {
+        return self.orders.len;
+    }
+
+    /// The subset's `index`th request.
+    pub fn at(self: RootRequestSubset, index: usize) RootRequest {
+        return self.requests[self.orders[index]];
+    }
+
+    pub fn iterator(self: RootRequestSubset) Iterator {
+        return .{ .subset = self };
+    }
+
+    /// The subset's requests, in its order, in a slice `allocator` owns.
+    pub fn toOwnedSlice(self: RootRequestSubset, allocator: Allocator) Allocator.Error![]RootRequest {
+        const out = try allocator.alloc(RootRequest, self.orders.len);
+        for (out, self.orders) |*request, order| request.* = self.requests[order];
+        return out;
+    }
+
+    pub const Iterator = struct {
+        subset: RootRequestSubset,
+        next_index: usize = 0,
+
+        pub fn next(self: *Iterator) ?RootRequest {
+            if (self.next_index == self.subset.orders.len) return null;
+            defer self.next_index += 1;
+            return self.subset.at(self.next_index);
+        }
+    };
+};
+
 /// Public `RootRequestTable` declaration.
 pub const RootRequestTable = struct {
+    /// Every root request; a request's `order` is its index here.
     requests: collections.SafeList(RootRequest) = .{},
-    runtime_requests: collections.SafeList(RootRequest) = .{},
-    /// Compile-time requests sorted by same-module stored-constant
-    /// dependencies. This slice is the durable same-module compile-time
-    /// evaluation schedule consumed by checking finalization; temporary
-    /// dependency edges used to compute it are not stored.
-    compile_time_requests: collections.SafeList(RootRequest) = .{},
+    /// The `order`s of the requests lowered as runtime roots, ascending.
+    runtime_orders: collections.SafeList(u32) = .{},
+    /// The `order`s of the compile-time requests, sorted by same-module
+    /// stored-constant dependencies. This is the durable same-module
+    /// compile-time evaluation schedule consumed by checking finalization;
+    /// temporary dependency edges used to compute it are not stored.
+    compile_time_schedule: collections.SafeList(u32) = .{},
 
     pub const Serialized = extern struct {
         requests: SerializedSlice(RootRequest) = .{},
-        runtime_requests: SerializedSlice(RootRequest) = .{},
-        compile_time_requests: SerializedSlice(RootRequest) = .{},
+        runtime_orders: SerializedSlice(u32) = .{},
+        compile_time_schedule: SerializedSlice(u32) = .{},
         const Serde = artifact_serialize.SliceStoreSerde(RootRequestTable, @This());
         pub const serialize = Serde.serialize;
         pub const deserialize = Serde.deserialize;
     };
+
+    /// The requests lowered as runtime roots, in `order`.
+    pub fn runtimeRequests(self: *const RootRequestTable) RootRequestSubset {
+        return .{ .requests = self.requests.items(), .orders = self.runtime_orders.items() };
+    }
+
+    /// The compile-time requests, in evaluation schedule order.
+    pub fn compileTimeRequests(self: *const RootRequestTable) RootRequestSubset {
+        return .{ .requests = self.requests.items(), .orders = self.compile_time_schedule.items() };
+    }
 
     pub fn fromModule(
         allocator: Allocator,
@@ -1464,7 +1513,7 @@ pub const RootRequestTable = struct {
         );
         defer allocator.free(full_schedule);
         verifyCompileTimeRequestsScheduled(full_schedule, compile_time_roots);
-        var active_schedule = std.ArrayList(RootRequest).empty;
+        var active_schedule = std.ArrayList(u32).empty;
         errdefer active_schedule.deinit(allocator);
         var evaluation_order: u32 = 0;
         for (full_schedule) |request| {
@@ -1472,17 +1521,17 @@ pub const RootRequestTable = struct {
             if (request.abi != .compile_time) continue;
             all_requests[request.order].evaluation_order = .some(evaluation_order);
             evaluation_order += 1;
-            if (!request.requires_pairing) try active_schedule.append(allocator, all_requests[request.order]);
+            if (!request.requires_pairing) try active_schedule.append(allocator, request.order);
         }
-        const compile_time_requests = try active_schedule.toOwnedSlice(allocator);
-        errdefer allocator.free(compile_time_requests);
+        const compile_time_schedule = try active_schedule.toOwnedSlice(allocator);
+        errdefer allocator.free(compile_time_schedule);
 
-        const runtime_requests = try collectRuntimeRootRequests(allocator, all_requests);
+        const runtime_orders = try collectRuntimeRootOrders(allocator, all_requests);
 
         return .{
             .requests = .fromOwnedSlice(all_requests),
-            .runtime_requests = .fromOwnedSlice(runtime_requests),
-            .compile_time_requests = .fromOwnedSlice(compile_time_requests),
+            .runtime_orders = .fromOwnedSlice(runtime_orders),
+            .compile_time_schedule = .fromOwnedSlice(compile_time_schedule),
         };
     }
 
@@ -1523,19 +1572,19 @@ fn compileTimeRootIdForSourceAndRequestKind(
     return null;
 }
 
-fn collectRuntimeRootRequests(
+fn collectRuntimeRootOrders(
     allocator: Allocator,
     requests: []const RootRequest,
-) Allocator.Error![]RootRequest {
-    var runtime_requests = std.ArrayList(RootRequest).empty;
-    errdefer runtime_requests.deinit(allocator);
+) Allocator.Error![]u32 {
+    var runtime_orders = std.ArrayList(u32).empty;
+    errdefer runtime_orders.deinit(allocator);
 
     for (requests) |request| {
         if (request.abi == .compile_time or request.requires_pairing) continue;
-        try runtime_requests.append(allocator, request);
+        try runtime_orders.append(allocator, request.order);
     }
 
-    return try runtime_requests.toOwnedSlice(allocator);
+    return try runtime_orders.toOwnedSlice(allocator);
 }
 
 const CompileTimeRequestScheduleEntry = struct {
@@ -2439,37 +2488,30 @@ fn verifyRootRequestSubsets(root_requests: RootRequestTable) void {
         if (request.abi == .compile_time) {
             if (!request.evaluation_complete) compile_time_count += 1;
         } else {
-            if (runtime_index >= root_requests.runtime_requests.items().len) {
+            if (runtime_index >= root_requests.runtime_orders.items().len) {
                 base.invariant("checked artifact invariant violated: runtime root request subset is missing an entry", .{});
             }
-            if (!std.meta.eql(root_requests.runtime_requests.items()[runtime_index], request)) {
+            if (root_requests.runtime_orders.items()[runtime_index] != request.order) {
                 base.invariant("checked artifact invariant violated: runtime root request subset is out of order", .{});
             }
             runtime_index += 1;
         }
     }
 
-    if (runtime_index != root_requests.runtime_requests.items().len) {
+    if (runtime_index != root_requests.runtime_orders.items().len) {
         base.invariant("checked artifact invariant violated: runtime root request subset has extra entries", .{});
     }
-    if (compile_time_count != root_requests.compile_time_requests.items().len) {
+    if (compile_time_count != root_requests.compile_time_schedule.items().len) {
         base.invariant("checked artifact invariant violated: compile-time root request subset has extra entries", .{});
     }
-    for (root_requests.compile_time_requests.items()) |request| {
-        if (request.abi != .compile_time) {
-            base.invariant("checked artifact invariant violated: compile-time root request subset contains a runtime request", .{});
-        }
-        if (!rootRequestSliceContains(root_requests.requests.items(), request)) {
+    for (root_requests.compile_time_schedule.items()) |order| {
+        if (order >= root_requests.requests.items().len) {
             base.invariant("checked artifact invariant violated: compile-time root request subset contains an unknown request", .{});
         }
+        if (root_requests.requests.items()[order].abi != .compile_time) {
+            base.invariant("checked artifact invariant violated: compile-time root request subset contains a runtime request", .{});
+        }
     }
-}
-
-fn rootRequestSliceContains(requests: []const RootRequest, needle: RootRequest) bool {
-    for (requests) |request| {
-        if (std.meta.eql(request, needle)) return true;
-    }
-    return false;
 }
 
 fn rootSourceMatches(a: RootSource, b: RootSource) bool {
@@ -25139,7 +25181,7 @@ pub const PlatformPairing = struct {
             std.debug.assert(artifact.pairing_arena != null and artifact.evaluation_state == .finalized);
             self.relation = artifact.checking_context_identity.platform_app_relation.?.bytes;
             self.borrowed_types = artifact.checked_types.borrowed_columns.bits.mask;
-            self.has_dependent_evaluation = artifact.root_requests.compile_time_requests.items().len != 0;
+            self.has_dependent_evaluation = artifact.root_requests.compile_time_schedule.items().len != 0;
             var delta = artifact.checked_types;
             const empty_types = CheckedTypeStore{};
             inline for (@typeInfo(CheckedTypeStore.BorrowedColumn).@"enum".field_names) |field_name| {
@@ -25476,21 +25518,21 @@ pub fn pairCheckedPlatform(
         .const_value => {},
     };
     result.root_requests.requests = .fromOwnedSlice(try roots.toOwnedSlice(session));
-    result.root_requests.runtime_requests = .fromOwnedSlice(try collectRuntimeRootRequests(session, result.root_requests.requests.items()));
-    var schedule = std.ArrayList(RootRequest).empty;
+    result.root_requests.runtime_orders = .fromOwnedSlice(try collectRuntimeRootOrders(session, result.root_requests.requests.items()));
+    var schedule = std.ArrayList(u32).empty;
     for (result.root_requests.requests.items()) |request| {
         // A paired platform may inherit a semantically completed value but
         // still need the other strategy's function representation. Keep its
         // declared request so that strategy can run the producer later.
-        if (request.evaluation_order != .none and !request.evaluation_complete) try schedule.append(session, request);
+        if (request.evaluation_order != .none and !request.evaluation_complete) try schedule.append(session, request.order);
     }
-    std.mem.sort(RootRequest, schedule.items, {}, struct {
-        fn lessThan(_: void, a: RootRequest, b: RootRequest) bool {
-            return a.evaluation_order.get().? < b.evaluation_order.get().?;
+    std.mem.sort(u32, schedule.items, result.root_requests.requests.items(), struct {
+        fn lessThan(requests: []const RootRequest, a: u32, b: u32) bool {
+            return requests[a].evaluation_order.get().? < requests[b].evaluation_order.get().?;
         }
     }.lessThan);
-    result.root_requests.compile_time_requests = .fromOwnedSlice(try schedule.toOwnedSlice(session));
-    if (result.root_requests.compile_time_requests.items().len != 0) {
+    result.root_requests.compile_time_schedule = .fromOwnedSlice(try schedule.toOwnedSlice(session));
+    if (result.root_requests.compile_time_schedule.items().len != 0) {
         result.compile_time_roots = try copyPairingColumns(CompileTimeRootTable, platform.compile_time_roots, session);
         result.const_templates = try copyPairingColumns(ConstTemplateTable, platform.const_templates, session);
         result.exported_const_templates = try copyPairingColumns(ExportedConstTemplateTable, platform.exported_const_templates, session);
@@ -34405,7 +34447,8 @@ pub const CheckedModuleArtifact = struct {
     /// `.boxy` compilation stored for `.boxy` programs alone (design.md
     /// "Stored Function Values").
     pub fn hasUnevaluatedRequests(self: *const CheckedModuleArtifact, strategy: base.SpecializationStrategy) bool {
-        for (self.root_requests.compile_time_requests.items()) |request| {
+        var requests = self.root_requests.compileTimeRequests().iterator();
+        while (requests.next()) |request| {
             const root = request.compile_time_root.get() orelse continue;
             if (self.compile_time_roots.root(root).needsEvaluation(strategy)) return true;
         }
@@ -34608,7 +34651,7 @@ pub const CheckedModuleArtifact = struct {
             // POD inline `key`/`source_hash`/`module_identity` contribute 0. Fixed at
             // compile time, independent of stored data size. Bodies are the module's
             // CIR, so no body column contributes a pointer.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 227);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 229);
         }
 
         /// Every field but the inline POD `key`, `source_hash`, and
@@ -35961,7 +36004,8 @@ pub const CheckedModuleArtifact = struct {
         self.verifyMethodIntrinsicRuntimeTargets();
 
         if (self.hasUnboundPlatformRequirements()) {
-            for (self.root_requests.runtime_requests.items()) |request| {
+            var requests = self.root_requests.runtimeRequests().iterator();
+            while (requests.next()) |request| {
                 if (request.kind == .provided_export) {
                     base.invariant(
                         "checked artifact invariant violated: relationless required platform published a provided runtime root",
@@ -39192,7 +39236,8 @@ fn expectProvidedExportKind(
     defer artifact.deinitRetainingModuleEnv(allocator);
 
     var provided_runtime_roots: usize = 0;
-    for (artifact.root_requests.runtime_requests.items()) |root| {
+    for (artifact.root_requests.runtime_orders.items()) |root_order| {
+        const root = artifact.root_requests.requests.items()[root_order];
         if (root.kind == .provided_export) provided_runtime_roots += 1;
     }
     var deferred_procedure_roots: usize = 0;
@@ -39230,8 +39275,8 @@ test "compile-time finalization route is explicit and non-optional" {
     try std.testing.expect(std.meta.stringToEnum(RootRequestKind, "compile_time_callable") != null);
     try std.testing.expect(std.meta.stringToEnum(RootAbi, "compile_time") != null);
 
-    try std.testing.expect(@hasField(RootRequestTable, "runtime_requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "compile_time_requests"));
+    try std.testing.expect(@hasField(RootRequestTable, "runtime_orders"));
+    try std.testing.expect(@hasField(RootRequestTable, "compile_time_schedule"));
 }
 
 test "compile-time roots and top-level values store final checked output only" {
@@ -39307,8 +39352,8 @@ test "checked module keeps current compile-time ownership tables" {
     try std.testing.expect(@hasField(ProcedureBindingBody, "callable_eval_template"));
 
     try std.testing.expect(@hasField(RootRequestTable, "requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "runtime_requests"));
-    try std.testing.expect(@hasField(RootRequestTable, "compile_time_requests"));
+    try std.testing.expect(@hasField(RootRequestTable, "runtime_orders"));
+    try std.testing.expect(@hasField(RootRequestTable, "compile_time_schedule"));
 
     try std.testing.expect(@hasField(CompileTimeRootTable, "roots"));
     try std.testing.expect(@hasField(TopLevelValueTable, "entries"));

@@ -571,25 +571,7 @@ pub const NamedType = struct {
 pub const FnDef = union(enum) {
     local_template: names.ProcTemplate,
     imported_template: names.ProcTemplate,
-    nested: struct {
-        /// Checked template whose lowering recorded this stored function: the
-        /// site's owning template for a template-owned site, or—when
-        /// `default_root` is set—the template whose body materialized the
-        /// defaulted-field expression (the lexical context the evidence
-        /// frames were recorded against).
-        owner: names.ProcTemplate,
-        site: names.ProcSiteId,
-        /// Set iff `site` is a DEFAULT-ROOT site: a lambda/closure inside a
-        /// defaulted-field expression (design.md "Defaulted Fields"). The
-        /// payload is the declaring module's 32-byte content identity;
-        /// `site` indexes THAT module's `nested_proc_sites` table, and the
-        /// site's owner there is `.default_root` (it belongs to no checked
-        /// procedure template). Null for template-owned sites, where `owner`
-        /// itself names the site's owning template.
-        default_root: ?names.ModuleContentIdentity = null,
-        context_fn_key: names.TypeDigest,
-        local_proc_context_digest: ?names.TypeDigest = null,
-    },
+    nested: NestedFnDef,
     local_hosted: names.ProcTemplate,
     imported_hosted: names.ProcTemplate,
     checked_generated: names.ProcTemplate,
@@ -601,6 +583,27 @@ pub const FnDef = union(enum) {
         owner: names.ProcTemplate,
         expr: can.CIR.Expr.Idx,
     },
+};
+
+/// A stored function defined inside another procedure (`FnDef.nested`).
+pub const NestedFnDef = struct {
+    /// Checked template whose lowering recorded this stored function: the
+    /// site's owning template for a template-owned site, or—when
+    /// `default_root` is set—the template whose body materialized the
+    /// defaulted-field expression (the lexical context the evidence
+    /// frames were recorded against).
+    owner: names.ProcTemplate,
+    site: names.ProcSiteId,
+    /// Set iff `site` is a DEFAULT-ROOT site: a lambda/closure inside a
+    /// defaulted-field expression (design.md "Defaulted Fields"). The
+    /// payload is the declaring module's 32-byte content identity;
+    /// `site` indexes THAT module's `nested_proc_sites` table, and the
+    /// site's owner there is `.default_root` (it belongs to no checked
+    /// procedure template). Null for template-owned sites, where `owner`
+    /// itself names the site's owning template.
+    default_root: ?names.ModuleContentIdentity = null,
+    context_fn_key: names.TypeDigest,
+    local_proc_context_digest: ?names.TypeDigest = null,
 };
 
 /// A string's bytes: one content-interned blob holding exactly those bytes,
@@ -792,14 +795,33 @@ const StoredValue = union(enum) {
     crash: ConstStr,
     checked_error: ConstStr,
     tag: struct { tag_name: ConstRange, payloads: ConstRange },
-    nominal: struct { named_type: NamedType, backing: ConstNodeId },
+    /// Index into `ConstStore.nominal_pool`.
+    nominal: u32,
     fn_value: ConstFnId,
     boxy_fn: struct { recipe: ConstStr, captures: ConstRange },
 };
 
+/// A nominal value's payload, held out of line in `ConstStore.nominal_pool`
+/// so the declaring module's digest does not size every stored node.
+const StoredNominal = struct { named_type: NamedType, backing: ConstNodeId };
+
+/// `FnDef` as `ConstStore` keeps it: the large `nested` payload is held out
+/// of line in `ConstStore.nested_fn_def_pool`, by index, so every other
+/// definition takes a few words.
+const StoredFnDef = union(enum) {
+    local_template: names.ProcTemplate,
+    imported_template: names.ProcTemplate,
+    nested: u32,
+    local_hosted: names.ProcTemplate,
+    imported_hosted: names.ProcTemplate,
+    checked_generated: names.ProcTemplate,
+    parser_runtime: @FieldType(FnDef, "parser_runtime"),
+    encoder_for_runtime: @FieldType(FnDef, "encoder_for_runtime"),
+};
+
 /// POD form of `ConstFn`: captures slice → range into `capture_pool`.
 const StoredFn = struct {
-    fn_def: FnDef,
+    fn_def: StoredFnDef,
     source_fn_ty: checked_ids.CheckedTypeId,
     source_fn_key: names.TypeDigest,
     owner_fn_ty: collections.OptionalId(ConstTypeId) = .none,
@@ -812,7 +834,8 @@ const StoredFn = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 232);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredFn) == 132);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(StoredValue) == 32);
 }
 
 /// A type node as `ConstTypeStore` keeps it: `ConstType` with its two large
@@ -1453,6 +1476,10 @@ pub const ConstStore = struct {
     allocator: Allocator,
     values: collections.SafeList(StoredValue),
     fns: collections.SafeList(StoredFn),
+    /// Payloads of `.nominal` value nodes.
+    nominal_pool: collections.SafeList(StoredNominal),
+    /// Payloads of `.nested` function definitions.
+    nested_fn_def_pool: collections.SafeList(NestedFnDef),
     /// Flat pool of `ConstNodeId`s for list/tuple/record/tag-payload ranges.
     node_pool: collections.SafeList(ConstNodeId),
     /// Flat pool of tag-name bytes.
@@ -1508,6 +1535,8 @@ pub const ConstStore = struct {
             .allocator = allocator,
             .values = .{},
             .fns = .{},
+            .nominal_pool = .{},
+            .nested_fn_def_pool = .{},
             .node_pool = .{},
             .tag_name_pool = .{},
             .type_store = ConstTypeStore.init(allocator),
@@ -1721,7 +1750,11 @@ pub const ConstStore = struct {
             .crash => |s| .{ .crash = s },
             .checked_error => |s| .{ .checked_error = s },
             .box => |n| .{ .box = n },
-            .nominal => |n| .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } },
+            .nominal => |n| blk: {
+                const index: u32 = std.math.cast(u32, self.nominal_pool.items().len) orelse return error.OutOfMemory;
+                _ = try self.nominal_pool.append(self.allocator, .{ .named_type = n.named_type, .backing = n.backing });
+                break :blk .{ .nominal = index };
+            },
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = try self.appendNodes(function.captures) } },
             .list => |list| blk: {
@@ -1763,8 +1796,16 @@ pub const ConstStore = struct {
         for (stored_structurals, fn_value.evidence.structurals) |*stored, structural| stored.* = structural.storedForm();
         const evidence_structurals = try artifact_serialize.appendSpan(ConstRange, ConstFnStructuralEvidence, &self.evidence_structural_pool, self.allocator, stored_structurals);
         const evidence_frames = try artifact_serialize.appendSpan(ConstRange, ConstFnEvidenceFrame, &self.evidence_frame_pool, self.allocator, fn_value.evidence_frames);
+        const fn_def: StoredFnDef = switch (fn_value.fn_def) {
+            .nested => |nested| blk: {
+                const index: u32 = std.math.cast(u32, self.nested_fn_def_pool.items().len) orelse return error.OutOfMemory;
+                _ = try self.nested_fn_def_pool.append(self.allocator, nested);
+                break :blk .{ .nested = index };
+            },
+            inline .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => |payload, tag| @unionInit(StoredFnDef, @tagName(tag), payload),
+        };
         _ = try self.fns.append(self.allocator, .{
-            .fn_def = fn_value.fn_def,
+            .fn_def = fn_def,
             .source_fn_ty = fn_value.source_fn_ty,
             .source_fn_key = fn_value.source_fn_key,
             .owner_fn_ty = .of(fn_value.owner_fn_ty),
@@ -1960,7 +2001,10 @@ pub const ConstStore = struct {
             .crash => |s| .{ .crash = s },
             .checked_error => |s| .{ .checked_error = s },
             .box => |n| .{ .box = n },
-            .nominal => |n| .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } },
+            .nominal => |index| blk: {
+                const n = self.nominal_pool.items()[index];
+                break :blk .{ .nominal = .{ .named_type = n.named_type, .backing = n.backing } };
+            },
             .fn_value => |f| .{ .fn_value = f },
             .boxy_fn => |function| .{ .boxy_fn = .{ .recipe = function.recipe, .captures = self.nodeSlice(function.captures) } },
             .list => |list| .{ .list = .{
@@ -1982,7 +2026,10 @@ pub const ConstStore = struct {
     pub fn getFn(self: *const ConstStore, id: ConstFnId) ConstFn {
         const stored = self.fns.items()[@backingInt(id)];
         return .{
-            .fn_def = stored.fn_def,
+            .fn_def = switch (stored.fn_def) {
+                .nested => |index| .{ .nested = self.nested_fn_def_pool.items()[index] },
+                inline .local_template, .imported_template, .local_hosted, .imported_hosted, .checked_generated, .parser_runtime, .encoder_for_runtime => |payload, tag| @unionInit(FnDef, @tagName(tag), payload),
+            },
             .source_fn_ty = stored.source_fn_ty,
             .source_fn_key = stored.source_fn_key,
             .owner_fn_ty = stored.owner_fn_ty.get(),
@@ -2011,6 +2058,8 @@ pub const ConstStore = struct {
     pub const Serialized = extern struct {
         values: artifact_serialize.SerializedSlice(StoredValue) = .{},
         fns: artifact_serialize.SerializedSlice(StoredFn) = .{},
+        nominal_pool: artifact_serialize.SerializedSlice(StoredNominal) = .{},
+        nested_fn_def_pool: artifact_serialize.SerializedSlice(NestedFnDef) = .{},
         node_pool: artifact_serialize.SerializedSlice(ConstNodeId) = .{},
         tag_name_pool: artifact_serialize.SerializedSlice(u8) = .{},
         type_store: ConstTypeStore.Serialized = .{},
@@ -2028,9 +2077,9 @@ pub const ConstStore = struct {
         image_files: artifact_serialize.SerializedSlice(base.SourceDigest.Range) = .{},
 
         comptime {
-            // 15 value/function/image side lists + 7 nested type-store lists
+            // 17 value/function/image side lists + 7 nested type-store lists
             // + the blob index's cells.
-            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 23);
+            std.debug.assert(artifact_serialize.relocatablePointerCount(Serialized) == 25);
         }
 
         /// Every blob is indexed, so the index holds exactly as many entries
@@ -2248,6 +2297,8 @@ pub const ConstStore = struct {
         // list frees nothing.
         self.values.deinit(self.allocator);
         self.fns.deinit(self.allocator);
+        self.nominal_pool.deinit(self.allocator);
+        self.nested_fn_def_pool.deinit(self.allocator);
         self.node_pool.deinit(self.allocator);
         self.tag_name_pool.deinit(self.allocator);
         self.capture_pool.deinit(self.allocator);

@@ -39,7 +39,8 @@ test "checked root graph shares a pending initializer and reaches through an omi
     var roots: [4]Root = undefined;
     for ([_][]const u8{ "answer", "calls", "offset", "base" }, &roots) |name, *root| {
         const def = parsed.can.explicitRootDefByName(name).?;
-        root.* = for (module.root_requests.compile_time_requests.items()) |req| {
+        root.* = for (module.root_requests.compile_time_schedule.items()) |order| {
+            const req = module.root_requests.requests.items()[order];
             if (req.source == .def and req.source.def == def)
                 break .{ .module = 0, .root = req.compile_time_root.get().?, .request = req };
         } else return error.TestExpectedEqual;
@@ -124,9 +125,10 @@ test "Boxy root graph shares cyclic summaries across roots" {
     defer allocator.free(views);
     views[0] = checked.importedView(consumer);
     for (parsed.import_artifacts, views[1..]) |*artifact, *view| view.* = checked.importedView(artifact);
-    try std.testing.expectEqual(@as(usize, 3), consumer.root_requests.compile_time_requests.items().len);
+    try std.testing.expectEqual(@as(usize, 3), consumer.root_requests.compile_time_schedule.items().len);
     var roots: [3]Root = undefined;
-    for (&roots, consumer.root_requests.compile_time_requests.items()) |*root, request| {
+    for (&roots, consumer.root_requests.compile_time_schedule.items()) |*root, order| {
+        const request = consumer.root_requests.requests.items()[order];
         root.* = .{ .module = 0, .root = request.compile_time_root.get().?, .request = request };
     }
     const artifacts = try allocator.alloc(*const checked.CheckedModuleArtifact, views.len);
@@ -203,8 +205,8 @@ test "CTFE root classification resolves nominal backings throughout the checked 
         // imports in order; `Holder` is the program's only import.
         try std.testing.expectEqual(@as(usize, 2), parsed.import_artifacts.len);
         const holder = &parsed.import_artifacts[1];
-        try std.testing.expectEqual(@as(usize, 1), consumer.root_requests.compile_time_requests.items().len);
-        const request = consumer.root_requests.compile_time_requests.items()[0];
+        try std.testing.expectEqual(@as(usize, 1), consumer.root_requests.compile_time_schedule.items().len);
+        const request = consumer.root_requests.compileTimeRequests().at(0);
         // A nominal can be supplied by the ownership anchor, a platform
         // relation, or an ordinary import. None needs a pending CTFE root.
         const root: Root = .{ .module = 0, .root = request.compile_time_root.get().?, .request = request };
@@ -245,7 +247,8 @@ test "a publication's strategy alone decides which evaluator stores a function-h
         var holding: usize = 0;
         var memo: FunctionTypeMemo = .{};
         defer memo.deinit(allocator);
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             const root_id = request.compile_time_root.get().?;
             const root = module.compile_time_roots.root(root_id);
             if (root.kind != .constant) continue;
@@ -279,7 +282,8 @@ fn expectSharedDependencies(source: []const u8, imports: []const Inspected.Modul
     var roots = std.ArrayList(Root).empty;
     defer roots.deinit(allocator);
     for (modules.items, 0..) |module, index| {
-        for (module.root_requests.compile_time_requests.items()) |request| {
+        for (module.root_requests.compile_time_schedule.items()) |request_order| {
+            const request = module.root_requests.requests.items()[request_order];
             try roots.append(allocator, .{ .module = @intCast(index), .root = request.compile_time_root.get().?, .request = request });
         }
     }

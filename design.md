@@ -2976,7 +2976,7 @@ never look inside expect bodies, so both expect modes read the same plans.
 Compile-time evaluation is a function of the checked program alone. Every
 command that finalizes checking specializes the same roots, every checked
 module's compile-time requests plus the platform entrypoints of the
-program's root module, taken from its checked `runtime_requests`, and the
+program's root module, taken from its checked runtime requests (`runtimeRequests`), and the
 `test_expect` requests of every module `roc test` would run (the root
 package and the packages it reaches through filesystem paths), with every
 literal conversion those roots reach hoisted, at the host's width, with

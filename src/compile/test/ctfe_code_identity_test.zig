@@ -148,7 +148,8 @@ test "linked Boxy CTFE roots omit unrelated workers while both producer modes ex
         if (std.mem.eql(u8, library.canonical_names.exportNameText(name), "used")) break template.template_id;
     } else return error.TestUnexpectedResult;
     const used_identity = lir.CheckedPipeline.boxyTemplateWorkerIdentity(names.of(&library_view), library_view.templateName(used_template));
-    const roots = library.root_requests.compile_time_requests.items();
+    const roots = try library.root_requests.compileTimeRequests().toOwnedSlice(std.testing.allocator);
+    defer std.testing.allocator.free(roots);
     try std.testing.expect(roots.len != 0);
 
     const Case = struct {
