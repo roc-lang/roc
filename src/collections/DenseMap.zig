@@ -67,10 +67,15 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         /// ranges that differ from one use to the next holds the pages of
         /// its largest single use rather than of every range it has seen.
         spare_chunks: ?*SparseChunk = null,
-        /// Live keys, parallel to `values`. Keys are stored as given rather
-        /// than as computed positions, which keeps a 32-bit ID at 4 bytes.
-        active_keys: std.ArrayList(K) = .empty,
-        values: std.ArrayList(V) = .empty,
+        /// Live keys, as given rather than as computed positions, which
+        /// keeps a 32-bit ID at 4 bytes. This and `value_slots` each hold
+        /// `slot_capacity` slots, the first `len` of them live, and always
+        /// grow together, so they share one length and one capacity.
+        key_slots: [*]K = undefined,
+        /// The value of each live key, at the key's dense position.
+        value_slots: [*]V = undefined,
+        len: u32 = 0,
+        slot_capacity: u32 = 0,
 
         pub fn init(allocator: Allocator) Self {
             return .{ .allocator = allocator };
@@ -81,17 +86,35 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.freeSpareChunks();
             self.sparse_chunks.deinit(self.allocator);
             self.placed.deinit(self.allocator);
-            self.active_keys.deinit(self.allocator);
-            self.values.deinit(self.allocator);
+            self.freeSlots();
             self.* = undefined;
         }
 
         pub fn count(self: *const Self) usize {
-            return self.active_keys.items.len;
+            return self.len;
         }
 
         pub fn capacity(self: *const Self) usize {
-            return @min(self.active_keys.capacity, self.values.capacity);
+            return self.slot_capacity;
+        }
+
+        /// The live keys, in dense-position order.
+        fn keys(self: *const Self) []K {
+            return self.key_slots[0..self.len];
+        }
+
+        /// The live values, in dense-position order.
+        fn vals(self: *const Self) []V {
+            return self.value_slots[0..self.len];
+        }
+
+        /// Requested allocation bytes the map holds, including spare
+        /// capacity and spare pages but excluding allocator bookkeeping.
+        pub fn retainedBytes(self: *const Self) usize {
+            return self.sparse_chunks.capacity * @sizeOf(?*SparseChunk) +
+                self.placed.capacity * @sizeOf(usize) +
+                @as(usize, self.slot_capacity) * (@sizeOf(K) + @sizeOf(V)) +
+                (self.placedChunkCount() + self.spareChunkCount()) * chunk_bytes;
         }
 
         /// The size of one page of the key-to-position index.
@@ -124,13 +147,13 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         pub fn getPtr(self: *Self, key: K) ?*V {
             const index = keyIndex(key);
             const position = self.densePosition(index) orelse return null;
-            return &self.values.items[position];
+            return &self.vals()[position];
         }
 
         pub fn getPtrConst(self: *const Self, key: K) ?*const V {
             const index = keyIndex(key);
             const position = self.densePosition(index) orelse return null;
-            return &self.values.items[position];
+            return &self.vals()[position];
         }
 
         pub fn put(self: *Self, key: K, value: V) Allocator.Error!void {
@@ -156,20 +179,17 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             const slot = if (self.sparseSlotPtr(index)) |existing_slot| blk: {
                 if (existing_slot.* != empty_position) {
                     const existing: usize = existing_slot.* - 1;
-                    std.debug.assert(existing < self.active_keys.items.len);
-                    std.debug.assert(keyIndex(self.active_keys.items[existing]) == index);
-                    return .{ .value_ptr = &self.values.items[existing], .found_existing = true };
+                    std.debug.assert(existing < self.len);
+                    std.debug.assert(keyIndex(self.keys()[existing]) == index);
+                    return .{ .value_ptr = &self.vals()[existing], .found_existing = true };
                 }
                 break :blk existing_slot;
             } else try self.ensureSparseSlot(index);
-            try self.active_keys.ensureUnusedCapacity(self.allocator, 1);
-            try self.values.ensureUnusedCapacity(self.allocator, 1);
-            const position: u32 = @intCast(self.active_keys.items.len);
-            self.active_keys.appendAssumeCapacity(key);
-            self.values.appendAssumeCapacity(undefined);
+            try self.ensureUnusedCapacity(1);
+            const position = self.appendAssumeCapacity(key);
             slot.* = position + 1;
             return .{
-                .value_ptr = &self.values.items[position],
+                .value_ptr = &self.vals()[position],
                 .found_existing = false,
             };
         }
@@ -184,17 +204,15 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         pub fn getOrPutInReservedPage(self: *Self, key: K) GetOrPutResult {
             const index = keyIndex(key);
             if (self.densePosition(index)) |existing| return .{
-                .value_ptr = &self.values.items[existing],
+                .value_ptr = &self.vals()[existing],
                 .found_existing = true,
             };
             const slot = self.sparseSlotPtr(index) orelse
                 collectionsInvariant("{s}", .{"DenseMap.getOrPutInReservedPage reached a page no earlier entry reserved"});
-            const position: u32 = @intCast(self.active_keys.items.len);
-            self.active_keys.appendAssumeCapacity(key);
-            self.values.appendAssumeCapacity(undefined);
+            const position = self.appendAssumeCapacity(key);
             slot.* = position + 1;
             return .{
-                .value_ptr = &self.values.items[position],
+                .value_ptr = &self.vals()[position],
                 .found_existing = false,
             };
         }
@@ -215,7 +233,7 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
         pub fn fetchRemove(self: *Self, key: K) ?KV {
             const index = keyIndex(key);
             const position = self.densePosition(index) orelse return null;
-            const value = self.values.items[position];
+            const value = self.vals()[position];
             self.removeActive(index, position);
             return .{ .key = key, .value = value };
         }
@@ -234,34 +252,36 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
                 copy.sparse_chunks.items[slot_index] = fresh;
                 copy.placed.appendAssumeCapacity(chunk_index);
             }
-            try copy.active_keys.appendSlice(self.allocator, self.active_keys.items);
-            try copy.values.appendSlice(self.allocator, self.values.items);
+            try copy.ensureTotalCapacity(self.len);
+            @memcpy(copy.key_slots[0..self.len], self.keys());
+            @memcpy(copy.value_slots[0..self.len], self.vals());
+            copy.len = self.len;
             return copy;
         }
 
         pub fn ensureTotalCapacity(self: *Self, expected_count: usize) Allocator.Error!void {
-            try self.active_keys.ensureTotalCapacity(self.allocator, expected_count);
-            try self.values.ensureTotalCapacity(self.allocator, expected_count);
+            if (expected_count <= self.slot_capacity) return;
+            var better: usize = self.slot_capacity;
+            while (better < expected_count) better +|= better / 2 + 8;
+            try self.setSlotCapacity(@min(better, std.math.maxInt(u32)));
         }
 
         pub fn ensureUnusedCapacity(self: *Self, additional_count: usize) Allocator.Error!void {
-            try self.active_keys.ensureUnusedCapacity(self.allocator, additional_count);
-            try self.values.ensureUnusedCapacity(self.allocator, additional_count);
+            return self.ensureTotalCapacity(@as(usize, self.len) + additional_count);
         }
 
         /// Empty the map, keeping its storage for the next use. Its pages
         /// become spares rather than staying at their keys' positions, so the
         /// next use places them over its own keys, wherever those lie.
         pub fn clearRetainingCapacity(self: *Self) void {
-            for (self.active_keys.items) |key| self.sparseSlotPtr(keyIndex(key)).?.* = empty_position;
+            for (self.keys()) |key| self.sparseSlotPtr(keyIndex(key)).?.* = empty_position;
             for (self.placed.items) |chunk_index| {
                 const slot = &self.sparse_chunks.items[chunk_index - self.chunk_base];
                 self.keepSpareChunk(slot.*.?);
                 slot.* = null;
             }
             self.placed.clearRetainingCapacity();
-            self.active_keys.clearRetainingCapacity();
-            self.values.clearRetainingCapacity();
+            self.len = 0;
         }
 
         pub fn clearAndFree(self: *Self) void {
@@ -270,8 +290,9 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             self.chunk_base = 0;
             self.sparse_chunks.clearAndFree(self.allocator);
             self.placed.clearAndFree(self.allocator);
-            self.active_keys.clearAndFree(self.allocator);
-            self.values.clearAndFree(self.allocator);
+            self.freeSlots();
+            self.len = 0;
+            self.slot_capacity = 0;
         }
 
         pub fn iterator(self: *Self) Iterator {
@@ -300,11 +321,11 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             key: K = undefined,
 
             pub fn next(self: *Iterator) ?Entry {
-                if (self.position >= self.map.active_keys.items.len) return null;
+                if (self.position >= self.map.len) return null;
                 const position = self.position;
                 self.position += 1;
-                self.key = self.map.active_keys.items[position];
-                return .{ .key_ptr = &self.key, .value_ptr = &self.map.values.items[position] };
+                self.key = self.map.key_slots[position];
+                return .{ .key_ptr = &self.key, .value_ptr = &self.map.value_slots[position] };
             }
         };
 
@@ -330,11 +351,11 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             key: K = undefined,
 
             pub fn next(self: *ConstIterator) ?ConstEntry {
-                if (self.position >= self.map.active_keys.items.len) return null;
+                if (self.position >= self.map.len) return null;
                 const position = self.position;
                 self.position += 1;
-                self.key = self.map.active_keys.items[position];
-                return .{ .key_ptr = &self.key, .value_ptr = &self.map.values.items[position] };
+                self.key = self.map.key_slots[position];
+                return .{ .key_ptr = &self.key, .value_ptr = &self.map.value_slots[position] };
             }
         };
 
@@ -344,8 +365,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             position: usize = 0,
 
             pub fn next(self: *ConstKeyIterator) ?K {
-                if (self.position >= self.map.active_keys.items.len) return null;
-                const key = self.map.active_keys.items[self.position];
+                if (self.position >= self.map.len) return null;
+                const key = self.map.key_slots[self.position];
                 self.position += 1;
                 return key;
             }
@@ -356,10 +377,10 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             position: usize = 0,
 
             pub fn next(self: *ValueIterator) ?*V {
-                if (self.position >= self.map.values.items.len) return null;
+                if (self.position >= self.map.len) return null;
                 const position = self.position;
                 self.position += 1;
-                return &self.map.values.items[position];
+                return &self.map.value_slots[position];
             }
         };
 
@@ -368,30 +389,8 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             if (self.sparse_chunks.items.len == 0) {
                 try self.sparse_chunks.append(self.allocator, null);
                 self.chunk_base = chunk_index;
-            } else if (self.placed.items.len == 0) {
-                // Every slot is null, so the array moves to this key's range
-                // for free: centered on the key, it already covers a range as
-                // wide as an earlier use needed, on both sides.
-                self.chunk_base = chunk_index -| (self.sparse_chunks.items.len / 2);
-            }
-            if (chunk_index < self.chunk_base) {
-                // Grow toward low IDs by at least the current span so
-                // alternating low/high inserts stay amortized O(1) per slot.
-                const needed = self.chunk_base - chunk_index;
-                const grow = @min(self.chunk_base, @max(needed, self.sparse_chunks.items.len));
-                const old_len = self.sparse_chunks.items.len;
-                try self.sparse_chunks.resize(self.allocator, old_len + grow);
-                std.mem.copyBackwards(
-                    ?*SparseChunk,
-                    self.sparse_chunks.items[grow..],
-                    self.sparse_chunks.items[0..old_len],
-                );
-                @memset(self.sparse_chunks.items[0..grow], null);
-                self.chunk_base -= grow;
-            } else if (chunk_index - self.chunk_base >= self.sparse_chunks.items.len) {
-                const old_len = self.sparse_chunks.items.len;
-                try self.sparse_chunks.resize(self.allocator, chunk_index - self.chunk_base + 1);
-                @memset(self.sparse_chunks.items[old_len..], null);
+            } else if (chunk_index < self.chunk_base or chunk_index - self.chunk_base >= self.sparse_chunks.items.len) {
+                try self.coverChunk(chunk_index);
             }
 
             const slot_index = chunk_index - self.chunk_base;
@@ -409,6 +408,61 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             return &self.sparse_chunks.items[slot_index].?[index & chunk_mask];
         }
 
+        /// Make the chunk-pointer array cover `chunk_index`, which lies
+        /// outside it. When the placed chunks and this one fit in the array's
+        /// length, the array slides to center them, without allocating;
+        /// otherwise it grows.
+        fn coverChunk(self: *Self, chunk_index: usize) Allocator.Error!void {
+            var low = chunk_index;
+            var high = chunk_index;
+            for (self.placed.items) |placed_index| {
+                low = @min(low, placed_index);
+                high = @max(high, placed_index);
+            }
+            const old_len = self.sparse_chunks.items.len;
+            const span = high - low + 1;
+            if (span <= old_len) {
+                self.slideTo(low -| ((old_len - span) / 2));
+            } else if (chunk_index < self.chunk_base) {
+                // Grow toward low IDs by at least the current span so
+                // alternating low/high inserts stay amortized O(1) per slot.
+                const needed = self.chunk_base - chunk_index;
+                const grow = @min(self.chunk_base, @max(needed, old_len));
+                try self.sparse_chunks.resize(self.allocator, old_len + grow);
+                std.mem.copyBackwards(
+                    ?*SparseChunk,
+                    self.sparse_chunks.items[grow..],
+                    self.sparse_chunks.items[0..old_len],
+                );
+                @memset(self.sparse_chunks.items[0..grow], null);
+                self.chunk_base -= grow;
+            } else {
+                try self.sparse_chunks.resize(self.allocator, chunk_index - self.chunk_base + 1);
+                @memset(self.sparse_chunks.items[old_len..], null);
+            }
+        }
+
+        /// Move the chunk-pointer array to start at chunk `new_base`, keeping
+        /// every placed chunk, all of which the moved array still covers.
+        fn slideTo(self: *Self, new_base: usize) void {
+            const items = self.sparse_chunks.items;
+            const old_base = self.chunk_base;
+            self.chunk_base = new_base;
+            // With nothing placed every slot is null wherever the array lies.
+            if (self.placed.items.len == 0) return;
+            if (new_base > old_base) {
+                const shift = new_base - old_base;
+                std.debug.assert(shift < items.len);
+                std.mem.copyForwards(?*SparseChunk, items[0 .. items.len - shift], items[shift..]);
+                @memset(items[items.len - shift ..], null);
+            } else {
+                const shift = old_base - new_base;
+                std.debug.assert(shift < items.len);
+                std.mem.copyBackwards(?*SparseChunk, items[shift..], items[0 .. items.len - shift]);
+                @memset(items[0..shift], null);
+            }
+        }
+
         fn sparseSlotPtr(self: *const Self, index: usize) ?*u32 {
             const chunk_index = index >> chunk_shift;
             if (chunk_index < self.chunk_base) return null;
@@ -422,22 +476,49 @@ pub fn DenseMap(comptime K: type, comptime V: type) type {
             const raw_position = (self.sparseSlotPtr(index) orelse return null).*;
             if (raw_position == empty_position) return null;
             const dense_position: usize = raw_position - 1;
-            std.debug.assert(dense_position < self.active_keys.items.len);
-            std.debug.assert(keyIndex(self.active_keys.items[dense_position]) == index);
+            std.debug.assert(dense_position < self.len);
+            std.debug.assert(keyIndex(self.keys()[dense_position]) == index);
             return dense_position;
         }
 
         fn removeActive(self: *Self, index: usize, position: usize) void {
-            const last_position = self.active_keys.items.len - 1;
+            const last_position = self.len - 1;
             if (position < last_position) {
-                const last_key = self.active_keys.items[last_position];
-                self.active_keys.items[position] = last_key;
-                self.values.items[position] = self.values.items[last_position];
+                const last_key = self.keys()[last_position];
+                self.keys()[position] = last_key;
+                self.vals()[position] = self.vals()[last_position];
                 self.sparseSlotPtr(keyIndex(last_key)).?.* = @intCast(position + 1);
             }
-            _ = self.active_keys.pop().?;
-            _ = self.values.pop().?;
+            self.len -= 1;
             self.sparseSlotPtr(index).?.* = empty_position;
+        }
+
+        /// Append `key` with an undefined value, returning its dense position.
+        fn appendAssumeCapacity(self: *Self, key: K) u32 {
+            std.debug.assert(self.len < self.slot_capacity);
+            const position = self.len;
+            self.key_slots[position] = key;
+            self.len += 1;
+            return position;
+        }
+
+        /// Move both columns to storage of exactly `new_capacity` slots,
+        /// which must hold every live entry. On failure nothing changes.
+        fn setSlotCapacity(self: *Self, new_capacity: u32) Allocator.Error!void {
+            std.debug.assert(new_capacity >= self.len);
+            const new_values = try self.allocator.alloc(V, new_capacity);
+            errdefer self.allocator.free(new_values);
+            const new_keys = try self.allocator.realloc(self.key_slots[0..self.slot_capacity], new_capacity);
+            @memcpy(new_values[0..self.len], self.vals());
+            self.allocator.free(self.value_slots[0..self.slot_capacity]);
+            self.key_slots = new_keys.ptr;
+            self.value_slots = new_values.ptr;
+            self.slot_capacity = new_capacity;
+        }
+
+        fn freeSlots(self: *Self) void {
+            self.allocator.free(self.key_slots[0..self.slot_capacity]);
+            self.allocator.free(self.value_slots[0..self.slot_capacity]);
         }
 
         /// Free every chunk in the chunk-pointer array, leaving it all null.
@@ -594,6 +675,11 @@ pub fn DenseMapUnmanaged(comptime K: type, comptime V: type) type {
             self.map.clearRetainingCapacity();
         }
 
+        /// See `DenseMap.retainedBytes`.
+        pub fn retainedBytes(self: *const Self) usize {
+            return self.map.retainedBytes();
+        }
+
         pub fn clearAndFree(self: *Self, gpa: Allocator) void {
             self.lend(gpa).clearAndFree();
         }
@@ -737,7 +823,7 @@ test "DenseMap directly indexes integer and enum IDs" {
     // The chunk-pointer array is base-offset: one entry at a large ID costs
     // one slot, not a slot per chunk below it.
     try std.testing.expectEqual(@as(usize, 1), sparse_map.sparse_chunks.items.len);
-    try std.testing.expectEqual(@as(usize, 1), sparse_map.values.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sparse_map.count());
 }
 
 test "DenseMap sparse slots are zero when absent and position plus one when present" {
@@ -806,9 +892,9 @@ test "DenseMap swap-removes and clears compact values" {
 
     try map.put(@fromBackingInt(@intCast(300)), @as([1024]u8, @splat(1)));
     try map.put(@fromBackingInt(@intCast(700)), @as([1024]u8, @splat(2)));
-    try std.testing.expectEqual(@as(usize, 2), map.values.items.len);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
     try std.testing.expect(map.remove(@fromBackingInt(@intCast(300))));
-    try std.testing.expectEqual(@as(usize, 1), map.values.items.len);
+    try std.testing.expectEqual(@as(usize, 1), map.count());
     try std.testing.expectEqual(@as(u8, 2), map.get(@fromBackingInt(@intCast(700))).?[0]);
 
     map.clearRetainingCapacity();
@@ -817,7 +903,7 @@ test "DenseMap swap-removes and clears compact values" {
 
     try map.put(@fromBackingInt(@intCast(300)), @as([1024]u8, @splat(3)));
     try std.testing.expectEqual(@as(u8, 3), map.get(@fromBackingInt(@intCast(300))).?[0]);
-    try std.testing.expectEqual(@as(usize, 1), map.values.items.len);
+    try std.testing.expectEqual(@as(usize, 1), map.count());
 
     var set = DenseMap(TestId, void).init(std.testing.allocator);
     defer set.deinit();
@@ -876,6 +962,41 @@ test "issue 13525: a map reused over disjoint key ranges keeps one use's pages" 
     const after_ten = try liveBytesAfterDisjointUses(10);
     const after_forty = try liveBytesAfterDisjointUses(40);
     try std.testing.expectEqual(after_ten, after_forty);
+}
+
+test "DenseMap holds an allocator, a chunk-pointer array and its base, the placed list, the spare list and the columns" {
+    // Compiler passes keep many maps in one frame, and Debug builds copy them
+    // often, so every word here costs stack in every such frame.
+    const lists = 2 * @sizeOf(std.ArrayList(usize));
+    const words = 5 * @sizeOf(usize);
+    try std.testing.expectEqual(@sizeOf(Allocator) + lists + words, @sizeOf(DenseMap(u32, u32)));
+}
+
+test "a reused DenseMap walking keys from high to low allocates nothing after its first use" {
+    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var map = DenseMap(u32, u32).init(allocations.allocator());
+    defer map.deinit();
+    const top: u32 = 64 * 64;
+    var key = top + 1;
+    while (key > 0) {
+        key -= 1;
+        try map.put(key, key);
+    }
+    map.clearRetainingCapacity();
+    try map.put(0, 0);
+    map.clearRetainingCapacity();
+    allocations.fail_index = allocations.alloc_index;
+    for (0..2) |_| {
+        key = top + 1;
+        while (key > 0) {
+            key -= 1;
+            try map.put(key, key);
+        }
+        try std.testing.expectEqual(@as(?u32, 7), map.get(7));
+        map.clearRetainingCapacity();
+        try map.put(top - 1, 0);
+        map.clearRetainingCapacity();
+    }
 }
 
 test "DenseMap reuses spare pages after removals and clears" {

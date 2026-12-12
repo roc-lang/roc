@@ -40,17 +40,6 @@ pub fn listRetainedBytes(list: anytype) usize {
     return list.capacity * @sizeOf(@TypeOf(list.items[0]));
 }
 
-/// Requested allocation bytes held by a dense map's columns and its sparse
-/// chunks, placed or spare, including spare capacity but excluding allocator
-/// bookkeeping.
-pub fn denseRetainedBytes(map: anytype) usize {
-    const Map = @TypeOf(map);
-    var bytes = listRetainedBytes(map.sparse_chunks) + listRetainedBytes(map.placed) +
-        listRetainedBytes(map.active_keys) + listRetainedBytes(map.values);
-    bytes += (map.placedChunkCount() + map.spareChunkCount()) * Map.chunk_bytes;
-    return bytes;
-}
-
 /// Requested allocation bytes held by a stack's entries, page directory and
 /// allocated pages, including spare capacity but excluding allocator bookkeeping.
 pub fn stackRetainedBytes(stack: anytype) usize {
@@ -1438,7 +1427,7 @@ pub fn Engine(comptime Adapter: type) type {
         pub fn retainedBytes(self: *const Self) RetainedBytes {
             var result: RetainedBytes = .{};
             inline for (.{ "bytes", "items", "descs" }) |field| result.descriptions += listRetainedBytes(@field(self.store, field));
-            result.class_index = denseRetainedBytes(self.node_info) +
+            result.class_index = self.node_info.retainedBytes() +
                 listRetainedBytes(self.classes) + listRetainedBytes(self.class_children) +
                 hashRetainedBytes(u32, void, self.class_by_step) +
                 hashRetainedBytes(Span, u32, self.class_by_walk) + listRetainedBytes(self.walk_bytes);
@@ -1450,7 +1439,7 @@ pub fn Engine(comptime Adapter: type) type {
                 "block_existing", "next_local_class", "local_group_bytes", "dfs_frames",   "buf",           "walk_frames",
                 "active",         "entries",          "pairs",
             }) |field| result.scratch += listRetainedBytes(@field(self, field));
-            inline for (.{ "local_of", "state_of_class", "dfs_index" }) |field| result.scratch += denseRetainedBytes(@field(self, field));
+            inline for (.{ "local_of", "state_of_class", "dfs_index" }) |field| result.scratch += @field(self, field).retainedBytes();
             result.scratch += hashRetainedBytes(Span, u32, self.local_groups) + listRetainedBytes(self.maps.walk_stack);
             return result;
         }
@@ -1513,13 +1502,13 @@ test "type key retained byte accounting matches actual allocations" {
         }
         const expected = counted.allocated_bytes - counted.freed_bytes;
         const actual = hashRetainedBytes(u32, u64, map) + hashRetainedBytes(u32, void, empty_values) +
-            denseRetainedBytes(dense) + stackRetainedBytes(stack);
+            dense.retainedBytes() + stackRetainedBytes(stack);
         try std.testing.expectEqual(expected, actual);
         map.clearRetainingCapacity();
         empty_values.clearRetainingCapacity();
         dense.clearRetainingCapacity();
         stack.clearRetainingCapacity();
         try std.testing.expectEqual(expected, hashRetainedBytes(u32, u64, map) + hashRetainedBytes(u32, void, empty_values) +
-            denseRetainedBytes(dense) + stackRetainedBytes(stack));
+            dense.retainedBytes() + stackRetainedBytes(stack));
     }
 }
