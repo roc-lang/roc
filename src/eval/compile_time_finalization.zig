@@ -356,6 +356,11 @@ pub const ProgramModule = struct {
 /// checked module of its lowering input, so a row's module-local checked ids
 /// belong to whichever module the producer recorded on that row. Building this
 /// once turns every later owner question into a direct array index.
+/// Module identities `ModuleOwners.init` examines, counted in tests only.
+threadlocal var test_owner_probes: usize = 0;
+/// Roots `ModuleEvaluations.init` examines, counted in tests only.
+threadlocal var test_evaluation_root_visits: usize = 0;
+
 const ModuleOwners = struct {
     modules: []const ProgramModule,
     /// Position in `modules` per `LIR.LoweringModuleId`, or null when the
@@ -410,6 +415,7 @@ const ModuleOwners = struct {
         for (lowering_modules, 0..) |key, lowering_index| {
             var previous: ?usize = null;
             for (modules, 0..) |entry, index| {
+                if (builtin.is_test) test_owner_probes += 1;
                 if (!entry.module.key.digest().eql(key)) continue;
                 const module_position: ModulePosition = @fromBackingInt(@as(u32, @intCast(index)));
                 if (previous) |prior| {
@@ -2918,6 +2924,7 @@ const ModuleEvaluations = struct {
             reads.clearRetainingCapacity();
             @memset(read, false);
             for (roots, 0..) |root, ordinal| {
+                if (builtin.is_test) test_evaluation_root_visits += 1;
                 if (root.module != module_index) continue;
                 try members.append(allocator, @intCast(ordinal));
                 // Every module waits for its immediate producers, which
@@ -8623,6 +8630,70 @@ test "module owners resolve a lowered program's module ids to their finalized mo
     try std.testing.expectEqual(@as(?u32, 2), owners.nextAlias(0));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(1));
     try std.testing.expectEqual(@as(?u32, null), owners.nextAlias(2));
+}
+
+/// Module identities `ModuleOwners.init` examines for `count` modules that a
+/// lowering carries and this finalization completes.
+fn ownerProbes(count: usize) !usize {
+    const allocator = std.testing.allocator;
+    const keys = try allocator.alloc(checked.ModuleId, count);
+    defer allocator.free(keys);
+    const artifacts = try allocator.alloc(checked.CheckedModuleArtifact, count);
+    defer allocator.free(artifacts);
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules);
+    for (keys, artifacts, modules, 0..) |*key, *artifact, *module, index| {
+        key.* = .{};
+        std.mem.writeInt(u32, key.bytes[0..4], @intCast(index + 1), .little);
+        // Only `key` is read, so the rest of each artifact stays out of this test.
+        artifact.key = .{ .bytes = key.bytes };
+        module.* = .{ .module = artifact, .problem_store = null };
+    }
+    std.mem.reverse(ProgramModule, modules);
+    test_owner_probes = 0;
+    var owners = try ModuleOwners.init(allocator, keys, modules);
+    defer owners.deinit(allocator);
+    for (0..count) |index| {
+        try std.testing.expectEqual(@as(?u32, @intCast(count - 1 - index)), owners.position(@fromBackingInt(@intCast(index))));
+    }
+    return test_owner_probes;
+}
+
+test "module owners examine each module identity a constant number of times" {
+    const small = try ownerProbes(16);
+    try std.testing.expectEqual(2 * small, try ownerProbes(32));
+    try std.testing.expectEqual(4 * small, try ownerProbes(64));
+}
+
+/// Roots `ModuleEvaluations.init` examines for `count` modules of one root each.
+fn evaluationRootVisits(count: usize) !usize {
+    const allocator = std.testing.allocator;
+    const modules = try allocator.alloc(ProgramModule, count);
+    defer allocator.free(modules); // init uses only their positions
+    const roots = try allocator.alloc(checked_root_graph.Root, count);
+    defer allocator.free(roots);
+    const deps = try allocator.alloc([]const checked_root_graph.Read, count);
+    defer allocator.free(deps);
+    for (roots, deps, 0..) |*root, *dep, index| {
+        root.module = @intCast(count - 1 - index);
+        dep.* = &.{};
+    }
+    const graph: checked_root_graph.Graph = .{ .deps = deps };
+    test_evaluation_root_visits = 0;
+    var evaluations = try ModuleEvaluations.init(allocator, modules, roots, &graph);
+    defer evaluations.deinit();
+    try std.testing.expectEqual(count, evaluations.items.len);
+    for (evaluations.items) |item| {
+        try std.testing.expectEqual(@as(usize, 1), item.members.len);
+        try std.testing.expectEqual(item.module, roots[item.members[0]].module);
+    }
+    return test_evaluation_root_visits;
+}
+
+test "module evaluations examine each root a constant number of times" {
+    const small = try evaluationRootVisits(16);
+    try std.testing.expectEqual(2 * small, try evaluationRootVisits(32));
+    try std.testing.expectEqual(4 * small, try evaluationRootVisits(64));
 }
 
 test "compile-time progress elapsed rejects unset and future timestamps" {
