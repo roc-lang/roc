@@ -1,5 +1,6 @@
-# Let-bound 0-arg closures inside a polymorphic function must run correctly
-# under every backend; both expects pass.
+# Let-bound closures inside a polymorphic function, passed as function
+# values: 0-argument ones, and one whose unused argument has a type variable
+# for its type. Every expect passes under every backend.
 Node(ctx) := [
     Leaf((ctx -> Str)),
     When(Bool, (() -> Node(ctx)), (() -> Node(ctx))),
@@ -32,6 +33,16 @@ widget = |props| {
     if (props.flag) when_node(props.flag, editor_elem, display_elem) else display_elem()
 }
 
+call_with : (a -> Node(ctx)), a -> Node(ctx)
+call_with = |f, x| f(x)
+
+ignoring_widget : { label : Str } -> Node(ctx)
+    where [ctx.read : ctx -> Str]
+ignoring_widget = |props| {
+    ignoring = |_unused| Leaf(|c| "${c.read()}:${props.label}")
+    call_with(ignoring, ["dropped", "words"])
+}
+
 expect {
     n : Node(CtxA)
     n = widget({ flag: Bool.True, label: "hi" })
@@ -42,4 +53,10 @@ expect {
     n : Node(CtxB)
     n = widget({ flag: Bool.False, label: "hi" })
     eval(n, { num: 7 }) == "7:hi"
+}
+
+expect {
+    n : Node(CtxA)
+    n = ignoring_widget({ label: "hi" })
+    eval(n, { text: "world" }) == "world:hi"
 }
