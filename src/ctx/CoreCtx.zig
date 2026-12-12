@@ -336,7 +336,8 @@ pub fn createDir(self: Self, path: []const u8) MakePathError!void {
     return self.vtable.createDir(self.ctx, self.std_io, path);
 }
 
-/// Copy a file from `src_path` to `dst_path`.
+/// Copy a file from `src_path` to `dst_path`. The copy is private to the
+/// user (mode 0o600), whatever the source's permissions.
 pub fn copyFile(self: Self, src_path: []const u8, dst_path: []const u8) CopyError!void {
     return self.vtable.copyFile(self.ctx, self.std_io, src_path, dst_path);
 }
@@ -1384,7 +1385,7 @@ fn osCreateDir(_: ?*anyopaque, std_io: std.Io, path: []const u8) MakePathError!v
 }
 
 fn osCopyFile(_: ?*anyopaque, std_io: std.Io, src_path: []const u8, dst_path: []const u8) CopyError!void {
-    std.Io.Dir.cwd().copyFile(src_path, std.Io.Dir.cwd(), dst_path, std_io, .{}) catch |err| return switch (err) {
+    std.Io.Dir.cwd().copyFile(src_path, std.Io.Dir.cwd(), dst_path, std_io, .{ .permissions = private_file_permissions }) catch |err| return switch (err) {
         error.AntivirusInterference,
         error.BadPathName,
         error.BrokenPipe,
@@ -1766,6 +1767,27 @@ test "OS writeFile preserves IsDir" {
     defer allocator.free(root);
 
     try std.testing.expectError(error.IsDir, fs.writeFile(root, "data"));
+}
+
+test "OS copyFile makes a private copy of an executable" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const fs = os(allocator, allocator, io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const source = try std.fs.path.join(allocator, &.{ root, "host" });
+    defer allocator.free(source);
+    const copy = try std.fs.path.join(allocator, &.{ root, "copy" });
+    defer allocator.free(copy);
+
+    const file = try std.Io.Dir.cwd().createFile(io, source, .{ .permissions = .executable_file });
+    file.close(io);
+    try fs.copyFile(source, copy);
+    const stat = try std.Io.Dir.cwd().statFile(io, copy, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 }
 
 const BoundedWriteTestIo = struct {

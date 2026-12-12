@@ -68,9 +68,6 @@ fn cacheOs(os: std.Target.Os.Tag) CacheOs {
 
 /// Cache configuration constants
 pub const Constants = struct {
-    /// Maximum cache file size (256MB)
-    pub const MAX_CACHE_SIZE = 256 * 1024 * 1024;
-
     /// Cache format version. Folded into the module-cache version hash, so bump
     /// this whenever the serialized layout changes in a way the automatic
     /// top-level-field hash can't see (e.g. a node-payload layout edit).
@@ -458,13 +455,11 @@ pub const Constants = struct {
 
 /// Configuration for the Roc cache system.
 ///
-/// This struct controls cache behavior including storage location,
-/// size limits, and cleanup policies.
+/// This struct controls whether the cache is used, where it is stored, and
+/// whether its statistics are printed.
 pub const CacheConfig = struct {
     enabled: bool = true,
     cache_dir: ?[]const u8 = null, // null = use default
-    max_size_mb: u32 = 1024, // 1GB default
-    max_age_days: u32 = 30, // 30 days default
     verbose: bool = false, // Print cache statistics
     roc_ctx: CoreCtx = undefined,
 

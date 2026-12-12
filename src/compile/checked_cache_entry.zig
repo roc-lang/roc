@@ -225,6 +225,10 @@ pub fn restoreTyping(context: *Context, env: *ModuleEnv) Allocator.Error!?check.
     const bodies = decodeCheckedModuleCacheEntry(context.key, data.data()) orelse return null;
     if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) return null;
     const encoded: *const check.CheckingReuse.Serialized = @ptrCast(@alignCast(bodies.metadata_body.ptr));
+    check.validateSerialized(check.CheckingReuse.Serialized, encoded, bodies.metadata_body.len) catch {
+        if (context.manager) |manager| manager.rejectEntry(.checked, .checked, context.key.bytes, context.entries_dir, data.stamp, "its typing metadata fails validation", .{});
+        return null;
+    };
     const metadata = encoded.deserialize(@intFromPtr(encoded));
     if (!metadata.outcome.sourcesMatch(&context.scope)) return null;
     const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));

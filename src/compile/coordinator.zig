@@ -5589,8 +5589,7 @@ pub const Coordinator = struct {
             break :blk owned;
         } else writableCacheBody(body);
         const serialized: *const check.CheckedReports.Serialized = @ptrCast(buffer.ptr);
-        // Envelope admission establishes this trusted compiler-produced body's
-        // layout and completeness, as for the env and artifact bodies.
+        try check.validateSerialized(check.CheckedReports.Serialized, serialized, buffer.len);
         return serialized.deserialize(@intFromPtr(buffer.ptr));
     }
 
@@ -7953,6 +7952,12 @@ pub const Coordinator = struct {
             manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its recorded source digest differs from the source's", .{});
             return .{ .delivered_then_missed = delivered };
         }
+        // The key that named the entry hashes the module's role, so an entry
+        // that records another role is corrupt.
+        if (serialized.module_role != task.module_role) {
+            manager.rejectEntry(.canonicalized, .canonicalized, cache_key, entries_dir, cache_data.stamp, "its recorded module role differs from the module's", .{});
+            return .{ .delivered_then_missed = delivered };
+        }
 
         const env = try module_alloc.create(ModuleEnv);
         env.* = serialized.deserializeInPlace(
@@ -7972,7 +7977,6 @@ pub const Coordinator = struct {
             env.deinit();
             module_alloc.destroy(env);
         };
-        std.debug.assert(env.module_role == task.module_role);
         // Read this module's `import "path" as name` file imports, exactly as
         // the canonicalize task does on a miss, so the module's source-input
         // identity is complete before the checked-module cache is probed.

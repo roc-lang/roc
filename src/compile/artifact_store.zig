@@ -12,6 +12,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
 
+/// Cache directories and files are private to the user who runs the compiler.
+const private_dir_permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+const private_file_permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+
 /// Separates direct files from the retired indexed store, and names the
 /// file framing: version 2 files of framed families begin and end with their
 /// length.
@@ -149,12 +153,12 @@ pub const Store = struct {
     pub fn reserve(self: *const Store, identity: Identity) Error!Staging {
         const destination = try self.entryPath(self.allocator, identity);
         errdefer self.allocator.free(destination);
-        Dir.cwd().createDirPath(self.io, std.fs.path.dirname(destination).?) catch return error.IoFailure;
+        _ = Dir.cwd().createDirPathStatus(self.io, std.fs.path.dirname(destination).?, private_dir_permissions) catch return error.IoFailure;
         while (true) {
             var nonce: [16]u8 = undefined;
             self.io.random(&nonce);
             const path = try std.fmt.allocPrint(self.allocator, "{s}.{s}.pending", .{ destination, std.fmt.bytesToHex(nonce, .lower) });
-            const file = Dir.cwd().createFile(self.io, path, .{ .exclusive = true }) catch |err| {
+            const file = Dir.cwd().createFile(self.io, path, .{ .exclusive = true, .permissions = private_file_permissions }) catch |err| {
                 self.allocator.free(path);
                 switch (err) {
                     error.PathAlreadyExists => continue,
@@ -267,12 +271,12 @@ pub const Scratch = struct {
     pub fn create(allocator: Allocator, io: Io, cache_root: []const u8) Error!Scratch {
         const root = try std.fs.path.join(allocator, &.{ cache_root, "tmp" });
         defer allocator.free(root);
-        Dir.cwd().createDirPath(io, root) catch return error.IoFailure;
+        _ = Dir.cwd().createDirPathStatus(io, root, private_dir_permissions) catch return error.IoFailure;
         while (true) {
             var nonce: [16]u8 = undefined;
             io.random(&nonce);
             const directory = try std.fs.path.join(allocator, &.{ root, &std.fmt.bytesToHex(nonce, .lower) });
-            Dir.cwd().createDir(io, directory, .default_dir) catch |err| {
+            Dir.cwd().createDir(io, directory, private_dir_permissions) catch |err| {
                 allocator.free(directory);
                 switch (err) {
                     error.PathAlreadyExists => continue,
@@ -388,4 +392,36 @@ test "discard removes the loaded file but not one renamed over it since" {
     fresh.deinit();
     store.discard(identity, fresh_stamp);
     try std.testing.expect((try store.acquire(identity)) == null);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13456
+// Cache directories and entry files are private to the user: directories are
+// created 0o700 and files 0o600, so no group or other permission bits are set.
+test "cache directories and entry files are private to the user" {
+    if (!@hasDecl(Io.File.Permissions, "toMode")) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var store = try Store.init(gpa, io, root);
+    defer store.deinit();
+    const identity = Identity{ .namespace = @splat(4), .family = .checked, .key = @splat(5) };
+    try store.write(identity, "payload");
+
+    const entry = try store.entryPath(gpa, identity);
+    defer gpa.free(entry);
+    const entry_stat = try Dir.cwd().statFile(io, entry, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0), entry_stat.permissions.toMode() & 0o077);
+
+    const group = try store.groupPath(gpa, identity);
+    defer gpa.free(group);
+    const group_stat = try Dir.cwd().statFile(io, group, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0), group_stat.permissions.toMode() & 0o077);
+
+    var scratch = try Scratch.create(gpa, io, root);
+    defer scratch.deinit();
+    const scratch_stat = try Dir.cwd().statFile(io, scratch.path(), .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0), scratch_stat.permissions.toMode() & 0o077);
 }
