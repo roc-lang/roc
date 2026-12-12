@@ -2490,11 +2490,16 @@ pub const Interpreter = struct {
                 .assign_ref => |assign| {
                     if (assign.op.kind == .field and self.store.getLocal(assign.op.source).dyn != null) {
                         const record_desc = self.store.getLocal(assign.op.source).dyn.?.desc;
-                        try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = .{ .immediate = assign.op.index } } });
-                        // Release the slot a stamped field take left
-                        // (`LIR.RefExtra.releases_recursion_box`).
-                        if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
-                            boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), assign.op.index, &self.roc_ops);
+                        switch (self.store.dynFieldAccess(assign.op.source, assign.op.index)) {
+                            .index => |field_index| {
+                                try self.execDyn(frame, current, assign.target, .{ .field_addr = .{ .base = assign.op.source, .desc = record_desc, .field_index = field_index } });
+                                // Release the slot a stamped field take left
+                                // (`LIR.RefExtra.releases_recursion_box`).
+                                if (self.store.stmtRowOrDefault(assign.extra).releases_recursion_box) {
+                                    boxy.compiled.fieldReleaseBox(try self.descAt(frame, record_desc), try self.localBytes(frame, assign.op.source), try self.indexAt(frame, field_index), &self.roc_ops);
+                                }
+                            },
+                            .rest => try self.setComponentTarget(frame, current, assign.target, try self.localBytes(frame, assign.op.source)),
                         }
                         current = assign.next;
                         continue;
