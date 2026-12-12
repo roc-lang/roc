@@ -144,6 +144,14 @@ const BranchRewriter = struct {
     /// without one (or whose payload holds nothing refcounted) makes the
     /// release a no-op, and the statement disappears.
     has_payload: bool,
+    /// Binders of the arm's copied statements, which the copy defines fresh.
+    copied_defs: *const body_clone.ReadCounts,
+
+    /// Every local but a copied statement's binder is the same local in the
+    /// copy.
+    pub fn preserveLocal(self: *BranchRewriter, local: LIR.LocalId) bool {
+        return self.copied_defs.get(local) == 0;
+    }
 
     pub fn cloneRet(_: *BranchRewriter, cloner: anytype, value: LIR.LocalId, origin: LIR.StmtOrigin) ResourceError!LIR.CFStmtId {
         return try cloner.store.addCFStmt(.{ .ret = .{ .value = try cloner.mapLocal(value) } }, origin);
@@ -365,32 +373,69 @@ fn runProcWithStats(
 ) ResourceError!void {
     const body = rewritableProcBody(store, proc) orelse return;
     var indexed = false;
-    // An iteration's scratch is as large as the procedure and no fact survives
-    // its rewrite, so each iteration gives it back. Otherwise scratch grows with
+    var new_locals: NewLocals = .{ .allocator = allocator };
+    defer new_locals.deinit();
+    // Statements a round's rewrites replaced in place. Every statement a
+    // rewrite creates is reachable only through one of them.
+    var mutated = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+    defer mutated.deinit();
+    // A candidate's scratch is as large as the procedure and no fact survives
+    // its rewrite, so each rewrite gives it back. Otherwise scratch grows with
     // the procedure's size times its number of fusions. `join_params` keeps
-    // accumulating across iterations, and `analysis` keeps its pools for reuse,
+    // accumulating across rewrites, and `analysis` keeps its pools for reuse,
     // so both stay on the allocators their owners gave them.
     var iteration = collections.SingleThreadArena.init(allocator);
     defer iteration.deinit();
-    while (true) : (_ = iteration.reset(.retain_capacity)) {
-        const iteration_allocator = iteration.allocator();
-        var candidate = (try findCandidate(store, layouts, proc, stats, iteration_allocator, analysis)) orelse return;
-        defer candidate.deinit(iteration_allocator);
-        if (!indexed) {
-            try join_params.indexReachable(store, body);
-            indexed = true;
+    var first_round = true;
+    while (true) {
+        var discovery = try Discovery.init(store, layouts, proc, body, if (first_round) null else &mutated, stats, allocator, analysis);
+        defer discovery.deinit();
+        mutated.clearRetainingCapacity();
+        var rewrote = false;
+        while (true) : (_ = iteration.reset(.retain_capacity)) {
+            const iteration_allocator = iteration.allocator();
+            var candidate = (try discovery.nextCandidate(iteration_allocator)) orelse break;
+            defer candidate.deinit(iteration_allocator);
+            if (!indexed) {
+                try join_params.indexReachable(store, body);
+                indexed = true;
+            }
+            const first_new_stmt = store.cfStmtCount();
+            try mutated.put(candidate.join_stmt, {});
+            if (candidate.shared_wrappers) {
+                // Cloning changes binder and statement identities. The walk
+                // returns to the join and discovers its fusion plan from that
+                // committed graph, never reusing old facts.
+                try cloneSharedConsumer(store, join_params, &candidate, &new_locals, iteration_allocator);
+            } else {
+                const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
+                for (candidate.wrappers.items) |wrapper| try mutated.put(wrapper, {});
+                for (candidate.builds.items) |build| try mutated.put(build.stmt, {});
+                try applyCandidate(store, layouts, join_params, &candidate, &new_locals, stats, iteration_allocator);
+                stats.fusions += 1;
+                try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
+            }
+            rewrote = true;
+            try discovery.rewrote(&candidate, first_new_stmt);
         }
-        if (candidate.shared_wrappers) {
-            try cloneSharedConsumer(store, layouts, join_params, &candidate, iteration_allocator);
-            // Cloning changes binder and statement identities. Discover the
-            // fusion plan from that committed graph, never reuse old facts.
-            continue;
-        }
-        const fused_id = store.getCFStmtImmediate(candidate.join_stmt).join.id;
-        try applyCandidate(store, layouts, join_params, &candidate, stats, iteration_allocator);
-        stats.fusions += 1;
-        try debugCheckJumpScopes(store, proc, fused_id, iteration_allocator);
+        // A rewrite can change the verdict on a join the round had already
+        // decided: one whose statements reach the rewritten ones. The next
+        // round decides exactly those joins again.
+        if (!rewrote) break;
+        first_round = false;
     }
+    if (new_locals.locals.items.len == 0) return;
+    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(proc).frame_locals);
+    var frame = try std.ArrayList(LIR.LocalId).initCapacity(allocator, old_frame.len + new_locals.locals.items.len);
+    defer frame.deinit(allocator);
+    for (0..old_frame.len) |index| frame.appendAssumeCapacity(GuardedList.at(old_frame, index));
+    frame.appendSliceAssumeCapacity(new_locals.locals.items);
+    std.mem.sort(LIR.LocalId, frame.items, {}, body_clone.localIdLessThan);
+    const unique_len = body_clone.uniqueSortedLocals(frame.items);
+    const frame_locals = try store.addLocalSpan(frame.items[0..unique_len]);
+    const updated = store.getProcSpecPtr(proc);
+    updated.frame_locals = frame_locals;
+    if (store.procNeedsStackProbe(layouts, updated.*)) updated.stack_probe = .required;
 }
 
 /// Debug-only invariant: after a fusion, every jump in the procedure still
@@ -475,41 +520,148 @@ fn debugCheckJumpScopes(store: *LirStore, proc: LIR.LirProcSpecId, fused_id: LIR
     }
 }
 
-fn findCandidate(
+/// Locals a procedure's rewrites create. They join its frame inventory once,
+/// when the procedure reaches its fixed point.
+const NewLocals = struct {
+    locals: std.ArrayList(LIR.LocalId) = .empty,
+    allocator: Allocator,
+
+    fn deinit(self: *NewLocals) void {
+        self.locals.deinit(self.allocator);
+    }
+
+    fn appendSlice(self: *NewLocals, locals: []const LIR.LocalId) ResourceError!void {
+        try self.locals.appendSlice(self.allocator, locals);
+    }
+
+    fn append(self: *NewLocals, local: LIR.LocalId) ResourceError!void {
+        try self.locals.append(self.allocator, local);
+    }
+};
+
+/// One round's search for fusion candidates. The round walks the procedure
+/// once. A rewrite replaces the rewritten join's statement and what it
+/// reaches, so the walk returns to that statement and continues into its new
+/// contents instead of starting over.
+const Discovery = struct {
     store: *LirStore,
     layouts: *const layout_mod.Store,
     proc: LIR.LirProcSpecId,
     stats: *WorkStats,
     allocator: Allocator,
     analysis: *body_clone.AnalysisScratch,
-) ResourceError!?Candidate {
-    const body = rewritableProcBody(store, proc) orelse return null;
-    stats.discovery_walks += 1;
-    // A join is fused only when literal tag writes to its parameter produce
-    // it, so a parameter no reachable statement writes a tag to is decided
-    // before its regions are inventoried.
-    var tag_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
-    defer tag_targets.deinit();
-    {
-        var targets_walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
-        defer targets_walk.deinit();
-        while (try targets_walk.next()) |stmt_id| {
-            const stmt = store.getCFStmtImmediate(stmt_id);
-            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
-        }
-    }
+    /// Every local a statement in the procedure writes a tag to. A join is
+    /// fused only when literal tag writes to its parameter produce it, so a
+    /// parameter outside this set is decided before its regions are
+    /// inventoried. Statements a rewrite leaves unreachable may keep their
+    /// target here, which only sends that join on to the full inventory.
+    tag_targets: collections.DenseMap(LIR.LocalId, void),
+    /// After the first round, the joins whose verdict the previous round's
+    /// rewrites may have changed. Every other join this round meets was
+    /// decided by an earlier round, on the statements it still reaches.
+    /// Null in the first round, which decides every join.
+    stale: ?collections.DenseMap(LIR.CFStmtId, void),
+    /// Statements created from this round's start on, which the round
+    /// decides whatever `stale` holds.
+    first_new_stmt: usize,
+    walk: body_clone.ReachableStmts,
     // Every candidate join's inventory reuses one predecessor map and
     // successor buffer.
-    var predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator);
-    defer predecessors.deinit();
-    var successors = std.ArrayList(LIR.CFStmtId).empty;
-    defer successors.deinit(allocator);
-    var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
-    defer walk.deinit();
+    predecessors: collections.DenseMap(LIR.CFStmtId, u32),
+    successors: std.ArrayList(LIR.CFStmtId),
+
+    fn init(
+        store: *LirStore,
+        layouts: *const layout_mod.Store,
+        proc: LIR.LirProcSpecId,
+        body: LIR.CFStmtId,
+        mutated: ?*const collections.DenseMap(LIR.CFStmtId, void),
+        stats: *WorkStats,
+        allocator: Allocator,
+        analysis: *body_clone.AnalysisScratch,
+    ) ResourceError!Discovery {
+        stats.discovery_walks += 1;
+        var tag_targets = collections.DenseMap(LIR.LocalId, void).init(allocator);
+        errdefer tag_targets.deinit();
+        var stale: ?collections.DenseMap(LIR.CFStmtId, void) = null;
+        errdefer if (stale) |*joins| joins.deinit();
+        if (mutated) |rewritten| {
+            stale = collections.DenseMap(LIR.CFStmtId, void).init(allocator);
+            try scanRewrittenProc(store, body, rewritten, &tag_targets, &stale.?, allocator);
+        } else {
+            var targets_walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
+            defer targets_walk.deinit();
+            while (try targets_walk.next()) |stmt_id| {
+                const stmt = store.getCFStmtImmediate(stmt_id);
+                if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+            }
+        }
+        var walk = try body_clone.ReachableStmts.initWithScratch(store, body, analysis);
+        errdefer walk.deinit();
+        return .{
+            .store = store,
+            .layouts = layouts,
+            .proc = proc,
+            .stats = stats,
+            .allocator = allocator,
+            .analysis = analysis,
+            .tag_targets = tag_targets,
+            .stale = stale,
+            .first_new_stmt = store.cfStmtCount(),
+            .walk = walk,
+            .predecessors = collections.DenseMap(LIR.CFStmtId, u32).init(allocator),
+            .successors = .empty,
+        };
+    }
+
+    fn deinit(self: *Discovery) void {
+        self.successors.deinit(self.allocator);
+        self.predecessors.deinit();
+        self.walk.deinit();
+        if (self.stale) |*joins| joins.deinit();
+        self.tag_targets.deinit();
+    }
+
+    /// Continue the walk after `candidate`'s join was rewritten, creating
+    /// every statement from `first_new_stmt` on.
+    fn rewrote(self: *Discovery, candidate: *const Candidate, first_new_stmt: usize) ResourceError!void {
+        for (first_new_stmt..self.store.cfStmtCount()) |index| {
+            const stmt = self.store.getCFStmtImmediate(@fromBackingInt(@intCast(index)));
+            if (stmt.* == .assign_tag) try self.tag_targets.put(stmt.assign_tag.target, {});
+        }
+        if (self.stale) |*joins| {
+            // The join's statement and the wrappers it keeps now reach new
+            // statements; this round decides them again.
+            try joins.put(candidate.join_stmt, {});
+            for (candidate.wrappers.items) |wrapper| try joins.put(wrapper, {});
+        }
+        try self.walk.revisitLast(candidate.join_stmt);
+    }
+
+    /// Whether this round decides `join_stmt`.
+    fn decides(self: *const Discovery, join_stmt: LIR.CFStmtId) bool {
+        const stale = self.stale orelse return true;
+        return stale.contains(join_stmt) or @as(usize, @backingInt(join_stmt)) >= self.first_new_stmt;
+    }
+
+    /// The next join in the walk that fusion accepts, or null when the round
+    /// has decided every join.
+    fn nextCandidate(self: *Discovery, allocator: Allocator) ResourceError!?Candidate {
+    const store = self.store;
+    const layouts = self.layouts;
+    const proc = self.proc;
+    const stats = self.stats;
+    const analysis = self.analysis;
+    const body = rewritableProcBody(store, proc).?;
+    const tag_targets = &self.tag_targets;
+    const predecessors = &self.predecessors;
+    const successors = &self.successors;
+    const walk = &self.walk;
     while (try walk.next()) |join_stmt| {
         stats.discovery_statement_visits += 1;
         const node = store.getCFStmtImmediate(join_stmt);
         if (node.* != .join) continue;
+        if (!self.decides(join_stmt)) continue;
         const join = node.join;
         const params = store.getLocalSpan(join.params);
         if (params.len != 1 or !store.stmtRowOrDefault(join.extra).maybe_uninitialized_params.isEmpty()) continue;
@@ -608,7 +760,7 @@ fn findCandidate(
         while (try remainder_walk.next()) |stmt_id| {
             stats.inventory_statement_visits += 1;
             successors.clearRetainingCapacity();
-            try body_clone.appendSuccessors(store, &successors, stmt_id, allocator);
+            try body_clone.appendSuccessors(store, successors, stmt_id, self.allocator);
             for (successors.items) |next| try predecessors.put(next, (predecessors.get(next) orelse 0) + 1);
             const stmt = store.getCFStmtImmediate(stmt_id);
             if (stmt.* == .jump and stmt.jump.target == join.id) jump_count += 1;
@@ -695,6 +847,54 @@ fn findCandidate(
         };
     }
     return null;
+    }
+};
+
+/// Walk the procedure once after a round that rewrote the statements in
+/// `mutated`: record every local a statement writes a tag to, and every join
+/// from which a rewritten statement is reachable, whose verdict may have
+/// changed. Structural successors form a DAG, so a statement is finished
+/// only after every successor is.
+fn scanRewrittenProc(
+    store: *const LirStore,
+    body: LIR.CFStmtId,
+    mutated: *const collections.DenseMap(LIR.CFStmtId, void),
+    tag_targets: *collections.DenseMap(LIR.LocalId, void),
+    stale: *collections.DenseMap(LIR.CFStmtId, void),
+    allocator: Allocator,
+) ResourceError!void {
+    const Frame = struct { stmt: LIR.CFStmtId, finished: bool };
+    // Entered statements, each mapped once finished to whether it reaches a
+    // rewritten statement.
+    var reaches = collections.DenseMap(LIR.CFStmtId, bool).init(allocator);
+    defer reaches.deinit();
+    var stack = std.ArrayList(Frame).empty;
+    defer stack.deinit(allocator);
+    var successors = std.ArrayList(LIR.CFStmtId).empty;
+    defer successors.deinit(allocator);
+    try stack.append(allocator, .{ .stmt = body, .finished = false });
+    while (stack.pop()) |frame| {
+        if (!frame.finished) {
+            const entry = try reaches.getOrPut(frame.stmt);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = false;
+            const stmt = store.getCFStmtImmediate(frame.stmt);
+            if (stmt.* == .assign_tag) try tag_targets.put(stmt.assign_tag.target, {});
+            try stack.append(allocator, .{ .stmt = frame.stmt, .finished = true });
+            successors.clearRetainingCapacity();
+            try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
+            for (successors.items) |next| try stack.append(allocator, .{ .stmt = next, .finished = false });
+            continue;
+        }
+        var hit = mutated.contains(frame.stmt);
+        successors.clearRetainingCapacity();
+        try body_clone.appendSuccessors(store, &successors, frame.stmt, allocator);
+        for (successors.items) |next| {
+            if (reaches.get(next).?) hit = true;
+        }
+        reaches.getPtr(frame.stmt).?.* = hit;
+        if (hit and store.getCFStmtImmediate(frame.stmt).* == .join) try stale.put(frame.stmt, {});
+    }
 }
 
 fn hasExternalWrapperEntry(
@@ -734,6 +934,17 @@ fn hasExternalWrapperEntry(
 }
 
 const ConsumerRewriter = struct {
+    /// Definitions in the consumer, by local.
+    defs: *const body_clone.ReadCounts,
+    outside: *const OutsideReads,
+    body_reads: *const body_clone.ReadCounts,
+
+    /// A local the consumer does not define, or one whose binder the copy
+    /// keeps, is the same local in the copy.
+    pub fn preserveLocal(self: *ConsumerRewriter, local: LIR.LocalId) bool {
+        return self.defs.get(local) == 0 or self.outside.keepsBinder(self.body_reads, local);
+    }
+
     pub fn cloneRet(_: *ConsumerRewriter, cloner: anytype, value: LIR.LocalId, origin: LIR.StmtOrigin) ResourceError!LIR.CFStmtId {
         return cloner.store.addCFStmt(.{ .ret = .{ .value = try cloner.mapLocal(value) } }, origin);
     }
@@ -741,9 +952,9 @@ const ConsumerRewriter = struct {
 
 fn cloneSharedConsumer(
     store: *LirStore,
-    layouts: *const layout_mod.Store,
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
+    new_locals: *NewLocals,
     allocator: Allocator,
 ) ResourceError!void {
     const body = store.getCFStmtImmediate(candidate.join_stmt).join.body;
@@ -753,24 +964,15 @@ fn cloneSharedConsumer(
     defer outside.deinit();
     var body_reads = try body_clone.countReachableReadsWithAllocator(store, body, allocator);
     defer body_reads.deinit();
-    var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{}, body, join_params, allocator);
+    var cloner = try body_clone.BodyCloner(ConsumerRewriter).initWithFreshDeclaredJoinsAndAllocator(store, .{
+        .defs = &defs,
+        .outside = &outside,
+        .body_reads = &body_reads,
+    }, body, join_params, allocator);
     defer cloner.deinit();
-    const frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-    for (0..frame.len) |index| {
-        const local = GuardedList.at(frame, index);
-        if (defs.get(local) == 0 or outside.keepsBinder(&body_reads, local)) try cloner.local_map.put(local, local);
-    }
     const cloned = try cloner.cloneStmt(body);
-    var locals = std.ArrayList(LIR.LocalId).empty;
-    defer locals.deinit(allocator);
-    const old_frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-    for (0..old_frame.len) |index| try locals.append(allocator, GuardedList.at(old_frame, index));
-    try locals.appendSlice(allocator, cloner.new_locals.items);
-    const frame_locals = try store.addLocalSpan(locals.items);
+    try new_locals.appendSlice(cloner.new_locals.items);
     store.getCFStmtPtr(candidate.join_stmt).join.body = cloned;
-    const proc = store.getProcSpecPtr(candidate.proc);
-    proc.frame_locals = frame_locals;
-    if (store.procNeedsStackProbe(layouts, proc.*)) proc.stack_probe = .required;
 }
 
 /// Follow a producer edge from the statement after its constructor to the
@@ -1190,14 +1392,13 @@ fn applyCandidate(
     layouts: *const layout_mod.Store,
     join_params: *body_clone.JoinParamIndex,
     candidate: *const Candidate,
+    new_locals: *NewLocals,
     stats: *WorkStats,
     allocator: Allocator,
 ) ResourceError!void {
     const join = store.getCFStmtImmediate(candidate.join_stmt).join;
     var dests = std.ArrayList(VariantDest).empty;
     defer dests.deinit(allocator);
-    var cloned_locals = std.ArrayList(LIR.LocalId).empty;
-    defer cloned_locals.deinit(allocator);
     // Different discriminants can select the same default arm; its copy plan
     // does not depend on the variant.
     var plans = collections.DenseMap(LIR.CFStmtId, ArmCopyPlan).init(allocator);
@@ -1221,6 +1422,7 @@ fn applyCandidate(
     for (candidate.variants.builds.items, candidate.variants.targets.items) |build, branch| {
         const payload_layout = variantPayloadLayout(store, layouts, candidate.param, build.variant_index) orelse unreachable; // branchesUseOnlyPayloads accepted this candidate only after resolving every variant's payload layout
         const payload_param = if (build.payload != .none) try store.addLocal(.{ .layout_idx = payload_layout }) else null;
+        if (payload_param) |payload| try new_locals.append(payload);
         const join_id = join_params.freshJoinPoint();
         const params = if (payload_param) |payload| try store.addLocalSpan(&.{payload}) else LIR.LocalSpan.empty();
 
@@ -1242,18 +1444,14 @@ fn applyCandidate(
             .layouts = layouts,
             .union_locals = candidate.union_locals.items,
             .has_payload = payload_param != null,
+            .copied_defs = &plan.copied_defs,
         }, branch, join_params, &clone_scratch);
         defer cloner.deinit();
         // Statements the rewrite leaves unchanged are shared with the
         // original arm, and copied statements define fresh locals.
         for (plan.shared.items) |stmt_id| try cloner.stmt_map.put(stmt_id, stmt_id);
-        const frame = store.getLocalSpan(store.getProcSpecImmediate(candidate.proc).frame_locals);
-        for (0..frame.len) |index| {
-            const local = GuardedList.at(frame, index);
-            if (plan.copied_defs.get(local) == 0) try cloner.local_map.put(local, local);
-        }
         const body = try cloner.cloneStmt(branch);
-        try cloned_locals.appendSlice(allocator, cloner.new_locals.items);
+        try new_locals.appendSlice(cloner.new_locals.items);
         store.getCFStmtPtr(join_stmt).join.body = body;
         try dests.append(allocator, .{
             .payload_param = .of(payload_param),
@@ -1304,18 +1502,6 @@ fn applyCandidate(
         store.getCFStmtPtr(innermost).join.remainder = replacement;
         try store.replaceCFStmt(candidate.join_stmt, store.getCFStmt(candidate.wrappers.items[0]), store.stmtOrigin(candidate.wrappers.items[0]));
     }
-
-    const proc = store.getProcSpecPtr(candidate.proc);
-    var frame = std.ArrayList(LIR.LocalId).empty;
-    defer frame.deinit(allocator);
-    const old_frame = store.getLocalSpan(proc.frame_locals);
-    for (0..old_frame.len) |old_index| try frame.append(allocator, GuardedList.at(old_frame, old_index));
-    for (dests.items) |dest| if (dest.payload_param.get()) |payload| try frame.append(allocator, payload);
-    try frame.appendSlice(allocator, cloned_locals.items);
-    std.mem.sort(LIR.LocalId, frame.items, {}, body_clone.localIdLessThan);
-    const unique_len = body_clone.uniqueSortedLocals(frame.items);
-    proc.frame_locals = try store.addLocalSpan(frame.items[0..unique_len]);
-    if (store.procNeedsStackProbe(layouts, proc.*)) proc.stack_probe = .required;
 }
 
 /// A statement on a producer edge between the constructor and the edge's
@@ -1554,6 +1740,13 @@ test "tag case fusion procedure scratch is bounded and output survives scratch d
     }
 }
 
+/// The candidate a procedure's first round fuses first.
+fn testFirstCandidate(store: *LirStore, layouts: *const layout_mod.Store, proc: LIR.LirProcSpecId, stats: *WorkStats, analysis: *body_clone.AnalysisScratch) ResourceError!?Candidate {
+    var discovery = try Discovery.init(store, layouts, proc, rewritableProcBody(store, proc).?, null, stats, std.testing.allocator, analysis);
+    defer discovery.deinit();
+    return discovery.nextCandidate(std.testing.allocator);
+}
+
 fn testIndependentFusions(allocator: Allocator, candidate_count: usize, unrelated_count: usize, producer_count: usize) TestError!WorkStats {
     const testing = std.testing;
     var store = LirStore.init(allocator);
@@ -1706,7 +1899,7 @@ test "tag case fusion does not recover opaque producers after descendant cloning
     var analysis = body_clone.AnalysisScratch.init(testing.allocator);
     defer analysis.deinit();
     var before: WorkStats = .{};
-    var first = (try findCandidate(&store, &layouts, proc, &before, testing.allocator, &analysis)).?;
+    var first = (try testFirstCandidate(&store, &layouts, proc, &before, &analysis)).?;
     defer first.deinit(testing.allocator);
     try testing.expectEqual(inner, first.join_stmt);
     const stats = try runWithStats(&store, &layouts);
@@ -1760,7 +1953,7 @@ test "tag case fusion retries an ancestor after a descendant removes an unproduc
     defer analysis.deinit();
     var before: WorkStats = .{};
     {
-        var first = (try findCandidate(&store, &layouts, proc, &before, testing.allocator, &analysis)).?;
+        var first = (try testFirstCandidate(&store, &layouts, proc, &before, &analysis)).?;
         defer first.deinit(testing.allocator);
         try testing.expectEqual(inner, first.join_stmt);
     }
@@ -2906,4 +3099,78 @@ test "tag case fusion keeps the join when a producer edge is shared with another
     }
     try testing.expectEqual(@as(u32, 1), union_joins);
     try testing.expectEqual(@as(u32, 0), tag_builds);
+}
+
+const RepeatedFusionCost = struct {
+    stats: WorkStats,
+    /// Entries `store.local_ids` gained while the pass ran.
+    local_id_growth: usize,
+};
+
+/// One procedure whose root switch holds `fusible_count` independent
+/// fusible candidates followed by `rejected_count` joins that loop back into
+/// themselves, so fusion rejects them.
+fn testRepeatedFusionCost(rejected_count: usize, fusible_count: usize) TestError!RepeatedFusionCost {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+    var graph: TestGraph = .{ .store = &store };
+    defer graph.deinit();
+    const selector = try graph.local(.u64);
+    const result = try graph.local(.u64);
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    var branches = std.ArrayList(LIR.CFSwitchBranch).empty;
+    defer branches.deinit(testing.allocator);
+    for (0..fusible_count) |_| {
+        const fusible = try graph.candidate(selector, .{ ret, ret }, 2);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = fusible });
+    }
+    for (0..rejected_count) |_| {
+        const reenter = try store.addCFStmt(.{ .jump = .{ .target = @fromBackingInt(@intCast(graph.next_join)) } }, .test_fixture);
+        const rejected = try graph.candidate(selector, .{ ret, reenter }, 2);
+        try branches.append(testing.allocator, .{ .value = branches.items.len, .body = rejected });
+    }
+    const root = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(branches.items),
+        .default_branch = ret,
+    } }, .test_fixture);
+    _ = try graph.proc(root);
+    const local_ids_before = store.local_ids.len();
+    const stats = try runWithStats(&store, &layouts);
+    try testing.expectEqual(fusible_count, stats.fusions);
+    return .{ .stats = stats, .local_id_growth = store.local_ids.len() - local_ids_before };
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13527
+// Each fusion must not re-store the procedure's whole `frame_locals` span:
+// with K independent fusions in a frame of about 2K locals, the local ids
+// the pass adds to the store grow linearly in K, not as K * frame size.
+test "tag case fusion local id storage grows linearly with the fusion count" {
+    const small = try testRepeatedFusionCost(0, 64);
+    const medium = try testRepeatedFusionCost(0, 128);
+    const large = try testRepeatedFusionCost(0, 256);
+    // Doubling the fusions at most about doubles the stored local ids.
+    try std.testing.expect(medium.local_id_growth - small.local_id_growth <= 2 * small.local_id_growth);
+    try std.testing.expect(large.local_id_growth - medium.local_id_growth <= 2 * (medium.local_id_growth - small.local_id_growth));
+    try std.testing.expect(large.local_id_growth <= 3 * medium.local_id_growth);
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13527
+// A join fusion rejects stays rejected while other, unrelated joins fuse, so
+// the inventory work the rejected joins add must not be repeated once per
+// fusion round.
+test "tag case fusion does not re-inventory rejected joins on every fusion round" {
+    const rejected_count = 32;
+    const one_round = try testRepeatedFusionCost(rejected_count, 1);
+    const one_round_base = try testRepeatedFusionCost(0, 1);
+    const many_rounds = try testRepeatedFusionCost(rejected_count, 64);
+    const many_rounds_base = try testRepeatedFusionCost(0, 64);
+    const rejected_cost_once = one_round.stats.inventory_statement_visits - one_round_base.stats.inventory_statement_visits;
+    const rejected_cost_many = many_rounds.stats.inventory_statement_visits - many_rounds_base.stats.inventory_statement_visits;
+    // Sixty-four fusion rounds at most double the rejected joins' inventory
+    // work; re-inventorying them every round multiplies it by about 64.
+    try std.testing.expect(rejected_cost_many <= 2 * rejected_cost_once);
 }

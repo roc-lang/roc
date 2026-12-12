@@ -489,6 +489,20 @@ pub fn countStmtReads(store: *const LirStore, counts: []u32, stmt: LIR.CFStmt) v
     forEachStmtRead(store, stmt, counts, noteRead);
 }
 
+/// Add one statement's operand reads to sparse counts, as
+/// `countReachableReads` does for each statement it reaches.
+pub fn addStmtReads(store: *const LirStore, counts: *ReadCounts, stmt: LIR.CFStmt) Allocator.Error!void {
+    forEachStmtRead(store, stmt, counts, noteReachableRead);
+    if (counts.failure) |err| return err;
+}
+
+/// Add one statement's writes to sparse counts, as `countReachableDefs` does
+/// for each statement it reaches.
+pub fn addStmtDefs(store: *const LirStore, counts: *ReadCounts, stmt: LIR.CFStmt) Allocator.Error!void {
+    forEachStmtDef(store, stmt, counts, noteReachableRead);
+    if (counts.failure) |err| return err;
+}
+
 /// Call `note(ctx, local)` for every operand this statement reads, in the
 /// one inventory every reader of operands shares; definitions are excluded.
 pub fn forEachStmtRead(
@@ -905,6 +919,9 @@ pub const ReachableStmts = struct {
     work: std.ArrayList(CFStmtId),
     visited: collections.DenseMap(CFStmtId, void),
     lease: ?*WalkPool.Lease = null,
+    /// The work stack's length before `next` pushed the successors of the
+    /// statement it returned last.
+    last_successors_start: usize = 0,
 
     /// Start a walk rooted at `body`.
     pub fn init(store: *const LirStore, body: CFStmtId) Allocator.Error!ReachableStmts {
@@ -955,10 +972,21 @@ pub const ReachableStmts = struct {
         while (self.work.pop()) |stmt_id| {
             const entry = try self.visited.getOrPut(stmt_id);
             if (entry.found_existing) continue;
+            self.last_successors_start = self.work.items.len;
             try appendSuccessors(self.store, &self.work, stmt_id, self.allocator);
             return stmt_id;
         }
         return null;
+    }
+
+    /// Return `stmt`, the statement `next` returned last, to the walk after
+    /// its contents were replaced: the successors pushed for its old contents
+    /// are dropped, and `next` returns it again, followed by its new
+    /// successors.
+    pub fn revisitLast(self: *ReachableStmts, stmt: CFStmtId) Allocator.Error!void {
+        self.work.shrinkRetainingCapacity(self.last_successors_start);
+        _ = self.visited.remove(stmt);
+        try self.work.append(self.allocator, stmt);
     }
 };
 
