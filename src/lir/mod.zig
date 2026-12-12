@@ -27,6 +27,11 @@ pub const BoxReuse = @import("box_reuse.zig");
 pub const ReturnSlot = @import("return_slot.zig");
 /// Internal append-into-string variants before ARC.
 pub const StrAppend = @import("str_append.zig");
+/// 128-bit division by constants and Dec multiplication by literals lowered
+/// to multiplies and shifts before ARC.
+pub const ConstantOperands = @import("constant_operands.zig");
+/// The multiply-and-shift plan for dividing by a constant.
+pub const DivisionByConstant = @import("division_by_constant.zig");
 /// Shared proc-body cloning and rewrite-soundness helpers before ARC.
 pub const BodyClone = @import("body_clone.zig");
 /// Exact procedure-local stack lifetimes, shared by the native and LLVM
@@ -181,6 +186,8 @@ test "lir tests" {
     std.testing.refAllDecls(BoxReuse);
     std.testing.refAllDecls(ReturnSlot);
     std.testing.refAllDecls(StrAppend);
+    std.testing.refAllDecls(ConstantOperands);
+    std.testing.refAllDecls(DivisionByConstant);
     std.testing.refAllDecls(BodyClone);
     std.testing.refAllDecls(StackPlan);
     std.testing.refAllDecls(PruneJoinParams);
