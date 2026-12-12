@@ -14,6 +14,10 @@ const Allocator = std.mem.Allocator;
 const OptionalU32 = collections.OptionalU32;
 const Self = @This();
 
+/// Debug-only count of membership probes into one value's lifetime: each
+/// query of whether a position lies in its occupied ranges.
+pub var lifetime_probes: @import("arc_state.zig").WorkCounter = .{};
+
 allocator: Allocator,
 /// Each local's index in `values`, by local id. Planning hands one map from
 /// plan to plan (see `Indexes`).
@@ -1157,6 +1161,7 @@ const Lifetime = struct {
     }
 
     fn occupied(self: Lifetime, position: u32) bool {
+        if (@import("builtin").mode == .debug) lifetime_probes.increment();
         var low: usize = 0;
         var high: usize = self.ranges.len;
         while (low < high) {
@@ -1730,4 +1735,48 @@ test "issue 12819 cyclic alias proposals retain independent storage" {
     try plan.solveAliasLifetimes(first);
     try std.testing.expectEqual(@as(u32, 0), plan.representative(0));
     try std.testing.expectEqual(@as(u32, 1), plan.representative(1));
+}
+
+/// Lifetime probes `appendLifetimeBoundaries` makes for `value_count` values
+/// that are each written by the first node of a straight-line chain of
+/// `chain_len` statements and read by its last node.
+fn straightLineBoundaryProbes(chain_len: u32, value_count: u32) !u64 {
+    var plan = init(std.testing.allocator);
+    defer plan.deinit();
+    for (0..chain_len + 1) |_| _ = try plan.node();
+    for (0..chain_len) |i| try plan.edge(@intCast(i), @intCast(i + 1));
+    for (0..value_count) |v| {
+        try plan.access(0, testLocal(@intCast(v)), false, true);
+        try plan.access(chain_len, testLocal(@intCast(v)), true, false);
+    }
+    for (plan.values.items) |*v| v.size = 8;
+    try plan.solveLifetimes();
+    var boundaries: std.ArrayList(Boundary) = .empty;
+    defer boundaries.deinit(std.testing.allocator);
+    const before = lifetime_probes.read();
+    try plan.appendLifetimeBoundaries(0, &boundaries);
+    const probes = lifetime_probes.read() - before;
+    // Each value starts at the first node; the last node has no successor
+    // at which to end it.
+    try std.testing.expectEqual(@as(usize, value_count), boundaries.items.len);
+    return probes;
+}
+
+// repro for https://github.com/roc-lang/roc/issues/13526
+// Each value has one range, two accesses and no interior block exit, so
+// finding its boundaries should cost the same however many statements its
+// one range spans. Probing every statement inside the range makes the work
+// grow linearly with the chain instead.
+test "issue 13526 lifetime boundaries do not probe every statement of a live range" {
+    if (@import("builtin").mode != .debug) return;
+    const values = 16;
+    const short = try straightLineBoundaryProbes(1000, values);
+    const long = try straightLineBoundaryProbes(4000, values);
+    if (long > short + short / 2) {
+        std.debug.print(
+            "lifetime boundary probes grew with chain length: {d} at 1000 statements, {d} at 4000\n",
+            .{ short, long },
+        );
+    }
+    try std.testing.expect(long <= short + short / 2);
 }
