@@ -3106,6 +3106,71 @@ test "scanHeaderSource rejects tokenizer diagnostics inside the header" {
     try std.testing.expect(reports.items.len > 0);
 }
 
+test "scanHeaderSource records what a package exposes, including names bound by imports after the header" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var reports = HeaderReports.init(gpa);
+
+    const src =
+        "package [Parser, Direct, Container.Blub] {}\n" ++
+        "import /Internal/Parsing/Parser as Parser\n" ++
+        "import Container\n";
+
+    const scanned = try scanHeaderSource(gpa, gpa, "/tmp/main.roc", src, &reports);
+    const modules = scanned.exposes.?.modules;
+    try std.testing.expectEqual(@as(usize, 3), modules.len);
+    try std.testing.expectEqualStrings("Parser", modules[0].name);
+    try std.testing.expectEqualStrings("Internal/Parsing/Parser", modules[0].target);
+    try std.testing.expectEqual(@as(?[]const u8, null), modules[0].nested_type);
+    try std.testing.expectEqualStrings("Direct", modules[1].name);
+    try std.testing.expectEqualStrings("Direct", modules[1].target);
+    try std.testing.expectEqualStrings("Blub", modules[2].name);
+    try std.testing.expectEqualStrings("Container", modules[2].target);
+    try std.testing.expectEqualStrings("Blub", modules[2].nested_type.?);
+}
+
+test "scanHeaderSource records a package whose exposed name escapes its root" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var reports = HeaderReports.init(gpa);
+
+    const src =
+        "package [Parser] {}\n" ++
+        "import ../Parser as Parser\n";
+
+    const scanned = try scanHeaderSource(gpa, gpa, "/tmp/main.roc", src, &reports);
+    try std.testing.expect(scanned.exposes.? == .escapes_package_root);
+}
+
+test "scanHeaderSource records no exposes for headers other than packages" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var reports = HeaderReports.init(gpa);
+
+    const src = "platform \"p\"\n    requires {}\n    exposes []\n    packages {}\n    provides {}\n";
+
+    const scanned = try scanHeaderSource(gpa, gpa, "/tmp/main.roc", src, &reports);
+    try std.testing.expectEqual(HeaderKind.platform, scanned.kind);
+    try std.testing.expectEqual(@as(?Exposes, null), scanned.exposes);
+}
+
+test "scanHeaderSource rejects a file whose source policy rejection lies after the header" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var reports = HeaderReports.init(gpa);
+
+    const src =
+        "package [Util] { dep: \"../dep/main.roc\" }\n" ++
+        "# \u{202E}\n";
+
+    try std.testing.expectError(error.HeaderParseFailed, scanHeaderSource(gpa, gpa, "/tmp/main.roc", src, &reports));
+    try std.testing.expect(reports.items.len > 0);
+}
+
 const TestRegistry = struct {
     /// url -> package template. Specs inside templates are themselves
     /// registry keys (for URLs) or registry local keys (for paths).
