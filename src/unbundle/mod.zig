@@ -46,7 +46,7 @@ pub const downloadAndExtract = download.downloadAndExtract;
 test {
     const tests = @import("test_unbundle.zig");
     std.testing.refAllDecls(tests);
-    _ = tar;
+    std.testing.refAllDecls(tar);
 }
 
 // `base.url.isBase58Char` re-expresses `base58.base58_alphabet` as character
