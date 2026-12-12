@@ -545,11 +545,9 @@ pub const Interpreter = struct {
         return CrashBoundary.init(self.roc_env);
     }
 
+    /// The return type of a function, or of the function a pointer points to.
     fn GuardedResult(comptime Func: type) type {
-        const func_type = switch (@typeInfo(Func)) {
-            .pointer => |pointer| pointer.child,
-            else => Func,
-        };
+        const func_type = if (@typeInfo(Func) == .pointer) @typeInfo(Func).pointer.child else Func;
         return @typeInfo(func_type).@"fn".return_type.?;
     }
 

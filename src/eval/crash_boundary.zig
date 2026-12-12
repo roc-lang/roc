@@ -19,9 +19,10 @@ pub const longjmp = sljmp.longjmp;
 /// The message recorded when Roc code overflows its stack.
 pub const STACK_OVERFLOW_MESSAGE = base.stack_overflow.program_message;
 
-/// A boundary over `Env`, which must hold `active_jmp_buf: ?*JmpBuf`. With `catches_stack_overflow`, the boundary
-/// also registers itself as the thread's escape route for a native stack
-/// overflow inside the guarded code: the fault handler longjmps back here and
+/// A boundary over `Env`, which must hold `active_jmp_buf: ?*JmpBuf`. With
+/// `catches_stack_overflow`, the boundary also registers itself as the
+/// thread's escape route for a native stack overflow inside the guarded
+/// code: the fault handler longjmps back here and
 /// `Env.noteStackOverflow` records the overflow as this run's crash instead of
 /// the overflow taking the process down.
 pub fn CrashBoundary(comptime Env: type, comptime catches_stack_overflow: bool) type {
