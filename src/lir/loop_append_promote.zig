@@ -5368,11 +5368,8 @@ test "promote budgets an append whose pass ends in a non-terminating inner loop"
     while (steps < 64) : (steps += 1) {
         switch (store.getCFStmtImmediate(cursor).*) {
             .assign_literal => |lit| {
-                switch (lit.value) {
-                    .i128_literal => |row| try literals.put(lit.target, store.stmtRow(row).value),
-                    .i64_literal => |v| try literals.put(lit.target, v.value),
-                    else => {},
-                }
+                if (lit.value == .i128_literal) try literals.put(lit.target, store.stmtRow(lit.value.i128_literal).value);
+                if (lit.value == .i64_literal) try literals.put(lit.target, lit.value.i64_literal.value);
                 cursor = lit.next;
             },
             .assign_low_level => |ll| {
@@ -5397,7 +5394,7 @@ test "promote budgets an append whose pass ends in a non-terminating inner loop"
                 reached_copy = shape.reserves == 0;
                 break;
             },
-            else => break,
+            .init_uninitialized, .assign_ref, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => break,
         }
     }
     try testing.expect(reached_copy);
@@ -5449,9 +5446,9 @@ test "promote leaves a counted loop unversioned when its exit arm returns to the
     } }, .test_fixture);
     store.getCFStmtPtr(built.loop).join.body = k;
     const enter_k = try store.addCFStmt(.{ .jump = .{ .target = k_id } }, .test_fixture);
-    const sw = store.getCFStmtPtr(test_stmt);
-    const branches = store.getCFSwitchBranches(sw.switch_stmt.branches);
-    sw.switch_stmt.branches = try store.addCFSwitchBranches(&.{.{ .value = GuardedList.at(branches, 0).value, .body = enter_k }});
+    const exit_value = GuardedList.at(store.getCFSwitchBranches(store.getCFStmt(test_stmt).switch_stmt.branches), 0).value;
+    const exit_arm = try store.addCFSwitchBranches(&.{.{ .value = exit_value, .body = enter_k }});
+    store.getCFStmtPtr(test_stmt).switch_stmt.branches = exit_arm;
 
     try run(store, &f.layouts);
     const head = store.getCFStmtImmediate(built.loop).join;
@@ -5531,7 +5528,8 @@ test "promote leaves a counted loop unversioned when an append repeats through a
     } }, .test_fixture);
     store.getCFStmtPtr(built.loop).join.body = m_join;
     const enter_l = try store.addCFStmt(.{ .jump = .{ .target = l_id } }, .test_fixture);
-    store.getCFStmtPtr(test_stmt).switch_stmt.default_branch = try store.addCFStmt(.{ .set_local = .{ .target = lst, .value = built.out, .mode = .initialize_join_param, .next = enter_l } }, .test_fixture);
+    const set_lst = try store.addCFStmt(.{ .set_local = .{ .target = lst, .value = built.out, .mode = .initialize_join_param, .next = enter_l } }, .test_fixture);
+    store.getCFStmtPtr(test_stmt).switch_stmt.default_branch = set_lst;
 
     try run(store, &f.layouts);
 
