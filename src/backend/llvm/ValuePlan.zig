@@ -2060,7 +2060,7 @@ const CarryLoop = struct {
             .read_then_define, .copy_param => blk: {
                 const define = switch (order) {
                     .copy_param => try store.addCFStmt(.{ .assign_ref = .{ .target = self.next, .op = .local(self.param), .next = branch } }, .test_fixture),
-                    else => try store.addCFStmt(.{ .assign_call = .{ .target = self.next, .proc = callee, .args = try store.addLocalSpan(&.{self.input}), .next = branch } }, .test_fixture),
+                    .read_then_define, .define_then_read => try store.addCFStmt(.{ .assign_call = .{ .target = self.next, .proc = callee, .args = try store.addLocalSpan(&.{self.input}), .next = branch } }, .test_fixture),
                 };
                 break :blk try store.addCFStmt(.{ .assign_call = .{ .target = self.previous, .proc = callee, .args = try store.addLocalSpan(&.{self.param}), .next = define } }, .test_fixture);
             },
