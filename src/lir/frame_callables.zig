@@ -2079,7 +2079,7 @@ test "recursion keeps a parameter unless some path lets it escape" {
 
 /// Use statements `solveParams` examines for a chain of `depth` procedures
 /// `p_i(f) = p_{i-1}(f)`, where `p_0(f)` returns `f`.
-fn forwardingChainUseVisits(depth: usize) !usize {
+fn forwardingChainUseVisits(depth: usize) (Allocator.Error || error{TestExpectedEqual})!usize {
     var f = try Fixture.init();
     defer f.deinit();
     var procs = std.ArrayList(ProcId).empty;
