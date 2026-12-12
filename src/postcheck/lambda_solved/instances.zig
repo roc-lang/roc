@@ -827,7 +827,7 @@ const Refinement = struct {
         }
         const placed = try allocator.dupe(u32, members);
         defer allocator.free(placed);
-        var cursor = try allocator.alloc(u32, sub_count);
+        const cursor = try allocator.alloc(u32, sub_count);
         defer allocator.free(cursor);
         for (0..sub_count) |sub| cursor[sub] = if (sub == largest) start else self.class_start.items[self.scratch.items[sub]];
         for (placed, self.sub_of.items) |id, sub| {
