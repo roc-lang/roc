@@ -13711,9 +13711,9 @@ fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExp
     const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
     const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
     const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
-    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_second = try f.assignFreshStr(second, assign_pair);
     const assign_result = try f.assignI64(result, 7, assign_second);
-    const body = try f.assignStr(first, "first", assign_result);
+    const body = try f.assignFreshStr(first, assign_result);
     _ = try f.addProc(&.{}, body, .i64);
     try f.run();
 
