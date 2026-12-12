@@ -11513,8 +11513,8 @@ compute from the same descriptors.
 
 The producer records a linked list of proven sites in the call nodes. Body
 shards relocate these statement references with the rest of the body. The
-loop's join takes a fresh identity from the TRMC phase's segment ("Procedure-
-Local LIR Rewrites"). Ordinary TCE consumes the list directly:
+loop's join takes a fresh identity from the TRMC phase's segment
+("Procedure-Local LIR Rewrites"). Ordinary TCE consumes the list directly:
 it replaces each call node with simultaneous argument transfer followed by a
 loop jump. It never splices a predecessor, overwrites a shared return terminal,
 duplicates a continuation, or consults TRMC's constructor candidate limits.
