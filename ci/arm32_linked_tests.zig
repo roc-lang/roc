@@ -37,7 +37,7 @@ const eval = @import("eval");
 const backend = @import("backend");
 const base = @import("base");
 
-const link_smoke = @import("arm32_link_smoke.zig");
+const link_smoke = @import("arm32_link_smoke");
 
 const usage = "usage: arm32-linked-tests <zig executable> <arm32 builtins object> <arm32 Boxy runtime object> <arm32 link smoke executable> <work directory> [filter]";
 
