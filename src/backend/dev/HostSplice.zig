@@ -553,26 +553,24 @@ test "arm32 stubs out of reach of a bl at the first code byte are CodeTooLarge" 
     defer emit.deinit();
     try emit.bl(0);
     const call = [_]relocation_mod.Relocation{.{ .linked_function = .{ .offset = 0, .name = "stub", .kind = .arm32_call } }};
-    const Stub = struct {
-        fn address(context: *const anyopaque, _: []const u8) ?usize {
-            return @as(*const usize, @ptrCast(@alignCast(context))).*;
-        }
-    };
     var code: [4]u8 = undefined;
 
     // Code at the limit with one stub: the stub, at 32 MiB, is in reach.
     const first = try placeStubs(.arm32, arm32.code_limit, 1);
     @memcpy(&code, emit.buf.items);
-    try relocation_mod.applyRelocationsWithContext(&code, 0, &call, &first, Stub.address);
+    try relocation_mod.applyWithTarget(&code, 0, &call, first);
 
     // A second stub, 16 bytes further, is not.
     try std.testing.expectError(error.CodeTooLarge, placeStubs(.arm32, arm32.code_limit, 2));
     const second = first + stub_size;
     @memcpy(&code, emit.buf.items);
-    try std.testing.expectError(error.BranchOutOfRange, relocation_mod.applyRelocationsWithContext(&code, 0, &call, &second, Stub.address));
+    try std.testing.expectError(error.BranchOutOfRange, relocation_mod.applyWithTarget(&code, 0, &call, second));
 
     // Other hosts' calls reach that far.
     try std.testing.expectEqual(first, try placeStubs(.x86_64, arm32.code_limit, 2));
+
+    // Code that calls no compiler function has no stub to reach.
+    try std.testing.expectEqual(std.mem.alignForward(usize, arm32.code_limit + 64, stub_size), try placeStubs(.arm32, arm32.code_limit + 64, 0));
 }
 
 test "compiler symbols keep precedence over image definitions" {

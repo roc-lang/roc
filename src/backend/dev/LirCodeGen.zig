@@ -34770,8 +34770,9 @@ test "arm32 hashing keeps both words of every state, value and result" {
 }
 
 test "an arm32 SIMD multiply with a non-vector result is a violated invariant" {
+    // Layout 8 is `layout.Idx.u64`, the result's: the operands are vectors.
     try base.death_test.expectPanic(
-        "SIMD operand or result has non-vector layout",
+        "SIMD operand or result has non-vector layout 8",
         simdMultiplyIntoNonVector,
         .{ Arm32CodeGen, base.target.TargetUsize.u32 },
     );
@@ -35938,7 +35939,8 @@ test "vector spill residency is independent of scalar local count" {
 }
 
 /// Lowers a wrapping multiply of two U32x4 locals into a U64 result layout,
-/// which no SIMD multiply has.
+/// which no SIMD multiply has. Parametrised over the code generator and its
+/// word size, so the host's test and arm32's share it.
 fn simdMultiplyIntoNonVector(comptime CodeGen: type, target_usize: base.target.TargetUsize) Allocator.Error!void {
     const allocator = std.testing.allocator;
     var store = LirStore.init(allocator);
@@ -35964,8 +35966,9 @@ fn simdMultiplyIntoNonVector(comptime CodeGen: type, target_usize: base.target.T
 
 test "a SIMD multiply with a non-vector result is a violated invariant" {
     if (comptime !host_lir_codegen_available) return error.SkipZigTest;
+    // Layout 8 is `layout.Idx.u64`, the result's: the operands are vectors.
     try base.death_test.expectPanic(
-        "SIMD operand or result has non-vector layout",
+        "SIMD operand or result has non-vector layout 8",
         simdMultiplyIntoNonVector,
         .{ HostLirCodeGen, base.target.TargetUsize.native },
     );

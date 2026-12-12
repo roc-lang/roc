@@ -1609,7 +1609,7 @@ test "ELF objects read back with the layout of their class" {
     try expectSampleLayout(.arm32);
 }
 
-fn imageObjectOfArm32Writer() (Allocator.Error || UnitImage.BuildError)!void {
+fn askArm32WriterForImageObject() (Allocator.Error || UnitImage.BuildError)!void {
     var writer = try ElfWriter.init(std.testing.allocator, .arm32, .none);
     defer writer.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1617,8 +1617,8 @@ fn imageObjectOfArm32Writer() (Allocator.Error || UnitImage.BuildError)!void {
     _ = try writer.imageObject(arena.allocator(), false);
 }
 
-test "an arm32 ELF writer is never asked for a unit image" {
-    try base.death_test.expectPanic("unit image asked of an arm32 object, which no image target is", imageObjectOfArm32Writer, .{});
+test "asking an arm32 ELF writer for a unit image is a violated invariant" {
+    try base.death_test.expectPanic("unit image asked of an arm32 object, which no image target is", askArm32WriterForImageObject, .{});
 }
 
 test "arm32 object is EABI5 hard-float, marks .text as A32 and states its attributes" {
