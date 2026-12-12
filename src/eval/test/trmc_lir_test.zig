@@ -1962,3 +1962,214 @@ test "tce emits an identity loop directly into the original call" {
     try std.testing.expectEqual(join.id, store.getCFStmtImmediate(call).jump.target);
     try std.testing.expect(store.getCFStmtImmediate(ret).* == .ret);
 }
+
+// A TRMC construct site whose recursive call is the first statement of a
+// `str_match` / `str_match_set` edge is rewritten through the edge that leads
+// into it: that string-match statement's `on_match`, an arm's `on_match`, or
+// its `on_miss`.
+const StrMatchKind = enum { single, set };
+const StrMatchEdge = enum { hit, miss };
+
+/// The lowered shape of
+///   tok = |n| if n == 0 Nil else match "a" { "a" => S(tok(n - 1)), _ => Nil }
+/// with the string match emitted as either a `str_match` or a one-arm
+/// `str_match_set`, and the recursive call as the first statement of its
+/// match edge. With `.miss`, the arms are swapped: the match edge produces
+/// Nil and the miss edge starts with the recursive call.
+fn buildStrMatchTokProc(
+    allocator: Allocator,
+    b: *ProcBuilder,
+    store: *LirStore,
+    peano: PeanoLayouts,
+    kind: StrMatchKind,
+    recursive_edge: StrMatchEdge,
+) TrmcLirTestError!LIR.LirProcSpecId {
+    const a_n = try b.addLocal(allocator, .u64);
+    const proc = try store.addProcSpec(.{
+        .name = store.freshSyntheticSymbol(),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{a_n}),
+        .ret_layout = peano.u,
+    }, .none);
+
+    const res = try b.addLocal(allocator, peano.u);
+    const zero = try b.addLocal(allocator, .u64);
+    const cond = try b.addLocal(allocator, .bool);
+    const one = try b.addLocal(allocator, .u64);
+    const m = try b.addLocal(allocator, .u64);
+    const s = try b.addLocal(allocator, .str);
+    const r = try b.addLocal(allocator, peano.u);
+    const cell = try b.addLocal(allocator, peano.box_u);
+    const p = try b.addLocal(allocator, peano.payload);
+    const t = try b.addLocal(allocator, peano.u);
+
+    var next_join: u32 = 0;
+    const join_id = freshJoinPointId(&next_join);
+    const ret_res = try store.addCFStmt(.{ .ret = .{ .value = res } }, .test_fixture);
+
+    // n == 0: res = Nil; jump done
+    const nil_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const nil_tag = try store.addCFStmt(.{ .assign_tag = .{
+        .target = res,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = null,
+        .next = nil_jump,
+    } }, .test_fixture);
+
+    // string-match miss: res = Nil; jump done
+    const miss_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const miss_tag = try store.addCFStmt(.{ .assign_tag = .{
+        .target = res,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = null,
+        .next = miss_jump,
+    } }, .test_fixture);
+
+    // string-match hit: res = S(tok(m)), starting with the recursive call
+    const hit_jump = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const alias = try store.addCFStmt(.{ .assign_ref = .{
+        .target = res,
+        .op = .local(t),
+        .next = hit_jump,
+    } }, .test_fixture);
+    const mk_tag = try store.addCFStmt(.{ .assign_tag = .{
+        .target = t,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = p,
+        .next = alias,
+    } }, .test_fixture);
+    const mk_payload = try store.addCFStmt(.{ .assign_struct = .{
+        .target = p,
+        .fields = try store.addLocalSpan(&.{cell}),
+        .next = mk_tag,
+    } }, .test_fixture);
+    const mk_cell = try lowLevelStmt(store, cell, .box_box, &.{r}, mk_payload);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = r,
+        .proc = proc,
+        .args = try store.addLocalSpan(&.{m}),
+        .next = mk_cell,
+    } }, .test_fixture);
+
+    const on_match, const on_miss = switch (recursive_edge) {
+        .hit => .{ call, miss_tag },
+        .miss => .{ miss_tag, call },
+    };
+    const text = try store.insertString("a");
+    const pattern: LIR.StrLiteral = .{ .backing = text, .offset = 0, .len = 1 };
+    const string_match = switch (kind) {
+        .single => try store.addCFStmt(.{ .str_match = .{
+            .source = s,
+            .data = try store.addStmtRow(LIR.StrMatchData, .{
+                .prefix = pattern,
+                .steps = .empty(),
+                .end = .exact,
+            }),
+            .on_match = on_match,
+            .on_miss = on_miss,
+        } }, .test_fixture),
+        .set => try store.addCFStmt(.{ .str_match_set = .{
+            .source = s,
+            .arms = try store.addStrMatchArms(&.{.{
+                .prefix = pattern,
+                .steps = .empty(),
+                .end = .exact,
+                .on_match = on_match,
+            }}),
+            .on_miss = on_miss,
+        } }, .test_fixture),
+    };
+    const mk_s = try store.addCFStmt(.{ .assign_literal = .{
+        .target = s,
+        .value = .{ .str_literal = try store.insertStringView(switch (recursive_edge) {
+            .hit => "a",
+            .miss => "b",
+        }, 0, 1) },
+        .next = string_match,
+    } }, .test_fixture);
+    const mk_m = try lowLevelStmt(store, m, .num_int_sub_wrap, &.{ a_n, one }, mk_s);
+    const mk_one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = one,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = mk_m,
+    } }, .test_fixture);
+
+    const branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = nil_tag }});
+    const switch_stmt = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = cond,
+        .branches = branches,
+        .default_branch = mk_one,
+    } }, .test_fixture);
+    const mk_cond = try lowLevelStmt(store, cond, .num_is_eq, &.{ a_n, zero }, switch_stmt);
+    const mk_zero = try store.addCFStmt(.{ .assign_literal = .{
+        .target = zero,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = mk_cond,
+    } }, .test_fixture);
+    const join = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{res}),
+        .body = ret_res,
+        .remainder = mk_zero,
+    } }, .test_fixture);
+
+    store.setProcSpecBody(proc, join);
+
+    store.getProcSpecPtr(proc).frame_locals = try store.addLocalSpan(b.locals.items);
+    return proc;
+}
+
+fn expectStrMatchTokBuildsCorrectStructure(kind: StrMatchKind, recursive_edge: StrMatchEdge) TrmcLirTestError!void {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout.Store.init(allocator, base.target.TargetUsize.native);
+    defer layouts.deinit();
+    var runtime_env = RuntimeHostEnv.init(allocator);
+    defer runtime_env.deinit();
+
+    const peano = try PeanoLayouts.build(&layouts);
+    var b = ProcBuilder.init(&store);
+    defer b.deinit(allocator);
+    const tok = try buildStrMatchTokProc(allocator, &b, &store, peano, kind, recursive_edge);
+
+    try lir.Trmc.run(&store, &layouts);
+
+    try std.testing.expectEqual(LIR.TailTransform.trmc, store.getProcSpecImmediate(tok).tail_transform);
+    try std.testing.expect(!(try hasSelfCall(allocator, &store, tok)));
+
+    _ = try lir.Arc.insert(&store, &layouts, .{});
+
+    var static_strings = try eval.Interpreter.buildStaticStrings(allocator, &store);
+    defer static_strings.deinit();
+    var interp = try eval.Interpreter.init(allocator, &store, &layouts, static_strings.view(), runtime_env.get_ops());
+    defer interp.deinit();
+    for ([_]u64{ 0, 1, 3 }) |n| {
+        var arg = n;
+        const result = try interp.eval(.{
+            .proc_id = tok,
+            .arg_layouts = &.{.u64},
+            .arg_ptr = @ptrCast(&arg),
+        });
+        try std.testing.expectEqual(@as(usize, n), peano.depth(&layouts, result.value.ptr));
+    }
+}
+
+test "trmc rewrites a construct site at the head of a str_match match edge" {
+    try expectStrMatchTokBuildsCorrectStructure(.single, .hit);
+}
+
+test "trmc rewrites a construct site at the head of a str_match_set arm" {
+    try expectStrMatchTokBuildsCorrectStructure(.set, .hit);
+}
+
+test "trmc rewrites a construct site at the head of a str_match miss edge" {
+    try expectStrMatchTokBuildsCorrectStructure(.single, .miss);
+}
+
+test "trmc rewrites a construct site at the head of a str_match_set miss edge" {
+    try expectStrMatchTokBuildsCorrectStructure(.set, .miss);
+}

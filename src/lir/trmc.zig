@@ -281,6 +281,10 @@ const Edge = union(enum) {
     switch_default: CFStmtId,
     switch_continuation: CFStmtId,
     initialized_payload_branch: struct { stmt: CFStmtId, initialized: bool },
+    str_match_hit: CFStmtId,
+    str_match_miss: CFStmtId,
+    str_match_set_arm: struct { stmt: CFStmtId, index: u32 },
+    str_match_set_miss: CFStmtId,
 };
 
 const CandidateState = enum {
@@ -572,16 +576,16 @@ const Detection = struct {
                     try work.append(gpa, .{ .stmt = s.initialized_branch, .edge = .{ .initialized_payload_branch = .{ .stmt = item.stmt, .initialized = true } } });
                 },
                 .str_match => |s| {
-                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .switch_default = item.stmt } });
-                    try work.append(gpa, .{ .stmt = s.on_match, .edge = .{ .switch_branch = .{ .stmt = item.stmt, .index = 0 } } });
+                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .str_match_miss = item.stmt } });
+                    try work.append(gpa, .{ .stmt = s.on_match, .edge = .{ .str_match_hit = item.stmt } });
                 },
                 .str_match_set => |s| {
-                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .switch_default = item.stmt } });
+                    try work.append(gpa, .{ .stmt = s.on_miss, .edge = .{ .str_match_set_miss = item.stmt } });
                     const arms = self.store.getStrMatchArms(s.arms);
                     var i = arms.len;
                     while (i > 0) {
                         i -= 1;
-                        try work.append(gpa, .{ .stmt = GuardedList.at(arms, i).on_match, .edge = .{ .switch_branch = .{ .stmt = item.stmt, .index = @intCast(i) } } });
+                        try work.append(gpa, .{ .stmt = GuardedList.at(arms, i).on_match, .edge = .{ .str_match_set_arm = .{ .stmt = item.stmt, .index = @intCast(i) } } });
                     }
                 },
                 .jump, .ret, .crash, .expect_err, .runtime_error, .comptime_exhaustiveness_failed => {},
@@ -902,9 +906,10 @@ const Detection = struct {
             .stmt_next => |stmt| self.isSharedPath(stmt),
             .join_body => |stmt| self.isSharedPath(stmt),
             .join_remainder => |stmt| self.isSharedPath(stmt),
-            inline .switch_branch, .initialized_payload_branch => |info| self.isSharedPath(info.stmt),
+            inline .switch_branch, .initialized_payload_branch, .str_match_set_arm => |info| self.isSharedPath(info.stmt),
             .switch_default => |stmt| self.isSharedPath(stmt),
             .switch_continuation => |stmt| self.isSharedPath(stmt),
+            .str_match_hit, .str_match_miss, .str_match_set_miss => |stmt| self.isSharedPath(stmt),
         };
     }
 
@@ -1481,6 +1486,13 @@ const Transform = struct {
                     switch_stmt.uninitialized_branch = replacement;
                 }
             },
+            .str_match_hit => |stmt| self.store.getCFStmtPtr(stmt).str_match.on_match = replacement,
+            .str_match_miss => |stmt| self.store.getCFStmtPtr(stmt).str_match.on_miss = replacement,
+            .str_match_set_arm => |info| {
+                const arms = self.store.getCFStmtImmediate(info.stmt).str_match_set.arms;
+                GuardedList.atPtr(self.store.getStrMatchArmsMut(arms), info.index).on_match = replacement;
+            },
+            .str_match_set_miss => |stmt| self.store.getCFStmtPtr(stmt).str_match_set.on_miss = replacement,
         }
     }
 };
