@@ -11390,6 +11390,9 @@ const Builder = struct {
             const context = &contexts[position % contexts.len];
             if (!context.completed or context.failed or context.coordinator_only) continue;
             const shard = if (context.shard) |*shard| shard else continue;
+            // Its requests are read through its lane domain, which reaches
+            // them once its epoch is absorbed.
+            if (!shardEpochReady(shard)) continue;
             const specs = shard.body_draft.sealed_template_specs.items;
             if (!context.early_scan_started) {
                 context.early_scan_started = true;
