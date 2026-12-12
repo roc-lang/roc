@@ -1275,9 +1275,7 @@ fn placePart(self: *Self, stack: *StackPlan, target: LocalId, part: LocalId, off
             .slot => .{ .part = .{ .source = root, .offset = base } },
             .view => |view| .{ .view = .{ .source = root, .offset = base + view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = base + view.offset } },
-            // The part's group holds only the part (a slot) and its views and
-            // parts: carried values are placed after every part.
-            .parameter, .carried => unreachable,
+            .parameter, .carried => unreachable, // a part's group holds only its slot, views and parts; values are carried after every part is placed
         };
     }
     self.appendMember(root, part);
@@ -1344,9 +1342,7 @@ fn placeCarry(self: *Self, stack: *StackPlan, entry: u32, target: LocalId, value
             .view => |view| .{ .view = .{ .source = root, .offset = view.offset } },
             .part => |view| .{ .part = .{ .source = root, .offset = view.offset } },
             .carried => |view| .{ .carried = .{ .source = root, .offset = view.offset } },
-            // The value is a slot of its own, and only views, parts, and
-            // values carried into it share it.
-            .parameter => unreachable,
+            .parameter => unreachable, // the value is a slot of its own, shared only by its views, parts and values carried into it
         };
     }
     self.appendMember(root, value);
