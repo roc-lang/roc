@@ -203,23 +203,30 @@ const LoadCommandWalker = struct {
     /// command is a whole number of 8-byte words, so the next one is
     /// aligned.
     fn minCommandSize(bytes: []const u8, cmd: macho.LC) u64 {
-        return switch (cmd) {
-            .SEGMENT_64 => if (bytes.len < seg_cmd_size) seg_cmd_size else seg_cmd_size + @as(u64, std.mem.bytesToValue(macho.segment_command_64, bytes[0..seg_cmd_size]).nsects) * sect_size,
-            .SYMTAB => @sizeOf(macho.symtab_command),
-            .DYSYMTAB => @sizeOf(macho.dysymtab_command),
-            .DYLD_INFO, .DYLD_INFO_ONLY => @sizeOf(macho.dyld_info_command),
-            .CODE_SIGNATURE,
-            .SEGMENT_SPLIT_INFO,
-            .FUNCTION_STARTS,
-            .DATA_IN_CODE,
-            .DYLIB_CODE_SIGN_DRS,
-            .LINKER_OPTIMIZATION_HINT,
-            .DYLD_EXPORTS_TRIE,
-            .DYLD_CHAINED_FIXUPS,
-            => @sizeOf(macho.linkedit_data_command),
-            else => @sizeOf(macho.load_command),
-        };
+        if (cmd == .SEGMENT_64) {
+            if (bytes.len < seg_cmd_size) return seg_cmd_size;
+            return seg_cmd_size + @as(u64, std.mem.bytesToValue(macho.segment_command_64, bytes[0..seg_cmd_size]).nsects) * sect_size;
+        }
+        if (cmd == .SYMTAB) return @sizeOf(macho.symtab_command);
+        if (cmd == .DYSYMTAB) return @sizeOf(macho.dysymtab_command);
+        if (cmd == .DYLD_INFO or cmd == .DYLD_INFO_ONLY) return @sizeOf(macho.dyld_info_command);
+        for (linkedit_data_commands) |linkedit_data| {
+            if (cmd == linkedit_data) return @sizeOf(macho.linkedit_data_command);
+        }
+        return @sizeOf(macho.load_command);
     }
+
+    /// The commands that are a `linkedit_data_command`.
+    const linkedit_data_commands = [_]macho.LC{
+        .CODE_SIGNATURE,
+        .SEGMENT_SPLIT_INFO,
+        .FUNCTION_STARTS,
+        .DATA_IN_CODE,
+        .DYLIB_CODE_SIGN_DRS,
+        .LINKER_OPTIMIZATION_HINT,
+        .DYLD_EXPORTS_TRIE,
+        .DYLD_CHAINED_FIXUPS,
+    };
 
     fn next(self: *LoadCommandWalker) SpliceError!?Entry {
         if (self.remaining == 0) return null;
