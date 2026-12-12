@@ -1548,26 +1548,26 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
 
         /// The fields `resetFragmentLane` returns to their initial state.
         const fragment_lane_reset_fields = [_][]const u8{
-            "codegen",                      "static_data_symbols",       "literal_symbols",            "builtin_symbols",
-            "hosted_symbols",               "local_locations",           "stack_alloca_slots",         "local_location_undo",
-            "vector_local_by_reg",          "vector_local_mask",         "residency",                  "current_proc_args",          "stmt_locations",
-            "line_entries",                 "failure_sites",             "last_call_return_offset",    "proc_registry",
-            "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",         "unwind_functions",
-            "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",           "pending_rc_calls",
-            "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",         "code_regions",
-            "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",        "assembled_proc_sources",
-            "join_point_jumps",             "join_jump_records",         "join_point_params",          "spare_proc_scope",
-            "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",      "early_return_patches",
-            "tail_exit_patches",            "stmt_states",               "cf_patches",                 "interchangeable_layouts",
-            "interchange_seen",             "interchange_pending",       "prologue_scratch",           "abi_arena",
-            "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",         "proc_has_dyn_region",
-            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",   "early_return_ret_layout",
-            "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",            "pending_overflow_result_target",
-            "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base", "message_pool",
-            "rc_queue_slot",                "message_pool_index",        "message_pool_runs",          "pending_message_addrs",
-            "message_pool_placed_len",      "image_finished",            "fragment_mode",              "fragment_source_mode",
-            "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",         "scratch_arg_locs",
-            "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
+            "codegen",                        "static_data_symbols",          "literal_symbols",           "builtin_symbols",
+            "hosted_symbols",                 "local_locations",              "stack_alloca_slots",        "local_location_undo",
+            "vector_local_by_reg",            "vector_local_mask",            "residency",                 "current_proc_args",
+            "stmt_locations",                 "line_entries",                 "failure_sites",             "last_call_return_offset",
+            "proc_registry",                  "compiled_rc_helpers",          "compiled_rc_helper_log",    "shifted_rc_helpers",
+            "unwind_functions",               "rc_helper_worklist",           "rc_helper_scheduled",       "pending_rc_addrs",
+            "pending_rc_calls",               "compiling_rc_helpers",         "pending_calls",             "pending_proc_addrs",
+            "code_regions",                   "code_refs",                    "spliced_helper_offsets",    "spliced_proc_starts",
+            "assembled_proc_sources",         "join_point_jumps",             "join_jump_records",         "join_point_params",
+            "spare_proc_scope",               "in_proc_scope",                "internal_call_patches",     "internal_addr_patches",
+            "early_return_patches",           "tail_exit_patches",            "stmt_states",               "cf_patches",
+            "interchangeable_layouts",        "interchange_seen",             "interchange_pending",       "prologue_scratch",
+            "abi_arena",                      "current_proc_arg_pop",         "caller_drives_slot",        "current_dyn_result",
+            "proc_has_dyn_region",            "carry_slot",                   "pending_cell_slot",         "early_return_result_slot",
+            "early_return_ret_layout",        "current_proc_name",            "current_proc_frame_locals", "current_stmt_id",
+            "pending_overflow_result_target", "precomputed_overflow_results", "ret_ptr_slot",              "uses_caller_stack_arg_base",
+            "message_pool",                   "rc_queue_slot",                "message_pool_index",        "message_pool_runs",
+            "pending_message_addrs",          "message_pool_placed_len",      "image_finished",            "fragment_mode",
+            "fragment_source_mode",           "fragment_context",             "assembled_symbolic_refs",   "owned_symbol_names",
+            "scratch_arg_locs",               "scratch_arg_infos",            "scratch_pass_by_ptr",       "scratch_param_num_regs",
         };
 
         comptime {
@@ -8609,7 +8609,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     },
                     // The `.general_reg` case only reads its register.
                     .reg => |reg| try self.storeWideScalarToStackOffset(dest_offset, .{ .general_reg = reg }, signedness),
-                    .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                    .imm64, .imm128 => residentImmediateLocation(),
                 },
                 .float_reg,
                 .vector_reg,
@@ -11088,7 +11088,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitMovRegReg(widths.wide64_width, low_reg, reg);
                         try self.emitSignExtendHighReg(high_reg, low_reg, signedness);
                     },
-                    .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                    .imm64, .imm128 => residentImmediateLocation(),
                 },
                 .immediate_i64 => |val| {
                     // Sign-extend to 128 bits
@@ -15709,7 +15709,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                     .reg => |src_reg| try self.emitMovRegReg(widths.scalar_width, target_reg, src_reg),
                     // Only the low word, as for `.stack_i128`.
                     .pair => |pair| try self.emitMovRegReg(widths.scalar_width, target_reg, pair.low),
-                    .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                    .imm64, .imm128 => residentImmediateLocation(),
                 },
                 .immediate_i64 => |val| {
                     try self.emitLoadImm(widths.scalar_width, target_reg, val);
@@ -15932,7 +15932,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         try self.emitStore(widths.wide64_width, stack_ptr, stack_offset, pair.low);
                         if (num_regs > 1) try self.emitStore(widths.wide64_width, stack_ptr, stack_offset + 8, pair.high);
                     },
-                    .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                    .imm64, .imm128 => residentImmediateLocation(),
                 },
                 .float_reg, .vector_reg, .immediate_f32, .immediate_f64, .noreturn => {
                     if (arg_layout == .f32) {
@@ -16414,6 +16414,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
             } else return false;
             const local_layout = self.localLayout(local);
             const width = residentWidth(self.runtimeRepresentationLayoutIdx(local_layout)).?;
+            const home_offset = stableLocationStackOffset(self.local_locations.get(key) orelse base.invariant(
+                "LirCodeGen invariant violated: resident-eligible local key {d} has no home slot",
+                .{key},
+            ));
+            // A value produced straight into the home slot needs no store.
+            var stored = false;
             const value: Residency.Value = switch (self.coerceImmediateToLayout(value_loc, local_layout)) {
                 .immediate_i64 => |imm| switch (width) {
                     .word => .{ .imm64 = imm },
@@ -16438,6 +16444,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         if (stack_loc.size != .qword) return false;
                         const home = self.allocResidentReg() orelse return false;
                         try self.codegen.emitLoadStack(widths.wide64_width, home, stack_loc.offset);
+                        stored = stack_loc.offset == home_offset;
                         break :blk .{ .reg = home };
                     },
                     .pair => return false,
@@ -16452,13 +16459,14 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         };
                         try self.codegen.emitLoadStack(widths.wide64_width, low, offset);
                         try self.codegen.emitLoadStack(widths.wide64_width, high, offset + 8);
+                        stored = offset == home_offset;
                         break :blk .{ .pair = .{ .low = low, .high = high } };
                     },
                 },
                 .resident => |source_key| blk: {
                     const source = r.residents.items[r.find(source_key).?].value;
                     switch (source) {
-                        .imm64, .imm128 => unreachable, // a lookup returns an immediate resident as its immediate
+                        .imm64, .imm128 => residentImmediateLocation(),
                         .reg => |src| {
                             if (width != .word) return false;
                             const home = self.allocResidentReg() orelse return false;
@@ -16485,7 +16493,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .value = value,
                 .end = end,
                 .only_range = span.len == 1,
-                .stored = false,
+                .stored = stored,
                 .read_in_stmt = false,
             });
             return true;
@@ -16500,6 +16508,12 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 .imm64 => |imm| .{ .immediate_i64 = imm },
                 .imm128 => |imm| .{ .immediate_i128 = imm },
             };
+        }
+
+        /// A lookup gives an immediate resident as its immediate, so no
+        /// `resident` location names one.
+        fn residentImmediateLocation() noreturn {
+            base.invariant("LirCodeGen invariant violated: a resident location names an immediate", .{});
         }
 
         fn residentValue(self: *const Self, key: u32) Residency.Value {
@@ -16795,7 +16809,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         .reg => |src| try self.emitMovRegReg(widths.wide64_width, reg, src),
                         // Only the low 64 bits, as for `.stack_i128`.
                         .pair => |pair| try self.emitMovRegReg(widths.wide64_width, reg, pair.low),
-                        .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                        .imm64, .imm128 => residentImmediateLocation(),
                     }
                     return reg;
                 },
@@ -17574,7 +17588,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                             try self.codegen.emitStoreStack(widths.wide64_width, dest_offset, pair.low);
                             try self.codegen.emitStoreStack(widths.wide64_width, dest_offset + 8, pair.high);
                         },
-                        .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                        .imm64, .imm128 => residentImmediateLocation(),
                     }
                     return;
                 },
@@ -20519,7 +20533,7 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                         const bytes: u32 = switch (self.residentValue(key)) {
                             .reg => 8,
                             .pair => 16,
-                            .imm64, .imm128 => unreachable, // a lookup gives an immediate resident as its immediate
+                            .imm64, .imm128 => residentImmediateLocation(),
                         };
                         try self.copyBytesToStackOffset(slot, info.loc, bytes);
                         break :blk slot;
