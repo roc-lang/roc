@@ -1949,8 +1949,8 @@ fn expectRootTargetHasCalls(
     try std.testing.expect(target_calls.len > 0);
 }
 
-fn nestedSite(def: postcheck.Monotype.Ast.NestedDef) ?postcheck.Monotype.Ast.NestedFn {
-    return switch (def.fn_def.fn_def) {
+fn nestedSite(template: postcheck.Monotype.Ast.FnTemplate) ?postcheck.Monotype.Ast.NestedFn {
+    return switch (template.fn_def) {
         .nested => |site| site,
         .local_template,
         .imported_template,
@@ -3311,11 +3311,13 @@ test "nested function specializations keep equal types at different sites distin
     var found_distinct_sites = false;
     const nested_defs = lowered.mono.nestedDefsView();
     for (nested_defs, 0..) |lhs, lhs_index| {
-        const lhs_site = nestedSite(lhs) orelse continue;
+        const lhs_template = lowered.mono.fnSource(lhs.fn_id);
+        const lhs_site = nestedSite(lhs_template) orelse continue;
         for (nested_defs[lhs_index + 1 ..]) |rhs| {
-            const rhs_site = nestedSite(rhs) orelse continue;
+            const rhs_template = lowered.mono.fnSource(rhs.fn_id);
+            const rhs_site = nestedSite(rhs_template) orelse continue;
             if (!sameNestedSourceSite(lhs_site, rhs_site) and
-                try lowered.mono.types.typeEql(&lowered.mono.names, lhs.fn_def.mono_fn_ty, rhs.fn_def.mono_fn_ty))
+                try lowered.mono.types.typeEql(&lowered.mono.names, lhs_template.mono_fn_ty, rhs_template.mono_fn_ty))
             {
                 found_distinct_sites = true;
             }
@@ -3345,11 +3347,13 @@ test "one nested function site specializes at multiple closed function types" {
     var found_same_site_distinct_types = false;
     const nested_defs = lowered.mono.nestedDefsView();
     for (nested_defs, 0..) |lhs, lhs_index| {
-        const lhs_site = nestedSite(lhs) orelse continue;
+        const lhs_template = lowered.mono.fnSource(lhs.fn_id);
+        const lhs_site = nestedSite(lhs_template) orelse continue;
         for (nested_defs[lhs_index + 1 ..]) |rhs| {
-            const rhs_site = nestedSite(rhs) orelse continue;
+            const rhs_template = lowered.mono.fnSource(rhs.fn_id);
+            const rhs_site = nestedSite(rhs_template) orelse continue;
             if (!sameNestedSourceSite(lhs_site, rhs_site)) continue;
-            if (lhs.fn_def.mono_fn_ty != rhs.fn_def.mono_fn_ty) {
+            if (lhs_template.mono_fn_ty != rhs_template.mono_fn_ty) {
                 found_same_site_distinct_types = true;
             }
         }
