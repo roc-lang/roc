@@ -7,6 +7,7 @@
 const std = @import("std");
 const layout = @import("layout");
 const lir = @import("lir");
+const collections = @import("collections");
 const harness = @import("lower_to_lir_harness.zig");
 
 const app_body =
@@ -29,18 +30,18 @@ const app_body =
 fn countBranching(
     store: *const lir.LirStore,
     start: lir.LIR.CFStmtId,
-    visited_procs: *std.AutoHashMapUnmanaged(lir.LirProcSpecId, void),
+    visited_procs: *collections.DenseMap(lir.LirProcSpecId, void),
 ) harness.LowerToLirHarnessError!usize {
     const gpa = std.testing.allocator;
-    var seen: std.AutoHashMapUnmanaged(lir.LIR.CFStmtId, void) = .empty;
-    defer seen.deinit(gpa);
+    var seen = collections.DenseMap(lir.LIR.CFStmtId, void).init(gpa);
+    defer seen.deinit();
     var work: std.ArrayList(lir.LIR.CFStmtId) = .empty;
     defer work.deinit(gpa);
     try work.append(gpa, start);
 
     var count: usize = 0;
     while (work.pop()) |id| {
-        if ((try seen.getOrPut(gpa, id)).found_existing) continue;
+        if ((try seen.getOrPut(id)).found_existing) continue;
         const stmt = store.getCFStmt(id);
         switch (stmt) {
             .switch_stmt,
@@ -54,7 +55,7 @@ fn countBranching(
                 count += 1;
             },
             .assign_call => |call| {
-                if (!(try visited_procs.getOrPut(gpa, call.proc)).found_existing) {
+                if (!(try visited_procs.getOrPut(call.proc)).found_existing) {
                     const callee = store.getProcSpec(call.proc);
                     if (callee.body.get()) |body| count += try countBranching(store, body, visited_procs);
                 }
@@ -96,9 +97,9 @@ fn branchingInProc(store: *const lir.LirStore, proc_name: []const u8) harness.Lo
         const name = store.procDebugName(id) orelse continue;
         if (!std.mem.eql(u8, name, proc_name)) continue;
 
-        var visited: std.AutoHashMapUnmanaged(lir.LirProcSpecId, void) = .empty;
-        defer visited.deinit(std.testing.allocator);
-        try visited.put(std.testing.allocator, id, {});
+        var visited = collections.DenseMap(lir.LirProcSpecId, void).init(std.testing.allocator);
+        defer visited.deinit();
+        try visited.put(id, {});
         return try countBranching(store, proc.body.get().?, &visited);
     }
     std.debug.print("no lowered proc named {s}\n", .{proc_name});
