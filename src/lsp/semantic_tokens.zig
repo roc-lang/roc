@@ -136,12 +136,20 @@ pub fn extractSemanticTokens(
 /// classification. The parse tree is used only to retain useful highlighting
 /// for source which did not reach CIR because parsing or canonicalization
 /// reported an error.
+///
+/// CIR regions are offsets into the module's source, whose line breaks the
+/// compiler has rewritten from CRLF to LF, so the tokens are read from that
+/// text and positioned in it. LSP positions name the same characters in the
+/// document the client holds, whichever line breaks it uses.
 pub fn extractSemanticTokensFromChecked(
     allocator: std.mem.Allocator,
-    source: []const u8,
-    info: *const LineOffsets,
     module_env: *ModuleEnv,
 ) Allocator.Error![]SemanticToken {
+    const source = module_env.common.source;
+    const line_offsets = try LineOffsets.init(allocator, source);
+    defer line_offsets.deinit();
+    const info = &line_offsets;
+
     var parse_env = ModuleEnv.init(allocator, source) catch return error.OutOfMemory;
     defer parse_env.deinit();
 

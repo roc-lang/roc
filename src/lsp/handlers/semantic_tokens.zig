@@ -35,17 +35,16 @@ pub fn handler(comptime ServerType: type) type {
                 return try ServerType.sendError(self, id, .request_failed, "document not found");
             };
 
-            // Build line info for position conversion
-            const info = try position.LineOffsets.init(self.allocator, doc.text);
-            defer info.deinit();
-
             const checked_module = try self.syntax_checker.getCheckedModuleForDocument(params.textDocument.uri, doc.text);
             defer if (checked_module) |module| module.deinit();
 
             const tokens = if (checked_module) |module|
-                try semantic_tokens.extractSemanticTokensFromChecked(self.allocator, doc.text, &info, module.module_env)
-            else
-                try semantic_tokens.extractSemanticTokens(self.allocator, doc.text, &info);
+                try semantic_tokens.extractSemanticTokensFromChecked(self.allocator, module.module_env)
+            else blk: {
+                const info = try position.LineOffsets.init(self.allocator, doc.text);
+                defer info.deinit();
+                break :blk try semantic_tokens.extractSemanticTokens(self.allocator, doc.text, &info);
+            };
             defer self.allocator.free(tokens);
 
             // Delta-encode the tokens

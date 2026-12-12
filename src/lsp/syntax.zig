@@ -1285,35 +1285,28 @@ pub const SyntaxChecker = struct {
             lookup_result_opt = cir_queries.findLookupNoWiderThan(module_env, result.region.start.offset, result.region);
         }
 
-        var hover_type_var = if (lookup_result_opt) |lookup_result|
+        const lookup_type_var = if (lookup_result_opt) |lookup_result|
             lookup_result.typeVar()
         else
             result.type_var;
 
+        // A method call shows the type the method is declared with. That type
+        // belongs to the module declaring the method, which for a builtin or an
+        // imported type is not this one, so it is written with that module's
+        // types.
+        var hover_type_var = lookup_type_var;
+        var hover_type_env = module_env;
         if (lookup_result_opt) |lookup_result| {
             switch (lookup_result) {
                 .expr => |lookup_expr_idx| {
-                    const lookup_expr = module_env.store.getSourceExpr(lookup_expr_idx);
-                    if (lookup_expr == .e_method_call) {
-                        const method_call = lookup_expr.e_method_call;
-                        const receiver_type_var = ModuleEnv.varFrom(method_call.receiver);
-                        if (resolveMethodOwnerForLookup(module_env, receiver_type_var)) |method_owner| {
-                            if (findMethodQualifiedIdent(module_env, method_owner.owner, method_call.method_name)) |qualified_ident| {
-                                if (findTypeForQualifiedIdent(module_env, qualified_ident)) |method_type_var| {
-                                    hover_type_var = method_type_var;
-                                }
-                            }
-                        }
-                    } else if (lookup_expr == .e_dispatch_call) {
-                        const method_call = lookup_expr.e_dispatch_call;
-                        const receiver_type_var = ModuleEnv.varFrom(method_call.receiver);
-                        if (resolveMethodOwnerForLookup(module_env, receiver_type_var)) |method_owner| {
-                            if (findMethodQualifiedIdent(module_env, method_owner.owner, method_call.method_name)) |qualified_ident| {
-                                if (findTypeForQualifiedIdent(module_env, qualified_ident)) |method_type_var| {
-                                    hover_type_var = method_type_var;
-                                }
-                            }
-                        }
+                    const method_type: ?MethodType = switch (module_env.store.getSourceExpr(lookup_expr_idx)) {
+                        .e_method_call => |method_call| methodDeclaredType(env, module_env, method_call.receiver, method_call.method_name),
+                        .e_dispatch_call => |method_call| methodDeclaredType(env, module_env, method_call.receiver, method_call.method_name),
+                        else => null,
+                    };
+                    if (method_type) |declared| {
+                        hover_type_var = declared.type_var;
+                        hover_type_env = declared.module_env;
                     }
                 },
                 .field_access => {},
@@ -1321,7 +1314,7 @@ pub const SyntaxChecker = struct {
         }
 
         // Format the type as a string
-        var type_writer = try module_env.initTypeWriter();
+        var type_writer = try hover_type_env.initTypeWriter();
         defer type_writer.deinit();
 
         try type_writer.write(hover_type_var, .one_line);
@@ -1331,9 +1324,9 @@ pub const SyntaxChecker = struct {
         // When we already have a lookup expression, resolve directly to avoid
         // region/offset ambiguity around delimiters.
         const documentation = if (lookup_result_opt) |lookup_result|
-            try self.resolveDocForLookup(env, build.handle, module_env, build.absolute_path, lookup_result, hover_type_var)
+            try self.resolveDocForLookup(env, build.handle, module_env, build.absolute_path, lookup_result, lookup_type_var)
         else
-            try self.findDocumentationForDeclarationName(env, build.handle, module_env, target_offset, hover_type_var);
+            try self.findDocumentationForDeclarationName(env, build.handle, module_env, target_offset, lookup_type_var);
 
         defer if (documentation) |doc| self.allocator.free(doc);
 
@@ -1552,6 +1545,23 @@ pub const SyntaxChecker = struct {
         return null;
     }
 
+    /// A method's declared type, and the checked environment it belongs to.
+    const MethodType = struct {
+        module_env: *ModuleEnv,
+        type_var: types.Var,
+    };
+
+    /// The declared type of the method `method_name` (an ident in
+    /// `module_env`) that a call on `receiver` dispatches to.
+    fn methodDeclaredType(env: *BuildEnv, module_env: *ModuleEnv, receiver: CIR.Expr.Idx, method_name: base.Ident.Idx) ?MethodType {
+        const method_owner = resolveMethodOwnerForLookup(module_env, ModuleEnv.varFrom(receiver)) orelse return null;
+        const owner_env = methodOwnerModuleEnv(env, module_env, method_owner) orelse return null;
+        const owner_method_name = owner_env.common.findIdentFrom(&module_env.common, method_name) orelse return null;
+        const qualified_ident = findMethodQualifiedIdent(owner_env, method_owner.owner, owner_method_name) orelse return null;
+        const type_var = findTypeForQualifiedIdent(owner_env, qualified_ident) orelse return null;
+        return .{ .module_env = owner_env, .type_var = type_var };
+    }
+
     /// Documentation of the method `method_name` (an ident in `module_env`)
     /// that a call on `receiver` dispatches to, read from the declaration of
     /// the receiver's checked nominal type.
@@ -1569,22 +1579,13 @@ pub const SyntaxChecker = struct {
         return try findDocForQualifiedIdent(self.allocator, owner_env, qualified_ident);
     }
 
+    const moduleEnvForIdentity = module_lookup.moduleEnvForIdentity;
+    const findModuleByContentIdentity = module_lookup.findModuleByContentIdentity;
+
     /// The checked environment of the module declaring a method owner.
     fn methodOwnerModuleEnv(env: *BuildEnv, module_env: *ModuleEnv, method_owner: MethodOwnerLookup) ?*ModuleEnv {
         if (method_owner.builtin_origin) return env.builtin_modules.builtin_module.env;
         return moduleEnvForIdentity(env, module_env, method_owner.origin_module);
-    }
-
-    /// The checked environment of the module `module_env` names by `identity`.
-    fn moduleEnvForIdentity(env: *BuildEnv, module_env: *ModuleEnv, identity: base.ModuleIdentity.Idx) ?*ModuleEnv {
-        if (identity == module_env.selfModuleIdentity()) return module_env;
-        const target_hash = module_env.moduleIdentityHash(identity);
-        const builtin_env = env.builtin_modules.builtin_module.env;
-        if (builtin_env.contentIdentityHash()) |builtin_hash| {
-            if (std.mem.eql(u8, builtin_hash, target_hash)) return builtin_env;
-        }
-        const mod_state = findModuleByContentIdentity(env, target_hash) orelse return null;
-        return mod_state.moduleEnv();
     }
 
     /// Documentation of the value an exposed-value node names: a def, or a
@@ -2014,24 +2015,6 @@ pub const SyntaxChecker = struct {
             .err,
             => return null,
         }
-    }
-
-    fn findModuleByContentIdentity(env: *BuildEnv, target_hash: *const [32]u8) ?*compile.coordinator.ModuleState {
-        const coord = env.coordinator orelse return null;
-        var pkg_it = coord.packages.iterator();
-        while (pkg_it.next()) |entry| {
-            const pkg = entry.value_ptr.*;
-            for (pkg.modules.items) |*mod| {
-                if (mod.moduleEnv()) |mod_env| {
-                    if (mod_env.contentIdentityHash()) |hash| {
-                        if (std.mem.eql(u8, hash, target_hash)) {
-                            return mod;
-                        }
-                    }
-                }
-            }
-        }
-        return null;
     }
 
     fn findTagInTypeAnno(store: *const can.NodeStore, common: *const base.CommonEnv, type_anno_idx: CIR.TypeAnno.Idx, tag_name: []const u8) ?Region {
@@ -3353,8 +3336,10 @@ pub const SyntaxChecker = struct {
 
         const module_env = build.getModuleEnv() orelse return &[_]SymbolInformation{};
 
-        // Build line offset table
-        const line_offsets = try pos.LineOffsets.init(allocator, source);
+        // Regions are offsets into the module's source, whose line breaks the
+        // compiler has rewritten from CRLF to LF, so positions are counted
+        // there rather than in the document's own text.
+        const line_offsets = try pos.LineOffsets.init(allocator, module_env.common.source);
         defer line_offsets.deinit();
 
         var symbols: std.ArrayList(SymbolInformation) = .empty;
@@ -3373,7 +3358,7 @@ pub const SyntaxChecker = struct {
         });
         for (defs_slice) |def_idx| {
             const def = module_env.store.getDef(def_idx);
-            if (extractSymbolFromDecl(module_env, def.pattern, def.expr, source, uri, &line_offsets)) |symbol| {
+            if (extractSymbolFromDecl(module_env, def.pattern, def.expr, uri, &line_offsets)) |symbol| {
                 self.logDebug(.build, "symbols: found def symbol '{s}'", .{symbol.name});
                 try appendOwnedSymbol(allocator, &symbols, symbol);
             }
@@ -3410,7 +3395,7 @@ pub const SyntaxChecker = struct {
 
             if (stmt_parts.pattern) |pattern_idx| {
                 if (stmt_parts.expr) |expr_idx| {
-                    if (extractSymbolFromDecl(module_env, pattern_idx, expr_idx, source, uri, &line_offsets)) |symbol| {
+                    if (extractSymbolFromDecl(module_env, pattern_idx, expr_idx, uri, &line_offsets)) |symbol| {
                         self.logDebug(.build, "symbols: found stmt symbol '{s}'", .{symbol.name});
                         try appendOwnedSymbol(allocator, &symbols, symbol);
                     }
@@ -3653,8 +3638,17 @@ pub const SyntaxChecker = struct {
 
         const build_has_reports = build.has_reports;
 
-        // Detect completion context from source
-        const source = override_text orelse "";
+        // Context and cursor offsets are read against the module's regions,
+        // which the compiler records in the source after rewriting CRLF line
+        // breaks to LF, so they are computed in that form of the text. An LSP
+        // position names the same character in either form.
+        const text = override_text orelse "";
+        const normalized: ?[]u8 = if (std.mem.find(u8, text, "\r\n") != null)
+            (try base.source_utils.normalizeLineEndingsAlloc(self.allocator, text)).data
+        else
+            null;
+        defer if (normalized) |copy| self.allocator.free(copy);
+        const source: []const u8 = normalized orelse text;
         const context = completion_context.detectCompletionContext(source, line, character);
 
         // Compute cursor offset for scope-based completions
@@ -3970,7 +3964,6 @@ fn extractSymbolFromDecl(
     module_env: *ModuleEnv,
     pattern_idx: CIR.Pattern.Idx,
     expr_idx: CIR.Expr.Idx,
-    _: []const u8,
     uri: []const u8,
     line_offsets: *const pos.LineOffsets,
 ) ?document_symbol_handler.SymbolInformation {

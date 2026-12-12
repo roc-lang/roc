@@ -59,6 +59,19 @@ const imported_source_template =
     \\
 ;
 
+/// A local of the imported type `Greeting`, whose method is called on line 6.
+const imported_local_source_template =
+    \\app [process_string] {{ pf: platform "{s}" }}
+    \\
+    \\import Greeting
+    \\
+    \\process_string = |input| {{
+    \\    greeting = Greeting.make(input)
+    \\    greeting.shout()
+    \\}}
+    \\
+;
+
 const greeting_source =
     \\Greeting := Str.{
     \\    make : Str -> Greeting
@@ -274,12 +287,12 @@ fn hoverOnImportedMethodShowsItsType() integration_spec.SpecError!void {
 
 fn completionListsImportedTypeMethods() integration_spec.SpecError!void {
     var fixture: Fixture = undefined;
-    try fixture.init(imported_source_template, "\n", &.{.{ .name = "Greeting.roc", .source = greeting_source }});
+    try fixture.init(imported_local_source_template, "\n", &.{.{ .name = "Greeting.roc", .source = greeting_source }});
     defer fixture.deinit();
 
-    const incomplete = try std.mem.replaceOwned(u8, test_env.allocator, fixture.source, ".shout()", ".");
+    const incomplete = try std.mem.replaceOwned(u8, test_env.allocator, fixture.source, "greeting.shout()", "greeting.");
     defer test_env.allocator.free(incomplete);
 
-    // Right after the dot in `Greeting.make(input).` on line 4.
-    try std.testing.expect(try fixture.completionOffers(incomplete, 4, 46, "shout"));
+    // Right after the dot in `greeting.` on line 6.
+    try std.testing.expect(try fixture.completionOffers(incomplete, 6, 13, "shout"));
 }

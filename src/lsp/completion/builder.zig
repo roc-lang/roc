@@ -33,6 +33,7 @@ const CompletionItemKind = completion_handler.CompletionItemKind;
 const MethodOwnerLookup = struct {
     owner: CIR.Statement.Idx,
     type_name: []const u8,
+    origin_module: base.ModuleIdentity.Idx,
     builtin_origin: bool,
 };
 
@@ -1040,12 +1041,14 @@ pub const CompletionBuilder = struct {
                 if (content.alias.source_decl.toOptional()) |source_decl| .{
                     .owner = @fromBackingInt(@intCast(source_decl)),
                     .type_name = module_env.getIdentText(content.alias.ident.ident_idx),
+                    .origin_module = content.alias.origin_module,
                     .builtin_origin = content.alias.source_decl.originIsBuiltin(),
                 } else null
             else if (std.meta.activeTag(content) == .structure and std.meta.activeTag(content.structure) == .nominal_type)
                 if (content.structure.nominal_type.sourceDeclOptional()) |source_decl| .{
                     .owner = @fromBackingInt(@intCast(source_decl)),
                     .type_name = module_env.getIdentText(content.structure.nominal_type.ident.ident_idx),
+                    .origin_module = content.structure.nominal_type.origin_module,
                     .builtin_origin = content.structure.nominal_type.originIsBuiltin(),
                 } else null
             else
@@ -1054,17 +1057,14 @@ pub const CompletionBuilder = struct {
             if (method_owner_opt) |method_owner| {
                 self.logDebug("addMethodsFromTypeVar: owner={} name={s}", .{ method_owner.owner, method_owner.type_name });
 
-                // Route builtin type methods through the builtin module env to ensure
-                // completions include real Builtin.roc backing data.
-                if (self.builtin_module_env) |builtin_env| {
-                    if (method_owner.builtin_origin) {
-                        try self.addMethodsForOwnerInEnv(builtin_env, method_owner);
-                    } else {
-                        try self.addMethodsForOwnerInEnv(module_env, method_owner);
-                    }
-                } else {
-                    try self.addMethodsForOwnerInEnv(module_env, method_owner);
-                }
+                // The owner is a statement of the module that declares the
+                // type: the builtin module for a builtin type, the imported
+                // module for an imported one.
+                const owner_env = if (method_owner.builtin_origin)
+                    self.builtin_module_env
+                else
+                    module_lookup.moduleEnvForIdentity(self.module_handle.envPtr(), module_env, method_owner.origin_module);
+                if (owner_env) |env| try self.addMethodsForOwnerInEnv(env, method_owner);
             }
 
             switch (content) {

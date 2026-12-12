@@ -11,11 +11,13 @@
 const std = @import("std");
 const can = @import("can");
 const base = @import("base");
+const compile = @import("compile");
 
 const CIR = can.CIR;
 const ModuleEnv = can.ModuleEnv;
 const NodeStore = can.NodeStore;
 const Ident = base.Ident;
+const BuildEnv = compile.BuildEnv;
 
 /// Information about a found definition.
 pub const DefinitionInfo = struct {
@@ -286,4 +288,36 @@ test "getStatementParts returns correct parts for s_break" {
     try std.testing.expect(parts.pattern == null);
     try std.testing.expect(parts.expr == null);
     try std.testing.expect(parts.expr2 == null);
+}
+
+/// The checked environment of the module `module_env` names by `identity`.
+pub fn moduleEnvForIdentity(env: *BuildEnv, module_env: *ModuleEnv, identity: base.ModuleIdentity.Idx) ?*ModuleEnv {
+    if (identity == module_env.selfModuleIdentity()) return module_env;
+    const target_hash = module_env.moduleIdentityHash(identity);
+    const builtin_env = env.builtin_modules.builtin_module.env;
+    if (builtin_env.contentIdentityHash()) |builtin_hash| {
+        if (std.mem.eql(u8, builtin_hash, target_hash)) return builtin_env;
+    }
+    const mod_state = findModuleByContentIdentity(env, target_hash) orelse return null;
+    return mod_state.moduleEnv();
+}
+
+/// The module of the build whose checked environment has the given content
+/// identity hash.
+pub fn findModuleByContentIdentity(env: *BuildEnv, target_hash: *const [32]u8) ?*compile.coordinator.ModuleState {
+    const coord = env.coordinator orelse return null;
+    var pkg_it = coord.packages.iterator();
+    while (pkg_it.next()) |entry| {
+        const pkg = entry.value_ptr.*;
+        for (pkg.modules.items) |*mod| {
+            if (mod.moduleEnv()) |mod_env| {
+                if (mod_env.contentIdentityHash()) |hash| {
+                    if (std.mem.eql(u8, hash, target_hash)) {
+                        return mod;
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }

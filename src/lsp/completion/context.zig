@@ -4,6 +4,7 @@
 //! what kind of completion is needed at a given cursor position.
 
 const std = @import("std");
+const position = @import("../position.zig");
 
 /// Completion context types
 pub const CompletionContext = union(enum) {
@@ -158,24 +159,22 @@ fn detectDotContext(source: []const u8, pos: anytype) CompletionContext {
     return result;
 }
 
-/// Compute byte offset from line and character position in source text.
-/// Converts LSP-style line/character coordinates to a byte offset.
+/// The byte offset in `source` of an LSP line/character position.
+///
+/// `character` counts UTF-16 code units, as the protocol specifies; a
+/// `character` past the end of its line means the end of that line, and a
+/// line past the last one means the end of the source.
 pub fn computeOffset(source: []const u8, line: u32, character: u32) u32 {
-    var current_line: u32 = 0;
     var line_start: usize = 0;
-
-    for (source, 0..) |c, i| {
-        if (current_line == line) {
-            line_start = i;
-            break;
-        }
-        if (c == '\n') {
-            current_line += 1;
-        }
+    var current_line: u32 = 0;
+    while (current_line < line) : (current_line += 1) {
+        const newline = std.mem.findScalarPos(u8, source, line_start, '\n') orelse return @intCast(source.len);
+        line_start = newline + 1;
     }
-
-    const offset = line_start + character;
-    return @intCast(@min(offset, source.len));
+    const line_end = std.mem.findScalarPos(u8, source, line_start, '\n') orelse source.len;
+    const text = position.trimEol(source[line_start..line_end]);
+    const column = position.utf16ColumnToByteOffset(text, character, .nearest) orelse text.len;
+    return @intCast(line_start + column);
 }
 
 // Tests
