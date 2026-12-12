@@ -245,7 +245,7 @@ const AppendSite = struct {
 /// fill limit and how many appends the rest of the loop can perform on it.
 /// Entered with `remaining` iterations left, the body runs at most
 /// `remaining` passes that end in a back edge and then one pass that leaves
-/// the loop, and each pass runs each append site at most once, so at most
+/// the loop or never ends, and each pass runs each append site at most once, so at most
 /// `back_appends * remaining + exit_appends` appends follow.
 const SlackChain = struct {
     list_param: LocalId,
@@ -254,7 +254,8 @@ const SlackChain = struct {
     sites: u32,
     /// Sites from which the loop's back edge is reachable.
     back_appends: u32,
-    /// Sites from which a statement leaving the loop is reachable.
+    /// Sites from which a statement leaving the loop is reachable, or from
+    /// which neither that nor the back edge is, so the pass never ends.
     exit_appends: u32,
 };
 
@@ -2991,16 +2992,19 @@ const Pass = struct {
     /// every loop the chain passes through: the loop's limit parameter, how
     /// many of the chain's append sites its body holds, and how many of them
     /// can run on a pass that returns to the loop's head and on a pass that
-    /// leaves the loop. Each site runs at most once per pass unless it sits
-    /// in a nested loop, which the versioning checks for itself. A loop is unbounded when its
-    /// body holds any other chain operation, or a list entering the chain,
-    /// since neither keeps the limit the head measured; a chain with element
+    /// does not (one that leaves the loop or never ends). A loop is unbounded
+    /// when one pass can run a site more than once (the site sits in a loop
+    /// nested in the body), or when its body holds any other chain operation
+    /// or a list entering the chain, since neither keeps the limit the head
+    /// measured; a chain with element
     /// overwrites or ownership queries carries owned flags and versions on
     /// those instead. An ownership transfer hands its list on unchanged, so
     /// a carried one counts as an alias does.
     fn noteSlackChains(self: *Pass, scan: *const Scan, chain_params: *collections.DenseMap(LocalId, CFStmtId), slack_params: *const collections.DenseMap(LocalId, LocalId), threads_owned: bool) ResourceError!void {
         var body_stmts = collections.DenseMap(CFStmtId, void).init(self.allocator);
         defer body_stmts.deinit();
+        var inner_joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(self.allocator);
+        defer inner_joins.deinit();
         var it = chain_params.iterator();
         while (it.next()) |entry| {
             const loop_stmt = entry.value_ptr.*;
@@ -3015,10 +3019,17 @@ const Pass = struct {
                 continue;
             }
             body_stmts.clearRetainingCapacity();
+            inner_joins.clearRetainingCapacity();
             {
                 var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, self.store.getCFStmtImmediate(loop_stmt).join.body, self.analysis);
                 defer stmts.deinit();
-                while (try stmts.next()) |stmt_id| try body_stmts.put(stmt_id, {});
+                while (try stmts.next()) |stmt_id| {
+                    try body_stmts.put(stmt_id, {});
+                    switch (self.store.getCFStmtImmediate(stmt_id).*) {
+                        .join => |inner| try inner_joins.put(inner.id, inner.body),
+                        .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
+                    }
+                }
             }
             var sites: u32 = 0;
             var back_appends: u32 = 0;
@@ -3028,9 +3039,14 @@ const Pass = struct {
                 switch (edge.kind) {
                     .append_call => if (edge.flow == .carried) {
                         sites += 1;
-                        const ends = try self.loopPassEnds(loop_stmt, edge.stmt);
+                        const ends = try self.passEnds(loop_stmt, &inner_joins, edge.stmt, .after);
+                        // A site that one pass can reach again, through a
+                        // loop nested in the body, has no bound per pass.
+                        if (ends.repeats) loop.unbounded = true;
                         if (ends.back_edge) back_appends += 1;
-                        if (ends.exit) exit_appends += 1;
+                        // A site from which no back edge is reachable runs
+                        // at most once: its pass leaves the loop or never ends.
+                        if (ends.exit or !ends.back_edge) exit_appends += 1;
                     } else {
                         loop.unbounded = true;
                     },
@@ -3054,34 +3070,34 @@ const Pass = struct {
     const PassEnds = struct {
         back_edge: bool = false,
         exit: bool = false,
+        /// The walk started after a statement and came back to it.
+        repeats: bool = false,
     };
 
-    /// How a pass through the loop's body can end once it has run `site`:
-    /// by jumping back to the loop's head, by leaving the loop (returning,
-    /// jumping to an enclosing join, or stopping), or either. Jumps to joins
-    /// declared inside the body continue into their bodies.
-    fn loopPassEnds(self: *Pass, loop_stmt: CFStmtId, site: CFStmtId) ResourceError!PassEnds {
+    /// Where a walk over one pass starts: at a statement, or just after it.
+    const PassStart = enum { at, after };
+
+    /// How a pass through the loop's body can go on from `start`: by jumping
+    /// back to the loop's head, by leaving the loop (returning, jumping to an
+    /// enclosing join, or stopping), or either, and, from just after `start`,
+    /// whether it can run `start` again. Jumps to the joins of
+    /// `inner_joins`, the joins declared inside the body by id, continue
+    /// into their bodies.
+    fn passEnds(self: *Pass, loop_stmt: CFStmtId, inner_joins: *const collections.DenseMap(LIR.JoinPointId, CFStmtId), start: CFStmtId, from: PassStart) ResourceError!PassEnds {
         const allocator = self.allocator;
         const join = self.store.getCFStmtImmediate(loop_stmt).join;
-        var inner_joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(allocator);
-        defer inner_joins.deinit();
-        {
-            var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
-            defer stmts.deinit();
-            while (try stmts.next()) |stmt_id| switch (self.store.getCFStmt(stmt_id)) {
-                .join => |inner| try inner_joins.put(inner.id, inner.body),
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
-            };
-        }
-
         var ends: PassEnds = .{};
         var work = std.ArrayList(CFStmtId).empty;
         defer work.deinit(allocator);
         var visited = collections.DenseMap(CFStmtId, void).init(allocator);
         defer visited.deinit();
-        try body_clone.appendSuccessors(self.store, &work, site, allocator);
+        switch (from) {
+            .at => try work.append(allocator, start),
+            .after => try body_clone.appendSuccessors(self.store, &work, start, allocator),
+        }
         while (work.pop()) |stmt_id| {
             if ((try visited.getOrPut(stmt_id)).found_existing) continue;
+            if (from == .after and stmt_id == start) ends.repeats = true;
             switch (self.store.getCFStmt(stmt_id)) {
                 .jump => |jump| {
                     if (jump.target == join.id) {
@@ -3152,8 +3168,7 @@ const Pass = struct {
     /// Whether the loop's body is one slack versioning may copy: every
     /// append site it holds belongs to a chain the head checks, no other
     /// promoted loop is nested in it (each level of nesting would double the
-    /// copied code), and no append site sits inside a nested loop, where it
-    /// would run more than once per iteration of the versioned loop. Unlike
+    /// copied code). Unlike
     /// flag versioning, a procedure call in the body is no obstacle: the
     /// copy removes a carried limit and a branch per append whether or not
     /// the backend can schedule the loop as one block.
@@ -3168,32 +3183,8 @@ const Pass = struct {
             for (promoted) |other| {
                 if (other != loop_stmt and other == stmt_id) return false;
             }
-            switch (self.store.getCFStmtImmediate(stmt_id).*) {
-                .join => |inner| {
-                    if (!try self.hasBackEdge(inner.body, inner.id)) continue;
-                    var inner_stmts = try body_clone.ReachableStmts.initWithScratch(self.store, inner.body, self.analysis);
-                    defer inner_stmts.deinit();
-                    while (try inner_stmts.next()) |inner_id| {
-                        if (self.append_sites.contains(inner_id)) return false;
-                    }
-                },
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .jump, .ret, .crash => {},
-            }
         }
         return true;
-    }
-
-    /// Whether some statement reachable from `body` jumps to `id`.
-    fn hasBackEdge(self: *Pass, body: CFStmtId, id: LIR.JoinPointId) ResourceError!bool {
-        var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, body, self.analysis);
-        defer stmts.deinit();
-        while (try stmts.next()) |stmt_id| {
-            switch (self.store.getCFStmtImmediate(stmt_id).*) {
-                .jump => |jump| if (jump.target == id) return true,
-                .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .ret, .crash => {},
-            }
-        }
-        return false;
     }
 
     /// The local a chain of pure aliases denotes, following at most a bounded
@@ -3245,7 +3236,8 @@ const Pass = struct {
     ///
     /// The loop head tests one `u64` parameter `c` against `n`, a literal or
     /// a value the body never defines, before anything else branches, and
-    /// exactly one arm of that test can reach a back edge: the loop continues
+    /// exactly one arm of that test can reach a back edge, counting jumps
+    /// into joins declared in the body: the loop continues
     /// while `c != n`, `c < n` or `c > n`. Every back edge writes `c` from
     /// `c + 1` or `c - 1`, all in the direction that approaches `n`, and
     /// nothing else in the body defines `c`. The remaining iterations are then
@@ -3262,6 +3254,8 @@ const Pass = struct {
         defer defs.deinit();
         var writes = std.ArrayList(CFStmtId).empty;
         defer writes.deinit(allocator);
+        var inner_joins = collections.DenseMap(LIR.JoinPointId, CFStmtId).init(allocator);
+        defer inner_joins.deinit();
         var back_edges: u32 = 0;
         {
             var stmts = try body_clone.ReachableStmts.initWithScratch(self.store, join.body, self.analysis);
@@ -3285,6 +3279,7 @@ const Pass = struct {
                         if (st.mode == .initialize_join_param) try writes.append(allocator, stmt_id);
                     },
                     .join => |inner| {
+                        try inner_joins.put(inner.id, inner.body);
                         const inner_params = self.store.getLocalSpan(inner.params);
                         for (0..GuardedList.borrowLen(inner_params)) |i| try defs.put(GuardedList.at(inner_params, i), .none);
                     },
@@ -3316,8 +3311,8 @@ const Pass = struct {
         if (GuardedList.borrowLen(branches) != 1) return null;
         const branch = GuardedList.at(branches, 0);
         if (branch.value > 1) return null;
-        const branch_continues = try self.hasBackEdge(branch.body, join.id);
-        const default_continues = try self.hasBackEdge(test_switch.default_branch, join.id);
+        const branch_continues = (try self.passEnds(loop_stmt, &inner_joins, branch.body, .at)).back_edge;
+        const default_continues = (try self.passEnds(loop_stmt, &inner_joins, test_switch.default_branch, .at)).back_edge;
         if (branch_continues == default_continues) return null;
         // The condition value under which the loop continues.
         var continue_when_true = if (branch_continues) branch.value == 1 else branch.value == 0;
@@ -4061,6 +4056,19 @@ test "promote carrier index visits reverse ordered edges once and excludes unrel
     try testing.expect(!carriers.contains(nodes[n + 1]));
 }
 
+/// Whether some statement reachable from `body` jumps to `id`.
+fn jumpsReachableFrom(store: *LirStore, body: CFStmtId, id: LIR.JoinPointId) Allocator.Error!bool {
+    var stmts = try body_clone.ReachableStmts.init(store, body);
+    defer stmts.deinit();
+    while (try stmts.next()) |stmt_id| {
+        switch (store.getCFStmtImmediate(stmt_id).*) {
+            .jump => |jump| if (jump.target == id) return true,
+            .init_uninitialized, .assign_ref, .assign_literal, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .assign_tag, .store_struct, .store_tag, .set_local, .dyn, .debug, .expect, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .incref, .decref, .decref_if_initialized, .free, .switch_stmt, .switch_initialized_payload, .str_match, .str_match_set, .join, .ret, .crash => {},
+        }
+    }
+    return false;
+}
+
 /// Compare the once-only scan against the original subtree definition, not
 /// another lexical-scope algorithm, and account for every visited statement.
 fn expectLoopScan(f: *PromoteTest, body: CFStmtId, statements: usize, jumps: usize, loops: usize) (Allocator.Error || error{TestExpectedEqual})!void {
@@ -4085,7 +4093,7 @@ fn expectLoopScan(f: *PromoteTest, body: CFStmtId, statements: usize, jumps: usi
     var found: usize = 0;
     for (scan.joins.items) |info| {
         const join = f.store.getCFStmtImmediate(info.stmt).join;
-        try testing.expectEqual(try pass.hasBackEdge(join.body, join.id), info.has_back_edge);
+        try testing.expectEqual(try jumpsReachableFrom(&f.store, join.body, join.id), info.has_back_edge);
         found += @intFromBool(info.has_back_edge);
     }
     try testing.expectEqual(loops, found);
@@ -5280,6 +5288,262 @@ test "promote keeps capacity checks when a back edge supplies an outside list" {
     try testing.expectEqual(@as(u32, 1), shape.unsafe_appends);
     try testing.expectEqual(@as(u32, 1), shape.reserves);
     try testing.expectEqual(@as(u32, 2), shape.switches);
+}
+
+test "promote budgets an append whose pass ends in a non-terminating inner loop" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const built = try CountedLoop.build(&f, 1, false);
+
+    // The body declares an inner loop `K` that never returns to `J` or
+    // leaves it, and after the loop's append a pass may append once more and
+    // then enter `K`:
+    //
+    //   loop J(out, cur):
+    //     body: join K: body: jump K
+    //           remainder: ... appended = call append(a, elem); b = ref appended
+    //             switch num_is_eq(cur, 1) {
+    //               1 => a2 = ref b; appended2 = call append(a2, elem); jump K
+    //               default => set out := b; set cur := cur1; jump J }
+    //
+    // The last pass performs two appends, so entering an unchecked copy of
+    // the body when the spare capacity merely equals the remaining
+    // iterations writes one element past the capacity. The head's dispatch
+    // must budget that extra append (or leave the loop unversioned).
+    const call = store.getCFStmt(built.append_call).assign_call;
+    const elem = GuardedList.at(store.getLocalSpan(call.args), 1);
+    const alias_b = call.next;
+    const b = store.getCFStmt(alias_b).assign_ref.target;
+    const set_out = store.getCFStmt(alias_b).assign_ref.next;
+
+    const a2 = try store.addLocal(.{ .layout_idx = f.list });
+    const appended2 = try store.addLocal(.{ .layout_idx = f.list });
+    const last = try store.addLocal(.{ .layout_idx = .u64 });
+    const hit = try store.addLocal(.{ .layout_idx = .bool });
+    const spin_id = f.freshJoinPointId();
+    const spin_body = try store.addCFStmt(.{ .jump = .{ .target = spin_id } }, .test_fixture);
+    const spin = try store.addCFStmt(.{ .join = .{
+        .id = spin_id,
+        .params = try store.addLocalSpan(&.{}),
+        .body = spin_body,
+        .remainder = store.getCFStmtImmediate(built.loop).join.body,
+    } }, .test_fixture);
+    store.getCFStmtPtr(built.loop).join.body = spin;
+    const enter_spin = try store.addCFStmt(.{ .jump = .{ .target = spin_id } }, .test_fixture);
+    const append2 = try store.addCFStmt(.{ .assign_call = .{
+        .target = appended2,
+        .proc = call.proc,
+        .args = try store.addLocalSpan(&.{ a2, elem }),
+        .next = enter_spin,
+    } }, .test_fixture);
+    const alias_a2 = try store.addCFStmt(.{ .assign_ref = .{ .target = a2, .op = .local(b), .next = append2 } }, .test_fixture);
+    const diverge = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = hit,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = alias_a2 }}),
+        .default_branch = set_out,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+    const compare = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = hit,
+        .op = .num_is_eq,
+        .rc_effect = try store.addRcEffect(LowLevelOp.num_is_eq.rcEffect()),
+        .args = try store.addLocalSpan(&.{ built.cur, last }),
+        .next = diverge,
+    } }, .test_fixture);
+    const last_lit = try store.addCFStmt(.{ .assign_literal = .{ .target = last, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = compare } }, .test_fixture);
+    store.getCFStmtPtr(alias_b).assign_ref.next = last_lit;
+
+    try run(store, &f.layouts);
+
+    // Walk the head's dispatch to the unchecked copy, if there is one. The
+    // copy may only be entered after some `spare >= k` check with a literal
+    // `k >= 1`, which reserves room for the diverging pass's extra append.
+    const head = store.getCFStmtImmediate(built.loop).join;
+    var literals = collections.DenseMap(LocalId, i128).init(testing.allocator);
+    defer literals.deinit();
+    var budgets_extra = false;
+    var reached_copy = false;
+    var cursor = head.body;
+    var steps: usize = 0;
+    while (steps < 64) : (steps += 1) {
+        switch (store.getCFStmtImmediate(cursor).*) {
+            .assign_literal => |lit| {
+                switch (lit.value) {
+                    .i128_literal => |row| try literals.put(lit.target, store.stmtRow(row).value),
+                    .i64_literal => |v| try literals.put(lit.target, v.value),
+                    else => {},
+                }
+                cursor = lit.next;
+            },
+            .assign_low_level => |ll| {
+                if (ll.op == .num_is_gte) {
+                    if (literals.get(GuardedList.at(store.getLocalSpan(ll.args), 1))) |k| {
+                        if (k >= 1) budgets_extra = true;
+                    }
+                }
+                cursor = ll.next;
+            },
+            .switch_stmt => |sw| {
+                const branches = store.getCFSwitchBranches(sw.branches);
+                if (!sw.default_is_cold or GuardedList.borrowLen(branches) != 1) break;
+                cursor = GuardedList.at(branches, 0).body;
+            },
+            .join => |inner| {
+                const shape = try appendShapeOf(store, inner.body, head.id, inner.id);
+                if (shape.jumps_to_copy == 0) {
+                    cursor = inner.remainder;
+                    continue;
+                }
+                reached_copy = shape.reserves == 0;
+                break;
+            },
+            else => break,
+        }
+    }
+    try testing.expect(reached_copy);
+    try testing.expect(budgets_extra);
+}
+
+test "promote leaves a counted loop unversioned when its exit arm returns to the head through a join" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const built = try CountedLoop.build(&f, 1, false);
+    const head_join = store.getCFStmtImmediate(built.loop).join;
+    const zero_lit = store.getCFStmt(head_join.body).assign_literal;
+    const compare = store.getCFStmt(zero_lit.next).assign_low_level;
+    const test_stmt = compare.next;
+
+    // The body declares a join `K` before the loop's exit test, and the
+    // test's exiting arm jumps to it:
+    //
+    //   loop J(out, cur):
+    //     body: join K: body: cur2 = cur - 1; set out := out; set cur := cur2; jump J
+    //           remainder: zero = 0; done = num_is_eq(cur, zero)
+    //             switch done { 1 => jump K, default => ... append ...; jump J }
+    //
+    // Once `cur` reaches zero, `K` steps it below zero and the loop goes on
+    // far past the iterations the head counted, so the spare capacity the
+    // head measured does not cover its appends.
+    const k_id = f.freshJoinPointId();
+    const one2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const cur2 = try store.addLocal(.{ .layout_idx = .u64 });
+    const kept = try store.addLocal(.{ .layout_idx = f.list });
+    const k_jump = try store.addCFStmt(.{ .jump = .{ .target = built.join_id } }, .test_fixture);
+    const k_set_cur = try store.addCFStmt(.{ .set_local = .{ .target = built.cur, .value = cur2, .mode = .initialize_join_param, .next = k_jump } }, .test_fixture);
+    const k_set_out = try store.addCFStmt(.{ .set_local = .{ .target = built.out, .value = kept, .mode = .initialize_join_param, .next = k_set_cur } }, .test_fixture);
+    const k_alias = try store.addCFStmt(.{ .assign_ref = .{ .target = kept, .op = .local(built.out), .next = k_set_out } }, .test_fixture);
+    const k_step = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = cur2,
+        .op = .num_int_sub_wrap,
+        .rc_effect = try store.addRcEffect(LowLevelOp.num_int_sub_wrap.rcEffect()),
+        .args = try store.addLocalSpan(&.{ built.cur, one2 }),
+        .next = k_alias,
+    } }, .test_fixture);
+    const k_body = try store.addCFStmt(.{ .assign_literal = .{ .target = one2, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = k_step } }, .test_fixture);
+    const k = try store.addCFStmt(.{ .join = .{
+        .id = k_id,
+        .params = try store.addLocalSpan(&.{}),
+        .body = k_body,
+        .remainder = head_join.body,
+    } }, .test_fixture);
+    store.getCFStmtPtr(built.loop).join.body = k;
+    const enter_k = try store.addCFStmt(.{ .jump = .{ .target = k_id } }, .test_fixture);
+    const sw = store.getCFStmtPtr(test_stmt);
+    const branches = store.getCFSwitchBranches(sw.switch_stmt.branches);
+    sw.switch_stmt.branches = try store.addCFSwitchBranches(&.{.{ .value = GuardedList.at(branches, 0).value, .body = enter_k }});
+
+    try run(store, &f.layouts);
+    const head = store.getCFStmtImmediate(built.loop).join;
+    const no_copy: LIR.JoinPointId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
+    const shape = try appendShapeOf(store, head.body, head.id, no_copy);
+    try testing.expectEqual(AppendShape{ .switches = 2, .unsafe_appends = 1, .reserves = 1, .jumps_to_head = 2 }, shape);
+}
+
+test "promote leaves a counted loop unversioned when an append repeats through a loop of joins" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+    const built = try CountedLoop.build(&f, 1, false);
+
+    // The loop's continuing arm enters `L`, which appends and may go back to
+    // `L` through `M`, so one pass can run the append many times. Neither
+    // join's own body jumps to it:
+    //
+    //   loop J(out, cur):
+    //     body: join M(m): body: set lst := m; jump L
+    //           remainder: join L(lst): body: ... a = ref lst; appended = append(a, elem); b = ref appended
+    //                                     switch num_is_eq(cur, 1) {
+    //                                       1 => set m := b; jump M
+    //                                       default => set out := b; set cur := cur1; jump J }
+    //             remainder: zero = 0; done = num_is_eq(cur, zero)
+    //               switch done { 1 => ret out, default => set lst := out; jump L }
+    const head_join = store.getCFStmtImmediate(built.loop).join;
+    const zero_lit = store.getCFStmt(head_join.body).assign_literal;
+    const test_stmt = store.getCFStmt(zero_lit.next).assign_low_level.next;
+    const continue_arm = store.getCFStmt(test_stmt).switch_stmt.default_branch;
+    const decrement = store.getCFStmt(continue_arm).assign_literal.next;
+    const elem_lit = store.getCFStmt(decrement).assign_low_level.next;
+    const alias_a = store.getCFStmt(elem_lit).assign_literal.next;
+    const alias_b = store.getCFStmt(built.append_call).assign_call.next;
+    const b = store.getCFStmt(alias_b).assign_ref.target;
+    const set_out = store.getCFStmt(alias_b).assign_ref.next;
+
+    const l_id = f.freshJoinPointId();
+    const m_id = f.freshJoinPointId();
+    const lst = try store.addLocal(.{ .layout_idx = f.list });
+    const m = try store.addLocal(.{ .layout_idx = f.list });
+    const last = try store.addLocal(.{ .layout_idx = .u64 });
+    const hit = try store.addLocal(.{ .layout_idx = .bool });
+    store.getCFStmtPtr(alias_a).assign_ref.op = .local(lst);
+
+    const enter_m = try store.addCFStmt(.{ .jump = .{ .target = m_id } }, .test_fixture);
+    const set_m = try store.addCFStmt(.{ .set_local = .{ .target = m, .value = b, .mode = .initialize_join_param, .next = enter_m } }, .test_fixture);
+    const again = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = hit,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 1, .body = set_m }}),
+        .default_branch = set_out,
+        .default_is_cold = false,
+        .continuation = null,
+    } }, .test_fixture);
+    const compare = try store.addCFStmt(.{ .assign_low_level = .{
+        .target = hit,
+        .op = .num_is_eq,
+        .rc_effect = try store.addRcEffect(LowLevelOp.num_is_eq.rcEffect()),
+        .args = try store.addLocalSpan(&.{ built.cur, last }),
+        .next = again,
+    } }, .test_fixture);
+    const last_lit = try store.addCFStmt(.{ .assign_literal = .{ .target = last, .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } }, .next = compare } }, .test_fixture);
+    store.getCFStmtPtr(alias_b).assign_ref.next = last_lit;
+    const l = try store.addCFStmt(.{ .join = .{
+        .id = l_id,
+        .params = try store.addLocalSpan(&.{lst}),
+        .body = continue_arm,
+        .remainder = head_join.body,
+    } }, .test_fixture);
+    const m_jump = try store.addCFStmt(.{ .jump = .{ .target = l_id } }, .test_fixture);
+    const m_body = try store.addCFStmt(.{ .set_local = .{ .target = lst, .value = m, .mode = .initialize_join_param, .next = m_jump } }, .test_fixture);
+    const m_join = try store.addCFStmt(.{ .join = .{
+        .id = m_id,
+        .params = try store.addLocalSpan(&.{m}),
+        .body = m_body,
+        .remainder = l,
+    } }, .test_fixture);
+    store.getCFStmtPtr(built.loop).join.body = m_join;
+    const enter_l = try store.addCFStmt(.{ .jump = .{ .target = l_id } }, .test_fixture);
+    store.getCFStmtPtr(test_stmt).switch_stmt.default_branch = try store.addCFStmt(.{ .set_local = .{ .target = lst, .value = built.out, .mode = .initialize_join_param, .next = enter_l } }, .test_fixture);
+
+    try run(store, &f.layouts);
+
+    // Promoted, so the append checks its limit, but not versioned: no copy
+    // runs it unchecked.
+    const head = store.getCFStmtImmediate(built.loop).join;
+    try testing.expectEqual(@as(usize, 3), store.getLocalSpan(head.params).len);
+    const no_copy: LIR.JoinPointId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
+    const shape = try appendShapeOf(store, head.body, head.id, no_copy);
+    try testing.expectEqual(AppendShape{ .switches = 3, .unsafe_appends = 1, .reserves = 1, .jumps_to_head = 1 }, shape);
 }
 
 fn expectSlackVersioned(store: *LirStore, built: CountedLoop) (Allocator.Error || error{ TestExpectedEqual, TestUnexpectedResult })!void {
