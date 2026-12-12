@@ -2939,7 +2939,10 @@ pub const Builder = struct {
             const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
             try self.emitEntry(.{ .assign_ref = .{ .target = desc, .op = LIR.RefOp.local(full_desc), .next = undefined } });
         }
-        self.store.getLocalPtr(record).product = try self.productShapeFields(1, worker.params, &.{}, &.{});
+        // Computed before taking the record's pointer: materializing field
+        // descriptors adds locals, which can move the local store.
+        const product = try self.productShapeFields(1, worker.params, &.{}, &.{});
+        self.store.getLocalPtr(record).product = product;
         return record;
     }
 
