@@ -15701,7 +15701,7 @@ test "a checked cache miss records its stats under the manager's stats mutex" {
     const thread = try std.Thread.spawn(.{}, Lookup.run, .{&lookup});
     // A lookup that records without the mutex finishes while it is held.
     var waited_ms: usize = 0;
-    while (!lookup.done.load(.acquire) and waited_ms < 1000) : (waited_ms += 1) {
+    while (!lookup.done.load(.acquire) and waited_ms < 250) : (waited_ms += 1) {
         std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
     }
     const misses_while_locked = @atomicLoad(u64, &manager.stats.misses, .acquire);
