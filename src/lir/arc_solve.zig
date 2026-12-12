@@ -3511,17 +3511,18 @@ fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow
     };
 }
 
-/// One write of a pure same-value alias into a join parameter, as dense
-/// indices: the parameter and the value the write names.
-const JoinParamWrite = struct { target: u32, source: u32 };
+/// One write of a pure same-value alias into a local bound more than once (a
+/// join parameter, or a result local each branch writes before returning
+/// it), as dense indices: the local and the value the write names.
+const MultiDefWrite = struct { target: u32, source: u32 };
 
-fn joinParamWrite(solver: *const Solver, fact: BindingFact) ?JoinParamWrite {
+fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
     const edge = switch (fact) {
         .alias, .join_write => |edge| edge,
         .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection, .immortal, .aggregate_unit, .call_result => return null,
     };
     const target = solver.domain.indexOf(edge.target) orelse return null;
-    if (!solver.join_param.isSet(target)) return null;
+    if (solver.defs[target] != .multi) return null;
     const source = solver.domain.indexOf(edge.source) orelse return null;
     return .{ .target = target, .source = source };
 }
@@ -3612,25 +3613,27 @@ fn solveParameterModes(solver: *Solver, graph: *const ParamModeGraph) SolveError
     // A returned truncation must transfer ownership too: lending its input
     // and retaining at the return would discard a unique buffer's capacity.
     // The returned value reaches the truncation through pure same-value
-    // aliases and through the join parameters a value join writes them
-    // into, each write naming one alias source of the parameter. Ordinary
-    // payload reads and same-value returns retain their borrow rules.
-    const join_offsets = try solver.allocator.alloc(u32, local_count + 1);
-    defer solver.allocator.free(join_offsets);
-    @memset(join_offsets, 0);
+    // aliases and through the locals bound more than once that they are
+    // written into (a value join's parameters, and a result local each
+    // branch writes before returning it), each write naming one alias
+    // source of the local. Ordinary payload reads and same-value returns
+    // retain their borrow rules.
+    const def_offsets = try solver.allocator.alloc(u32, local_count + 1);
+    defer solver.allocator.free(def_offsets);
+    @memset(def_offsets, 0);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_offsets[edge.target + 1] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_offsets[edge.target + 1] += 1;
     }
-    for (1..join_offsets.len) |index| join_offsets[index] += join_offsets[index - 1];
-    const join_sources = try solver.allocator.alloc(u32, join_offsets[local_count]);
-    defer solver.allocator.free(join_sources);
-    const join_fill = try solver.allocator.dupe(u32, join_offsets[0..local_count]);
-    defer solver.allocator.free(join_fill);
+    for (1..def_offsets.len) |index| def_offsets[index] += def_offsets[index - 1];
+    const def_sources = try solver.allocator.alloc(u32, def_offsets[local_count]);
+    defer solver.allocator.free(def_sources);
+    const def_fill = try solver.allocator.dupe(u32, def_offsets[0..local_count]);
+    defer solver.allocator.free(def_fill);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_sources[join_fill[edge.target]] = edge.source;
-        join_fill[edge.target] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_sources[def_fill[edge.target]] = edge.source;
+        def_fill[edge.target] += 1;
     }
     var returned_aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
     defer returned_aliases.deinit(solver.allocator);
@@ -3649,7 +3652,7 @@ fn solveParameterModes(solver: *Solver, graph: *const ParamModeGraph) SolveError
                 break;
             }
             if (solver.defs[cursor] == .multi) {
-                try returned_work.appendSlice(solver.allocator, join_sources[join_offsets[cursor]..join_offsets[cursor + 1]]);
+                try returned_work.appendSlice(solver.allocator, def_sources[def_offsets[cursor]..def_offsets[cursor + 1]]);
                 break;
             }
             cursor = solver.alias_source[cursor].get() orelse break;
@@ -7113,6 +7116,8 @@ fn computeUniquenessDetailed(
     defer join_incoming_stmts.deinit(allocator);
     var join_targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
     defer join_targets.deinit(allocator);
+    var returned = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    defer returned.deinit(allocator);
     var field_stores = std.ArrayList(FieldStoreEdge).empty;
     defer field_stores.deinit(allocator);
     var mask_aliases = std.ArrayList(MaskAliasEdge).empty;
@@ -7617,7 +7622,10 @@ fn computeUniquenessDetailed(
             },
             // Returning is the value's consuming use: the unit moves to the
             // caller, which feeds the per-proc unique-return solve.
-            .ret => |ret_stmt| try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index)),
+            .ret => |ret_stmt| {
+                try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index));
+                if (marks.indexOf(ret_stmt.value)) |value| returned.set(value);
+            },
             .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| {
                 try marks.consumeAt(allocator, &consumes, message, @intCast(stmt_index));
             },
@@ -7741,6 +7749,12 @@ fn computeUniquenessDetailed(
     // definitions aliasing one source bind the same value whichever runs --
     // emission unshares a statement suffix that several paths reach into one
     // copy per path -- so each is its own transfer edge from that source.
+    // A returned local bound more than once is the result cell of the
+    // conditional whose arms each assign it and return it, exactly as a join
+    // result cell is the parameter its arms assign before jumping.
+    returned.setIntersection(multi_def);
+    join_targets.setUnion(returned);
+
     const cell_edge_counts = try allocator.alloc(u32, local_count);
     defer allocator.free(cell_edge_counts);
     @memset(cell_edge_counts, 0);
@@ -9053,6 +9067,96 @@ test "uniqueness seed masks compose through direct calls" {
     var metrics: UniquenessMetrics = .{};
     try UniquenessOracleState.compare(&f, rc, &solution, .none, &metrics);
     try std.testing.expectEqual(@as(arc_sig.ParamMask, 0b01), solution.unique_seed_masks[@backingInt(top)]);
+}
+
+test "uniqueness keeps the origin of a result each branch assigns and returns" {
+    // An `if` whose value the procedure returns assigns its result in each
+    // branch and returns it there: one branch aliases a fresh list, the
+    // other builds one. Whichever branch ran, the returned value is fresh.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const flag = try f.local(.u8);
+    const fresh = try f.local(f.list);
+    const result = try f.local(f.list);
+    const aliased = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = fresh,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_ref = .{ .target = result, .op = .local(fresh), .next = try f.ret(result) } }, .test_fixture),
+    } }, .test_fixture);
+    const built = try f.store.addCFStmt(.{ .assign_list = .{ .target = result, .elems = try f.store.addLocalSpan(&.{}), .next = try f.ret(result) } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = aliased }}),
+        .default_branch = built,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.list);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+}
+
+test "uniqueness keeps the fields of a record each branch assigns and returns" {
+    // One branch returns a callee's fresh pair and the other builds a fresh
+    // pair, each assigning the returned result directly: both fields are
+    // fresh on either branch.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const callee_first = try f.local(f.list);
+    const callee_second = try f.local(f.list);
+    const callee_pair = try f.local(f.pair);
+    const callee_body = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = callee_first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = callee_second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = callee_pair, .fields = try f.store.addLocalSpan(&.{ callee_first, callee_second }), .next = try f.ret(callee_pair) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const callee = try f.proc(&.{}, callee_body, f.pair);
+
+    const flag = try f.local(.u8);
+    const first = try f.local(f.list);
+    const second = try f.local(f.list);
+    const result = try f.local(f.pair);
+    const from_call = try f.call(result, callee, &.{}, try f.ret(result));
+    const built = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = result, .fields = try f.store.addLocalSpan(&.{ first, second }), .next = try f.ret(result) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = built }}),
+        .default_branch = from_call,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.pair);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(callee).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(callee).ret_unique_fields);
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(proc).ret_unique_fields);
 }
 
 test "uniqueness vetoes a join cell's field that a call definition does not vouch for" {

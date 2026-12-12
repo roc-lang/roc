@@ -558,7 +558,8 @@ const BorrowChildEdge = struct { local: u32, next: OptionalU32 };
 
 /// A tag union whose stored units may be taken through one payload view. Any
 /// occurrence of the root other than its definition, a discriminant read, a
-/// borrowed pure alias, or the view itself disqualifies it.
+/// borrowed pure alias, the view itself, or an operand-position whole use
+/// disqualifies it.
 const UnionRoot = struct {
     /// The latest definition, present once `def_count` is nonzero.
     def_stmt: collections.OptionalId(LIR.CFStmtId) = .none,
@@ -572,6 +573,17 @@ const UnionRoot = struct {
     view: OptionalU32 = .none,
     variant_index: u32 = 0,
     tag_discriminant: u32 = 0,
+    /// Statements consuming or observing the union as one value: moved into
+    /// an aggregate or a call, returned, join-carried, or bound by an owned
+    /// same-value binding. Each observes every slot of the payload view, so
+    /// the payload view's dataflow rejects any take that could run before
+    /// one, exactly as it does for a struct container's whole uses.
+    whole_uses: std.ArrayList(LIR.CFStmtId) = .empty,
+    /// Call and low-level results solved borrowed from the union as one
+    /// value. Each mention of one, and of every binding borrowed onward from
+    /// it, observes every slot of the payload view, exactly as a struct
+    /// container's lent results do.
+    lent_results: std.ArrayList(LIR.LocalId) = .empty,
 };
 
 /// The nearest candidate above an access-path read, once a walk has passed
@@ -720,6 +732,11 @@ const Analysis = struct {
             candidate.lent_results.deinit(self.gpa);
         }
         self.view_candidates.deinit(self.gpa);
+        var union_roots = self.union_roots.valueIterator();
+        while (union_roots.next()) |entry| {
+            entry.whole_uses.deinit(self.gpa);
+            entry.lent_results.deinit(self.gpa);
+        }
         self.union_roots.deinit(self.gpa);
         self.view_root.deinit(self.gpa);
         self.alias_root.deinit(self.gpa);
@@ -842,7 +859,7 @@ const Analysis = struct {
     /// eligible; the dataflow rejects takes that could run before it.
     fn useWholeAt(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
         try self.noteMention(stmt, local);
-        try self.touchUnion(local);
+        try self.useUnionWholeAt(local, stmt);
         if (self.isView(local)) {
             try self.viewCandidateOf(local).whole_uses.append(self.gpa, stmt);
             return;
@@ -859,6 +876,10 @@ const Analysis = struct {
         if (!self.rc_local[@backingInt(target)] or !self.solution.isBorrowed(target)) return;
         const lender = self.solution.borrowSourceOf(target) orelse return;
         const root = self.solution.unitLocalOf(lender);
+        if (self.unionRootOf(root)) |root_index| {
+            const entry = try self.unionEntryOf(root_index);
+            try entry.lent_results.append(self.gpa, target);
+        }
         const candidate = (try self.entryOf(root)) orelse return;
         try candidate.lent_results.append(self.gpa, target);
     }
@@ -918,6 +939,20 @@ const Analysis = struct {
         const root_index = self.unionRootOf(local) orelse self.unionViewOf(local) orelse return;
         const entry = try self.unionEntryOf(root_index);
         entry.disqualified = true;
+    }
+
+    /// An operand-position whole use of a tag union root (or of an alias
+    /// sharing its unit) keeps it eligible: the payload view's dataflow
+    /// rejects every take that could run before the use. A tag-union view
+    /// holds no unit until its container commits its take, so a whole use
+    /// of one ends its chance to dismantle.
+    fn useUnionWholeAt(self: *Analysis, local: LIR.LocalId, stmt: LIR.CFStmtId) Error!void {
+        if (self.unionRootOf(local)) |root_index| {
+            const entry = try self.unionEntryOf(root_index);
+            try entry.whole_uses.append(self.gpa, stmt);
+            return;
+        }
+        try self.touchUnion(local);
     }
 
     /// An owned projection of the complete active payload can spend the union's
@@ -1057,9 +1092,12 @@ const Analysis = struct {
         // is a view of its one slot: nothing reads through it except an
         // ownership-complete payload view, which carries the union's whole
         // unit, so it is held exactly when that payload reaches a consuming
-        // operand, and it dismantles no further.
+        // operand, and it dismantles no further. A boxable field is no view:
+        // its slots can sit in one recursion box, which only a take of the
+        // whole field releases.
         const target_layout_tag = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag;
         const view = self.state[target_index] == .unknown and
+            !ProductFields.of(self.store, self.layouts, source).?.at(field_idx).boxable and
             self.rc_local[target_index] and
             self.solution.isBorrowed(target) and
             !self.is_param[target_index] and
@@ -1178,7 +1216,7 @@ const Analysis = struct {
             const union_alias = self.solution.isBorrowed(target) and
                 self.unionRootOf(source) != null and
                 self.unionRootOf(source) == self.unionRootOf(target);
-            if (!union_alias) try self.touchUnion(source);
+            if (!union_alias) try self.useUnionWholeAt(source, stmt);
             // Binding the alias reads the source's stored units here.
             try self.noteMention(stmt, source);
             if (try self.entryOf(root)) |candidate| try candidate.whole_uses.append(self.gpa, stmt);
@@ -1762,6 +1800,10 @@ const ReadKind = struct {
     visited: bool = false,
     /// A consuming operand of a borrowed read's binding rather than a read.
     site: bool = false,
+    /// A whole use of the tag union a payload view dismantles, and nothing
+    /// else. The flow follows every path from the view's definition, so a
+    /// use it never reaches runs after no take and observes nothing taken.
+    union_whole_use: bool = false,
 };
 
 /// A statement that gives a receiver one unit of every field of the
@@ -3076,6 +3118,19 @@ fn forestHasOperandSite(
         for (analysis.mentions.group(borrower)) |mention| {
             const stmt: LIR.CFStmtId = @fromBackingInt(mention);
             if (operandSiteUse(store, solution, analysis, owner, param_benefits, rc_local, forest_mark, root, stmt) != null) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether a member of the marked borrow forest is returned. In an owned
+/// emission of a procedure whose borrowed return its parameter lends, that
+/// return owns its value, so it consumes the field the forest reads.
+fn forestReturns(store: *const LirStore, analysis: *const Analysis, forest: []const u32, forest_mark: []const bool) bool {
+    for (forest) |borrower| {
+        for (analysis.mentions.group(borrower)) |mention| {
+            const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
+            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)]) return true;
         }
     }
     return false;
@@ -4416,7 +4471,15 @@ pub fn compute(
                         local);
                 for (candidate.reads.items) |read| {
                     var demanded = false;
-                    if (read.view and solution.isBorrowed(read.target)) {
+                    // An owned emission of a procedure whose parameter
+                    // lends its borrowed return owns that return, so a
+                    // field the return carries leaves the parameter there.
+                    if (container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
+                        try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
+                        demanded = forestReturns(store, &analysis, forest.items, forest_mark);
+                        for (forest.items) |borrower| forest_mark[borrower] = false;
+                    }
+                    if (!demanded and read.view and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;
@@ -4523,7 +4586,9 @@ pub fn compute(
                     }
                     // A whole use behaves like a borrow of every field at once: no take
                     // may run before it on any path, so the value it moves or observes
-                    // is the intact container.
+                    // is the intact container. A whole use of the union a payload
+                    // view dismantles is a whole use of the view's slots.
+                    const union_whole_uses: []const LIR.CFStmtId = if (union_root) |root_entry| root_entry.whole_uses.items else &.{};
                     for (candidate.whole_uses.items) |stmt| {
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
@@ -4533,11 +4598,22 @@ pub fn compute(
                             slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false };
                         }
                     }
+                    for (union_whole_uses) |stmt| {
+                        const slot = try read_kinds.getOrPut(stmt);
+                        if (slot.found_existing) {
+                            slot.value_ptr.bit = ~@as(u64, 0);
+                            slot.value_ptr.consuming = false;
+                            slot.value_ptr.union_whole_use = false;
+                        } else {
+                            slot.value_ptr.* = .{ .bit = ~@as(u64, 0), .consuming = false, .union_whole_use = true };
+                        }
+                    }
                     // A result lent by the container as one value reads stored
                     // units the lender does not name, so each mention of it, and
                     // of every binding borrowed onward from it, is a borrow of
                     // every field at once, exactly like a whole use.
-                    for (candidate.lent_results.items) |lent| {
+                    const union_lent_results: []const LIR.LocalId = if (union_root) |root_entry| root_entry.lent_results.items else &.{};
+                    for ([_][]const LIR.LocalId{ candidate.lent_results.items, union_lent_results }) |lent_results| for (lent_results) |lent| {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(lent));
                         for (forest.items) |borrower| {
                             forest_mark[borrower] = false;
@@ -4545,7 +4621,7 @@ pub fn compute(
                                 try read_kinds.put(@fromBackingInt(mention), .{ .bit = ~@as(u64, 0), .consuming = false });
                             }
                         }
-                    }
+                    };
                     // A borrowed field read binds a name that reads the field's stored
                     // unit at every later mention, without holding a unit of its own, and
                     // every binding borrowed onward from it does the same. Each such
@@ -4582,6 +4658,7 @@ pub fn compute(
                                     else
                                         null;
                                     const slot = try read_kinds.getOrPut(stmt);
+                                    if (slot.found_existing) slot.value_ptr.union_whole_use = false;
                                     if (site_use) |use| {
                                         if (!slot.found_existing) {
                                             slot.value_ptr.* = .{ .bit = bit, .consuming = true, .site = true };
@@ -4794,7 +4871,7 @@ pub fn compute(
                         // its field keeps ordinary retains and residual release.
                         var kinds_it = read_kinds.valueIterator();
                         while (kinds_it.next()) |kind| {
-                            if (!kind.visited) poison |= kind.bit;
+                            if (!kind.visited and !kind.union_whole_use) poison |= kind.bit;
                         }
 
                         poison |= forced_poison;
