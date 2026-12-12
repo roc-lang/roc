@@ -2381,10 +2381,11 @@ fn scanPackageExposes(allocator: Allocator, gpa: Allocator, src: []const u8) All
     const ast = try parse.file(gpa, &env);
     defer ast.deinit();
 
-    const exposes = switch (ast.store.getHeader(ast.store.getFile().header)) {
-        .package => |p| p.exposes,
-        else => base.invariant("a package header that parses alone parses as a package header at the start of its file", .{}),
-    };
+    // A package header that parses alone parses the same way at the start of
+    // its file.
+    const header = ast.store.getHeader(ast.store.getFile().header);
+    std.debug.assert(header == .package);
+    const exposes = header.package.exposes;
     var surface = module_discovery.extractPublicSurface(ast, exposes, .package, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ImportEscapesPackageRoot => return .escapes_package_root,
