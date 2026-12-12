@@ -3062,24 +3062,16 @@ fn testWrapperUnionUse(use: WrapperUnionUse) TestError!void {
     var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
     defer walk.deinit();
     while (try walk.next()) |stmt_id| {
-        switch (store.getCFStmt(stmt_id)) {
-            .assign_tag => |assign| if (assign.target == param) {
-                union_defs += 1;
-            },
-            .join => |join| {
-                const params = store.getLocalSpan(join.params);
-                for (0..params.len) |index| {
-                    if (GuardedList.at(params, index) == param) union_defs += 1;
-                }
-            },
-            .decref => |release| if (release.value == param) {
-                wrapper_uses += 1;
-            },
-            .assign_ref => |assign| if (assign.op.kind == .tag_payload and assign.op.source == param) {
-                wrapper_uses += 1;
-            },
-            else => {},
+        const stmt = store.getCFStmt(stmt_id);
+        if (stmt == .assign_tag and stmt.assign_tag.target == param) union_defs += 1;
+        if (stmt == .join) {
+            const params = store.getLocalSpan(stmt.join.params);
+            for (0..params.len) |index| {
+                if (GuardedList.at(params, index) == param) union_defs += 1;
+            }
         }
+        if (stmt == .decref and stmt.decref.value == param) wrapper_uses += 1;
+        if (stmt == .assign_ref and stmt.assign_ref.op.kind == .tag_payload and stmt.assign_ref.op.source == param) wrapper_uses += 1;
     }
     try testing.expectEqual(@as(u32, 1), wrapper_uses);
     try testing.expect(union_defs > 0);
