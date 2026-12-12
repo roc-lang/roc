@@ -5308,7 +5308,7 @@ test "promote budgets an append whose pass ends in a non-terminating inner loop"
     // The last pass performs two appends, so entering an unchecked copy of
     // the body when the spare capacity merely equals the remaining
     // iterations writes one element past the capacity. The head's dispatch
-    // must budget that extra append (or leave the loop unversioned).
+    // must budget that extra append.
     const call = store.getCFStmt(built.append_call).assign_call;
     const elem = GuardedList.at(store.getLocalSpan(call.args), 1);
     const alias_b = call.next;
