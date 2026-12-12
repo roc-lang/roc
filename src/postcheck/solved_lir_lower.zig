@@ -3032,7 +3032,7 @@ const Lowerer = struct {
         switch (source_fn.body) {
             .roc => |body_expr| {
                 const tail_calls = &self.tail_call_scratch;
-                tail_calls.reset(proc_id, self.next_join_point);
+                tail_calls.reset(proc_id);
                 const saved_tail_builder = self.result.store.tail_call_builder;
                 self.result.store.tail_call_builder = tail_calls;
                 defer self.result.store.tail_call_builder = saved_tail_builder;

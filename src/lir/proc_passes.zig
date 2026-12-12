@@ -59,8 +59,8 @@ pub fn fusible(phase: Phase) bool {
 /// Whether a phase allocates fresh join identities.
 fn allocatesJoins(phase: Phase) bool {
     return switch (phase) {
-        .tag_fusion, .range => true,
-        .branch_expectation, .trmc, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
+        .trmc, .tag_fusion, .range => true,
+        .branch_expectation, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
 
@@ -264,7 +264,7 @@ const TaskContext = struct {
         };
         switch (phase) {
             .branch_expectation => try BranchExpectation.runProc(shard, self.proc, scratch_allocator),
-            .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane)),
+            .trmc => self.trmc_report = try Trmc.runProcWithScratch(shard, self.layouts, self.proc, try laneScratch(Trmc.LaneScratch, lane), next_join),
             .tag_fusion => {
                 var joins = BodyClone.JoinParamIndex.init(scratch_allocator);
                 defer joins.deinit();

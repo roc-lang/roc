@@ -1136,10 +1136,9 @@ pub const PendingDrive = enum(u8) {
 /// frame-replacing calls. It names the group only; it is not a procedure id.
 pub const TailGroupId = enum(u32) { _ };
 
-/// Producer-proven sites and their reserved loop identity, consumed before ARC.
+/// Producer-proven self-tail sites, consumed by TRMC before ARC.
 pub const TailCalls = struct {
     head: CFStmtId,
-    loop: JoinPointId,
     /// The statement the loop begins at, when it is not the body's first:
     /// the statements before it run once per call.
     entry: collections.OptionalId(CFStmtId) = .none,

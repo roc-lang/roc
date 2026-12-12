@@ -26718,9 +26718,10 @@ body and prepare no layouts from an earlier phase's output
 (`ProcPasses.fusible`: every phase but loop append promotion) form one
 segment. TRMC and box reuse prepare their layouts from procedure signatures,
 which no phase changes. A segment holding a phase that allocates fresh join
-identities (tag-case fusion, range proving) inventories the join-ID domain
-once; each later phase of a task continues from the identities the earlier
-ones took, and the commit rebases every one of them. A
+identities (TRMC for the loop it builds, tag-case fusion, range proving)
+inventories the join-ID domain once; each later phase of a task continues
+from the identities the earlier ones took, and the commit rebases every one
+of them. A
 segment clones each procedure once, runs each of its phases the procedure's
 shapes admit on that one shard, checking admission against the shapes the
 shard has gained, and commits once: each phase therefore reads exactly what
