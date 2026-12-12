@@ -44,13 +44,23 @@ pub const Phase = enum {
 pub const phase_count = @typeInfo(Phase).@"enum".field_names.len;
 
 /// Phases a segment may hold several of: none reads another procedure's
-/// body, allocates fresh join identities, or prepares layouts from an
-/// earlier phase's output, so running them one after another on one shard
-/// gives each the input the commit of the phase before it would.
+/// body or prepares layouts from an earlier phase's output, so running them
+/// one after another on one shard gives each the input the commit of the
+/// phase before it would. The fresh joins a phase allocates continue from
+/// the segment's boundary on the shard, and the ordered commit rebases every
+/// one of them, whichever phase allocated it.
 pub fn fusible(phase: Phase) bool {
     return switch (phase) {
-        .branch_expectation, .trmc, .scalarize, .prune_join_params => true,
-        .tag_fusion, .loop_append, .range, .box_reuse => false,
+        .branch_expectation, .trmc, .tag_fusion, .scalarize, .prune_join_params, .range, .box_reuse => true,
+        .loop_append => false,
+    };
+}
+
+/// Whether a phase allocates fresh join identities.
+fn allocatesJoins(phase: Phase) bool {
+    return switch (phase) {
+        .tag_fusion, .range => true,
+        .branch_expectation, .trmc, .prune_join_params, .scalarize, .loop_append, .box_reuse => false,
     };
 }
 
@@ -403,13 +413,12 @@ pub fn runSegmentTimed(
     if (timing) |active| active.prepare_ns[leader] +|= active.since(segment_started);
     if (contexts.items.len == 0) return;
 
-    // Only the coordinator scans the phase's identity domain. Workers reserve
-    // fresh joins above this boundary; ordered commit rebases only those IDs.
-    // A segment of several phases allocates none.
-    const first_fresh_join = switch (phases[0]) {
-        .tag_fusion, .range => BodyClone.firstFreshJoinPoint(store),
-        .branch_expectation, .trmc, .prune_join_params, .scalarize, .loop_append, .box_reuse => 0,
-    };
+    // Only the coordinator scans the segment's identity domain. Workers
+    // reserve fresh joins above this boundary; ordered commit rebases only
+    // those IDs.
+    const first_fresh_join = for (phases) |phase| {
+        if (allocatesJoins(phase)) break BodyClone.firstFreshJoinPoint(store);
+    } else 0;
     for (contexts.items) |*context| context.first_fresh_join = first_fresh_join;
     const prefix = store.captureBodyPrefix();
     const layout_count = layouts.layoutCount();

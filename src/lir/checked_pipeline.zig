@@ -2295,13 +2295,10 @@ const PendingSegment = struct {
         self.len += 1;
     }
 
-    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing) Allocator.Error!void {
-        return self.flushGuarded(allocator, result, target, timing, null);
-    }
-
-    /// Flush a segment whose `prune_join_params` phase keeps the reads of
-    /// `guarded_reads` (`ProcPasses.runSegmentTimed`).
-    fn flushGuarded(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
+    /// Run the gathered phases as one segment; its `prune_join_params`
+    /// phase, if any, keeps the reads of `guarded_reads`
+    /// (`ProcPasses.runSegmentTimed`).
+    fn flush(self: *PendingSegment, allocator: Allocator, result: *LirProgram.Result, target: TargetConfig, timing: ?*ProcPasses.Timing, guarded_reads: ?*const std.DynamicBitSetUnmanaged) Allocator.Error!void {
         const len = self.len;
         self.len = 0;
         try runProcedureSegment(allocator, result, target, self.phases[0..len], timing, guarded_reads);
@@ -2333,8 +2330,15 @@ fn finishLoweredOutput(
     defer if (proc_pass_detail) |*detail| target.timing.?.addProcPasses(detail);
     const pass_timing: ?*ProcPasses.Timing = if (proc_pass_detail) |*detail| detail else null;
     // Consecutive fusible phases share one task per procedure
-    // (`PendingSegment`); each other phase ends the segment before it.
+    // (`PendingSegment`); loop append promotion ends the segment before it.
     var segment: PendingSegment = .{};
+    // A read of a compile-time value whose evaluation can fail is guarded
+    // after ARC, so pruning keeps it even when nothing reads its value. The
+    // slots are a function of the program's static data alone, which no
+    // procedure-local phase changes.
+    var segment_guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
+    defer if (segment_guarded_reads) |*set| set.deinit(allocator);
+    const guarded: ?*const std.DynamicBitSetUnmanaged = if (segment_guarded_reads) |*set| set else null;
     // Branch expectations are read off the lowered switches before any
     // rewrite reshapes them.
     if (target.reads_branch_expectations) segment.add(.branch_expectation);
@@ -2347,42 +2351,25 @@ fn finishLoweredOutput(
     // sites in `.wrappers`, whose `Try` results the caller matches
     // immediately, every inlined call that returns a tag, and a flag loop's
     // merge join under either strategy, whose header switches on the flag.
-    if (target.fuse_tag_cases) {
-        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_trmc_segment");
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .tag_fusion, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_tag_fusion");
-    }
+    if (target.fuse_tag_cases) segment.add(.tag_fusion);
     // Every mode: a join parameter nothing reads still keeps its written
     // value alive past any consuming call on the entry path. Scalarization
     // first gives each variable carried out of a construct with its result
     // its own parameter, so pruning can remove it.
     segment.add(.scalarize);
     segment.add(.prune_join_params);
-    {
-        // A read of a compile-time value whose evaluation can fail is guarded
-        // after ARC, so pruning keeps it even when nothing reads its value.
-        // The slots are a function of the program's static data alone, which
-        // no phase of the segment changes.
-        var guarded_reads = try @import("comptime_value_guards.zig").guardedSlots(allocator, &lowered.lir_result, if (frozen.*) |*data| data else null);
-        defer if (guarded_reads) |*set| set.deinit(allocator);
-        // Loop append promotion reads the bodies of the procedures a loop
-        // calls, so it runs after every procedure's earlier phases committed.
-        try segment.flushGuarded(allocator, &lowered.lir_result, pass_target, pass_timing, if (guarded_reads) |*set| set else null);
-        PassDump.program(&lowered.lir_result, "after_scalarize_prune");
-    }
+    // Loop append promotion reads the bodies of the procedures a loop calls,
+    // so it runs after every procedure's earlier phases committed.
     if (target.promote_loop_appends.enabled()) {
+        try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+        PassDump.program(&lowered.lir_result, "after_prune_segment");
         try runProcedurePass(allocator, &lowered.lir_result, pass_target, .loop_append, pass_timing);
         PassDump.program(&lowered.lir_result, "after_loop_append");
     }
-    if (target.prove_ranges) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .range, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_range");
-    }
-    if (target.reuse_boxes) {
-        try runProcedurePass(allocator, &lowered.lir_result, pass_target, .box_reuse, pass_timing);
-        PassDump.program(&lowered.lir_result, "after_box_reuse");
-    }
+    if (target.prove_ranges) segment.add(.range);
+    if (target.reuse_boxes) segment.add(.box_reuse);
+    try segment.flush(allocator, &lowered.lir_result, pass_target, pass_timing, guarded);
+    PassDump.program(&lowered.lir_result, "after_proc_passes");
     // No procedure-local rewrite runs after this, and the steps below append
     // and replace rows without recording body chunks.
     lowered.lir_result.store.releaseBodyChunks();
