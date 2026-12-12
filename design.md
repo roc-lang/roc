@@ -7017,6 +7017,8 @@ its position, never by its annotation (`Check.shouldGeneralize`,
   (local, imported, or associated, as in `shorthand = FooBar.myfunc`),
   generalizes. The reference does no work, and it is exactly as polymorphic
   as the binding it names.
+  A value the platform requires is the exception (Platform-Required
+  Values, below).
 - A top-level constant generalizes over every type variable of its type that
   carries no requirement, and keeps every one that carries one weak
   (Polymorphic Constants, below). `empty = []` and `id = mk({})` are
@@ -7160,6 +7162,32 @@ literal) is an ordinary mismatch.
 `test/echo/value_annotation_not_polymorphic.roc` runs a program past its
 unreached rejected bindings until it reaches one and crashes there, and
 `test/echo/issue_12016_stored_branch_lambdas.roc` runs the stored lambdas.
+
+### Platform-Required Values
+
+A top-level definition the platform requires at a type that is not a
+function type (`main` under `requires { [State : state] for main :
+Program(state) }`) has one type throughout the application. It never
+generalizes, whatever its right-hand side is: a bare alias of a polymorphic
+binding (`main = Mod.program`) is weak, though any other value alias is
+exactly as polymorphic as the binding it names. The platform reads the value
+at the one type the requirement solves to, and a weak binding is that one
+value (`Check.platformRequiredValue`, `Check.defRhsGeneralizes`). The alias's
+read of the binding it names is an ordinary use, which instantiates that
+binding's scheme; the binding itself still generalizes, so other uses of it
+at other types stay valid. Variables of the alias's type that nothing pins
+are closed when the module finishes, as every weak value's are.
+
+Because the value is weak, every use of it shares its one type: an
+application reading `main` at a closed type that differs from the one the
+platform solves it to is a type mismatch. Its annotation follows the weak
+value rule: one that introduces a type variable is rejected with
+`polymorphic_value_annotation`. A requirement at a function type keeps the
+ordinary rules: its definition generalizes as any function or alias does,
+and the platform's invocation instantiates its scheme.
+
+Pinned by `platform_required_value_test.zig` and the CLI test building
+`test/postcheck/platform_required_value_alias`.
 
 ### Polymorphic Constants
 
