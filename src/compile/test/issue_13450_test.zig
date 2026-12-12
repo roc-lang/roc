@@ -59,7 +59,31 @@ fn countBranching(
                     if (callee.body.get()) |body| count += try countBranching(store, body, visited_procs);
                 }
             },
-            else => {},
+            .init_uninitialized,
+            .assign_ref,
+            .assign_literal,
+            .assign_call_erased,
+            .assign_packed_erased_fn,
+            .assign_low_level,
+            .assign_list,
+            .assign_struct,
+            .assign_tag,
+            .store_struct,
+            .store_tag,
+            .set_local,
+            .debug,
+            .expect,
+            .expect_err,
+            .dyn,
+            .runtime_error,
+            .comptime_exhaustiveness_failed,
+            .incref,
+            .decref,
+            .decref_if_initialized,
+            .free,
+            .ret,
+            .crash,
+            => {},
         }
         try lir.BodyClone.appendSuccessors(store, &work, id, gpa);
     }
