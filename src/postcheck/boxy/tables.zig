@@ -98,6 +98,10 @@ pub const Recipe = union(enum) {
     /// (`StaticDescs.namesWord`): a node, or the null word for a type with
     /// no label in its reach.
     names_block: struct { desc: Operand },
+    /// The descriptor of the rest of an open row's record whose descriptor
+    /// is `desc`, the row naming the fields `names`: the record's own
+    /// descriptor with those fields as padding (`StaticDescs.restDescriptor`).
+    rest_desc: struct { desc: Operand, names: []const NameId },
 };
 
 /// What a recipe reads: another recipe of the same worker, or a static word.
@@ -278,7 +282,7 @@ pub const Recipes = struct {
         std.debug.assert(self.items.items[@backingInt(id)] == .reserved);
         switch (recipe) {
             .callable, .table, .desc => {},
-            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("a reserved recipe is not a callable, a table, or a descriptor"),
+            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => invariant("a reserved recipe is not a callable, a table, or a descriptor"),
         }
         if (self.interned.get(recipe)) |existing| {
             self.items.items[@backingInt(id)] = .{ .same = existing };
@@ -389,6 +393,7 @@ pub const Recipes = struct {
             .update_plan => |update| .{ .update_plan = .{ .base = renumber.operand(self, numbered_view, update.base), .result = renumber.operand(self, numbered_view, update.result), .names = try allocator.dupe(NameId, update.names) } },
             .adapt_plan => |plan| .{ .adapt_plan = .{ .from = renumber.operand(self, numbered_view, plan.from), .to = renumber.operand(self, numbered_view, plan.to) } },
             .names_block => |block| .{ .names_block = .{ .desc = renumber.operand(self, numbered_view, block.desc) } },
+            .rest_desc => |rest| .{ .rest_desc = .{ .desc = renumber.operand(self, numbered_view, rest.desc), .names = try allocator.dupe(NameId, rest.names) } },
         };
         const numbered_slots = try allocator.alloc(RecipeId, slots.len);
         for (numbered_slots, slots) |*out, slot| out.* = numbers.get(@backingInt(self.resolve(slot))).?;
@@ -410,6 +415,7 @@ pub const Recipes = struct {
             .table => |table| .{ .table = .{ .worker = table.worker, .inputs = try arena.dupe(Operand, table.inputs) } },
             .tag_index, .field_index, .adapt_plan, .names_block => recipe,
             .update_plan => |update| .{ .update_plan = .{ .base = update.base, .result = update.result, .names = try arena.dupe(NameId, update.names) } },
+            .rest_desc => |rest| .{ .rest_desc = .{ .desc = rest.desc, .names = try arena.dupe(NameId, rest.names) } },
         };
     }
 
@@ -441,6 +447,7 @@ pub fn appendOperands(allocator: Allocator, out: *std.ArrayList(Operand), recipe
         .update_plan => |update| try out.appendSlice(allocator, &.{ update.base, update.result }),
         .adapt_plan => |plan| try out.appendSlice(allocator, &.{ plan.from, plan.to }),
         .names_block => |block| try out.append(allocator, block.desc),
+        .rest_desc => |rest| try out.append(allocator, rest.desc),
     }
 }
 
@@ -696,6 +703,7 @@ pub const Evaluation = struct {
             .update_plan => |update| .{ .node = try program.static_descs.updatePlan(describedType(self.operandWord(update.base)), describedType(self.operandWord(update.result)), update.names) },
             .adapt_plan => |plan| .{ .node = try program.static_descs.adaptPlan(self.operandWord(plan.from), self.operandWord(plan.to)) },
             .names_block => |block| try program.static_descs.namesWord(self.operandWord(block.desc)),
+            .rest_desc => |rest| .{ .node = try program.static_descs.restDescriptor(self.operandWord(rest.desc), rest.names) },
         };
     }
 
@@ -820,11 +828,11 @@ pub const Evaluation = struct {
         for (order) |member| switch (self.source.get(member)) {
             .callable => |callable| self.words.items[@backingInt(member)] = .{ .callable = try static_descs.reserveCallable(program.worker(callable.entry).proc, @intCast(callable.captures.len)) },
             .desc, .table => {},
-            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
+            .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
         };
         for (order) |member| switch (self.source.get(member)) {
             .desc => |desc| self.words.items[@backingInt(member)] = try self.descWord(desc.ty, desc.scoped, desc.substitute_inputs),
-            .callable, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .callable, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
         // A table reads its creator's table, which can be a member too, so
         // each is evaluated once the members it reads are. No two tables read
@@ -832,7 +840,7 @@ pub const Evaluation = struct {
         var tables_left: usize = 0;
         for (order) |member| switch (self.source.get(member)) {
             .table => tables_left += 1,
-            .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
         while (tables_left != 0) {
             const before = tables_left;
@@ -847,7 +855,7 @@ pub const Evaluation = struct {
                     self.words.items[@backingInt(member)] = try self.evaluateOne(.{ .table = table });
                     tables_left -= 1;
                 },
-                .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+                .callable, .desc, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
             };
             if (tables_left == before) invariant("the tables of a recipe group read one another");
         }
@@ -857,7 +865,7 @@ pub const Evaluation = struct {
                 defer self.allocator.free(words);
                 try static_descs.fillCallable(self.words.items[@backingInt(member)].?.callable, program.worker(callable.entry).proc, words);
             },
-            .desc, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => {},
+            .desc, .table, .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => {},
         };
         const words = try self.allocator.alloc(StaticDescs.CaptureWord, order.len);
         defer self.allocator.free(words);
@@ -934,7 +942,7 @@ pub const Evaluation = struct {
                     try static_descs_file.appendKeyWord(allocator, key, @intCast(table.inputs.len));
                     for (table.inputs) |operand| try self.operandKey(order, operand, key);
                 },
-                .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
+                .input, .inherited, .scope_table, .args_desc, .tag_index, .field_index, .update_plan, .rest_desc, .adapt_plan, .names_block => invariant("only callables, descriptors, and tables lead back to themselves"),
             }
         }
     }
@@ -1033,6 +1041,11 @@ fn hashRecipe(hasher: *std.hash.Wyhash, recipe: Recipe) void {
             hashOperand(hasher, plan.to);
         },
         .names_block => |block| hashOperand(hasher, block.desc),
+        .rest_desc => |rest| {
+            hashOperand(hasher, rest.desc);
+            hashWord(hasher, @intCast(rest.names.len));
+            for (rest.names) |name| hashWord(hasher, @backingInt(name));
+        },
     }
 }
 
@@ -1069,6 +1082,7 @@ fn recipesEqual(a: Recipe, b: Recipe) bool {
         .update_plan => |update| operandEqual(update.base, b.update_plan.base) and operandEqual(update.result, b.update_plan.result) and std.mem.eql(NameId, update.names, b.update_plan.names),
         .adapt_plan => |plan| operandEqual(plan.from, b.adapt_plan.from) and operandEqual(plan.to, b.adapt_plan.to),
         .names_block => |block| operandEqual(block.desc, b.names_block.desc),
+        .rest_desc => |rest| operandEqual(rest.desc, b.rest_desc.desc) and std.mem.eql(NameId, rest.names, b.rest_desc.names),
     };
 }
 

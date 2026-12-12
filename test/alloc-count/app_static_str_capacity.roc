@@ -6,6 +6,8 @@ import pf.Host
 # A string completed at compile time keeps the capacity it was evaluated with.
 # Reading it allocates nothing, and filling it to that capacity allocates once,
 # as it would had the program built the string itself.
+# The result reports every string it measures, since optimized builds drop
+# `expect`s, and a string only they read would be dead.
 empty_reserved : Str
 empty_reserved = Str.with_capacity(1000)
 
@@ -59,5 +61,5 @@ run! = |input| {
 	expect Str.starts_with($second, "abx")
 	expect partly_filled == "ab"
 	expect reserved == "abx"
-	"read: ${total.to_str()}, lengths: ${Str.count_utf8_bytes($first).to_str()} ${Str.count_utf8_bytes($second).to_str()} ${Str.count_utf8_bytes($third).to_str()}, allocations: ${read_allocs.to_str()} ${first_allocs.to_str()} ${second_allocs.to_str()} ${third_allocs.to_str()} ${reserved_allocs.to_str()}"
+	"read: ${total.to_str()}, lengths: ${Str.count_utf8_bytes($first).to_str()} ${Str.count_utf8_bytes($second).to_str()} ${Str.count_utf8_bytes($third).to_str()}, allocations: ${read_allocs.to_str()} ${first_allocs.to_str()} ${second_allocs.to_str()} ${third_allocs.to_str()} ${reserved_allocs.to_str()}, reserved: ${reserved}"
 }

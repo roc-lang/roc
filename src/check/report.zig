@@ -3329,7 +3329,7 @@ pub const ReportBuilder = struct {
             else
                 try self.buildNumberUsedAsNonNumber(data),
             // string/interpolation literal used where a non-string type is expected
-            .quote, .interpolation => try self.buildStringUsedAsNonString(data),
+            inline .quote, .interpolation => |string_kind| try self.buildStringUsedAsNonString(data, string_kind),
         };
     }
 
@@ -3337,12 +3337,14 @@ pub const ReportBuilder = struct {
     fn buildStringUsedAsNonString(
         self: *Self,
         data: LiteralMismatch,
+        comptime kind: types_mod.StaticDispatchConstraint.LiteralKind,
     ) Allocator.Error!Report {
         if (data.copied) |copied| {
             var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a string literal in the definition it uses to have a non-string type.", .runtime_error);
             errdefer report.deinit();
             try self.addCopiedLiteralHighlights(&report, copied, data.string_literal_region, "The string literal is here:");
-            try self.addDeterminedType(&report, data.dispatcher_snapshot);
+            try self.addExpectedLiteralType(&report, data.dispatcher_snapshot);
+            try self.addStringLiteralTypesNote(&report, kind);
             try self.addSharedMethodNote(&report, copied, .after_text);
             return report;
         }
@@ -3356,18 +3358,41 @@ pub const ReportBuilder = struct {
         try self.addSourceRegionTo(&report.document, region_info, .error_highlight);
         try report.document.addLineBreak();
 
-        try self.addDeterminedType(&report, data.dispatcher_snapshot);
+        try self.addExpectedLiteralType(&report, data.dispatcher_snapshot);
+        try self.addStringLiteralTypesNote(&report, kind);
 
         return report;
     }
 
-    fn addDeterminedType(self: *Self, report: *Report, determined: SnapshotContentIdx) Allocator.Error!void {
-        const snapshot_str = try report.addOwnedString(try self.getFormattedString(determined));
+    /// The type that the code around a mismatched literal expects it to have.
+    fn addExpectedLiteralType(self: *Self, report: *Report, expected: SnapshotContentIdx) Allocator.Error!void {
+        const snapshot_str = try report.addOwnedString(try self.getFormattedString(expected));
         try D.renderSlice(&.{
-            D.bytes("The type was determined to be:"),
+            D.bytes("Other code expects this to have the type:"),
         }, self, report);
         try report.document.addLineBreaks(2);
         try report.document.addCodeBlock(snapshot_str);
+    }
+
+    /// Which types a string literal of this kind can have.
+    fn addStringLiteralTypesNote(
+        self: *Self,
+        report: *Report,
+        comptime kind: types_mod.StaticDispatchConstraint.LiteralKind,
+    ) Allocator.Error!void {
+        const method_name = switch (kind) {
+            .quote => "from_quote",
+            .interpolation => "from_interpolation",
+            .numeral => @compileError("number literals are not string literals"),
+        };
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{
+            D.bytes("String literals can only have the type"),
+            D.bytes("Str").withAnnotation(.inline_code),
+            D.bytes(", or another type with a").withNoPrecedingSpace(),
+            D.bytes(method_name).withAnnotation(.inline_code),
+            D.bytes("method."),
+        }, self, report);
     }
 
     /// The use a copied literal conversion fails at, then the literal in the
@@ -3398,7 +3423,7 @@ pub const ReportBuilder = struct {
             var report = try Report.init(self.gpa, "Type Mismatch", "This use needs a number in the definition it uses to have a non-number type.", .runtime_error);
             errdefer report.deinit();
             try self.addCopiedLiteralHighlights(&report, copied, data.num_literal.?.region, "The number is here:");
-            try self.addDeterminedType(&report, data.dispatcher_snapshot);
+            try self.addExpectedLiteralType(&report, data.dispatcher_snapshot);
             try self.addSharedMethodNote(&report, copied, .after_text);
             return report;
         }
@@ -3426,7 +3451,7 @@ pub const ReportBuilder = struct {
         {
             const dispatcher_region_info = self.module_env.calcRegionInfo(dispatcher_region);
             try D.renderSlice(&.{
-                D.bytes("The type was determined to be non-numeric here:"),
+                D.bytes("It gets that type from here:"),
             }, self, &report);
             try report.document.addLineBreak();
 
@@ -6752,10 +6777,16 @@ pub const ReportBuilder = struct {
     }
 
     fn buildRedundantPatternReport(self: *Self, data: RedundantPattern) Allocator.Error!Report {
-        return self.buildUselessPatternReport("Redundant Pattern", data.match_expr, data.branch_index, data.part, "is redundant.", .{
-            .one = "This pattern can never match because earlier patterns already cover all the values it would match.",
-            .many = "These patterns can never match because earlier patterns already cover all the values they would match.",
-        });
+        const branch_patterns = self.uselessPatternBranchPatterns(data.match_expr, data.branch_index);
+        var report = try self.beginUselessPatternReport("Redundant Pattern", branch_patterns, data.branch_index, data.part, "is redundant.");
+        errdefer report.deinit();
+        try D.renderSlice(&.{
+            D.bytes(if (data.part.alternativeIndex() == null)
+                "Earlier branches already handle every case covered by this branch, so it will never run."
+            else
+                "Earlier patterns already handle every case covered by this pattern, so it will never match."),
+        }, self, &report);
+        return report;
     }
 
     fn buildUnmatchablePatternReport(self: *Self, data: UnmatchablePattern) Allocator.Error!Report {

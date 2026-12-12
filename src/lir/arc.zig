@@ -5399,13 +5399,12 @@ const Inserter = struct {
             // field read carries its root's unit. The call must then admit
             // its outcome convention, and admission is atomic over every
             // restitutable position; when the alias's position is the only
-            // one, everything admission checks is proven here already.
+            // one that needs a receipt, everything admission checks is
+            // proven here already.
             const unit = self.unitOf(source);
-            if (try self.carriedRootRestitution(target, unit, next)) |claim| {
-                if (self.outcomeRestitutableMask(claim.sig) == arc_sig.paramBit(claim.position).?) {
-                    try self.setOutcomeRestoration(claim, true);
-                    move_value = true;
-                }
+            if (try self.carriedRootRestitution(target, unit, next, .sole_receipt)) |claim| {
+                try self.setOutcomeRestoration(claim, true);
+                move_value = true;
             }
         }
         const release_old_target = try self.takeRebindTarget(owned, target);
@@ -5546,7 +5545,7 @@ const Inserter = struct {
         } else try self.ownershipPlaceUsedInPath(next, unit);
         const has_unit = owned.contains(unit);
         const restitution = if (root_used)
-            try self.carriedRootRestitution(target, unit, next)
+            try self.carriedRootRestitution(target, unit, next, .any_receipts)
         else
             null;
         const move_root = has_unit and (!root_used or restitution != null);
@@ -5576,11 +5575,15 @@ const Inserter = struct {
     /// same-container aliases, non-RC field reads, and statements that do not
     /// mention the container may intervene. The call's explicit outcome switch
     /// must then guard every later use of the root with restitution.
+    /// With `.sole_receipt`, the claim also requires the carrier's position
+    /// to be the only one of the call that needs a receipt
+    /// (`outcomeReceiptMask`).
     fn carriedRootRestitution(
         self: *Inserter,
         carrier: LIR.LocalId,
         root: LIR.LocalId,
         next: LIR.CFStmtId,
+        receipts: enum { any_receipts, sole_receipt },
     ) ResourceError!?OutcomeRestitution {
         var aliases: AliasSet = .empty;
         try aliases.put(self.emission_allocator, root, {});
@@ -5626,7 +5629,9 @@ const Inserter = struct {
                 if (carrier_position) |position| {
                     var sig = self.solution.sigOf(stmt.assign_call.proc);
                     sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, stmt.assign_call.proc);
-                    if (!self.outcomeArgumentsHaveDistinctPlaces(stmt.assign_call.args, sig)) return null;
+                    const receipt_mask = self.outcomeReceiptMask(stmt.assign_call.args, sig);
+                    if (!self.outcomeArgumentsHaveDistinctPlaces(stmt.assign_call.args, sig, receipt_mask)) return null;
+                    if (receipts == .sole_receipt and receipt_mask != arc_sig.paramBit(position).?) return null;
                     return try self.outcomeRestitutionGuard(
                         root,
                         .{ .unit = root },
@@ -6468,13 +6473,34 @@ const Inserter = struct {
         return @fromBackingInt(@intCast(cursor));
     }
 
+    /// The restitutable positions of a call to `sig` that need a receipt: every
+    /// one except those whose argument carries no refcounted state at this
+    /// call. A procedure's rows name each owned parameter its body may hand
+    /// back, and a parameter whose representation is decided by its caller
+    /// (a dynamic parameter) may carry a refcounted value at some calls and
+    /// none at others. Where it carries none there is no ownership unit to
+    /// hand back, so the callee's restituting return and its releasing
+    /// return of that parameter both do nothing, and the caller has nothing
+    /// to restore.
+    fn outcomeReceiptMask(self: *const Inserter, span: LIR.LocalSpan, sig: arc_sig.RcSig) arc_sig.ParamMask {
+        var mask = self.outcomeRestitutableMask(sig);
+        if (mask == 0) return 0;
+        const args = self.store.getLocalSpan(span);
+        for (0..@min(GuardedList.borrowLen(args), arc_sig.tracked_param_count)) |position| {
+            if (!self.localContainsRefcounted(GuardedList.at(args, position))) mask &= ~arc_sig.paramBit(position).?;
+        }
+        return mask;
+    }
+
+    /// `receipts` is `outcomeReceiptMask(span, sig)`.
     fn outcomeArgumentsHaveDistinctPlaces(
         self: *const Inserter,
         span: LIR.LocalSpan,
         sig: arc_sig.RcSig,
+        receipts: arc_sig.ParamMask,
     ) bool {
         const restitution = self.outcomeRestitutableMask(sig);
-        if (restitution == 0) return false;
+        if (receipts == 0) return false;
         const args = self.store.getLocalSpan(span);
         var origins: [arc_sig.tracked_param_count]LIR.LocalId = undefined;
         var origin_count: usize = 0;
@@ -6482,8 +6508,8 @@ const Inserter = struct {
             const bit = arc_sig.paramBit(position).?;
             if ((restitution & bit) == 0) continue;
             if (sig.paramMode(position) != .owned) return false;
+            if ((receipts & bit) == 0) continue;
             const arg = GuardedList.at(args, position);
-            if (!self.localContainsRefcounted(arg)) return false;
             const origin = self.outcomeArgumentOrigin(arg);
             for (origins[0..origin_count]) |existing| {
                 if (existing == origin) return false;
@@ -7260,9 +7286,9 @@ const Inserter = struct {
         }
         var outcome_sig = callee_sig;
         if (callee) |direct| outcome_sig.outcomes = self.solution.outcomeSpanForCall(self.store, self.current_source_proc, direct);
+        const outcome_mask = self.outcomeReceiptMask(span, outcome_sig);
         const outcome_places_distinct = !outcome_sig.outcomes.isEmpty() and
-            self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig);
-        const outcome_mask = self.outcomeRestitutableMask(outcome_sig);
+            self.outcomeArgumentsHaveDistinctPlaces(span, outcome_sig, outcome_mask);
         const outcome_refinement = if (outcome_places_distinct)
             try arc_solve.findOutcomeRefinement(self.emission_allocator, self.store, self.layouts, target, next, outcome_sig.outcomes, .absent)
         else
@@ -7306,7 +7332,7 @@ const Inserter = struct {
                     continue;
                 }
             }
-            if (!self.localContainsRefcounted(local) or callee_sig.paramMode(position) != .owned) {
+            if (callee_sig.paramMode(position) != .owned) {
                 outcome_admissible = false;
                 continue;
             }
@@ -13094,6 +13120,72 @@ test "RC tag union dismantles through its payload view when the payload dies fie
     try testing.expectEqual(@as(usize, 2), f.countAllRc());
 }
 
+/// A tag union whose `Pair` payload's two strings are each passed to a call,
+/// read through the payload view, and which is also passed whole to a call:
+/// on the default path of the variant switch when `whole_after_takes` is
+/// false, and after the two field calls when it is true.
+fn checkUnionWholeUse(whole_after_takes: bool) (Allocator.Error || error{TestExpectedEqual})!void {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tag_pair = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.pair_str,
+    });
+    const first = try f.local(.str);
+    const second = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const tag_value = try f.local(tag_pair);
+    const disc = try f.local(.u8);
+    const view = try f.local(f.pair_str);
+    const first_read = try f.local(.str);
+    const second_read = try f.local(.str);
+    const first_sink = try f.local(.i64);
+    const second_sink = try f.local(.i64);
+    const whole_sink = try f.local(.i64);
+    const result = try f.local(.i64);
+
+    const ret = try f.ret(result);
+    const whole_call = try f.assignCall(whole_sink, &.{tag_value}, ret);
+    const second_call = try f.assignCall(second_sink, &.{second_read}, if (whole_after_takes) whole_call else ret);
+    const first_call = try f.assignCall(first_sink, &.{first_read}, second_call);
+    const read_second = try f.assignRefField(second_read, view, 1, first_call);
+    const read_first = try f.assignRefField(first_read, view, 0, read_second);
+    const view_read = try f.store.addCFStmt(.{ .assign_ref = .{
+        .target = view,
+        .op = .tagPayloadStruct(tag_value, 1, 1),
+        .next = read_first,
+    } }, .test_fixture);
+    const default_body = if (whole_after_takes) try f.assignI64(result, 0, ret) else whole_call;
+    const switch_stmt = try f.switchStmt(disc, view_read, default_body, ret);
+    const disc_read = try f.assignDiscriminant(disc, tag_value, switch_stmt);
+    const tag_assign = try f.assignTag(tag_value, 1, pair, disc_read);
+    const assign_pair = try f.assignStruct(pair, &.{ first, second }, tag_assign);
+    const assign_second = try f.assignStr(second, "second", assign_pair);
+    const assign_result = try f.assignI64(result, 7, assign_second);
+    const body = try f.assignStr(first, "first", assign_result);
+    _ = try f.addProc(&.{}, body, .i64);
+    try f.run();
+
+    const field_retains: usize = if (whole_after_takes) 1 else 0;
+    try testing.expectEqual(field_retains, f.countRc(first_read, .incref));
+    try testing.expectEqual(field_retains, f.countRc(second_read, .incref));
+    try testing.expectEqual(@as(usize, 0), f.countRc(tag_value, .incref));
+}
+
+// The union moves whole into its call on the default path, which no take
+// reaches, so the strings still move out of the payload view without a
+// retain on the `Pair` path.
+test "RC tag union used whole only on another path dismantles through its payload view" {
+    try checkUnionWholeUse(false);
+}
+
+// The union moves whole into its call after both strings were passed on, so
+// the call must receive the intact union: each string read retains, and
+// nothing is taken.
+test "RC tag union used whole after its payload's fields keeps them" {
+    try checkUnionWholeUse(true);
+}
+
 test "RC balancing a tagged field before a join leaves the other variant owned" {
     try checkTaggedFieldJoin(false);
     try checkTaggedFieldJoin(true);
@@ -16466,6 +16558,47 @@ test "RC borrow: returned sublist transfers a dying caller buffer" {
     try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(callee).rc_borrowed_params);
     try testing.expectEqual(LIR.LowLevel.list_sublist, f.reachableLowLevelAssign(slice).op);
     try f.expectRc(param, 0, 0, 0);
+    try f.expectRc(slice, 0, 0, 0);
+    try f.expectRc(list, 0, 0, 0);
+}
+
+test "RC borrow: a sublist one branch writes into the returned local transfers the caller's buffer" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_i64);
+    const condition = try f.local(.i64);
+    const range = try f.local(.i64);
+    const slice = try f.local(f.list_i64);
+    const result = try f.local(f.list_i64);
+    // Each branch writes `result` and returns it, as lowering does for an
+    // `if` or `match` whose value the procedure returns, so `result` is bound
+    // once per branch and the returned sublist reaches it through one write.
+    const alias = try f.assignRefLocal(result, slice, try f.ret(result));
+    const sublist = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = slice,
+        .op = .list_sublist,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_sublist.rcEffect()),
+        .args = try f.span(&.{ param, range }),
+        .next = alias,
+    } }, .test_fixture);
+    const sliced = try f.assignI64(range, 0, sublist);
+    const empty = try f.assignList(result, &.{}, try f.ret(result));
+    const callee = try f.addProc(&.{ param, condition }, try f.switchStmt(condition, sliced, empty, null), f.list_i64);
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.i64);
+    const returned = try f.local(f.list_i64);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = returned,
+        .proc = callee,
+        .args = try f.span(&.{ list, flag }),
+        .next = try f.ret(returned),
+    } }, .test_fixture);
+    const caller = try f.addProc(&.{}, try f.assignList(list, &.{}, try f.assignI64(flag, 1, call)), f.list_i64);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller}, .specialize = false });
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(callee).rc_borrowed_params & 1);
+    // The sublist takes the parameter's unit, so only the branch that drops
+    // the parameter releases it, and nothing retains the slice or the list.
+    try f.expectRc(param, 0, 1, 0);
     try f.expectRc(slice, 0, 0, 0);
     try f.expectRc(list, 0, 0, 0);
 }

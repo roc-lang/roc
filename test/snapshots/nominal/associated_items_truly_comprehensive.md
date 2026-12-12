@@ -498,7 +498,9 @@ CIRCULAR VALUE DEFINITION - associated_items_truly_comprehensive.md:173:5:173:9
 			(annotated symbol-unqualified "val4")
 			(reflow " in this scope."))
 		(document
-			(reflow "Is it misspelled, or is there an import missing?")
+			(reflow "Did you mean ")
+			(annotated symbol-unqualified "val2")
+			(reflow "?")
 			(line-break)
 			(line-break)
 			(source-region (file "associated_items_truly_comprehensive.md") (start 382 20) (end 382 24) (annotation error) (line-text "            val3 = val4 + 1                                 # Unqualified"))))
