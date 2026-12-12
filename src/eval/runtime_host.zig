@@ -6,7 +6,8 @@
 //! clean up any surviving runtime allocations at the end of a run.
 
 const std = @import("std");
-const dev_diagnostics = @import("base").dev_diagnostics;
+const base = @import("base");
+const dev_diagnostics = base.dev_diagnostics;
 const Allocator = std.mem.Allocator;
 const builtins = @import("builtins");
 const crash_boundary_mod = @import("crash_boundary.zig");
@@ -316,7 +317,7 @@ pub fn setExpectCounters(self: *RuntimeHostEnv, passed: []u64, failed: []u64) vo
 pub fn rocExpectObserved(ops: *RocOps, site: u32, passed: u8) callconv(.c) void {
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     if (site >= self.expect_passed.len) {
-        std.debug.panic("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
+        base.invariant("runtime expect observation site {d} exceeded {d} counters", .{ site, self.expect_passed.len });
     }
     const counts = if (passed != 0) self.expect_passed else self.expect_failed;
     counts[site] +|= 1;
@@ -457,7 +458,7 @@ fn rocCrashedFn(ops: *RocOps, bytes: [*]const u8, len: usize) callconv(.c) void 
     const self: *RuntimeHostEnv = @ptrCast(@alignCast(ops.env));
     self.noteCrash(bytes[0..len]);
     const active_jmp_buf = self.active_jmp_buf orelse
-        std.debug.panic("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{bytes[0..len]});
+        base.invariant("RuntimeHostEnv: roc_crashed called outside a crash boundary: {s}", .{bytes[0..len]});
     self.active_jmp_buf = null;
     longjmp(active_jmp_buf, 1);
 }
@@ -504,7 +505,7 @@ const runtime_bytes_allocator = @import("base").runtimeBytesAllocator();
 fn allocateBlock(self: *RuntimeHostEnv, size: usize, alignment: usize) *Header {
     switch (alignment) {
         1, 2, 4, 8, 16 => {},
-        else => std.debug.panic("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
+        else => base.invariant("RuntimeHostEnv: unsupported alignment {d}", .{alignment}),
     }
     const block = runtime_bytes_allocator.alignedAlloc(u8, Header.block_alignment, Header.header_region + Header.payloadSkew(alignment) + size) catch oom("roc_alloc");
     const header: *Header = @ptrCast(@alignCast(block.ptr));

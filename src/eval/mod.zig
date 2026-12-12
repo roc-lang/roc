@@ -126,4 +126,5 @@ test "eval tests" {
     std.testing.refAllDecls(@import("test/host_trampoline_assembly_test.zig"));
     std.testing.refAllDecls(@import("runtime_host.zig"));
     std.testing.refAllDecls(@import("test/boxy_dyn_lir_test.zig"));
+    std.testing.refAllDecls(@import("test/wasm_runner_bounds_test.zig"));
 }
