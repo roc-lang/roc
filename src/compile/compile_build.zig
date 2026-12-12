@@ -1563,6 +1563,26 @@ pub const BuildEnv = struct {
         header_info.public_surface = .{};
     }
 
+    fn setPackagePublicModules(self: *BuildEnv, pkg: *Package, exposes: package_resolution.Exposes) (Allocator.Error || error{PathOutsideWorkspace})!void {
+        const modules = switch (exposes) {
+            .modules => |modules| modules,
+            .escapes_package_root => return error.PathOutsideWorkspace,
+        };
+        var surface: PublicSurface = .{};
+        errdefer surface.deinit(self.gpa);
+        try surface.modules.ensureTotalCapacityPrecise(self.gpa, modules.len);
+        for (modules) |module| {
+            const name = try self.gpa.dupe(u8, module.name);
+            errdefer self.gpa.free(name);
+            const target = try self.gpa.dupe(u8, module.target);
+            errdefer self.gpa.free(target);
+            const nested_type = if (module.nested_type) |nested| try self.gpa.dupe(u8, nested) else null;
+            surface.modules.appendAssumeCapacity(.{ .name = name, .target = target, .nested_type = nested_type });
+        }
+        self.clearPackagePublicSurface(pkg);
+        pkg.public_surface = surface;
+    }
+
     fn setHeaderPublicSurface(
         self: *BuildEnv,
         info: *HeaderInfo,
@@ -2027,11 +2047,21 @@ pub const BuildEnv = struct {
         }
 
         // Transfer each dependency package's public-name-to-source-target map.
-        // Platform headers additionally provide target metadata and expose
-        // modules directly to their root application.
+        // Resolution recorded every package's; platform headers additionally
+        // provide target metadata and expose modules directly to their root
+        // application, so each platform is parsed here.
         for (resolved_packages, 0..) |package, i| {
             if (i == package_resolution.Resolved.root_index) continue;
-            if (package.kind != .package and package.kind != .platform) continue;
+            switch (package.kind) {
+                .package => {
+                    const child_pkg = self.packages.getPtr(package_keys.identity(i)) orelse return error.Internal;
+                    const exposes = package.exposes orelse base.invariant("resolution records the exposes of every package dependency", .{});
+                    try self.setPackagePublicModules(child_pkg, exposes);
+                    continue;
+                },
+                .platform => {},
+                .app, .module => continue,
+            }
 
             var child_info = try self.parseHeaderDeps(package.root_file);
             defer child_info.deinit(self.gpa);

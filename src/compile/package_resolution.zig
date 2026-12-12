@@ -51,6 +51,7 @@ const parse = @import("parse");
 const CoreCtx = @import("ctx").CoreCtx;
 const threading = @import("threading.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
+const module_discovery = @import("module_discovery.zig");
 const reporting = @import("reporting");
 
 const Allocator = std.mem.Allocator;
@@ -156,6 +157,45 @@ pub const ScannedDep = struct {
     compiler_owned_platform: ?CompilerOwnedPlatform = null,
 };
 
+/// What a package's root module exposes, derived from its source alone: the
+/// exposed modules, or the fact that an exposed name is bound by an import
+/// leaving the package root, which makes the package unusable.
+pub const Exposes = union(enum) {
+    modules: []const module_discovery.PublicModule,
+    escapes_package_root,
+
+    fn copy(self: Exposes, allocator: Allocator) Allocator.Error!Exposes {
+        return switch (self) {
+            .escapes_package_root => .escapes_package_root,
+            .modules => |modules| blk: {
+                const copied = try allocator.alloc(module_discovery.PublicModule, modules.len);
+                for (copied, modules) |*dest, source| {
+                    dest.* = .{
+                        .name = try allocator.dupe(u8, source.name),
+                        .target = try allocator.dupe(u8, source.target),
+                        .nested_type = if (source.nested_type) |nested| try allocator.dupe(u8, nested) else null,
+                    };
+                }
+                break :blk .{ .modules = copied };
+            },
+        };
+    }
+
+    fn deinit(self: Exposes, allocator: Allocator) void {
+        switch (self) {
+            .escapes_package_root => {},
+            .modules => |modules| {
+                for (modules) |module| {
+                    allocator.free(module.name);
+                    allocator.free(module.target);
+                    if (module.nested_type) |nested| allocator.free(nested);
+                }
+                allocator.free(modules);
+            },
+        }
+    }
+};
+
 /// Everything resolution needs to know about one package's contents.
 pub const FetchedPackage = struct {
     kind: HeaderKind,
@@ -176,8 +216,14 @@ pub const FetchedPackage = struct {
     /// Present iff this package came from embedded compiler-owned sources.
     compiler_owned_platform: ?CompilerOwnedPlatform = null,
     deps: []const ScannedDep,
+    /// What the root exposes, so the build learns a dependency's public
+    /// modules without reading its root file again. Present iff `kind` is
+    /// `.package` and the root file was scanned by `scanHeaderSource`;
+    /// `scanParsedHeader` leaves it to its caller, which holds the parse.
+    exposes: ?Exposes = null,
 
     pub fn deinit(self: *FetchedPackage, allocator: Allocator) void {
+        if (self.exposes) |exposes| exposes.deinit(allocator);
         for (self.deps) |dep| {
             allocator.free(dep.alias);
             allocator.free(dep.spec);
@@ -306,6 +352,8 @@ pub const Resolved = struct {
         /// Present iff this package came from embedded compiler-owned sources.
         compiler_owned_platform: ?CompilerOwnedPlatform = null,
         deps: []Dep,
+        /// See `FetchedPackage.exposes`. Null for the root.
+        exposes: ?Exposes = null,
     };
 
     pub fn deinit(self: *Resolved) void {
@@ -381,13 +429,19 @@ pub fn versionBumpNotes(
 /// root_source_hash <64 lowercase hex digits>
 /// deps <count>
 /// dep <0|1> <-|compiler-owned platform name> <start> <end> <len>:<alias bytes> <len>:<spec bytes>
+/// exposes <count|escapes_package_root>
+/// exposed <len>:<name bytes> <len>:<target bytes> <-|<len>:<nested type bytes>>
 /// ```
 ///
-/// with exactly `count` `dep` lines and nothing after the last one. The
-/// `dep` fields are `is_platform`, `compiler_owned_platform` (`-` for none),
-/// source byte offsets, `alias` and `spec`. Numbers are decimal with no sign and no leading zeros.
-/// Alias and spec bytes are written raw after their byte length, so they may
-/// contain any bytes, spaces and newlines included.
+/// with exactly `count` `dep` lines. The `dep` fields are `is_platform`,
+/// `compiler_owned_platform` (`-` for none), source byte offsets, `alias` and
+/// `spec`. A `package` sidecar follows them with its `Exposes`: an `exposes`
+/// line and, unless the package escapes its root, exactly `count` `exposed`
+/// lines naming each exposed module, its target and its nested type (`-` for
+/// none). Sidecars of other kinds end after the last `dep` line, and none has
+/// anything after its last line. Numbers are decimal with no sign and no
+/// leading zeros. Length-prefixed bytes are written raw after their byte
+/// length, so they may contain any bytes, spaces and newlines included.
 ///
 /// `format` guards against changes to this layout and to the header rules
 /// that decide what a scan records (or rejects). A file with any other
@@ -408,8 +462,10 @@ pub const Sidecar = struct {
     /// while scanning this bundle.
     root_source_hash: [32]u8,
     deps: []const ScannedDep,
+    /// Present iff `kind` is `.package`; see `FetchedPackage.exposes`.
+    exposes: ?Exposes,
 
-    pub const current_format: u32 = 7;
+    pub const current_format: u32 = 8;
     /// Appended to the package directory's path to name its sidecar.
     pub const file_suffix = ".deps";
     /// Suffix of sidecars in the JSON format, which nothing reads; the
@@ -420,6 +476,8 @@ pub const Sidecar = struct {
     /// The shortest possible `dep` line, which bounds how many a file of a
     /// given size can hold.
     const min_dep_line_len = "dep 0 - 0 0 0: 0:\n".len;
+    /// The shortest possible `exposed` line.
+    const min_exposed_line_len = "exposed 0: 0: -\n".len;
 
     pub fn encode(self: Sidecar, allocator: Allocator) Allocator.Error![]u8 {
         var buffer: std.Io.Writer.Allocating = .init(allocator);
@@ -443,11 +501,31 @@ pub const Sidecar = struct {
             try line_record.writeLengthPrefixed(writer, dep.spec);
             try writer.writeByte('\n');
         }
+        if (self.exposes) |exposes| switch (exposes) {
+            .escapes_package_root => try writer.writeAll("exposes escapes_package_root\n"),
+            .modules => |modules| {
+                try writer.print("exposes {d}\n", .{modules.len});
+                for (modules) |module| {
+                    try writer.writeAll("exposed ");
+                    try line_record.writeLengthPrefixed(writer, module.name);
+                    try writer.writeByte(' ');
+                    try line_record.writeLengthPrefixed(writer, module.target);
+                    try writer.writeByte(' ');
+                    if (module.nested_type) |nested| {
+                        try line_record.writeLengthPrefixed(writer, nested);
+                    } else {
+                        try writer.writeByte('-');
+                    }
+                    try writer.writeByte('\n');
+                }
+            },
+        };
     }
 
     /// Parse sidecar bytes, or return null when they are not a sidecar of
-    /// the current format. The result's aliases and specs borrow from
-    /// `bytes`; only its `deps` array is allocated, from `allocator`.
+    /// the current format. The result's strings borrow from `bytes`; only its
+    /// `deps` array and exposed module array are allocated, from
+    /// `allocator`. Free them with `freeArrays`.
     pub fn decode(allocator: Allocator, bytes: []const u8) Allocator.Error!?Sidecar {
         var reader = line_record.Reader{ .bytes = bytes };
         if (!reader.literal(magic)) return null;
@@ -467,17 +545,60 @@ pub const Sidecar = struct {
         if (dep_count > reader.remaining() / min_dep_line_len) return null;
 
         const deps = try allocator.alloc(ScannedDep, dep_count);
-        if (readDeps(&reader, deps) and reader.remaining() == 0) {
-            return .{
-                .kind = kind,
-                .expanded_bytes = expanded_bytes,
-                .content_bytes = content_bytes,
-                .root_source_hash = root_source_hash,
-                .deps = deps,
+        var decoded = Sidecar{
+            .kind = kind,
+            .expanded_bytes = expanded_bytes,
+            .content_bytes = content_bytes,
+            .root_source_hash = root_source_hash,
+            .deps = deps,
+            .exposes = null,
+        };
+        if (!readDeps(&reader, deps)) {
+            decoded.freeArrays(allocator);
+            return null;
+        }
+        if (kind == .package) {
+            decoded.exposes = try readExposes(allocator, &reader) orelse {
+                decoded.freeArrays(allocator);
+                return null;
             };
         }
-        allocator.free(deps);
-        return null;
+        if (reader.remaining() != 0) {
+            decoded.freeArrays(allocator);
+            return null;
+        }
+        return decoded;
+    }
+
+    /// Free the arrays `decode` allocated.
+    pub fn freeArrays(self: Sidecar, allocator: Allocator) void {
+        allocator.free(self.deps);
+        if (self.exposes) |exposes| switch (exposes) {
+            .escapes_package_root => {},
+            .modules => |modules| allocator.free(modules),
+        };
+    }
+
+    fn readExposes(allocator: Allocator, reader: *line_record.Reader) Allocator.Error!?Exposes {
+        if (!reader.literal("exposes ")) return null;
+        if (reader.literal("escapes_package_root\n")) return .escapes_package_root;
+        const count = reader.decimal(usize, '\n') orelse return null;
+        if (count > reader.remaining() / min_exposed_line_len) return null;
+        const modules = try allocator.alloc(module_discovery.PublicModule, count);
+        for (modules) |*module| {
+            const parsed: ?module_discovery.PublicModule = blk: {
+                if (!reader.literal("exposed ")) break :blk null;
+                const name = reader.lengthPrefixed(' ') orelse break :blk null;
+                const target = reader.lengthPrefixed(' ') orelse break :blk null;
+                const nested_type: ?[]const u8 = if (reader.literal("-\n")) null else reader.lengthPrefixed('\n') orelse break :blk null;
+                break :blk .{ .name = name, .target = target, .nested_type = nested_type };
+            };
+            module.* = parsed orelse {
+                allocator.free(modules);
+                return null;
+            };
+        }
+        return .{ .modules = modules };
     }
 
     fn readDeps(reader: *line_record.Reader, deps: []ScannedDep) bool {
@@ -1811,6 +1932,7 @@ pub const Resolver = struct {
                     .url = null,
                     .compiler_owned_platform = node.compiler_owned_platform,
                     .deps = &.{},
+                    .exposes = if (node.exposes) |exposes| try exposes.copy(out) else null,
                 });
             } else if (group[0] == 'c') {
                 const platform = compiler_platforms.fromGroupKey(group) orelse return error.ResolutionFailed;
@@ -1844,6 +1966,7 @@ pub const Resolver = struct {
                     },
                     .compiler_owned_platform = node.compiler_owned_platform,
                     .deps = &.{},
+                    .exposes = if (node.exposes) |exposes| try exposes.copy(out) else null,
                 });
             }
         }
@@ -2185,6 +2308,7 @@ fn copyFetchedPackage(allocator: Allocator, fetched: FetchedPackage) Allocator.E
         .content_bytes = fetched.content_bytes,
         .compiler_owned_platform = fetched.compiler_owned_platform,
         .deps = deps,
+        .exposes = if (fetched.exposes) |exposes| try exposes.copy(allocator) else null,
     };
 }
 
@@ -2193,13 +2317,15 @@ fn deinitHeaderReports(reports: *HeaderReports) void {
     reports.deinit();
 }
 
-/// Scan a Roc source file's header for its kind and declared dependencies.
-/// Allocates returned strings with `allocator`; uses `gpa` for scratch.
+/// Scan a Roc source file's header for its kind and declared dependencies,
+/// and a package's for what it exposes. Allocates returned strings with
+/// `allocator`; uses `gpa` for scratch.
 ///
-/// A header with tokenize or parse problems is rejected with
-/// `error.HeaderParseFailed`, after a located report for each problem
-/// (allocated with `gpa`) is appended to `rejection_reports`. Reports name
-/// the file as `root_file_abs`.
+/// A header with tokenize or parse problems, or a file rejected by source
+/// policy (see `parse.AST.source_rejected`) wherever the offending text is,
+/// is rejected with `error.HeaderParseFailed`, after a located report for
+/// each problem (allocated with `gpa`) is appended to `rejection_reports`.
+/// Reports name the file as `root_file_abs`.
 pub fn scanHeaderSource(
     allocator: Allocator,
     gpa: Allocator,
@@ -2220,9 +2346,9 @@ pub fn scanHeaderSource(
     // module's own business. A malformed header always carries a parse
     // problem, so it is rejected through the parse diagnostics.
     const header_end_offset = ast.headerEndOffset(header);
-    var rejected = ast.parse_diagnostics.items.len > 0;
+    var rejected = ast.source_rejected or ast.parse_diagnostics.items.len > 0;
     for (ast.tokenize_diagnostics.items) |diagnostic| {
-        if (diagnostic.region.start.offset >= header_end_offset) continue;
+        if (!ast.source_rejected and diagnostic.region.start.offset >= header_end_offset) continue;
         rejected = true;
         var report = try ast.tokenizeDiagnosticToReport(diagnostic, gpa, root_file_abs);
         errdefer report.deinit();
@@ -2235,7 +2361,34 @@ pub fn scanHeaderSource(
     }
     if (rejected) return error.HeaderParseFailed;
 
-    return scanParsedHeader(allocator, root_file_abs, ast, header);
+    var scanned = try scanParsedHeader(allocator, root_file_abs, ast, header);
+    if (header == .package) {
+        errdefer scanned.deinit(allocator);
+        scanned.exposes = try scanPackageExposes(allocator, gpa, src);
+    }
+    return scanned;
+}
+
+/// What the package whose root source is `src`, with a header that parses
+/// without problems, exposes. Exposed names can be bound by imports after
+/// the header, so this parses the whole file.
+fn scanPackageExposes(allocator: Allocator, gpa: Allocator, src: []const u8) Allocator.Error!Exposes {
+    var env = try base.CommonEnv.init(gpa, src);
+    defer env.deinit(gpa);
+    const ast = try parse.file(gpa, &env);
+    defer ast.deinit();
+
+    const exposes = switch (ast.store.getHeader(ast.store.getFile().header)) {
+        .package => |p| p.exposes,
+        else => base.invariant("a package header that parses alone parses as a package header at the start of its file", .{}),
+    };
+    var surface = module_discovery.extractPublicSurface(ast, exposes, .package, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ImportEscapesPackageRoot => return .escapes_package_root,
+    };
+    defer surface.deinit(gpa);
+    std.debug.assert(surface.root_names.items.len == 0);
+    return try (Exposes{ .modules = surface.modules.items }).copy(allocator);
 }
 
 /// Extract dependency-resolution input from an already parsed Roc header.
@@ -2746,7 +2899,7 @@ pub const CtxFetcher = struct {
         };
         defer allocator.free(bytes);
         const sidecar = try Sidecar.decode(allocator, bytes) orelse return null;
-        defer allocator.free(sidecar.deps);
+        defer sidecar.freeArrays(allocator);
 
         const deps = try allocator.alloc(ScannedDep, sidecar.deps.len);
         for (deps, sidecar.deps) |*dep, source| {
@@ -2768,6 +2921,7 @@ pub const CtxFetcher = struct {
                 .content_bytes = sidecar.content_bytes,
                 .compiler_owned_platform = null,
                 .deps = deps,
+                .exposes = if (sidecar.exposes) |exposes| try exposes.copy(allocator) else null,
             },
             .expanded_bytes = sidecar.expanded_bytes,
         };
@@ -2787,6 +2941,7 @@ pub const CtxFetcher = struct {
             .content_bytes = scanned.content_bytes,
             .root_source_hash = root_source_digest.bytes,
             .deps = scanned.deps,
+            .exposes = scanned.exposes,
         };
         const sidecar_bytes = try sidecar.encode(allocator);
         defer allocator.free(sidecar_bytes);
@@ -3713,11 +3868,12 @@ test "issue 13111: dependency rejection highlights the declaring header" {
         .content_bytes = 0,
         .root_source_hash = base.SourceDigest.of(Source.text).bytes,
         .deps = scanned.deps,
+        .exposes = scanned.exposes,
     };
     const bytes = try sidecar.encode(gpa);
     defer gpa.free(bytes);
     const decoded = (try Sidecar.decode(gpa, bytes)).?;
-    defer gpa.free(decoded.deps);
+    defer decoded.freeArrays(gpa);
     var registry = TestRegistry.init(gpa);
     defer registry.deinit();
     try registry.locals.put("/workspace/sub/main.roc", .{ .deps = decoded.deps });
@@ -5403,18 +5559,25 @@ test "a sidecar round-trips aliases and specs containing any bytes" {
     };
     var hash: [32]u8 = undefined;
     for (&hash, 0..) |*b, i| b.* = @intCast(i * 8 + 1);
+    const modules = [_]module_discovery.PublicModule{
+        .{ .name = "Json", .target = "Json", .nested_type = null },
+        .{ .name = "with space", .target = "sub/dir\nx -", .nested_type = "A.B" },
+        .{ .name = "", .target = "", .nested_type = "" },
+        .{ .name = "exposed 0: 0: -\n", .target = "\x00\xff:\r\t", .nested_type = "-" },
+    };
     const original = Sidecar{
-        .kind = .platform,
+        .kind = .package,
         .expanded_bytes = std.math.maxInt(u64),
         .content_bytes = 0,
         .root_source_hash = hash,
         .deps = &deps,
+        .exposes = .{ .modules = &modules },
     };
 
     const bytes = try original.encode(gpa);
     defer gpa.free(bytes);
     const decoded = (try Sidecar.decode(gpa, bytes)) orelse return error.TestUnexpectedResult;
-    defer gpa.free(decoded.deps);
+    defer decoded.freeArrays(gpa);
 
     try std.testing.expectEqual(original.kind, decoded.kind);
     try std.testing.expectEqual(original.expanded_bytes, decoded.expanded_bytes);
@@ -5428,6 +5591,37 @@ test "a sidecar round-trips aliases and specs containing any bytes" {
         try std.testing.expectEqual(expected.is_platform, actual.is_platform);
         try std.testing.expectEqual(expected.compiler_owned_platform, actual.compiler_owned_platform);
     }
+    const decoded_modules = decoded.exposes.?.modules;
+    try std.testing.expectEqual(modules.len, decoded_modules.len);
+    for (modules, decoded_modules) |expected, actual| {
+        try std.testing.expectEqualStrings(expected.name, actual.name);
+        try std.testing.expectEqualStrings(expected.target, actual.target);
+        if (expected.nested_type) |nested| {
+            try std.testing.expectEqualStrings(nested, actual.nested_type.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), actual.nested_type);
+        }
+    }
+
+    // A package that escapes its root, and a platform, which records no
+    // exposes at all.
+    for ([_]Sidecar{
+        .{ .kind = .package, .expanded_bytes = 1, .content_bytes = 2, .root_source_hash = hash, .deps = &.{}, .exposes = .escapes_package_root },
+        .{ .kind = .platform, .expanded_bytes = 1, .content_bytes = 2, .root_source_hash = hash, .deps = &deps, .exposes = null },
+    }) |other| {
+        const other_bytes = try other.encode(gpa);
+        defer gpa.free(other_bytes);
+        const other_decoded = (try Sidecar.decode(gpa, other_bytes)) orelse return error.TestUnexpectedResult;
+        defer other_decoded.freeArrays(gpa);
+        try std.testing.expectEqual(other.kind, other_decoded.kind);
+        try std.testing.expectEqual(other.deps.len, other_decoded.deps.len);
+        if (other.exposes) |exposes| {
+            try std.testing.expect(exposes == .escapes_package_root);
+            try std.testing.expect(other_decoded.exposes.? == .escapes_package_root);
+        } else {
+            try std.testing.expectEqual(@as(?Exposes, null), other_decoded.exposes);
+        }
+    }
 }
 
 test "a sidecar is written in the documented line format" {
@@ -5436,24 +5630,32 @@ test "a sidecar is written in the documented line format" {
         .{ .alias = "pf", .spec = "../pf/main.roc", .is_platform = true },
         .{ .alias = "glue", .spec = "glue", .is_platform = true, .compiler_owned_platform = .glue },
     };
+    const modules = [_]module_discovery.PublicModule{
+        .{ .name = "Json", .target = "Json", .nested_type = null },
+        .{ .name = "Decode", .target = "codec/Json", .nested_type = "Decode" },
+    };
     const sidecar = Sidecar{
         .kind = .package,
         .expanded_bytes = 1234,
         .content_bytes = 567,
         .root_source_hash = @splat(0xab),
         .deps = &deps,
+        .exposes = .{ .modules = &modules },
     };
     const bytes = try sidecar.encode(gpa);
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings(
-        "roc-package-deps 7\n" ++
+        "roc-package-deps 8\n" ++
             "kind package\n" ++
             "expanded_bytes 1234\n" ++
             "content_bytes 567\n" ++
             "root_source_hash " ++ "abababababababababababababababababababababababababababababababab" ++ "\n" ++
             "deps 2\n" ++
             "dep 1 - 0 0 2:pf 14:../pf/main.roc\n" ++
-            "dep 1 glue 0 0 4:glue 4:glue\n",
+            "dep 1 glue 0 0 4:glue 4:glue\n" ++
+            "exposes 2\n" ++
+            "exposed 4:Json 4:Json -\n" ++
+            "exposed 6:Decode 10:codec/Json 6:Decode\n",
         bytes,
     );
 }
@@ -5461,31 +5663,31 @@ test "a sidecar is written in the documented line format" {
 test "a sidecar that does not match the format exactly is rejected" {
     const gpa = std.testing.allocator;
     const hash_line = "root_source_hash " ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\n";
-    const prefix = "roc-package-deps 7\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line;
-    const valid = prefix ++ "deps 1\ndep 0 - 0 0 1:a 3:b c\n";
+    const prefix = "roc-package-deps 8\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line;
+    const valid = prefix ++ "deps 1\ndep 0 - 0 0 1:a 3:b c\nexposes 1\nexposed 1:A 1:A -\n";
 
     // The baseline the malformed cases below are variations of.
     const accepted = (try Sidecar.decode(gpa, valid)) orelse return error.TestUnexpectedResult;
-    gpa.free(accepted.deps);
+    accepted.freeArrays(gpa);
 
     const malformed = [_][]const u8{
         "",
         "{\"format\":4}",
         // Unknown and non-canonical format numbers.
-        "roc-package-deps 6\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 8\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 07\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps +7\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
+        "roc-package-deps 7\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 9\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 08\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps +8\nkind package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
         // Bad scalar fields.
-        "roc-package-deps 7\nkind library\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 7\nkind package\nexpanded_bytes 1_0\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 7\nkind package\nexpanded_bytes 18446744073709551616\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 7\nkind package\nexpanded_bytes \ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 7\nkind package\ncontent_bytes 20\nexpanded_bytes 10\n" ++ hash_line ++ "deps 0\n",
-        "roc-package-deps 7\nkind  package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\n",
-        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB" ++ "\ndeps 0\n",
-        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "00000000000000000000000000000000000000000000000000000000000000" ++ "\ndeps 0\n",
-        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "000000000000000000000000000000000000000000000000000000000000000000" ++ "\ndeps 0\n",
+        "roc-package-deps 8\nkind library\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 8\nkind package\nexpanded_bytes 1_0\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 8\nkind package\nexpanded_bytes 18446744073709551616\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 8\nkind package\nexpanded_bytes \ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 8\nkind package\ncontent_bytes 20\nexpanded_bytes 10\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        "roc-package-deps 8\nkind  package\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
+        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB" ++ "\ndeps 0\nexposes 0\n",
+        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "00000000000000000000000000000000000000000000000000000000000000" ++ "\ndeps 0\nexposes 0\n",
+        prefix[0 .. prefix.len - hash_line.len] ++ "root_source_hash " ++ "000000000000000000000000000000000000000000000000000000000000000000" ++ "\ndeps 0\nexposes 0\n",
         // Dependency counts that disagree with the lines that follow.
         prefix ++ "deps 2\ndep 0 - 0 0 1:a 3:b c\n",
         prefix ++ "deps 0\ndep 0 - 0 0 1:a 3:b c\n",
@@ -5502,13 +5704,24 @@ test "a sidecar that does not match the format exactly is rejected" {
         prefix ++ "deps 1\ndep 0 - 0 0 1:a 99:b c\n",
         prefix ++ "deps 1\ndep 0 - 0 0 1:a 3:b c",
         prefix ++ "deps 1\ndep 0 - 0 0 1:a\n",
+        // Bad exposes sections.
+        prefix ++ "deps 0\n",
+        prefix ++ "deps 0\nexposes 2\nexposed 1:A 1:A -\n",
+        prefix ++ "deps 0\nexposes 0\nexposed 1:A 1:A -\n",
+        prefix ++ "deps 0\nexposes 18446744073709551615\nexposed 1:A 1:A -\n",
+        prefix ++ "deps 0\nexposes escapes\n",
+        prefix ++ "deps 0\nexposes 1\nexposed 1:A 1:A\n",
+        prefix ++ "deps 0\nexposes 1\nexposed 1:A 1:A x\n",
+        prefix ++ "deps 0\nexposes 1\nexposed 1:A 1:A --\n",
+        prefix ++ "deps 0\nexposes 1\nexposed 1:A 2:A -\n",
+        "roc-package-deps 8\nkind platform\nexpanded_bytes 10\ncontent_bytes 20\n" ++ hash_line ++ "deps 0\nexposes 0\n",
         // Trailing bytes.
         valid ++ "\n",
         valid ++ "extra 1\n",
     };
     for (malformed) |bytes| {
         if (try Sidecar.decode(gpa, bytes)) |decoded| {
-            gpa.free(decoded.deps);
+            decoded.freeArrays(gpa);
             std.debug.print("accepted malformed sidecar: {s}\n", .{bytes});
             return error.TestUnexpectedResult;
         }
@@ -5527,7 +5740,7 @@ test "a malformed sidecar is regenerated from the extracted bundle" {
     const sidecar_name = CacheTestHarness.hash ++ Sidecar.file_suffix;
     const generated = try harness.tmp.dir.readFileAlloc(io, sidecar_name, gpa, .limited(1024 * 1024));
 
-    try harness.tmp.dir.writeFile(io, .{ .sub_path = sidecar_name, .data = "roc-package-deps 7\nkind package\n" });
+    try harness.tmp.dir.writeFile(io, .{ .sub_path = sidecar_name, .data = "roc-package-deps 8\nkind package\n" });
     const fetched = try harness.fetch(gpa);
 
     try std.testing.expectEqual(HeaderKind.package, fetched.kind);
