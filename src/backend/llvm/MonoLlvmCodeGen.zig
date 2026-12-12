@@ -8048,6 +8048,25 @@ pub const MonoLlvmCodeGen = struct {
                     try self.storeSimdLocal(target, try self.callIntrinsic("llvm.x86.sse2.pmadd.wd", try self.simdRawType(32, 4), &.{ vector_ty, vector_ty }, &.{ lhs, rhs }));
                     return;
                 }
+                // NEON has no single pair-dot instruction for i16 lanes:
+                // SMULL and SMULL2 widen-multiply each half into four i32
+                // lanes, and ADDP adds adjacent lanes across both halves.
+                if (self.isAarch64Simd()) {
+                    const lhs = try self.loadSimdLocal(GuardedList.at(args, 0));
+                    const rhs = try self.loadSimdLocal(GuardedList.at(args, 1));
+                    const half_ty = try self.simdRawType(16, 4);
+                    const wide_ty = try self.simdRawType(32, 4);
+                    const low = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, false),
+                        try self.simdShuffleHalf(rhs, vector, false),
+                    });
+                    const high = try self.callIntrinsic("llvm.aarch64.neon.smull.v4i32", wide_ty, &.{ half_ty, half_ty }, &.{
+                        try self.simdShuffleHalf(lhs, vector, true),
+                        try self.simdShuffleHalf(rhs, vector, true),
+                    });
+                    try self.storeSimdLocal(target, try self.callIntrinsic("llvm.aarch64.neon.addp.v4i32", wide_ty, &.{ wide_ty, wide_ty }, &.{ low, high }));
+                    return;
+                }
                 const lhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 0)), 32, 8, true);
                 const rhs = try self.simdExtendVector(try self.loadSimdLocal(GuardedList.at(args, 1)), 32, 8, true);
                 const products = wip.bin(.mul, lhs, rhs, "") catch return error.OutOfMemory;
