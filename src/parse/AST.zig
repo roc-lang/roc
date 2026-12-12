@@ -271,7 +271,7 @@ fn tokenizeReport(
         .SingleQuoteUnclosed => "This single-quoted literal is missing a closing quote.",
     };
 
-    var report = try reporting.Report.init(allocator, title, body, .runtime_error);
+    var report = try reporting.Report.init(allocator, title, body, .runtime_error, .source);
 
     // Add the region information from the diagnostic if valid
     if (diagnostic.region.start.offset < diagnostic.region.end.offset and
@@ -471,7 +471,7 @@ fn reportParseProblem(
     body: []const u8,
     options: ParseReportOptions,
 ) Allocator.Error!reporting.Report {
-    var report = try reporting.Report.init(ctx.allocator, title, headline, .runtime_error);
+    var report = try reporting.Report.init(ctx.allocator, title, headline, .runtime_error, .source);
     try report.document.addReflowingTextWithBackticks(body);
 
     if (options.example) |example| {
@@ -500,6 +500,7 @@ fn reportDeprecatedNumberSuffix(ctx: ParseReportContext) Allocator.Error!reporti
         "Deprecated Number Suffix",
         "This number literal uses an old suffix syntax.",
         .runtime_error,
+        .source,
     );
 
     const owned_suffix = try report.addOwnedString(split.deprecated_suffix_text);

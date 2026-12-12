@@ -5253,6 +5253,15 @@ includes the module's CheckedModule. Post-build consumers of checked modules
 reports, and they read checked modules through `ModuleState.checkedModule`,
 whose CheckedModule is not optional.
 
+Every report also carries a `Report.Cause`, chosen where the report is
+created: `source` when the compiler rejected a module's source text (syntax,
+naming, import, type or compile-time evaluation problems), and `build` for
+everything else (missing or unreadable files, unresolved packages, invalid
+invocations or configuration, unimplemented features, internal failures). A
+command that draws a conclusion from a failed build reads this field, never a
+report's title or text. `roc bump` is one: when every error in the old package
+has the `source` cause, it requires a major bump instead of failing.
+
 Workers carry source-read and type-check operational errors through the existing
 result channel as explicit stage/error data. The coordinator preserves the
 failing module's observed file state and records the failure for reporting, then

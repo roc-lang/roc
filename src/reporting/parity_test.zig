@@ -729,7 +729,7 @@ test "multi-region source text and coordinate spans agree across all four target
 
 test "report wrapper entrypoints preserve headline and nested document content on every target" {
     const gpa = testing.allocator;
-    var report = try reporting.Report.init(gpa, "Parity Wrapper", "wrapper.roc", .runtime_error);
+    var report = try reporting.Report.init(gpa, "Parity Wrapper", "wrapper.roc", .runtime_error, .source);
     defer report.deinit();
     try report.headline.addText("The headline survives.");
     try report.document.addHorizontalConcat(&.{

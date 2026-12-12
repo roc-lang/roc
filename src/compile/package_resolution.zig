@@ -721,7 +721,7 @@ pub const Resolver = struct {
     /// shows each path as reports do.
     fn addPathDiagnostic(self: *Resolver, title: []const u8, parts: []const MessagePart) Allocator.Error!void {
         var message = std.ArrayList(u8).empty;
-        var report = try reporting.Report.init(self.gpa, title, "", .runtime_error);
+        var report = try reporting.Report.init(self.gpa, title, "", .runtime_error, .build);
         errdefer report.deinit();
         for (parts) |part| switch (part) {
             .text => |text| {

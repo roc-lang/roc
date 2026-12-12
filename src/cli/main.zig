@@ -8660,6 +8660,7 @@ fn requireLinkedWasmExports(
         "Missing Wasm Exports",
         "Linked WebAssembly targets must explicitly declare their host-visible function exports.",
         .runtime_error,
+        .build,
     );
     defer report.deinit();
 
@@ -11399,7 +11400,7 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     }
     const config = ctx.reportConfig(.stderr);
     const palette = reporting.ColorUtils.getPaletteForConfig(config);
-    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning);
+    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning, .build);
     defer report.deinit();
     reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
 }
@@ -18838,7 +18839,7 @@ fn printTestProblem(
     }
     defer if (headline_owned) allocator.free(headline);
 
-    var report = try reporting.Report.init(allocator, label, headline, severity);
+    var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
     try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
@@ -21220,9 +21221,9 @@ fn drainedReportsCarryError(drained: []const BuildEnv.DrainedModuleReports) bool
 
 test "a check failure is carried only by a report of error severity" {
     const gpa = std.testing.allocator;
-    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning)};
+    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning, .source)};
     defer warnings[0].deinit();
-    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error)};
+    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error, .source)};
     defer errors[0].deinit();
     try std.testing.expect(!drainedReportsCarryError(&.{}));
     try std.testing.expect(!drainedReportsCarryError(&.{.{ .abs_path = "App.roc", .reports = &warnings }}));
@@ -21989,20 +21990,91 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         .roc_ctx = ctx.coreCtx(),
     };
 
-    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, "old");
-    defer old_result.deinit(ctx.gpa);
-    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, "new");
+    // The new package is checked first, and every problem in it fails the
+    // command, whatever happens with the old package.
+    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, .new);
     defer new_result.deinit(ctx.gpa);
-
-    var old_api = try bumpExtractApi(ctx, &old_result.build_env, "old");
-    defer old_api.deinit();
     var new_api = try bumpExtractApi(ctx, &new_result.build_env, "new");
     defer new_api.deinit();
 
-    var result = try bump.diff.diff(ctx.gpa, &old_api, &new_api);
-    defer result.deinit();
+    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, .old);
+    defer old_result.deinit(ctx.gpa);
 
     stdout.print("Comparing {s} (old, {f}) with {s} (new)...\n", .{ try ctx.displayPath(args.old), old_version_value, try ctx.displayPath(args.path) }) catch {};
+
+    const magnitude: bump.diff.Magnitude = if (old_result.check_result.error_count > 0) blk: {
+        // bumpCheckSide returns an old package with errors only when every
+        // error is a rejection of its source text. Its API cannot be
+        // compared, so compatibility is unknown and only a major bump is safe.
+        try bumpRequireOldPackage(ctx, &old_result.build_env);
+        stdout.print(
+            "\nThe old package does not compile with this compiler, so its public API could\n" ++
+                "not be compared with the new one. Whether the new version is compatible is\n" ++
+                "unknown, so roc bump requires a MAJOR bump to be safe. The errors above may\n" ++
+                "come from language changes since the old release or from problems that were\n" ++
+                "already in it; roc bump cannot tell which.\n",
+            .{},
+        ) catch {};
+        break :blk .major;
+    } else try bumpPrintApiDiff(ctx, &old_result.build_env, &new_api);
+
+    const next = bump.diff.nextVersion(old_version_value, magnitude);
+    stdout.print("\nThis is a {s} change.\n", .{magnitude.name()}) catch {};
+    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
+    if (old_version_value.major == 0) {
+        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
+    }
+
+    // With --expect, fail unless the declared version bumps at least as far
+    // as required. Bumping further than required is allowed.
+    if (expect_version) |expected| {
+        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
+            } });
+        };
+        if (@backingInt(declared) < @backingInt(magnitude)) {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
+                    .{ magnitude.name(), next, expected },
+                ),
+            } });
+        }
+        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, magnitude.name() }) catch {};
+    }
+}
+
+/// Fail unless the old side's root module is a package or platform. An old
+/// side whose header could not be read has no root package, and its syntax
+/// errors are the rejection that requires a major bump.
+fn bumpRequireOldPackage(ctx: *CliCtx, build_env: *compile.BuildEnv) CliMainError!void {
+    const root_name = build_env.discovered_pkg_name orelse return;
+    const root_pkg = build_env.packages.getPtr(root_name) orelse return;
+    if (root_pkg.kind != .package and root_pkg.kind != .platform) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Not A Package",
+            .message = try std.fmt.allocPrint(
+                ctx.arena,
+                "roc bump compares package APIs, but the old module ({s}) has neither a package nor a platform header.",
+                .{try ctx.displayPath(root_pkg.root_file)},
+            ),
+        } });
+    }
+}
+
+/// Print the changes between the old package's public API and `new_api`, and
+/// return the bump they require.
+fn bumpPrintApiDiff(ctx: *CliCtx, old_build_env: *compile.BuildEnv, new_api: *const bump.PackageApi) CliMainError!bump.diff.Magnitude {
+    const stdout = ctx.io.stdout();
+    var old_api = try bumpExtractApi(ctx, old_build_env, "old");
+    defer old_api.deinit();
+
+    var result = try bump.diff.diff(ctx.gpa, &old_api, new_api);
+    defer result.deinit();
 
     if (result.changes.len == 0) {
         stdout.print("\nNo API changes detected.\n", .{}) catch {};
@@ -22034,45 +22106,27 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         }
     }
 
-    const next = bump.diff.nextVersion(old_version_value, result.magnitude);
-    stdout.print("\nThis is a {s} change.\n", .{result.magnitude.name()}) catch {};
-    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
-    if (old_version_value.major == 0) {
-        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
-    }
-
-    // With --expect, fail unless the declared version bumps at least as far
-    // as the API diff requires. Bumping further than required is allowed.
-    if (expect_version) |expected| {
-        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
-            } });
-        };
-        if (@backingInt(declared) < @backingInt(result.magnitude)) {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(
-                    ctx.arena,
-                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
-                    .{ result.magnitude.name(), next, expected },
-                ),
-            } });
-        }
-        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, result.magnitude.name() }) catch {};
-    }
+    return result.magnitude;
 }
+
+/// Which package of a bump comparison is being checked.
+const BumpSide = enum {
+    old,
+    new,
+};
 
 /// Check one side of a bump comparison, keeping its BuildEnv alive so the
 /// public API can be extracted from the checked artifacts afterwards.
+///
+/// Any error fails the command, except that the old package is returned with
+/// its errors when every one of them is a rejection of its source text.
 fn bumpCheckSide(
     ctx: *CliCtx,
     path: []const u8,
     root_source_url: ?[]const u8,
     cache_config: CacheConfig,
     args: cli_args.BumpArgs,
-    side: []const u8,
+    side: BumpSide,
 ) CliMainError!CheckResultWithBuildEnv {
     const stderr = ctx.io.stderr();
     const report_config = ctx.reportConfig(.stderr);
@@ -22102,17 +22156,27 @@ fn bumpCheckSide(
             reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(report_config), report_config) catch {};
         }
     }
-    if (result.check_result.error_count > 0) {
+    if (result.check_result.error_count > 0 and !(side == .old and onlySourceRejections(result.check_result.reports))) {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Package Does Not Compile",
             .message = try std.fmt.allocPrint(
                 ctx.arena,
                 "The {s} package ({s}) does not compile with this compiler. roc bump needs both packages to compile so their public APIs can be compared.",
-                .{ side, path },
+                .{ @tagName(side), try ctx.displayPath(path) },
             ),
         } });
     }
     return result;
+}
+
+/// Whether every error among `reports` is a rejection of source text.
+fn onlySourceRejections(reports: []const DrainedReport) bool {
+    for (reports) |module| {
+        for (module.reports) |report| {
+            if (report.severity.isError() and report.cause != .source) return false;
+        }
+    }
+    return true;
 }
 
 /// Extract a local .tar.zst bundle into the content-addressed package cache

@@ -5364,7 +5364,7 @@ test "snapshot CSS covers every diagnostic annotation class" {
 
 test "snapshot diagnostic sections preserve semantics and render HTML" {
     const gpa = std.testing.allocator;
-    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error);
+    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error, .source);
     defer report.deinit();
     try report.document.addReflowingText("Compare <left> & right.");
     var reports = std.array_list.Managed(reporting.Report).init(gpa);
@@ -5393,7 +5393,7 @@ test "snapshot diagnostic sections preserve semantics and render HTML" {
 
 test "snapshot reporting sections populate both outputs including empty reports" {
     const gpa = std.testing.allocator;
-    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error);
+    var report = try reporting.Report.init(gpa, "Syntax Problem", "", .runtime_error, .source);
     defer report.deinit();
     try report.document.addReflowingText("Compare <left> & right.");
     var reports = std.array_list.Managed(reporting.Report).init(gpa);
