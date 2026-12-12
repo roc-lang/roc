@@ -6669,7 +6669,7 @@ test "a derived map plan follows its callable's class through merges and detache
     try std.testing.expectEqual(@as(usize, 2), store.derived_map_plans.items().len);
 }
 
-fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) !usize {
+fn detachWorkForPoisonedOccurrences(unrelated_vars: usize) Allocator.Error!usize {
     var store = try Store.init(std.testing.allocator);
     defer store.deinit();
     const flex_desc: Desc = .{ .content = .{ .flex = Flex.init() }, .rank = Rank.outermost };

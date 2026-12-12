@@ -5,7 +5,7 @@
 const std = @import("std");
 const TestEnv = @import("TestEnv.zig");
 
-fn writerWorkForOpenOutputUnions(fields: usize) !usize {
+fn writerWorkForOpenOutputUnions(fields: usize) TestEnv.TestEnvError!usize {
     var source = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer source.deinit();
     try source.writer.writeAll("f = |_| {\n");
@@ -20,7 +20,7 @@ fn writerWorkForOpenOutputUnions(fields: usize) !usize {
     const rendered = try env.allocDefType(std.testing.allocator, "f");
     defer std.testing.allocator.free(rendered);
     // Every union's openness is implicit, so none of them shows a `..`.
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "..") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "..") == null);
     return env.type_writer.test_work - before;
 }
 
