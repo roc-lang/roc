@@ -402,7 +402,7 @@ pub const MonoLlvmCodeGen = struct {
     /// Per-function scratch slot RC-helper calls copy their argument into,
     /// so the argument local's own slot address never escapes into the call.
     /// Follows `wip`: saved and restored wherever the active function swaps.
-    rc_arg_scratch: ?LlvmBuilder.Value = null,
+    rc_arg_scratch: ?RcArgScratch = null,
     /// While a `decref_queued` helper's body is emitted: the drop queue it
     /// received, which it passes to each `decref_queued` child and each
     /// queued teardown. Null in every other body, which passes a null queue.
@@ -5996,10 +5996,37 @@ pub const MonoLlvmCodeGen = struct {
                 const dst = try self.offsetPtr(storage.ptr, offset);
                 try self.storeLocalToMemory(dst, field_local, field_size, self.alignmentForLayout(field_layout));
             }
-            written[written_len] = .{ .start = offset, .end = offset + field_size };
+            const written_size = try self.widenFieldDiscriminant(storage.ptr, offset, field_layout);
+            written[written_len] = .{ .start = offset, .end = offset + written_size };
             written_len += 1;
         }
         try self.zeroUnwritten(storage, written[0..written_len]);
+    }
+
+    /// For a tag union field at `offset` in `base`, whose bytes up to its
+    /// discriminant are already written, rewrite the discriminant together
+    /// with the padding after it as one store (see `discriminantStoreWidth`),
+    /// and return how many of the field's bytes are now written. Any other
+    /// field returns its data size unchanged.
+    fn widenFieldDiscriminant(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, offset: u32, field_layout: layout.Idx) Error!u32 {
+        const data_size = self.layoutDataSize(field_layout);
+        const lay = self.layoutValue(field_layout);
+        if (lay.tag != .tag_union) return data_size;
+        const data = self.layouts().getTagUnionData(lay.getTagUnion().idx);
+        if (data.discriminant_size == 0) return data_size;
+        const disc_offset = offset + data.discriminant_offset.get(self.layouts().targetUsize());
+        const field_alignment: u32 = @intCast(self.alignmentForLayout(field_layout).toByteUnits() orelse 1);
+        const width = discriminantStoreWidth(disc_offset, data.discriminant_size, offset + self.layoutByteSize(field_layout), field_alignment);
+        if (width == data.discriminant_size) return data_size;
+        if (builtin.mode == .debug and self.target.cpu.arch.endian() != .little) {
+            invariant("LLVM codegen invariant violated: widened discriminant store on a big-endian target", .{});
+        }
+        const wip = self.wip orelse return error.CompilationFailed;
+        const disc_ptr = try self.offsetPtr(base, disc_offset);
+        const disc = wip.load(.normal, intTypeForBytes(data.discriminant_size), disc_ptr, LlvmBuilder.Alignment.fromByteUnits(data.discriminant_size), "") catch return error.OutOfMemory;
+        const wide = wip.cast(.zext, disc, intTypeForBytes(@intCast(width)), "") catch return error.OutOfMemory;
+        _ = wip.store(.normal, wide, disc_ptr, LlvmBuilder.Alignment.fromByteUnits(width)) catch return error.OutOfMemory;
+        return disc_offset - offset + width;
     }
 
     fn emitTagLiteral(self: *MonoLlvmCodeGen, target: LocalId, discriminant: u32, payload: ?LocalId) Error!void {
@@ -6023,13 +6050,35 @@ pub const MonoLlvmCodeGen = struct {
         if (layout_val.tag == .tag_union and self.layoutByteSize(storage.layout_idx) > 0) {
             const data = self.layouts().getTagUnionData(layout_val.getTagUnion().idx);
             if (data.discriminant_size != 0) {
-                try self.writeTagDiscriminant(storage.ptr, storage.layout_idx, discriminant);
                 const offset = data.discriminant_offset.get(self.layouts().targetUsize());
-                written[written_len] = .{ .start = offset, .end = offset + data.discriminant_size };
+                const width = discriminantStoreWidth(offset, data.discriminant_size, storage.size, @intCast(self.alignmentForLayout(storage.layout_idx).toByteUnits() orelse 1));
+                if (builtin.mode == .debug and width > data.discriminant_size and self.target.cpu.arch.endian() != .little) {
+                    invariant("LLVM codegen invariant violated: widened discriminant store on a big-endian target", .{});
+                }
+                try self.storeRawInt(storage.ptr, offset, intTypeForBytes(@intCast(width)), discriminant, width);
+                written[written_len] = .{ .start = offset, .end = offset + width };
                 written_len += 1;
             }
         }
         try self.zeroUnwritten(storage, written[0..written_len]);
+    }
+
+    /// The byte width of the one store that writes a tag union's discriminant
+    /// at `offset` together with the padding after it: the widest aligned
+    /// power of two, up to 8 bytes and the union's alignment, that ends
+    /// within the union. 8 bytes is the widest field other than a 128-bit
+    /// number, so a wider store could join two 8-byte fields of another
+    /// variant into one piece. The discriminant follows every payload, so the bytes
+    /// after it are padding. Written separately, a 1-byte discriminant and
+    /// its 1-, 2- and 4-byte padding stores split the slot into byte-sized
+    /// pieces for SROA, and a wider field of another variant or of a value
+    /// sharing those bytes is then reassembled from them on every read. On a
+    /// little-endian target the zero-extended discriminant puts the same
+    /// bytes in memory.
+    fn discriminantStoreWidth(offset: u32, discriminant_size: u32, size: u32, alignment: u32) u32 {
+        var width = discriminant_size;
+        while (width * 2 <= @min(alignment, 8) and offset % (width * 2) == 0 and offset + width * 2 <= size) width *= 2;
+        return width;
     }
 
     /// Whether the value plan defined `operand` in place at `offset` in the
@@ -13788,12 +13837,27 @@ pub const MonoLlvmCodeGen = struct {
         try self.emitConcreteRcForLocal(helper.concrete, local, count, atomicity);
     }
 
-    /// Byte size of the shared scratch slot for RC-helper arguments; values
-    /// wider than this pass their own slot pointer.
-    const rc_arg_scratch_size = 64;
+    /// The current function's scratch slot for RC-helper arguments and its
+    /// byte size. An argument wider than the slot gets a new slot of exactly
+    /// its size, which becomes the function's scratch from then on.
+    const RcArgScratch = struct {
+        ptr: LlvmBuilder.Value,
+        size: u32,
+    };
 
-    fn rcUsesLocalSlot(size: u32) bool {
-        return size > rc_arg_scratch_size;
+    /// The scratch slot to copy a `size`-byte RC-helper argument into.
+    fn rcArgScratch(self: *MonoLlvmCodeGen, size: u32) Error!LlvmBuilder.Value {
+        if (self.rc_arg_scratch) |scratch| {
+            if (scratch.size >= size) return scratch.ptr;
+        }
+        const ptr = try self.allocEntryBlockSlot(
+            .i8,
+            size,
+            LlvmBuilder.Alignment.fromByteUnits(16),
+            "rc_arg_scratch",
+        );
+        self.rc_arg_scratch = .{ .ptr = ptr, .size = size };
+        return ptr;
     }
 
     fn emitRcForLocal(self: *MonoLlvmCodeGen, op: layout.RcOp, local: LocalId, count: u32, atomicity: RcAtomicity) Error!void {
@@ -13831,22 +13895,12 @@ pub const MonoLlvmCodeGen = struct {
         // address escape, which forces every dominating store of the value
         // to stay in memory -- for a loop-carried value whose only RC traffic
         // sits on cold exit paths, that means refreshing the slot on every
-        // hot iteration. Copying into a shared per-function scratch slot at
-        // the call site keeps those stores next to the (usually cold) call,
-        // and the helpers only read through the pointer.
-        const rc_ptr = if (!rcUsesLocalSlot(slot_v.size)) blk: {
-            if (self.rc_arg_scratch == null) {
-                self.rc_arg_scratch = try self.allocEntryBlockSlot(
-                    .i8,
-                    rc_arg_scratch_size,
-                    LlvmBuilder.Alignment.fromByteUnits(16),
-                    "rc_arg_scratch",
-                );
-            }
-            const tmp = self.rc_arg_scratch.?;
-            try self.copyBytes(tmp, slot_v.ptr, slot_v.size, slot_v.alignment);
-            break :blk tmp;
-        } else slot_v.ptr;
+        // hot iteration. Copying into a per-function scratch slot at the call
+        // site keeps those stores next to the (usually cold) call, and the
+        // helpers only read through the pointer. This holds for a value of
+        // any size, such as an iterator's whole step result.
+        const rc_ptr = try self.rcArgScratch(slot_v.size);
+        try self.copyBytes(rc_ptr, slot_v.ptr, slot_v.size, slot_v.alignment);
 
         const builder = self.builder orelse return error.CompilationFailed;
         const count_value = if (helper_key.op == .incref)
@@ -17273,7 +17327,7 @@ test "issue 12505: large record tuple and tag payload projections borrow storage
     }
 }
 
-test "issue 12819: RC helper arguments have bounded slot lifetimes" {
+test "RC helpers read a scratch copy of an argument of any size, never its local's slot" {
     const gpa = std.testing.allocator;
     inline for (.{ .incref, .decref, .decref_if_initialized, .free }) |kind| {
         var store = lir.LirStore.init(gpa);
@@ -17321,8 +17375,19 @@ test "issue 12819: RC helper arguments have bounded slot lifetimes" {
         defer ir.deinit();
         try builder.print(&ir.writer);
         const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.start"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "call void @llvm.lifetime.end"));
+        // The 192-byte value is copied into a scratch slot of its own size
+        // (the only 16-byte-aligned one), and the helper reads that copy, so
+        // the value's own slot is never addressed.
+        const scratch_alloca = " = alloca i8,i32 192, align 16";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, scratch_alloca));
+        const scratch_end = std.mem.find(u8, function, scratch_alloca).?;
+        const scratch_start = std.mem.findScalarLast(u8, function[0..scratch_end], '%').?;
+        const scratch_name = function[scratch_start..scratch_end];
+        const helper_call = std.mem.find(u8, function, "@roc_llvm_rc_") orelse return error.TestUnexpectedResult;
+        const call_end = std.mem.findScalar(u8, function[helper_call..], ')') orelse return error.TestUnexpectedResult;
+        const expected_arg = try std.fmt.allocPrint(gpa, "(ptr {s}", .{scratch_name});
+        defer gpa.free(expected_arg);
+        try std.testing.expect(std.mem.find(u8, function[helper_call..][0..call_end], expected_arg) != null);
     }
 }
 
@@ -17381,14 +17446,64 @@ test "aggregate constructors write each byte of their slot once" {
     defer ir.deinit();
     try builder.print(&ir.writer);
     const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
-    // Each constructor zeroes only the 7 bytes its fields, payload, and
-    // discriminant leave unwritten, never its whole slot. That padding is
-    // shorter than the aggregate's alignment, so aligned 1-, 2-, and 4-byte
-    // stores zero it.
+    // Each constructor zeroes only the bytes its fields, payload, and
+    // discriminant leave unwritten, never its whole slot. The record's 7
+    // bytes of padding are shorter than its alignment, so aligned 1-, 2-,
+    // and 4-byte stores zero them. The union's discriminant and the 7 bytes
+    // of padding after it are one 8-byte store of the discriminant.
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "call void @llvm.memset"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i8 0, ptr"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i16 0, ptr"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, function, "store i32 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i64 1, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "store i32 0, ptr"));
+}
+
+test "a tag union field's discriminant and trailing padding are one store" {
+    const gpa = std.testing.allocator;
+    var store = lir.LirStore.init(gpa);
+    defer store.deinit();
+    var layouts = try layout.Store.init(gpa, .u64);
+    defer layouts.deinit();
+    // A U64 payload, its discriminant at byte 8, and a 7-byte tail.
+    const union_layout = try layouts.putTagUnion(&.{ .zst, .u64 });
+    const record_layout = try layouts.putStructFields(&.{ .{ .index = 0, .layout = union_layout }, .{ .index = 1, .layout = .u64 } });
+    const tagged = try store.addLocal(.{ .layout_idx = union_layout });
+    const wide = try store.addLocal(.{ .layout_idx = .u64 });
+    const record = try store.addLocal(.{ .layout_idx = record_layout });
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = wide } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .assign_struct = .{
+        .target = record,
+        .fields = try store.addLocalSpan(&.{ tagged, wide }),
+        .next = ret,
+    } }, .test_fixture);
+    _ = try store.addProcSpec(.{
+        .name = .fromRaw(1),
+        .identity = lir.LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{ tagged, wide }),
+        .frame_locals = try store.addLocalSpan(&.{record}),
+        .body = .some(body),
+        .ret_layout = .u64,
+    }, .none);
+    var codegen = MonoLlvmCodeGen.init(gpa, &store);
+    defer codegen.deinit();
+    codegen.layout_store = &layouts;
+    try std.testing.expectEqual(@as(u32, 16), codegen.layoutByteSize(union_layout));
+    try std.testing.expectEqual(@as(u32, 9), codegen.layoutDataSize(union_layout));
+    var builder = try codegen.createBuilder("field_discriminant_store");
+    defer builder.deinit();
+    codegen.builder = &builder;
+    defer codegen.builder = null;
+    try codegen.compileAllProcSpecs(store.getProcSpecs());
+    var ir: std.Io.Writer.Allocating = .init(gpa);
+    defer ir.deinit();
+    try builder.print(&ir.writer);
+    const function = printedFunction(ir.written(), "roc_proc_0.fast") orelse return error.TestUnexpectedResult;
+    // The field's discriminant is stored again zero-extended over the 7
+    // bytes of padding after it, so no 1-, 2-, or 4-byte store zeroes them.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function, "zext i8"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i8 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i16 0, ptr"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, function, "store i32 0, ptr"));
 }
 
 test "issue 12819: large join parameter reads share storage" {
