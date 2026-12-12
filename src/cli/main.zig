@@ -8295,64 +8295,66 @@ fn rocUnbundle(ctx: *CliCtx, args: cli_args.UnbundleArgs) CliMainError!void {
         var staging_suffix: [8]u8 = undefined;
         ctx.io.std_io.random(&staging_suffix);
         const staging_name = try std.fmt.allocPrint(ctx.arena, ".{s}.unbundle-{s}", .{ dir_name, std.fmt.bytesToHex(staging_suffix, .lower) });
-        var output_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_name, .{});
+        var staging_dir = try cwd.createDirPathOpen(ctx.io.std_io, staging_name, .{});
         var staging_published = false;
-        defer {
-            output_dir.close(ctx.io.std_io);
-            if (!staging_published) cwd.deleteTree(ctx.io.std_io, staging_name) catch {};
-        }
+        defer if (!staging_published) cwd.deleteTree(ctx.io.std_io, staging_name) catch {};
+        {
+            // The directory's handle is closed before it is renamed or
+            // deleted, which Windows requires.
+            defer staging_dir.close(ctx.io.std_io);
 
-        // Unbundle the archive
-        var error_ctx: unbundle.ErrorContext = undefined;
-        var archive_reader_buffer: [4096]u8 = undefined;
-        var archive_reader = archive_file.reader(ctx.io.std_io, &archive_reader_buffer);
-        unbundle.unbundleFiles(
-            ctx.gpa,
-            &archive_reader.interface,
-            output_dir,
-            ctx.io.std_io,
-            basename,
-            &error_ctx,
-        ) catch |err| {
-            switch (err) {
-                error.HashMismatch => {
-                    try stderr.print("Error: Hash mismatch for {s} - file may be corrupted\n", .{archive_path});
-                    had_errors = true;
-                },
-                error.InvalidFilename => {
-                    try stderr.print("Error: Invalid filename format for {s}\n", .{archive_path});
-                    had_errors = true;
-                },
-                error.InvalidPath => {
-                    try stderr.print("Error: Invalid path in archive - {s}\n", .{formatPathValidationReason(error_ctx.reason)});
-                    try stderr.print("Path: {s}\n", .{error_ctx.path});
-                    try stderr.print("Archive: {s}\n", .{archive_path});
-                    had_errors = true;
-                },
-                error.ChecksumFailure,
-                error.DecompressionFailed,
-                error.DictionaryIdFlagUnsupported,
-                error.DirectoryCreateFailed,
-                error.EndOfStream,
-                error.ExpandedSizeLimitExceeded,
-                error.FileCreateFailed,
-                error.FileTooLarge,
-                error.FileWriteFailed,
-                error.InvalidTarHeader,
-                error.MalformedBlock,
-                error.MalformedFrame,
-                error.NoDataExtracted,
-                error.OutOfMemory,
-                error.ReadFailed,
-                error.UnexpectedEndOfStream,
-                error.WriteFailed,
-                => {
-                    try stderr.print("Error unbundling {s}: {s}\n", .{ archive_path, @errorName(err) });
-                    had_errors = true;
-                },
-            }
-            continue; // Skip success message on error
-        };
+            // Unbundle the archive
+            var error_ctx: unbundle.ErrorContext = undefined;
+            var archive_reader_buffer: [4096]u8 = undefined;
+            var archive_reader = archive_file.reader(ctx.io.std_io, &archive_reader_buffer);
+            unbundle.unbundleFiles(
+                ctx.gpa,
+                &archive_reader.interface,
+                staging_dir,
+                ctx.io.std_io,
+                basename,
+                &error_ctx,
+            ) catch |err| {
+                switch (err) {
+                    error.HashMismatch => {
+                        try stderr.print("Error: Hash mismatch for {s} - file may be corrupted\n", .{archive_path});
+                        had_errors = true;
+                    },
+                    error.InvalidFilename => {
+                        try stderr.print("Error: Invalid filename format for {s}\n", .{archive_path});
+                        had_errors = true;
+                    },
+                    error.InvalidPath => {
+                        try stderr.print("Error: Invalid path in archive - {s}\n", .{formatPathValidationReason(error_ctx.reason)});
+                        try stderr.print("Path: {s}\n", .{error_ctx.path});
+                        try stderr.print("Archive: {s}\n", .{archive_path});
+                        had_errors = true;
+                    },
+                    error.ChecksumFailure,
+                    error.DecompressionFailed,
+                    error.DictionaryIdFlagUnsupported,
+                    error.DirectoryCreateFailed,
+                    error.EndOfStream,
+                    error.ExpandedSizeLimitExceeded,
+                    error.FileCreateFailed,
+                    error.FileTooLarge,
+                    error.FileWriteFailed,
+                    error.InvalidTarHeader,
+                    error.MalformedBlock,
+                    error.MalformedFrame,
+                    error.NoDataExtracted,
+                    error.OutOfMemory,
+                    error.ReadFailed,
+                    error.UnexpectedEndOfStream,
+                    error.WriteFailed,
+                    => {
+                        try stderr.print("Error unbundling {s}: {s}\n", .{ archive_path, @errorName(err) });
+                        had_errors = true;
+                    },
+                }
+                continue; // Skip success message on error
+            };
+        }
 
         cwd.rename(staging_name, cwd, dir_name, ctx.io.std_io) catch |err| {
             switch (err) {
