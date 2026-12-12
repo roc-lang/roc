@@ -1108,6 +1108,8 @@ pub const CompletionBuilder = struct {
 
         const constraints_slice = module_env.types.sliceStaticDispatchConstraints(constraints);
         self.logDebug("addMethodsFromConstraints: count={d}", .{constraints_slice.len});
+        var type_writer: ?types.TypeWriter = try module_env.initTypeWriter();
+        defer if (type_writer) |*tw| tw.deinit();
         for (constraints_slice) |constraint| {
             const method_name = module_env.getIdentText(constraint.fn_name);
 
@@ -1115,9 +1117,6 @@ pub const CompletionBuilder = struct {
 
             // Try to get detail from the constraint's function type
             var detail: ?[]const u8 = null;
-            var type_writer: ?types.TypeWriter = try module_env.initTypeWriter();
-            defer if (type_writer) |*tw| tw.deinit();
-
             if (type_writer) |*tw| {
                 // Type formatting is best-effort; missing type info is acceptable
                 tw.write(constraint.fn_var, .one_line) catch |err| switch (err) {
@@ -1131,12 +1130,11 @@ pub const CompletionBuilder = struct {
                 tw.reset();
             }
 
-            const added = try self.addItem(.{
+            _ = try self.addItem(.{
                 .label = method_name,
                 .kind = @backingInt(CompletionItemKind.method),
                 .detail = detail,
             });
-            if (added) {} else {}
         }
     }
 
@@ -1169,145 +1167,70 @@ pub const CompletionBuilder = struct {
         return null;
     }
 
-    /// Add methods for a specific source declaration owner by searching method_idents.
+    /// Add the methods of one source declaration owner. Canonicalization
+    /// finalizes the method tables sorted by owner, so the owner's methods are
+    /// one contiguous run, and the definition table holds each method's
+    /// definition at the same position as its qualified name.
     fn addMethodsForOwnerInEnv(self: *CompletionBuilder, module_env: *ModuleEnv, method_owner: MethodOwnerLookup) Allocator.Error!void {
-        // Initialize type writer for formatting method signatures
         var type_writer: ?types.TypeWriter = try module_env.initTypeWriter();
         defer if (type_writer) |*tw| tw.deinit();
 
-        // Get the type name for display purposes
         const type_name = method_owner.type_name;
 
-        // Iterate through method_idents to find all methods for this owner.
-        const entries = module_env.method_idents.entries.items();
-        for (entries) |entry| {
-            // Check if this method is for our type owner.
-            if (entry.key.owner == method_owner.owner) {
-                const method_ident = entry.key.methodIdent();
-                const method_name = module_env.getIdentText(method_ident);
+        std.debug.assert(module_env.method_idents.sorted and module_env.method_defs.sorted);
+        const ident_entries = module_env.method_idents.entries.items();
+        const def_entries = module_env.method_defs.entries.items();
+        std.debug.assert(ident_entries.len == def_entries.len);
 
-                if (method_name.len == 0) continue;
+        const owner_bits = @backingInt(method_owner.owner);
+        const first = std.sort.lowerBound(ModuleEnv.MethodIdents.Entry, ident_entries, owner_bits, ownerOrder);
+        for (ident_entries[first..], def_entries[first..]) |entry, def_entry| {
+            if (entry.key.owner != method_owner.owner) break;
+            std.debug.assert(entry.key.order(def_entry.key) == .eq);
 
-                // Try to get the method's type signature
-                var detail: ?[]const u8 = null;
-                const qualified_ident = entry.value;
-                const qualified_name = module_env.getIdentText(qualified_ident);
+            const method_name = module_env.getIdentText(entry.key.methodIdent());
+            if (method_name.len == 0) continue;
 
-                // Look up the method definition to get its type
-                if (self.findMethodType(module_env, qualified_ident)) |method_type_var| {
-                    if (type_writer) |*tw| {
-                        // Type formatting is best-effort; missing type info is acceptable
-                        tw.write(method_type_var, .one_line) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.WriteFailed => {},
-                        };
-                        const type_str = tw.get();
-                        if (type_str.len > 0) {
-                            detail = try self.strings.dupe(u8, type_str);
-                        }
-                        tw.reset();
-                    }
+            countMethodResolutionVisit();
+            const def = module_env.store.getDef(def_entry.value.def_idx);
+
+            var detail: ?[]const u8 = null;
+            if (type_writer) |*tw| {
+                // Type formatting is best-effort; missing type info is acceptable
+                tw.write(ModuleEnv.varFrom(def.pattern), .one_line) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.WriteFailed => {},
+                };
+                const type_str = tw.get();
+                if (type_str.len > 0) {
+                    detail = try self.strings.dupe(u8, type_str);
                 }
-
-                // If we couldn't get the type signature, at least show which type it's from
-                if (detail == null and type_name.len > 0 and qualified_name.len > 0) {
-                    detail = try std.fmt.allocPrint(self.strings, "method on {s}", .{type_name});
-                }
-
-                // Extract documentation for the method definition.
-                const documentation = try self.findMethodDocumentation(module_env, qualified_ident);
-
-                const added = try self.addItem(.{
-                    .label = method_name,
-                    .kind = @backingInt(CompletionItemKind.method),
-                    .detail = detail,
-                    .documentation = documentation,
-                });
-                if (added) {} else {}
+                tw.reset();
             }
+
+            // If we couldn't get the type signature, at least show which type it's from
+            if (detail == null and type_name.len > 0 and module_env.getIdentText(entry.value).len > 0) {
+                detail = try std.fmt.allocPrint(self.strings, "method on {s}", .{type_name});
+            }
+
+            const documentation = try doc_comments.extractDocForDef(
+                self.strings,
+                module_env.common.source,
+                &module_env.store,
+                def,
+            );
+
+            _ = try self.addItem(.{
+                .label = method_name,
+                .kind = @backingInt(CompletionItemKind.method),
+                .detail = detail,
+                .documentation = documentation,
+            });
         }
     }
 
-    /// Find the documentation string for a method by its qualified identifier.
-    ///
-    /// Searches top-level definitions and statements for a def/decl whose
-    /// pattern ident matches `qualified_ident`, then extracts the doc comment.
-    fn findMethodDocumentation(self: *CompletionBuilder, module_env: *ModuleEnv, qualified_ident: base.Ident.Idx) Allocator.Error!?[]const u8 {
-        // Search all_defs for a matching definition.
-        const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-        for (defs_slice) |def_idx| {
-            countMethodResolutionVisit();
-            const def = module_env.store.getDef(def_idx);
-            const pattern = module_env.store.getSourcePattern(def.pattern);
-
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            if (ident_idx.eql(qualified_ident)) {
-                return try doc_comments.extractDocForDef(
-                    self.strings,
-                    module_env.common.source,
-                    &module_env.store,
-                    def,
-                );
-            }
-        }
-
-        // Fall back to statements (apps use s_decl/s_var for definitions).
-        const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-        for (statements_slice) |stmt_idx| {
-            countMethodResolutionVisit();
-            const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
-
-            const pattern = module_env.store.getSourcePattern(pattern_idx);
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            if (ident_idx.eql(qualified_ident)) {
-                return try doc_comments.extractDocForStatement(
-                    self.strings,
-                    module_env.common.source,
-                    &module_env.store,
-                    stmt,
-                    stmt_idx,
-                );
-            }
-        }
-
-        return null;
-    }
-
-    /// Find the type of a method definition by its qualified identifier.
-    fn findMethodType(_: *CompletionBuilder, module_env: *ModuleEnv, qualified_ident: base.Ident.Idx) ?types.Var {
-        // Look through definitions to find the method
-        const defs_slice = module_env.store.sliceDefs(module_env.all_defs);
-        for (defs_slice) |def_idx| {
-            countMethodResolutionVisit();
-            const def = module_env.store.getDef(def_idx);
-            const pattern = module_env.store.getSourcePattern(def.pattern);
-
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            if (ident_idx.eql(qualified_ident)) {
-                return ModuleEnv.varFrom(def.pattern);
-            }
-        }
-
-        // Also check statements
-        const statements_slice = module_env.store.sliceStatements(module_env.all_statements);
-        for (statements_slice) |stmt_idx| {
-            countMethodResolutionVisit();
-            const stmt = module_env.store.getSourceStatement(stmt_idx);
-            const pattern_idx = module_lookup.getDeclarationPattern(stmt) orelse continue;
-
-            const pattern = module_env.store.getSourcePattern(pattern_idx);
-            const ident_idx = patternIdent(pattern) orelse continue;
-
-            if (ident_idx.eql(qualified_ident)) {
-                return ModuleEnv.varFrom(pattern_idx);
-            }
-        }
-
-        return null;
+    fn ownerOrder(owner_bits: u32, entry: ModuleEnv.MethodIdents.Entry) std.math.Order {
+        return std.math.order(owner_bits, @backingInt(entry.key.owner));
     }
 
     // Tag Union Completions
