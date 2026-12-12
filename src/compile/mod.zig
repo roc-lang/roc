@@ -262,6 +262,7 @@ test "compile tests" {
     std.testing.refAllDecls(@import("test/boxy_unit_dependencies_test.zig"));
     std.testing.refAllDecls(@import("test/platform_binder_rank_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12745_test.zig"));
+    std.testing.refAllDecls(@import("test/issue_13481_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12727_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12717_test.zig"));
     std.testing.refAllDecls(@import("test/issue_12787_test.zig"));
