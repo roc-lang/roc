@@ -5556,3 +5556,35 @@ test "a download sweeps sidecars left in the old JSON format" {
     try std.testing.expect(try harness.hasEntry(gpa, CacheTestHarness.hash ++ Sidecar.file_suffix));
     try std.testing.expectEqual(@as(usize, 2), (try harness.entryNames(gpa)).len);
 }
+
+// repro for https://github.com/roc-lang/roc/issues/13519
+test "writing a sidecar leaves another writer's in-progress temp file alone" {
+    var arena = base.SingleThreadArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var harness = try CacheTestHarness.init(gpa);
+    defer harness.deinit();
+    const io = std.testing.io;
+
+    _ = try harness.fetch(gpa);
+    const sidecar_name = CacheTestHarness.hash ++ Sidecar.file_suffix;
+    const generated = try harness.tmp.dir.readFileAlloc(io, sidecar_name, gpa, .limited(1024 * 1024));
+
+    // Another `roc` process is regenerating this missing sidecar too, and is
+    // partway through writing its temp file at the plain `<sidecar>.tmp` path.
+    try harness.tmp.dir.deleteFile(io, sidecar_name);
+    const other_tmp_name = sidecar_name ++ ".tmp";
+    const other_partial = "roc-package-deps";
+    try harness.tmp.dir.writeFile(io, .{ .sub_path = other_tmp_name, .data = other_partial });
+
+    const fetched = try harness.fetch(gpa);
+    try std.testing.expectEqual(HeaderKind.package, fetched.kind);
+
+    // This process's sidecar is complete, and it neither truncated nor
+    // renamed away the other writer's temp file.
+    const regenerated = try harness.tmp.dir.readFileAlloc(io, sidecar_name, gpa, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(generated, regenerated);
+    try std.testing.expect(try harness.hasEntry(gpa, other_tmp_name));
+    const other_after = try harness.tmp.dir.readFileAlloc(io, other_tmp_name, gpa, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(other_partial, other_after);
+}

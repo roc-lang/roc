@@ -15649,3 +15649,67 @@ test "aborting compile-time preparation joins submitted tasks and drops queued p
     try std.testing.expectEqual(@as(usize, 0), objects.program_ids.count());
     try std.testing.expectEqual(@as(usize, 0), objects.program_completions.items.len);
 }
+
+// repro for https://github.com/roc-lang/roc/issues/13519
+// The coordinator thread's checked-cache lookup records its miss in the
+// manager's stats, which worker threads update concurrently. The miss must be
+// recorded under `stats_mutex`, so while another thread holds that mutex the
+// lookup's miss cannot land.
+test "a checked cache miss records its stats under the manager's stats mutex" {
+    if (comptime !threads_available) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var coord = try Coordinator.init(
+        allocator,
+        .single_threaded,
+        1,
+        roc_target.RocTarget.detectNative(),
+        undefined,
+        "test",
+        null,
+        CoreCtx.os(allocator, allocator, io),
+        .lss,
+    );
+    defer coord.deinit();
+    var manager = CacheManager.init(allocator, .{ .enabled = true }, coord.roc_ctx);
+    defer manager.deinit();
+    coord.cache_manager = &manager;
+    defer coord.cache_manager = null;
+    // No checked entries directory: the lookup is a miss before it reads any
+    // module state.
+    try std.testing.expect(coord.cache_entry_dirs.checked == null);
+
+    const Lookup = struct {
+        coord: *Coordinator,
+        installed: bool = true,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var pkg: PackageState = undefined;
+            var mod: ModuleState = undefined;
+            var env: ModuleEnv = undefined;
+            var context: checked_cache_entry.Context = undefined;
+            self.installed = self.coord.installCachedCheckedArtifact(&pkg, &mod, checkedModuleCacheTestKey(1), &env, &context);
+            self.done.store(true, .release);
+        }
+    };
+
+    manager.stats_mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) manager.stats_mutex.unlock(io);
+    var lookup = Lookup{ .coord = &coord };
+    const thread = try std.Thread.spawn(.{}, Lookup.run, .{&lookup});
+    // A lookup that records without the mutex finishes while it is held.
+    var waited_ms: usize = 0;
+    while (!lookup.done.load(.acquire) and waited_ms < 1000) : (waited_ms += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+    }
+    const misses_while_locked = @atomicLoad(u64, &manager.stats.misses, .acquire);
+    manager.stats_mutex.unlock(io);
+    locked = false;
+    thread.join();
+
+    try std.testing.expectEqual(@as(u64, 0), misses_while_locked);
+    try std.testing.expect(!lookup.installed);
+    try std.testing.expectEqual(@as(u64, 1), manager.stats.misses);
+}
