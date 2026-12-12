@@ -618,7 +618,7 @@ const Lifter = struct {
             },
             .hosted => |vars| .{ .hosted = vars },
         };
-        var source = if (def.fn_id.get()) |source_fn_id| self.defSource(source_fn_id, def.fn_def) else null;
+        var source = if (def.fn_id.get()) |source_fn_id| self.source.fnSource(source_fn_id) else null;
         if (source) |*template| template.frozen_fn = def.fn_id;
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
@@ -640,7 +640,7 @@ const Lifter = struct {
         try self.rewriteExpr(fn_id, def.body);
         const shapes = self.output.finishFnShapes(outer_shapes);
         const capture_span = try self.output.addTypedLocalSpan(self.fn_captures[@backingInt(fn_id)]);
-        var source = self.nestedSource(def.fn_id, def.fn_def);
+        var source = self.source.fnSource(def.fn_id);
         source.frozen_fn = .some(def.fn_id);
         self.output.setFn(fn_id, .{
             .symbol = def.symbol,
@@ -1238,24 +1238,6 @@ const Lifter = struct {
     ) Allocator.Error!Ast.Span(Ast.CaptureOperand) {
         const explicit = self.output.fnDefCaptureSpan(explicit_span);
         return try self.captureOperandSpanForSlots(self.fn_captures[@backingInt(fn_id)], explicit, call_expr);
-    }
-
-    fn defSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: ?Mono.FnTemplate) ?Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (expected) |template| {
-            if (!std.meta.eql(source, template)) {
-                Common.invariant("Monotype definition source disagreed with its function specialization source");
-            }
-        }
-        return source;
-    }
-
-    fn nestedSource(self: *Lifter, mono_fn_id: Mono.FnId, expected: Mono.FnTemplate) Mono.FnTemplate {
-        const source = self.source.fnSource(mono_fn_id);
-        if (!std.meta.eql(source, expected)) {
-            Common.invariant("Monotype nested definition source disagreed with its function specialization source");
-        }
-        return source;
     }
 };
 

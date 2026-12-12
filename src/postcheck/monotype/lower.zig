@@ -8212,7 +8212,6 @@ const Builder = struct {
         });
         self.program.setDef(job.reservation.def, .{
             .symbol = job.reservation.symbol,
-            .fn_def = job.fn_template,
             .fn_id = .some(job.reservation.fn_id),
             .args = args,
             .body = .{ .roc = body },
@@ -8708,7 +8707,6 @@ const Builder = struct {
         };
         const def = try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
-            .fn_def = null,
             .root_identity = try self.staticDataRequestIdentity(type_view, request, ret_ty),
             .args = Ast.Span(Ast.TypedLocal).empty(),
             .body = .{ .roc = body },
@@ -8995,7 +8993,6 @@ const Builder = struct {
         const root_def = try body_draft.reserveDef(.root);
         body_draft.setDef(root_def, .{
             .symbol = self.symbols.fresh(),
-            .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "procedure-use-root", .extra = procedureUseRootIdentity(request, try procedureUseSourceFnKey(view, procedure), source_module) },
             .args = try body_draft.addTypedLocalSpan(args),
@@ -9111,7 +9108,6 @@ const Builder = struct {
 
         return try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
-            .fn_def = null,
             .root_identity = self.procedureBindingRootIdentity(view, binding_id, fn_ty),
             .args = try self.program.addTypedLocalSpan(args),
             .body = .{ .roc = body },
@@ -9182,7 +9178,6 @@ const Builder = struct {
 
         return try self.program.addDef(.{
             .symbol = self.symbols.fresh(),
-            .fn_def = null,
             .root_identity = self.procedureBindingRootIdentity(view, binding_id, fn_ty),
             .args = sealed.ids.typedLocalSpan(arg_span),
             .body = .{ .roc = sealed.ids.expr(body) },
@@ -9941,7 +9936,6 @@ const Builder = struct {
             // which is the same specialization by construction.
             const def_id = try self.program.addDef(.{
                 .symbol = symbol,
-                .fn_def = fn_template,
                 .fn_id = .some(fn_id),
                 .args = Ast.Span(Ast.TypedLocal).empty(),
                 .body = .{ .hosted = .empty() },
@@ -10242,7 +10236,6 @@ const Builder = struct {
                     });
                     self.program.setDef(reservation.def, .{
                         .symbol = reservation.symbol,
-                        .fn_def = hosted_fn_template,
                         .fn_id = .some(reservation.fn_id),
                         .args = args,
                         .body = .{ .roc = body },
@@ -10260,7 +10253,6 @@ const Builder = struct {
                 );
                 self.program.setDef(reservation.def, .{
                     .symbol = reservation.symbol,
-                    .fn_def = hosted_fn_template,
                     .fn_id = .some(reservation.fn_id),
                     .args = args,
                     .body = .{ .hosted = try self.hostedSignatureVars(view, declared_source_fn_ty, lower_fn_ty) },
@@ -10478,28 +10470,13 @@ const Builder = struct {
         };
     }
 
-    /// Mark every procedure a discovery body draft committed, with the
-    /// definitions that carry their templates. The draft's own
+    /// Mark every procedure a discovery body draft committed. The draft's own
     /// specialization is marked where its body is finished.
     fn markDiscoveryFns(self: *Builder, body_draft: *const BodyDraftStore, before: CommitExtent) void {
         if (self.draftEvaluates(body_draft)) return;
         for (before.fns..self.program.fnCount()) |raw| {
             const fn_id: Ast.FnId = @fromBackingInt(@intCast(raw));
             self.program.setFnSource(fn_id, discoveryTemplate(self.program.fnSource(fn_id)));
-        }
-        for (before.defs..self.program.defCount()) |raw| {
-            const def_id: Ast.DefId = @fromBackingInt(@intCast(raw));
-            var def = self.program.getDef(def_id);
-            const fn_id = def.fn_id.get() orelse continue;
-            if (@backingInt(fn_id) < before.fns) continue;
-            def.fn_def = discoveryTemplate(def.fn_def.?);
-            self.program.setDef(def_id, def);
-        }
-        for (before.nested_defs..self.program.nestedDefCount()) |raw| {
-            const def_id: Ast.NestedDefId = @fromBackingInt(@intCast(raw));
-            const def = self.program.getNestedDef(def_id);
-            if (@backingInt(def.fn_id) < before.fns) continue;
-            self.program.setNestedDefSource(def_id, discoveryTemplate(def.fn_def));
         }
     }
 
@@ -10687,7 +10664,6 @@ const Builder = struct {
             const stub_template = discoveryTemplate(job.fn_template);
             self.program.setDef(job.reservation.def, .{
                 .symbol = job.reservation.symbol,
-                .fn_def = stub_template,
                 .fn_id = .some(job.reservation.fn_id),
                 .args = args,
                 .body = .{ .roc = body },
@@ -11529,7 +11505,6 @@ const Builder = struct {
         const sealed_fn_data = functionShape(&self.program.types, final_fn_ty, "checked procedure template root type was not a function");
         self.program.setDef(pending.reservation.def, .{
             .symbol = pending.reservation.symbol,
-            .fn_def = def_template,
             .fn_id = .some(pending.reservation.fn_id),
             .args = body_ids.typedLocalSpan(pending.lowered.args),
             .body = .{ .roc = body_ids.expr(pending.lowered.body) },
@@ -12005,7 +11980,6 @@ const Builder = struct {
         completed_template.mono_fn_ty = DraftTypeCell.fromGraphNode(completed_fn_node);
         _ = try source_ctx.draft.addNestedDef(.{
             .symbol = symbol,
-            .fn_def = completed_template,
             .fn_id = .{ .draft = fn_id },
             .args = lowered.args,
             .body = lowered.body,
@@ -12191,7 +12165,6 @@ const Builder = struct {
         completed_template.mono_fn_ty = DraftTypeCell.fromGraphNode(completed_fn_node);
         source_ctx.draft.setDef(top_level_def, .{
             .symbol = spec.symbol,
-            .fn_def = completed_template,
             .fn_id = .{ .draft = fn_id },
             .args = lowered.args,
             .body = .{ .roc = lowered.body },
@@ -12988,28 +12961,10 @@ const Builder = struct {
                 self.program.setFnSource(id, source);
             }
         }
-        for (0..self.program.defCount()) |raw| {
-            const id: Ast.DefId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            var def = self.program.getDef(id);
-            var fn_def = def.fn_def orelse continue;
-            if (!try self.singleSourceCall(fn_def)) continue;
-            fn_def.single_source_call = true;
-            def.fn_def = fn_def;
-            self.program.setDef(id, def);
-        }
-        for (0..self.program.nestedDefCount()) |raw| {
-            const id: Ast.NestedDefId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            var source = self.program.getNestedDef(id).fn_def;
-            if (!try self.singleSourceCall(source)) continue;
-            source.single_source_call = true;
-            self.program.setNestedDefSource(id, source);
-        }
     }
 
-    /// Stamp every function, definition, and nested definition of the root
-    /// app module with its template's site identity
-    /// (`Ast.FnTemplate.site_identity`), wherever it was created. The two
-    /// records of one function carry the same template.
+    /// Stamp every function of the root app module with its template's site
+    /// identity (`Ast.FnTemplate.site_identity`), wherever it was created.
     fn stampSiteIdentities(self: *Builder) Allocator.Error!void {
         var owners = std.AutoHashMap(names.TypeDigest, names.ProcTemplate).init(self.allocator);
         defer owners.deinit();
@@ -13018,20 +12973,6 @@ const Builder = struct {
             var source = self.program.getFn(id).source;
             if (!try self.stampSite(&source, &owners)) continue;
             self.program.setFnSource(id, source);
-        }
-        for (0..self.program.defCount()) |raw| {
-            const id: Ast.DefId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            var def = self.program.getDef(id);
-            var fn_def = def.fn_def orelse continue;
-            if (!try self.stampSite(&fn_def, &owners)) continue;
-            def.fn_def = fn_def;
-            self.program.setDef(id, def);
-        }
-        for (0..self.program.nestedDefCount()) |raw| {
-            const id: Ast.NestedDefId = @fromBackingInt(@intCast(@as(u32, @intCast(raw))));
-            var source = self.program.getNestedDef(id).fn_def;
-            if (!try self.stampSite(&source, &owners)) continue;
-            self.program.setNestedDefSource(id, source);
         }
     }
 
@@ -14703,7 +14644,6 @@ const Builder = struct {
         nested_fn_template.mono_fn_ty = DraftTypeCell.fromGraphNode(completed_fn_node);
         _ = try source_ctx.draft.addNestedDef(.{
             .symbol = draft.symbol,
-            .fn_def = nested_fn_template,
             .fn_id = .{ .draft = draft.fn_id },
             .args = lowered.args,
             .body = lowered.body,
@@ -17893,10 +17833,11 @@ const DraftFnBody = union(enum(u8)) {
 
 const DraftDef = struct {
     symbol: Common.Symbol,
-    fn_def: ?DraftFnTemplate = null,
+    /// The function specialization this definition lowers, whose
+    /// `DraftFn.source` is the definition's function template.
     fn_id: ?DraftFnTarget = null,
-    /// Inputs for the content identity of a definition that has no checked
-    /// function template, digested once its types are sealed.
+    /// Inputs for the content identity of a definition that has no function
+    /// specialization, digested once its types are sealed.
     identity_seed: ?IdentitySeed = null,
     args: DraftSpan(DraftTypedLocal),
     body: DraftFnBody,
@@ -17943,7 +17884,8 @@ fn sealedDefIdentity(
 
 const DraftNestedDef = struct {
     symbol: Common.Symbol,
-    fn_def: DraftFnTemplate,
+    /// The function specialization this definition lowers, whose
+    /// `DraftFn.source` is the definition's function template.
     fn_id: DraftFnTarget,
     args: DraftSpan(DraftTypedLocal),
     body: DraftExprId,
@@ -21144,11 +21086,9 @@ const BodyDraftStore = struct {
             try fn_.source.sealTypeCellsInPlace(graph, sealer);
         }
         for (self.defs.items) |*def| {
-            if (def.fn_def) |*template| try template.sealTypeCellsInPlace(graph, sealer);
             try def.ret.sealInPlace(graph, sealer);
         }
         for (self.nested_defs.items) |*def| {
-            try def.fn_def.sealTypeCellsInPlace(graph, sealer);
             try def.ret.sealInPlace(graph, sealer);
         }
         for (self.locals.items) |*local| {
@@ -21213,11 +21153,9 @@ const BodyDraftStore = struct {
     fn assertTypeCellsSealed(self: *const BodyDraftStore) void {
         for (self.fns.items) |fn_| fn_.source.assertTypeCellsSealed();
         for (self.defs.items) |def| {
-            if (def.fn_def) |template| template.assertTypeCellsSealed();
             def.ret.assertSealed();
         }
         for (self.nested_defs.items) |def| {
-            def.fn_def.assertTypeCellsSealed();
             def.ret.assertSealed();
         }
         for (self.locals.items) |local| local.ty.assertSealed();
@@ -21685,13 +21623,7 @@ const BodyDraftStore = struct {
         try program.defs.ensureUnusedCapacity(program.allocator, self.defs.items.len);
         for (self.defs.items, 0..) |def, index| {
             if (emit_defs) |emit| if (!emit[index]) continue;
-            const sealed_fn_def = if (def.fn_def) |template| try BodyDraftStore.sealFnTemplate(committed_types, template, evidence_span, evidence_frames_span.start) else null;
             const sealed_fn_id = if (def.fn_id) |fn_id| ids.fnTarget(fn_id) else null;
-            if (sealed_fn_def) |template| {
-                if (sealed_fn_id) |fn_id| {
-                    program.setFnSource(fn_id, template);
-                }
-            }
             const sealed_args = ids.typedLocalSpan(def.args);
             const sealed_ret = try def.ret.sealCommitted(committed_types);
             const root_identity: ?names.TypeDigest = if (def.identity_seed) |seed|
@@ -21700,7 +21632,6 @@ const BodyDraftStore = struct {
                 null;
             program.defs.appendAssumeCapacity(.{
                 .symbol = def.symbol,
-                .fn_def = sealed_fn_def,
                 .fn_id = .of(sealed_fn_id),
                 .root_identity = root_identity,
                 .args = sealed_args,
@@ -21712,13 +21643,9 @@ const BodyDraftStore = struct {
         try program.nested_defs.ensureUnusedCapacity(program.allocator, self.nested_defs.items.len);
         for (self.nested_defs.items, 0..) |def, index| {
             if (emit_nested_defs) |emit| if (!emit[index]) continue;
-            const sealed_fn_def = try BodyDraftStore.sealFnTemplate(committed_types, def.fn_def, evidence_span, evidence_frames_span.start);
-            const sealed_fn_id = ids.fnTarget(def.fn_id);
-            program.setFnSource(sealed_fn_id, sealed_fn_def);
             program.nested_defs.appendAssumeCapacity(.{
                 .symbol = def.symbol,
-                .fn_def = sealed_fn_def,
-                .fn_id = sealed_fn_id,
+                .fn_id = ids.fnTarget(def.fn_id),
                 .args = ids.typedLocalSpan(def.args),
                 .body = ids.expr(def.body),
                 .ret = try def.ret.sealCommitted(committed_types),
@@ -27093,7 +27020,6 @@ const BodyContext = struct {
                 });
                 self.draft.setDef(def.def_id, .{
                     .symbol = self.builder.symbols.fresh(),
-                    .fn_def = null,
                     .identity_seed = .{ .kind = "inspect-helper", .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(str_ty), null, null } },
                     .args = args,
                     .body = .{ .roc = input.?.expr },
@@ -45358,7 +45284,6 @@ const BodyContext = struct {
         }
         self.draft.setDef(def_id, .{
             .symbol = self.builder.symbols.fresh(),
-            .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "parse-shape-helper", .cells = .{ DraftTypeCell.fromSealed(shape_ty), DraftTypeCell.fromSealed(encoding_ty), DraftTypeCell.fromSealed(state_ty), DraftTypeCell.fromSealed(ret_ty) } },
             .args = try self.addTypedLocalSpan(args),
@@ -54695,7 +54620,6 @@ const BodyContext = struct {
         const def_id = try self.draft.reserveDef(self.draft.current_owner);
         self.draft.setDef(def_id, .{
             .symbol = self.builder.symbols.fresh(),
-            .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "literal-root", .extra = literalRootIdentity(self.view.key, expr_id) },
             .args = try self.addTypedLocalSpan(&.{}),
@@ -60743,7 +60667,6 @@ const BodyContext = struct {
         }
         self.draft.setDef(task.def_id, .{
             .symbol = self.builder.symbols.fresh(),
-            .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "encode-shape-helper", .cells = .{ DraftTypeCell.fromSealed(task.value_ty), DraftTypeCell.fromSealed(task.inputs.encoding_ty), DraftTypeCell.fromSealed(task.state_ty), DraftTypeCell.fromSealed(task.ret_ty) } },
             .args = try self.addTypedLocalSpan(args),
@@ -65797,7 +65720,6 @@ const BodyContext = struct {
                 });
                 self.draft.setDef(def.def_id, .{
                     .symbol = self.builder.symbols.fresh(),
-                    .fn_def = null,
                     .identity_seed = .{ .kind = @typeName(D), .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(ctx.result_ty), null, null } },
                     .args = args,
                     .body = .{ .roc = input.?.expr },
