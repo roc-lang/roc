@@ -974,6 +974,24 @@ test "serialized columns reject inconsistent extents and row counts" {
     try columns.validateRelocations(28);
 }
 
+// repro for https://github.com/roc-lang/roc/issues/13537
+// Cache validation walks serialized headers through
+// `validateSerializedRelocations`, which must reject columns whose row
+// counts disagree just as the columns' own `validateRelocations` does.
+test "cache validation rejects serialized columns whose row counts disagree" {
+    const serde_validation = @import("serde_validation.zig");
+    const Columns = ReservedColumns(Row, .dense);
+    var columns: Columns.Serialized = .{ .columns = .{
+        .wide = .{ .offset = 0, .len = 2, .capacity = 2 },
+        .narrow = .{ .offset = 16, .len = 1, .capacity = 1 },
+        .mid = .{ .offset = 20, .len = 2, .capacity = 2 },
+    } };
+    try testing.expectError(error.CorruptArtifact, serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28));
+    columns.columns.narrow.len = 2;
+    columns.columns.narrow.capacity = 2;
+    try serde_validation.validateSerializedRelocations(Columns.Serialized, &columns, 28);
+}
+
 test "reserved columns report unrepresentable element extents as allocation failure" {
     if (@sizeOf(usize) != 4) return error.SkipZigTest;
     try testing.expectError(error.OutOfMemory, ReservedList(u64, .dense).init(testing.allocator, std.math.maxInt(u32)));
