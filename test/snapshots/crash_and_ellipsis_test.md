@@ -46,9 +46,9 @@ UNUSED VARIABLE - crash_and_ellipsis_test.md:22:5:22:12
 			(annotated symbol-unqualified "result1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "crash_and_ellipsis_test.md") (start 20 5) (end 20 12) (annotation error) (line-text "    result1 = testEllipsis(42)"))))
 	(report
@@ -60,9 +60,9 @@ UNUSED VARIABLE - crash_and_ellipsis_test.md:22:5:22:12
 			(annotated symbol-unqualified "result2")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result2")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "crash_and_ellipsis_test.md") (start 21 5) (end 21 12) (annotation error) (line-text "    result2 = testCrash(42)"))))
 	(report
@@ -74,9 +74,9 @@ UNUSED VARIABLE - crash_and_ellipsis_test.md:22:5:22:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "crash_and_ellipsis_test.md") (start 22 5) (end 22 12) (annotation error) (line-text "    result3 = testCrashSimple(42)")))))
 ~~~

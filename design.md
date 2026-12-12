@@ -11557,7 +11557,12 @@ The explicit `InlineMode` controls the optional specialization work:
   every call is unreferenced, and its body is never lowered.
 - `.wrappers_and_source_single_use` makes the same wrapper decisions, and
   decides single use by the source instead of the program (below), giving
-  separately compiled callers the same inline decisions.
+  separately compiled callers the same inline decisions. A consumer
+  selecting it selects SpecConstr clone inlining `.no_calls`, which inlines
+  no call; requesting `.all_calls` with it is a compiler invariant violation:
+  a clone that inlined the function holding a body's one source
+  call at two calls in one body would copy that call, and the body would be
+  lowered twice in one procedure.
 - `.procedures` retains standalone procedures rather than substituting their
   bodies. Dev builds and compile-time evaluation select it so unchanged
   procedures remain eligible for early native-code reuse. The one exception
@@ -11752,8 +11757,12 @@ destination, and `local.dyn == null and local.product == .none`):
 2. scoped value numbering for unguarded non-refcounted literals, structs, tags,
    pure total non-mutating non-refcount-observing low-levels (backed by
    `base.LowLevel.totality()`, `mutatesMemory()`, and `observesRefcount()`,
-   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`),
-   preserving ARC static uniqueness on refcounted containers;
+   excluding `box_unbox`), and `assign_ref` field/payload reads (`extra == .none`)
+   whose results are non-refcounted. Two reads of one refcounted field stay
+   separate bindings: ARC decides each one's ownership on its own, so a read
+   that only borrows the field (`List.len`) never shares a binding with a
+   read that takes it out of its dying container (`List.set`), which would
+   make the shared binding owned and retained at the read;
 3. struct-field and tag discriminant/payload beta-reduction;
 4. constant and branch-dominance `switch_stmt` folding (`continuation == null`);
 5. single-jump non-loop `join` inlining (converting each param's sole
@@ -14287,27 +14296,37 @@ rather than by flow, and one tag label standing in both with two payload
 types would then be unified; likewise two function values would share a
 lambda set merely because their types are equal.
 
-Which rows a join can change is found by solving (`solveProgram`). A row
-changes only where unification relates two types instantiated from DIFFERENT
-Monotypes; relating two instances of one Monotype unites rows that are
-already equal. The sharing solve relates every body with one clone per
-callable-free Monotype, and records both Monotypes of every such pair.
-Sharing a clone only adds relations, so the sharing solve relates every pair
-that a solve sharing fewer clones does. Both solves generalize binding groups
-the same way (see "Lambda Set Generalization"), and an instantiation's images
-carry the Monotypes of the scheme nodes they stand for, so the pairs a polymorphic solve
-relates are pairs of the same Monotypes; the sharing solve finishes and
-generalizes every group, since its solution may be the program's. When it records no row-bearing
-Monotype, no row was joined, every clone it shared is one no join can change,
-and its solution is the program's: a program without row joins solves its
-bodies once. Otherwise the recorded row-bearing Monotypes, every Monotype
-structurally equal to one (equal equality digests), and every Monotype
-containing one are row-joined (`closeRowJoinedTypes`); the sharing solve's
-solution is discarded and the bodies are solved again, sharing every other
-callable-free Monotype. A declared nominal row that no value is ever joined
+Which rows a join can change is found before any body is solved
+(`RowJoins.joinedTypes`). A row changes only where unification relates two
+types instantiated from DIFFERENT Monotypes; relating two instances of one
+Monotype unites rows that are already equal. Lambda Solved relates a value's
+Monotype to a different destination Monotype only at the join edges named
+above, which the lifted program holds explicitly: a `row_widen` and its
+value, a `typed_boundary` and its value, a `return` and its function's
+result, and a nominal expression's or pattern's backing and its named type's
+backing. Every other relation relates two occurrences of one Monotype, or two
+types an edge already relates. A named type meeting a type that is not named
+relates through its backing (as does a transparent alias), and its rows are
+its backing's, so only the backing's relation can join a row. Every pass
+that creates or rewrites one of these forms (Monotype lowering, closure
+lifting, SpecConstr and its body shards, and every in-place expression
+rewrite) records the edge's two Monotypes in the program's
+`row_join_edges` as it does so, and a debug build checks before solving that
+every edge form in the lifted program was recorded. Lambda Solved relates
+each recorded edge's two Monotypes the way unification relates two instances
+of them, with one union-find class per Monotype: tag rows merge by label and relate payloads,
+and every other structure relates child by child. Sharing a node only adds
+relations, so every pair of different Monotypes that solving relates lies in
+one class. Every Monotype of a class holding two structurally different
+Monotypes, intersected with the row-bearing ones, every Monotype structurally
+equal to one (equal equality digests), and every Monotype containing one are
+row-joined (`closeRowJoinedTypes`); the bodies are then solved once, sharing
+every other callable-free Monotype. A declared nominal row that no value is ever joined
 into, such as a large parse tree's, is thus one node for the whole program
 instead of a copy of its whole row per occurrence. Debug builds assert that a
-shared row-bearing clone never meets a different Monotype in unification.
+shared row-bearing clone never meets a different Monotype in unification,
+other than a named type relating through its backing, so a relation between
+different Monotypes that the join edges miss is caught where it happens.
 
 A fresh callable-free cyclic leaf may join an existing instance without
 expansion only after an exact clone proof. That proof reads the immutable
@@ -21828,7 +21847,13 @@ cumulative relocation into the program. Digest caches are not part of a view,
 since the lane keeps filling them; the program computes its own. Ordinary bodies
 stream through a bounded executor session: the coordinator accepts completed
 shards strictly in request order and immediately makes discovered requests
-available to free lanes. Running and completed-but-unaccepted tasks share the
+available to free lanes. Accepting a shard commits everything about it except
+its rows, which it reserves at their final ids: what the rows read from a
+shared store (their types, labels, compile-time roots, capture operand spans
+and nominal construction layers) commits then, in row order, and the rows are
+written once free lanes have the discovered requests, before the coordinator
+waits or accepts another body. Nothing reads or grows the program's rows in
+between. Running and completed-but-unaccepted tasks share the
 same bounded window. Each immutable lane epoch is absorbed even when its body
 is discarded after an earlier shard committed its reservation, preserving cumulative lane ids.
 The pending FIFO is a reusable geometrically growing ring. Dispatch consumes
@@ -27144,6 +27169,38 @@ that fit.
 The names state what happens rather than using "checked", which fails to
 distinguish three members that all check. `_overflows` is present tense because
 it asks about a hypothetical addition rather than reporting on one that ran.
+
+### Arithmetic on literal operands
+
+No target has a 128-bit divide instruction, so a general 128-bit division,
+remainder, or modulo calls a division routine, and a general Dec
+multiplication computes a 256-bit product and rescales it. When one operand is
+a literal, both have cheaper exact forms, and one LIR pass
+(`src/lir/constant_operands.zig`) rewrites them before ARC for every backend
+and optimization level, so no backend has a version of its own and every
+backend computes the same results. An operand is a literal when it is a local
+whose one definition in its procedure assigns a literal, directly or through
+`assign_ref .local` copies; that is the explicit LIR the pass reads, and
+nothing else.
+
+A division, remainder, or modulo of an `I128` or `U128` by a constant `d`
+other than 0 and, for `I128`, -1 becomes a multiply-high by a precomputed
+reciprocal and shifts (`src/lir/division_by_constant.zig`). A signed operation divides the
+magnitudes and restores the sign the operation specifies with masks, without
+branches. The divisors 0 and -1 keep the general operation, which decides
+division by zero and the one quotient, `lowest // -1`, that does not fit. The
+multiply-high is one LIR operation, `u128_mul_high`, which every backend
+computes inline.
+
+A Dec multiplication by a literal `±m / 10^k` (its digits with trailing zeros
+removed) is `|x| * m / 10^k` truncated toward zero, with the result's sign:
+one 128-bit multiply and one division by the constant `10^k`. That is exact
+while `|x| * m` fits in 128 bits and the quotient is at most the largest Dec,
+and the pass computes the largest `|x|` for which both hold. One comparison
+against it chooses between the scaled product and, on a cold branch, the
+general multiplication, which gives the result or the overflow crash for
+larger operands. The two branches meet at a join whose parameter is the
+multiplication's result.
 
 ### Plain arithmetic always crashes on overflow
 
@@ -35617,8 +35674,8 @@ statement kind. A cache entry is written to its file in two parts, its
 records and its image, so filing it copies the image only into the file. A statement's bytes run from its start to the next
 statement's start.
 
-Lambda-set solving reports its analysis solve, which finds the row-joined
-types, its solver setup, and the real solve.
+Lambda-set solving reports finding the row-joined types, its solver setup,
+and the solve.
 
 ### Developer Diagnostics
 

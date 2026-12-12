@@ -21096,7 +21096,8 @@ pub const PlatformAppRelation = struct {
     app_artifact: CheckedModuleDigest,
     relations: []const PlatformRequirementRelationInput,
     bindings: []const PlatformRequiredBindingInput,
-    /// Requires-clause indices whose app-side requirement check failed. These
+    /// Requires-clause indices whose app-side requirement check failed, or
+    /// whose app procedure binding checking rejected. These
     /// are explicit checked-error facts: platform required lookups at these
     /// indices lower to a runtime crash, while successful sibling bindings
     /// remain fully linked.
@@ -24904,6 +24905,17 @@ fn buildPlatformAppRelationFromDeclarations(
         };
         if (builtin.mode == .debug) {
             std.debug.assert(top_level.pattern == solution.pattern);
+        }
+
+        // The requirement's type was solved, but the app rejected the
+        // procedure binding that supplies it (its body became a checked
+        // error), so the requirement supplies no procedure either.
+        switch (top_level.value) {
+            .procedure_binding => |binding| if (app_artifact.top_level_procedure_bindings.get(binding).body == .checked_error) {
+                try checked_error_requires.append(allocator, declaration.requires_idx);
+                continue;
+            },
+            .const_ref => {},
         }
 
         const relation_id: PlatformRequirementRelationId = @fromBackingInt(@intCast(@as(u32, @intCast(relations.items.len))));

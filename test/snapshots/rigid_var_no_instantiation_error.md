@@ -62,9 +62,9 @@ UNUSED VARIABLE - rigid_var_no_instantiation_error.md:21:5:21:12
 			(annotated symbol-unqualified "result1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_no_instantiation_error.md") (start 13 5) (end 13 12) (annotation error) (line-text "    result1 = swap((42, \"hello\"))"))))
 	(report
@@ -76,9 +76,9 @@ UNUSED VARIABLE - rigid_var_no_instantiation_error.md:21:5:21:12
 			(annotated symbol-unqualified "result2")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result2")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_no_instantiation_error.md") (start 17 5) (end 17 12) (annotation error) (line-text "    result2 = swap((Bool.true, [1, 2, 3]))"))))
 	(report
@@ -90,9 +90,9 @@ UNUSED VARIABLE - rigid_var_no_instantiation_error.md:21:5:21:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "rigid_var_no_instantiation_error.md") (start 21 5) (end 21 12) (annotation error) (line-text "    result3 = swap((\"foo\", \"bar\"))")))))
 ~~~

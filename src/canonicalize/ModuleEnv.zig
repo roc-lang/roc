@@ -2522,11 +2522,11 @@ pub fn diagnosticToReport(self: *Self, diagnostic: CIR.Diagnostic, allocator: st
             try report.headline.addUnqualifiedSymbol(owned_ident);
             try report.headline.addReflowingText(" is defined here and then never used.");
 
-            try report.document.addReflowingText("If you don't need this variable, prefix it with an underscore like ");
+            try report.document.addReflowingText("If this variable is intentionally unused, rename it to ");
             const ident_with_underscore = try std.fmt.allocPrint(allocator, "_{s}", .{owned_ident});
             defer allocator.free(ident_with_underscore);
             try report.document.addUnqualifiedSymbol(ident_with_underscore);
-            try report.document.addReflowingText(" to suppress this warning.");
+            try report.document.addReflowingText(".");
 
             try report.document.addLineBreak();
 

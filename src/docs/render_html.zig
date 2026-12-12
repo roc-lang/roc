@@ -743,15 +743,22 @@ fn writeModulePageToDir(ctx: *const RenderContext, gpa: Allocator, io: std.Io, d
         if (entry.doc_comment) |doc| .{ .doc = doc, .refs = entry.doc_refs, .start_line = entry.doc_comment_start_line } else null
     else
         null;
+    // Assigns ids to the headings of every doc comment on the page. The ids
+    // the entries and entry groups carry are reserved first, so no heading
+    // id can collide with one of them.
+    var heading_ids = render_markdown.Slugger.init(gpa);
+    defer heading_ids.deinit();
+    try reserveEntryTreeIds(&heading_ids, entry_tree.root);
+
     if (doc_with_line) |dwl| {
         try w.writeAll("        <div class=\"module-doc\">\n");
-        try renderDocComment(w, ctx, gpa, dwl.doc, dwl.refs, dwl.start_line);
+        try renderDocComment(w, ctx, gpa, dwl.doc, dwl.refs, dwl.start_line, &heading_ids, "");
         try w.writeAll("        </div>\n");
         try writeDocsStreamChunk(w);
     }
 
     // Render entries
-    try renderEntryTree(w, ctx, gpa, entry_tree.root, 0);
+    try renderEntryTree(w, ctx, gpa, &heading_ids, entry_tree.root, 0);
 
     try writeFooter(w);
     try w.writeAll("    </main>\n");
@@ -1102,17 +1109,27 @@ fn writeIndent(w: Writer, level: usize) error{WriteFailed}!void {
     try w.writeAll(max_indent[0..spaces]);
 }
 
+/// Reserves the `id` each node of the entry tree renders with (see
+/// `renderEntryTree`), so doc-comment heading ids never collide with them.
+fn reserveEntryTreeIds(heading_ids: *render_markdown.Slugger, node: *const SidebarNode) Allocator.Error!void {
+    if (node.full_path.len > 0) try heading_ids.reserve(node.full_path);
+    for (node.children.items) |child| {
+        try reserveEntryTreeIds(heading_ids, child);
+    }
+}
+
 fn renderEntryTree(
     w: Writer,
     ctx: *const RenderContext,
     gpa: Allocator,
+    heading_ids: *render_markdown.Slugger,
     node: *const SidebarNode,
     depth: usize,
 ) (Allocator.Error || error{WriteFailed})!void {
     // Skip the root node (empty name), process its children
     if (depth == 0) {
         for (node.children.items) |child| {
-            try renderEntryTree(w, ctx, gpa, child, depth + 1);
+            try renderEntryTree(w, ctx, gpa, heading_ids, child, depth + 1);
         }
         return;
     }
@@ -1197,7 +1214,7 @@ fn renderEntryTree(
             if (entry.doc_comment) |doc| {
                 try writeIndent(w, base + 1);
                 try w.writeAll("<div class=\"entry-doc\">\n");
-                try renderDocComment(w, ctx, gpa, doc, entry.doc_refs, entry.doc_comment_start_line);
+                try renderDocComment(w, ctx, gpa, doc, entry.doc_refs, entry.doc_comment_start_line, heading_ids, anchor_id);
                 try writeIndent(w, base + 1);
                 try w.writeAll("</div>\n");
             }
@@ -1207,7 +1224,7 @@ fn renderEntryTree(
                 try writeIndent(w, base + 1);
                 try w.writeAll("<div class=\"entry-children-container\">\n");
                 for (node.children.items) |child| {
-                    try renderEntryTree(w, ctx, gpa, child, depth + 1);
+                    try renderEntryTree(w, ctx, gpa, heading_ids, child, depth + 1);
                 }
                 try writeIndent(w, base + 1);
                 try w.writeAll("</div>\n");
@@ -1227,11 +1244,13 @@ fn renderEntryTree(
         try w.writeAll("\">\n");
         const heading_level: u8 = @intCast(@min(depth + 1, 6));
         try writeIndent(w, base + 1);
-        try w.print("<h{d} class=\"entry-group-header\">", .{heading_level});
+        try w.print("<h{d} class=\"entry-group-header\"><a href=\"#", .{heading_level});
+        try reporting.writeEscapedHtml(w, node.full_path);
+        try w.writeAll("\" class=\"heading-link\">");
         try reporting.writeEscapedHtml(w, node.name);
-        try w.print("</h{d}>\n", .{heading_level});
+        try w.print("</a></h{d}>\n", .{heading_level});
         for (node.children.items) |child| {
-            try renderEntryTree(w, ctx, gpa, child, depth + 1);
+            try renderEntryTree(w, ctx, gpa, heading_ids, child, depth + 1);
         }
         try writeIndent(w, base);
         try w.writeAll("</section>\n");
@@ -1774,6 +1793,8 @@ fn renderDocComment(
     doc: []const u8,
     refs: []const DocModel.DocRef,
     start_line: u32,
+    heading_ids: *render_markdown.Slugger,
+    heading_id_prefix: []const u8,
 ) (Allocator.Error || error{WriteFailed})!void {
     // Track the active doc so `renderShorthandRef` can match each `[label]`
     // it encounters against the refs the resolver collected from this same
@@ -1786,7 +1807,7 @@ fn renderDocComment(
     try render_markdown.renderDocComment(w, gpa, doc, doc_comment_indent, .{
         .ctx = ctx,
         .render = renderShorthandRef,
-    });
+    }, heading_ids, heading_id_prefix);
 }
 
 /// Indent written before each block element of a rendered doc comment.
@@ -1795,15 +1816,26 @@ const doc_comment_indent = "                ";
 /// Renders a `[Str]`/`[Str.reserve]` shorthand reference as a link to the
 /// entry it names. Installed as the Markdown renderer's doc-comment hook, so
 /// it is called for every `[` that isn't a `[label](url)` link; returns null
-/// when the bracket isn't a shorthand reference either.
+/// when the bracket isn't a shorthand reference either. When `linked` is false
+/// (inside a heading, which already links to its own anchor) it renders the
+/// label alone, still consuming the resolved ref so later ones stay matched.
 fn renderShorthandRef(
     erased_ctx: *const anyopaque,
     w: Writer,
     text: []const u8,
     start: usize,
+    linked: bool,
 ) (Allocator.Error || error{WriteFailed})!?usize {
     const ctx: *const RenderContext = @ptrCast(@alignCast(erased_ctx));
     const ref = DocModel.parseDocRef(text, start) orelse return null;
+
+    if (!linked) {
+        _ = takeActiveDocRef(ctx, ref.label);
+        try w.writeAll("<code>");
+        try reporting.writeEscapedHtml(w, ref.label);
+        try w.writeAll("</code>");
+        return ref.end;
+    }
 
     try w.writeAll("<a href=\"");
     if (takeActiveDocRef(ctx, ref.label)) |resolved| {
