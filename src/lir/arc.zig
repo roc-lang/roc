@@ -8444,7 +8444,7 @@ const Inserter = struct {
         for (0..info.fields.len) |index| {
             const field = info.fields.get(@intCast(index));
             if (field.is_padding) continue;
-            self.residualCoverage(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBase(layout_idx, field.index), coverage);
+            self.residualCoverage(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), coverage);
         }
     }
 
@@ -8471,7 +8471,7 @@ const Inserter = struct {
         for (0..info.fields.len) |index| {
             const field = info.fields.get(@intCast(index));
             if (field.is_padding) continue;
-            try self.appendAbsentSlots(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBase(layout_idx, field.index), shell_base, absent);
+            try self.appendAbsentSlots(container, residual_mask, field.layout, slot_base + self.layouts.ownershipSlotBaseAt(layout_idx, @intCast(index)), shell_base, absent);
         }
     }
 
@@ -8502,7 +8502,7 @@ const Inserter = struct {
             const field = fields.at(@intCast(index));
             if (field.is_padding) continue;
             if (!self.layouts.layoutContainsRefcounted(self.layouts.getLayout(field.layout))) continue;
-            const first = slot_base + fields.slotBase(field.index);
+            const first = slot_base + fields.slotBaseAt(@intCast(index));
             var coverage: SlotCoverage = .{};
             self.residualCoverage(container, residual_mask, field.layout, first, &coverage);
             if (!coverage.residual) continue;

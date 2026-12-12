@@ -145,6 +145,9 @@ pub const Store = struct {
     /// For each committed struct, its fields' positions ordered by original
     /// index, parallel to `struct_fields` over the struct's field range.
     struct_field_original_order: collections.SafeList(u32),
+    /// Each committed struct field's first ownership slot (see
+    /// `ownershipSlotCount`), parallel to `struct_fields`.
+    struct_field_ownership_slots: collections.SafeList(u32),
     struct_data: collections.SafeList(StructData),
     tag_union_variants: TagUnionVariant.SafeMultiList,
     tag_union_data: collections.SafeList(TagUnionData),
@@ -223,6 +226,7 @@ pub const Store = struct {
             .struct_fields = .{},
             .struct_field_offsets = .{},
             .struct_field_original_order = .{},
+            .struct_field_ownership_slots = .{},
             .struct_data = .{},
             .tag_union_variants = .{},
             .tag_union_data = .{},
@@ -372,6 +376,7 @@ pub const Store = struct {
         self.struct_fields = try StructField.SafeMultiList.initCapacity(allocator, 512);
         self.struct_field_offsets = try collections.SafeList(layout_mod.WidthValues(u32)).initCapacity(allocator, 512);
         self.struct_field_original_order = try collections.SafeList(u32).initCapacity(allocator, 512);
+        self.struct_field_ownership_slots = try collections.SafeList(u32).initCapacity(allocator, 512);
         self.struct_data = try collections.SafeList(StructData).initCapacity(allocator, 512);
 
         try self.buildExistingLayoutInternKey(Layout.boolType());
@@ -408,6 +413,7 @@ pub const Store = struct {
         self.struct_fields.deinit(self.allocator);
         self.struct_field_offsets.deinit(self.allocator);
         self.struct_field_original_order.deinit(self.allocator);
+        self.struct_field_ownership_slots.deinit(self.allocator);
         self.struct_data.deinit(self.allocator);
         self.tag_union_variants.deinit(self.allocator);
         self.tag_union_data.deinit(self.allocator);
@@ -2148,9 +2154,21 @@ pub const Store = struct {
             raw_layouts: []Idx,
             value_layouts: []Idx,
             resolved: []bool,
+            /// How many of each node's leading children a try has found
+            /// ready. A ready child stays ready, so the next try resumes at
+            /// the first one that was not, and each child is checked a
+            /// constant number of times however often its parent is tried.
+            ready_children: []u32,
             recursive_nodes: []bool,
             component_ids: LayoutComponentColumn.View,
             box_node_of_target: BoxNodeColumn.View,
+
+            /// Whether a struct or tag union child is one its parent must
+            /// wait on: a child reached through a recursion box never is.
+            fn isChildReady(self_resolver: *@This(), parent_id: GraphNodeId, child_ref: GraphRef) bool {
+                countWork(&work_counts.commit_graph_child_checks);
+                return self_resolver.shouldBoxRecursiveSlotEdge(parent_id, child_ref) or self_resolver.isSlotReady(child_ref);
+            }
 
             fn valueIdx(self_resolver: *@This(), ref: GraphRef) Idx {
                 return switch (ref) {
@@ -2298,18 +2316,20 @@ pub const Store = struct {
                         if (graph_fields.len == 0) {
                             self_resolver.store.setCommitLayout(self_resolver.raw_layouts[index], Layout.zst());
                         } else {
+                            const ready = &self_resolver.ready_children[index];
+                            while (ready.* < graph_fields.len) : (ready.* += 1) {
+                                if (!self_resolver.isChildReady(node_id, graph_fields[ready.*].child)) return false;
+                            }
+
                             var fields = std.ArrayList(StructField).empty;
                             defer fields.deinit(self_resolver.allocator);
                             try fields.ensureTotalCapacity(self_resolver.allocator, graph_fields.len);
 
                             for (graph_fields) |field| {
-                                countWork(&work_counts.commit_graph_child_checks);
                                 const field_layout = if (self_resolver.shouldBoxRecursiveSlotEdge(node_id, field.child))
                                     try self_resolver.recursiveSlotLayout(field.child)
-                                else blk: {
-                                    if (!self_resolver.isSlotReady(field.child)) return false;
-                                    break :blk self_resolver.valueIdx(field.child);
-                                };
+                                else
+                                    self_resolver.valueIdx(field.child);
                                 fields.appendAssumeCapacity(.{
                                     .index = field.index,
                                     .layout = field_layout,
@@ -2328,18 +2348,20 @@ pub const Store = struct {
                         if (graph_refs.len == 0) {
                             self_resolver.store.setCommitLayout(self_resolver.raw_layouts[index], Layout.zst());
                         } else {
+                            const ready = &self_resolver.ready_children[index];
+                            while (ready.* < graph_refs.len) : (ready.* += 1) {
+                                if (!self_resolver.isChildReady(node_id, graph_refs[ready.*])) return false;
+                            }
+
                             var variants = std.ArrayList(Idx).empty;
                             defer variants.deinit(self_resolver.allocator);
                             try variants.ensureTotalCapacity(self_resolver.allocator, graph_refs.len);
 
                             for (graph_refs) |variant_ref| {
-                                countWork(&work_counts.commit_graph_child_checks);
                                 const variant_layout = if (self_resolver.shouldBoxRecursiveSlotEdge(node_id, variant_ref))
                                     try self_resolver.recursiveSlotLayout(variant_ref)
-                                else blk: {
-                                    if (!self_resolver.isSlotReady(variant_ref)) return false;
-                                    break :blk self_resolver.valueIdx(variant_ref);
-                                };
+                                else
+                                    self_resolver.valueIdx(variant_ref);
                                 variants.appendAssumeCapacity(variant_layout);
                             }
 
@@ -2356,6 +2378,8 @@ pub const Store = struct {
             }
         };
 
+        const ready_children = try scratch.alloc(u32, node_count);
+        @memset(ready_children, 0);
         var resolver = Resolver{
             .store = self,
             .allocator = scratch,
@@ -2363,6 +2387,7 @@ pub const Store = struct {
             .raw_layouts = raw_layouts,
             .value_layouts = value_layouts,
             .resolved = resolved,
+            .ready_children = ready_children,
             .recursive_nodes = recursive_nodes,
             .component_ids = component_ids.view(),
             .box_node_of_target = box_node_of_target.view(),
@@ -2581,6 +2606,10 @@ pub const Store = struct {
     pub fn acceptsAtHoles(self: *const Self, allocator: std.mem.Allocator, actual: Idx, expected: Idx) std.mem.Allocator.Error!bool {
         var pending: std.ArrayList([2]Idx) = .empty;
         defer pending.deinit(allocator);
+        // Interned structs share their field layouts, so far fewer distinct
+        // pairs than paths can lead to the leaves; each pair is compared once.
+        var queued: std.AutoHashMapUnmanaged([2]Idx, void) = .empty;
+        defer queued.deinit(allocator);
         try pending.append(allocator, .{ actual, expected });
         while (pending.pop()) |pair| {
             countWork(&work_counts.accepts_at_holes_pairs);
@@ -2607,7 +2636,10 @@ pub const Store = struct {
                         const expected_field = expected_fields.get(index);
                         const actual_field = actual_fields.get(index);
                         if (expected_field.index != actual_field.index or expected_field.is_padding != actual_field.is_padding) return false;
-                        try pending.append(allocator, .{ actual_field.layout, expected_field.layout });
+                        const field_pair: [2]Idx = .{ actual_field.layout, expected_field.layout };
+                        if (field_pair[0] == field_pair[1]) continue;
+                        if ((try queued.getOrPut(allocator, field_pair)).found_existing) continue;
+                        try pending.append(allocator, field_pair);
                     }
                 },
                 .scalar, .box_of_zst, .list_of_zst, .closure, .erased_callable, .zst, .ptr, .hole, .tag_union, .dynamic => return false,
@@ -2778,6 +2810,19 @@ pub const Store = struct {
                 return sorted_fields[a].index < sorted_fields[b].index;
             }
         }.lessThan);
+
+        // A field's first slot is its semantic index plus the extra slots of
+        // the expanded fields before it, so one pass in semantic order
+        // numbers them all.
+        const slots_start: usize = @intCast(self.struct_field_ownership_slots.len());
+        for (0..fields.len) |_| _ = try self.struct_field_ownership_slots.append(self.allocator, 0);
+        const slots = self.struct_field_ownership_slots.items()[slots_start..];
+        var extra: u32 = 0;
+        for (order) |position| {
+            const field = fields[position];
+            slots[position] = field.index + extra;
+            if (!field.is_padding) extra += self.ownershipSlotCount(field.layout) - 1;
+        }
     }
 
     pub inline fn getStructField(self: *const Self, struct_idx: StructIdx, field_index_in_sorted_fields: u32) StructField {
@@ -3131,17 +3176,18 @@ pub const Store = struct {
 
     /// The first ownership slot of a struct's field, by semantic index.
     pub fn ownershipSlotBase(self: *const Self, struct_layout_idx: Idx, field_index: u32) u32 {
-        const l = self.getLayout(struct_layout_idx);
-        if (!self.getStructData(l.getStruct().idx).expands_fields) return field_index;
-        const info = self.getStructInfo(l);
-        var slot_base = field_index;
-        for (0..info.fields.len) |i| {
-            countWork(&work_counts.ownership_slot_field_reads);
-            const field = info.fields.get(@intCast(i));
-            if (field.index >= field_index or field.is_padding) continue;
-            slot_base += self.ownershipSlotCount(field.layout) - 1;
-        }
-        return slot_base;
+        const struct_idx = self.getLayout(struct_layout_idx).getStruct().idx;
+        if (!self.getStructData(struct_idx).expands_fields) return field_index;
+        return self.ownershipSlotBaseAt(struct_layout_idx, self.getStructFieldPositionByOriginalIndex(struct_idx, field_index));
+    }
+
+    /// The first ownership slot of a struct's field, by its position in the
+    /// struct's committed field order.
+    pub fn ownershipSlotBaseAt(self: *const Self, struct_layout_idx: Idx, position: u32) u32 {
+        countWork(&work_counts.ownership_slot_field_reads);
+        const fields = self.getStructData(self.getLayout(struct_layout_idx).getStruct().idx).getFields();
+        std.debug.assert(position < fields.count);
+        return self.struct_field_ownership_slots.items()[@as(usize, @backingInt(fields.start)) + position];
     }
 
     /// Ownership slot facts of a struct about to commit, from its already
@@ -3166,7 +3212,8 @@ pub const Store = struct {
     };
 
     /// Append the refcounted ownership slots of a struct layout, in slot
-    /// order, numbered from `slot_base`.
+    /// order, numbered from `slot_base`. Fields visited in semantic order
+    /// cover ascending slot ranges, so the slots come out in order.
     pub fn appendRcSlots(
         self: *const Self,
         allocator: std.mem.Allocator,
@@ -3174,36 +3221,22 @@ pub const Store = struct {
         slot_base: u32,
         out: *std.ArrayList(RcSlot),
     ) std.mem.Allocator.Error!void {
-        const start = out.items.len;
-        try self.appendRcSlotsUnordered(allocator, struct_layout_idx, slot_base, out);
-        std.sort.pdq(RcSlot, out.items[start..], {}, rcSlotLessThan);
-    }
-
-    fn appendRcSlotsUnordered(
-        self: *const Self,
-        allocator: std.mem.Allocator,
-        struct_layout_idx: Idx,
-        slot_base: u32,
-        out: *std.ArrayList(RcSlot),
-    ) std.mem.Allocator.Error!void {
-        const info = self.getStructInfo(self.getLayout(struct_layout_idx));
-        for (0..info.fields.len) |i| {
+        const struct_idx = self.getLayout(struct_layout_idx).getStruct().idx;
+        const fields = self.getStructData(struct_idx).getFields();
+        const start: usize = @backingInt(fields.start);
+        for (self.struct_field_original_order.items()[start .. start + fields.count]) |position| {
             countWork(&work_counts.ownership_slot_field_reads);
-            const field = info.fields.get(@intCast(i));
+            const field = self.getStructField(struct_idx, position);
             if (field.is_padding) continue;
             const field_layout = self.getLayout(field.layout);
             if (!self.layoutContainsRefcounted(field_layout)) continue;
-            const field_base = slot_base + self.ownershipSlotBase(struct_layout_idx, field.index);
+            const field_base = slot_base + self.ownershipSlotBaseAt(struct_layout_idx, position);
             if (field_layout.tag == .struct_) {
-                try self.appendRcSlotsUnordered(allocator, field.layout, field_base, out);
+                try self.appendRcSlots(allocator, field.layout, field_base, out);
             } else {
                 try out.append(allocator, .{ .slot = field_base, .layout = field.layout });
             }
         }
-    }
-
-    fn rcSlotLessThan(_: void, a: RcSlot, b: RcSlot) bool {
-        return a.slot < b.slot;
     }
 
     /// Compute whether a struct contains refcounted data from its already-committed

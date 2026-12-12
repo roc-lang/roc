@@ -1812,7 +1812,7 @@ pub const Interpreter = struct {
                         const field_layout = self.layout_store.getLayout(field.layout);
                         const expands = field_layout.tag == .struct_ and self.layout_store.layoutContainsRefcounted(field_layout);
                         if (!expands) {
-                            const slot = slot_base + self.layout_store.ownershipSlotBase(layout_idx, field.index);
+                            const slot = slot_base + self.layout_store.ownershipSlotBaseAt(layout_idx, @intCast(i));
                             var is_absent = false;
                             for (0..absent_fields.len) |absent_index| {
                                 if (GuardedList.at(absent_fields, absent_index) == slot) {
