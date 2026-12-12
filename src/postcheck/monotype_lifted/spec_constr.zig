@@ -14752,6 +14752,12 @@ const ProgramProcedureUsage = struct {
     pending: std.ArrayList(Ast.FnId),
     /// Scratch: functions a removed body referenced.
     lost: std.ArrayList(Ast.FnId),
+    /// Scratch for `unreachUnreferenced`: the functions it examines, the
+    /// uses their bodies make of each one, and those that stay reached.
+    scope: std.ArrayList(Ast.FnId),
+    in_scope: std.DynamicBitSetUnmanaged,
+    scope_uses: []usize,
+    live: std.DynamicBitSetUnmanaged,
     /// Whether `countBody` records `referenced` and `lost` functions, which
     /// only `moveCalledBody` reads.
     tracking: bool,
@@ -14776,6 +14782,10 @@ const ProgramProcedureUsage = struct {
             .referenced_list = .empty,
             .pending = .empty,
             .lost = .empty,
+            .scope = .empty,
+            .in_scope = .{},
+            .scope_uses = &.{},
+            .live = .{},
             .tracking = false,
             .stack = .empty,
         };
@@ -14787,6 +14797,10 @@ const ProgramProcedureUsage = struct {
         self.reached = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
         self.seeds = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
         self.referenced = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.in_scope = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, fn_count);
+        self.scope_uses = try allocator.alloc(usize, fn_count);
+        @memset(self.scope_uses, 0);
 
         if (builtin.mode == .debug) {
             // Callers read whether a body returns or calls itself from its
@@ -14834,6 +14848,10 @@ const ProgramProcedureUsage = struct {
         self.referenced_list.deinit(allocator);
         self.pending.deinit(allocator);
         self.lost.deinit(allocator);
+        self.scope.deinit(allocator);
+        self.in_scope.deinit(allocator);
+        if (self.scope_uses.len != 0) allocator.free(self.scope_uses);
+        self.live.deinit(allocator);
         self.stack.deinit(allocator);
         self.* = undefined;
     }
@@ -14918,60 +14936,66 @@ const ProgramProcedureUsage = struct {
     /// when a function that stays reached references it.
     fn unreachUnreferenced(self: *ProgramProcedureUsage, program: *const Ast.Program, suspects: []const Ast.FnId) Allocator.Error!void {
         const allocator = self.allocator;
-        // Each function in the set, with the uses the set's bodies make of it.
-        var inner_uses: std.AutoArrayHashMapUnmanaged(Ast.FnId, usize) = .empty;
-        defer inner_uses.deinit(allocator);
-        for (suspects) |suspect| try inner_uses.put(allocator, suspect, 0);
+        self.scope.clearRetainingCapacity();
+        for (suspects) |suspect| {
+            // `moveCalledBody` passes reached functions, each once.
+            self.in_scope.set(@backingInt(suspect));
+            try self.scope.append(allocator, suspect);
+        }
         var next: usize = 0;
-        while (next < inner_uses.count()) : (next += 1) {
-            const owner = inner_uses.keys()[next];
-            try self.forEachUse(program, owner, struct {
-                fn visit(usage: *ProgramProcedureUsage, map: *std.AutoArrayHashMapUnmanaged(Ast.FnId, usize), target: Ast.FnId) Allocator.Error!void {
-                    if (!usage.reached.isSet(@backingInt(target))) return;
-                    const entry = try map.getOrPut(usage.allocator, target);
-                    if (!entry.found_existing) entry.value_ptr.* = 0;
-                    entry.value_ptr.* += 1;
-                }
-            }.visit, &inner_uses);
+        while (next < self.scope.items.len) : (next += 1) {
+            try self.forEachUse(program, self.scope.items[next], enterScope, {});
         }
 
-        var live = try std.DynamicBitSetUnmanaged.initEmpty(allocator, inner_uses.count());
-        defer live.deinit(allocator);
         var live_pending: std.ArrayList(Ast.FnId) = .empty;
         defer live_pending.deinit(allocator);
-        for (inner_uses.keys(), inner_uses.values(), 0..) |fn_id, inner, position| {
+        for (self.scope.items) |fn_id| {
             const index = @backingInt(fn_id);
             const all = self.fn_uses[index].external_calls + self.fn_uses[index].value_refs;
-            if (self.seeds.isSet(index) or all > inner) {
-                live.set(position);
+            if (self.seeds.isSet(index) or all > self.scope_uses[index]) {
+                self.live.set(index);
                 try live_pending.append(allocator, fn_id);
             }
         }
-        const Propagate = struct {
-            map: *const std.AutoArrayHashMapUnmanaged(Ast.FnId, usize),
-            live: *std.DynamicBitSetUnmanaged,
-            pending: *std.ArrayList(Ast.FnId),
+        while (live_pending.pop()) |owner| try self.forEachUse(program, owner, keepLive, &live_pending);
 
-            fn visit(usage: *ProgramProcedureUsage, propagate: *const @This(), target: Ast.FnId) Allocator.Error!void {
-                const position = propagate.map.getIndex(target) orelse return;
-                if (propagate.live.isSet(position)) return;
-                propagate.live.set(position);
-                try propagate.pending.append(usage.allocator, target);
-            }
-        };
-        const propagate: Propagate = .{ .map = &inner_uses, .live = &live, .pending = &live_pending };
-        while (live_pending.pop()) |owner| try self.forEachUse(program, owner, Propagate.visit, &propagate);
-
-        for (inner_uses.keys(), 0..) |fn_id, position| {
-            if (!live.isSet(position)) self.reached.unset(@backingInt(fn_id));
+        for (self.scope.items) |fn_id| {
+            if (!self.live.isSet(@backingInt(fn_id))) self.reached.unset(@backingInt(fn_id));
         }
-        for (inner_uses.keys(), 0..) |fn_id, position| {
-            if (live.isSet(position)) continue;
+        for (self.scope.items) |fn_id| {
+            if (self.live.isSet(@backingInt(fn_id))) continue;
             switch (program.getFn(fn_id).body) {
                 .roc => |body| try self.countBody(program, fn_id, body, .remove),
                 .hosted => {},
             }
         }
+        for (self.scope.items) |fn_id| {
+            const index = @backingInt(fn_id);
+            self.in_scope.unset(index);
+            self.live.unset(index);
+            self.scope_uses[index] = 0;
+        }
+        self.scope.clearRetainingCapacity();
+    }
+
+    /// Count one use a body in the examined set makes of `target`, adding
+    /// `target` to the set the first time.
+    fn enterScope(self: *ProgramProcedureUsage, _: void, target: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(target);
+        if (!self.reached.isSet(index)) return;
+        if (!self.in_scope.isSet(index)) {
+            self.in_scope.set(index);
+            try self.scope.append(self.allocator, target);
+        }
+        self.scope_uses[index] += 1;
+    }
+
+    /// Keep `target` reached when a function that stays reached uses it.
+    fn keepLive(self: *ProgramProcedureUsage, pending: *std.ArrayList(Ast.FnId), target: Ast.FnId) Allocator.Error!void {
+        const index = @backingInt(target);
+        if (!self.in_scope.isSet(index) or self.live.isSet(index)) return;
+        self.live.set(index);
+        try pending.append(self.allocator, target);
     }
 
     /// Call `visit` once for each use `owner`'s body makes of a function,
@@ -15061,40 +15085,39 @@ const ProgramProcedureUsage = struct {
         while (stack.pop()) |child| switch (child) {
             .stmt => |stmt_id| try Ast.appendStmtChildren(allocator, program, stmt_id, stack),
             .expr => |id| {
-                switch (useOf(program, id, owner)) {
-                    .none => {},
-                    inline .call, .value => |target, kind| {
-                        const index = @backingInt(target);
-                        const fn_use = &self.fn_uses[index];
-                        const count = switch (kind) {
-                            .call => &fn_use.external_calls,
-                            .value => &fn_use.value_refs,
-                            .none => comptime unreachable,
-                        };
-                        const site = &self.call_sites[index];
-                        switch (direction) {
-                            .add => {
-                                count.* += 1;
-                                if (kind == .call) {
-                                    site.expr +%= @backingInt(id);
-                                    site.owner +%= @backingInt(owner);
-                                }
-                                if (self.tracking and !self.referenced.isSet(index)) {
-                                    self.referenced.set(index);
-                                    try self.referenced_list.append(allocator, target);
-                                }
-                                try self.reach(target);
-                            },
-                            .remove => {
-                                if (count.* == 0) Common.invariant("procedure use removal found no counted use");
-                                count.* -= 1;
-                                if (kind == .call) {
-                                    site.expr -%= @backingInt(id);
-                                    site.owner -%= @backingInt(owner);
-                                }
-                                if (self.tracking) try self.lost.append(allocator, target);
-                            },
+                const target: Ast.FnId, const is_call = switch (useOf(program, id, owner)) {
+                    .none => {
+                        try Ast.appendChildren(allocator, program, id, stack);
+                        continue;
+                    },
+                    .call => |callee| .{ callee, true },
+                    .value => |referenced| .{ referenced, false },
+                };
+                const index = @backingInt(target);
+                const fn_use = &self.fn_uses[index];
+                const count = if (is_call) &fn_use.external_calls else &fn_use.value_refs;
+                const site = &self.call_sites[index];
+                switch (direction) {
+                    .add => {
+                        count.* += 1;
+                        if (is_call) {
+                            site.expr +%= @backingInt(id);
+                            site.owner +%= @backingInt(owner);
                         }
+                        if (self.tracking and !self.referenced.isSet(index)) {
+                            self.referenced.set(index);
+                            try self.referenced_list.append(allocator, target);
+                        }
+                        try self.reach(target);
+                    },
+                    .remove => {
+                        if (count.* == 0) Common.invariant("procedure use removal found no counted use");
+                        count.* -= 1;
+                        if (is_call) {
+                            site.expr -%= @backingInt(id);
+                            site.owner -%= @backingInt(owner);
+                        }
+                        if (self.tracking) try self.lost.append(allocator, target);
                     },
                 }
                 try Ast.appendChildren(allocator, program, id, stack);
@@ -20301,7 +20324,7 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
 
 /// Bytes SpecConstr allocates while localizing `worker_count` single-use
 /// tail-recursive workers, each called once from its own root.
-fn localizationAllocatedBytesForTest(worker_count: usize) !usize {
+fn localizationAllocatedBytesForTest(worker_count: usize) (Common.LowerError || error{TestUnexpectedResult})!usize {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
@@ -20386,7 +20409,7 @@ fn localizationAllocatedBytesForTest(worker_count: usize) !usize {
     for (roots) |root| {
         const body = switch (program.getFn(root).body) {
             .roc => |body| body,
-            .hosted => unreachable,
+            .hosted => return error.TestUnexpectedResult,
         };
         try std.testing.expect(program.getExpr(body).data == .join_point);
     }
@@ -20415,7 +20438,7 @@ test "issue 13499: localizing single-use tail-recursive workers does linear work
 /// recursive pair leaves the pair reached, checked against a fresh count. A
 /// root calls `caller`, whose one call is to `callee`, whose body calls
 /// `first`; `first` and `second` call each other.
-fn movedBodyReachForTest(moved_keeps_reference: bool) !void {
+fn movedBodyReachForTest(moved_keeps_reference: bool) (Allocator.Error || error{ TestUnexpectedResult, TestExpectedEqual })!void {
     const allocator = std.testing.allocator;
     var program = emptyLiftedProgramForTest(allocator);
     defer program.deinit();
