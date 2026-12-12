@@ -2336,3 +2336,81 @@ test "check - repro - rejecting an effectful top-level value leaves shared concr
     try env.assertTypeErrorTitles(&.{"Effectful Top Level Value"});
     try env.assertDefTypeOptions("xs", "List(Bool)", .{ .allow_type_errors = true });
 }
+
+// https://github.com/roc-lang/roc/issues/13466
+// An unmatchable branch's payload variable that is shared with an outer local
+// or with the `match` result keeps that shared type; only the unmatchable
+// pattern warning is reported.
+test "check - repro - issue 13466 - a local sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\expect {
+        \\    e = []
+        \\    _r = match Link {
+        \\        Link => e
+        \\        Add(k) => [k]
+        \\    }
+        \\    lst(e) == 0
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - a match result sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\checked : I64 -> I64
+        \\checked = |n| n
+        \\
+        \\expect checked(match Link {
+        \\    Link => crash "x"
+        \\    Add(k) => k
+        \\}) == 1
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - an unannotated function's result sharing an unmatchable tag's payload keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\h = |_x| match Link {
+        \\    Link => []
+        \\    Add(k) => [k]
+        \\}
+        \\
+        \\expect lst(h(1.I64)) == 0
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
+
+test "check - repro - issue 13466 - a local related to an unmatchable tag's payload inside its branch keeps its own type" {
+    const src =
+        \\lst : List(I64) -> U64
+        \\lst = |l| List.len(l)
+        \\
+        \\expect {
+        \\    e = []
+        \\    _r = match Link {
+        \\        Link => 0
+        \\        Add(k) => List.len(List.append(e, k))
+        \\    }
+        \\    lst(e) == 0
+        \\}
+    ;
+    var test_env = try TestEnv.init("Test", src);
+    defer test_env.deinit();
+    try std.testing.expectEqual(@as(usize, 0), try test_env.typeProblemCount());
+    try test_env.assertHasTypeError("Unmatchable Pattern");
+}
