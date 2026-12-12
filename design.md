@@ -28326,14 +28326,13 @@ rules, when:
 
 A demand can flip a parameter to owned and so make another procedure's
 return owned in turn, so the solver settles these demands to a fixpoint
-before it decides which returns borrow. A join parameter's demand flows to
-the locals that write it, so their units move into it, but along pure
-same-value aliases it never reaches a parameter of the procedure: a jump
-retains a borrowed parameter's value instead, so a loop that owns what it
-carries never makes its procedure's callers give up their own units. A
-consumption on the way, such as an owned aggregate or slice taking its
-input's unit, demands that input as it always does. A local reached only
-along such aliases keeps the limit until some other demand reaches it.
+before it decides which returns borrow. A join parameter's demand flows
+only through the values that jumps write into it: each written value supplies
+the unit, as an owned join parameter's incoming values always have. A
+parameter the join binds directly, by an operation such as a copy of a
+procedure parameter, passes no demand to that operation's input: the binding
+retains its input instead, so a loop that owns what it carries does not make
+its procedure's callers give up their own units.
 
 Emission keeps every anchor live until the borrow's last use: a use of a
 borrowed binding is a use of each of its anchors' liveness groups, and an

@@ -916,6 +916,10 @@ const BindingFact = union(enum) {
     multi: LIR.LocalId,
     borrow: struct { target: LIR.LocalId, source: LIR.LocalId },
     alias: OwnershipFlow,
+    /// A `set_local` write of `source` into the join parameter `target`. The
+    /// parameter borrows the value when nothing demands it, and a demand on
+    /// it is a demand on the value, as on a same-value alias.
+    join_write: OwnershipFlow,
     demand: LIR.LocalId,
     /// An owned result selects the consuming primitive, so its input must
     /// supply a unit. This is ownership flow, not same-value aliasing.
@@ -1062,13 +1066,6 @@ const Solver = struct {
     /// when the return signature is owned; allocation-transferring primitive
     /// results instead demand their input units so unique capacity survives.
     demand: []bool,
-    /// The demanded locals whose every demand reached them from a join
-    /// parameter along pure same-value aliases (`propagateDemands`). Such a
-    /// demand moves units between the procedure's own locals but never makes
-    /// a parameter owned: a jump retains a borrowed parameter's value, as it
-    /// always has. A consumption on the way (an owned aggregate or slice
-    /// taking its input's unit) is an ordinary demand.
-    join_demand: std.bit_set.DynamicBitSetUnmanaged = .{},
     /// Source local of each pure same-value alias (`.local`,
     /// `.list_reinterpret`, `.nominal`), absent otherwise. A demand on an alias
     /// is a demand on its source: the consuming occurrence takes the chain's
@@ -1225,7 +1222,6 @@ pub fn solveWithOptions(
         allocator.free(solver.scc);
         allocator.free(solver.defs);
         allocator.free(solver.demand);
-        solver.join_demand.deinit(allocator);
         allocator.free(solver.alias_source);
         solver.param_position.deinit(allocator);
         allocator.free(solver.param_proc);
@@ -1270,7 +1266,6 @@ pub fn solveWithOptions(
     solver.scc = try allocator.alloc(u32, proc_count);
     solver.defs = try allocator.alloc(DefKind, arc_local_count);
     solver.demand = try allocator.alloc(bool, arc_local_count);
-    solver.join_demand = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, arc_local_count);
     solver.alias_source = try allocator.alloc(OptionalU32, arc_local_count);
     solver.param_position = try .init(allocator, arc_local_count);
     solver.param_proc = try allocator.alloc(OptionalU32, arc_local_count);
@@ -3448,7 +3443,7 @@ fn collectAll(solver: *Solver) SolveError!void {
         } else noteBorrowDef(solver, borrow.target, borrow.source),
         .immortal => |local| if (try noteJoinDef(solver, local, .immortal, .none)) {} else noteDef(solver, local, .immortal),
         .call_result => |call| if (try noteJoinDef(solver, call.target, .fresh, .some(call.call))) {} else noteDef(solver, call.target, .fresh),
-        .alias => |alias| noteAlias(solver, alias.target, alias.source),
+        .alias, .join_write => |alias| noteAlias(solver, alias.target, alias.source),
         .demand => |local| noteDemand(solver, local),
         .consuming_result, .complete_projection, .aggregate_unit => {},
     };
@@ -3508,10 +3503,10 @@ fn noteJoinDef(solver: *Solver, local: LIR.LocalId, kind: DefKind, call: Optiona
 fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow {
     return switch (fact) {
         .alias => |edge| if (solver.domain.indexOf(edge.target)) |target|
-            if (solver.defs[target] != .multi or solver.join_param.isSet(target)) edge else null
+            if (solver.defs[target] != .multi) edge else null
         else
             null,
-        .consuming_result, .complete_projection, .aggregate_unit => |edge| edge,
+        .consuming_result, .complete_projection, .aggregate_unit, .join_write => |edge| edge,
         .fresh, .multi, .borrow, .demand, .immortal, .call_result => null,
     };
 }
@@ -3522,7 +3517,7 @@ const JoinParamWrite = struct { target: u32, source: u32 };
 
 fn joinParamWrite(solver: *const Solver, fact: BindingFact) ?JoinParamWrite {
     const edge = switch (fact) {
-        .alias => |edge| edge,
+        .alias, .join_write => |edge| edge,
         .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection, .immortal, .aggregate_unit, .call_result => return null,
     };
     const target = solver.domain.indexOf(edge.target) orelse return null;
@@ -3544,8 +3539,6 @@ const ParamModeGraph = struct {
     edges: []u32,
     flow_offsets: []u32,
     flow_sources: []u32,
-    /// Per `flow_sources` entry: the flow is a pure same-value alias.
-    flow_alias: std.bit_set.DynamicBitSetUnmanaged,
 
     // Compact the collected edge facts into dense offsets. This preserves
     // exact dependency lookup without one allocation-capable list object for
@@ -3583,8 +3576,6 @@ const ParamModeGraph = struct {
         for (1..flow_offsets.len) |index| flow_offsets[index] += flow_offsets[index - 1];
         const flow_sources = try allocator.alloc(u32, flow_offsets[local_count]);
         errdefer allocator.free(flow_sources);
-        var flow_alias = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, flow_sources.len);
-        errdefer flow_alias.deinit(allocator);
         const flow_fill = try allocator.dupe(u32, flow_offsets[0..local_count]);
         defer allocator.free(flow_fill);
         for (solver.binding_facts.items) |fact| {
@@ -3592,10 +3583,9 @@ const ParamModeGraph = struct {
             const target = solver.domain.indexOf(flow.target) orelse continue;
             const source = solver.domain.indexOf(flow.source) orelse continue;
             flow_sources[flow_fill[target]] = source;
-            if (fact == .alias) flow_alias.set(flow_fill[target]);
             flow_fill[target] += 1;
         }
-        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources, .flow_alias = flow_alias };
+        return .{ .offsets = offsets, .edges = edges, .flow_offsets = flow_offsets, .flow_sources = flow_sources };
     }
 
     fn deinit(self: *ParamModeGraph, allocator: Allocator) void {
@@ -3603,7 +3593,6 @@ const ParamModeGraph = struct {
         allocator.free(self.edges);
         allocator.free(self.flow_offsets);
         allocator.free(self.flow_sources);
-        self.flow_alias.deinit(allocator);
     }
 };
 
@@ -3692,48 +3681,17 @@ fn propagateDemands(solver: *Solver, graph: *const ParamModeGraph, demanded: *st
         try flipParamIfRequired(solver, local, &changed_params);
         for (changed_params.items) |key| {
             for (graph.edges[graph.offsets[key]..graph.offsets[key + 1]]) |arg| {
-                try demandLocal(solver, arg, demanded);
+                if (solver.demand[arg]) continue;
+                solver.demand[arg] = true;
+                try demanded.append(solver.allocator, arg);
             }
         }
-        const through_join = solver.join_param.isSet(local) or solver.join_demand.isSet(local);
-        for (graph.flow_offsets[local]..graph.flow_offsets[local + 1]) |edge| {
-            const source = graph.flow_sources[edge];
-            if (through_join and graph.flow_alias.isSet(edge)) {
-                if (aliasChainReachesParam(solver, source)) continue;
-                if (solver.demand[source]) continue;
-                solver.demand[source] = true;
-                solver.join_demand.set(source);
-                try demanded.append(solver.allocator, source);
-                continue;
-            }
-            try demandLocal(solver, source, demanded);
+        for (graph.flow_sources[graph.flow_offsets[local]..graph.flow_offsets[local + 1]]) |source| {
+            if (solver.demand[source]) continue;
+            solver.demand[source] = true;
+            try demanded.append(solver.allocator, source);
         }
     }
-}
-
-/// Whether `local` is a procedure parameter or a pure same-value alias chain
-/// from one, other than a parameter that is itself a join parameter (a
-/// tail-call loop's parameter, which the loop's own demand reaches anyway).
-/// A join parameter's demand leaves such a chain undemanded as a whole: an
-/// owned alias of a borrowed parameter would be released with it.
-fn aliasChainReachesParam(solver: *const Solver, local: u32) bool {
-    var cursor = local;
-    while (true) {
-        if (solver.param_proc[cursor] != .none) return !solver.join_param.isSet(cursor);
-        cursor = solver.alias_source[cursor].get() orelse return false;
-    }
-}
-
-/// Demands `local` outright. A local demanded so far only through a join
-/// parameter is queued again, so the demand reaches the parameters its
-/// ownership flows from.
-fn demandLocal(solver: *Solver, local: u32, demanded: *std.ArrayList(u32)) Allocator.Error!void {
-    if (solver.demand[local]) {
-        if (!solver.join_demand.isSet(local)) return;
-        solver.join_demand.unset(local);
-    }
-    solver.demand[local] = true;
-    try demanded.append(solver.allocator, local);
 }
 
 /// The single-unit aggregates and join parameters: the bindings that borrow
@@ -3805,8 +3763,9 @@ fn demandConsumedMergedBorrows(
     defer work.deinit(allocator);
     var merged = merged_borrows.iterator(.{});
     while (merged.next()) |index| {
-        if (binding.borrowed.isSet(index)) continue;
-        try demandLocal(solver, @intCast(index), demanded);
+        if (solver.demand[index] or binding.borrowed.isSet(index)) continue;
+        solver.demand[index] = true;
+        try demanded.append(allocator, @intCast(index));
     }
     for (0..solver.store.procSpecCount()) |proc_index| {
         if (solver.sigs[proc_index].ret_mode == .borrowed) continue;
@@ -3821,10 +3780,10 @@ fn demandConsumedMergedBorrows(
     while (work.pop()) |source| {
         if (visited.isSet(source)) continue;
         visited.set(source);
-        if (!binding.borrowed.isSet(source)) continue;
-        if (solver.demand[source] and !solver.join_demand.isSet(source)) continue;
+        if (solver.demand[source] or !binding.borrowed.isSet(source)) continue;
         if (merged_borrows.isSet(source)) {
-            try demandLocal(solver, source, demanded);
+            solver.demand[source] = true;
+            try demanded.append(allocator, source);
             continue;
         }
         try appendDefSources(solver, source, &work);
@@ -3902,7 +3861,10 @@ fn demandDeadLenderBorrows(solver: *Solver, dependents: *const collections.csr.C
             try demanded.append(allocator, target);
             var cursor = solver.domain.indexOf(slice.flow.source).?;
             while (true) {
-                try demandLocal(solver, cursor, &demanded);
+                if (!solver.demand[cursor]) {
+                    solver.demand[cursor] = true;
+                    try demanded.append(allocator, cursor);
+                }
                 if (cursor == lender) break;
                 cursor = solver.alias_source[cursor].get().?;
             }
@@ -4433,7 +4395,7 @@ fn liftSharedStmtFacts(solver: *Solver, proc_index: u32, current: LIR.CFStmtId) 
                 // demand on it is a demand on the value.
                 .initialize_join_param => if (assign.target != assign.value) {
                     try solver.binding_facts.append(allocator, .{ .borrow = .{ .target = assign.target, .source = assign.value } });
-                    try solver.binding_facts.append(allocator, .{ .alias = .{ .target = assign.target, .source = assign.value } });
+                    try solver.binding_facts.append(allocator, .{ .join_write = .{ .target = assign.target, .source = assign.value } });
                 } else {
                     try solver.binding_facts.append(allocator, .{ .multi = assign.target });
                 },
