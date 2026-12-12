@@ -568,7 +568,17 @@ fn findCandidate(
         // producer the union join must still receive, and it lies inside the
         // region the hoisted continuations would enclose, so fusion cannot
         // keep every jump in scope; the join stays as lowered.
-        var body_facts = try RegionFacts.init(store, join.body, stats, allocator, analysis);
+        //
+        // The join's body is the wrapper bodies and the match region. Fusion
+        // hoists the wrappers unchanged, so they must neither re-enter the
+        // join nor read anything the match defines or reads from the union;
+        // every remaining use is then inside the match region.
+        const discriminant_local: ?LIR.LocalId = if (match_node.* == .assign_ref) match_node.assign_ref.target else null;
+        if (try wrappersUseMatch(store, wrappers.items, join.id, union_locals.items, discriminant_local, stats, analysis)) {
+            union_locals.deinit(allocator);
+            continue;
+        }
+        var body_facts = try RegionFacts.init(store, match_start, stats, allocator, analysis);
         defer body_facts.deinit();
         if (body_facts.jump_targets.contains(join.id)) {
             union_locals.deinit(allocator);
@@ -695,6 +705,45 @@ fn findCandidate(
         };
     }
     return null;
+}
+
+/// Whether a wrapper join declared ahead of the match jumps back into the
+/// union join or reads a local the match owns: one naming the union or the
+/// discriminant read from it. Fusion hoists wrapper bodies unchanged, and a
+/// fused edge reaches them through a copied arm without ever defining those
+/// locals, so only the match region may project, release or read them.
+fn wrappersUseMatch(
+    store: *LirStore,
+    wrappers: []const LIR.CFStmtId,
+    join_id: LIR.JoinPointId,
+    union_locals: []const LIR.LocalId,
+    discriminant_local: ?LIR.LocalId,
+    stats: *WorkStats,
+    analysis: *body_clone.AnalysisScratch,
+) ResourceError!bool {
+    const MatchRead = struct {
+        union_locals: []const LIR.LocalId,
+        discriminant_local: ?LIR.LocalId,
+        found: bool = false,
+
+        fn note(self: *@This(), local: LIR.LocalId) void {
+            if (namesLocal(self.union_locals, local) or self.discriminant_local == local) self.found = true;
+        }
+    };
+    var read: MatchRead = .{ .union_locals = union_locals, .discriminant_local = discriminant_local };
+    for (wrappers) |wrapper| {
+        var walk = try body_clone.ReachableStmts.initWithScratch(store, store.getCFStmtImmediate(wrapper).join.body, analysis);
+        defer walk.deinit();
+        stats.inventory_walks += 1;
+        while (try walk.next()) |stmt_id| {
+            stats.inventory_statement_visits += 1;
+            const stmt = store.getCFStmt(stmt_id);
+            if (stmt == .jump and stmt.jump.target == join_id) return true;
+            body_clone.forEachStmtRead(store, stmt, &read, MatchRead.note);
+            if (read.found) return true;
+        }
+    }
+    return false;
 }
 
 fn hasExternalWrapperEntry(
@@ -2906,4 +2955,140 @@ test "tag case fusion keeps the join when a producer edge is shared with another
     }
     try testing.expectEqual(@as(u32, 1), union_joins);
     try testing.expectEqual(@as(u32, 0), tag_builds);
+}
+
+const WrapperUnionUse = enum { release, projection };
+
+// A wrapper join declared at the start of the union join's body releases or
+// projects the union. Fusion hoists wrapper bodies unchanged and fused edges
+// reach them without defining the union, so every read of the union that
+// remains must still have a definition: a constructor or the union join's
+// parameter.
+fn testWrapperUnionUse(use: WrapperUnionUse) TestError!void {
+    const testing = std.testing;
+    var store = LirStore.init(testing.allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(testing.allocator, .u64);
+    defer layouts.deinit();
+
+    const tag_layout = try layouts.putTagUnion(&.{ .u64, .u64 });
+    const param = try store.addLocal(.{ .layout_idx = tag_layout });
+    const disc = try store.addLocal(.{ .layout_idx = .u16 });
+    const selector = try store.addLocal(.{ .layout_idx = .u8 });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const three = try store.addLocal(.{ .layout_idx = .u64 });
+    const four = try store.addLocal(.{ .layout_idx = .u64 });
+    const join_id: LIR.JoinPointId = @fromBackingInt(@intCast(body_clone.firstFreshJoinPoint(&store)));
+    const wrapper_id: LIR.JoinPointId = @fromBackingInt(@intCast(@backingInt(join_id) + 1));
+
+    // Both arms jump to the wrapper, whose body uses the union.
+    var arms: [2]LIR.CFStmtId = undefined;
+    for (&arms) |*arm| {
+        arm.* = try store.addCFStmt(.{ .jump = .{ .target = wrapper_id } }, .test_fixture);
+    }
+    const consume = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = disc,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = arms[0] }}),
+        .default_branch = arms[1],
+    } }, .test_fixture);
+    const read_disc = try store.addCFStmt(.{ .assign_ref = .{
+        .target = disc,
+        .op = .discriminant(param),
+        .next = consume,
+    } }, .test_fixture);
+    const ret_result = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const wrapper_body = switch (use) {
+        .release => try store.addCFStmt(.{ .decref = .{
+            .value = param,
+            .rc = try store.addRcHelperRef(LIR.RcHelper.fromConcrete(.{ .op = .decref, .layout_idx = tag_layout })),
+            .atomicity = .single_thread,
+            .next = try store.addCFStmt(.{ .assign_literal = .{
+                .target = result,
+                .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+                .next = ret_result,
+            } }, .test_fixture),
+        } }, .test_fixture),
+        .projection => try store.addCFStmt(.{ .assign_ref = .{
+            .target = result,
+            .op = .tagPayload(param, 0, 0, 0),
+            .next = ret_result,
+        } }, .test_fixture),
+    };
+    const wrapper = try store.addCFStmt(.{ .join = .{
+        .id = wrapper_id,
+        .params = .empty(),
+        .body = wrapper_body,
+        .remainder = read_disc,
+    } }, .test_fixture);
+
+    var producers: [2]LIR.CFStmtId = undefined;
+    for (&producers, [_]LIR.LocalId{ three, four }, [_]i64{ 3, 4 }, 0..) |*producer, payload, value, variant| {
+        producer.* = try store.addCFStmt(.{ .assign_literal = .{
+            .target = payload,
+            .value = .{ .i64_literal = .{ .value = value, .layout_idx = .u64 } },
+            .next = try store.addCFStmt(.{ .assign_tag = .{
+                .target = param,
+                .variant_index = @intCast(variant),
+                .discriminant = @intCast(variant),
+                .payload = payload,
+                .next = try store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture),
+            } }, .test_fixture),
+        } }, .test_fixture);
+    }
+    const choose = try store.addCFStmt(.{ .switch_stmt = .{
+        .cond = selector,
+        .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = producers[0] }}),
+        .default_branch = producers[1],
+    } }, .test_fixture);
+    const body = try store.addCFStmt(.{ .join = .{
+        .id = join_id,
+        .params = try store.addLocalSpan(&.{param}),
+        .body = wrapper,
+        .remainder = choose,
+    } }, .test_fixture);
+    const proc = try store.addProcSpec(.{
+        .name = LIR.Symbol.fromRaw(1),
+        .identity = LIR.ProcIdentity.forTest(1),
+        .args = try store.addLocalSpan(&.{selector}),
+        .body = .some(body),
+        .frame_locals = try store.addLocalSpan(&.{ param, disc, selector, result, three, four }),
+        .ret_layout = .u64,
+    }, .none);
+
+    try run(&store, &layouts);
+
+    var union_defs: u32 = 0;
+    var wrapper_uses: u32 = 0;
+    var walk = try body_clone.ReachableStmts.init(&store, store.getProcSpecImmediate(proc).body.get().?);
+    defer walk.deinit();
+    while (try walk.next()) |stmt_id| {
+        switch (store.getCFStmt(stmt_id)) {
+            .assign_tag => |assign| if (assign.target == param) {
+                union_defs += 1;
+            },
+            .join => |join| {
+                const params = store.getLocalSpan(join.params);
+                for (0..params.len) |index| {
+                    if (GuardedList.at(params, index) == param) union_defs += 1;
+                }
+            },
+            .decref => |release| if (release.value == param) {
+                wrapper_uses += 1;
+            },
+            .assign_ref => |assign| if (assign.op.kind == .tag_payload and assign.op.source == param) {
+                wrapper_uses += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(u32, 1), wrapper_uses);
+    try testing.expect(union_defs > 0);
+}
+
+test "tag case fusion keeps the join when a wrapper join releases the union" {
+    try testWrapperUnionUse(.release);
+}
+
+test "tag case fusion keeps the join when a wrapper join projects the union" {
+    try testWrapperUnionUse(.projection);
 }
