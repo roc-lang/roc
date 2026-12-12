@@ -104,6 +104,8 @@ const EffectfulTopLevel = problem_mod.EffectfulTopLevel;
 const EffectfulComptimeExpression = problem_mod.EffectfulComptimeExpression;
 const EffectfulExpect = problem_mod.EffectfulExpect;
 const EffectfulFunctionName = problem_mod.EffectfulFunctionName;
+const EffectCause = problem_mod.EffectCause;
+const EffectfulBody = problem_mod.EffectfulBody;
 const RedundantOpenTagUnion = problem_mod.RedundantOpenTagUnion;
 
 // Comptime errors
@@ -189,6 +191,9 @@ pub const ReportBuilder = struct {
     /// relation failed, so `makeMismatchReport` can describe that pair when
     /// the root types differ only somewhere inside.
     mismatch_leaf: ?struct { root: TypePair, leaf: TypePair } = null,
+    /// When the current mismatch's actual value is a lambda with an effectful
+    /// body, what makes it effectful, which the effect hint shows.
+    effectful_body: ?EffectfulBody = null,
 
     /// Init report builder
     /// Only owned field is `buf`
@@ -252,6 +257,7 @@ pub const ReportBuilder = struct {
         self.method_conflict = null;
         self.record_gained_field = false;
         self.mismatch_leaf = null;
+        self.effectful_body = null;
     }
 
     // Helpers
@@ -874,6 +880,7 @@ pub const ReportBuilder = struct {
                                 D.bytes("Hint:").withAnnotation(.emphasized),
                                 D.bytes("This function is effectful, but a pure function is expected."),
                             }, self, report);
+                            if (self.effectful_body) |body| try self.appendEffectCause(report, body.cause, .error_highlight);
                         },
                         .effectful => {
                             try D.renderSlice(&.{
@@ -1016,6 +1023,14 @@ pub const ReportBuilder = struct {
                 self.method_conflict = mismatch.method_conflict;
                 self.record_gained_field = if (mismatch.record_tail_refusal) |refusal| refusal == .added_field else false;
                 if (mismatch.leaf) |leaf| self.mismatch_leaf = .{ .root = mismatch.types, .leaf = leaf };
+                self.effectful_body = mismatch.effectful_body;
+                if (mismatch.effectful_body) |body| {
+                    if (body.annotation_region) |annotation_region| {
+                        if (try self.rootTypesExpectPureGotEffectful(mismatch.types)) {
+                            return self.buildEffectfulBodyPureAnnotationReport(mismatch, body, annotation_region);
+                        }
+                    }
+                }
                 var report = try self.buildTypeMismatchForContext(mismatch);
                 errdefer report.deinit();
                 try self.addStrConversionHint(&report, mismatch.str_conversion, false);
@@ -4248,12 +4263,18 @@ pub const ReportBuilder = struct {
         try D.renderSliceInto(&.{
             D.bytes("The default value for the"),
             D.ident(data.field_name).withAnnotation(.inline_code),
-            D.bytes("field performs effects, but a field default must be pure."),
+            D.bytes("field"),
         }, self, &report, &report.headline);
+        try self.addEffectCauseHeadline(&report, data.cause.kind, ", but a field default must be pure.");
 
         try self.addSourceRegionOf(&report.document, data.region, .error_highlight);
-        try report.document.addLineBreak();
-        try report.document.addReflowingText("A default is filled in by the compiler wherever construction omits the field, so running effects here would happen at unpredictable times. Compute the value with an effectful function first, then pass it explicitly.");
+        if (data.cause.region.eq(data.region)) {
+            try report.document.addLineBreak();
+        } else {
+            try self.appendEffectCause(&report, data.cause, .error_highlight);
+            try report.document.addLineBreaks(2);
+        }
+        try report.document.addReflowingText("A default is filled in by the compiler wherever construction omits the field, so it would run at unpredictable times. Compute the value in an effectful function first, then pass it explicitly.");
 
         return report;
     }
@@ -5708,28 +5729,179 @@ pub const ReportBuilder = struct {
     }
 
     fn buildEffectfulTopLevelReport(self: *Self, data: EffectfulTopLevel) Allocator.Error!Report {
-        return self.buildHighlightedRegionReport("Effectful Top Level Value", "This top-level definition performs an effect while initializing.", .runtime_error, data.region, &.{
-            D.bytes("Move the effect into a function body so it runs when the function is called."),
+        return self.buildEffectCauseReport("Effectful Top Level Value", "This top-level definition", " while initializing.", data.region, data.cause, switch (data.cause.kind) {
+            .effectful_call => "Move the call into a function body so it runs when the function is called.",
+            .stream_for_loop => "Move the loop into a function body so it runs when the function is called.",
         });
     }
 
     fn buildEffectfulComptimeExpressionReport(self: *Self, data: EffectfulComptimeExpression) Allocator.Error!Report {
-        return self.buildHighlightedRegionReport("Effectful Compile Time Expression", "This REPL expression performs an effect, but REPL expressions are evaluated at compile time.", .runtime_error, data.region, &.{
-            D.bytes("Use a pure expression here, or run effectful code from a Roc application."),
-        });
+        return self.buildEffectCauseReport("Effectful Compile Time Expression", "This REPL expression", ", but REPL expressions are evaluated at compile time.", data.region, data.cause, "Use a pure expression here, or run effectful code from a Roc application.");
     }
 
     fn buildEffectfulExpectReport(self: *Self, data: EffectfulExpect) Allocator.Error!Report {
-        return self.buildHighlightedRegionReport("Effectful Expect", "This expect performs an effect while evaluating its condition.", .runtime_error, data.region, &.{
-            D.bytes("Keep expect conditions pure, and test effectful behavior from a function body instead."),
-        });
+        return self.buildEffectCauseReport("Effectful Expect", "This expect", " while evaluating its condition.", data.region, data.cause, "Keep expect conditions pure, and test effectful behavior from a function body instead.");
+    }
+
+    /// A report on `region` whose headline is `subject`, what makes it
+    /// effectful, then `rest`. It also shows the effect's cause, unless the
+    /// cause is all of `region`, then `advice`.
+    fn buildEffectCauseReport(
+        self: *Self,
+        title: []const u8,
+        subject: []const u8,
+        rest: []const u8,
+        region: Region,
+        cause: EffectCause,
+        advice: []const u8,
+    ) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, title, "", .runtime_error);
+        errdefer report.deinit();
+        try report.headline.addReflowingText(subject);
+        try self.addEffectCauseHeadline(&report, cause.kind, rest);
+
+        try self.addSourceHighlightRegion(&report, region);
+        if (!cause.region.eq(region)) try self.appendEffectCause(&report, cause, .error_highlight);
+
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{D.bytes(advice)}, self, &report);
+        return report;
+    }
+
+    /// Continue `report`'s headline with what makes the code effectful
+    /// ("calls an effectful function" or "runs a `for!` loop"), then `rest`,
+    /// which starts with its own space or punctuation.
+    fn addEffectCauseHeadline(self: *Self, report: *Report, kind: EffectCause.Kind, rest: []const u8) Allocator.Error!void {
+        try report.headline.addReflowingText(" ");
+        switch (kind) {
+            .effectful_call => try report.headline.addReflowingText("calls an effectful function"),
+            .stream_for_loop => try D.renderSliceInto(&.{
+                D.bytes("runs a"),
+                D.bytes("for!").withAnnotation(.inline_code),
+                D.bytes("loop"),
+            }, self, report, &report.headline),
+        }
+        try report.headline.addReflowingText(rest);
+    }
+
+    /// Show the operation that makes checked code effectful.
+    fn appendEffectCause(self: *Self, report: *Report, cause: EffectCause, highlight: reporting.Annotation) Allocator.Error!void {
+        try report.document.addLineBreaks(2);
+        switch (cause.kind) {
+            .effectful_call => try D.renderSlice(&.{
+                D.bytes("It calls an effectful function here:"),
+            }, self, report),
+            .stream_for_loop => try D.renderSlice(&.{
+                D.bytes("It runs a"),
+                D.bytes("for!").withAnnotation(.inline_code),
+                D.bytes("loop here:"),
+            }, self, report),
+        }
+        try report.document.addLineBreak();
+        try self.addSourceRegionOf(&report.document, cause.region, highlight);
+    }
+
+    /// Whether a mismatch's root types are a pure function expected and an
+    /// effectful one found.
+    fn rootTypesExpectPureGotEffectful(self: *Self, types: TypePair) Allocator.Error!bool {
+        const hints = try diff.compareTypes(
+            self.snapshots.?,
+            self.module_env.getIdentStoreConst(),
+            types.expected_snapshot,
+            types.actual_snapshot,
+            self.gpa,
+            &self.diff_fields,
+            &self.diff_tags,
+        );
+        for (hints.slice()) |hint| switch (hint) {
+            .effect_mismatch => |em| switch (em.expected) {
+                .pure => return true,
+                .effectful => {},
+            },
+            .arity_mismatch, .fields_missing, .field_typo, .tag_typo, .ext_mismatch, .field_presence_mismatch, .field_default_mismatch => {},
+        };
+        return false;
+    }
+
+    /// A function written under a pure (`->`) annotation whose body is
+    /// effectful.
+    fn buildEffectfulBodyPureAnnotationReport(
+        self: *Self,
+        mismatch: TypeMismatch,
+        body: EffectfulBody,
+        annotation_region: Region,
+    ) Allocator.Error!Report {
+        var report = try Report.init(self.gpa, "Effectful Function Annotated As Pure", "", .runtime_error);
+        errdefer report.deinit();
+        try report.headline.addReflowingText("This function is annotated as pure, but its body");
+        try self.addEffectCauseHeadline(&report, body.cause.kind, ".");
+
+        try self.addSourceHighlightRegion(&report, mismatch.actual_region);
+
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{
+            D.bytes("The annotation uses the"),
+            D.bytes("->").withAnnotation(.inline_code),
+            D.bytes("arrow before the function's return type, which means pure:"),
+        }, self, &report);
+        try report.document.addLineBreak();
+        try self.addSourceRegionOf(&report.document, annotation_region, .error_highlight);
+
+        try self.appendEffectCause(&report, body.cause, .error_highlight);
+
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{D.bytes("Its type is:")}, self, &report);
+        try report.document.addLineBreaks(2);
+        try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(mismatch.types.actual_snapshot)));
+        try report.document.addLineBreaks(2);
+        try D.renderSlice(&.{D.bytes("But the annotation says it should be:")}, self, &report);
+        try report.document.addLineBreaks(2);
+        try report.document.addCodeBlock(try report.addOwnedString(try self.getFormattedString(mismatch.types.expected_snapshot)));
+
+        try report.document.addLineBreaks(2);
+        if (body.name_lacks_bang) {
+            try D.renderSlice(&.{
+                D.bytes("If it should be effectful, replace this"),
+                D.bytes("->").withAnnotation(.inline_code),
+                D.bytes("with"),
+                D.bytes("=>").withAnnotation(.inline_code),
+                D.bytes("in the annotation and add"),
+                D.bytes("!").withAnnotation(.inline_code),
+                D.bytes("to the end of its name. Otherwise, remove the effect from its body."),
+            }, self, &report);
+        } else {
+            try D.renderSlice(&.{
+                D.bytes("If it should be effectful, replace this"),
+                D.bytes("->").withAnnotation(.inline_code),
+                D.bytes("with"),
+                D.bytes("=>").withAnnotation(.inline_code),
+                D.bytes("in the annotation. Otherwise, remove the effect from its body."),
+            }, self, &report);
+        }
+        return report;
     }
 
     fn buildEffectfulFunctionNameReport(self: *Self, data: EffectfulFunctionName) Allocator.Error!Report {
-        var report = try Report.init(self.gpa, "Effectful Function Name", "This function performs an effect, so its name must end in `!`.", .warning, .source);
+        var report = try Report.init(self.gpa, "Effectful Function Name", "", .warning, .source);
         errdefer report.deinit();
+        switch (data.cause) {
+            .body => |cause| {
+                try report.headline.addReflowingText("This function");
+                try self.addEffectCauseHeadline(&report, cause.kind, ",");
+            },
+            .hosted => try report.headline.addReflowingText("This function is provided by the host,"),
+        }
+        try D.renderSliceInto(&.{
+            D.bytes(" so there must be a"),
+            D.bytes("!").withAnnotation(.inline_code),
+            D.bytes("at the end of its name."),
+        }, self, &report, &report.headline);
 
         try self.addSourceWarningRegion(&report, data.region);
+        switch (data.cause) {
+            .body => |cause| try self.appendEffectCause(&report, cause, .warning_highlight),
+            .hosted => {},
+        }
 
         try report.document.addLineBreaks(2);
         try D.renderSlice(&.{

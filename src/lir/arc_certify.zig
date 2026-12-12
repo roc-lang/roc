@@ -2192,7 +2192,6 @@ const Certifier = struct {
         self.domain_values_scratch.deinit();
         self.value_reach_seen.deinit();
         self.value_reach_stack.deinit(self.allocator);
-        self.seen_outcomes.clearRetainingCapacity();
         self.reads_before_rebind_cache.deinit();
         self.liveness_arena.deinit();
         self.erased_owners.deinit();
@@ -5391,6 +5390,7 @@ const Certifier = struct {
         self.clearRecords();
         self.memo.clearRetainingCapacity();
         self.join_bodies.clearRetainingCapacity();
+        self.seen_outcomes.clearRetainingCapacity();
         self.clearReadsBeforeRebindCache();
         try self.collectProcLocals(proc, body);
         var proc_stmts = std.ArrayList(LIR.CFStmtId).empty;
@@ -11203,6 +11203,62 @@ test "certify rejects an outcome-specialized return without an exact discriminan
         u8,
         f.diag.message(),
         "outcome-specialized return lacked an exact current result discriminant witness",
+    ) != null);
+}
+
+// Outcome reachability is checked per procedure: a discriminant returned by an
+// earlier procedure does not count as reached by a later procedure that
+// publishes it without ever returning it.
+test "certify rejects a published outcome reached only by an earlier procedure" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+
+    const result_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{ .str, .str });
+
+    // Procedure 0 returns discriminant 0 and publishes only outcome 0.
+    const first_text = try f.local(.str);
+    const first_result = try f.local(result_layout);
+    const first_ret = try f.ret(first_result);
+    const first_tag = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = first_result,
+        .variant_index = 0,
+        .discriminant = 0,
+        .payload = first_text,
+        .next = first_ret,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignStr(first_text, first_tag), result_layout);
+
+    // Procedure 1 returns only discriminant 1 but publishes outcomes 0 and 1.
+    const second_text = try f.local(.str);
+    const second_result = try f.local(result_layout);
+    const second_ret = try f.ret(second_result);
+    const second_tag = try f.store.addCFStmt(.{ .assign_tag = .{
+        .target = second_result,
+        .variant_index = 1,
+        .discriminant = 1,
+        .payload = second_text,
+        .next = second_ret,
+    } }, .test_fixture);
+    _ = try f.addProc(&.{}, try f.assignStr(second_text, second_tag), result_layout);
+
+    const sigs = [_]arc_sig.RcSig{
+        .{ .outcomes = .{ .start = 0, .len = 1 } },
+        .{ .outcomes = .{ .start = 1, .len = 2 } },
+    };
+    const outcomes = [_]arc_sig.Outcome{
+        .{ .discriminant = 0, .restituted_params = 0 },
+        .{ .discriminant = 0, .restituted_params = 0 },
+        .{ .discriminant = 1, .restituted_params = 0 },
+    };
+
+    try testing.expectError(error.Certification, f.certifyWith(.{
+        .sigs = &sigs,
+        .outcomes = &outcomes,
+    }));
+    try testing.expect(std.mem.find(
+        u8,
+        f.diag.message(),
+        "published outcome discriminant 0 was not reached by emitted control flow",
     ) != null);
 }
 
