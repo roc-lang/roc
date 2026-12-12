@@ -482,6 +482,9 @@ pub const Program = struct {
     comptime_value_reads: ProgramList(Common.ComptimeValueRoot, "comptime_value_reads"),
     runtime_schema_requests: ProgramList(RuntimeSchemaRequest, "runtime_schema_requests"),
     static_data_values: ProgramList(StaticDataValue, "static_data_values"),
+    /// Every join edge among this program's rows (`Mono.RowJoinEdge`),
+    /// moved from Monotype; a body shard holds its own body's.
+    row_join_edges: std.ArrayList(Mono.RowJoinEdge) = .empty,
     /// Frozen shared metadata for SpecConstr; workers never append descriptors.
     comptime_value_roots: ProgramList(Common.ComptimeValueRoot, "comptime_value_roots") = .empty,
     comptime_sites: ProgramList(ComptimeSite, "comptime_sites"),
@@ -544,6 +547,7 @@ pub const Program = struct {
         result.current_inline_scope = self.current_inline_scope;
         result.platform_requirement_filling = self.platform_requirement_filling;
         result.app_dependencies = null;
+        result.row_join_edges = .empty;
         return result;
     }
 
@@ -776,6 +780,7 @@ pub const Program = struct {
         self.comptime_sites.deinit(self.allocator);
         self.comptime_value_roots.deinit(self.allocator);
         self.static_data_values.deinit(self.allocator);
+        self.row_join_edges.deinit(self.allocator);
         self.runtime_schema_requests.deinit(self.allocator);
         self.comptime_value_reads.deinit(self.allocator);
         self.layout_requests.deinit(self.allocator);
@@ -1115,6 +1120,7 @@ pub const Program = struct {
         try self.expr_locs.append(self.allocator, self.current_loc);
         try self.expr_regions.append(self.allocator, self.current_region);
         try self.expr_inline_scopes.append(self.allocator, self.current_inline_scope);
+        if (Mono.exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -1159,6 +1165,7 @@ pub const Program = struct {
     pub fn addPat(self: *Program, pat_: Pat) std.mem.Allocator.Error!PatId {
         const id: PatId = @fromBackingInt(@intCast(@as(u32, @intCast(self.patCount()))));
         try self.pats.append(self.allocator, pat_);
+        if (Mono.patRowJoinEdge(self, pat_)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -1181,6 +1188,7 @@ pub const Program = struct {
         try self.stmt_locs.append(self.allocator, self.current_loc);
         try self.stmt_regions.append(self.allocator, self.current_region);
         try self.stmt_inline_scopes.append(self.allocator, self.current_inline_scope);
+        if (Mono.stmtRowJoinEdge(self, stmt_)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
     }
 
@@ -1771,13 +1779,15 @@ pub const Program = struct {
         return self.row("exprs", index);
     }
 
-    pub fn setExprData(self: *Program, id: ExprId, data: ExprData) void {
+    pub fn setExprData(self: *Program, id: ExprId, data: ExprData) std.mem.Allocator.Error!void {
         self.noteExprShapes(.{ .ty = self.getExpr(id).ty, .data = data });
-        self.setExprDataAt(@backingInt(id), data);
+        try self.setExprDataAt(@backingInt(id), data);
     }
 
-    pub fn setExprDataAt(self: *Program, index: usize, data: ExprData) void {
-        self.exprs.getPtrImmediate(self.ownedIndex("exprs", index)).data = data;
+    pub fn setExprDataAt(self: *Program, index: usize, data: ExprData) std.mem.Allocator.Error!void {
+        const expr = self.exprs.getPtrImmediate(self.ownedIndex("exprs", index));
+        expr.data = data;
+        if (Mono.exprRowJoinEdge(self, expr.*)) |edge| try self.row_join_edges.append(self.allocator, edge);
     }
 
     pub fn getPat(self: *const Program, id: PatId) Pat {

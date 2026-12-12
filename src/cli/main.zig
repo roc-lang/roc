@@ -19668,7 +19668,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
     {
         const Lss = lir.CheckedPipeline.LssStep;
         const rows = [_]progress.SubTiming{
-            .{ .name = "Analysis Solve", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_analysis_solve)] },
+            .{ .name = "Row-Joined Types", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_row_joins)] },
             .{ .name = "Solver Setup", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solver_setup)] },
             .{ .name = "Solve + Finish", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solve)] },
         };

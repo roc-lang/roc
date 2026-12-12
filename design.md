@@ -14287,27 +14287,37 @@ rather than by flow, and one tag label standing in both with two payload
 types would then be unified; likewise two function values would share a
 lambda set merely because their types are equal.
 
-Which rows a join can change is found by solving (`solveProgram`). A row
-changes only where unification relates two types instantiated from DIFFERENT
-Monotypes; relating two instances of one Monotype unites rows that are
-already equal. The sharing solve relates every body with one clone per
-callable-free Monotype, and records both Monotypes of every such pair.
-Sharing a clone only adds relations, so the sharing solve relates every pair
-that a solve sharing fewer clones does. Both solves generalize binding groups
-the same way (see "Lambda Set Generalization"), and an instantiation's images
-carry the Monotypes of the scheme nodes they stand for, so the pairs a polymorphic solve
-relates are pairs of the same Monotypes; the sharing solve finishes and
-generalizes every group, since its solution may be the program's. When it records no row-bearing
-Monotype, no row was joined, every clone it shared is one no join can change,
-and its solution is the program's: a program without row joins solves its
-bodies once. Otherwise the recorded row-bearing Monotypes, every Monotype
-structurally equal to one (equal equality digests), and every Monotype
-containing one are row-joined (`closeRowJoinedTypes`); the sharing solve's
-solution is discarded and the bodies are solved again, sharing every other
-callable-free Monotype. A declared nominal row that no value is ever joined
+Which rows a join can change is found before any body is solved
+(`RowJoins.joinedTypes`). A row changes only where unification relates two
+types instantiated from DIFFERENT Monotypes; relating two instances of one
+Monotype unites rows that are already equal. Lambda Solved relates a value's
+Monotype to a different destination Monotype only at the join edges named
+above, which the lifted program holds explicitly: a `row_widen` and its
+value, a `typed_boundary` and its value, a `return` and its function's
+result, and a nominal expression's or pattern's backing and its named type's
+backing. Every other relation relates two occurrences of one Monotype, or two
+types an edge already relates. A named type meeting a type that is not named
+relates through its backing (as does a transparent alias), and its rows are
+its backing's, so only the backing's relation can join a row. Every pass
+that creates or rewrites one of these forms (Monotype lowering, closure
+lifting, SpecConstr and its body shards, and every in-place expression
+rewrite) records the edge's two Monotypes in the program's
+`row_join_edges` as it does so, and a debug build checks before solving that
+every edge form in the lifted program was recorded. Lambda Solved relates
+each recorded edge's two Monotypes the way unification relates two instances
+of them, with one union-find class per Monotype: tag rows merge by label and relate payloads,
+and every other structure relates child by child. Sharing a node only adds
+relations, so every pair of different Monotypes that solving relates lies in
+one class. Every Monotype of a class holding two structurally different
+Monotypes, intersected with the row-bearing ones, every Monotype structurally
+equal to one (equal equality digests), and every Monotype containing one are
+row-joined (`closeRowJoinedTypes`); the bodies are then solved once, sharing
+every other callable-free Monotype. A declared nominal row that no value is ever joined
 into, such as a large parse tree's, is thus one node for the whole program
 instead of a copy of its whole row per occurrence. Debug builds assert that a
-shared row-bearing clone never meets a different Monotype in unification.
+shared row-bearing clone never meets a different Monotype in unification,
+other than a named type relating through its backing, so a relation between
+different Monotypes that the join edges miss is caught where it happens.
 
 A fresh callable-free cyclic leaf may join an existing instance without
 expansion only after an exact clone proof. That proof reads the immutable
@@ -21828,7 +21838,13 @@ cumulative relocation into the program. Digest caches are not part of a view,
 since the lane keeps filling them; the program computes its own. Ordinary bodies
 stream through a bounded executor session: the coordinator accepts completed
 shards strictly in request order and immediately makes discovered requests
-available to free lanes. Running and completed-but-unaccepted tasks share the
+available to free lanes. Accepting a shard commits everything about it except
+its rows, which it reserves at their final ids: what the rows read from a
+shared store (their types, labels, compile-time roots, capture operand spans
+and nominal construction layers) commits then, in row order, and the rows are
+written once free lanes have the discovered requests, before the coordinator
+waits or accepts another body. Nothing reads or grows the program's rows in
+between. Running and completed-but-unaccepted tasks share the
 same bounded window. Each immutable lane epoch is absorbed even when its body
 is discarded after an earlier shard committed its reservation, preserving cumulative lane ids.
 The pending FIFO is a reusable geometrically growing ring. Dispatch consumes
@@ -35620,8 +35636,8 @@ statement kind. A cache entry is written to its file in two parts, its
 records and its image, so filing it copies the image only into the file. A statement's bytes run from its start to the next
 statement's start.
 
-Lambda-set solving reports its analysis solve, which finds the row-joined
-types, its solver setup, and the real solve.
+Lambda-set solving reports finding the row-joined types, its solver setup,
+and the solve.
 
 ### Developer Diagnostics
 
