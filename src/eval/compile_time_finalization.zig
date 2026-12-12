@@ -349,6 +349,11 @@ pub const ProgramModule = struct {
     problem_store: ?*check.problem.Store,
 };
 
+/// Module identities `ModuleOwners.init` examines, counted in tests only.
+threadlocal var test_owner_probes: usize = 0;
+/// Roots `ModuleEvaluations.init` examines, counted in tests only.
+threadlocal var test_evaluation_root_visits: usize = 0;
+
 /// Resolution from one lowered program's dense checked-module ids to the
 /// modules this finalization owns.
 ///
@@ -356,11 +361,6 @@ pub const ProgramModule = struct {
 /// checked module of its lowering input, so a row's module-local checked ids
 /// belong to whichever module the producer recorded on that row. Building this
 /// once turns every later owner question into a direct array index.
-/// Module identities `ModuleOwners.init` examines, counted in tests only.
-threadlocal var test_owner_probes: usize = 0;
-/// Roots `ModuleEvaluations.init` examines, counted in tests only.
-threadlocal var test_evaluation_root_visits: usize = 0;
-
 const ModuleOwners = struct {
     modules: []const ProgramModule,
     /// Position in `modules` per `LIR.LoweringModuleId`, or null when the
