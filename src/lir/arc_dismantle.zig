@@ -1081,9 +1081,12 @@ const Analysis = struct {
         // is a view of its one slot: nothing reads through it except an
         // ownership-complete payload view, which carries the union's whole
         // unit, so it is held exactly when that payload reaches a consuming
-        // operand, and it dismantles no further.
+        // operand, and it dismantles no further. A boxable field is no view:
+        // its slots can sit in one recursion box, which only a take of the
+        // whole field releases.
         const target_layout_tag = self.layouts.getLayout(self.store.getLocal(target).layout_idx).tag;
         const view = self.state[target_index] == .unknown and
+            !ProductFields.of(self.store, self.layouts, source).?.at(field_idx).boxable and
             self.rc_local[target_index] and
             self.solution.isBorrowed(target) and
             !self.is_param[target_index] and
@@ -3104,6 +3107,19 @@ fn forestHasOperandSite(
     return false;
 }
 
+/// Whether a member of the marked borrow forest is returned. In an owned
+/// emission of a procedure whose borrowed return its parameter lends, that
+/// return owns its value, so it consumes the field the forest reads.
+fn forestReturns(store: *const LirStore, analysis: *const Analysis, forest: []const u32, forest_mark: []const bool) bool {
+    for (forest) |borrower| {
+        for (analysis.mentions.group(borrower)) |mention| {
+            const stmt = store.getCFStmtImmediate(@fromBackingInt(mention));
+            if (stmt.* == .ret and forest_mark[@backingInt(stmt.ret.value)]) return true;
+        }
+    }
+    return false;
+}
+
 /// A reachable reference read that can carry its source's ownership root: a
 /// borrowed same-layout alias or an ownership-complete projection.
 const ProjectionEdge = struct {
@@ -4431,7 +4447,15 @@ pub fn compute(
                         local);
                 for (candidate.reads.items) |read| {
                     var demanded = false;
-                    if (read.view and solution.isBorrowed(read.target)) {
+                    // An owned emission of a procedure whose parameter
+                    // lends its borrowed return owns that return, so a
+                    // field the return carries leaves the parameter there.
+                    if (container_owned_only and solution.isBorrowed(read.target) and solution.sigOf(@fromBackingInt(@intCast(owner))).ret_mode == .borrowed) {
+                        try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
+                        demanded = forestReturns(store, &analysis, forest.items, forest_mark);
+                        for (forest.items) |borrower| forest_mark[borrower] = false;
+                    }
+                    if (!demanded and read.view and solution.isBorrowed(read.target)) {
                         try collectBorrowForest(gpa, store, &analysis, borrow_child_heads, borrow_child_edges.items, &borrow_stack, &forest, forest_mark, @backingInt(read.target));
                         demanded = forestHasOperandSite(store, solution, @fromBackingInt(@intCast(owner)), &analysis, operand_benefits, rc_local, forest.items, forest_mark, @backingInt(read.target));
                         for (forest.items) |borrower| forest_mark[borrower] = false;

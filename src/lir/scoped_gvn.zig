@@ -28,7 +28,7 @@
 //!   propagation, aggregate beta-reduction, and DCE apply to all layouts.
 //! - Compile-time value guards & `.boxy` metadata: guarded `static_data`
 //!   literals (`guarded_static_slots`), `Local.dyn.?.desc`,
-//!   `ProductShape.descriptors`, `JoinExtra` locals, `switch_initialized_payload`
+//!   `ProductShape.descriptors` and `positions`, `JoinExtra` locals, `switch_initialized_payload`
 //!   payloads, and hidden ABI locals are pinned and never deleted.
 //! - Strictly monotonic termination: a follow-up round runs only when a
 //!   `switch_stmt` was folded, a single-jump non-loop `join` was inlined, or a
@@ -2372,6 +2372,7 @@ fn pinLocalMetadata(s: *Scratch, store: *const LirStore, local_id: LocalId) Allo
     }
     if (local.product != .none) {
         try pinSpan(s, store, store.stmtRow(local.product).descriptors);
+        try pinSpan(s, store, store.stmtRow(local.product).positions);
     }
 }
 

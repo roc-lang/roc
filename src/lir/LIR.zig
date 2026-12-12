@@ -578,6 +578,14 @@ pub const ProductShape = struct {
     /// value out of the slot and releases the box (`RefExtra`). Empty when
     /// no field's slot can be boxed.
     boxable: U32Span = .empty(),
+    /// Empty for a closed row's record or a tuple, whose field `i` is the
+    /// descriptor's field `i`. For an open row's record, one local per
+    /// field: each field the row names is at the descriptor position its
+    /// `u32` local holds, and the last field is the rest of the record, the
+    /// record's own bytes described by its `opaque_ptr` local, the record's
+    /// descriptor with the fields the row names as padding (also the last
+    /// of `descriptors`).
+    positions: LocalSpan = .empty(),
 };
 
 /// What a `dynamic` local's value is (design.md "Dynamic Values In LIR"):

@@ -625,10 +625,14 @@ fn debugBuildsWithSha(target: ResolvedTarget) bool {
 /// jobs recompiled the tools and most test binaries instead of reusing them.
 /// ci/tidy.zig bans compiling for `b.graph.host` for that reason.
 ///
-/// Other architectures keep the detected CPU, as the default target does.
+/// Other architectures keep the detected CPU with the floor `withSha256Floor`
+/// adds, as the default target does. On aarch64 the floor is what lets the
+/// tools hash at all, and it does not depend on detection finding the `sha2`
+/// extension: Zig's detection on Windows reports a generic CPU without it even
+/// on CPUs that have it.
 fn hostToolTarget(b: *std.Build, optimize: OptimizeMode) ResolvedTarget {
-    if (builtin.target.cpu.arch != .x86_64) return b.graph.host;
-    return withSha256Floor(b, b.resolveTargetQuery(.{ .cpu_model = .baseline }), optimize);
+    const query: std.Target.Query = if (builtin.target.cpu.arch == .x86_64) .{ .cpu_model = .baseline } else .{};
+    return withSha256Floor(b, b.resolveTargetQuery(query), optimize);
 }
 
 /// Raise an aarch64 compiler target's CPU floor to include the SHA-256
