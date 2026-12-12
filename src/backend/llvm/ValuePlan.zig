@@ -126,6 +126,7 @@ fn lowLevelAccess(op: LowLevel) OpAccess {
         .num_int_mul_crash_on_overflow,
         .num_int_mul_overflows,
         .num_int_mul_proven_cannot_overflow,
+        .u128_mul_high,
         .num_float_add,
         .num_float_sub,
         .num_float_mul,

@@ -20,6 +20,7 @@ const RangeProve = @import("range_prove.zig");
 const ReturnSlot = @import("return_slot.zig");
 const ErasedOwner = @import("erased_owner.zig");
 const StrAppend = @import("str_append.zig");
+const ConstantOperands = @import("constant_operands.zig");
 
 /// Completed compile-time scalar roots a forked continuation lowers as literals.
 pub const CompletedScalarValues = postcheck.ComptimeScalarValues.CompletedScalarValues;
@@ -933,6 +934,9 @@ pub const PassStep = enum {
     erased_owner,
     return_slot,
     str_append,
+    /// Lowering 128-bit division by constants and Dec multiplication by
+    /// literals to multiplies and shifts.
+    constant_operands,
     tag_reachability,
     /// Dropping procedures and data nothing references, before ARC.
     reachable_procs_before_arc,
@@ -2410,6 +2414,10 @@ fn finishLoweredOutput(
     try StrAppend.run(&lowered.lir_result.store, &lowered.lir_result.layouts);
     str_append_scope.end();
     PassDump.program(&lowered.lir_result, "after_str_append");
+    var constant_operands_scope = PassStepScope.begin(target.timing, .constant_operands);
+    try ConstantOperands.run(&lowered.lir_result.store);
+    constant_operands_scope.end();
+    PassDump.program(&lowered.lir_result, "after_constant_operands");
     if (target.tag_reachability) {
         var tag_reachability_scope = PassStepScope.begin(target.timing, .tag_reachability);
         try TagReachability.run(&lowered.lir_result);

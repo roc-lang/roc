@@ -2206,6 +2206,7 @@ fn isCommutativePureOp(op: LIR.LowLevel) bool {
         op == .num_int_mul_wrap or
         op == .num_int_add_overflows or
         op == .num_int_mul_overflows or
+        op == .u128_mul_high or
         op == .num_bitwise_and or
         op == .num_bitwise_or or
         op == .num_bitwise_xor;
