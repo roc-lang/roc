@@ -57,7 +57,7 @@ test "issue 13481: procedure passes before and after loop append promotion each 
     if (metrics.tasks_committed != segment_tasks) {
         std.debug.print("LIR passes committed {d} tasks; segments led by trmc, loop_append and box_reuse hold {d}\n", .{ metrics.tasks_committed, segment_tasks });
         for (by_phase, 0..) |count, index| {
-            std.debug.print("  {s}: {d}\n", .{ @tagName(@as(Phase, @enumFromInt(index))), count });
+            std.debug.print("  {s}: {d}\n", .{ @tagName(@as(Phase, @fromBackingInt(@intCast(index)))), count });
         }
     }
     try std.testing.expectEqual(segment_tasks, metrics.tasks_committed);
