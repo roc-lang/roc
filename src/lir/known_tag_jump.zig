@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const core = @import("lir_core");
+const base = @import("base");
 const body_clone = @import("body_clone.zig");
 const collections = @import("collections");
 
@@ -365,10 +366,13 @@ const Analysis = struct {
     /// join's body then observe it. Every other statement observes what it
     /// reads.
     ///
-    /// A join parameter has a write on every edge into its join, so whether
-    /// it differs is the union over every write the exit reaches. The walk
-    /// repeats until no write marks another parameter, and only its last
-    /// round, which reads against the complete set, can report nothing.
+    /// A local may be defined on several paths, and a join parameter has a
+    /// write on every edge into its join, so how a local differs is the union
+    /// over every definition the exit reaches. A walk can reach a read before
+    /// a definition that widens what it reads, so the walk repeats until no
+    /// definition widens any local, and only its last round, which reads
+    /// against the complete union, can report nothing. Each repeat widens a
+    /// local within a finite lattice, so the walk terminates.
     fn exitObserves(
         self: *Analysis,
         exit_body: CFStmtId,
@@ -381,7 +385,7 @@ const Analysis = struct {
         var seen = collections.DenseMap(CFStmtId, void).init(self.allocator);
         var work = std.ArrayList(CFStmtId).empty;
         while (true) {
-            probe.marked_param = false;
+            probe.widened = false;
             seen.clearRetainingCapacity();
             try work.append(self.allocator, exit_body);
             while (work.pop()) |current| {
@@ -400,7 +404,7 @@ const Analysis = struct {
                     try body_clone.appendSuccessors(self.store, &work, current, self.allocator);
                 }
             }
-            if (!probe.marked_param) return false;
+            if (!probe.widened) return false;
         }
     }
 
@@ -482,8 +486,8 @@ const ExitProbe = struct {
     skipped: *const collections.DenseMap(LocalId, void),
     differs: collections.DenseMap(LocalId, Difference),
     hit: bool = false,
-    /// Whether this round of the walk marked a join parameter it had not.
-    marked_param: bool = false,
+    /// Whether this round of the walk widened how some local differs.
+    widened: bool = false,
 
     fn noteSkipped(probe: *ExitProbe, local: LocalId) void {
         if (probe.skipped.contains(local)) probe.hit = true;
@@ -491,6 +495,21 @@ const ExitProbe = struct {
 
     fn noteObserved(probe: *ExitProbe, local: LocalId) void {
         if (probe.differs.contains(local)) probe.hit = true;
+    }
+
+    /// Join `difference` into how `local` differs, noting whether that widened
+    /// it.
+    fn widen(probe: *ExitProbe, local: LocalId, difference: Difference) ResourceError!void {
+        const entry = try probe.differs.getOrPut(local);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = difference;
+            probe.widened = true;
+            return;
+        }
+        if (try joinDifference(probe.analysis.allocator, entry.value_ptr.*, difference)) |joined| {
+            entry.value_ptr.* = joined;
+            probe.widened = true;
+        }
     }
 
     /// Record what a pure definition's target differs by and report true,
@@ -509,16 +528,13 @@ const ExitProbe = struct {
                     },
                     .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => .whole,
                 };
-                if (target) |difference| try probe.differs.put(assign.target, difference);
+                if (target) |difference| try probe.widen(assign.target, difference);
                 return true;
             },
             .assign_literal => return true,
             .set_local => |assign| switch (assign.mode) {
                 .initialize_join_param => {
-                    if (probe.differs.contains(assign.value) and !probe.differs.contains(assign.target)) {
-                        try probe.differs.put(assign.target, .whole);
-                        probe.marked_param = true;
-                    }
+                    if (probe.differs.contains(assign.value)) try probe.widen(assign.target, .whole);
                     return true;
                 },
                 .replace_existing => return false,
@@ -531,7 +547,7 @@ const ExitProbe = struct {
                     field.* = probe.differs.get(GuardedList.at(locals, index));
                     if (field.* != null) any = true;
                 }
-                if (any) try probe.differs.put(assign.target, .{ .fields = fields });
+                if (any) try probe.widen(assign.target, .{ .fields = fields });
                 return true;
             },
             .init_uninitialized,
@@ -565,6 +581,32 @@ const ExitProbe = struct {
         }
     }
 };
+
+/// The union of `old` and `new`, or null when `new` adds nothing to `old`.
+/// A whole difference covers any per-field one; two per-field differences
+/// join field by field.
+fn joinDifference(allocator: Allocator, old: Difference, new: Difference) ResourceError!?Difference {
+    const old_fields = switch (old) {
+        .whole => return null,
+        .fields => |fields| fields,
+    };
+    const new_fields = switch (new) {
+        .whole => return .whole,
+        .fields => |fields| fields,
+    };
+    if (old_fields.len != new_fields.len) base.invariant("{s}", .{"definitions of one local built structs with different field counts"});
+    var joined: ?[]?Difference = null;
+    for (old_fields, new_fields, 0..) |old_field, new_field, index| {
+        const field = new_field orelse continue;
+        const widened: Difference = if (old_field) |existing|
+            (try joinDifference(allocator, existing, field)) orelse continue
+        else
+            field;
+        if (joined == null) joined = try allocator.dupe(?Difference, old_fields);
+        joined.?[index] = widened;
+    }
+    return if (joined) |fields| .{ .fields = fields } else null;
+}
 
 fn releaseRead(remaining: *collections.DenseMap(LocalId, u32), local: LocalId) void {
     if (remaining.getPtr(local)) |count| count.* -= 1;
@@ -669,7 +711,7 @@ const FlagLoop = struct {
 /// the parameter of a join after the loop that the exit writes every loop
 /// variable into. The tuple shapes also give the merge body the unit value a
 /// statement-position assignment produces.
-fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done }, true_flag: enum { tag, bool_literal }, header_test: enum { discriminant, bool_not, bool_not_inline_exit }) Allocator.Error!FlagLoop {
+fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_steps, carried_done, branch_alias_done, branch_tuples_done }, true_flag: enum { tag, bool_literal }, header_test: enum { discriminant, bool_not, bool_not_inline_exit }) Allocator.Error!FlagLoop {
     var store = LirStore.init(testing.allocator);
     errdefer store.deinit();
     var joins = body_clone.JoinParamIndex.init(testing.allocator);
@@ -679,6 +721,7 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
     const loop_body = joins.freshJoinPoint();
     const merge = joins.freshJoinPoint();
     const after = joins.freshJoinPoint();
+    const shared = joins.freshJoinPoint();
 
     const local = struct {
         fn add(s: *LirStore, layout_idx: @import("layout").Idx) Allocator.Error!LocalId {
@@ -713,6 +756,56 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
                 carry = try store.addCFStmt(.{ .set_local = .{ .target = param, .value = value, .mode = .initialize_join_param, .next = carry } }, .test_fixture);
             }
             break :blk carry;
+        },
+        .branch_alias_done, .branch_tuples_done => blk: {
+            // `shared` is a parameterless join whose body reads `alias`, which
+            // each arm of a switch on `$state` defines before jumping to it.
+            // With `branch_alias_done` the first arm binds `alias` to a
+            // literal and the default arm to `$done`; with
+            // `branch_tuples_done` the arms build `($state, $done)` and
+            // `($done, $state)` and the body reads field 0, which is `$done`
+            // on the default arm's path.
+            const alias = try local(&store, .bool);
+            const read = try store.addCFStmt(.{ .assign_ref = .{
+                .target = exit_value,
+                .op = if (exit_reads == .branch_alias_done) .local(alias) else .field(alias, 0),
+                .next = ret,
+            } }, .test_fixture);
+            const first_arm = if (exit_reads == .branch_alias_done)
+                try store.addCFStmt(.{ .assign_literal = .{
+                    .target = alias,
+                    .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .bool } },
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture)
+            else
+                try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ state, done }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+            const default_arm = if (exit_reads == .branch_alias_done)
+                try store.addCFStmt(.{ .assign_ref = .{
+                    .target = alias,
+                    .op = .local(done),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture)
+            else
+                try store.addCFStmt(.{ .assign_struct = .{
+                    .target = alias,
+                    .fields = try store.addLocalSpan(&.{ done, state }),
+                    .next = try store.addCFStmt(.{ .jump = .{ .target = shared } }, .test_fixture),
+                } }, .test_fixture);
+            const choose = try store.addCFStmt(.{ .switch_stmt = .{
+                .cond = state,
+                .branches = try store.addCFSwitchBranches(&.{.{ .value = 0, .body = first_arm }}),
+                .default_branch = default_arm,
+            } }, .test_fixture);
+            break :blk try store.addCFStmt(.{ .join = .{
+                .id = shared,
+                .params = .empty(),
+                .body = read,
+                .remainder = choose,
+            } }, .test_fixture);
         },
         .steps, .done => try store.addCFStmt(.{ .assign_ref = .{
             .target = exit_value,
@@ -864,7 +957,7 @@ fn flagLoop(exit_reads: enum { steps, done, tuple_steps, tuple_done, carried_ste
             .body = after_body,
             .remainder = header_join,
         } }, .test_fixture),
-        .steps, .done, .tuple_steps, .tuple_done => header_join,
+        .steps, .done, .tuple_steps, .tuple_done, .branch_alias_done, .branch_tuples_done => header_join,
     };
 
     const proc = try store.addProcSpec(.{
@@ -978,6 +1071,29 @@ test "known tag jump outlines an inline exit arm that carries the flag into a jo
 
 test "known tag jump keeps an inline exit arm in place when the exit reads the flag it sets" {
     var fixture = try flagLoop(.done, .tag, .bool_not_inline_exit);
+    defer fixture.deinit();
+    try fixture.run();
+    const edge = fixture.doneEdge();
+    try testing.expectEqual(fixture.merge, edge.target);
+    try testing.expect(edge.writes_params);
+}
+
+// The default arm binds a local the shared join's body reads to `$done`, so
+// the exit observes the flag and the edge must keep writing it.
+test "known tag jump keeps the edge when a shared join in the exit reads an alias of the flag one arm defines" {
+    var fixture = try flagLoop(.branch_alias_done, .tag, .bool_not);
+    defer fixture.deinit();
+    try fixture.run();
+    const edge = fixture.doneEdge();
+    try testing.expectEqual(fixture.merge, edge.target);
+    try testing.expect(edge.writes_params);
+}
+
+// The two arms build tuples holding `$done` in different fields, and the
+// shared join's body reads the field that holds it on the default arm's path,
+// so the exit observes the flag and the edge must keep writing it.
+test "known tag jump keeps the edge when a shared join in the exit reads the flag's field of a tuple only one arm puts it in" {
+    var fixture = try flagLoop(.branch_tuples_done, .tag, .bool_not);
     defer fixture.deinit();
     try fixture.run();
     const edge = fixture.doneEdge();
