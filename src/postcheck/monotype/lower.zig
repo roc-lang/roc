@@ -883,9 +883,13 @@ pub const ParallelMetricsSnapshot = struct {
     coordinator_post_batch_work_ns: u64 = 0,
     root_tasks_submitted: u64 = 0,
     root_tasks_committed: u64 = 0,
+    /// Executor tasks that lowered a job's body: each job's own task, or the
+    /// early task whose body the job adopted.
     specialization_tasks_submitted: u64 = 0,
     specialization_tasks_committed: u64 = 0,
     specialization_tasks_discarded_ready: u64 = 0,
+    /// Early executor tasks whose bodies no job adopted.
+    specialization_tasks_discarded_early: u64 = 0,
     /// Root batches plus ordinary-specialization streaming sessions.
     task_waves: u64 = 0,
     /// Largest executor width represented by any aggregated lowering: its
@@ -1232,6 +1236,10 @@ pub const BodyDiagnostics = struct {
     spec_jobs_enqueued: u64 = 0,
     spec_jobs_executed: u64 = 0,
     spec_jobs_skipped_ready: u64 = 0,
+    /// Bodies lanes lowered before ordered acceptance reserved them.
+    early_spec_bodies_lowered: u64 = 0,
+    /// Early bodies a reserved job adopted instead of lowering its own.
+    early_spec_bodies_adopted: u64 = 0,
     spec_job_shards_lowered: u64 = 0,
     spec_job_shards_committed: u64 = 0,
     caller_owned_template_bodies_lowered: u64 = 0,
@@ -2680,6 +2688,45 @@ const SpecEvidenceTarget = struct {
 /// without a declaration context; the body restoring the stored function
 /// resolves them (`BodyContext.resolveStoredLocalEdges`).
 const StoredLocalEdges = std.ArrayList(*SpecEvidenceTarget);
+
+/// Whether evidence means the same to any body that lowers with it: no part
+/// of it names a local procedure, a local procedure context of the draft
+/// that selected it, or a target substitution that draft recorded, which
+/// commits only with that draft.
+fn specEvidenceSelfContained(entry: SpecEvidence) bool {
+    return switch (entry) {
+        .target => |target| blk: {
+            if (target.target.kind == .local_proc or target.local_proc_context != null) break :blk false;
+            if (target.substitution) |substitution| if (substitution == .recorded) break :blk false;
+            switch (target.nested) {
+                .resolved => |nested| for (nested) |child| {
+                    if (!specEvidenceSelfContained(child)) break :blk false;
+                },
+                .synthesize => {},
+            }
+            for (target.callable_contracts) |contract| {
+                if (!specEvidenceSelfContained(contract)) break :blk false;
+            }
+            break :blk true;
+        },
+        .structural => |structural| blk: {
+            for (structural.callable_contracts) |contract| {
+                if (!specEvidenceSelfContained(contract)) break :blk false;
+            }
+            for (structural.forwarded) |forwarded| {
+                if (!specEvidenceSelfContained(forwarded)) break :blk false;
+            }
+            break :blk true;
+        },
+        .from_callable => |from_callable| blk: {
+            for (from_callable.callable_contracts) |contract| {
+                if (!specEvidenceSelfContained(contract)) break :blk false;
+            }
+            break :blk true;
+        },
+        .from_scheme, .unreachable_value, .checked_error => true,
+    };
+}
 
 /// Whether materialized evidence selects a local procedure, as a target or
 /// anywhere in a target's nested evidence and callable contracts.
@@ -5864,7 +5911,10 @@ const SpecJobReleases = struct {
     /// The latest epoch the coordinator absorbed. It reads only that epoch's
     /// views and newer ones, which reach no backing replaced during it.
     absorbed: ?SpecJobEpoch = null,
-    /// Absorbed epochs whose interface summaries the coordinator shared with
+    /// The latest epoch through which the coordinator has committed or
+    /// discarded every epoch's interface summaries.
+    settled: ?SpecJobEpoch = null,
+    /// Settled epochs whose interface summaries the coordinator shared with
     /// workers, each with the first shared entry count that includes them.
     shared: std.ArrayList(SharedSummaryEpoch) = .empty,
 
@@ -5888,6 +5938,12 @@ const SpecJobReleases = struct {
         self.absorbed = epoch;
     }
 
+    fn noteSettled(self: *SpecJobReleases, epoch: SpecJobEpoch) void {
+        self.lock();
+        defer self.mutex.unlock();
+        self.settled = epoch;
+    }
+
     fn noteShared(self: *SpecJobReleases, allocator: Allocator, shared: SharedSummaryEpoch) Allocator.Error!void {
         self.lock();
         defer self.mutex.unlock();
@@ -5902,7 +5958,7 @@ const SpecJobReleases = struct {
         defer self.mutex.unlock();
         const end = visible_summary_end orelse {
             self.shared.clearRetainingCapacity();
-            return .{ .absorbed = self.absorbed, .summaries = self.absorbed };
+            return .{ .absorbed = self.absorbed, .summaries = self.settled };
         };
         var summaries: ?SpecJobEpoch = null;
         var taken: usize = 0;
@@ -5936,9 +5992,20 @@ const SpecJobCommitDomain = struct {
     program: ?*Ast.Program = null,
     workspace_to_program: ?Type.Store.TypeRelocation = null,
     releases: SpecJobReleases = .{},
-    /// The latest absorbed epoch whose summaries the coordinator has not
+    /// The latest settled epoch whose summaries the coordinator has not
     /// shared with workers yet. Coordinator only.
     unshared: ?SpecJobEpoch = null,
+    /// The latest absorbed epoch. Coordinator only.
+    absorbed: ?SpecJobEpoch = null,
+    /// The latest settled epoch (see `SpecJobReleases.settled`). Coordinator
+    /// only.
+    settled: ?SpecJobEpoch = null,
+    /// Epochs absorbed when their shards arrived whose summaries are not yet
+    /// committed or discarded, ascending. A streaming shard is accepted in
+    /// dispatch order, and an early body can be accepted after later epochs
+    /// of its lane, so no epoch at or past the first of these is settled.
+    /// Coordinator only.
+    unsettled: std.ArrayList(SpecJobEpoch) = .empty,
 
     const domain_name = "commit domain";
 
@@ -5959,13 +6026,40 @@ const SpecJobCommitDomain = struct {
         }
         self.types = Type.Store.borrowPrefix(self.allocator, epoch.types);
         self.name_store = names.NameStore.borrowPrefix(self.allocator, epoch.names);
+        self.absorbed = epoch.epoch;
         self.releases.noteAbsorbed(epoch.epoch);
-        self.unshared = epoch.epoch;
+    }
+
+    /// Settle `epoch`'s summaries, which the coordinator has committed or
+    /// discarded, and queue every newly settled epoch's for sharing. Returns
+    /// whether the domain newly needs sharing.
+    fn settle(self: *SpecJobCommitDomain, epoch: SpecJobEpoch) bool {
+        for (self.unsettled.items, 0..) |held, index| {
+            if (held == epoch) {
+                _ = self.unsettled.orderedRemove(index);
+                break;
+            }
+        }
+        const through: SpecJobEpoch = if (self.unsettled.items.len == 0)
+            self.absorbed orelse Common.compilerBug("Monotype settled summaries of a domain with no absorbed epoch")
+        else switch (@backingInt(self.unsettled.items[0])) {
+            0 => return false,
+            else => |first| @fromBackingInt(first - 1),
+        };
+        if (self.settled) |settled| {
+            if (@backingInt(through) <= @backingInt(settled)) return false;
+        }
+        self.settled = through;
+        self.releases.noteSettled(through);
+        const newly = self.unshared == null;
+        self.unshared = through;
+        return newly;
     }
 
     fn deinit(self: *SpecJobCommitDomain) void {
         if (self.workspace_to_program) |*relocation| relocation.deinit();
         self.releases.deinit(self.allocator);
+        self.unsettled.deinit(self.allocator);
         self.types.deinit();
         self.name_store.deinit();
         self.* = undefined;
@@ -6112,9 +6206,93 @@ const SpecJobTaskContext = struct {
     worker_work_ns: u64 = 0,
     lane_task_started: bool = false,
     first_task_on_lane: bool = false,
+    /// The early body this entry adopted while a lane still lowers it. The
+    /// entry completes when that body arrives.
+    early: ?*EarlySpecJob = null,
+    /// How far the drain has looked through this completed body's requests
+    /// for early bodies.
+    early_scan_started: bool = false,
+    early_scan_next: u32 = 0,
 };
 
-/// Fixed ring of caller-owned task contexts, retained through ordered acceptance.
+/// The function id an early body (`EarlySpecJob`) lowers its own
+/// specialization under before ordered acceptance reserves one. Commit
+/// replaces it with the adopting reservation's id (`FinalIdOffsets.finalFn`).
+/// No program function has this id.
+const early_root_fn_id: Ast.FnId = @fromBackingInt(std.math.maxInt(u32));
+
+/// A request a completed but not yet accepted body made, copied out of its
+/// lane's domain into a store of its own and shaped by demand exactly as
+/// ordered acceptance shapes it (`resolveDeferredTemplateSpecValueAtType`).
+/// The full digests are taken when the request is prepared, because a lane
+/// reads the store while the coordinator compares them.
+const EarlySpecRequest = struct {
+    allocator: Allocator,
+    types: Type.Store,
+    names: names.NameStore,
+    /// Into the workspace of the lane lowering the body, made on its first
+    /// import there.
+    relocation: ?Type.Store.TypeRelocation = null,
+    fn_ty_digest: names.TypeDigest = .{},
+    /// Each substitution slot's full digest, or null for a checked error.
+    subst_digests: []?names.TypeDigest = &.{},
+
+    fn init(allocator: Allocator) EarlySpecRequest {
+        return .{
+            .allocator = allocator,
+            .types = Type.Store.init(allocator),
+            .names = names.NameStore.init(allocator),
+        };
+    }
+
+    fn relocationInto(
+        self: *EarlySpecRequest,
+        destination: *const Type.Store,
+        destination_names: *names.NameStore,
+    ) Allocator.Error!*Type.Store.TypeRelocation {
+        if (self.relocation) |*existing| {
+            if (existing.destination != destination or existing.destination_names != destination_names) {
+                Common.compilerBug("early specialization request imported into two lane workspaces");
+            }
+            return existing;
+        }
+        self.relocation = Type.Store.TypeRelocation.init(self.allocator, &self.types, &self.names, destination, destination_names);
+        return &self.relocation.?;
+    }
+
+    fn deinit(self: *EarlySpecRequest) void {
+        if (self.relocation) |*relocation| relocation.deinit();
+        self.allocator.free(self.subst_digests);
+        self.types.deinit();
+        self.names.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Where the drain finds early bodies by their request: the template and the
+/// full digest of the request type. Evidence, substitution, and demand are
+/// compared exactly when a reserved job claims the body.
+const EarlySpecKey = struct {
+    template_ref: names.ProcTemplate,
+    fn_ty_digest: [32]u8,
+};
+
+/// A specialization body a lane lowers before ordered acceptance reserves
+/// it, so lanes that would otherwise wait behind one slow body keep working.
+/// When the drain later queues a job for the same request, the job adopts
+/// the body instead of lowering it again; a body no job adopts is discarded
+/// when the wave ends. Either way the program receives exactly what ordered
+/// lowering produces: the body is a function of its request alone.
+const EarlySpecJob = struct {
+    request: EarlySpecRequest,
+    task: SpecJobTaskContext,
+    key: EarlySpecKey,
+    /// The ring entry whose reserved job adopted this body.
+    adopted_slot: ?usize = null,
+    /// Whether the lane has handed the body back.
+    arrived: bool = false,
+};
+
 const SpecJobTaskBuffers = struct {
     contexts: []SpecJobTaskContext = &.{},
 
@@ -6743,6 +6921,9 @@ const Builder = struct {
     timing: ?*Timing,
     /// Marks callbacks that must leave coordinator-owned stores unchanged.
     spec_job_parallel_callback: bool = false,
+    /// The store an early body's request types live in, while a lane lowers
+    /// it or the coordinator shapes it (`importRequestType`).
+    early_request: ?*EarlySpecRequest = null,
     /// Set while a coordinator-domain scope is open; see
     /// `ProgramTypeDestination`.
     force_program_type_destination: bool = false,
@@ -8589,8 +8770,38 @@ const Builder = struct {
     /// Read a worker's domain through a newly completed epoch's views, in
     /// the worker's epoch order, and queue its summaries for sharing.
     fn absorbStoreEpoch(self: *Builder, commit_domain: *SpecJobCommitDomain, epoch: *const SpecJobStoreEpoch) Allocator.Error!void {
-        if (commit_domain.unshared == null) try self.unshared_summary_domains.append(self.allocator, commit_domain);
         commit_domain.absorb(epoch);
+        try self.queueEpochSummaries(commit_domain, epoch.epoch);
+    }
+
+    /// Queue an absorbed epoch's summaries for sharing with workers once its
+    /// shard is accepted.
+    fn queueEpochSummaries(self: *Builder, commit_domain: *SpecJobCommitDomain, epoch: SpecJobEpoch) Allocator.Error!void {
+        try self.unshared_summary_domains.ensureUnusedCapacity(self.allocator, 1);
+        if (commit_domain.settle(epoch)) self.unshared_summary_domains.appendAssumeCapacity(commit_domain);
+    }
+
+    /// Read a streaming shard's lane domain through its epoch's views as soon
+    /// as the shard arrives. A lane runs its tasks one after another and files
+    /// each completion before it starts the next task, so arrival order is
+    /// the lane's epoch order, whichever order the shards are accepted in.
+    fn absorbArrivedShard(shard: *CompletedSpecJobShard) Allocator.Error!void {
+        if (shard.store_epoch_absorbed) Common.compilerBug("Monotype specialization shard store epoch was absorbed more than once");
+        const commit_domain = shard.commit_domain;
+        try commit_domain.unsettled.ensureUnusedCapacity(commit_domain.allocator, 1);
+        commit_domain.absorb(&shard.store_epoch);
+        shard.store_epoch_absorbed = true;
+        commit_domain.unsettled.appendAssumeCapacity(shard.store_epoch.epoch);
+    }
+
+    /// Absorb a shard's epoch unless it was absorbed on arrival, and queue its
+    /// summaries for sharing.
+    fn acceptShardEpoch(self: *Builder, shard: *CompletedSpecJobShard) Allocator.Error!void {
+        if (!shard.store_epoch_absorbed) {
+            shard.commit_domain.absorb(&shard.store_epoch);
+            shard.store_epoch_absorbed = true;
+        }
+        try self.queueEpochSummaries(shard.commit_domain, shard.store_epoch.epoch);
     }
 
     fn rootSourceModule(self: *Builder, source_modules: []const checked.ModuleId, index: usize) checked.ModuleId {
@@ -10778,6 +10989,7 @@ const Builder = struct {
         const capacity = executor.worker_count *| parallel_spec_jobs_per_lane;
         const buffers = try self.ensureSpecJobTaskBuffers(capacity);
         const contexts = buffers.contexts;
+        var early = try EarlySpecJobs.init(self.allocator, capacity);
         var session = try executor.begin();
         defer session.end();
         var submitted: usize = 0;
@@ -10797,13 +11009,14 @@ const Builder = struct {
             }
             while (running > 0) : (running -= 1) {
                 const completion = session.receive();
-                self.receiveSpecJobCompletion(contexts, completion, accepted, submitted);
+                self.receiveDrainCompletion(contexts, &early, completion, accepted, submitted, .abandoning) catch unreachable;
             }
             while (accepted < submitted) : (accepted += 1) {
                 const context = &contexts[accepted % capacity];
                 if (context.shard) |*shard| shard.deinit();
                 context.shard = null;
             }
+            early.deinit(self.allocator);
         }
         if (self.timing) |timing| {
             timing.parallel.task_waves +%= 1;
@@ -10841,6 +11054,19 @@ const Builder = struct {
                 } else {
                     const slot = submitted % capacity;
                     const context = &contexts[slot];
+                    if (try self.adoptEarlySpecJob(&early, job, slot)) |adopted| {
+                        _ = self.pending_spec_jobs.pop();
+                        context.* = .{
+                            .inputs = undefined,
+                            .snapshot = undefined,
+                            .prepared = .{ .job = job, .view = view, .template = template },
+                            .early = adopted,
+                        };
+                        if (adopted.arrived) self.completeAdoption(context, &early, adopted);
+                        submitted += 1;
+                        if (self.timing) |timing| timing.parallel.specialization_tasks_submitted +%= 1;
+                        continue;
+                    }
                     const snapshot = try self.captureSpecJobInputs();
                     context.* = .{
                         .snapshot = snapshot,
@@ -10872,6 +11098,15 @@ const Builder = struct {
                 continue;
             }
             try self.runDeferredBodyCopy(&deferred_copy);
+            // No entry can be handed out or accepted in order, so a free lane
+            // would wait for the oldest unfinished body. Give it a request
+            // one of the finished bodies behind that body made instead.
+            if (running < executor.worker_count and
+                try self.submitEarlySpecJob(&early, &session, contexts, accepted, submitted))
+            {
+                running += 1;
+                continue;
+            }
             if (running == 0) Common.compilerBug("Monotype streaming drain made no progress");
             const completion = blk: {
                 var wait_scope = ProcedureTimingScope.begin(self.timing, .parallel_wait);
@@ -10879,11 +11114,354 @@ const Builder = struct {
                 break :blk session.receive();
             };
             running -= 1;
-            self.receiveSpecJobCompletion(contexts, completion, accepted, submitted);
+            try self.receiveDrainCompletion(contexts, &early, completion, accepted, submitted, .accepting);
         }
         try self.runDeferredBodyCopy(&deferred_copy);
+        // Every job is accepted, so no early body still running or waiting
+        // can be adopted any more.
+        while (running > 0) {
+            const completion = session.receive();
+            running -= 1;
+            try self.receiveDrainCompletion(contexts, &early, completion, accepted, submitted, .accepting);
+        }
+        for (early.slots) |entry| {
+            const job = entry orelse continue;
+            try self.discardEarlySpecJob(&early, job);
+        }
         self.pending_spec_jobs.clearRetainingCapacity();
         self.requirePendingSpecJobsDrained();
+    }
+
+
+    /// The early bodies of one streaming drain (`EarlySpecJob`). Each holds
+    /// one of a fixed set of slots; its executor task id is the ring's
+    /// capacity plus its slot.
+    const EarlySpecJobs = struct {
+        slots: []?*EarlySpecJob,
+        free: std.ArrayList(u32),
+        /// Bodies not yet adopted, by request.
+        by_key: std.AutoHashMapUnmanaged(EarlySpecKey, *EarlySpecJob) = .empty,
+
+        fn init(allocator: Allocator, capacity: usize) Allocator.Error!EarlySpecJobs {
+            const slots = try allocator.alloc(?*EarlySpecJob, capacity);
+            errdefer allocator.free(slots);
+            @memset(slots, null);
+            var free = try std.ArrayList(u32).initCapacity(allocator, capacity);
+            var index = capacity;
+            while (index > 0) {
+                index -= 1;
+                free.appendAssumeCapacity(@intCast(index));
+            }
+            return .{ .slots = slots, .free = free };
+        }
+
+        /// Free a body's slot and everything it owns. Its lane has handed it
+        /// back, and its epoch was absorbed when it arrived.
+        fn release(self: *EarlySpecJobs, job: *EarlySpecJob, allocator: Allocator) void {
+            for (self.slots, 0..) |entry, index| {
+                if (entry == job) {
+                    self.slots[index] = null;
+                    self.free.appendAssumeCapacity(@intCast(index));
+                    break;
+                }
+            } else Common.compilerBug("early specialization body was released from no slot");
+            if (self.by_key.get(job.key) == job) _ = self.by_key.remove(job.key);
+            if (job.task.shard) |*shard| shard.deinit();
+            job.request.deinit();
+            allocator.destroy(job);
+        }
+
+        fn deinit(self: *EarlySpecJobs, allocator: Allocator) void {
+            for (self.slots) |entry| {
+                const job = entry orelse continue;
+                if (job.task.shard) |*shard| shard.deinit();
+                job.request.deinit();
+                allocator.destroy(job);
+            }
+            allocator.free(self.slots);
+            self.free.deinit(allocator);
+            self.by_key.deinit(allocator);
+            self.* = undefined;
+        }
+    };
+
+    fn receiveDrainCompletion(
+        self: *Builder,
+        contexts: []SpecJobTaskContext,
+        early: *EarlySpecJobs,
+        completion: base.post_check_task_executor.Completion,
+        accepted: usize,
+        submitted: usize,
+        mode: DrainReceiveMode,
+    ) Allocator.Error!void {
+        if (completion.id < contexts.len) {
+            try self.receiveSpecJobCompletion(contexts, completion, accepted, submitted, mode);
+            return;
+        }
+        var scope = ParallelCoordinatorTimingScope.begin(self.timing);
+        defer scope.end();
+        const index = completion.id - contexts.len;
+        if (index >= early.slots.len) Common.compilerBug("post-check executor returned an unknown early specialization task");
+        const job = early.slots[index] orelse Common.compilerBug("post-check executor completed an empty early specialization slot");
+        if (job.arrived or completion.value != @as(?*anyopaque, @ptrCast(job))) {
+            Common.compilerBug("post-check executor returned an invalid early specialization completion");
+        }
+        job.arrived = true;
+        job.task.completed = true;
+        if (job.task.shard) |*shard| {
+            if (!shard.worker_id.isExecutor(completion.worker_id)) Common.compilerBug("post-check executor changed specialization worker ownership");
+            if (mode == .accepting) try absorbArrivedShard(shard);
+        }
+        self.recordParallelWorkerWork(@as(*[1]SpecJobTaskContext, &job.task));
+        if (job.adopted_slot) |slot| {
+            self.completeAdoption(&contexts[slot], early, job);
+        } else if (mode == .accepting and early.by_key.get(job.key) != job) {
+            try self.discardEarlySpecJob(early, job);
+        }
+    }
+
+    /// Whether a drain still accepts the shards it receives, or is
+    /// abandoning them all after a failure.
+    const DrainReceiveMode = enum { accepting, abandoning };
+
+    /// Drop an early body no job can adopt any more, settling its epoch's
+    /// summaries, and free its slot.
+    fn discardEarlySpecJob(self: *Builder, early: *EarlySpecJobs, job: *EarlySpecJob) Allocator.Error!void {
+        if (job.task.shard) |*shard| {
+            if (shard.store_epoch_absorbed) try self.queueEpochSummaries(shard.commit_domain, shard.store_epoch.epoch);
+        }
+        if (self.timing) |timing| timing.parallel.specialization_tasks_discarded_early +%= 1;
+        early.release(job, self.allocator);
+    }
+
+    /// Hand an arrived early body to the ring entry whose job adopted it, as
+    /// that job's own lowered body, and free the early body's slot.
+    fn completeAdoption(self: *Builder, context: *SpecJobTaskContext, early: *EarlySpecJobs, job: *EarlySpecJob) void {
+        if (context.early != job or !job.arrived) Common.compilerBug("early specialization body completed an unrelated adoption");
+        context.early = null;
+        context.failed = job.task.failed;
+        if (job.task.shard) |*shard| {
+            const reserved = context.prepared.job;
+            shard.dispatch_index = reserved.dispatch_index;
+            shard.pending.reservation = reserved.reservation;
+            shard.pending.fn_template = reserved.fn_template;
+            shard.body_draft.demand_owner = reserved.reservation.fn_id;
+            shard.body_draft.early_root = reserved.reservation.fn_id;
+            context.shard = shard.*;
+            job.task.shard = null;
+        }
+        context.completed = true;
+        self.countCoordinatorBodyDiagnostic("early_spec_bodies_adopted");
+        early.release(job, self.allocator);
+    }
+
+    /// The early body lowered for exactly `job`'s request, claimed for ring
+    /// entry `slot`, or null when no early body has the same template,
+    /// request and substitution types, evidence, and demand.
+    fn adoptEarlySpecJob(self: *Builder, early: *EarlySpecJobs, job: PendingSpecJob, slot: usize) Allocator.Error!?*EarlySpecJob {
+        if (early.by_key.count() == 0) return null;
+        if (job.codec_contract != null) return null;
+        const subst = job.subst orelse return null;
+        const key: EarlySpecKey = .{
+            .template_ref = job.template_ref,
+            .fn_ty_digest = self.program.types.typeDigest(&self.program.names, job.fn_ty).bytes,
+        };
+        const candidate = early.by_key.get(key) orelse return null;
+        const lowered = candidate.task.prepared.job;
+        const matches = lowered.demand == job.demand and
+            std.mem.eql(u8, &lowered.source_fn_key.bytes, &job.source_fn_key.bytes) and
+            subst.len == candidate.request.subst_digests.len and
+            self.substitutionDigestsEql(subst, candidate.request.subst_digests) and
+            try specEvidenceVectorEql(self.allocator, lowered.evidence, job.evidence);
+        // Whether or not it matches, no later job can want this body more.
+        _ = early.by_key.remove(key);
+        if (!matches) {
+            if (candidate.arrived) try self.discardEarlySpecJob(early, candidate);
+            return null;
+        }
+        candidate.adopted_slot = slot;
+        return candidate;
+    }
+
+    fn substitutionDigestsEql(self: *Builder, subst: SealedSubstitution, digests: []const ?names.TypeDigest) bool {
+        for (subst, digests) |slot, digest| switch (slot) {
+            .checked_error => if (digest != null) return false,
+            .ty => |ty| {
+                const expected = digest orelse return false;
+                if (!std.mem.eql(u8, &self.program.types.typeDigest(&self.program.names, ty).bytes, &expected.bytes)) return false;
+            },
+        };
+        return true;
+    }
+
+    /// Prepare and submit one early body: a request of a completed entry
+    /// behind the oldest unaccepted one, which ordered acceptance would
+    /// reserve and queue once that entry's turn came. Returns whether a task
+    /// was submitted.
+    fn submitEarlySpecJob(
+        self: *Builder,
+        early: *EarlySpecJobs,
+        session: *base.post_check_task_executor.Session,
+        contexts: []SpecJobTaskContext,
+        accepted: usize,
+        submitted: usize,
+    ) Allocator.Error!bool {
+        if (early.free.items.len == 0 or !session.canSubmit()) return false;
+        var position = accepted;
+        while (position < submitted) : (position += 1) {
+            const context = &contexts[position % contexts.len];
+            if (!context.completed or context.failed or context.coordinator_only) continue;
+            const shard = if (context.shard) |*shard| shard else continue;
+            const specs = shard.body_draft.sealed_template_specs.items;
+            if (!context.early_scan_started) {
+                context.early_scan_started = true;
+                try markValueUsedTemplateSpecs(self.allocator, &shard.body_draft);
+            }
+            while (context.early_scan_next < specs.len) {
+                const spec_index = context.early_scan_next;
+                context.early_scan_next += 1;
+                const job = (try self.prepareEarlySpecJob(early, shard, spec_index)) orelse continue;
+                var submitted_task = false;
+                errdefer if (!submitted_task) {
+                    job.request.deinit();
+                    self.allocator.destroy(job);
+                };
+                job.task.snapshot = try self.captureSpecJobInputs();
+                job.task.inputs = try self.specJobWorkerInputs(&job.task.snapshot);
+                const index = early.free.pop().?;
+                errdefer early.free.appendAssumeCapacity(index);
+                try early.by_key.ensureUnusedCapacity(self.allocator, 1);
+                try session.submit(.{ .id = contexts.len + index, .context = job, .run = runEarlySpecJobTask });
+                submitted_task = true;
+                early.slots[index] = job;
+                early.by_key.putAssumeCapacity(job.key, job);
+                self.countCoordinatorBodyDiagnostic("early_spec_bodies_lowered");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Request `spec_index` of `shard`'s body, prepared exactly as
+    /// `resolveDeferredTemplateSpecValueAtType` will prepare it when the body
+    /// is accepted, or null when it cannot be lowered early or need not be:
+    /// it depends on its requester's lexical context or a codec contract, its
+    /// evidence carries state of its requester's draft, it completes on the
+    /// coordinator, a specialization may already exist for it, or another
+    /// early body already lowers it.
+    fn prepareEarlySpecJob(
+        self: *Builder,
+        early: *EarlySpecJobs,
+        shard: *CompletedSpecJobShard,
+        spec_index: u32,
+    ) Allocator.Error!?*EarlySpecJob {
+        const body_draft = &shard.body_draft;
+        const spec = &body_draft.sealed_template_specs.items[spec_index];
+        if (spec.state != .deferred or spec.requires_local or spec.local_context_dependent or spec.codec_contract != null) return null;
+        const evidence = if (@TypeOf(spec.evidence) == ?[]const SpecEvidence)
+            spec.evidence orelse return null
+        else
+            spec.evidence;
+        for (evidence) |entry| if (!specEvidenceSelfContained(entry)) return null;
+        const view = self.moduleForDigest(names.procTemplateModuleDigest(spec.template_ref));
+        const template = view.templates.get(spec.template_ref.template);
+        if (specJobCompletesOnCoordinator(template)) return null;
+        const draft_fn = &body_draft.fns.items[@backingInt(spec.fn_id)];
+        const demand: Demand = if (body_draft.upgrade_owner or self.draftEvaluates(body_draft)) .evaluation else spec.demand;
+
+        const job = try self.allocator.create(EarlySpecJob);
+        job.* = .{ .request = EarlySpecRequest.init(self.allocator), .task = undefined, .key = undefined };
+        var prepared = false;
+        defer if (!prepared) {
+            job.request.deinit();
+            self.allocator.destroy(job);
+        };
+        const request = &job.request;
+
+        // Copy the request's types out of the requesting lane's domain, which
+        // the coordinator reads through the epoch absorbed on arrival.
+        const domain = shard.commit_domain;
+        var roots = std.ArrayList(Type.TypeId).empty;
+        defer roots.deinit(self.allocator);
+        try roots.append(self.allocator, spec.request_fn_ty);
+        for (spec.subst) |slot| switch (slot) {
+            .checked_error => {},
+            .ty => |ty| try roots.append(self.allocator, ty),
+        };
+        var relocation = Type.Store.TypeRelocation.init(self.allocator, &domain.types, &domain.name_store, &request.types, &request.names);
+        defer relocation.deinit();
+        var imported = try request.types.importTypes(&request.names, &domain.types, &domain.name_store, &relocation, roots.items);
+        defer imported.deinit();
+        const raw_fn_ty = imported.roots[0];
+        const raw_subst = try self.evidence_arena.allocator().alloc(SealedSubstSlot, spec.subst.len);
+        var next_root: usize = 1;
+        for (spec.subst, raw_subst) |slot, *copied| copied.* = switch (slot) {
+            .checked_error => .checked_error,
+            .ty => blk: {
+                defer next_root += 1;
+                break :blk .{ .ty = imported.roots[next_root] };
+            },
+        };
+
+        const saved_request = self.early_request;
+        self.early_request = request;
+        defer self.early_request = saved_request;
+        const shaped: ?ShapedRequest = if (!spec.value_used)
+            try self.demandShapedRequest(&request.types, &request.names, spec.template_ref, raw_fn_ty, raw_subst)
+        else
+            null;
+        const request_fn_ty = if (shaped) |shape| shape.fn_ty else raw_fn_ty;
+        const request_subst = if (shaped) |shape| shape.subst else raw_subst;
+
+        const identity = self.templateSpecIdentity(
+            spec.template_ref,
+            draft_fn.source.evidence_digest,
+            null,
+            request_fn_ty,
+            self.specializationTypeDigestIn(&request.types, &request.names, request_fn_ty),
+        );
+        if (self.spec_store.bucketOccupied(identity)) return null;
+        const key: EarlySpecKey = .{
+            .template_ref = spec.template_ref,
+            .fn_ty_digest = request.types.typeDigest(&request.names, request_fn_ty).bytes,
+        };
+        if (early.by_key.contains(key)) return null;
+        request.fn_ty_digest = .{ .bytes = key.fn_ty_digest };
+        request.subst_digests = try self.allocator.alloc(?names.TypeDigest, request_subst.len);
+        for (request_subst, request.subst_digests) |slot, *digest| digest.* = switch (slot) {
+            .checked_error => null,
+            .ty => |ty| request.types.typeDigest(&request.names, ty),
+        };
+        const spec_evidence = if (evidence.len == template.evidence_params.len)
+            evidence
+        else
+            (try self.completeRootTemplateEvidence(view, spec.template_ref, template, .{ .subst = &.{}, .vector = evidence })).vector;
+
+        job.key = key;
+        job.task = .{
+            .inputs = undefined,
+            .snapshot = undefined,
+            .prepared = .{
+                .job = .{
+                    .dispatch_index = 0,
+                    .spec = undefined,
+                    .reservation = .{ .def = undefined, .fn_id = early_root_fn_id, .symbol = undefined },
+                    .fn_template = self.fnDefForTemplate(view, spec.template_ref, template.checked_fn_root, spec.source_fn_key, request_fn_ty),
+                    .template_ref = spec.template_ref,
+                    .source_fn_ty = template.checked_fn_root,
+                    .source_fn_key = spec.source_fn_key,
+                    .fn_ty = request_fn_ty,
+                    .evidence = spec_evidence,
+                    .subst = request_subst,
+                    .codec_contract = null,
+                    .demand = demand,
+                },
+                .view = view,
+                .template = template,
+            },
+        };
+        prepared = true;
+        return job;
     }
 
     /// Copy an accepted body's deferred rows into the program.
@@ -10906,7 +11484,7 @@ const Builder = struct {
         try pending.copy.?.finish(self.program);
     }
 
-    fn receiveSpecJobCompletion(self: *Builder, contexts: []SpecJobTaskContext, completion: base.post_check_task_executor.Completion, accepted: usize, submitted: usize) void {
+    fn receiveSpecJobCompletion(self: *Builder, contexts: []SpecJobTaskContext, completion: base.post_check_task_executor.Completion, accepted: usize, submitted: usize, mode: DrainReceiveMode) Allocator.Error!void {
         var scope = ParallelCoordinatorTimingScope.begin(self.timing);
         defer scope.end();
         if (completion.id >= contexts.len) Common.compilerBug("post-check executor returned an unknown specialization task");
@@ -10919,6 +11497,7 @@ const Builder = struct {
         context.completed = true;
         if (context.shard) |*shard| {
             if (!shard.worker_id.isExecutor(completion.worker_id)) Common.compilerBug("post-check executor changed specialization worker ownership");
+            if (mode == .accepting) try absorbArrivedShard(shard);
         }
         self.recordParallelWorkerWork(contexts[completion.id..][0..1]);
         self.recordRetainedSpecShardPeak(contexts, accepted, submitted);
@@ -10937,8 +11516,7 @@ const Builder = struct {
                 // later epochs from that worker retain exact ids.
                 if (context.shard) |*shard| {
                     const commit_domain = shard.commit_domain;
-                    try self.absorbStoreEpoch(commit_domain, &shard.store_epoch);
-                    shard.store_epoch_absorbed = true;
+                    try self.acceptShardEpoch(shard);
                     var committed_types = CommittedGraphTypes.relocatedStore(
                         &commit_domain.types,
                         &commit_domain.name_store,
@@ -10987,6 +11565,27 @@ const Builder = struct {
         executor_worker: base.post_check_task_executor.Worker,
     ) ?*anyopaque {
         const context: *SpecJobTaskContext = @ptrCast(@alignCast(opaque_context));
+        lowerSpecJobTask(context, null, executor_worker);
+        return context;
+    }
+
+    fn runEarlySpecJobTask(
+        opaque_context: *anyopaque,
+        executor_worker: base.post_check_task_executor.Worker,
+    ) ?*anyopaque {
+        const job: *EarlySpecJob = @ptrCast(@alignCast(opaque_context));
+        lowerSpecJobTask(&job.task, &job.request, executor_worker);
+        return job;
+    }
+
+    /// Lower one specialization body on its lane into the task's shard, or
+    /// mark the task failed. An early body's request types are read from its
+    /// own store.
+    fn lowerSpecJobTask(
+        context: *SpecJobTaskContext,
+        early_request: ?*EarlySpecRequest,
+        executor_worker: base.post_check_task_executor.Worker,
+    ) void {
         const task_started_ns = if (context.inputs.timing_std_io) |std_io| timingNowNs(std_io) else 0;
         defer if (context.inputs.timing_std_io) |std_io| {
             const finished_ns = timingNowNs(std_io);
@@ -10994,12 +11593,12 @@ const Builder = struct {
         };
         const lane = Builder.ensureSpecJobLaneState(executor_worker, &context.inputs) catch {
             context.failed = true;
-            return context;
+            return;
         };
         const worker = &lane.worker;
         worker.workspace.releaseCoordinatorReads(&lane.commit_domain.releases, context.inputs.interface_summary_end) catch {
             context.failed = true;
-            return context;
+            return;
         };
         context.lane_task_started = true;
         context.first_task_on_lane = worker.tasks_started == 0;
@@ -11008,7 +11607,7 @@ const Builder = struct {
         worker.diagnostics = .{};
         const builder = Builder.ensureSpecJobWorkerBuilder(worker, &context.inputs) catch {
             context.failed = true;
-            return context;
+            return;
         };
         if (builder.active_graph != null or builder.active_body_draft != null or
             builder.active_template_root != null or builder.active_spec_job_diagnostics != null)
@@ -11019,6 +11618,8 @@ const Builder = struct {
         builder.current_region = context.inputs.current_region;
         builder.spec_job_parallel_callback = true;
         defer builder.spec_job_parallel_callback = false;
+        builder.early_request = early_request;
+        defer builder.early_request = null;
         var shard = builder.lowerPendingSpecJobToShard(
             worker,
             &lane.commit_domain,
@@ -11027,13 +11628,12 @@ const Builder = struct {
             context.prepared.template,
         ) catch {
             context.failed = true;
-            return context;
+            return;
         };
         if (context.inputs.collect_counters) {
             shard.specialization_counter_delta = worker.counters;
         }
         context.shard = shard;
-        return context;
     }
 
     fn runProcedureRootTask(
@@ -11360,9 +11960,6 @@ const Builder = struct {
         if (shard.diagnostics_committed) {
             Common.compilerBug("Monotype specialization shard diagnostics were committed more than once");
         }
-        if (shard.store_epoch_absorbed) {
-            Common.compilerBug("Monotype specialization shard store epoch was absorbed more than once");
-        }
         if (self.active_spec_job_diagnostics != null) {
             Common.compilerBug("Monotype specialization shard committed with another shard diagnostic sink active");
         }
@@ -11370,8 +11967,7 @@ const Builder = struct {
         defer self.active_spec_job_diagnostics = null;
 
         const commit_domain = shard.commit_domain;
-        try self.absorbStoreEpoch(commit_domain, &shard.store_epoch);
-        shard.store_epoch_absorbed = true;
+        try self.acceptShardEpoch(shard);
         const committed_type_relocation = committedTypeRelocation(
             commit_domain,
             self.program,
@@ -11498,7 +12094,7 @@ const Builder = struct {
         if (subst) |sealed| {
             // The body instantiates the template under the request's
             // substitution: every quantified variable is its requester's cell.
-            const live = try body_ctx.substitutionFromSealed(sealed);
+            const live = try body_ctx.requestSubstitutionFromSealed(sealed);
             const schema = templateSchemaIn(view, &template);
             if (retained_topology == null) {
                 body_ctx.evidence = rootEvidenceWithSubstitution(template_ref, schema, .{ .subst = live, .vector = spec_evidence });
@@ -11508,15 +12104,15 @@ const Builder = struct {
             body_ctx.evidence = try body_ctx.rootEvidenceAtOwnScheme(templateSchemaIn(body_ctx.view, &template), spec_evidence);
         }
 
-        const graph_fn_ty = try body_ctx.importProgramType(lower_fn_ty);
+        const graph_fn_ty = try body_ctx.importRequestType(lower_fn_ty);
 
         const root_node = try body_ctx.relateCheckedFunctionToRequest(template.checked_fn_root, graph_fn_ty);
         const draft_codec_contract: ?DraftCodecContractContext = if (codec_contract) |contract| .{
             .anchor = contract.anchor,
             .constructor_node = try body_ctx.activeNodeFromType(
-                try body_ctx.importProgramType(contract.constructor_ty),
+                try body_ctx.importRequestType(contract.constructor_ty),
             ),
-            .shape_node = try body_ctx.activeNodeFromType(try body_ctx.importProgramType(contract.shape_ty)),
+            .shape_node = try body_ctx.activeNodeFromType(try body_ctx.importRequestType(contract.shape_ty)),
         } else null;
         if (draft_codec_contract) |contract| {
             try body_ctx.instantiateCodecContractAtCall(
@@ -15834,7 +16430,7 @@ const Builder = struct {
         // shaped by demand.
         const shaped: ?ShapedRequest = if (!spec.value_used and !spec.requires_local and
             !spec.local_context_dependent and codec_contract == null)
-            try self.demandShapedRequest(spec.template_ref, coordinator_fn_ty, coordinator_subst)
+            try self.demandShapedRequest(&self.program.types, &self.program.names, spec.template_ref, coordinator_fn_ty, coordinator_subst)
         else
             null;
         const request_fn_ty = if (shaped) |request| request.fn_ty else coordinator_fn_ty;
@@ -15921,6 +16517,8 @@ const Builder = struct {
     /// the rows the caller's value flows between (design.md "Row Joins").
     fn demandShapedRequest(
         self: *Builder,
+        types_: *Type.Store,
+        name_store: *names.NameStore,
         template_ref: names.ProcTemplate,
         fn_ty: Type.TypeId,
         subst: SealedSubstitution,
@@ -15931,8 +16529,6 @@ const Builder = struct {
         const template = view.templates.get(template_ref.template);
         const demands = view.templates.templateDemands(&template);
         if (demands.len != subst.len) Common.invariant("specialization substitution length differed from its template's demand vector");
-        const types_ = &self.program.types;
-        const name_store = &self.program.names;
         var changed = false;
         const shaped = try self.evidence_arena.allocator().alloc(SealedSubstSlot, subst.len);
         for (subst, demands, shaped) |slot, demand, *out| {
@@ -15952,7 +16548,7 @@ const Builder = struct {
             out.* = .{ .ty = shaped_ty };
         }
         if (!changed) return null;
-        const shaped_fn_ty = try self.instantiateTemplateRootAt(view, template_ref, &template, shaped);
+        const shaped_fn_ty = try self.instantiateTemplateRootAt(types_, name_store, view, template_ref, &template, shaped);
         const shaped_fn = functionShape(types_, shaped_fn_ty, "a demand-shaped request type was not a function");
         const shaped_args = types_.span(shaped_fn.args);
         for (0..shaped_args.len) |index| {
@@ -15966,13 +16562,13 @@ const Builder = struct {
     /// A template's checked root instantiated at a sealed substitution.
     fn instantiateTemplateRootAt(
         self: *Builder,
+        types_: *Type.Store,
+        name_store: *names.NameStore,
         view: ModuleView,
         template_ref: names.ProcTemplate,
         template: *const checked.CheckedProcedureTemplate,
         subst: SealedSubstitution,
     ) Allocator.Error!Type.TypeId {
-        const types_ = &self.program.types;
-        const name_store = &self.program.names;
         const graph = try self.createGraphForStores(types_, name_store);
         defer graph.destroy();
         const saved_graph = self.active_graph;
@@ -15986,7 +16582,7 @@ const Builder = struct {
         defer body_draft.deinit();
         var ctx = try BodyContext.init(self.allocator, self, view, template_ref, graph, &body_draft);
         defer ctx.deinit();
-        const live = try ctx.substitutionFromSealed(subst);
+        const live = try ctx.requestSubstitutionFromSealed(subst);
         try ctx.seedSubstitution(templateSchemaIn(view, template), live);
         const root = try ctx.instNode(template.checked_fn_root);
         try graph.freezeRelations();
@@ -16133,6 +16729,7 @@ const Builder = struct {
         base_ids: FinalIdOffsets,
     ) Allocator.Error!DraftCommitMap {
         var ids = base_ids;
+        ids.early_root = body_draft.early_root;
         const static_data_ids =
             try self.allocator.alloc(Common.StaticDataId, body_draft.static_data_requests.items.len);
         errdefer self.allocator.free(static_data_ids);
@@ -20150,6 +20747,9 @@ const BodyDraftStore = struct {
     /// Set when an evaluation request reuses this draft's own body: the
     /// coordinator upgrades the draft's owner at commit.
     upgrade_owner: bool = false,
+    /// The reservation that adopted this draft, when it is an early body
+    /// lowered under `early_root_fn_id` (`EarlySpecJob`).
+    early_root: ?Ast.FnId = null,
 
     /// The demand a request made at this point of the draft carries.
     fn currentDemand(self: *const BodyDraftStore) Demand {
@@ -22933,6 +23533,9 @@ const FinalIdOffsets = struct {
     branch_start: u32,
     if_branch_start: u32,
     fn_slots: []const ?Ast.FnSlot = &.{},
+    /// The reservation an early body (`EarlySpecJob`) was adopted by, which
+    /// replaces `early_root_fn_id` wherever the body names its own function.
+    early_root: ?Ast.FnId = null,
     /// Per draft function, whether its slot is a demand-shaped
     /// specialization, so every call to it is demand-shaped. Empty when no
     /// draft function resolved to one.
@@ -22996,8 +23599,16 @@ const FinalIdOffsets = struct {
     fn fnTarget(self: *const FinalIdOffsets, id: DraftFnTarget) Ast.FnId {
         return switch (id) {
             .draft => |draft| self.fn_(draft),
-            .final => |final| final,
+            .final => |final| self.finalFn(final),
         };
+    }
+
+    /// A function the draft names by its final id. Only the body's own
+    /// function can be one, which an early body names by `early_root_fn_id`.
+    fn finalFn(self: *const FinalIdOffsets, final: Ast.FnId) Ast.FnId {
+        if (final != early_root_fn_id) return final;
+        return self.early_root orelse
+            Common.invariant("an early specialization body was committed without its reservation");
     }
 
     fn def(self: *const FinalIdOffsets, id: DraftDefId) Ast.DefId {
@@ -23111,7 +23722,7 @@ const FinalIdOffsets = struct {
             .func => |slot| .{ .func = switch (slot) {
                 .local => |fn_id| switch (fn_id) {
                     .draft => |draft| self.fnSlot(draft),
-                    .final => |final| .{ .local = final },
+                    .final => |final| .{ .local = self.finalFn(final) },
                 },
                 .callable_binding => Common.invariant("a computed callable's slot reached procedure callee emission"),
             } },
@@ -24433,6 +25044,29 @@ const BodyContext = struct {
 
     /// Import one coordinator-owned type closure into this body's graph domain.
     /// Shared-store graphs retain the identity mapping without allocating.
+    /// Import a type of the request the active specialization lowers for:
+    /// a program type, or a type of the early request's own store while a
+    /// worker lowers a body before its reservation (`EarlySpecRequest`).
+    fn importRequestType(self: *BodyContext, request_ty: Type.TypeId) Allocator.Error!Type.TypeId {
+        const source = self.builder.early_request orelse return self.importProgramType(request_ty);
+        const graph_types = self.typeStore();
+        if (graph_types == &source.types) return request_ty;
+        const relocation = try source.relocationInto(
+            graph_types,
+            self.draft.mutableGraphNameStore(self.graph, self.builder.program),
+        );
+        if (relocation.get(&source.types, request_ty)) |mapped| return mapped;
+        var imported = try graph_types.importTypes(
+            relocation.destination_names,
+            &source.types,
+            &source.names,
+            relocation,
+            &.{request_ty},
+        );
+        defer imported.deinit();
+        return imported.roots[0];
+    }
+
     fn importProgramType(self: *BodyContext, program_ty: Type.TypeId) Allocator.Error!Type.TypeId {
         const program_types = &self.builder.program.types;
         const graph_types = self.typeStore();
@@ -24507,10 +25141,9 @@ const BodyContext = struct {
             if (root.fn_id != final_fn) {
                 Common.invariant("worker final function reference escaped its reserved root");
             }
-            break :blk root.reserved_fn_ty;
-        } else self.builder.program.fnSource(final_fn).mono_fn_ty;
-        const ty = try self.importProgramType(source_ty);
-        return self.activeNodeFromType(ty);
+            break :blk try self.importRequestType(root.reserved_fn_ty);
+        } else try self.importProgramType(self.builder.program.fnSource(final_fn).mono_fn_ty);
+        return self.activeNodeFromType(source_ty);
     }
 
     fn parserPlanKey(self: *BodyContext, shape_ty: Type.TypeId) names.TypeDigest {
@@ -57324,6 +57957,21 @@ const BodyContext = struct {
 
     /// Live slots for a sealed substitution imported into this context's
     /// graph.
+    /// The request's substitution as live cells of this context
+    /// (`importRequestType`).
+    fn requestSubstitutionFromSealed(self: *BodyContext, sealed: SealedSubstitution) Allocator.Error!SpecSubstitution {
+        if (sealed.len == 0) return &.{};
+        const arena = self.builder.evidence_arena.allocator();
+        const slots = try arena.alloc(SubstSlot, sealed.len);
+        for (sealed, slots) |sealed_slot, *slot| {
+            slot.* = switch (sealed_slot) {
+                .checked_error => .checked_error,
+                .ty => |ty| .{ .node = try self.activeNodeFromType(try self.importRequestType(ty)) },
+            };
+        }
+        return slots;
+    }
+
     fn substitutionFromSealed(self: *BodyContext, sealed: SealedSubstitution) Allocator.Error!SpecSubstitution {
         if (sealed.len == 0) return &.{};
         const arena = self.builder.evidence_arena.allocator();
