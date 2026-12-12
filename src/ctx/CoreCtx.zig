@@ -1786,8 +1786,8 @@ test "OS copyFile makes a private copy of an executable" {
     const file = try std.Io.Dir.cwd().createFile(io, source, .{ .permissions = .executable_file });
     file.close(io);
     try fs.copyFile(source, copy);
-    const stat = try std.Io.Dir.cwd().statFile(io, copy, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    const copy_stat = try std.Io.Dir.cwd().statFile(io, copy, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), copy_stat.permissions.toMode() & 0o777);
 }
 
 const BoundedWriteTestIo = struct {
