@@ -2921,23 +2921,21 @@ pub const Builder = struct {
     /// (`Program.perCall`): the table, which this reads first, then the
     /// explicit arguments.
     pub fn ownScopeArgs(self: *Builder, worker: lower.Worker) Allocator.Error!LocalId {
-        // Closed explicit arguments, or none, give the record a static
-        // descriptor, defined before the record is addressed. Otherwise the
-        // record's descriptor composes from the table, which is read first
-        // through the descriptor of just the leading word, and the record's
-        // own descriptor is defined right after it in the entry chain. Every
-        // use of the record that reads that descriptor still comes later:
-        // there is at least one explicit argument, an open one, and the body
-        // reads each out of the record (`argsRecordField`), so the record's
-        // release follows those reads.
-        const closed_args = try self.allClosed(worker.params);
-        const desc = if (closed_args) try self.argsDesc(1, try self.descWords(worker.params)) else try self.closedLocal(.opaque_ptr);
-        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
+        // The table is read through the descriptor of just the leading word.
+        // With no explicit arguments that is the whole record's descriptor,
+        // defined before the record is addressed. Otherwise the record's
+        // descriptor composes from the table, so it is defined right after
+        // the table is read, in the entry chain. Every use of the record that
+        // reads that descriptor still comes later: the body reads each
+        // explicit argument out of the record (`argsRecordField`), so the
+        // record's release follows those reads.
         const prefix_desc = try self.argsDesc(1, &.{});
+        const desc = if (worker.params.len == 0) prefix_desc else try self.closedLocal(.opaque_ptr);
+        const record = try self.addLocal(.{ .layout_idx = try self.program.result.layouts.dynamicLayout(), .dyn = .{ .desc = desc, .storage = .param } });
         const table = try self.closedLocal(.opaque_ptr);
         try self.emitEntry(.{ .dyn = .{ .target = table, .data = try self.store.addStmtRow(LIR.DynOp, .{ .field_addr = .{ .base = record, .desc = prefix_desc, .field_index = .{ .immediate = 0 } } }), .next = undefined } });
         try self.beginTable(table);
-        if (!closed_args) {
+        if (worker.params.len != 0) {
             const full_desc = try self.argsDesc(1, try self.descWords(worker.params));
             try self.emitEntry(.{ .assign_ref = .{ .target = desc, .op = LIR.RefOp.local(full_desc), .next = undefined } });
         }
