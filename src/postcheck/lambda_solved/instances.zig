@@ -573,6 +573,281 @@ pub fn discover(allocator: Allocator, program: *Ast.Program, images: ImageSource
 /// instantiation it denotes.
 const Alias = struct { named: Occ, base: Occ };
 
+/// A type, occurrence or lambda-set member reached from the occurrences of a
+/// group being classified. Two nodes are equal, in the sense
+/// `Discovery.instancesEqual` decides, exactly when they agree locally
+/// (`Discovery.nodesMatchLocally`), their ordered children are pairwise
+/// equal, and each of their member runs holds the same set of equal
+/// members.
+const RefineNode = struct {
+    kind: Kind,
+    /// The resolved type of a `ty` node; the lambda set holding a `member`
+    /// node.
+    ref: Ref = undefined,
+    /// The chain an `images` node reads its scheme nodes through.
+    chain: Type.InstId = undefined,
+    /// The group of an `images` node; the position of a `member` node in
+    /// its set.
+    index: u32 = 0,
+    /// The capture count of a `member` node, set when it is expanded.
+    captures: u32 = 0,
+    /// Its children in `Refinement.edges`: `ordered_len` compared in order,
+    /// then one run per entry of `Refinement.runs`, compared as sets.
+    edges_start: u32 = 0,
+    ordered_len: u32 = 0,
+    runs_start: u32 = 0,
+    runs_len: u32 = 0,
+
+    const Kind = enum(u8) {
+        /// A resolved type.
+        ty,
+        /// An occurrence of a group not yet classified, compared by its
+        /// scheme nodes' images.
+        images,
+        /// An occurrence equal only to itself: one of a classified group's
+        /// instances, or an identity instantiation.
+        opaque_occ,
+        /// A lambda-set member: its occurrence, then its captures.
+        member,
+    };
+};
+
+/// What makes two occurrences one `RefineNode`, mirroring the cases
+/// `Discovery.pushOccPair` settles without comparing images.
+const OccNodeKey = union(enum) {
+    chain: Type.InstId,
+    instance: struct { group: u32, class: u32 },
+    identity: Occ,
+};
+
+/// The coarsest partition of the nodes reached from a group's occurrences
+/// that is stable under their children: classes of equal nodes, found by
+/// splitting classes until every member of a class has children in the
+/// same classes. Scratch reused across groups.
+const Refinement = struct {
+    nodes: std.ArrayList(RefineNode) = .empty,
+    edges: std.ArrayList(u32) = .empty,
+    runs: std.ArrayList(u32) = .empty,
+    ty_nodes: std.AutoHashMapUnmanaged(Ref, u32) = .empty,
+    occ_nodes: std.AutoHashMapUnmanaged(OccNodeKey, u32) = .empty,
+    /// Nodes made whose children are not yet read.
+    unexpanded: std.ArrayList(u32) = .empty,
+    /// Every node's class, and the classes as ranges of `order`.
+    class_of: std.ArrayList(u32) = .empty,
+    order: std.ArrayList(u32) = .empty,
+    class_start: std.ArrayList(u32) = .empty,
+    class_len: std.ArrayList(u32) = .empty,
+    /// Each node's parents, as ranges of `preds`.
+    pred_start: std.ArrayList(u32) = .empty,
+    preds: std.ArrayList(u32) = .empty,
+    /// Classes to split again, and whether each is queued.
+    dirty: std.ArrayList(u32) = .empty,
+    next_dirty: std.ArrayList(u32) = .empty,
+    queued: std.ArrayList(bool) = .empty,
+    /// Signature scratch: each member's signature words, the subclass it
+    /// falls in, and the subclasses by signature hash.
+    words: std.ArrayList(u32) = .empty,
+    sig_start: std.ArrayList(u32) = .empty,
+    sub_of: std.ArrayList(u32) = .empty,
+    sub_first: std.ArrayList(u32) = .empty,
+    sub_len: std.ArrayList(u32) = .empty,
+    sub_by_hash: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    sub_next: std.ArrayList(u32) = .empty,
+    scratch: std.ArrayList(u32) = .empty,
+
+    fn reset(self: *Refinement) void {
+        self.nodes.clearRetainingCapacity();
+        self.edges.clearRetainingCapacity();
+        self.runs.clearRetainingCapacity();
+        self.ty_nodes.clearRetainingCapacity();
+        self.occ_nodes.clearRetainingCapacity();
+        self.unexpanded.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Refinement, allocator: Allocator) void {
+        self.nodes.deinit(allocator);
+        self.edges.deinit(allocator);
+        self.runs.deinit(allocator);
+        self.ty_nodes.deinit(allocator);
+        self.occ_nodes.deinit(allocator);
+        self.unexpanded.deinit(allocator);
+        self.class_of.deinit(allocator);
+        self.order.deinit(allocator);
+        self.class_start.deinit(allocator);
+        self.class_len.deinit(allocator);
+        self.pred_start.deinit(allocator);
+        self.preds.deinit(allocator);
+        self.dirty.deinit(allocator);
+        self.next_dirty.deinit(allocator);
+        self.queued.deinit(allocator);
+        self.words.deinit(allocator);
+        self.sig_start.deinit(allocator);
+        self.sub_of.deinit(allocator);
+        self.sub_first.deinit(allocator);
+        self.sub_len.deinit(allocator);
+        self.sub_by_hash.deinit(allocator);
+        self.sub_next.deinit(allocator);
+        self.scratch.deinit(allocator);
+    }
+
+    /// The node's ordered children, then its runs' members.
+    fn children(self: *const Refinement, node: RefineNode) []const u32 {
+        var len: usize = node.ordered_len;
+        for (self.runs.items[node.runs_start..][0..node.runs_len]) |run| len += run;
+        return self.edges.items[node.edges_start..][0..len];
+    }
+
+    fn addClass(self: *Refinement, allocator: Allocator, start: u32, len: u32) Allocator.Error!u32 {
+        const class: u32 = @intCast(self.class_start.items.len);
+        try self.class_start.append(allocator, start);
+        try self.class_len.append(allocator, len);
+        try self.queued.append(allocator, false);
+        return class;
+    }
+
+    fn queue(self: *Refinement, allocator: Allocator, class: u32) Allocator.Error!void {
+        if (self.queued.items[class]) return;
+        self.queued.items[class] = true;
+        try self.next_dirty.append(allocator, class);
+    }
+
+    /// The signature of `id` under the current classes, appended to
+    /// `words`: its ordered children's classes, then each run's distinct
+    /// member classes, sorted and counted.
+    fn appendSignature(self: *Refinement, allocator: Allocator, id: u32) Allocator.Error!void {
+        const node = self.nodes.items[id];
+        const edges = self.edges.items[node.edges_start..];
+        for (edges[0..node.ordered_len]) |child| try self.words.append(allocator, self.class_of.items[child]);
+        var at: usize = node.ordered_len;
+        for (self.runs.items[node.runs_start..][0..node.runs_len]) |run| {
+            self.scratch.clearRetainingCapacity();
+            for (edges[at..][0..run]) |member| try self.scratch.append(allocator, self.class_of.items[member]);
+            at += run;
+            std.mem.sortUnstable(u32, self.scratch.items, {}, std.sort.asc(u32));
+            const len_at = self.words.items.len;
+            try self.words.append(allocator, 0);
+            var distinct: u32 = 0;
+            for (self.scratch.items, 0..) |class, index| {
+                if (index != 0 and self.scratch.items[index - 1] == class) continue;
+                try self.words.append(allocator, class);
+                distinct += 1;
+            }
+            self.words.items[len_at] = distinct;
+        }
+    }
+
+    /// Split the classes until each is stable: every member of a class has
+    /// the same signature. A class keeps its id for its largest part, so
+    /// only the parents of nodes that change class are queued again.
+    fn refine(self: *Refinement, allocator: Allocator) Allocator.Error!void {
+        const node_count = self.nodes.items.len;
+        try self.pred_start.resize(allocator, node_count + 1);
+        @memset(self.pred_start.items, 0);
+        for (self.nodes.items) |node| {
+            for (self.children(node)) |child| self.pred_start.items[child + 1] += 1;
+        }
+        for (1..node_count + 1) |index| self.pred_start.items[index] += self.pred_start.items[index - 1];
+        try self.preds.resize(allocator, self.pred_start.items[node_count]);
+        try self.scratch.resize(allocator, node_count);
+        @memcpy(self.scratch.items, self.pred_start.items[0..node_count]);
+        for (self.nodes.items, 0..) |node, parent| {
+            for (self.children(node)) |child| {
+                self.preds.items[self.scratch.items[child]] = @intCast(parent);
+                self.scratch.items[child] += 1;
+            }
+        }
+
+        self.dirty.clearRetainingCapacity();
+        for (0..self.class_start.items.len) |class| {
+            if (self.class_len.items[class] > 1) try self.dirty.append(allocator, @intCast(class));
+        }
+        while (self.dirty.items.len != 0) {
+            self.next_dirty.clearRetainingCapacity();
+            for (self.dirty.items) |class| try self.split(allocator, class);
+            for (self.next_dirty.items) |class| self.queued.items[class] = false;
+            std.mem.swap(std.ArrayList(u32), &self.dirty, &self.next_dirty);
+        }
+    }
+
+    fn split(self: *Refinement, allocator: Allocator, class: u32) Allocator.Error!void {
+        const start = self.class_start.items[class];
+        const len = self.class_len.items[class];
+        if (len < 2) return;
+        const members = self.order.items[start..][0..len];
+        self.words.clearRetainingCapacity();
+        self.sig_start.clearRetainingCapacity();
+        self.sub_of.clearRetainingCapacity();
+        self.sub_first.clearRetainingCapacity();
+        self.sub_len.clearRetainingCapacity();
+        self.sub_next.clearRetainingCapacity();
+        self.sub_by_hash.clearRetainingCapacity();
+        for (members, 0..) |id, position| {
+            const sig_at: u32 = @intCast(self.words.items.len);
+            try self.sig_start.append(allocator, sig_at);
+            try self.appendSignature(allocator, id);
+            const sig = self.words.items[sig_at..];
+            const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(sig));
+            const entry = try self.sub_by_hash.getOrPut(allocator, hash);
+            var sub: ?u32 = if (entry.found_existing) entry.value_ptr.* else null;
+            while (sub) |candidate| : (sub = if (self.sub_next.items[candidate] == std.math.maxInt(u32)) null else self.sub_next.items[candidate]) {
+                const first = self.sub_first.items[candidate];
+                const first_sig = self.words.items[self.sig_start.items[first]..self.sig_start.items[first + 1]];
+                if (std.mem.eql(u32, first_sig, sig)) break;
+            }
+            const found = sub orelse blk: {
+                const created: u32 = @intCast(self.sub_first.items.len);
+                try self.sub_first.append(allocator, @intCast(position));
+                try self.sub_len.append(allocator, 0);
+                try self.sub_next.append(allocator, if (entry.found_existing) entry.value_ptr.* else std.math.maxInt(u32));
+                entry.value_ptr.* = created;
+                break :blk created;
+            };
+            self.sub_len.items[found] += 1;
+            try self.sub_of.append(allocator, found);
+        }
+        const sub_count = self.sub_first.items.len;
+        if (sub_count == 1) return;
+
+        var largest: u32 = 0;
+        for (self.sub_len.items, 0..) |sub_len, sub| {
+            if (sub_len > self.sub_len.items[largest]) largest = @intCast(sub);
+        }
+        // The largest part stays first and keeps the class; each other part
+        // follows it as a class of its own.
+        try self.scratch.resize(allocator, sub_count);
+        var offset: u32 = start + self.sub_len.items[largest];
+        for (self.sub_len.items, 0..) |sub_len, sub| {
+            if (sub == largest) {
+                self.scratch.items[sub] = class;
+                continue;
+            }
+            self.scratch.items[sub] = try self.addClass(allocator, offset, sub_len);
+            if (self.queued.items[class]) try self.queue(allocator, self.scratch.items[sub]);
+            offset += sub_len;
+        }
+        const placed = try allocator.dupe(u32, members);
+        defer allocator.free(placed);
+        var cursor = try allocator.alloc(u32, sub_count);
+        defer allocator.free(cursor);
+        for (0..sub_count) |sub| cursor[sub] = if (sub == largest) start else self.class_start.items[self.scratch.items[sub]];
+        for (placed, self.sub_of.items) |id, sub| {
+            self.order.items[cursor[sub]] = id;
+            cursor[sub] += 1;
+        }
+        self.class_len.items[class] = self.sub_len.items[largest];
+        for (placed, self.sub_of.items) |id, sub| {
+            if (sub == largest) continue;
+            self.class_of.items[id] = self.scratch.items[sub];
+        }
+        for (placed, self.sub_of.items) |id, sub| {
+            if (sub == largest) continue;
+            for (self.preds.items[self.pred_start.items[id]..self.pred_start.items[id + 1]]) |parent| {
+                try self.queue(allocator, self.class_of.items[parent]);
+            }
+        }
+    }
+};
+
 const Discovery = struct {
     allocator: Allocator,
     program: *Ast.Program,
@@ -614,6 +889,7 @@ const Discovery = struct {
     /// known.
     merges: std.ArrayList([2]Ref) = .empty,
     heads: std.ArrayList(Type.InstId) = .empty,
+    refinement: Refinement = .{},
 
     fn init(allocator: Allocator, program: *Ast.Program, images: ImageSource) Allocator.Error!Discovery {
         return .{ .allocator = allocator, .program = program, .images = images };
@@ -635,6 +911,7 @@ const Discovery = struct {
         self.trial_assumed_occs.deinit(self.allocator);
         self.merges.deinit(self.allocator);
         self.heads.deinit(self.allocator);
+        self.refinement.deinit(self.allocator);
     }
 
     fn table(self: *Discovery) *Table {
@@ -878,34 +1155,64 @@ const Discovery = struct {
         // numbered instances.
         var classes: std.ArrayList(u32) = .empty;
         defer classes.deinit(self.allocator);
-        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
-        defer {
-            var lists = buckets.valueIterator();
-            while (lists.next()) |list| list.deinit(self.allocator);
-            buckets.deinit(self.allocator);
-        }
-        for (self.group_occs[group].items) |occ| {
-            if (self.group_occs[group].items.len == 1) {
-                try reps.append(self.allocator, occ);
-                try classes.append(self.allocator, 0);
-                break;
+        const occs = try self.allocator.dupe(Occ, self.group_occs[group].items);
+        defer self.allocator.free(occs);
+        if (occs.len == 1) {
+            try reps.append(self.allocator, occs[0]);
+            try classes.append(self.allocator, 0);
+        } else if (occs.len > 1) {
+            // An occurrence whose key no other shares starts an instance of
+            // its own. The rest compare only with the instances of their
+            // class, which holds every instance they can equal.
+            const keys = try self.allocator.alloc(u64, occs.len);
+            defer self.allocator.free(keys);
+            var key_counts: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+            defer key_counts.deinit(self.allocator);
+            for (occs, keys) |occ, *key| {
+                key.* = try self.occurrenceKey(group, occ);
+                const entry = try key_counts.getOrPut(self.allocator, key.*);
+                entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
             }
-            const bucket = try buckets.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
-            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
-            const class = for (bucket.value_ptr.items) |class_index| {
-                const merges_before = self.merges.items.len;
-                t.census.instance_comparisons += 1;
-                if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
-                self.merges.shrinkRetainingCapacity(merges_before);
-            } else blk: {
-                const class_index: u32 = @intCast(reps.items.len);
-                try bucket.value_ptr.append(self.allocator, class_index);
-                try reps.append(self.allocator, occ);
-                break :blk class_index;
-            };
-            try classes.append(self.allocator, @intCast(class));
+            const shared = try self.allocator.alloc(bool, occs.len);
+            defer self.allocator.free(shared);
+            var any_shared = false;
+            for (keys, shared) |key, *is_shared| {
+                is_shared.* = key_counts.get(key).? > 1;
+                any_shared = any_shared or is_shared.*;
+            }
+            const refined = try self.allocator.alloc(u32, occs.len);
+            defer self.allocator.free(refined);
+            if (any_shared) try self.refineOccurrences(occs, shared, refined);
+
+            var buckets: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty;
+            defer {
+                var lists = buckets.valueIterator();
+                while (lists.next()) |list| list.deinit(self.allocator);
+                buckets.deinit(self.allocator);
+            }
+            for (occs, shared, refined) |occ, is_shared, refined_class| {
+                const new_class: u32 = @intCast(reps.items.len);
+                if (!is_shared) {
+                    try reps.append(self.allocator, occ);
+                    try classes.append(self.allocator, new_class);
+                    continue;
+                }
+                const bucket = try buckets.getOrPut(self.allocator, refined_class);
+                if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+                const class = for (bucket.value_ptr.items) |class_index| {
+                    const merges_before = self.merges.items.len;
+                    t.census.instance_comparisons += 1;
+                    if (try self.instancesEqual(reps.items[class_index], occ)) break class_index;
+                    self.merges.shrinkRetainingCapacity(merges_before);
+                } else blk: {
+                    try bucket.value_ptr.append(self.allocator, new_class);
+                    try reps.append(self.allocator, occ);
+                    break :blk new_class;
+                };
+                try classes.append(self.allocator, class);
+            }
         }
-        for (self.group_occs[group].items, classes.items) |occ, class| try self.setClass(occ, class);
+        for (occs, classes.items) |occ, class| try self.setClass(occ, class);
         for (aliases.items) |alias| try self.setClass(alias.named, t.classOf(alias.base));
         // The identity row reads the group's first instance, which for a
         // group nothing instantiated is its own types.
@@ -1199,11 +1506,9 @@ const Discovery = struct {
         const store = self.types();
         const left = store.get(a.ty);
         const right = store.get(b.ty);
-        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        if (!contentsMatchLocally(store, left, right, self.relaxed)) return false;
         switch (left) {
-            .link, .unbound, .mono, .image => return false,
-            .zst, .hole => return true,
-            .primitive => |primitive| return primitive == right.primitive,
+            .link, .unbound, .mono, .image, .zst, .hole, .primitive => {},
             .list => |elem| try self.pushPair(elem, a.env, right.list, b.env),
             .box => |elem| try self.pushPair(elem, a.env, right.box, b.env),
             .tuple => |items| return try self.pushSpanPairs(items, a.env, right.tuple, b.env),
@@ -1214,17 +1519,311 @@ const Discovery = struct {
             },
             .record => |fields| {
                 const other = right.record;
+                for (0..fields.count()) |index| {
+                    const lf = store.fieldItem(fields, index);
+                    const rf = store.fieldItem(other, index);
+                    try self.pushPair(lf.ty, a.env, rf.ty, b.env);
+                    if (lf.value_ty.get()) |value| try self.pushPair(value, a.env, rf.value_ty.get().?, b.env);
+                }
+            },
+            .tag_union => |tags| {
+                const other = right.tag_union;
+                for (0..tags.count()) |index| {
+                    if (!try self.pushSpanPairs(store.tagItem(tags, index).payloads, a.env, store.tagItem(other, index).payloads, b.env)) return false;
+                }
+            },
+            .named => |named| {
+                const other = right.named;
+                if (!try self.pushSpanPairs(named.args, a.env, other.args, b.env)) return false;
+                if (named.backing.get()) |backing| try self.pushPair(backing.ty, a.env, other.backing.get().?.ty, b.env);
+                for (0..named.declared_order.count()) |index| {
+                    switch (store.declaredFieldItem(named.declared_order, index)) {
+                        .named => {},
+                        .padding => |padding| try self.pushPair(padding, a.env, store.declaredFieldItem(other.declared_order, index).padding, b.env),
+                    }
+                }
+            },
+            .lambda_set => |members| return try self.membersMatch(members, a.env, right.lambda_set, b.env),
+            .erased => |erased| {
+                if (self.relaxed) return true;
+                const other = right.erased;
+                if (erased.abi_fn) |abi_fn| try self.pushPair(abi_fn, a.env, other.abi_fn.?, b.env);
+                return try self.membersMatch(erased.members, a.env, other.members, b.env);
+            },
+        }
+        return true;
+    }
+
+    // Exact classes of a group's occurrences, by partition refinement.
+
+    /// The class of each of `occs` that shares its `occurrenceKey` with
+    /// another, in the coarsest partition of everything they reach that is
+    /// stable under children (`Refinement`). Two occurrences `instancesEqual`
+    /// relates are in one class, since the pairs it relates are a
+    /// bisimulation of the graph; refinement finds the greatest one, so an
+    /// occurrence's class holds every instance it can equal.
+    fn refineOccurrences(self: *Discovery, occs: []const Occ, shared: []const bool, classes: []u32) Allocator.Error!void {
+        const r = &self.refinement;
+        r.reset();
+        for (occs, shared, classes) |occ, is_shared, *class| {
+            if (is_shared) class.* = try self.occNode(occ);
+        }
+        while (r.unexpanded.pop()) |id| try self.expandNode(id);
+
+        // The first partition: nodes agreeing locally.
+        const node_count = r.nodes.items.len;
+        try r.class_of.resize(self.allocator, node_count);
+        r.class_start.clearRetainingCapacity();
+        r.class_len.clearRetainingCapacity();
+        r.queued.clearRetainingCapacity();
+        r.sub_by_hash.clearRetainingCapacity();
+        r.sub_next.clearRetainingCapacity();
+        for (0..node_count) |id| {
+            const hash = self.localHash(@intCast(id));
+            const entry = try r.sub_by_hash.getOrPut(self.allocator, hash);
+            var candidate: ?u32 = if (entry.found_existing) entry.value_ptr.* else null;
+            while (candidate) |class| : (candidate = if (r.sub_next.items[class] == std.math.maxInt(u32)) null else r.sub_next.items[class]) {
+                if (self.nodesMatchLocally(r.class_start.items[class], @intCast(id))) break;
+            }
+            const class = candidate orelse blk: {
+                // While the first partition is built, a class's start names
+                // its first node.
+                const created = try r.addClass(self.allocator, @intCast(id), 0);
+                try r.sub_next.append(self.allocator, if (entry.found_existing) entry.value_ptr.* else std.math.maxInt(u32));
+                entry.value_ptr.* = created;
+                break :blk created;
+            };
+            r.class_len.items[class] += 1;
+            r.class_of.items[id] = class;
+        }
+        var offset: u32 = 0;
+        for (r.class_start.items, r.class_len.items) |*start, len| {
+            start.* = offset;
+            offset += len;
+        }
+        try r.order.resize(self.allocator, node_count);
+        try r.scratch.resize(self.allocator, r.class_start.items.len);
+        @memcpy(r.scratch.items, r.class_start.items);
+        for (r.class_of.items, 0..) |class, id| {
+            r.order.items[r.scratch.items[class]] = @intCast(id);
+            r.scratch.items[class] += 1;
+        }
+
+        try r.refine(self.allocator);
+        for (shared, classes) |is_shared, *class| {
+            if (is_shared) class.* = r.class_of.items[class.*];
+        }
+    }
+
+    fn newNode(self: *Discovery, node: RefineNode) Allocator.Error!u32 {
+        const r = &self.refinement;
+        const id: u32 = @intCast(r.nodes.items.len);
+        try r.nodes.append(self.allocator, node);
+        try r.unexpanded.append(self.allocator, id);
+        return id;
+    }
+
+    fn tyNode(self: *Discovery, ref: Ref) Allocator.Error!u32 {
+        const resolved_ref = try self.resolved(ref);
+        const entry = try self.refinement.ty_nodes.getOrPut(self.allocator, resolved_ref);
+        if (!entry.found_existing) entry.value_ptr.* = try self.newNode(.{ .kind = .ty, .ref = resolved_ref });
+        return entry.value_ptr.*;
+    }
+
+    /// The node of an occurrence, as `pushOccPair` compares it.
+    fn occNode(self: *Discovery, occ: Occ) Allocator.Error!u32 {
+        const poly_ = self.poly();
+        const row = poly_.instantiations.items[@backingInt(occ.row)];
+        var chain: Type.InstId = undefined;
+        const key: OccNodeKey = if (self.classified.isSet(row.group)) blk: {
+            try self.noteNewRows();
+            break :blk .{ .instance = .{ .group = row.group, .class = self.table().classOf(try self.baseOcc(occ)) } };
+        } else if (poly_.isIdentity(occ.row)) .{ .identity = occ } else blk: {
+            chain = try self.occChain(occ);
+            break :blk .{ .chain = chain };
+        };
+        const entry = try self.refinement.occ_nodes.getOrPut(self.allocator, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try self.newNode(switch (key) {
+                .chain => .{ .kind = .images, .chain = chain, .index = row.group },
+                .instance, .identity => .{ .kind = .opaque_occ },
+            });
+        }
+        return entry.value_ptr.*;
+    }
+
+    /// Read the children of node `id`, making the nodes they are.
+    fn expandNode(self: *Discovery, id: u32) Allocator.Error!void {
+        const r = &self.refinement;
+        const node = r.nodes.items[id];
+        const store = self.types();
+        var ordered: std.ArrayList(u32) = .empty;
+        defer ordered.deinit(self.allocator);
+        var run_members: std.ArrayList(u32) = .empty;
+        defer run_members.deinit(self.allocator);
+        var run_lens: std.ArrayList(u32) = .empty;
+        defer run_lens.deinit(self.allocator);
+        var captures: u32 = 0;
+        switch (node.kind) {
+            .opaque_occ => {},
+            .images => {
+                const poly_ = self.poly();
+                for (poly_.schemeNodes(poly_.schemes.items[node.index])) |scheme_node| {
+                    try ordered.append(self.allocator, try self.tyNode(try self.chainImage(node.chain, scheme_node)));
+                }
+            },
+            .member => {
+                const members = switch (store.get(node.ref.ty)) {
+                    .lambda_set => |span| span,
+                    .erased => |erased| erased.members,
+                    else => Common.invariant("a lambda-set member's set was not a callable set"),
+                };
+                const member = store.memberItem(members, node.index);
+                try ordered.append(self.allocator, try self.occNode(self.table().occOf(self.program, member.inst, node.ref.env)));
+                captures = @intCast(member.captures.count());
+                for (0..member.captures.count()) |index| {
+                    try ordered.append(self.allocator, try self.tyNode(.{ .ty = store.captureItem(member.captures, index).ty, .env = node.ref.env }));
+                }
+            },
+            .ty => {
+                const env = node.ref.env;
+                const Children = struct {
+                    fn span(discovery: *Discovery, list: *std.ArrayList(u32), items: Type.Span, at: Env) Allocator.Error!void {
+                        for (0..items.count()) |index| try list.append(discovery.allocator, try discovery.tyNode(.{ .ty = discovery.types().spanItem(items, index), .env = at }));
+                    }
+                };
+                switch (store.get(node.ref.ty)) {
+                    .link, .unbound, .mono, .image, .zst, .hole, .primitive => {},
+                    .list => |elem| try ordered.append(self.allocator, try self.tyNode(.{ .ty = elem, .env = env })),
+                    .box => |elem| try ordered.append(self.allocator, try self.tyNode(.{ .ty = elem, .env = env })),
+                    .tuple => |items| try Children.span(self, &ordered, items, env),
+                    .func => |func| {
+                        try Children.span(self, &ordered, func.args, env);
+                        try ordered.append(self.allocator, try self.tyNode(.{ .ty = func.callable, .env = env }));
+                        try ordered.append(self.allocator, try self.tyNode(.{ .ty = func.ret, .env = env }));
+                    },
+                    .record => |fields| for (0..fields.count()) |index| {
+                        const field = store.fieldItem(fields, index);
+                        try ordered.append(self.allocator, try self.tyNode(.{ .ty = field.ty, .env = env }));
+                        if (field.value_ty.get()) |value| try ordered.append(self.allocator, try self.tyNode(.{ .ty = value, .env = env }));
+                    },
+                    .tag_union => |tags| for (0..tags.count()) |index| {
+                        try Children.span(self, &ordered, store.tagItem(tags, index).payloads, env);
+                    },
+                    .named => |named| {
+                        try Children.span(self, &ordered, named.args, env);
+                        if (named.backing.get()) |backing| try ordered.append(self.allocator, try self.tyNode(.{ .ty = backing.ty, .env = env }));
+                        for (0..named.declared_order.count()) |index| switch (store.declaredFieldItem(named.declared_order, index)) {
+                            .named => {},
+                            .padding => |padding| try ordered.append(self.allocator, try self.tyNode(.{ .ty = padding, .env = env })),
+                        };
+                    },
+                    .lambda_set => |members| try self.memberRuns(node.ref, members, &run_members, &run_lens),
+                    .erased => |erased| {
+                        if (erased.abi_fn) |abi_fn| try ordered.append(self.allocator, try self.tyNode(.{ .ty = abi_fn, .env = env }));
+                        try self.memberRuns(node.ref, erased.members, &run_members, &run_lens);
+                    },
+                }
+            },
+        }
+        const edges_start: u32 = @intCast(r.edges.items.len);
+        try r.edges.appendSlice(self.allocator, ordered.items);
+        try r.edges.appendSlice(self.allocator, run_members.items);
+        const runs_start: u32 = @intCast(r.runs.items.len);
+        try r.runs.appendSlice(self.allocator, run_lens.items);
+        const expanded = &r.nodes.items[id];
+        expanded.edges_start = edges_start;
+        expanded.ordered_len = @intCast(ordered.items.len);
+        expanded.runs_start = runs_start;
+        expanded.runs_len = @intCast(run_lens.items.len);
+        expanded.captures = captures;
+    }
+
+    /// One member node per member of `set`, and the length of each run of
+    /// one lambda's members.
+    fn memberRuns(self: *Discovery, set: Ref, members: Type.Span, nodes: *std.ArrayList(u32), lens: *std.ArrayList(u32)) Allocator.Error!void {
+        var start: usize = 0;
+        while (start < members.count()) {
+            const end = lambdaRunEnd(self.types(), members, start);
+            for (start..end) |index| try nodes.append(self.allocator, try self.newNode(.{ .kind = .member, .ref = set, .index = @intCast(index) }));
+            try lens.append(self.allocator, @intCast(end - start));
+            start = end;
+        }
+    }
+
+    /// A hash two nodes agreeing locally share.
+    fn localHash(self: *Discovery, id: u32) u64 {
+        const node = self.refinement.nodes.items[id];
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, node.kind);
+        switch (node.kind) {
+            // Equal only to itself.
+            .opaque_occ => std.hash.autoHash(&hash, id),
+            .images => std.hash.autoHash(&hash, node.index),
+            .member => std.hash.autoHash(&hash, node.captures),
+            .ty => {
+                const store = self.types();
+                const value = store.get(node.ref.ty);
+                std.hash.autoHash(&hash, std.meta.activeTag(value));
+                switch (value) {
+                    .link, .unbound, .mono, .image => std.hash.autoHash(&hash, id),
+                    .zst, .hole, .list, .box, .named => {},
+                    .primitive => |primitive| std.hash.autoHash(&hash, primitive),
+                    .tuple => |items| std.hash.autoHash(&hash, items.count()),
+                    .func => |func| std.hash.autoHash(&hash, func.args.count()),
+                    .record => |fields| for (0..fields.count()) |index| std.hash.autoHash(&hash, store.fieldItem(fields, index).name),
+                    .tag_union => |tags| for (0..tags.count()) |index| std.hash.autoHash(&hash, store.tagItem(tags, index).name),
+                    .lambda_set => |members| hashLambdas(store, &hash, members),
+                    .erased => |erased| hashLambdas(store, &hash, erased.members),
+                }
+            },
+        }
+        return hash.final();
+    }
+
+    fn hashLambdas(store: *const Type.Store, hash: *std.hash.Wyhash, members: Type.Span) void {
+        var index: usize = 0;
+        while (index < members.count()) {
+            std.hash.autoHash(hash, store.memberItem(members, index).lambda);
+            index = lambdaRunEnd(store, members, index);
+        }
+    }
+
+    /// Whether nodes `a` and `b` agree on everything but their children.
+    fn nodesMatchLocally(self: *Discovery, a: u32, b: u32) bool {
+        const nodes = self.refinement.nodes.items;
+        const left = nodes[a];
+        const right = nodes[b];
+        if (left.kind != right.kind) return false;
+        return switch (left.kind) {
+            .opaque_occ => false,
+            .images => left.index == right.index,
+            .member => left.captures == right.captures,
+            .ty => contentsMatchLocally(self.types(), self.types().get(left.ref.ty), self.types().get(right.ref.ty), false),
+        };
+    }
+
+    /// Whether two contents agree on everything but the types they hold, as
+    /// `contentsMatch` requires before comparing those. A type with no
+    /// content of its own is equal only to itself.
+    fn contentsMatchLocally(store: *const Type.Store, left: Type.Content, right: Type.Content, relaxed: bool) bool {
+        if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+        switch (left) {
+            .link, .unbound, .mono, .image => return false,
+            .zst, .hole, .list, .box => return true,
+            .primitive => |primitive| return primitive == right.primitive,
+            .tuple => |items| return items.count() == right.tuple.count(),
+            .func => |func| return func.args.count() == right.func.args.count(),
+            .record => |fields| {
+                const other = right.record;
                 if (fields.count() != other.count()) return false;
                 for (0..fields.count()) |index| {
                     const lf = store.fieldItem(fields, index);
                     const rf = store.fieldItem(other, index);
                     if (lf.name != rf.name or !std.meta.eql(lf.default, rf.default)) return false;
-                    try self.pushPair(lf.ty, a.env, rf.ty, b.env);
-                    const lv = lf.value_ty.get();
-                    const rv = rf.value_ty.get();
-                    if ((lv == null) != (rv == null)) return false;
-                    if (lv) |value| try self.pushPair(value, a.env, rv.?, b.env);
+                    if ((lf.value_ty.get() == null) != (rf.value_ty.get() == null)) return false;
                 }
+                return true;
             },
             .tag_union => |tags| {
                 const other = right.tag_union;
@@ -1232,21 +1831,20 @@ const Discovery = struct {
                 for (0..tags.count()) |index| {
                     const lt = store.tagItem(tags, index);
                     const rt = store.tagItem(other, index);
-                    if (lt.name != rt.name or lt.checked_name != rt.checked_name) return false;
-                    if (!try self.pushSpanPairs(lt.payloads, a.env, rt.payloads, b.env)) return false;
+                    if (lt.name != rt.name or lt.checked_name != rt.checked_name or lt.payloads.count() != rt.payloads.count()) return false;
                 }
+                return true;
             },
             .named => |named| {
                 const other = right.named;
                 if (!std.meta.eql(named.named_type, other.named_type) or !std.meta.eql(named.def, other.def) or
                     named.kind != other.kind or named.builtin_owner != other.builtin_owner) return false;
-                if (!try self.pushSpanPairs(named.args, a.env, other.args, b.env)) return false;
+                if (named.args.count() != other.args.count()) return false;
                 const lb = named.backing.get();
                 const rb = other.backing.get();
                 if ((lb == null) != (rb == null)) return false;
                 if (lb) |backing| {
                     if (backing.use != rb.?.use or backing.authority != rb.?.authority) return false;
-                    try self.pushPair(backing.ty, a.env, rb.?.ty, b.env);
                 }
                 if (named.declared_order.count() != other.declared_order.count()) return false;
                 for (0..named.declared_order.count()) |index| {
@@ -1255,24 +1853,35 @@ const Discovery = struct {
                             .named => |other_name| if (name != other_name) return false,
                             .padding => return false,
                         },
-                        .padding => |padding| switch (store.declaredFieldItem(other.declared_order, index)) {
+                        .padding => switch (store.declaredFieldItem(other.declared_order, index)) {
                             .named => return false,
-                            .padding => |other_padding| try self.pushPair(padding, a.env, other_padding, b.env),
+                            .padding => {},
                         },
                     }
                 }
+                return true;
             },
-            .lambda_set => |members| return try self.membersMatch(members, a.env, right.lambda_set, b.env),
+            .lambda_set => |members| return lambdasMatch(store, members, right.lambda_set),
             .erased => |erased| {
                 const other = right.erased;
                 if (!std.mem.eql(u8, &erased.source_fn_ty.bytes, &other.source_fn_ty.bytes)) return false;
-                if (self.relaxed) return true;
+                if (relaxed) return true;
                 if ((erased.abi_fn == null) != (other.abi_fn == null)) return false;
-                if (erased.abi_fn) |abi_fn| try self.pushPair(abi_fn, a.env, other.abi_fn.?, b.env);
-                return try self.membersMatch(erased.members, a.env, other.members, b.env);
+                return lambdasMatch(store, erased.members, other.members);
             },
         }
-        return true;
+    }
+
+    /// Whether two sets hold runs of the same lambdas, in order.
+    fn lambdasMatch(store: *const Type.Store, a: Type.Span, b: Type.Span) bool {
+        var left: usize = 0;
+        var right: usize = 0;
+        while (left < a.count() and right < b.count()) {
+            if (store.memberItem(a, left).lambda != store.memberItem(b, right).lambda) return false;
+            left = lambdaRunEnd(store, a, left);
+            right = lambdaRunEnd(store, b, right);
+        }
+        return left == a.count() and right == b.count();
     }
 
     /// Whether two sets hold the same members. A set is ordered by lambda,
