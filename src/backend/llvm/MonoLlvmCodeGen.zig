@@ -6004,11 +6004,16 @@ pub const MonoLlvmCodeGen = struct {
         try self.zeroUnwritten(storage, written[0..written_len]);
     }
 
-    /// For a tag union field at `offset` in `base`, whose bytes up to its
-    /// discriminant are already written, rewrite the discriminant together
-    /// with the padding after it as one store (see `discriminantStoreWidth`),
-    /// and return how many of the field's bytes are now written. Any other
-    /// field returns its data size unchanged.
+    /// For a tag union struct field or tag payload at `offset` in `base`,
+    /// whose bytes up to its discriminant are already written, rewrite the
+    /// discriminant together with the padding after it as one store (see
+    /// `discriminantStoreWidth`), and return how many of the field's bytes are
+    /// now written. Any other field returns its data size unchanged. The
+    /// bytes after a tag union's discriminant are never written by its
+    /// constructor or by a procedure returning it, so copying them into an
+    /// enclosing value would leave undefined bytes there, and LLVM may fold a
+    /// check of the enclosing value's discriminant into a wider compare that
+    /// reads them.
     fn widenFieldDiscriminant(self: *MonoLlvmCodeGen, base: LlvmBuilder.Value, offset: u32, field_layout: layout.Idx) Error!u32 {
         const data_size = self.layoutDataSize(field_layout);
         const lay = self.layoutValue(field_layout);
