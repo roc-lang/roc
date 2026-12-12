@@ -51,9 +51,9 @@ NON EXHAUSTIVE DESTRUCTURE - fuzz_crash_099.md:3:20:3:37
 			(annotated symbol-unqualified "insert")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_insert")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_099.md") (start 3 14) (end 3 20) (annotation error) (line-text "    fn1 = |a,insert({a: 1, a: 2}, 3)nt b||||| a + b Ok({})"))))
 	(report
@@ -65,9 +65,9 @@ NON EXHAUSTIVE DESTRUCTURE - fuzz_crash_099.md:3:20:3:37
 			(annotated symbol-unqualified "nt")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_nt")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_099.md") (start 3 37) (end 3 39) (annotation error) (line-text "    fn1 = |a,insert({a: 1, a: 2}, 3)nt b||||| a + b Ok({})"))))
 	(report
@@ -79,9 +79,9 @@ NON EXHAUSTIVE DESTRUCTURE - fuzz_crash_099.md:3:20:3:37
 			(annotated symbol-unqualified "fn1")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_fn1")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_099.md") (start 3 5) (end 3 8) (annotation error) (line-text "    fn1 = |a,insert({a: 1, a: 2}, 3)nt b||||| a + b Ok({})"))))
 	(report

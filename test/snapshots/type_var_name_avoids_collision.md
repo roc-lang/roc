@@ -87,9 +87,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result3")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result3")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 59 5) (end 59 12) (annotation error) (line-text "    result3 = combine(result1, result2)"))))
 	(report
@@ -101,9 +101,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result4")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result4")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 60 5) (end 60 12) (annotation error) (line-text "    result4 = yetAnotherIdentity(True)"))))
 	(report
@@ -115,9 +115,9 @@ UNUSED VARIABLE - type_var_name_avoids_collision.md:61:5:61:12
 			(annotated symbol-unqualified "result5")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_result5")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "type_var_name_avoids_collision.md") (start 61 5) (end 61 12) (annotation error) (line-text "    result5 = finalIdentity(3.14)")))))
 ~~~

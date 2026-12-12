@@ -25,9 +25,9 @@ UNUSED VARIABLE - default_app_wrong_arity.md:1:16:1:20
 			(annotated symbol-unqualified "arg2")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_arg2")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "default_app_wrong_arity.md") (start 1 16) (end 1 20) (annotation error) (line-text "main! = |arg1, arg2| {"))))
 	(report

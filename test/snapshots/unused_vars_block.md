@@ -42,9 +42,9 @@ UNUSED VARIABLE - unused_vars_block.md:11:5:11:19
 			(annotated symbol-unqualified "unused_var")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_unused_var")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "unused_vars_block.md") (start 5 5) (end 5 15) (annotation error) (line-text "    unused_var = 42"))))
 	(report
@@ -56,9 +56,9 @@ UNUSED VARIABLE - unused_vars_block.md:11:5:11:19
 			(annotated symbol-unqualified "another_unused")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_another_unused")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "unused_vars_block.md") (start 11 5) (end 11 19) (annotation error) (line-text "    another_unused = \"hello\"")))))
 ~~~
