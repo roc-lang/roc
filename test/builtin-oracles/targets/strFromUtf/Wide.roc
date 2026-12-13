@@ -174,12 +174,26 @@ Wide :: {}.{
 	# "utf16 problem equal and unequal", are declared by the targets.
 	goals : List(Str)
 	goals = [
-		"valid little endian", "valid big endian", "missing BOM", "leading BOM",
-		"inline", "heap", "invalid unit", "offset view",
-		"mutant:wrong-endian", "mutant:dropped-last-scalar", "mutant:error-offset",
-		"mutant:wrong-problem", "mutant:accept-invalid", "mutant:lossy-dropped-scalar",
-		"mutant:invent-marker", "mutant:keep-marker", "mutant:extra-allocation",
-		"mutant:ignored-offset", "mutant:over-capacity", "mutant:problem-index",
+		"valid little endian",
+		"valid big endian",
+		"missing BOM",
+		"leading BOM",
+		"inline",
+		"heap",
+		"invalid unit",
+		"offset view",
+		"mutant:wrong-endian",
+		"mutant:dropped-last-scalar",
+		"mutant:error-offset",
+		"mutant:wrong-problem",
+		"mutant:accept-invalid",
+		"mutant:lossy-dropped-scalar",
+		"mutant:invent-marker",
+		"mutant:keep-marker",
+		"mutant:extra-allocation",
+		"mutant:ignored-offset",
+		"mutant:over-capacity",
+		"mutant:problem-index",
 		"mutant:problem-variant",
 	]
 

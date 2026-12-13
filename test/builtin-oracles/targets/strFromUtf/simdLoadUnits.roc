@@ -247,10 +247,20 @@ property = Fuzz.target_with!({
 	test!,
 	show: Str.inspect,
 }).with_goals([
-	"empty", "maximum index", "last U16x8", "last U32x4", "aligned slice",
-	"misaligned sublist", "misaligned drop", "misaligned split",
-	"mutant:reject-last", "mutant:reversed-lanes", "mutant:short-load", "mutant:clamp-to-end",
-	"mutant:ignored-offset", "mutant:extra-allocation",
+	"empty",
+	"maximum index",
+	"last U16x8",
+	"last U32x4",
+	"aligned slice",
+	"misaligned sublist",
+	"misaligned drop",
+	"misaligned split",
+	"mutant:reject-last",
+	"mutant:reversed-lanes",
+	"mutant:short-load",
+	"mutant:clamp-to-end",
+	"mutant:ignored-offset",
+	"mutant:extra-allocation",
 ])
 
 ## Load every full vector of a list: linear in its length.

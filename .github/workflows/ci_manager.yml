@@ -726,6 +726,9 @@ jobs:
       - name: Test the smoke gate and coverage check
         run: python3 ci/test_builtin_oracles.py
 
+      - name: Check the builtin oracles' formatting
+        run: oracle-bin/roc fmt --check test/builtin-oracles
+
       - name: Check the builtin coverage listing
         run: python3 ci/builtin_oracles.py --roc oracle-bin/roc --coverage
 

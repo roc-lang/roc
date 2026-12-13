@@ -138,7 +138,13 @@ test! = |case| {
 
 sample : U8, U64, Bool, Utf.Case(U16), Utf.Case(U32) -> Case
 sample = |how, offset, utf32, body16, body32| {
-	how, utf32, body16, body32, before: List.repeat(0xFF, offset), trap: True, after: [0x41, 0x42],
+	how,
+	utf32,
+	body16,
+	body32,
+	before: List.repeat(0xFF, offset),
+	trap: True,
+	after: [0x41, 0x42],
 }
 
 none16 : Utf.Case(U16)
@@ -152,16 +158,20 @@ none32 = Utf.sample(True, 0, [], [])
 ## surrogate that the parent's next unit would pair with, and a body ending
 ## in a partial unit that the parent's next bytes would complete.
 offsets : List(Fuzz.Example(Case))
-offsets = List.join([1.U64, 3, 15, 16, 17, 33].map(|offset| {
-	how = (offset % 3).to_u8_wrap()
-	[
-		Fuzz.example({ name: "utf16 heap at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(offset % 2 == 0, 2, List.repeat(0xE9, 20), []), none32) }),
-		Fuzz.example({ name: "utf16 high at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(True, 0, List.repeat(0x41, 20).concat([0xD83D]), []), none32) }),
-		Fuzz.example({ name: "utf16 partial at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(False, 0, [0x41, 0x42], [0xD8]), none32) }),
-		Fuzz.example({ name: "utf32 heap at ${offset.to_str()}", revision: "1", make: || sample(how, offset, True, none16, Utf.sample(offset % 2 == 0, 2, List.repeat(0x1F426, 8), [])) }),
-		Fuzz.example({ name: "utf32 partial at ${offset.to_str()}", revision: "1", make: || sample(how, offset, True, none16, Utf.sample(True, 0, [0x41], [0, 0, 0])) }),
-	]
-}))
+offsets = List.join(
+	[1.U64, 3, 15, 16, 17, 33].map(
+		|offset| {
+			how = (offset % 3).to_u8_wrap()
+			[
+				Fuzz.example({ name: "utf16 heap at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(offset % 2 == 0, 2, List.repeat(0xE9, 20), []), none32) }),
+				Fuzz.example({ name: "utf16 high at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(True, 0, List.repeat(0x41, 20).concat([0xD83D]), []), none32) }),
+				Fuzz.example({ name: "utf16 partial at ${offset.to_str()}", revision: "1", make: || sample(how, offset, False, Utf.sample(False, 0, [0x41, 0x42], [0xD8]), none32) }),
+				Fuzz.example({ name: "utf32 heap at ${offset.to_str()}", revision: "1", make: || sample(how, offset, True, none16, Utf.sample(offset % 2 == 0, 2, List.repeat(0x1F426, 8), [])) }),
+				Fuzz.example({ name: "utf32 partial at ${offset.to_str()}", revision: "1", make: || sample(how, offset, True, none16, Utf.sample(True, 0, [0x41], [0, 0, 0])) }),
+			]
+		},
+	),
+)
 
 property = Fuzz.target_with!({
 	examples: [

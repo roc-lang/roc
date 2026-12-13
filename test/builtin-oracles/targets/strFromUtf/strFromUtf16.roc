@@ -97,20 +97,28 @@ malformations = [
 ]
 
 placed : List(Fuzz.Example(Utf.Case(U16)))
-placed = List.join(malformations.map(|(name, units)| [
-	Fuzz.example({ name: "${name} at start", revision: "1", make: || Utf.sample(True, 0, units.concat(ascii(1, 5)), []) }),
-	Fuzz.example({ name: "${name} in middle", revision: "1", make: || Utf.sample(False, 2, ascii(2, 20).concat(units).concat(ascii(3, 20)), []) }),
-	Fuzz.example({ name: "${name} at end", revision: "1", make: || marked(ascii(4, 20).concat(units), []) }),
-]))
+placed = List.join(
+	malformations.map(
+		|(name, units)| [
+			Fuzz.example({ name: "${name} at start", revision: "1", make: || Utf.sample(True, 0, units.concat(ascii(1, 5)), []) }),
+			Fuzz.example({ name: "${name} in middle", revision: "1", make: || Utf.sample(False, 2, ascii(2, 20).concat(units).concat(ascii(3, 20)), []) }),
+			Fuzz.example({ name: "${name} at end", revision: "1", make: || marked(ascii(4, 20).concat(units), []) }),
+		],
+	),
+)
 
 ## Pairs (in both byte orders) and lone surrogates placed across the
 ## eight-unit block edges and the sixteen-unit ASCII chunk edges.
 edges : List(Fuzz.Example(Utf.Case(U16)))
-edges = List.join([7.U64, 8, 15, 16, 23, 31, 32].map(|k| [
-	Fuzz.example({ name: "pair after ${k.to_str()}", revision: "1", make: || Utf.sample(True, 0, ascii(k, k).concat([0xD83D, 0xDC26]).concat(ascii(k, 20)), []) }),
-	Fuzz.example({ name: "big-endian pair after ${k.to_str()}", revision: "1", make: || Utf.sample(False, 0, ascii(k, k).concat([0xD83D, 0xDC26]).concat(ascii(k, 20)), []) }),
-	Fuzz.example({ name: "high after ${k.to_str()}", revision: "1", make: || Utf.sample(False, 0, ascii(k, k).concat([0xD83D]).concat(ascii(k, 20)), []) }),
-]))
+edges = List.join(
+	[7.U64, 8, 15, 16, 23, 31, 32].map(
+		|k| [
+			Fuzz.example({ name: "pair after ${k.to_str()}", revision: "1", make: || Utf.sample(True, 0, ascii(k, k).concat([0xD83D, 0xDC26]).concat(ascii(k, 20)), []) }),
+			Fuzz.example({ name: "big-endian pair after ${k.to_str()}", revision: "1", make: || Utf.sample(False, 0, ascii(k, k).concat([0xD83D, 0xDC26]).concat(ascii(k, 20)), []) }),
+			Fuzz.example({ name: "high after ${k.to_str()}", revision: "1", make: || Utf.sample(False, 0, ascii(k, k).concat([0xD83D]).concat(ascii(k, 20)), []) }),
+		],
+	),
+)
 
 ## Every tail length after a sixteen-unit ASCII chunk.
 tails : List(Fuzz.Example(Utf.Case(U16)))

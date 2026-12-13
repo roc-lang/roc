@@ -138,7 +138,15 @@ test! = |case| {
 
 sample : Bool, Bool, Bool, U64, U64, U64, U64 -> Case
 sample = |utf32, little, marked, prefix, probe, suffix, partial| {
-	utf32, little, marked, prefix, probe, suffix_dense: True, suffix, partial, seed: 384,
+	utf32,
+	little,
+	marked,
+	prefix,
+	probe,
+	suffix_dense: True,
+	suffix,
+	partial,
+	seed: 384,
 }
 
 ## A pair, a lone high and a lone low surrogate at each UTF-16 block and
@@ -157,10 +165,14 @@ edges = List.join(
 ## Every tail length after a sixteen-unit chunk, in both encodings, with
 ## partial final units.
 tails : List(Fuzz.Example(Case))
-tails = List.join(List.from_iter((0.U64).until(16)).map(|t| [
-	Fuzz.example({ name: "utf16 tail ${t.to_str()}", revision: "1", make: || sample(False, True, False, 15 + t, 1, 0, t % 2) }),
-	Fuzz.example({ name: "utf32 tail ${t.to_str()}", revision: "1", make: || sample(True, False, False, 15 + t, 1, 0, t % 4) }),
-]))
+tails = List.join(
+	List.from_iter((0.U64).until(16)).map(
+		|t| [
+			Fuzz.example({ name: "utf16 tail ${t.to_str()}", revision: "1", make: || sample(False, True, False, 15 + t, 1, 0, t % 2) }),
+			Fuzz.example({ name: "utf32 tail ${t.to_str()}", revision: "1", make: || sample(True, False, False, 15 + t, 1, 0, t % 4) }),
+		],
+	),
+)
 
 property = Fuzz.target_with!({
 	examples: [

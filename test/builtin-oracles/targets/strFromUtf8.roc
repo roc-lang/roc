@@ -19,10 +19,15 @@ import pf.Star
 Case : { offset : U64, body : List(U8), after : List(U8) }
 
 Error : { problem : Str.Utf8Problem, index : U64 }
+
 Strict : [Valid(List(U8)), Invalid(Error)]
+
 Span : { start : U64, length : U64, valid : Bool }
+
 Decoded : { strict : Strict, lossy : List(U8), spans : List(Span) }
+
 Verdict : [Correct, WrongBytes, WrongStatus, WrongProblem, WrongOffset, WrongLossy]
+
 Budget : { calls : U64, bytes : U64 }
 
 byte : List(U8), U64 -> U8
@@ -502,10 +507,12 @@ piece = |class, n| {
 	match class {
 		0 => ascii(rest, 1 + n % 70)
 		1 | 2 | 3 => encode(scalar(class.to_u64() + 1, rest), class.to_u64() + 1)
-		4 => List.repeat(0, 1 + n % 3).map_with_index(|_, i| {
-			x = (rest + 7 * i) % 72
-			if (x < 64) (0x80 + x).to_u8_wrap() else (0xF8 + x - 64).to_u8_wrap()
-		})
+		4 => List.repeat(0, 1 + n % 3).map_with_index(
+			|_, i| {
+				x = (rest + 7 * i) % 72
+				if (x < 64) (0x80 + x).to_u8_wrap() else (0xF8 + x - 64).to_u8_wrap()
+			},
+		)
 		5 => encode(scalar(width, rest), width).take_first(1 + rest % (width - 1))
 		6 => encode((rest % smallest(width)).to_u32_wrap(), width)
 		7 => encode((0xD800 + n % 0x800).to_u32_wrap(), 3)
@@ -556,26 +563,38 @@ malformations = [
 ]
 
 placed : List(Fuzz.Example(Case))
-placed = List.join(malformations.map(|(name, bytes)| [
-	Fuzz.example({ name: "${name} at start", revision: "1", make: || sample(0, [bytes, ascii(1, 5)]) }),
-	Fuzz.example({ name: "${name} in middle", revision: "1", make: || sample(0, [ascii(2, 20), bytes, ascii(3, 20)]) }),
-	Fuzz.example({ name: "${name} at end", revision: "1", make: || sample(0, [ascii(4, 20), bytes]) }),
-]))
+placed = List.join(
+	malformations.map(
+		|(name, bytes)| [
+			Fuzz.example({ name: "${name} at start", revision: "1", make: || sample(0, [bytes, ascii(1, 5)]) }),
+			Fuzz.example({ name: "${name} in middle", revision: "1", make: || sample(0, [ascii(2, 20), bytes, ascii(3, 20)]) }),
+			Fuzz.example({ name: "${name} at end", revision: "1", make: || sample(0, [ascii(4, 20), bytes]) }),
+		],
+	),
+)
 
 ## Every tail length after two 16-byte blocks, ending in a scalar that the
 ## final overlapping window must validate, and the same cut short.
 tails : List(Fuzz.Example(Case))
-tails = List.join(List.from_iter((0.U64).until(16)).map(|k| [
-	Fuzz.example({ name: "tail ${k.to_str()} scalar", revision: "1", make: || sample(0, [ascii(k, 28 + k), bird]) }),
-	Fuzz.example({ name: "tail ${k.to_str()} truncated", revision: "1", make: || sample(0, [ascii(k, 30 + k), [0xE2, 0x82]]) }),
-]))
+tails = List.join(
+	List.from_iter((0.U64).until(16)).map(
+		|k| [
+			Fuzz.example({ name: "tail ${k.to_str()} scalar", revision: "1", make: || sample(0, [ascii(k, 28 + k), bird]) }),
+			Fuzz.example({ name: "tail ${k.to_str()} truncated", revision: "1", make: || sample(0, [ascii(k, 30 + k), [0xE2, 0x82]]) }),
+		],
+	),
+)
 
 ## Scalars and malformations placed across each block edge.
 edges : List(Fuzz.Example(Case))
-edges = List.join([13.U64, 14, 15, 29, 30, 31, 61, 62, 63].map(|k| [
-	Fuzz.example({ name: "scalar across ${k.to_str()}", revision: "1", make: || sample(0, [ascii(k, k), bird, ascii(k, 40)]) }),
-	Fuzz.example({ name: "surrogate across ${k.to_str()}", revision: "1", make: || sample(0, [ascii(k, k + 1), [0xED, 0xA0, 0x80], ascii(k, 40)]) }),
-]))
+edges = List.join(
+	[13.U64, 14, 15, 29, 30, 31, 61, 62, 63].map(
+		|k| [
+			Fuzz.example({ name: "scalar across ${k.to_str()}", revision: "1", make: || sample(0, [ascii(k, k), bird, ascii(k, 40)]) }),
+			Fuzz.example({ name: "surrogate across ${k.to_str()}", revision: "1", make: || sample(0, [ascii(k, k + 1), [0xED, 0xA0, 0x80], ascii(k, 40)]) }),
+		],
+	),
+)
 
 ## Sequences cut short by the end of the input, then a byte that cannot
 ## continue them: ASCII, or a lead byte that starts a valid scalar.
@@ -597,10 +616,14 @@ runs = [
 ## Views at offsets misaligned for 16-byte loads, with a truncated end that
 ## the parent's next bytes would complete.
 views : List(Fuzz.Example(Case))
-views = List.join([1.U64, 3, 15, 16, 17, 40].map(|offset| [
-	Fuzz.example({ name: "view at ${offset.to_str()}", revision: "1", make: || sample(offset, [encode(0xE9, 2), ascii(offset, 30), bird]) }),
-	Fuzz.example({ name: "truncated view at ${offset.to_str()}", revision: "1", make: || sample(offset, [ascii(offset, 30), [0xE2]]) }),
-]))
+views = List.join(
+	[1.U64, 3, 15, 16, 17, 40].map(
+		|offset| [
+			Fuzz.example({ name: "view at ${offset.to_str()}", revision: "1", make: || sample(offset, [encode(0xE9, 2), ascii(offset, 30), bird]) }),
+			Fuzz.example({ name: "truncated view at ${offset.to_str()}", revision: "1", make: || sample(offset, [ascii(offset, 30), [0xE2]]) }),
+		],
+	),
+)
 
 property = Fuzz.target_with!({
 	examples: [
@@ -627,18 +650,41 @@ property = Fuzz.target_with!({
 	show: Str.inspect,
 }).with_goals(
 	[
-		"empty", "inline valid", "heap valid", "heap repair", "offset view",
-		"InvalidStartByte", "UnexpectedEndOfSequence", "ExpectedContinuation",
-		"OverlongEncoding", "EncodesSurrogateHalf", "CodepointTooLarge",
-		"malformation at start", "malformation in middle", "malformation at end",
-		"scalar straddles 16", "scalar straddles 32", "scalar straddles 64",
-		"malformation reaches 16", "malformation reaches 32", "malformation reaches 64",
-		"mutant:dropped last scalar", "mutant:ignored offset", "mutant:write through view",
-		"mutant:index off by one", "mutant:wrong problem", "mutant:accept surrogate",
-		"mutant:accept overlong", "mutant:accept too large", "mutant:read past view",
-		"mutant:replacement per byte", "mutant:extra allocation",
-		"truncated before non-continuation", "mutant:continuation before length",
-		"adjacent malformations", "mutant:merged replacements",
+		"empty",
+		"inline valid",
+		"heap valid",
+		"heap repair",
+		"offset view",
+		"InvalidStartByte",
+		"UnexpectedEndOfSequence",
+		"ExpectedContinuation",
+		"OverlongEncoding",
+		"EncodesSurrogateHalf",
+		"CodepointTooLarge",
+		"malformation at start",
+		"malformation in middle",
+		"malformation at end",
+		"scalar straddles 16",
+		"scalar straddles 32",
+		"scalar straddles 64",
+		"malformation reaches 16",
+		"malformation reaches 32",
+		"malformation reaches 64",
+		"mutant:dropped last scalar",
+		"mutant:ignored offset",
+		"mutant:write through view",
+		"mutant:index off by one",
+		"mutant:wrong problem",
+		"mutant:accept surrogate",
+		"mutant:accept overlong",
+		"mutant:accept too large",
+		"mutant:read past view",
+		"mutant:replacement per byte",
+		"mutant:extra allocation",
+		"truncated before non-continuation",
+		"mutant:continuation before length",
+		"adjacent malformations",
+		"mutant:merged replacements",
 	]
 		.concat(List.from_iter((0.U64).until(16)).map(|k| "tail ${k.to_str()}")),
 )
