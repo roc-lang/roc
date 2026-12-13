@@ -135,3 +135,4 @@ convDigits targets/numconv/convDigits.roc 0003010203000000
 convNumeral targets/numconv/convNumeral.roc 03
 listMutPoint targets/listmut/listMutPoint.roc 0003020107040506020301000502
 listMutRemove targets/listmut/listMutRemove.roc 00010203040506070809000102
+listMutGrow targets/listmut/listMutGrow.roc 000102030405060708090a0b0c0d0e
