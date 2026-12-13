@@ -4995,25 +4995,27 @@ Builtin :: [].{
 			length = prepared.len()
 			match list_owned_unique(prepared) {
 				1 => {
-					# A dropped item is released as soon as it is rejected, and each
-					# kept item moves down into the lowest emptied slot, so the kept
-					# items stay in order and the slots past them hold nothing to
-					# release when the length is cut.
+					# Each kept item trades slots with the first dropped item, so the
+					# kept items stay in order and every slot still holds exactly one
+					# item. Dropping the last items then releases the dropped ones,
+					# and a seamless slice keeps them for the allocation it shares to
+					# release, which is all a list that is the only reference to its
+					# items can promise.
 					var $out = prepared
 					var $kept = 0
 					var $index = 0
 					while $index < length {
 						if predicate(list_get_unsafe($out, $index)) {
 							if $kept != $index {
+								dropped = list_move_out_unsafe($out, $kept)
 								$out = list_move_in_unsafe($out, $kept, list_move_out_unsafe($out, $index))
+								$out = list_move_in_unsafe($out, $index, dropped)
 							}
 							$kept = $kept + 1
-						} else {
-							_ = list_move_out_unsafe($out, $index)
 						}
 						$index = $index + 1
 					}
-					list_set_len_unsafe($out, $kept)
+					List.drop_last($out, length - $kept)
 				}
 				_ => {
 					# A shared list is returned as it is when every item is kept.
@@ -28643,13 +28645,20 @@ list_move_in_unsafe : List(item), U64, item -> List(item)
 # Implemented by the compiler. Sets a uniquely owned, non-slice list's length to
 # one no greater than its current length, keeping its capacity and doing no
 # refcount work: the caller has already moved out or released every item past
-# the new length. No bounds checks.
+# the new length. No bounds checks. Only a `list_map_can_reuse` answer of 1
+# establishes what it needs: a 1 from `list_owned_unique` may have been proven
+# for a unique seamless slice, so the compiler never proves one for a list
+# that can reach this.
 list_set_len_unsafe : List(item), U64 -> List(item)
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list is
 # uniquely owned, not a seamless slice, and has an allocation, so its buffer
-# may be rewritten in place. Reads the refcount without changing it; a list
-# the compiler proved unique makes it a constant 1.
+# may be rewritten in place. Reads the refcount without changing it. A list
+# the compiler proved unique makes it a constant 1, also for a unique seamless
+# slice or a list with no allocation, unless the list can reach an operation
+# that needs a whole allocation, such as `list_set_len_unsafe`. Code it selects
+# with a 1 may therefore assume only that the list is the only reference to
+# the items below its length.
 list_owned_unique : List(item) -> U64
 
 # Implemented by the compiler. Returns 1 (otherwise 0) when the list's item

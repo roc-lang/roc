@@ -112,22 +112,18 @@
 //! one still states that the value is the only reference to its items.
 //!
 //! The query itself asks more: it answers zero for a unique seamless slice
-//! and for a list that holds no allocation, where the copy answers one. That
-//! changes only which arm runs, and it is sound only while every in-place
-//! arm it can select is correct for such a list too. Every query in the
-//! builtins asks about the result of a transfer, and a transfer joins a
-//! chain only when its result has no use but modeled ones
-//! (`dropUnmodeledTransfers`). Those (`list_len`, `list_get_unsafe`,
-//! `list_move_out_unsafe`, `list_map_write_unsafe`, `list_set`, the query)
-//! touch only slots in the visible window. `List.update` is such an update.
-//! The values those uses lead to, through aliases and join parameters, may
-//! still reach an unmodeled use that ends the chain, and nothing here checks
-//! what that use assumes. `List.keep_if` cuts its length with
-//! `list_set_len_unsafe`, which a seamless slice does not support, and is
-//! safe only because its copying arm reads the prepared list as a source,
-//! which is not a modeled use, so its transfer never joins a chain.
-//! `list_map_can_reuse`, which guards retyping a buffer, is never answered
-//! from a flag.
+//! and for a list that holds no allocation, where the flag is one. The
+//! difference cannot matter, because the flag is read only where the window
+//! is all that is needed: by the unchecked store of a set
+//! (`list_set_in_place_unsafe`, whose ownership assumption is `window`), and
+//! by a query that `owned_query_gate.zig` admits. That check follows every
+//! local that may hold the queried value through the whole procedure
+//! (aliases, join parameters, operation results, containers) and refuses
+//! the query when any of them is the list an operation assuming a whole
+//! allocation works on (`LowLevel.listOwnershipAssumption`). A refused query
+//! is not a site and is never answered from the flag; the runtime check
+//! decides it. ARC applies the same check before it answers a query on a
+//! list proven unique.
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -137,6 +133,7 @@ const core = @import("lir_core");
 const layout_mod = @import("layout");
 const body_clone = @import("body_clone.zig");
 const UseOrder = @import("use_order.zig").UseOrder;
+const owned_query_gate = @import("owned_query_gate.zig");
 
 const LIR = core.LIR;
 const LirStore = core.LirStore;
@@ -333,12 +330,23 @@ const OwnedQuery = struct {
     /// False when the queried value can be split from another live use, so
     /// a flag computed for it may no longer describe it at the query.
     preserves_metadata: bool = true,
+    /// False when some local that may hold the queried value is the list an
+    /// operation assuming a whole allocation works on, so an answer of one
+    /// from the flag could select code that a unique seamless slice or a
+    /// list with no allocation breaks (`owned_query_gate.zig`).
+    needs_only_window: bool = true,
+
+    /// Whether a flag of one may answer this query.
+    fn answerable(self: OwnedQuery) bool {
+        return self.preserves_metadata and self.needs_only_window;
+    }
 };
 
 /// A query on a carried list that the owned flag `flag` answers: wherever
 /// the flag is one, the unique-only copy takes the query's answer as one.
 /// The query itself would answer zero there for a unique seamless slice or
-/// a list with no allocation (see the module documentation).
+/// a list with no allocation, which `OwnedQuery.needs_only_window` makes
+/// indistinguishable to every operation the answer can reach.
 const AnsweredQuery = struct {
     flag: LocalId,
     target: LocalId,
@@ -1200,6 +1208,9 @@ const Pass = struct {
             }
         }
         dropUnmodeledTransfers(scan);
+        for (scan.queries.items) |*query| {
+            query.needs_only_window = try owned_query_gate.answerNeedsOnlyWindow(self.store, body, query.source, allocator);
+        }
     }
 
     /// An ownership transfer joins the chain graph only when every use of
@@ -1521,7 +1532,7 @@ const Pass = struct {
         // A query on a carried value is a site too: the owned flag threaded
         // for it answers the query wherever the flag is known to be one.
         for (scan.queries.items) |query| {
-            if (!carriers.contains(query.source) or !query.preserves_metadata) continue;
+            if (!carriers.contains(query.source) or !query.answerable()) continue;
             rewrite_site_count += 1;
             threads_owned = true;
         }
@@ -1651,7 +1662,7 @@ const Pass = struct {
         // A query on a carried value is a site too: the owned flag threaded
         // for it answers the query wherever the flag is known to be one.
         for (scan.queries.items) |query| {
-            if (!carriers.contains(query.source) or !query.preserves_metadata) continue;
+            if (!carriers.contains(query.source) or !query.answerable()) continue;
             rewrite_site_count += 1;
             threads_owned = true;
         }
@@ -2204,13 +2215,14 @@ const Pass = struct {
         // records. The flag was computed for exactly this value, and no
         // other live use can have split the value since, so a flag of one
         // means the value is the only reference to its items, and loop
-        // versioning answers the query one where it knows the flag. The
-        // module documentation says why that answer is sound for a unique
-        // seamless slice or a list with no allocation, where the query
-        // itself would answer zero.
+        // versioning answers the query one where it knows the flag. A query
+        // whose answer could reach code that assumes a whole allocation is
+        // not answerable, so the answer never stands in for the runtime
+        // check where a unique seamless slice or a list with no allocation
+        // would tell them apart.
         if (threads_owned) {
             for (scan.queries.items) |query| {
-                if (!query.preserves_metadata) continue;
+                if (!query.answerable()) continue;
                 const flag = owned_of.get(query.source) orelse continue;
                 try self.answered_queries.put(query.stmt, .{
                     .flag = flag,
@@ -2376,6 +2388,9 @@ const Pass = struct {
             .next = slack_copy,
         } }, origin);
 
+        // A flag of one proves only that the list is the only reference to
+        // the items in its window, and that is all the unchecked store needs.
+        comptime std.debug.assert(LowLevelOp.list_set_in_place_unsafe.listOwnershipAssumption() == .window);
         const hot_jump = try self.store.addCFStmt(.{ .jump = .{ .target = join_id } }, origin);
         const hot_set = try self.store.addCFStmt(.{ .assign_low_level = .{
             .target = call.target,
@@ -6446,7 +6461,10 @@ const UpdateSite = struct {
     head: CFStmtId,
     query: CFStmtId,
 
-    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool) Allocator.Error!UpdateSite {
+    /// `escape` stores the prepared list in a struct before the query.
+    /// `cut` cuts the in-place arm's result with `list_set_len_unsafe`
+    /// before it merges.
+    fn build(f: *PromoteTest, list: LocalId, merged: LocalId, merge: LIR.JoinPointId, escape: bool, cut: bool) Allocator.Error!UpdateSite {
         const store = &f.store;
         const p = try store.addLocal(.{ .layout_idx = f.list });
         const v = try store.addLocal(.{ .layout_idx = f.list });
@@ -6457,8 +6475,13 @@ const UpdateSite = struct {
         const s = try store.addLocal(.{ .layout_idx = f.list });
 
         const write_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
-        const write_merge = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = w, .mode = .initialize_join_param, .next = write_jump } }, .test_fixture);
-        const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, index, item }, write_merge, .test_fixture);
+        const in_place_result = if (cut) try store.addLocal(.{ .layout_idx = f.list }) else w;
+        const write_merge = try store.addCFStmt(.{ .set_local = .{ .target = merged, .value = in_place_result, .mode = .initialize_join_param, .next = write_jump } }, .test_fixture);
+        const after_write = if (cut)
+            try store.addLowLevelStmt(in_place_result, .list_set_len_unsafe, &.{ w, index }, write_merge, .test_fixture)
+        else
+            write_merge;
+        const write = try store.addLowLevelStmt(w, .list_map_write_unsafe, &.{ p, index, item }, after_write, .test_fixture);
         const move_out = try store.addLowLevelStmt(item, .list_move_out_unsafe, &.{ p, index }, write, .test_fixture);
 
         const set_jump = try store.addCFStmt(.{ .jump = .{ .target = merge } }, .test_fixture);
@@ -6502,7 +6525,7 @@ const UpdateLoop = struct {
     body: CFStmtId,
     site: UpdateSite,
 
-    fn build(f: *PromoteTest, escape: bool) Allocator.Error!UpdateLoop {
+    fn build(f: *PromoteTest, escape: bool, cut: bool) Allocator.Error!UpdateLoop {
         const store = &f.store;
         const out = try store.addLocal(.{ .layout_idx = f.list });
         const init_list = try store.addLocal(.{ .layout_idx = f.list });
@@ -6513,7 +6536,7 @@ const UpdateLoop = struct {
 
         const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
         const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-        const site = try UpdateSite.build(f, a, m, merge_id, escape);
+        const site = try UpdateSite.build(f, a, m, merge_id, escape, cut);
         const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site.head } }, .test_fixture);
         const merge = try store.addCFStmt(.{ .join = .{
             .id = merge_id,
@@ -6545,7 +6568,7 @@ test "promote answers an ownership query on a carried list in the unique-only co
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
     const store = &f.store;
-    const built = try UpdateLoop.build(&f, false);
+    const built = try UpdateLoop.build(&f, false, false);
 
     try run(store, &f.layouts);
 
@@ -6584,6 +6607,40 @@ test "promote answers an ownership query on a carried list in the unique-only co
     try testing.expectEqual(@as(u32, 0), try countLowLevel(store, built.body, .list_slack_unique));
 }
 
+test "promote leaves an ownership query alone when the answer could reach a length cut" {
+    var f = try PromoteTest.init(testing.allocator);
+    defer f.deinit();
+    const store = &f.store;
+
+    // The in-place arm cuts its result with `list_set_len_unsafe`, which a
+    // seamless slice does not support. A flag of one holds for a unique
+    // seamless slice, so it must not stand in for the query anywhere: every
+    // version of the body that holds the in-place arm still asks first.
+    const built = try UpdateLoop.build(&f, false, true);
+
+    try run(store, &f.layouts);
+
+    const writes = try countLowLevel(store, built.loop, .list_map_write_unsafe);
+    try testing.expect(writes >= 1);
+    try testing.expectEqual(writes, try countDispatchedQueries(store, built.loop));
+}
+
+/// The `list_owned_unique` statements under `root` whose next statement
+/// switches on their answer: the queries an update asks, as opposed to the
+/// flag measurements promotion adds.
+fn countDispatchedQueries(store: *LirStore, root: CFStmtId) Allocator.Error!u32 {
+    var stmts = try body_clone.ReachableStmts.init(store, root);
+    defer stmts.deinit();
+    var count: u32 = 0;
+    while (try stmts.next()) |id| {
+        const stmt = store.getCFStmtImmediate(id);
+        if (stmt.* != .assign_low_level or stmt.assign_low_level.op != .list_owned_unique) continue;
+        const next = store.getCFStmtImmediate(stmt.assign_low_level.next);
+        if (next.* == .switch_stmt and next.switch_stmt.cond == stmt.assign_low_level.target) count += 1;
+    }
+    return count;
+}
+
 test "promote ends the chain at a transfer whose result escapes" {
     var f = try PromoteTest.init(testing.allocator);
     defer f.deinit();
@@ -6592,7 +6649,7 @@ test "promote ends the chain at a transfer whose result escapes" {
     // The prepared list is also stored in a struct before the query, so the
     // struct may hold it when the query runs. The transfer is then an
     // unmodeled use of the loop's list and nothing past it is promoted.
-    const built = try UpdateLoop.build(&f, true);
+    const built = try UpdateLoop.build(&f, true, false);
 
     try run(store, &f.layouts);
 
@@ -6631,7 +6688,7 @@ test "promote keeps an ownership query on a list measured inside the copy" {
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, n, m, merge_id, false);
+    const site = try UpdateSite.build(&f, n, m, merge_id, false, false);
     const merge = try store.addCFStmt(.{ .join = .{
         .id = merge_id,
         .params = try store.addLocalSpan(&.{m}),
@@ -6712,7 +6769,7 @@ test "promote merges metadata into a join parameter that one edge assigns direct
 
     const back_jump = try store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
     const back_set = try store.addCFStmt(.{ .set_local = .{ .target = out, .value = m, .mode = .initialize_join_param, .next = back_jump } }, .test_fixture);
-    const site = try UpdateSite.build(&f, a, m, merge_id, false);
+    const site = try UpdateSite.build(&f, a, m, merge_id, false, false);
     const alias_a = try store.addCFStmt(.{ .assign_ref = .{ .target = a, .op = .local(out), .next = site.head } }, .test_fixture);
     const skip_jump = try store.addCFStmt(.{ .jump = .{ .target = merge_id } }, .test_fixture);
     const skip = try store.addCFStmt(.{ .assign_ref = .{ .target = m, .op = .local(out), .next = skip_jump } }, .test_fixture);

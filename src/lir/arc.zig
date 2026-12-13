@@ -25,6 +25,7 @@ const core = @import("lir_core");
 const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
 const body_clone = @import("body_clone.zig");
+const owned_query_gate = @import("owned_query_gate.zig");
 const arc_solve = @import("arc_solve.zig");
 const arc_liveness = @import("arc_liveness.zig");
 const arc_certify = @import("arc_certify.zig");
@@ -3800,6 +3801,15 @@ const Inserter = struct {
                     step.transfer_mask = transfer.transfer_mask;
                     step.low_level_flags.skip_result_retain = self.isBindingBorrowed(assign.target);
                     step.unique_args = transfer.unique_args;
+                    // A count check stamped check-free answers one without
+                    // reading the count, from a proof that covers a unique
+                    // seamless slice and a list with no allocation too, where
+                    // the check itself answers zero.
+                    if (selected_op == .list_owned_unique and transfer.unique_args != 0 and
+                        !try owned_query_gate.answerNeedsOnlyWindow(self.store, self.current_proc_body, GuardedList.at(self.store.getLocalSpan(assign.args), 0), self.lane_allocator))
+                    {
+                        step.unique_args = 0;
+                    }
                     if (borrowed_variant != null) {
                         step.low_level_selection = selected_op;
                     }
@@ -16538,6 +16548,49 @@ test "uniqueness: the owned flag of a fresh list is check-free" {
     try f.run();
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(flag));
     try testing.expectEqual(@as(u64, 1), f.uniqueArgsFor(appended));
+}
+
+test "uniqueness: the owned flag of a fresh list keeps its check when an alias of the list reaches a length cut" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const list = try f.local(f.list_i64);
+    const flag = try f.local(.u64);
+    const view = try f.local(f.list_i64);
+    const len = try f.local(.u64);
+    const cut = try f.local(f.list_i64);
+    const result = try f.local(.i64);
+
+    // list = []; flag = list_owned_unique(list); view = list;
+    // cut = list_set_len_unsafe(view, 0). A proof that the list is unique
+    // holds for a seamless slice too, which the cut does not support, so the
+    // query keeps its runtime check.
+    const ret = try f.ret(result);
+    const result_assign = try f.assignI64(result, 1, ret);
+    const cut_assign = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = cut,
+        .op = .list_set_len_unsafe,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_set_len_unsafe.rcEffect()),
+        .args = try f.span(&.{ view, len }),
+        .next = result_assign,
+    } }, .test_fixture);
+    const len_assign = try f.store.addCFStmt(.{ .assign_literal = .{
+        .target = len,
+        .value = .{ .i64_literal = .{ .value = 0, .layout_idx = .u64 } },
+        .next = cut_assign,
+    } }, .test_fixture);
+    const view_assign = try f.assignRefLocal(view, list, len_assign);
+    const measure = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = flag,
+        .op = .list_owned_unique,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_owned_unique.rcEffect()),
+        .args = try f.span(&.{list}),
+        .next = view_assign,
+    } }, .test_fixture);
+    const body = try f.assignList(list, &.{}, measure);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    try f.run();
+    try testing.expectEqual(@as(u64, 0), f.uniqueArgsFor(flag));
 }
 
 test "uniqueness: the owned flag read through a borrowed alias of a fresh list is check-free" {

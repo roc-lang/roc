@@ -31718,7 +31718,12 @@ demand the seeded variant. The owned flag a versioned loop measures once and
 dispatches on every iteration (`list_owned_unique`) is a check that consumes
 nothing; on a list proven unique and owned at the read it is stamped like
 any other check, and every backend then answers it with a constant, which
-lets the loop's copy version fall away.
+lets the loop's copy version fall away. The proof covers a unique seamless
+slice and a list with no allocation, where the check itself answers zero, so
+emission stamps the query only when `owned_query_gate.zig` admits it: no
+local that may hold the queried list in the procedure is the list an
+operation assuming a whole allocation works on (see "In-Place List
+Transforms").
 
 Several definitions do not by themselves lose a value's origin. An alias
 target whose every definition aliases one source keeps that source's origin,
@@ -31989,18 +31994,31 @@ measured inside the copy (a list entering the chain there) still asks.
 
 The query asks more than the flag states: it answers zero for a unique
 seamless slice and for a list with no allocation, where the copy answers
-one. That changes only which arm runs, and it is sound only while every
-in-place arm it can select is also correct for such a list. Every query in
-the builtins asks about the result of `list_map_prepare_reuse`, and a
-transfer joins a chain only when its result has no use but modeled ones
-(`list_len`, `list_get_unsafe`, `list_move_out_unsafe`,
-`list_map_write_unsafe`, `list_set`, the query), which touch only slots in
-the visible window. The values those uses lead to, through aliases and join
-parameters, can still reach an unmodeled use that ends the chain, and the
-pass does not check what that use assumes. `List.keep_if` cuts its length
-with `list_set_len_unsafe`, which a seamless slice does not support; it is
-safe only because its copying arm reads the prepared list as a source, which
-is not a modeled use, so its transfer never joins a chain.
+one. Every operation names what it assumes about the ownership of the list
+it works on (`LowLevel.listOwnershipAssumption`, a switch over every
+operation): nothing beyond its own checks; the window (the list is the only
+reference to the items below its length, which a unique seamless slice and a
+list with no allocation satisfy); spare capacity, which only a measurement of
+it establishes; an allocation whose slots can take another item type
+(`list_map_cast_unsafe`, `list_map_extract_unsafe`), which only
+`list_map_can_reuse` establishes; or a whole allocation that is not a seamless
+slice (`list_set_len_unsafe`). An answer about ownership says nothing about
+spare room or item layouts, and the checks that do are never answered from a
+proof, so only the last can depend on the answer. A proven answer of one may
+stand in for the runtime check only where no code it selects assumes a whole
+allocation. `owned_query_gate.zig` decides that
+from explicit data: it collects every local in the procedure that may hold
+the queried list (through references, join-parameter writes, containers,
+call results, and operation results whose effect row consumes, retains,
+borrows, or shares the list, each followed both ways, since a reference
+leaves its source live) and refuses the query when any of them is the list
+a whole-allocation operation works on. The search ignores control flow, so a value that merges with the copying arm's value at a join is
+still followed. A refused query is not a promotion site and keeps its
+runtime check; ARC applies the same check before stamping the query
+check-free. A call ends the search: the callee receives the list, not the
+answer, and a proof answers a query in the callee only through the same
+check there. The owned flag has one other reader, the unchecked store of an
+item overwrite, `list_set_in_place_unsafe`, whose assumption is the window.
 The pass recognizes these LIR operations wherever they occur; it never
 identifies a builtin by name.
 
@@ -32110,15 +32128,23 @@ vacated slot and cuts the length with `list_set_len_unsafe`, so nothing is
 released twice. A shared list removes through the ordinary swap and
 `List.drop_last`.
 
-`List.keep_if` compacts a unique list with the same two moves: an item the
-predicate rejects is moved out and released at once, and each kept item moves
-down into the lowest emptied slot. That leaves the slots past the kept ones
-holding only moved-from bytes, so `list_set_len_unsafe` cuts the length
-without releasing anything, keeping the capacity. `List.keep_oks` and
-`List.keep_errs` do the same through `List.map`'s retyping protocol when the
-input and kept items' layouts are interchangeable. `List.keep_if_try` swaps
-kept items down instead: it can stop at an `Err`, and a swap leaves every slot
-holding a live item, so the list is released like any other on that path.
+`List.keep_if` compacts a unique list with the same moves: each kept item
+trades slots with the first item the predicate rejected, so the kept items
+stay in order and every slot still holds exactly one live item. Dropping the
+last items (`list_sublist` from index zero) then cuts the length. On a list
+that owns its allocation the cut releases the rejected items and keeps the
+capacity; on a unique seamless slice it leaves them to the allocation the
+slice shares, whose release covers every slot. So the in-place arm assumes
+only the window, which is what a proven answer to its query gives. Cutting
+with `list_set_len_unsafe` would not be: past the kept items a seamless
+slice would hold released and duplicated items that releasing the
+allocation visits again. `List.keep_oks` and `List.keep_errs` compact through
+`List.map`'s retyping protocol when the input and kept items' layouts are
+interchangeable and cut with `list_set_len_unsafe`, which `list_map_can_reuse`
+guards; that check is never answered from a proof. `List.keep_if_try` swaps
+kept items down the same way: it can stop at an `Err`, and a swap leaves
+every slot holding a live item, so the list is released like any other on
+that path.
 
 `list_map_can_reuse` is not a uniqueness-inference site. Its answer also
 depends on the layout decision below, and `List.map` asks it once per call
@@ -32196,7 +32222,9 @@ comparator result ever crosses into compiler-implemented code.
 The sort consumes its list. It transfers the list's ownership unit with
 `list_map_prepare_reuse` and asks `list_owned_unique` whether the buffer is
 uniquely owned and not a slice; a shared or sliced list is copied once, and
-from then on the sort rearranges a unique buffer in place. Lists shorter than
+from then on the sort rearranges a unique buffer in place. A proven answer
+also takes a unique seamless slice in place, which is correct because the
+sort only moves items between slots below the length. Lists shorter than
 32 items are insertion sorted with no scratch at all. Longer lists allocate one
 scratch list with capacity for every item, which stays at length zero for the
 whole sort, so releasing it never releases an item. Items wider than 96 bytes

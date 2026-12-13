@@ -1308,7 +1308,10 @@ pub const LowLevelExtra = struct {
     /// is live here. Consumers may take the in-place path, or answer a
     /// count check with true, without inspecting the count; the runtime
     /// check is always sound, so a zero mask reproduces fully checked
-    /// behavior.
+    /// behavior. The proof covers a unique seamless slice and a list with no
+    /// allocation, so `list_owned_unique` carries the bit only where
+    /// `owned_query_gate.zig` shows that nothing the answer selects can tell
+    /// such a list from one the runtime check answers true for.
     unique_args: u64 = 0,
     /// For `list_map_can_reuse`: whether the input and output element
     /// layouts are interchangeable in one allocation, computed per pointer
