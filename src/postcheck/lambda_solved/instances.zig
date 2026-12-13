@@ -23,6 +23,7 @@
 //! the group's own types with the instance's images for its scheme nodes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("collections");
 const GuardedList = collections.GuardedList;
 const diagnostics = @import("base").dev_diagnostics;
@@ -608,6 +609,18 @@ const ProbeChildren = struct {
 /// from, and the step taken from there.
 const WitnessPair = struct { a: Probe, b: Probe, parent: u32, step: u32 };
 
+/// A probe `Discovery.pathLabel` is reading: its own label, its children
+/// along the path (in `path_probes`), and the labels those read so far (in
+/// `path_labels`).
+const PathFrame = struct {
+    own: u64,
+    depth: u32,
+    probes_start: u32,
+    probes_len: u32 = 0,
+    next: u32 = 0,
+    labels_start: u32,
+};
+
 /// One `occurrenceKey`'s instances, sorted by where they differ. A split
 /// reads a path from each occurrence (`Discovery.pathLabel`), and equal
 /// occurrences read equal labels, so an occurrence can equal only the
@@ -672,6 +685,10 @@ const Discovery = struct {
     witness_queue: std.ArrayList(WitnessPair) = .empty,
     witness_seen: std.AutoHashMapUnmanaged([2]Probe, void) = .empty,
     probe_children: [2]ProbeChildren = .{ .{}, .{} },
+    path_frames: std.ArrayList(PathFrame) = .empty,
+    path_probes: std.ArrayList(Probe) = .empty,
+    path_labels: std.ArrayList(u64) = .empty,
+    path_children: ProbeChildren = .{},
 
     fn init(allocator: Allocator, program: *Ast.Program, images: ImageSource) Allocator.Error!Discovery {
         return .{ .allocator = allocator, .program = program, .images = images };
@@ -698,6 +715,10 @@ const Discovery = struct {
         self.witness_queue.deinit(self.allocator);
         self.witness_seen.deinit(self.allocator);
         for (&self.probe_children) |*children| children.deinit(self.allocator);
+        self.path_frames.deinit(self.allocator);
+        self.path_probes.deinit(self.allocator);
+        self.path_labels.deinit(self.allocator);
+        self.path_children.deinit(self.allocator);
     }
 
     fn table(self: *Discovery) *Table {
@@ -966,6 +987,7 @@ const Discovery = struct {
                 }
             }
         }
+        if (builtin.is_test) try self.expectFullScanClasses(group, occs, classes.items);
         for (occs, classes.items) |occ, class| try self.setClass(occ, class);
         for (aliases.items) |alias| try self.setClass(alias.named, t.classOf(alias.base));
         // The identity row reads the group's first instance, which for a
@@ -1310,6 +1332,39 @@ const Discovery = struct {
 
     // Sorting a group's occurrences by where they differ.
 
+    /// Checks `classes` against comparing each of `occs` with every instance
+    /// of its `occurrenceKey` found before it and taking the first equal
+    /// one, which the decision tree must agree with exactly. The comparisons
+    /// it makes leave nothing behind.
+    fn expectFullScanClasses(self: *Discovery, group: u32, occs: []const Occ, classes: []const u32) Allocator.Error!void {
+        if (occs.len < 2) return;
+        var reps: std.ArrayList(Occ) = .empty;
+        defer reps.deinit(self.allocator);
+        var buckets: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+        defer {
+            var lists = buckets.valueIterator();
+            while (lists.next()) |list| list.deinit(self.allocator);
+            buckets.deinit(self.allocator);
+        }
+        for (occs, classes) |occ, class| {
+            const bucket = try buckets.getOrPut(self.allocator, try self.occurrenceKey(group, occ));
+            if (!bucket.found_existing) bucket.value_ptr.* = .empty;
+            const full_scan_class = for (bucket.value_ptr.items) |candidate| {
+                const merges_before = self.merges.items.len;
+                const equal = try self.instancesEqual(reps.items[candidate], occ);
+                self.merges.shrinkRetainingCapacity(merges_before);
+                if (equal) break candidate;
+            } else new: {
+                const candidate: u32 = @intCast(reps.items.len);
+                try bucket.value_ptr.append(self.allocator, candidate);
+                try reps.append(self.allocator, occ);
+                break :new candidate;
+            };
+            if (full_scan_class != class) Common.invariant("lambda-set instance discovery's decision tree disagreed with comparing every instance of a key");
+        }
+    }
+
+
     /// The class of `occ` among the instances under `root`, a decision of
     /// one `occurrenceKey`: the instance it equals, or a new instance
     /// appended to `reps`. A leaf's instances are compared in turn; when
@@ -1437,31 +1492,65 @@ const Discovery = struct {
     /// names a run of members, which reads the set of what its members
     /// read, as `membersMatch` compares runs. Equal probes read equal labels.
     fn pathLabel(self: *Discovery, probe: Probe, path: []const u32) Allocator.Error!u64 {
-        var hash = std.hash.Wyhash.init(0);
-        std.hash.autoHash(&hash, try self.probeLabel(probe));
-        if (path.len == 0) return hash.final();
-        var children: ProbeChildren = .{};
-        defer children.deinit(self.allocator);
-        try self.probeChildren(probe, &children);
-        const step = path[0];
-        if (step < children.ordered.items.len) {
-            std.hash.autoHash(&hash, try self.pathLabel(children.ordered.items[step], path[1..]));
-            return hash.final();
+        const frames = &self.path_frames;
+        const labels = &self.path_labels;
+        frames.clearRetainingCapacity();
+        self.path_probes.clearRetainingCapacity();
+        labels.clearRetainingCapacity();
+        try self.pushPathFrame(probe, path, 0);
+        while (true) {
+            const top = &frames.items[frames.items.len - 1];
+            if (top.next < top.probes_len) {
+                const child = self.path_probes.items[top.probes_start + top.next];
+                const child_depth = top.depth + 1;
+                top.next += 1;
+                try self.pushPathFrame(child, path, child_depth);
+                continue;
+            }
+            const frame = frames.pop().?;
+            const read = labels.items[frame.labels_start..];
+            std.mem.sortUnstable(u64, read, {}, std.sort.asc(u64));
+            var hash = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hash, frame.own);
+            for (read, 0..) |label, index| {
+                if (index != 0 and read[index - 1] == label) continue;
+                std.hash.autoHash(&hash, label);
+            }
+            labels.shrinkRetainingCapacity(frame.labels_start);
+            self.path_probes.shrinkRetainingCapacity(frame.probes_start);
+            if (frames.items.len == 0) return hash.final();
+            try labels.append(self.allocator, hash.final());
         }
-        const run_index = step - children.ordered.items.len;
-        if (run_index >= children.run_lens.items.len) return hash.final();
-        var start: usize = 0;
-        for (children.run_lens.items[0..run_index]) |len| start += len;
-        const members = children.members.items[start..][0..children.run_lens.items[run_index]];
-        const labels = try self.allocator.alloc(u64, members.len);
-        defer self.allocator.free(labels);
-        for (members, labels) |member, *label| label.* = try self.pathLabel(member, path[1..]);
-        std.mem.sortUnstable(u64, labels, {}, std.sort.asc(u64));
-        for (labels, 0..) |label, index| {
-            if (index != 0 and labels[index - 1] == label) continue;
-            std.hash.autoHash(&hash, label);
+    }
+
+    /// Starts reading `probe`, `depth` steps along `path`: its own label,
+    /// and the children the next step names.
+    fn pushPathFrame(self: *Discovery, probe: Probe, path: []const u32, depth: u32) Allocator.Error!void {
+        const probes = &self.path_probes;
+        var frame: PathFrame = .{
+            .own = try self.probeLabel(probe),
+            .depth = depth,
+            .probes_start = @intCast(probes.items.len),
+            .labels_start = @intCast(self.path_labels.items.len),
+        };
+        if (depth < path.len) {
+            const children = &self.path_children;
+            children.clear();
+            try self.probeChildren(probe, children);
+            const step = path[depth];
+            if (step < children.ordered.items.len) {
+                try probes.append(self.allocator, children.ordered.items[step]);
+            } else {
+                const run_index = step - children.ordered.items.len;
+                if (run_index < children.run_lens.items.len) {
+                    var start: usize = 0;
+                    for (children.run_lens.items[0..run_index]) |len| start += len;
+                    try probes.appendSlice(self.allocator, children.members.items[start..][0..children.run_lens.items[run_index]]);
+                }
+            }
+            frame.probes_len = @intCast(probes.items.len - frame.probes_start);
         }
-        return hash.final();
+        try self.path_frames.append(self.allocator, frame);
     }
 
     /// The probes `instancesEqual` compares `probe`'s parts as, in the

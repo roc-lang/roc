@@ -49,3 +49,69 @@ test "issue 13412: lambda-set instance discovery compares occurrences linearly" 
         return error.InstanceComparisonsGrewSuperlinearly;
     }
 }
+
+const depth = 10_000;
+const small_stack_size = 8 * 1024 * 1024;
+
+fn lowerOnSmallStack(source: []const u8, result: *harness.LowerToLirHarnessError!void) void {
+    result.* = harness.expectLowersToLir(source);
+}
+
+test "issue 13412: occurrences differing only deep inside their types are told apart on a small stack" {
+    // `keep` is instantiated twice at record types nested `depth` deep,
+    // whose innermost fields hold different lambdas, so the two occurrences
+    // first differ `depth` levels down.
+    const gpa = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(gpa);
+    try source.appendSlice(gpa, "keep = |r| r\n\nmain! = |args| {\n");
+    for ([_][]const u8{ "|x| x + List.len(args)", "|x| x * List.len(args)" }, 0..) |leaf, index| {
+        try source.print(gpa, "    _kept{d} = keep(", .{index});
+        for (0..depth) |_| try source.appendSlice(gpa, "{ a: ");
+        try source.appendSlice(gpa, leaf);
+        for (0..depth) |_| try source.appendSlice(gpa, " }");
+        try source.appendSlice(gpa, ")\n");
+    }
+    try source.appendSlice(gpa, "    Ok({})\n}\n");
+
+    var result: harness.LowerToLirHarnessError!void = {};
+    const thread = try std.Thread.spawn(.{ .stack_size = small_stack_size }, lowerOnSmallStack, .{ source.items, &result });
+    thread.join();
+    try result;
+}
+
+test "issue 13412: occurrences sort into the instances comparing every earlier instance finds" {
+    // Instance discovery checks its classes against that full scan in test
+    // builds. Here equal occurrences recur, occurrences differ in the
+    // lambda, in what it captures, and in how many lambdas a set holds, and
+    // several share a key.
+    try harness.expectLowersToLir(
+        \\wrap = |f| |x| f(x)
+        \\
+        \\apply = |g| g(1)
+        \\
+        \\main! = |args| {
+        \\    n = List.len(args)
+        \\    m = n + 1
+        \\    inc = |x| x + 1
+        \\    add_n = |x| x + n
+        \\    add_m = |x| x + m
+        \\    either = if n > 2 inc else add_n
+        \\    other = if n > 3 add_m else add_n
+        \\    a = apply(wrap(inc))
+        \\    b = apply(wrap(add_n))
+        \\    c = apply(wrap(inc))
+        \\    d = apply(wrap(either))
+        \\    e = apply(wrap(other))
+        \\    f = apply(wrap(add_n))
+        \\    g = apply(wrap(either))
+        \\    h = apply(wrap(wrap(inc)))
+        \\    i = apply(wrap(wrap(add_m)))
+        \\    j = apply(wrap(wrap(inc)))
+        \\    k = apply(inc)
+        \\    l = apply(add_n)
+        \\    echo!((a + b + c + d + e + f + g + h + i + j + k + l).to_str())
+        \\    Ok({})
+        \\}
+    );
+}
