@@ -16886,14 +16886,36 @@ Builtin :: [].{
 			## ```
 			div_trunc_by : Dec, Dec -> Dec
 
-			## Divide the first [Dec] by the second, rounding the result toward negative infinity.
+			## Divide the first [Dec] by the second, rounding the exact quotient toward
+			## negative infinity to a whole number. Crashes if the second [Dec] is zero
+			## or the result does not fit in a [Dec].
 			## ```roc
 			## expect Dec.div_floor_by(7.5, 2.0) == 3.0
 			##
 			## expect Dec.div_floor_by(-7.5, 2.0) == -4.0
 			## ```
 			div_floor_by : Dec, Dec -> Dec
-			div_floor_by = |a, b| dec_floor_to_whole(Dec.div_by(a, b))
+			div_floor_by = |a, b| {
+				a_attos = Dec.to_attos(a)
+				b_attos = Dec.to_attos(b)
+				if b_attos == 0 {
+					crash "Decimal division by 0!"
+				}
+				# Both operands share the 10^18 scale, so a / b is exactly
+				# a_attos / b_attos, and the floor of that integer ratio is the
+				# answer. Flooring `Dec.div_by(a, b)` would instead floor a quotient
+				# already truncated toward zero to 18 places, which loses a
+				# negative fraction lying beyond the 18th place.
+				if a_attos == I128.lowest and b_attos == -1 {
+					crash "Decimal division overflow!"
+				}
+				match dec_attos_multiple_try(I128.div_floor_by(a_attos, b_attos), dec_attos_per_whole) {
+					Ok(floored) => floored
+					Err(Overflow) => {
+						crash "Decimal division overflow!"
+					}
+				}
+			}
 
 			## Return the remainder of dividing the first [Dec] by the second.
 			## The sign of the result matches the sign of the dividend.
@@ -25147,16 +25169,6 @@ dec_round_to_multiple_try = |self, step_attos, ties| {
 		truncated + 1
 	}
 	dec_attos_multiple_try(quotient, step_attos)
-}
-
-dec_floor_to_whole : Dec -> Dec
-dec_floor_to_whole = |self| {
-	truncated = Dec.div_trunc_by(self, 1.0)
-	if self < truncated {
-		truncated - 1.0
-	} else {
-		truncated
-	}
 }
 
 f32_round_to_whole : F32 -> F32
