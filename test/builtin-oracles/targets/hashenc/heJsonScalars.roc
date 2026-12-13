@@ -20,7 +20,8 @@ import JsonRef
 ## * A dict key is the scalar's text in quotes. Key parsers accept exactly
 ##   the JSON literal of their type (decimal integers without a sign for
 ##   unsigned types, `true`/`false`, JSON numbers for Dec and floats), after
-##   string unescaping, within range.
+##   string unescaping, within range, with no whitespace of any kind (JSON,
+##   vertical tab, form feed, U+00A0, U+0085, U+2028) before or after it.
 Input : { a : U64, b : U64, sel : U8, text : List(U8), edit : U8 }
 
 wide : U64, U64 -> U128
@@ -66,12 +67,14 @@ quoted = |s| Str.from_utf8_lossy(JsonRef.quote(s))
 key_doc : Str -> Str
 key_doc = |text| "{${quoted(text)}:0}"
 
-key_edits : List(Str)
-key_edits = ["", "0", "+", " ", ".0", "e0", "-", "\\u0031", "0"]
+## Edits 0-8 change the literal; 9-17 put whitespace before or after it
+## (escaped where JSON strings require it), which no key literal allows.
+key_edit_count : U8
+key_edit_count = 18
 
 ## The decoded key text after an edit, and the raw text inside the quotes.
 edit_key : Str, U8 -> { raw : Str, decoded : Str }
-edit_key = |text, edit| match edit % 9 {
+edit_key = |text, edit| match edit % key_edit_count {
 	1 => { raw: "0${text}", decoded: "0${text}" }
 	2 => { raw: "+${text}", decoded: "+${text}" }
 	3 => { raw: " ${text}", decoded: " ${text}" }
@@ -85,6 +88,15 @@ edit_key = |text, edit| match edit % 9 {
 		{ raw: "${Str.from_utf8_lossy(bytes.drop_last(1))}\\u00${Str.from_utf8_lossy([JsonRef.hex_digit((last // 16).to_u32()), JsonRef.hex_digit((last % 16).to_u32())])}", decoded: text }
 	}
 	8 => { raw: "${text}0", decoded: "${text}0" }
+	9 => { raw: "\\u000B${text}", decoded: "\u(0B)${text}" }
+	10 => { raw: "${text}\\f", decoded: "${text}\u(0C)" }
+	11 => { raw: "\u(A0)${text}", decoded: "\u(A0)${text}" }
+	12 => { raw: "${text}\u(85)", decoded: "${text}\u(85)" }
+	13 => { raw: "${text}\u(2028)", decoded: "${text}\u(2028)" }
+	14 => { raw: "${text}\\t", decoded: "${text}\t" }
+	15 => { raw: "\\n${text}", decoded: "\n${text}" }
+	16 => { raw: "${text}\\r", decoded: "${text}\r" }
+	17 => { raw: "${text} ", decoded: "${text} " }
 	_ => { raw: text, decoded: text }
 }
 
@@ -128,16 +140,23 @@ integer! = |name, input, lo, hi, encode, encode_key, parse_key| {
 	}
 	check!("${name} key ${Str.inspect(raw)}", judge_key(expected, parsed.value))
 	Star.mark!("${name}")
-	if n == lo and lo < 0 and input.edit % 9 == 6 {
+	if input.edit % key_edit_count >= 9 {
+		Star.mark!("whitespace in a key")
+		if judge_key(expected, Ok(n)) != AcceptedInvalid {
+			crash "a key parser trimming whitespace went undetected"
+		}
+		Star.mark!("mutant:trim key whitespace")
+	}
+	if n == lo and lo < 0 and input.edit % key_edit_count == 6 {
 		Star.mark!("${name} negative of the minimum")
 	}
-	if input.edit % 9 == 6 and lo == 0 and n == 0 {
+	if input.edit % key_edit_count == 6 and lo == 0 and n == 0 {
 		if judge_key(expected, Ok(0)) != AcceptedInvalid {
 			crash "an unsigned key accepting -0 went undetected"
 		}
 		Star.mark!("mutant:unsigned negative zero")
 	}
-	if n.to_u128_wrap() == hi and input.edit % 9 == 8 {
+	if n.to_u128_wrap() == hi and input.edit % key_edit_count == 8 {
 		if judge_key(expected, Ok(n)) != AcceptedInvalid {
 			crash "a key one decade past the maximum went undetected"
 		}
@@ -525,11 +544,20 @@ property = Fuzz.target_with!({
 		example("number text", 0, 0, 9, [1, 0, 12, 13, 2, 15, 14, 3], 0),
 		example("snake case with underscores", 0, 0, 9, [18, 16, 18, 17, 17, 18, 16, 16], 0),
 		example("lower first letter", 0, 0, 9, "abc_def".to_utf8(), 0),
+		example("escaped vertical tab before a key", 0, 0, 1, [], 9),
+		example("escaped form feed after a key", 0, 0, 1, [], 10),
+		example("no-break space before a key", 0, 0, 1, [], 11),
+		example("next line after a key", 0, 0, 4, [], 12),
+		example("line separator after a key", 0, 0, 3, [], 13),
+		example("escaped tab after a key", 0, 0, 1, [], 14),
+		example("escaped line feed before a key", 0, 0, 1, [], 15),
+		example("escaped carriage return after a key", 0, 0, 1, [], 16),
+		example("space after a key", 0, 0, 1, [], 17),
 	],
 	test!,
 	show: Str.inspect,
 }).with_goals(
-	["U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "U128", "I128", "Dec", "Bool", "Box", "number text", "non-number text", "camel case", "mutant:leading zero accepted", "mutant:only the first underscore", "encode integer", "parse integer key", "encode string", "unicode escape"]
+	["U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64", "U128", "I128", "Dec", "Bool", "Box", "number text", "non-number text", "camel case", "mutant:leading zero accepted", "mutant:only the first underscore", "encode integer", "parse integer key", "encode string", "unicode escape", "whitespace in a key", "mutant:trim key whitespace"]
 		.concat(["I8", "I16", "I32", "I64", "I128"].map(|t| "${t} negative of the minimum"))
 		.concat(["F32", "F64"].join_map(|t| ["${t} NaN", "${t} infinity", "${t} negative infinity", "${t} finite"]))
 		.concat(["mutant:unsigned negative zero", "mutant:accept out of range key", "mutant:drop Dec point zero", "mutant:uppercase escape", "mutant:encode NaN"]),

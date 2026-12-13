@@ -18,8 +18,10 @@ import JsonRef
 ## * A rendering of the model with random JSON whitespace, escapes, member
 ##   order, unknown members of arbitrary JSON (skipped), and trailing commas
 ##   in TrailingCommas mode decodes to the document.
-## * After a random byte edit (dropped, inserted, replaced, truncated or
-##   appended after the document), the strict RFC 8259 reference decides: valid
+## * After a random edit (a byte dropped, a piece inserted or written over a
+##   byte, the text truncated, or a piece appended after the document), where
+##   pieces include JSON whitespace and whitespace JSON does not allow (vertical
+##   tab, form feed, U+00A0, U+0085, U+2028), the strict RFC 8259 reference decides: valid
 ##   documents decode to the reference's typed value, malformed text is
 ##   rejected (its message is unspecified), type errors are
 ##   `InvalidJson("Invalid JSON")`, and a missing required field is
@@ -178,8 +180,23 @@ mode_name = |mode| match mode {
 	Camel => "camel case"
 }
 
-edit_bytes : List(U8)
-edit_bytes = [',', ']', '}', '[', '{', '"', '\\', ' ', 0x0B, 0x0C, 'x', '0', '-', '.', 'e', 0x00, 0x1F, ':', 'n', 0x7F]
+## The text an edit inserts, appends or writes over one byte: structural
+## and literal characters, controls, JSON whitespace (space, tab, LF, CR)
+## and whitespace that JSON does not allow between tokens (vertical tab,
+## form feed, no-break space, U+0085, U+2028).
+edit_pieces : List(List(U8))
+edit_pieces = [[','], [']'], ['}'], ['['], ['{'], ['"'], ['\\'], [' '], [0x0B], [0x0C], ['x'], ['0'], ['-'], ['.'], ['e'], [0x00], [0x1F], [':'], ['n'], [0x7F], "\u(A0)".to_utf8(), "\u(85)".to_utf8(), "\u(2028)".to_utf8(), ['\t'], ['\n'], ['\r']]
+
+edit_piece_index : Input -> U64
+edit_piece_index = |input| input.byte.to_u64() % edit_pieces.len()
+
+## Whether the edit's piece is whitespace outside RFC 8259's `ws`.
+is_non_json_space : U64 -> Bool
+is_non_json_space = |index| index == 8 or index == 9 or index == 20 or index == 21 or index == 22
+
+## Whether the edit's piece is one of RFC 8259's `ws` bytes.
+is_json_space : U64 -> Bool
+is_json_space = |index| index == 7 or index == 23 or index == 24 or index == 25
 
 edited : Input, List(U8) -> List(U8)
 edited = |input, text| {
@@ -187,12 +204,12 @@ edited = |input, text| {
 		return text
 	}
 	at = input.at.to_u64() % text.len()
-	b = edit_bytes.get(input.byte.to_u64() % edit_bytes.len()) ?? ' '
+	inserted = edit_pieces.get(edit_piece_index(input)) ?? [' ']
 	changed = match input.edit % 8 {
-		3 => text.append(b)
+		3 => text.concat(inserted)
 		4 => text.drop_at(at)
-		5 => text.insert(at, b) ?? text
-		6 => text.set(at, b) ?? text
+		5 => text.take_first(at).concat(inserted).concat(text.drop_first(at))
+		6 => text.take_first(at).concat(inserted).concat(text.drop_first(at + 1))
 		7 => text.take_first(at)
 		_ => text
 	}
@@ -363,10 +380,10 @@ test! = |input| {
 				crash "accepting invalid JSON went undetected"
 			}
 			Star.mark!("mutant:accept invalid syntax")
-			if input.edit % 8 == 5 and (input.byte.to_u64() % edit_bytes.len() == 8 or input.byte.to_u64() % edit_bytes.len() == 9) {
+			if (input.edit % 8 == 3 or input.edit % 8 == 5 or input.edit % 8 == 6) and is_non_json_space(edit_piece_index(input)) {
 				Star.mark!("non-JSON whitespace")
 			}
-			if mode != Trailing and input.edit % 8 == 5 and input.byte.to_u64() % edit_bytes.len() == 0 {
+			if mode != Trailing and input.edit % 8 == 5 and edit_piece_index(input) == 0 {
 				Star.mark!("stray comma")
 			}
 			if input.edit % 8 == 3 {
@@ -386,6 +403,9 @@ test! = |input| {
 				Star.mark!("type error")
 			} else {
 				Star.mark!("valid document")
+				if text_bytes != rendered and input.edit % 8 == 5 and is_json_space(edit_piece_index(input)) {
+					Star.mark!("inserted JSON whitespace")
+				}
 				if trailing and rendered.contains(',') {
 					Star.mark!("trailing commas")
 				}
@@ -503,6 +523,17 @@ property = Fuzz.target_with!({
 		example("truncated", { ..base, edit: 7, at: 40 }),
 		example("raw control byte", locate({ ..base, edit: 6, byte: 15, strs: [[65, 66, 67]] }, "abc", 1)),
 		example("vertical tab after an empty tag payload", locate({ ..base, edit: 13, byte: 8, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("form feed after an empty tag payload", locate({ ..base, edit: 13, byte: 9, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("no-break space after an empty tag payload", locate({ ..base, edit: 13, byte: 20, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("next line after an empty tag payload", locate({ ..base, edit: 13, byte: 21, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("line separator after an empty tag payload", locate({ ..base, edit: 13, byte: 22, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("tab after an empty tag payload", locate({ ..base, edit: 13, byte: 23, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("line feed after an empty tag payload", locate({ ..base, edit: 13, byte: 24, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("carriage return after an empty tag payload", locate({ ..base, edit: 13, byte: 25, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 12)),
+		example("no-break space inside an empty tag payload", locate({ ..base, edit: 13, byte: 20, shape: [0, 0, 0, 0, 0, 0] }, "\"Nothing\":{}", 11)),
+		example("no-break space before the document", { ..base, edit: 5, byte: 20, at: 0 }),
+		example("line separator after the document", { ..base, edit: 3, byte: 22 }),
+		example("form feed in place of a space", locate({ ..base, edit: 6, byte: 9, style: [4, 4, 4, 4] }, " ", 0)),
 		example("long document", { ..base, strs: List.repeat(List.repeat(65, 12), 12), shape: List.repeat(3, 16), nums: List.from_iter((1.U64).until(17)) }),
 	],
 	test!,
@@ -519,6 +550,7 @@ property = Fuzz.target_with!({
 	"escaped strings",
 	"syntax error",
 	"non-JSON whitespace",
+	"inserted JSON whitespace",
 	"stray comma",
 	"text after the document",
 	"missing field",
