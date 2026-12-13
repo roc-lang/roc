@@ -1,5 +1,8 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
+import SortProbe
+import SortIndexed
 import pf.Fuzz
 import pf.Star
 
@@ -25,68 +28,52 @@ inconsistent_compare = |seed, left, right| {
 	}
 }
 
-## `items` is uniquely owned here, so `List.sort_with` must sort in place
-## using only its fixed scratch buffer, even when the comparison it is given
-## is neither antisymmetric nor transitive -- the allocation count must not
-## scale with the number of elements.
-##
-## Observed: mostly 0 allocations, occasionally up to 4 (fluxsort's scratch
-## buffer, plus a degenerate small/empty-list path); the count stays flat
-## across list lengths, never scaling with the number of elements.
+items : List(U64) -> List(Item)
+items = |values| values.map_with_index(|key, position| { key, position })
+
+sort : List(Item), U64 -> List(Item)
+sort = |data, seed| data.sort_with(|left, right| inconsistent_compare(seed, left, right))
+
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	items = List.map_with_index(input.values, |value, index| { key: value, position: index })
-	length = List.len(items)
-	sorted = Star.expect_allocs_at_most!(
-		4,
-		|| List.sort_with(items, |left, right| inconsistent_compare(input.seed, left, right)),
-	)
-
-	if List.len(sorted) != length {
-		crash "sorting with an inconsistent comparison changed the length of the list"
+	n = input.values.len()
+	if n > 400 {
+		return Fuzz.reject
 	}
-
-	# Every returned element must still be an element the list started with,
-	# unchanged, and each one must be returned exactly once.
-	counts = List.fold(
-		sorted,
-		List.repeat(0, length),
-		|acc, item| {
-			match List.update(acc, item.position, |count| count + 1) {
-				Ok(next) => next
-				Err(_) => crash "sorting with an inconsistent comparison invented an element"
-			}
+	SortProbe.boundary!(n)
+	data = items(input.values)
+	{ value, stats } = Star.measure!("sort", || sort(data, input.seed))
+	SortProbe.check_budget!(n, Direct(16), stats)
+	SortIndexed.check!(
+		{
+			length: n,
+			original: |i| { key: input.values.get(i) ?? crash "missing value", position: i },
+			position: |item| item.position,
+			reindex: |item, position| { ..item, position },
+			damage: |item| { ..item, key: item.key.plus_wrap(1) },
+			order: |_, _| Unconstrained,
 		},
+		value,
 	)
-
-	if !List.all(counts, |count| count == 1) {
-		crash "sorting with an inconsistent comparison duplicated or dropped an element"
+	if n >= 2 {
+		a = value.get(0) ?? crash "missing first"
+		b = value.get(1) ?? crash "missing second"
+		if inconsistent_compare(input.seed, a, b) == Before and inconsistent_compare(input.seed, b, a) == Before {
+			Star.mark!("contradiction")
+		}
 	}
-
-	intact = List.all(
-		sorted,
-		|item| {
-			match List.get(items, item.position) {
-				Ok(original) => original.key == item.key
-				Err(_) => False
-			}
-		},
-	)
-	if !intact {
-		crash "sorting with an inconsistent comparison corrupted an element"
-	}
-
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: SortProbe.examples(|n| { values: SortProbe.sample(n), seed: n }).append(Fuzz.example({ name: "both before", revision: "1", make: || { values: [0, 0], seed: 0 } })),
 	name: "listSortInconsistentCmp",
-	generator: Fuzz.map2(
-		Fuzz.list(Fuzz.u64, 400),
-		Fuzz.u64,
-		|values, seed| { values, seed },
-	),
+	generator: Fuzz.map2(Fuzz.list(Fuzz.u64, 400), Fuzz.u64, |values, seed| { values, seed }),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals(SortProbe.boundaries.concat(SortIndexed.goals).concat(["contradiction", "arbitrary permutation"]))
+
+target = Star.suite([
+	property,
+	Bench.in_place({ name: "contradictory", cases: SortProbe.sizes, setup: |n| items(SortProbe.sample(n)), update: |data| sort(data, 0), max_growth: NLogN }),
+])

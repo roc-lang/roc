@@ -1,5 +1,8 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
+import SortProbe
+import SortIndexed
 import pf.Fuzz
 import pf.Star
 
@@ -42,110 +45,66 @@ build = |input| {
 	$items
 }
 
-## Check that `sorted` is exactly the stable sort of `items`.
-##
-## Non-decreasing keys, increasing positions inside every run of equal keys,
-## and each input element appearing exactly once together admit only one
-## ordering, so this is a complete check and still linear in the length.
-check_stable_sort : List(Item), List(Item) -> {}
-check_stable_sort = |items, sorted| {
-	length = List.len(items)
-	if List.len(sorted) != length {
-		crash "sorting changed the length of the list"
-	}
+shapes : List(Str)
+shapes = ["ascending", "descending", "all equal", "sawtooth", "organ pipe", "perturbed", "few keys", "mixed"]
 
-	ordered : Bool
-	ordered = List.fold_with_index(
-		sorted,
-		True,
-		|acc, item, index| {
-			if index == 0 {
-				acc
-			} else {
-				match List.get(sorted, index - 1) {
-					Ok(previous) => {
-						if previous.key < item.key {
-							acc
-						} else if previous.key == item.key and previous.position < item.position {
-							acc
-						} else {
-							False
-						}
-					}
-					Err(_) => False
-				}
-			}
-		},
-	)
-	if !ordered {
-		crash "sorting did not return a stably ordered list"
-	}
+sort : List(Item) -> List(Item)
+sort = |items| items.sort_by(|item| item.key)
 
-	counts = List.fold(
-		sorted,
-		List.repeat(0, length),
-		|acc, item| {
-			match List.update(acc, item.position, |count| count + 1) {
-				Ok(next) => next
-				Err(_) => crash "sorting invented an element"
-			}
-		},
-	)
-	if !List.all(counts, |count| count == 1) {
-		crash "sorting duplicated or dropped an element"
-	}
-
-	intact = List.all(
-		sorted,
-		|item| {
-			match List.get(items, item.position) {
-				Ok(original) => original.key == item.key
-				Err(_) => False
-			}
-		},
-	)
-	if !intact {
-		crash "sorting corrupted an element"
-	}
-
-	{}
-}
-
-## `items` is uniquely owned here, so `List.sort_by` must sort in place using
-## only its fixed scratch buffer, no matter which run-length pattern its
-## strategy picks up on -- the allocation count must not scale with the
-## number of elements.
-##
-## Observed: mostly 0 allocations, occasionally up to 5 (fluxsort's scratch
-## buffer plus the projected-key buffer `sort_by` builds, and a degenerate
-## small/empty-list path); the count stays flat across list lengths up to
-## 2000 elements and across every pattern shape, never scaling with the
-## number of elements.
 test! : Input => Fuzz.Outcome
 test! = |input| {
 	if input.length > 2000 or input.period > 64 {
 		return Fuzz.reject
 	}
 
-	items = build(input)
-	sorted = Star.expect_allocs_at_most!(5, || List.sort_by(items, |item| item.key))
-	check_stable_sort(items, sorted)
+	SortProbe.boundary!(input.length)
+	data = build(input)
+	{ value, stats } = Star.measure!("sort", || sort(data))
+	SortProbe.check_budget!(input.length, Projected, stats)
+	SortIndexed.check!(
+		{
+			length: input.length,
+			original: |i| { key: key_at(input, i), position: i },
+			position: |item| item.position,
+			reindex: |item, position| { ..item, position },
+			damage: |item| { ..item, key: item.key.plus_wrap(1) },
+			order: |a, b| {
+				if a.key == b.key {
+					Same
+				} else if a.key < b.key {
+					Before
+				} else {
+					After
+				}
+			},
+		},
+		value,
+	)
+	if input.length >= 132 {
+		Star.mark!(shapes.get(input.pattern.to_u64() % 8) ?? crash "unknown shape")
+	}
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+sample : U8, U64 -> Input
+sample = |pattern, length| { pattern, length, period: 11, seed: 42 }
+
+property = Fuzz.target_with!({
+	examples: SortProbe.examples(|n| sample(7, n)).concat(shapes.map_with_index(|name, i|
+		Fuzz.example({ name, revision: "1", make: || sample(i.to_u8_wrap(), 2000) }))),
 	name: "listSortPatterns",
 	generator: Fuzz.map2(
 		Fuzz.map2(Fuzz.u8, Fuzz.u64_in(0, 2000), |pattern, length| { pattern, length }),
 		Fuzz.map2(Fuzz.u64_in(0, 64), Fuzz.u64, |period, seed| { period, seed }),
-		|shape, noise| {
-			pattern: shape.pattern,
-			length: shape.length,
-			period: noise.period,
-			seed: noise.seed,
-		},
+		|shape, noise| { pattern: shape.pattern, length: shape.length, period: noise.period, seed: noise.seed },
 	),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals(SortProbe.boundaries.concat(SortIndexed.stable_goals).concat(shapes))
+
+target = Star.suite([
+	property,
+	Bench.in_place({ name: "ascending runs", cases: SortProbe.sizes, setup: |n| build(sample(0, n)), update: sort, max_growth: Linear }),
+	Bench.in_place({ name: "sawtooth", cases: SortProbe.sizes, setup: |n| build(sample(3, n)), update: sort, max_growth: NLogN }),
+	Bench.in_place({ name: "organ pipe", cases: SortProbe.sizes, setup: |n| build(sample(4, n)), update: sort, max_growth: NLogN }),
+])
