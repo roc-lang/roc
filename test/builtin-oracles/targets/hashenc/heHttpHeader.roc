@@ -381,6 +381,8 @@ property = Fuzz.target_with!({
 	examples: [
 		example("all three headers", complete, 1, 0),
 		example("upper case names", complete.map(|l| { ..l, case: l.case.bitwise_or(0xFF) }), 3, 0),
+		example("upper case value", [ln(0, 4200 * 256, "", 0x11), ln(1, 0, "   ", 0x01), ln(2, 0, "abc", 0x05)], 1, 0),
+		example("negative number output", [ln(8, 1 + 5 * 256, "", 0xF0)], 1, 2),
 		example("headers then a blank line and junk", complete, 2, 0),
 		example("unknown names are skipped", complete.concat([ln(3, 0, "x", 0), ln(4, 0, "y", 0), ln(5, 0, "z", 0), ln(6, 0, "w", 0), ln(7, 0, "v", 0)]), 0, 0),
 		example("no headers", [], 0, 0),

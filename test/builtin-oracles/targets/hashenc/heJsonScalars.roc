@@ -521,6 +521,7 @@ property = Fuzz.target_with!({
 		example("float negative zero", 0, 0, 1, [], 0),
 		example("raw float bits", 0x3DCCCCCD, 0x3FB999999999999A, 8, "x".to_utf8(), 0),
 		example("leading zero literal", 0, 0, 9, [0, 1, 2], 0),
+		example("leading plus literal", 0, 0, 9, [11, 1], 0),
 		example("number text", 0, 0, 9, [1, 0, 12, 13, 2, 15, 14, 3], 0),
 		example("snake case with underscores", 0, 0, 9, [18, 16, 18, 17, 17, 18, 16, 16], 0),
 		example("lower first letter", 0, 0, 9, "abc_def".to_utf8(), 0),
