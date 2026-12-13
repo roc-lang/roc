@@ -891,6 +891,8 @@ test "download routes plain HTTP to an exact loopback address and HTTPS by host"
     // TLS checks the certificate against it.
     try testing.expectEqual(download.Route.loopback_https, try route("https://localhost:8443/x.tar.zst"));
     try testing.expectEqual(download.Route.loopback_https, try route("https://127.0.0.1/x.tar.zst"));
+    // Host names ignore letter case, so every spelling of localhost routes alike.
+    try testing.expectEqual(download.Route.loopback_https, try route("https://LocalHost:8443/x.tar.zst"));
     try testing.expectEqual(download.Route.remote_https, try route("https://example.com/x.tar.zst"));
 }
 
@@ -924,6 +926,14 @@ test "issue 13452: redirects from remote HTTPS cannot downgrade or reach loopbac
         "https://127.0.0.1:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
         "https://localhost:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
         "http://127.0.0.1:8080/admin/delete?all=1#/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        // Other spellings of this machine: host names ignore case and a
+        // trailing dot, all of 127.0.0.0/8 is loopback, 0.0.0.0 connects
+        // locally, and a client decodes a percent-encoded host.
+        "https://LOCALHOST:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://localhost.:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://127.0.0.2:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://0.0.0.0:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
+        "https://%6Cocalhost:8443/6jk5DfVBwdRs9C5PwuFbvxNvFKAGcu5FHtK2cWsmqfSV.tar.zst",
     };
     for (rejected) |location| {
         if (download.resolveRedirect(a, remote, location)) |_| {

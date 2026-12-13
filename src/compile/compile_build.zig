@@ -63,6 +63,7 @@ const CacheManager = @import("cache_manager.zig").CacheManager;
 const package_source = @import("package_source.zig");
 const compiler_platforms = @import("compiler_platforms.zig");
 const package_resolution = @import("package_resolution.zig");
+const cache_config = @import("cache_config.zig");
 const package_identity = @import("package_identity.zig");
 const watch_inputs = @import("watch_inputs.zig");
 const module_discovery = @import("module_discovery.zig");
@@ -145,36 +146,21 @@ fn freeConstSlice(gpa: Allocator, s: []const u8) void {
 /// - Linux/macOS: ~/.cache/roc/packages/ (respects XDG_CACHE_HOME if set)
 /// - Windows: %LOCALAPPDATA%\roc\packages\
 pub fn packagesCacheDir(fs: CoreCtx, allocator: Allocator) error{ OutOfMemory, NoCacheDir }![]const u8 {
-    if (try optionalEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
         defer allocator.free(xdg_cache);
         return std.fs.path.join(allocator, &.{ xdg_cache, "roc", "packages" });
     }
     if (comptime builtin.os.tag == .windows) {
-        if (try optionalEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
+        if (try cache_config.nonEmptyEnvVar(fs, allocator, "LOCALAPPDATA")) |local_app_data| {
             defer allocator.free(local_app_data);
             return std.fs.path.join(allocator, &.{ local_app_data, "roc", "packages" });
         }
     }
-    if (try optionalEnvVar(fs, allocator, "HOME")) |home| {
+    if (try cache_config.nonEmptyEnvVar(fs, allocator, "HOME")) |home| {
         defer allocator.free(home);
         return std.fs.path.join(allocator, &.{ home, ".cache", "roc", "packages" });
     }
     return error.NoCacheDir;
-}
-
-/// An environment variable's value, or null when it is unset or empty. An
-/// empty value counts as unset (as the XDG spec says), since joining it would
-/// put the cache in whatever directory the compiler runs from.
-fn optionalEnvVar(fs: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    const value = fs.getEnvVar(key, allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.EnvironmentVariableMissing => return null,
-    };
-    if (value.len == 0) {
-        allocator.free(value);
-        return null;
-    }
-    return value;
 }
 
 // Rooted path + normalization helper

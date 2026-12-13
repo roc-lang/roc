@@ -25,8 +25,9 @@ pub const MAX_REDIRECTS: usize = 3;
 /// The target must pass `base.url.isSafeUrl`. It need not name the hash: the
 /// hash comes from the package URL, so a server may redirect to any path,
 /// such as a presigned URL with a query. A redirect never downgrades HTTPS to
-/// plain HTTP, and never moves from another host to this machine, so a
-/// remote server cannot make the download reach a loopback service.
+/// plain HTTP, and never moves from another host to a host that names this
+/// machine, so a remote server cannot make the download reach a loopback
+/// service.
 pub fn resolveRedirect(allocator: Allocator, current: std.Uri, location: []const u8) DownloadError!std.Uri {
     const current_url = try std.fmt.allocPrint(allocator, "{f}", .{std.Uri.fmt(&current, .all)});
     const buffer = try allocator.alloc(u8, current_url.len + location.len + 1);
@@ -36,19 +37,32 @@ pub fn resolveRedirect(allocator: Allocator, current: std.Uri, location: []const
     const next_url = try std.fmt.allocPrint(allocator, "{f}", .{std.Uri.fmt(&next, .all)});
     if (!base.url.isSafeUrl(next_url)) return error.InvalidUrl;
     if (std.mem.eql(u8, current.scheme, "https") and !std.mem.eql(u8, next.scheme, "https")) return error.InvalidUrl;
-    if (!isLoopbackHost(current) and isLoopbackHost(next)) return error.InvalidUrl;
+    if (!namesThisMachine(current) and namesThisMachine(next)) return error.InvalidUrl;
     return next;
 }
 
-/// Whether `uri`, which must already have passed `base.url.isSafeUrl`, names
-/// this machine: the hosts `routeFor` sends to a loopback address.
-fn isLoopbackHost(uri: std.Uri) bool {
-    const host = switch (uri.host.?) {
+/// Whether `uri`, which must already have passed `base.url.isSafeUrl` (so its
+/// host is not percent-encoded), names this machine without a DNS lookup:
+/// `localhost` however it is spelled, an IPv4 literal in 127.0.0.0/8 or
+/// 0.0.0.0 (which connects to this machine), or `[::1]`.
+fn namesThisMachine(uri: std.Uri) bool {
+    const host = uriHost(uri);
+    if (isLocalhostName(host) or std.mem.eql(u8, host, "[::1]")) return true;
+    const ip4 = std.Io.net.Ip4Address.parse(host, 0) catch return false;
+    return ip4.bytes[0] == 127 or std.mem.eql(u8, &ip4.bytes, &[_]u8{ 0, 0, 0, 0 });
+}
+
+/// Whether `host` is the name `localhost`. Host names ignore letter case, and
+/// a resolver reads a name with one trailing dot as the same name.
+fn isLocalhostName(host: []const u8) bool {
+    const name = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    return std.ascii.eqlIgnoreCase(name, "localhost");
+}
+
+fn uriHost(uri: std.Uri) []const u8 {
+    return switch (uri.host.?) {
         .raw, .percent_encoded => |text| text,
     };
-    return std.mem.eql(u8, host, "localhost") or
-        std.mem.eql(u8, host, "127.0.0.1") or
-        std.mem.eql(u8, host, "[::1]");
 }
 
 /// How one request of a download reaches its server.
@@ -65,10 +79,8 @@ pub const Route = union(enum) {
 
 /// Choose how to reach `uri`, which must already have passed `validateUrl`.
 pub fn routeFor(uri: std.Uri) DownloadError!Route {
-    const host = switch (uri.host.?) {
-        .raw, .percent_encoded => |text| text,
-    };
-    const is_localhost = std.mem.eql(u8, host, "localhost");
+    const host = uriHost(uri);
+    const is_localhost = isLocalhostName(host);
     if (std.mem.eql(u8, uri.scheme, "https")) {
         return if (is_localhost or std.mem.eql(u8, host, "127.0.0.1")) .loopback_https else .remote_https;
     }
@@ -209,9 +221,11 @@ pub fn downloadAndExtract(
     return expanded_bytes;
 }
 
-/// The largest a zstd frame can be when it decompresses to at most `expanded`
-/// bytes: zstd's own `ZSTD_COMPRESSBOUND`. A bundle is one frame, so a
-/// download longer than this cannot expand within `expanded` bytes.
+/// The longest download accepted for a bundle that expands to at most
+/// `expanded` bytes: zstd's `ZSTD_COMPRESSBOUND`, the most a zstd compressor
+/// writes for that much input in one frame, which is how `roc bundle` writes a
+/// bundle. Extraction still enforces `expanded` itself, so this only stops a
+/// download that cannot be a bundle within the limit from being read in full.
 pub fn maxCompressedBytes(expanded: u64) u64 {
     const block_size: u64 = 128 * 1024;
     const small_input_margin = if (expanded < block_size) (block_size - expanded) >> 11 else 0;

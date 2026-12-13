@@ -309,6 +309,10 @@ pub fn isSafeUrl(url: []const u8) bool {
     const uri = std.Uri.parse(url) catch return false;
     const host = (uri.host orelse return false).percent_encoded;
     if (host.len == 0) return false;
+    // A client decodes a percent-encoded host before connecting, so allowing
+    // one would give every host name, `localhost` included, spellings that
+    // no check on the written text recognizes.
+    if (std.mem.findScalar(u8, host, '%') != null) return false;
 
     if (std.mem.eql(u8, uri.scheme, "https")) return host[0] != '[';
     if (!std.mem.eql(u8, uri.scheme, "http")) return false;
@@ -333,6 +337,11 @@ test "isSafeUrl" {
     try testing.expect(isSafeUrl("http://[::1]/path"));
 
     try testing.expect(!isSafeUrl("https://example.com/a\x00b/1.0.0/hashA.tar.zst"));
+
+    // A percent-encoded host is rejected for every scheme
+    try testing.expect(!isSafeUrl("https://%6Cocalhost:8443/path"));
+    try testing.expect(!isSafeUrl("https://ex%61mple.com/path"));
+    try testing.expect(!isSafeUrl("http://%6Cocalhost/path"));
 
     // HTTPS to a bracketed IP literal cannot be connected to
     try testing.expect(!isSafeUrl("https://[::1]:8080/path"));

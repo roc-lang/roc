@@ -479,10 +479,10 @@ pub const CacheConfig = struct {
     pub fn getDefaultCacheDir(self: Self, allocator: Allocator) (Allocator.Error || error{NoHomeDirectory})![]u8 {
         // ROC_CACHE_DIR selects the cache root ahead of platform defaults.
         // Useful for test isolation and CI on any OS.
-        if (try self.nonEmptyEnvVar(allocator, "ROC_CACHE_DIR")) |roc_dir| return roc_dir;
+        if (try nonEmptyEnvVar(self.roc_ctx, allocator, "ROC_CACHE_DIR")) |roc_dir| return roc_dir;
 
         // Respect XDG_CACHE_HOME if set
-        if (try self.nonEmptyEnvVar(allocator, "XDG_CACHE_HOME")) |xdg_cache| {
+        if (try nonEmptyEnvVar(self.roc_ctx, allocator, "XDG_CACHE_HOME")) |xdg_cache| {
             defer allocator.free(xdg_cache);
             return std.fs.path.join(allocator, &[_][]const u8{ xdg_cache, getCacheDirName() });
         }
@@ -492,7 +492,7 @@ pub const CacheConfig = struct {
             .windows => "APPDATA",
             .macos, .other => "HOME",
         };
-        const home_dir = (try self.nonEmptyEnvVar(allocator, home_env)) orelse return error.NoHomeDirectory;
+        const home_dir = (try nonEmptyEnvVar(self.roc_ctx, allocator, home_env)) orelse return error.NoHomeDirectory;
         defer allocator.free(home_dir);
 
         return switch (cacheOs(builtin.target.os.tag)) {
@@ -500,21 +500,6 @@ pub const CacheConfig = struct {
             .windows => std.fs.path.join(allocator, &[_][]const u8{ home_dir, getCacheDirName() }),
             .other => std.fs.path.join(allocator, &[_][]const u8{ home_dir, ".cache", getCacheDirName() }),
         };
-    }
-
-    /// An environment variable's value, or null when it is unset or empty. An
-    /// empty value counts as unset (as the XDG spec says), since joining it
-    /// would put the cache in whatever directory the compiler runs from.
-    fn nonEmptyEnvVar(self: Self, allocator: Allocator, key: []const u8) Allocator.Error!?[]u8 {
-        const value = self.roc_ctx.getEnvVar(key, allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.EnvironmentVariableMissing => return null,
-        };
-        if (value.len == 0) {
-            allocator.free(value);
-            return null;
-        }
-        return value;
     }
 
     /// Get the effective cache directory, using default if none specified.
@@ -697,6 +682,21 @@ pub fn getCacheDirName() []const u8 {
 /// The directory spelling does not change semantic compatibility or cache keys.
 pub fn getCompilerVersionDir(allocator: Allocator) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "compat-{s}", .{build_options.compiler_compatibility_id});
+}
+
+/// An environment variable's value, or null when it is unset or empty. An
+/// empty value counts as unset (as the XDG spec says), since joining it would
+/// put the cache in whatever directory the compiler runs from.
+pub fn nonEmptyEnvVar(ctx: CoreCtx, allocator: Allocator, key: []const u8) Allocator.Error!?[]u8 {
+    const value = ctx.getEnvVar(key, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EnvironmentVariableMissing => return null,
+    };
+    if (value.len == 0) {
+        allocator.free(value);
+        return null;
+    }
+    return value;
 }
 
 /// Environment for the empty-variable cache test: every cache variable is set
