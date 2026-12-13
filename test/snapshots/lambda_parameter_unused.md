@@ -46,9 +46,9 @@ UNDERSCORE VARIABLE USED - lambda_parameter_unused.md:9:22:9:29
 			(annotated symbol-unqualified "unused")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_unused")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "lambda_parameter_unused.md") (start 5 8) (end 5 14) (annotation error) (line-text "add = |unused| 42"))))
 	(report

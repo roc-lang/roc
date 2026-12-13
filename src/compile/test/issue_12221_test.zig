@@ -8,7 +8,13 @@ const lir = @import("lir");
 // not unique and the `List.append` on it must not be marked check-free. ARC
 // certification accepts the lowered program in every inline mode.
 test "issue 12221: a static literal joined with a fresh list is not claimed unique by append" {
-    for ([_]lir.CheckedPipeline.InlineMode{ .none, .wrappers, .wrappers_and_source_single_use }) |inline_mode| {
+    const settings = [_]struct { mode: lir.CheckedPipeline.InlineMode, clone_inlining: lir.CheckedPipeline.SpecConstrCloneInlining }{
+        .{ .mode = .none, .clone_inlining = .all_calls },
+        .{ .mode = .wrappers, .clone_inlining = .all_calls },
+        // Source single-use inlining requires SpecConstr to inline no call.
+        .{ .mode = .wrappers_and_source_single_use, .clone_inlining = .no_calls },
+    };
+    for (settings) |setting| {
         try harness.expectLowersToLirWithOptions(
             \\line_for : U64 -> List(U8)
             \\line_for = |n| {
@@ -21,7 +27,8 @@ test "issue 12221: a static literal joined with a fresh list is not claimed uniq
             \\    Ok({})
             \\}
         , .{
-            .inline_mode = inline_mode,
+            .inline_mode = setting.mode,
+            .spec_constr_clone_inlining = setting.clone_inlining,
             .include_internal_static_data = true,
             .consume_dead_boxes = true,
         });
