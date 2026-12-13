@@ -32,7 +32,7 @@ TYPE MISMATCH - tag_applications_simple.md:2:10:2:12
 		(document
 			(source-region (file "tag_applications_simple.md") (start 2 10) (end 2 12) (annotation error) (line-text "    Some(42),"))
 			(line-break)
-			(reflow "The type was determined to be non-numeric here:")
+			(reflow "It gets that type from here:")
 			(line-break)
 			(source-region (file "tag_applications_simple.md") (start 10 10) (end 10 22) (annotation error) (line-text "    Some(Ok(Just(42))),"))
 			(line-break)

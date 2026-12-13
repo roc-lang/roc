@@ -318,7 +318,7 @@ jobs:
   # one job per core, four of them overlap: without the enlarged pagefile that
   # fails with OutOfMemory, and with it the runner pages so heavily that the
   # build takes hours and the runner stops answering GitHub. `-j2` caps the
-  # overlap at two compiles on both Windows jobs.
+  # overlap at two compiles on every Windows job.
   zig-tests:
     needs: check-once
     runs-on: ${{ matrix.os }}
@@ -352,6 +352,11 @@ jobs:
             release_jobs_flag: -j2  # See the memory note above.
             zig_test_timeout_flag: --test-timeout 5m
           - os: windows-2025
+            cpu_flag: ''
+            target_flag: ''
+            release_jobs_flag: -j2  # See the memory note above.
+            zig_test_timeout_flag: --test-timeout 5m
+          - os: windows-11-arm
             cpu_flag: ''
             target_flag: ''
             release_jobs_flag: -j2  # See the memory note above.
@@ -597,6 +602,7 @@ jobs:
         target:
           - aarch64-linux-musl
           - aarch64-macos-none
+          - aarch64-windows-gnu
           - arm-linux-musleabihf
           - x86-linux-musl
           - x86_64-macos-none

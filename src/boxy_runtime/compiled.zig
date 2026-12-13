@@ -187,6 +187,26 @@ pub fn buildRecord(desc: *const TypeDesc, dst: [*]u8, fields: []const [*]const u
     if (end != record.size) @memset(dst[end..record.size], 0);
 }
 
+/// Write to the component slot `to` describes, at `dst`, a value of its own
+/// sharing the value in the component slot `from` describes, at `src`. A
+/// record's descriptor stores a field in a recursion box where the record
+/// is on a size cycle, so the two slots can disagree on boxing: the value
+/// then leaves or enters a box, and a box written here is its own.
+fn shareComponent(from: *const TypeDesc, src: [*]u8, to: *const TypeDesc, dst: [*]u8, ops: *RocOps) void {
+    const from_boxed = from.kind == .recursive_box;
+    const to_boxed = to.kind == .recursive_box;
+    if (from_boxed == to_boxed) {
+        walk.copyBytes(dst, src, to.size);
+        walk.incref(to, dst, 1, ops);
+    } else if (from_boxed) {
+        walk.copyBytes(dst, componentAddr(from, src), to.size);
+        walk.incref(to, dst, 1, ops);
+    } else {
+        writeComponent(to, dst, src, ops);
+        walk.incref(to.child.?, componentAddr(to, dst), 1, ops);
+    }
+}
+
 /// Build the record `desc` describes at `dst` from the record `base`
 /// (described by `base_desc`) by the update plan `plan`
 /// (`desc.update_value_flag`): each field the plan gives a value takes that
@@ -208,9 +228,7 @@ pub fn updateRecord(base_desc: *const TypeDesc, base: [*]u8, desc: *const TypeDe
             continue;
         }
         if (entry >= base_fields.len) invariant(ops, "an update plan names a field past its base's fields");
-        const source = &base_fields[entry];
-        walk.copyBytes(dst + field.offset, base + source.offset, field.desc.size);
-        walk.incref(field.desc, dst + field.offset, 1, ops);
+        shareComponent(base_fields[entry].desc, base + base_fields[entry].offset, field.desc, dst + field.offset, ops);
     }
     if (end != record.size) @memset(dst[end..record.size], 0);
     walk.decref(base_desc, base, ops);
@@ -300,8 +318,9 @@ const AdaptWork = struct { plan: *const AdaptPlan, src: [*]const u8, dst: [*]u8 
 /// pair of descriptors the coercion converts between: record fields move by
 /// offset, variants re-tag by discriminant, and presence slots wrap or
 /// unwrap, a `#Missing` slot crashing where its destination requires the
-/// field. Lists and boxes whose contents change storage are rebuilt;
-/// everything else is copied and retained.
+/// field. Lists and boxes whose contents change storage are rebuilt, and a
+/// value moves out of or into a recursion box where only one side stores it
+/// in one; everything else is copied and retained.
 pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps) void {
     var stack: walk.Stack(AdaptWork, 16) = undefined;
     stack.init();
@@ -377,6 +396,18 @@ pub fn adapt(plan: *const AdaptPlan, dst: [*]u8, src: [*]const u8, ops: *RocOps)
                 stack.push(.{ .plan = node.child.?, .src = @ptrFromInt(word), .dst = data }, ops);
             },
             .mismatch => invariant(ops, "adapted descriptors describe different kinds of value"),
+            .unbox => stack.push(.{ .plan = node.child.?, .src = boxPayloadAddr(node.from.?.child.?, @ptrCast(@alignCast(work.src))), .dst = work.dst }, ops),
+            .rebox => {
+                const payload_to = node.to.?.child.?;
+                const target: *usize = @ptrCast(@alignCast(work.dst));
+                if (payload_to.size == 0) {
+                    target.* = 0;
+                    continue;
+                }
+                const data = utils.allocateWithRefcount(payload_to.size, payload_to.alignment, payload_to.flags.contains_refcounted, ops);
+                target.* = @intFromPtr(data);
+                stack.push(.{ .plan = node.child.?, .src = work.src, .dst = data }, ops);
+            },
         }
     }
 }
