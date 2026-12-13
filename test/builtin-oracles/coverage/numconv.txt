@@ -374,10 +374,10 @@ I8.to_u64_try convI8
 I8.to_u64_wrap convI8
 I8.to_u8_try convI8
 I8.to_u8_wrap convI8
-Num.Numeral.digits_after_pt convNumeral
-Num.Numeral.digits_after_pt_count convNumeral
-Num.Numeral.digits_before_pt convNumeral
-Num.Numeral.is_negative convNumeral
+Numeral.digits_after_pt convNumeral
+Numeral.digits_after_pt_count convNumeral
+Numeral.digits_before_pt convNumeral
+Numeral.is_negative convNumeral
 U128.decode - format-generic Encoding hook: it only forwards the number to a caller-supplied format (Encoder/Decoder) and has no numeric contract of its own; it is covered by the Encoding family with concrete formats (JSON targets jsonToU64, jsonToDec, jsonNumberPrefix exercise number decoding through it)
 U128.encode - format-generic Encoding hook: it only forwards the number to a caller-supplied format (Encoder/Decoder) and has no numeric contract of its own; it is covered by the Encoding family with concrete formats (JSON targets jsonToU64, jsonToDec, jsonNumberPrefix exercise number decoding through it)
 U128.encoder_for - format-generic Encoding hook: it only forwards the number to a caller-supplied format (Encoder/Decoder) and has no numeric contract of its own; it is covered by the Encoding family with concrete formats (JSON targets jsonToU64, jsonToDec, jsonNumberPrefix exercise number decoding through it)

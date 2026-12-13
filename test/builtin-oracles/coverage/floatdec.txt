@@ -357,3 +357,7 @@ F64.to_u64_try - owned by numconv
 F64.to_u64_wrap - owned by numconv
 F64.to_u8_try - owned by numconv
 F64.to_u8_wrap - owned by numconv
+Range.custom fdDecRange,fdDecRangeLen,fdFloatRange
+Range.iter fdDecRange,fdDecRangeLen,fdFloatRange
+Range.len_if_known fdDecRangeLen,fdFloatRange
+Range.step_by fdDecRange,fdDecRangeLen,fdFloatRange

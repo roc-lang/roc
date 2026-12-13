@@ -23,14 +23,6 @@ Encoding.HttpHeader.parse_u64 - one-line delegate to HttpHeaderEncoding.parse_u6
 Encoding.HttpHeader.parser_for heHttpHeader
 Encoding.HttpHeader.take_header_value heHttpHeader
 Encoding.HttpHeader.underscores_to_dashes heHttpHeader
-Encoding.HttpHeaderEncoding.missing_field heHttpHeader
-Encoding.HttpHeaderEncoding.parse_record_after_field heHttpHeader
-Encoding.HttpHeaderEncoding.parse_record_field heHttpHeader
-Encoding.HttpHeaderEncoding.parse_record_start heHttpHeader
-Encoding.HttpHeaderEncoding.parse_str heHttpHeader
-Encoding.HttpHeaderEncoding.parse_u64 heHttpHeader
-Encoding.HttpHeaderEncoding.rename_field heHttpHeader
-Encoding.HttpHeaderEncoding.skip_record_field heHttpHeader
 Encoding.Json.append_json_quoted_string heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_string_byte heJsonDoc,heJsonScalars,jsonToStr
 Encoding.Json.append_json_string_bytes heJsonDoc,heJsonScalars,jsonToStr
@@ -138,92 +130,6 @@ Encoding.Json.upper_first_ascii heJsonDoc,heJsonScalars
 Encoding.Json.write_dict_entry heJsonDoc
 Encoding.Json.write_record_field heJsonDoc
 Encoding.Json.write_sequence_item heJsonDoc
-Encoding.JsonEncoding.allows_trailing_commas heJsonDoc
-Encoding.JsonEncoding.encode_bool heJsonDoc
-Encoding.JsonEncoding.encode_dec heJsonScalars
-Encoding.JsonEncoding.encode_dict heJsonDoc
-Encoding.JsonEncoding.encode_f32 heJsonScalars,jsonNumberPrefix
-Encoding.JsonEncoding.encode_f64 heJsonScalars,jsonNumberPrefix
-Encoding.JsonEncoding.encode_i128 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_i16 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_i32 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_i64 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_i8 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_key_bool heJsonScalars
-Encoding.JsonEncoding.encode_key_dec heJsonScalars
-Encoding.JsonEncoding.encode_key_f32 heJsonScalars
-Encoding.JsonEncoding.encode_key_f64 heJsonScalars
-Encoding.JsonEncoding.encode_key_i128 heJsonScalars
-Encoding.JsonEncoding.encode_key_i16 heJsonScalars
-Encoding.JsonEncoding.encode_key_i32 heJsonScalars
-Encoding.JsonEncoding.encode_key_i64 heJsonScalars
-Encoding.JsonEncoding.encode_key_i8 heJsonScalars
-Encoding.JsonEncoding.encode_key_str heJsonScalars
-Encoding.JsonEncoding.encode_key_u128 heJsonScalars
-Encoding.JsonEncoding.encode_key_u16 heJsonScalars
-Encoding.JsonEncoding.encode_key_u32 heJsonScalars
-Encoding.JsonEncoding.encode_key_u64 heJsonScalars
-Encoding.JsonEncoding.encode_key_u8 heJsonScalars
-Encoding.JsonEncoding.encode_list heJsonDoc
-Encoding.JsonEncoding.encode_null heJsonDoc
-Encoding.JsonEncoding.encode_record heJsonDoc
-Encoding.JsonEncoding.encode_str heJsonDoc,heJsonScalars,jsonToStr
-Encoding.JsonEncoding.encode_tag heJsonDoc
-Encoding.JsonEncoding.encode_tuple heJsonDoc
-Encoding.JsonEncoding.encode_u128 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_u16 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_u32 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.encode_u64 heJsonScalars
-Encoding.JsonEncoding.encode_u8 heJsonDoc,heJsonScalars
-Encoding.JsonEncoding.invalid_value heJsonDoc
-Encoding.JsonEncoding.missing_field heJsonDoc
-Encoding.JsonEncoding.parse_bool heJsonDoc
-Encoding.JsonEncoding.parse_dec jsonToDec,jsonNumberPrefix
-Encoding.JsonEncoding.parse_dict_after_entry heJsonDoc
-Encoding.JsonEncoding.parse_dict_after_key heJsonScalars
-Encoding.JsonEncoding.parse_dict_next heJsonDoc
-Encoding.JsonEncoding.parse_dict_start heJsonDoc
-Encoding.JsonEncoding.parse_f32 heJsonScalars,jsonNumberPrefix
-Encoding.JsonEncoding.parse_f64 heJsonScalars,jsonNumberPrefix
-Encoding.JsonEncoding.parse_i128 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_i16 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_i32 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_i64 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_i8 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_key_bool heJsonScalars
-Encoding.JsonEncoding.parse_key_dec heJsonScalars
-Encoding.JsonEncoding.parse_key_f32 heJsonScalars
-Encoding.JsonEncoding.parse_key_f64 heJsonScalars
-Encoding.JsonEncoding.parse_key_i128 heJsonScalars
-Encoding.JsonEncoding.parse_key_i16 heJsonScalars
-Encoding.JsonEncoding.parse_key_i32 heJsonScalars
-Encoding.JsonEncoding.parse_key_i64 heJsonScalars
-Encoding.JsonEncoding.parse_key_i8 heJsonScalars
-Encoding.JsonEncoding.parse_key_str heJsonScalars
-Encoding.JsonEncoding.parse_key_u128 heJsonScalars
-Encoding.JsonEncoding.parse_key_u16 heJsonScalars
-Encoding.JsonEncoding.parse_key_u32 heJsonScalars
-Encoding.JsonEncoding.parse_key_u64 heJsonScalars
-Encoding.JsonEncoding.parse_key_u8 heJsonScalars
-Encoding.JsonEncoding.parse_list_after_item heJsonDoc
-Encoding.JsonEncoding.parse_list_next heJsonDoc
-Encoding.JsonEncoding.parse_list_start heJsonDoc
-Encoding.JsonEncoding.parse_null heJsonDoc
-Encoding.JsonEncoding.parse_record_after_field heJsonDoc
-Encoding.JsonEncoding.parse_record_field heJsonDoc
-Encoding.JsonEncoding.parse_record_start heJsonDoc
-Encoding.JsonEncoding.parse_str heJsonDoc,heJsonScalars,jsonToStr
-Encoding.JsonEncoding.parse_tag_union heJsonDoc
-Encoding.JsonEncoding.parse_tuple_end heJsonDoc
-Encoding.JsonEncoding.parse_tuple_next heJsonDoc
-Encoding.JsonEncoding.parse_tuple_start heJsonDoc
-Encoding.JsonEncoding.parse_u128 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_u16 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_u32 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.parse_u64 jsonNumberPrefix,jsonToU64
-Encoding.JsonEncoding.parse_u8 heJsonDoc,jsonNumberPrefix
-Encoding.JsonEncoding.rename_field heJsonDoc
-Encoding.JsonEncoding.skip_record_field heJsonDoc
 Encoding.ParseTagUnionSpec.parse heJsonDoc
 F32.decode heCodecDispatch
 F32.encode heCodecDispatch
@@ -284,3 +190,102 @@ U8.decode heCodecDispatch
 U8.encode heCodecDispatch
 U8.encoder_for heJsonDoc,heJsonScalars,jsonNumberPrefix
 U8.parser_for heJsonDoc,heJsonScalars,jsonNumberPrefix
+# Internal codec methods. Encoding.JsonEncoding and Encoding.HttpHeaderEncoding
+# are internal builtin types (CIR.builtinTypeIsInternal): Roc code cannot name
+# them and `roc docs --builtins` omits them, so they are not public functions
+# and need no entry. Derived codecs reach them through Json and HttpHeader;
+# the targets that do so are recorded here for reference.
+# Encoding.HttpHeaderEncoding.missing_field heHttpHeader
+# Encoding.HttpHeaderEncoding.parse_record_after_field heHttpHeader
+# Encoding.HttpHeaderEncoding.parse_record_field heHttpHeader
+# Encoding.HttpHeaderEncoding.parse_record_start heHttpHeader
+# Encoding.HttpHeaderEncoding.parse_str heHttpHeader
+# Encoding.HttpHeaderEncoding.parse_u64 heHttpHeader
+# Encoding.HttpHeaderEncoding.rename_field heHttpHeader
+# Encoding.HttpHeaderEncoding.skip_record_field heHttpHeader
+# Encoding.JsonEncoding.allows_trailing_commas heJsonDoc
+# Encoding.JsonEncoding.encode_bool heJsonDoc
+# Encoding.JsonEncoding.encode_dec heJsonScalars
+# Encoding.JsonEncoding.encode_dict heJsonDoc
+# Encoding.JsonEncoding.encode_f32 heJsonScalars,jsonNumberPrefix
+# Encoding.JsonEncoding.encode_f64 heJsonScalars,jsonNumberPrefix
+# Encoding.JsonEncoding.encode_i128 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_i16 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_i32 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_i64 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_i8 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_key_bool heJsonScalars
+# Encoding.JsonEncoding.encode_key_dec heJsonScalars
+# Encoding.JsonEncoding.encode_key_f32 heJsonScalars
+# Encoding.JsonEncoding.encode_key_f64 heJsonScalars
+# Encoding.JsonEncoding.encode_key_i128 heJsonScalars
+# Encoding.JsonEncoding.encode_key_i16 heJsonScalars
+# Encoding.JsonEncoding.encode_key_i32 heJsonScalars
+# Encoding.JsonEncoding.encode_key_i64 heJsonScalars
+# Encoding.JsonEncoding.encode_key_i8 heJsonScalars
+# Encoding.JsonEncoding.encode_key_str heJsonScalars
+# Encoding.JsonEncoding.encode_key_u128 heJsonScalars
+# Encoding.JsonEncoding.encode_key_u16 heJsonScalars
+# Encoding.JsonEncoding.encode_key_u32 heJsonScalars
+# Encoding.JsonEncoding.encode_key_u64 heJsonScalars
+# Encoding.JsonEncoding.encode_key_u8 heJsonScalars
+# Encoding.JsonEncoding.encode_list heJsonDoc
+# Encoding.JsonEncoding.encode_null heJsonDoc
+# Encoding.JsonEncoding.encode_record heJsonDoc
+# Encoding.JsonEncoding.encode_str heJsonDoc,heJsonScalars,jsonToStr
+# Encoding.JsonEncoding.encode_tag heJsonDoc
+# Encoding.JsonEncoding.encode_tuple heJsonDoc
+# Encoding.JsonEncoding.encode_u128 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_u16 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_u32 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.encode_u64 heJsonScalars
+# Encoding.JsonEncoding.encode_u8 heJsonDoc,heJsonScalars
+# Encoding.JsonEncoding.invalid_value heJsonDoc
+# Encoding.JsonEncoding.missing_field heJsonDoc
+# Encoding.JsonEncoding.parse_bool heJsonDoc
+# Encoding.JsonEncoding.parse_dec jsonToDec,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_dict_after_entry heJsonDoc
+# Encoding.JsonEncoding.parse_dict_after_key heJsonScalars
+# Encoding.JsonEncoding.parse_dict_next heJsonDoc
+# Encoding.JsonEncoding.parse_dict_start heJsonDoc
+# Encoding.JsonEncoding.parse_f32 heJsonScalars,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_f64 heJsonScalars,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_i128 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_i16 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_i32 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_i64 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_i8 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_key_bool heJsonScalars
+# Encoding.JsonEncoding.parse_key_dec heJsonScalars
+# Encoding.JsonEncoding.parse_key_f32 heJsonScalars
+# Encoding.JsonEncoding.parse_key_f64 heJsonScalars
+# Encoding.JsonEncoding.parse_key_i128 heJsonScalars
+# Encoding.JsonEncoding.parse_key_i16 heJsonScalars
+# Encoding.JsonEncoding.parse_key_i32 heJsonScalars
+# Encoding.JsonEncoding.parse_key_i64 heJsonScalars
+# Encoding.JsonEncoding.parse_key_i8 heJsonScalars
+# Encoding.JsonEncoding.parse_key_str heJsonScalars
+# Encoding.JsonEncoding.parse_key_u128 heJsonScalars
+# Encoding.JsonEncoding.parse_key_u16 heJsonScalars
+# Encoding.JsonEncoding.parse_key_u32 heJsonScalars
+# Encoding.JsonEncoding.parse_key_u64 heJsonScalars
+# Encoding.JsonEncoding.parse_key_u8 heJsonScalars
+# Encoding.JsonEncoding.parse_list_after_item heJsonDoc
+# Encoding.JsonEncoding.parse_list_next heJsonDoc
+# Encoding.JsonEncoding.parse_list_start heJsonDoc
+# Encoding.JsonEncoding.parse_null heJsonDoc
+# Encoding.JsonEncoding.parse_record_after_field heJsonDoc
+# Encoding.JsonEncoding.parse_record_field heJsonDoc
+# Encoding.JsonEncoding.parse_record_start heJsonDoc
+# Encoding.JsonEncoding.parse_str heJsonDoc,heJsonScalars,jsonToStr
+# Encoding.JsonEncoding.parse_tag_union heJsonDoc
+# Encoding.JsonEncoding.parse_tuple_end heJsonDoc
+# Encoding.JsonEncoding.parse_tuple_next heJsonDoc
+# Encoding.JsonEncoding.parse_tuple_start heJsonDoc
+# Encoding.JsonEncoding.parse_u128 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_u16 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_u32 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.parse_u64 jsonNumberPrefix,jsonToU64
+# Encoding.JsonEncoding.parse_u8 heJsonDoc,jsonNumberPrefix
+# Encoding.JsonEncoding.rename_field heJsonDoc
+# Encoding.JsonEncoding.skip_record_field heJsonDoc

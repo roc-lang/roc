@@ -497,6 +497,11 @@ I8.to_u64_wrap - owned by numconv (conversion, text or byte form)
 I8.to_u8_try - owned by numconv (conversion, text or byte form)
 I8.to_u8_wrap - owned by numconv (conversion, text or byte form)
 I8.until intRange
+Range.custom intRange
+Range.iter intRange
+Range.iter_rev intRange
+Range.len_if_known intRange
+Range.step_by intRange
 U128.abs_diff intAddSub
 U128.bitwise_and intBits
 U128.bitwise_not intBits

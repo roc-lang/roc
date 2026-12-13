@@ -18,7 +18,9 @@ Iter.next elemsIterPipeline,iterCustom
 Iter.prepended elemsIterPipeline
 Iter.product elemsIterPipeline
 Iter.single elemsIterPipeline
-Iter.step - not a function: a field of the opaque `Iter` record (`Iter(item) :: {...}`), unreachable from user code except through Iter.next, covered by elemsIterPipeline
+# Iter.step is a field of the opaque `Iter` record (`Iter(item) :: {...}`),
+# not a function, so it needs no entry. User code reaches it only through
+# Iter.next, covered by elemsIterPipeline.
 Iter.step_by elemsIterPipeline
 Iter.stream elemsIterPipeline
 Iter.sum elemsIterPipeline
