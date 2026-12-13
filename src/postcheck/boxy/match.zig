@@ -321,23 +321,22 @@ pub const Ctx = struct {
 
     pub fn tagVariantCount(self: Ctx, ty: types.TypeId) ?u32 {
         if (self.isBool(ty) catch invariant("out of memory reading a tag pattern's type")) return 2;
-        const structural = self.b.structuralType(ty) catch invariant("out of memory reading a tag pattern's type");
-        if (!(self.tagsKnown(structural) catch invariant("out of memory reading a tag pattern's type"))) return null;
+        if (!(self.tagsKnown(ty) catch invariant("out of memory reading a tag pattern's type"))) return null;
         return @intCast((self.unionTags(ty) catch invariant("out of memory reading a tag pattern's type")).len);
     }
 
     pub fn tagTestKind(self: Ctx, ty: types.TypeId) match_tree.TestKind {
-        const structural = self.b.structuralType(ty) catch invariant("out of memory reading a tag pattern's type");
         // A union whose tags this worker knows is switched on by its
         // discriminant; one whose row only its descriptor knows is tested
         // by name.
-        return if (self.tagsKnown(structural) catch invariant("out of memory reading a tag pattern's type")) .tag else .tag_name;
+        return if (self.tagsKnown(ty) catch invariant("out of memory reading a tag pattern's type")) .tag else .tag_name;
     }
 
-    /// Whether this worker knows every tag of the union `structural` and
-    /// its discriminant: its representation is closed, or its row is.
-    fn tagsKnown(self: Ctx, structural: types.TypeId) Allocator.Error!bool {
-        return try self.b.closed(structural) or try self.b.rowClosedUnion(structural) != null;
+    /// Whether this worker knows every tag of the union `ty` and its
+    /// discriminant: its representation is closed, or its row is, so its
+    /// discriminants are the constants `Builder.tagIndex` gives.
+    fn tagsKnown(self: Ctx, ty: types.TypeId) Allocator.Error!bool {
+        return try self.b.closed(try self.b.structuralType(ty)) or try self.b.rowClosedUnion(ty) != null;
     }
 
     pub fn recordRest(self: Ctx, pat: PatternId, _: types.TypeId) Allocator.Error!?SubPat {

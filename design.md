@@ -29435,7 +29435,7 @@ declarations, then one explicit discriminant read must feed a switch: a
 its layout is known only by descriptor. A descriptor read yields the same
 label-order position the callee's `dyn.tag` constructed with an immediate,
 and the caller's match switches on immediate positions only when the row is
-closed, so its switch values name the published rows exactly. A join
+closed, so its switch values are exactly the callee's outcome discriminants. A join
 declaration executes only its remainder, so the walk continues there; a
 statement `match` over a call result declares its merge join before switching.
 Each explicit switch arm is
