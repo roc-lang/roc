@@ -85,17 +85,19 @@ fn fastestRun(
     return fastest;
 }
 
-fn declineShorthandRef(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: usize) (Allocator.Error || error{WriteFailed})!?usize {
+fn declineShorthandRef(_: *const anyopaque, _: *std.Io.Writer, _: []const u8, _: usize, _: bool) (Allocator.Error || error{WriteFailed})!?usize {
     return null;
 }
 
 fn renderAsDocComment(gpa: Allocator, line: []const u8) GrowthError!void {
     var aw = std.Io.Writer.Allocating.init(gpa);
     defer aw.deinit();
+    var slugger = render_markdown.Slugger.init(gpa);
+    defer slugger.deinit();
     try render_markdown.renderDocComment(&aw.writer, gpa, line, "", .{
         .ctx = undefined, // declineShorthandRef needs no context
         .render = declineShorthandRef,
-    });
+    }, &slugger, "thing");
 }
 
 fn titleAsPlainText(gpa: Allocator, line: []const u8) GrowthError!void {
