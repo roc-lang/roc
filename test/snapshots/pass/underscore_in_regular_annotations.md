@@ -94,9 +94,9 @@ UNUSED VARIABLE - underscore_in_regular_annotations.md:9:12:9:16
 			(annotated symbol-unqualified "list")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_list")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "underscore_in_regular_annotations.md") (start 9 12) (end 9 16) (annotation error) (line-text "process = |list| \"processed\"")))))
 ~~~
