@@ -236,6 +236,18 @@ sample = |n| List.repeat(0.U8, n).map_with_index(|_, k| ((k * 7 + 3) % 256).to_u
 example : Str, List(U8), U8, U8, U8, U64 -> Fuzz.Example(Input)
 example = |name, steps, fixed, op, shape, n| Fuzz.example({ name, revision: "1", make: || { steps, fixed, op, shape, knob: n * 3 + 1, pieces: sample(n) } })
 
+## Text that every slicing operation shortens: whitespace on both sides for
+## the trims, a leading `a` and a trailing `-` for the prefix and suffix
+## drops, in unique and shared storage.
+edges : List(Fuzz.Example(Input))
+edges = {
+	middle = [1.U8, 2, 7, 8, 9, 3, 1, 2, 7, 8, 9, 3, 1, 2, 7, 8, 9, 3, 1, 2, 7, 8, 9, 3]
+	spaced = [5, 6, 5].concat(middle).concat([6, 5])
+	marked = [0].concat(middle).concat([11])
+	[(3, spaced), (4, spaced), (5, spaced), (7, marked), (8, marked), (9, marked)].join_map(|(op, text)|
+		[0.U8, 2].map(|shape| Fuzz.example({ name: "edge op ${op.to_str()} shape ${shape.to_str()}", revision: "1", make: || { steps: [op, 24], fixed: 0, op, shape, knob: 1, pieces: text } })))
+}
+
 ## Uppercase a string n times through a box and a dying record: in place
 ## this is linear, a copy per step would be quadratic.
 churn : U64 -> U64
@@ -252,7 +264,7 @@ target = Star.suite([
 	Fuzz.target_with!({
 		name: "ctxStr",
 		generator: Verdict.input(Fuzz.list(Fuzz.u8, 200), |steps, fixed, op, shape, knob, indices| { steps, fixed, op, shape, knob, pieces: indices }),
-		examples: Verdict.examples(ops.len(), example),
+		examples: Verdict.examples(ops.len(), example).concat(edges),
 		test!,
 		show: Str.inspect,
 	}).with_goals(Verdict.goals.concat(ops.map(op_name)).concat(["heap", "small", "mutant:leaked alias", "mutant:late drop", "mutant:alias write", "mutant:skipped op"])),
