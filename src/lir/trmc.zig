@@ -262,6 +262,79 @@ test "trmc per-proc and serial TCE preserve metadata and no-op procs" {
     }
 }
 
+test "TCE loop carries only the parameters some tail call changes" {
+    const allocator = std.testing.allocator;
+    var store = LirStore.init(allocator);
+    defer store.deinit();
+    var layouts = try layout_mod.Store.init(allocator, @import("base").target.TargetUsize.native);
+    defer layouts.deinit();
+    const kept = try store.addLocal(.{ .layout_idx = .u64 });
+    const counter = try store.addLocal(.{ .layout_idx = .u64 });
+    const kept_alias = try store.addLocal(.{ .layout_idx = .u64 });
+    const next_counter = try store.addLocal(.{ .layout_idx = .u64 });
+    const result = try store.addLocal(.{ .layout_idx = .u64 });
+    const proc_id = try store.addProcSpec(.{
+        .identity = LIR.ProcIdentity.forTest(@intCast(store.procSpecCount())),
+        .name = store.freshSyntheticSymbol(),
+        .args = try store.addLocalSpan(&.{ kept, counter }),
+        .frame_locals = try store.addLocalSpan(&.{ kept, counter, kept_alias, next_counter, result }),
+        .ret_layout = .u64,
+    }, .none);
+    var builder = core.TailCallBuilder.init(allocator, proc_id);
+    defer builder.deinit();
+    store.tail_call_builder = &builder;
+    // f(kept, counter) = { kept_alias = kept; next_counter = 1; f(kept_alias, next_counter) }
+    const ret = try store.addCFStmt(.{ .ret = .{ .value = result } }, .test_fixture);
+    const call = try store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = proc_id,
+        .args = try store.addLocalSpan(&.{ kept_alias, next_counter }),
+        .next = ret,
+    } }, .test_fixture);
+    const one = try store.addCFStmt(.{ .assign_literal = .{
+        .target = next_counter,
+        .value = .{ .i64_literal = .{ .value = 1, .layout_idx = .u64 } },
+        .next = call,
+    } }, .test_fixture);
+    const alias = try store.addCFStmt(.{ .assign_ref = .{
+        .target = kept_alias,
+        .op = .local(kept),
+        .next = one,
+    } }, .test_fixture);
+    store.getProcSpecPtr(proc_id).body = .some(alias);
+    const sites = try builder.finish(&store);
+    store.getProcSpecPtr(proc_id).tail_calls = .of(sites);
+    store.tail_call_builder = null;
+    try prepareLayouts(&store, &layouts);
+    try run(&store, &layouts);
+
+    const proc = store.getProcSpec(proc_id);
+    try std.testing.expectEqual(LIR.TailTransform.tce, proc.tail_transform);
+    const join = store.getCFStmtImmediate(proc.body.get().?).join;
+    const params = store.getLocalSpan(join.params);
+    try std.testing.expectEqual(@as(usize, 1), params.len);
+    try std.testing.expectEqual(counter, GuardedList.at(params, 0));
+    // The loop-back writes the counter and nothing else.
+    var cursor = alias;
+    var writes: usize = 0;
+    while (true) {
+        switch (store.getCFStmtImmediate(cursor).*) {
+            .set_local => |write| {
+                try std.testing.expectEqual(counter, write.target);
+                writes += 1;
+                cursor = write.next;
+            },
+            .jump => |jump| {
+                try std.testing.expectEqual(join.id, jump.target);
+                break;
+            },
+            inline .assign_ref, .assign_literal => |assign| cursor = assign.next,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), writes);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Detection
 // ═══════════════════════════════════════════════════════════════════════════

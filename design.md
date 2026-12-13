@@ -30525,10 +30525,13 @@ has to run before the call. When the helper never reads that field, the call
 observes nothing the take gave away, so the caller can take it first and lend
 the helper the rest.
 
-After borrow inference, ARC solves, for each borrowed parameter of a
-procedure whose signature is not pinned, whose layout is a plain struct with
-refcounted fields and at most 64 ownership slots, the ownership slots its
-body may read (`arc_read_slots.zig`):
+Dismantling solves, for each borrowed parameter of a procedure whose
+signature is not pinned, whose layout is a plain struct with refcounted
+fields and at most 64 ownership slots, the ownership slots its body may read
+(`arc_read_slots.zig`). It reads them off the candidate its one
+classification scan builds for the parameter, which already records each of
+its field reads with its slots, each whole use, each result lent from it, and
+any occurrence that disqualifies it, so no further walk over any body runs:
 
 - a field read of the parameter, or of a borrowed same-layout `ref.local`
   alias of it, reads the slots of that field;
@@ -30536,7 +30539,7 @@ body may read (`arc_read_slots.zig`):
   read slots, when the callee has a row for it, the parameter's layout is
   the callee parameter's, and the callee does not lend that position back
   through a borrowed return;
-- any other use reads every slot.
+- any other use, a lent result included, reads every slot.
 
 The rows are the least fixed point of those equations over the call graph,
 so a recursive helper that only forwards the parameter reads only what its

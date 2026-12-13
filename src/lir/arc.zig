@@ -629,7 +629,6 @@ pub fn insert(store: *LirStore, layouts: *const layout_mod.Store, options: Inser
     );
     defer solution.deinit();
     inserter.solution = &solution;
-    try arc_read_slots.solve(store.allocator, store, layouts, local_contains_refcounted, &solution);
     step_started = timingLap(timing, step_started, .solve);
 
     var dismantle_metrics: arc_dismantle.TaskMetrics = .{};
@@ -11706,6 +11705,74 @@ test "RC complete take keeps the root live for a later RC read through a borrowe
     // stored unit; the second read has no later use and moves that unit.
     try testing.expect(f.countRc(first, .incref) >= 1);
     try testing.expectEqual(@as(usize, 0), f.countRc(second, .incref));
+}
+
+/// Builds `caller() { pair = {[], []}; taken = pair.0; grown = consume(taken);
+/// n = helper(pair); {grown, pair.1} }`, where `helper` borrows the pair and
+/// reads only field `helper_reads`, directly or (with `forwarded`) through
+/// another borrowing procedure. Returns the retains of `taken`.
+fn retainsBeforeBorrowedCall(helper_reads: u32, forwarded: bool) Allocator.Error!usize {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const param = try f.local(f.pair_list);
+    const read = try f.local(f.list_i64);
+    const read_count = try f.local(.i64);
+    const helper_ret = try f.ret(read_count);
+    const helper_one = try f.assignI64(read_count, 1, helper_ret);
+    const helper_body = try f.assignRefField(read, param, helper_reads, helper_one);
+    var helper = try f.addProc(&.{param}, helper_body, .i64);
+    if (forwarded) {
+        const outer_param = try f.local(f.pair_list);
+        const outer_result = try f.local(.i64);
+        const outer_ret = try f.ret(outer_result);
+        const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = outer_result,
+            .proc = helper,
+            .args = try f.span(&.{outer_param}),
+            .next = outer_ret,
+        } }, .test_fixture);
+        helper = try f.addProc(&.{outer_param}, outer_call, .i64);
+    }
+
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const grown = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const other = try f.local(f.list_i64);
+    const result = try f.local(f.pair_list);
+    const ret = try f.ret(result);
+    const rebuild = try f.assignStruct(result, &.{ grown, other }, ret);
+    const read_other = try f.assignRefField(other, pair, 1, rebuild);
+    const call_helper = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.span(&.{pair}),
+        .next = read_other,
+    } }, .test_fixture);
+    const consume = try f.assignCall(grown, &.{taken}, call_helper);
+    const take = try f.assignRefField(taken, pair, 0, consume);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, take);
+    const make_right = try f.assignList(right, &.{}, make_pair);
+    const make_left = try f.assignList(left, &.{}, make_right);
+    _ = try f.addProc(&.{}, make_left, f.pair_list);
+    try f.run();
+    return f.countRc(taken, .incref);
+}
+
+test "RC field take runs before a borrowed call whose callee never reads the field" {
+    try testing.expectEqual(@as(usize, 0), try retainsBeforeBorrowedCall(1, false));
+}
+
+test "RC field take runs before a borrowed call that forwards to a callee never reading the field" {
+    try testing.expectEqual(@as(usize, 0), try retainsBeforeBorrowedCall(1, true));
+}
+
+test "RC field take waits for a borrowed call whose callee reads the field" {
+    try testing.expectEqual(@as(usize, 1), try retainsBeforeBorrowedCall(0, false));
+    try testing.expectEqual(@as(usize, 1), try retainsBeforeBorrowedCall(0, true));
 }
 
 test "RC field takes apply to a record rebuilt on every loop iteration" {

@@ -12142,3 +12142,81 @@ test "certify dynamic erased call retains the explicit ownership source across a
     _ = try f.addProc(&.{owner}, body, callable);
     try f.certify();
 }
+
+/// Certifies `caller() { pair = {a, b}; x = take pair.0; release x;
+/// n = helper(pair); y = take pair.1; release y; n }`, where `helper`
+/// borrows the pair and reads field `helper_reads`, under a signature
+/// table that gives `helper` the read-slot row `row_slots`, if any.
+fn certifyBorrowedCallAfterTake(f: *CertifyTest, helper_reads: u32, row_slots: ?u64) CertifyError!void {
+    const param = try f.local(f.pair_str);
+    const read = try f.local(.str);
+    const read_count = try f.local(.i64);
+    const helper_ret = try f.ret(read_count);
+    const helper_one = try f.assignI64(read_count, helper_ret);
+    const helper_body = try fieldReadStmt(f, read, param, helper_reads, helper_one);
+    const helper = try f.addProc(&.{param}, helper_body, .i64);
+
+    const a = try f.local(.str);
+    const b = try f.local(.str);
+    const pair = try f.local(f.pair_str);
+    const x = try f.local(.str);
+    const y = try f.local(.str);
+    const count = try f.local(.i64);
+    const ret = try f.ret(count);
+    const release_y = try f.decrefStmt(y, .str, ret);
+    const take_y = try takeFieldStmt(f, y, pair, 1, release_y);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = helper,
+        .args = try f.store.addLocalSpan(&.{pair}),
+        .next = take_y,
+    } }, .test_fixture);
+    const release_x = try f.decrefStmt(x, .str, call);
+    const take_x = try takeFieldStmt(f, x, pair, 0, release_x);
+    const make_pair = try f.store.addCFStmt(.{ .assign_struct = .{
+        .target = pair,
+        .fields = try f.store.addLocalSpan(&.{ a, b }),
+        .next = take_x,
+    } }, .test_fixture);
+    const assign_b = try f.assignStr(b, make_pair);
+    const body = try f.assignStr(a, assign_b);
+    _ = try f.addProc(&.{}, body, .i64);
+
+    var sigs: [2]arc_sig.RcSig = .{ .{}, .{} };
+    sigs[@backingInt(helper)] = .{ .borrowed_params = 1 };
+    const rows = [_]arc_sig.ParamReadSlots{.{ .position = 0, .slots = row_slots orelse 0 }};
+    var spans: [2]arc_sig.ReadSlotSpan = .{ .empty, .empty };
+    if (row_slots != null) spans[@backingInt(helper)] = .{ .start = 0, .len = 1 };
+    return certifyStore(f.allocator, &f.store, &f.layouts, .{
+        .sigs = &sigs,
+        .read_slots = &rows,
+        .read_slot_spans = &spans,
+    }, &.{}, &f.diag);
+}
+
+test "certify accepts a borrowed call after a take of a field its callee never reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try certifyBorrowedCallAfterTake(&f, 1, 0b10);
+}
+
+test "certify flags a borrowed call after a take of a field its callee's row names" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 0, 0b01));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+}
+
+test "certify flags a borrowed call after a take when the callee has no read-slot row" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 1, null));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "may read slot 0") != null);
+}
+
+test "certify flags a read-slot row that omits a slot its body reads" {
+    var f = try CertifyTest.init(testing.allocator);
+    defer f.deinit();
+    try testing.expectError(error.Certification, certifyBorrowedCallAfterTake(&f, 0, 0b10));
+    try testing.expect(std.mem.find(u8, f.diag.message(), "read-slot row omits") != null);
+}

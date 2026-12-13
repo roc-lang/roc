@@ -26,6 +26,7 @@ const layout_mod = @import("layout");
 const arc_sig = @import("arc_sig.zig");
 const arc_solve = @import("arc_solve.zig");
 const body_clone = @import("body_clone.zig");
+const arc_read_slots = @import("arc_read_slots.zig");
 const TaskExecutor = base.post_check_task_executor;
 
 const LIR = core.LIR;
@@ -3421,6 +3422,51 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
     return false;
 }
 
+/// The slots tracked borrowed parameter `param` reads directly, from its
+/// candidate's occurrences, and an edge for each borrowed call it forwards
+/// the parameter to. An occurrence that is neither reads every slot.
+fn summarizeParamReads(
+    gpa: Allocator,
+    analysis: *Analysis,
+    store: *const LirStore,
+    solution: *const arc_solve.Solution,
+    summary: *arc_read_slots.Summary,
+    entry_index: u32,
+    param: LIR.LocalId,
+) Error!void {
+    const entry = &summary.entries.items[entry_index];
+    const index = @backingInt(param);
+    switch (analysis.state[index]) {
+        // Nothing mentions the parameter.
+        .unknown => return,
+        .candidate => {},
+        .ineligible, .transparent_alias, .view => return entry.readsAll(),
+    }
+    const candidate = analysis.candidates.getPtr(index).?;
+    if (candidate.disqualified or candidate.lent_results.items.len != 0) return entry.readsAll();
+    for (candidate.reads.items) |read| entry.mask |= slotRangeMask(read.slots);
+    for (candidate.equivalenced_reads.items) |deferred| entry.mask |= slotRangeMask(deferred.read.slots);
+    for (candidate.whole_uses.items) |stmt| {
+        const call = switch (store.getCFStmtImmediate(stmt).*) {
+            .assign_call => |call| call,
+            else => return entry.readsAll(),
+        };
+        const args = store.getLocalSpan(call.args);
+        for (0..GuardedList.borrowLen(args)) |position| {
+            const arg = GuardedList.at(args, position);
+            if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
+            const target = summary.forwardTarget(store, solution, call.proc, arg, position) orelse return entry.readsAll();
+            try summary.edges.append(gpa, .{ .from = entry_index, .to = target });
+        }
+    }
+}
+
+fn slotRangeMask(range: SlotRange) u64 {
+    if (range.count == 0 or range.first >= 64) return 0;
+    const width = @min(range.count, 64 - range.first);
+    return arc_read_slots.allSlots(width) << @intCast(range.first);
+}
+
 /// The pieces a whole use of container `local` observes: every piece, except
 /// at a direct call passing the container only at borrowed positions whose
 /// callee reads only some of its slots, which observes the pieces holding
@@ -3866,6 +3912,26 @@ pub fn compute(
     var own_counts_it = analysis.candidates.valueIterator();
     while (own_counts_it.next()) |candidate| {
         candidate.own_read_count = @intCast(candidate.reads.items.len);
+    }
+
+    // Classification recorded every occurrence of each borrowed struct
+    // parameter on its candidate, which is all its read slots need (design.md
+    // "Borrowed Read Slots"). Solving them here, before any candidate, lets
+    // a whole use by a borrowed call observe only what its callee reads.
+    {
+        var summary = try arc_read_slots.Summary.init(gpa, store, layouts, rc_local, solution);
+        defer summary.deinit(gpa);
+        for (0..summary.first_entry.len - 1) |proc_index| {
+            const first = summary.first_entry[proc_index];
+            const count = summary.first_entry[proc_index + 1] - first;
+            if (count == 0) continue;
+            const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
+            for (first..first + count) |entry_index| {
+                const param = GuardedList.at(params, summary.entries.items[entry_index].position);
+                try summarizeParamReads(gpa, &analysis, store, solution, &summary, @intCast(entry_index), param);
+            }
+        }
+        try summary.publish(gpa, store, layouts, solution);
     }
 
     // Second phase: verify the surviving candidates' read shapes and spines,
