@@ -1844,9 +1844,16 @@ fn computeOutcomeRestitution(
                         }
                         if (!valid) break;
                     },
-                    .assign_call_erased => {
-                        valid = false;
-                        break;
+                    .assign_call_erased => |assign_stmt| {
+                        // An erased call takes its closure's unit and its
+                        // argument records, as an all-owned direct call does.
+                        const assign = store.stmtRow(assign_stmt.data);
+                        if (!consumeOutcomeLocal(solution, active_param, &next_state.present, LIR.erasedCallOwner(assign)) or
+                            !consumeOutcomeSpan(store, solution, active_param, &next_state.present, assign.args))
+                        {
+                            valid = false;
+                            break;
+                        }
                     },
                     .assign_packed_erased_fn => |assign_stmt| {
                         const assign = store.stmtRow(assign_stmt.data);
@@ -1964,8 +1971,15 @@ fn computeOutcomeRestitution(
                                 }
                             },
                             .call_erased => {
-                                valid = false;
-                                break;
+                                const call = op.call_erased;
+                                if (!consumeOutcomeLocal(solution, active_param, &next_state.present, LIR.erasedCallOwner(call))) {
+                                    valid = false;
+                                    break;
+                                }
+                                if (call.args) |args| if (!consumeOutcomeLocal(solution, active_param, &next_state.present, args)) {
+                                    valid = false;
+                                    break;
+                                };
                             },
                         }
                     },
