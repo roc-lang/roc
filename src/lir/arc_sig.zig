@@ -143,6 +143,14 @@ pub const RcSig = struct {
     /// leaves the caller's argument with exactly the holders it had.
     /// ABI-pinned signatures claim none.
     read_only_params: ParamMask = 0,
+    /// Bit i set means owned argument position i may reach a runtime
+    /// uniqueness check: the body consumes the parameter's unit, directly or
+    /// through pure same-value aliases, at an operand an operation may check
+    /// at runtime (`RcEffect.may_runtime_uniqueness_check_args`) or at an
+    /// owned argument position of a direct callee whose signature sets that
+    /// position's bit. A caller holding a borrow of the argument across the
+    /// call keeps the argument's count above 1 there, and the check copies.
+    checked_params: ParamMask = 0,
     /// Bit i set means argument position i is treated as born-unique inside
     /// the proc body: the call site proved its dying argument unique, so
     /// runtime uniqueness checks that consume the parameter go check-free.
