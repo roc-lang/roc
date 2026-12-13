@@ -36,7 +36,7 @@ test "issue 13611: a stored handler's captures name a phantom variable no use fi
         \\    cells = Mini.store.cells
         \\
         \\    program : Lib.Program
-        \\    program = Lib.program_store(|_| Mini.store, |_| page)
+        \\    program = Lib.program_store(|| Mini.store, || page)
         \\}
         \\
         \\page : Lib.Elem(Lib.Root(_))
@@ -51,10 +51,10 @@ test "issue 13611: a stored handler's captures name a phantom variable no use fi
         \\
         \\import Lib
         \\
-        \\main_for_host! : {} => Str
-        \\main_for_host! = |_| {
+        \\main_for_host! : () => Str
+        \\main_for_host! = || {
         \\    run = main.run
-        \\    run({})
+        \\    run()
         \\}
     });
     try tmp_dir.dir.writeFile(io, .{ .sub_path = "platform/Lib.roc", .data =
@@ -97,35 +97,35 @@ test "issue 13611: a stored handler's captures name a phantom variable no use fi
         \\        }
         \\    }
         \\
-        \\    HandlerOf(ctx, p) := { run : (ctx, p -> ctx) }
+        \\    HandlerOf(ctx) := { run : (ctx -> ctx) }
         \\
-        \\    store_handler : (p -> List(Write(st))) -> HandlerOf(ctx, p)
+        \\    store_handler : (() -> List(Write(st))) -> HandlerOf(ctx)
         \\        where [ctx.store : () -> StoreReach(ctx, st)]
         \\    store_handler = |decide| {
         \\        Ctx : ctx
         \\        store_over = Ctx.store().over
-        \\        { run: |e, p| store_over(e, |st| decide(p).fold(st, |acc, w| (w.apply)(acc))) }
+        \\        { run: |e| store_over(e, |st| decide().fold(st, |acc, w| (w.apply)(acc))) }
         \\    }
         \\
-        \\    does : List(Write(st)) -> HandlerOf(ctx, p)
+        \\    does : List(Write(st)) -> HandlerOf(ctx)
         \\        where [ctx.store : () -> StoreReach(ctx, st)]
-        \\    does = |writes| store_handler(|_| writes)
+        \\    does = |writes| store_handler(|| writes)
         \\
-        \\    Elem(ctx) := { clicks : List(HandlerOf(ctx, {})) }
+        \\    Elem(ctx) := { clicks : List(HandlerOf(ctx)) }
         \\
-        \\    button : HandlerOf(ctx, {}) -> Elem(ctx)
+        \\    button : HandlerOf(ctx) -> Elem(ctx)
         \\    button = |h| { clicks: [h] }
         \\
-        \\    Program := { run : ({} -> Str) }
+        \\    Program := { run : (() -> Str) }
         \\
-        \\    program_store : ({} -> Store(st, h)), ({} -> Elem(Root(st))) -> Program
+        \\    program_store : (() -> Store(st, h)), (() -> Elem(Root(st))) -> Program
         \\    program_store = |mk, page| {
-        \\        run: |_| {
-        \\            st = mk({})
-        \\            elem = page({})
+        \\        run: || {
+        \\            st = mk()
+        \\            elem = page()
         \\            root = elem.clicks.fold(Root.{ store: st.init }, |r, h| {
         \\                run = h.run
-        \\                run(r, {})
+        \\                run(r)
         \\            })
         \\            { store: _ } = root
         \\            "done"

@@ -34,14 +34,14 @@ test "issue 13620: a function-holding constant reads a polymorphic constant's cl
         \\    store = Lib.store_of(Vis, Lib.cell(Hidden))
         \\    cells = Mini.store.cells
         \\
-        \\    view : {} -> Lib.Signal(_, Str)
-        \\    view = |_| Mini.cells.late.signal().map(|s| match s {
+        \\    view : () -> Lib.Signal(_, Str)
+        \\    view = || Mini.cells.late.signal().map(|s| match s {
         \\        Shown => "shown"
         \\        Hidden => "hidden"
         \\    })
         \\
         \\    program : Lib.Program
-        \\    program = Lib.program_store(|_| Mini.store, |_| Mini.view({}))
+        \\    program = Lib.program_store(|| Mini.store, || Mini.view())
         \\}
     });
     try tmp_dir.dir.writeFile(io, .{ .sub_path = "platform/main.roc", .data =
@@ -53,10 +53,10 @@ test "issue 13620: a function-holding constant reads a polymorphic constant's cl
         \\
         \\import Lib
         \\
-        \\main_for_host! : {} => Str
-        \\main_for_host! = |_| {
+        \\main_for_host! : () => Str
+        \\main_for_host! = || {
         \\    run = main.run
-        \\    run({})
+        \\    run()
         \\}
     });
     try tmp_dir.dir.writeFile(io, .{ .sub_path = "platform/Lib.roc", .data =
@@ -90,13 +90,13 @@ test "issue 13620: a function-holding constant reads a polymorphic constant's cl
         \\    cell : a -> Cells(whole, a, { late : Cell(whole, a) })
         \\    cell = |init| { init, count: 1, make: |_base, get| { late: { get } } }
         \\
-        \\    Program := { run : ({} -> Str) }
+        \\    Program := { run : (() -> Str) }
         \\
-        \\    program_store : ({} -> Store(st, h)), ({} -> Signal(st, Str)) -> Program
+        \\    program_store : (() -> Store(st, h)), (() -> Signal(st, Str)) -> Program
         \\    program_store = |mk, v| {
-        \\        run: |_| {
-        \\            st = mk({})
-        \\            r = v({}).read
+        \\        run: || {
+        \\            st = mk()
+        \\            r = v().read
         \\            r(st.init)
         \\        },
         \\    }
