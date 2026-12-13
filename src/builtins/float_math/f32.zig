@@ -627,6 +627,12 @@ test "F32 power to -0.5 stays within one ULP" {
     }
 }
 
+test "F32 power of -1 is 1 or -1 for every integer exponent" {
+    try std.testing.expectEqual(@as(f32, 1.0), pow(-1.0, 1e20));
+    try std.testing.expectEqual(@as(f32, 1.0), pow(-1.0, -1e20));
+    try std.testing.expectEqual(@as(f32, -1.0), pow(-1.0, 16777215.0));
+}
+
 test "deterministic F32 result bits" {
     try std.testing.expectEqual(@as(u32, 0x3f57_6aa5), @as(u32, @bitCast(sin(1.0))));
     try std.testing.expectEqual(@as(u32, 0x3f0a_5140), @as(u32, @bitCast(cos(1.0))));

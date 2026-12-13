@@ -323,6 +323,19 @@ test "F64 power special cases" {
     try std.testing.expectEqual(negative_infinity, pow(negative_infinity, 3.0));
     try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(pow(negative_infinity, -3.0))));
     try std.testing.expect(std.math.isNan(pow(-1.0, 0.5)));
+    try std.testing.expect(std.math.isNan(pow(-1.0, 2.5)));
+    try std.testing.expectEqual(@as(f64, -1.0), pow(-1.0, 3.0));
+    try std.testing.expectEqual(@as(f64, -1.0), pow(-1.0, 9007199254740991.0));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, negative_infinity));
+}
+
+test "F64 power of -1 to an exponent beyond 2^64 is 1" {
+    // Every float of magnitude above 2^53 is an even integer. The kernel's
+    // "|exponent| > 2^64 must overflow" branch returned inf or 0 for these.
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1e20));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, -1e20));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, 1.7976931348623157e308));
+    try std.testing.expectEqual(@as(f64, 1.0), pow(-1.0, -1.7976931348623157e308));
 }
 
 test "F64 power to -0.5 stays within one ULP" {
