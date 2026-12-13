@@ -6138,8 +6138,11 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
     compiler_rt.root_module.addIncludePath(afl_src.path("include"));
     compiler_rt.root_module.addIncludePath(afl_src.path("instrumentation"));
 
-    // The tools run on the build host, whatever the fuzz target is. Their
-    // sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
+    // The musl release ships these tools alongside the fuzzers. Using the
+    // host ABI on a glibc runner would make the bundle depend on its loader.
+    const tool_target = if (target.result.abi.isMusl()) target else hostToolTarget(b, .fast);
+
+    // The tools' sources and flags follow AFL++'s GNUmakefile (without Python and zlib).
     const tools = b.step("build-afl-tools", "Build the AFL++ command line tools into zig-out/AFLplusplus/bin");
     const bin_dir = "AFLplusplus/bin";
     const tool_flags: []const []const u8 = &.{
@@ -6173,7 +6176,7 @@ fn addVendoredAfl(b: *std.Build, target: ResolvedTarget) ?VendoredAfl {
         const tool = b.addExecutable(.{
             .name = spec.name,
             .root_module = b.createModule(.{
-                .target = hostToolTarget(b, .fast),
+                .target = tool_target,
                 .optimize = .fast,
                 .link_libc = true,
             }),
