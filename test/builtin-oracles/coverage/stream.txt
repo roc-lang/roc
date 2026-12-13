@@ -1,0 +1,16 @@
+Stream.collect! elemsStreamPipeline,streamCustomCollect
+Stream.custom elemsStreamPipeline,streamCustomCollect,streamCustomBadHint,streamCustomLeaks
+Stream.drop_first elemsStreamPipeline
+Stream.drop_if elemsStreamPipeline
+Stream.fold! elemsStreamPipeline
+Stream.for_each! elemsStreamPipeline
+Stream.from_iter elemsStreamPipeline
+Stream.keep_if elemsStreamPipeline
+Stream.len_if_known elemsStreamPipeline,streamCustomCollect
+Stream.map elemsStreamPipeline,streamCustomLazyMap
+Stream.map! elemsStreamPipeline
+Stream.next! elemsStreamPipeline,streamCustomCollect
+Stream.step! - not a function: a field of the opaque `Stream` record (`Stream(item) :: {...}`), unreachable from user code except through Stream.next!, covered by elemsStreamPipeline
+Stream.stream elemsStreamPipeline
+Stream.take_first elemsStreamPipeline
+Stream.with_index elemsStreamPipeline
