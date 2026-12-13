@@ -17,76 +17,149 @@ decimal = Fuzz.map(
 
 Input : { x : Dec, y : Dec }
 
-test : Input -> Fuzz.Outcome
-test = |{ x, y }| {
-	tolerance = 0.000000000000000128
-	angle = Dec.atan2({ x, y })
-	unary = Dec.atan(y)
+Observation : { angle : Dec, unary : Dec }
+
+Verdict : [Correct, WrongAxis, WrongSign, WrongUnary, WrongAngle]
+
+# Allow twice the 64-atto error of atan2 for comparisons between two
+# approximations. The floating comparisons include binary64 conversion.
+tolerance : Dec
+tolerance = 0.000000000000000128
+
+check : Input, Observation -> Verdict
+check = |{ x, y }, { angle, unary }| {
 	if angle.abs() > Dec.pi + tolerance {
-		crash "Dec.atan2 outside its range"
+		return WrongAngle
 	}
 	if unary.abs() > Dec.pi / 2 + tolerance {
-		crash "Dec.atan outside its range"
+		return WrongUnary
+	}
+	if y == 0 {
+		expected = if (x < 0) 3.141592653589793238 else 0
+		if angle != expected or unary != 0 {
+			return WrongAxis
+		}
+	} else if x == 0 {
+		expected = if (y > 0) 1.570796326794896619 else -1.570796326794896619
+		if angle != expected {
+			return WrongAxis
+		}
+	}
+	if (y > 0 and angle < -tolerance) or (y < 0 and angle > tolerance) {
+		return WrongSign
+	}
+
+	# Alternating series for atan(1/2), with pi from Machin's formula.
+	# These decimal answers distinguish errors too small to see in binary64.
+	if x == -1 and y == 0.5 {
+		if (unary - 0.463647609000806116).abs() > 0.000000000000000064 {
+			return WrongUnary
+		}
+		if (angle - 2.677945044588987122).abs() > 0.000000000000000064 {
+			return WrongAngle
+		}
+	}
+	reference = F64.atan2({ x: x.to_f64(), y: y.to_f64() })
+	if (angle.to_f64() - reference).abs() > 4e-15 {
+		return WrongAngle
+	}
+	if (unary.to_f64() - F64.atan(y.to_f64())).abs() > 4e-15 {
+		return WrongUnary
+	}
+	Correct
+}
+
+test! : Input => Fuzz.Outcome
+test! = |input| {
+	{ x, y } = input
+	# Both operations return inline scalars, so no heap storage is needed.
+	actual = Star.expect_allocs_at_most!(
+		0,
+		|| {
+			angle: Dec.atan2({ x, y }),
+			unary: Dec.atan(y),
+		},
+	)
+	{ angle, unary } = actual
+	verdict = check(input, actual)
+	if verdict != Correct {
+		crash "Dec arctangent ${Str.inspect(verdict)} for ${Str.inspect({ x, y, actual })}"
 	}
 	if (unary - Dec.atan2({ x: 1, y })).abs() > tolerance {
 		crash "Dec atan and atan2(1,y) disagree"
 	}
-
-	# The independent floating implementation catches gross numerical errors.
-	# Allow conversion and binary64 rounding error; tight Dec accuracy is checked
-	# separately by the builtin's f128 oracle tests.
-	reference = F64.atan2({ x: x.to_f64(), y: y.to_f64() })
-	if (angle.to_f64() - reference).abs() > 0.000000000000004 {
-		crash "Dec.atan2 disagrees with the floating reference"
-	}
-	if (unary.to_f64() - F64.atan(y.to_f64())).abs() > 0.000000000000004 {
-		crash "Dec.atan disagrees with the floating reference"
+	# Dec.lowest cannot be negated. All other checks include it.
+	if y != Dec.lowest and y != 0 {
+		if (angle + Dec.atan2({ x, y: -y })).abs() > tolerance {
+			crash "Dec.atan2 must be approximately odd in y"
+		}
+		if (unary + Dec.atan(-y)).abs() > tolerance {
+			crash "Dec.atan must be approximately odd"
+		}
 	}
 
-	if y == 0 {
-		if unary != 0 {
-			crash "Dec.atan(0) must be zero"
+	if x == 0 and y == 0 {
+		Star.mark!("origin")
+	}
+	if x == -1 and y == 0 {
+		Star.mark!("negative x axis")
+		if check(input, { ..actual, angle: -Dec.pi }) != WrongAxis {
+			crash "accepted negative pi on the branch cut"
 		}
-		expected = if x < 0 {
-			Dec.pi
-		} else {
-			0
+		Star.mark!("mutant:negative-pi")
+	}
+	if x == 0 and y == -1 {
+		Star.mark!("vertical axis")
+	}
+	if x == -1 and y == 0.5 {
+		Star.mark!("finite vector")
+		if check(input, { ..actual, angle: unary }) != WrongAngle {
+			crash "accepted missing quadrant correction"
 		}
-		if angle != expected {
-			crash "Dec.atan2 x-axis or origin"
+		Star.mark!("mutant:ignore-negative-x")
+		if check(input, { ..actual, unary: 0.463647609000806 }) != WrongUnary {
+			crash "accepted atan truncated to 15 decimals"
 		}
-	} else {
-		if y > 0 and angle < -tolerance {
-			crash "Dec.atan2 upper-half-plane sign"
+		Star.mark!("mutant:truncate-atan")
+	}
+	if x == Dec.highest and y == Dec.lowest {
+		Star.mark!("full range")
+		if check(input, { ..actual, angle: -angle }) != WrongSign {
+			crash "accepted wrong half-plane"
 		}
-		if y < 0 and angle > tolerance {
-			crash "Dec.atan2 lower-half-plane sign"
+		Star.mark!("mutant:lose-y-sign")
+	}
+	if x.to_attos() == 1 and y.to_attos() == 1 {
+		if (angle - 0.785398163397448310).abs() > 0.000000000000000064 {
+			crash "one-atto diagonal did not give pi/4"
 		}
-		if x == 0 {
-			expected = if y > 0 {
-				Dec.pi / 2
-			} else {
-				-Dec.pi / 2
-			}
-			if angle != expected {
-				crash "Dec.atan2 y-axis"
-			}
-		}
-		# Dec.lowest cannot be negated. It is still covered by all checks above.
-		if y != Dec.lowest {
-			if (angle + Dec.atan2({ x, y: -y })).abs() > tolerance {
-				crash "Dec.atan2 must be approximately odd in y"
-			}
-			if (unary + Dec.atan(-y)).abs() > tolerance {
-				crash "Dec.atan must be approximately odd"
-			}
-		}
+		Star.mark!("one atto diagonal")
 	}
 	Fuzz.keep
 }
 
-## Numeric arctangent checks must not allocate heap memory.
-test! : Input => Fuzz.Outcome
-test! = |input| Star.expect_allocs_at_most!(0, || test(input))
-
-target = Fuzz.target_with!({ examples: [], name: "arctangentDec", generator: { x: decimal, y: decimal }.Fuzz, test!, show: Str.inspect })
+target = Fuzz.target_with!({
+	examples: [
+		Fuzz.example({ name: "origin", revision: "1", make: || { x: 0, y: 0 } }),
+		Fuzz.example({ name: "negative-axis", revision: "1", make: || { x: -1, y: 0 } }),
+		Fuzz.example({ name: "vertical-axis", revision: "1", make: || { x: 0, y: -1 } }),
+		Fuzz.example({ name: "finite-vector", revision: "1", make: || { x: -1, y: 0.5 } }),
+		Fuzz.example({ name: "full-range", revision: "1", make: || { x: Dec.highest, y: Dec.lowest } }),
+		Fuzz.example({ name: "one-atto-diagonal", revision: "1", make: || { x: Dec.from_attos(1), y: Dec.from_attos(1) } }),
+	],
+	name: "arctangentDec",
+	generator: { x: decimal, y: decimal }.Fuzz,
+	test!,
+	show: Str.inspect,
+}).with_goals([
+	"origin",
+	"negative x axis",
+	"vertical axis",
+	"finite vector",
+	"full range",
+	"one atto diagonal",
+	"mutant:negative-pi",
+	"mutant:ignore-negative-x",
+	"mutant:truncate-atan",
+	"mutant:lose-y-sign",
+])

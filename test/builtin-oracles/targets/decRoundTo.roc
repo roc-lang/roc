@@ -104,13 +104,29 @@ reference = |x, step, ties| {
 	}
 }
 
+check : I128, I128, [AwayFromZero, ToEven], Try(Dec, [Overflow]) -> [Correct, WrongMultiple, MissedOverflow, UnexpectedOverflow]
+check = |x, step, ties, actual|
+	match (reference(x, step, ties), actual) {
+		(Ok(expected), Ok(value)) => if (value == expected) Correct else WrongMultiple
+		(Ok(_), Err(_)) => UnexpectedOverflow
+		(Err(_), Ok(_)) => MissedOverflow
+		(Err(_), Err(_)) => Correct
+	}
+
+# Use the direct-value mode and a power of ten in attos.
+sample : Dec, U8, Bool -> Input
+sample = |x, exponent, even| {
+	raw = x.to_attos()
+	Input.{ hi: raw.shr_wrap(64).to_u64_wrap(), lo: raw.to_u64_wrap(), value_mode: 4, offset_mode: 0, step_raw: 0, step_exp: exponent, step_mode: 1, even }
+}
+
 ## `Dec.round_to_try` must match the reference, and `Dec.round_to` must agree
 ## with it. On success the result is a multiple of the step no more than half
 ## a step away, `ToEven` ties land on even multiples, rounding is idempotent
 ## and odd-symmetric, and nothing allocates.
 test! : Input => Fuzz.Outcome
 test! = |input| {
-	if input.step_exp > 38 {
+	if input.step_exp > 38 or input.step_mode > 5 or input.offset_mode > 6 or input.value_mode > 4 {
 		return Fuzz.reject
 	}
 
@@ -121,10 +137,68 @@ test! = |input| {
 	ties = if (input.even) ToEven else AwayFromZero
 	options = { step, ties }
 
+	# Fixed-width scalar result. No heap storage is needed, even on overflow.
 	result = Star.expect_allocs_at_most!(0, || Dec.round_to_try(x, options))
 
-	if result != reference(x_attos, step_attos, ties) {
-		crash "Dec.round_to_try disagreed with the reference"
+	verdict = check(x_attos, step_attos, ties, result)
+	if verdict != Correct {
+		crash "Dec.round_to_try ${Str.inspect(verdict)} for ${Str.inspect({ x, options })}: ${Str.inspect(result)}"
+	}
+
+	if x == 2.345 and step == 0.01 {
+		if input.even and result == Ok(2.34) {
+			Star.mark!("even lower")
+			if check(x_attos, step_attos, ties, Ok(2.35)) != WrongMultiple {
+				crash "accepted ties away under ToEven"
+			}
+			Star.mark!("mutant:always-away")
+		}
+		if !input.even and result == Ok(2.35) {
+			Star.mark!("away positive")
+			if check(x_attos, step_attos, ties, Ok(2.34)) != WrongMultiple {
+				crash "accepted ties to even under AwayFromZero"
+			}
+			Star.mark!("mutant:always-even")
+		}
+	}
+	if x == 2.355 and step == 0.01 and input.even and result == Ok(2.36) {
+		Star.mark!("even upper")
+	}
+	if x == -2.345 and step == 0.01 and !input.even and result == Ok(-2.35) {
+		Star.mark!("away negative")
+		if check(x_attos, step_attos, ties, Ok(-2.34)) != WrongMultiple {
+			crash "accepted negative tie towards positive infinity"
+		}
+		Star.mark!("mutant:ties-up")
+	}
+	if step == 0.01 and x == 2.344999999999999999 and result == Ok(2.34) {
+		Star.mark!("below tie")
+	}
+	if step == 0.01 and x == 2.345000000000000001 and result == Ok(2.35) {
+		Star.mark!("above tie")
+	}
+	# An odd number of attos has no representable tie. Truncating
+	# step/2 and treating that integer as a tie would round 1 up to 3.
+	if x_attos == 1 and step_attos == 3 and !input.even and result == Ok(0) {
+		Star.mark!("odd step")
+		if check(x_attos, step_attos, ties, Ok(step)) != WrongMultiple {
+			crash "accepted a false tie on an odd step"
+		}
+		Star.mark!("mutant:truncate-half")
+	}
+	if x == Dec.lowest and step_attos == 1 and result == Ok(x) {
+		Star.mark!("minimum step")
+		if check(x_attos, step_attos, ties, Err(Overflow)) != UnexpectedOverflow {
+			crash "accepted overflow on an exact multiple"
+		}
+		Star.mark!("mutant:spurious-overflow")
+	}
+	if x == Dec.highest and step == 1000 and result == Err(Overflow) {
+		Star.mark!("overflow")
+		if check(x_attos, step_attos, ties, Ok(Dec.highest)) != MissedOverflow {
+			crash "accepted saturation on overflow"
+		}
+		Star.mark!("mutant:saturate")
 	}
 
 	match result {
@@ -170,9 +244,35 @@ test! = |input| {
 }
 
 target = Fuzz.target_with!({
-	examples: [],
+	examples: [
+		Fuzz.example({ name: "even-lower", revision: "1", make: || sample(2.345, 16, True) }),
+		Fuzz.example({ name: "even-upper", revision: "1", make: || sample(2.355, 16, True) }),
+		Fuzz.example({ name: "positive-away", revision: "1", make: || sample(2.345, 16, False) }),
+		Fuzz.example({ name: "negative-away", revision: "1", make: || sample(-2.345, 16, False) }),
+		Fuzz.example({ name: "below-tie", revision: "1", make: || sample(2.344999999999999999, 16, False) }),
+		Fuzz.example({ name: "above-tie", revision: "1", make: || sample(2.345000000000000001, 16, True) }),
+		Fuzz.example({ name: "odd-step", revision: "1", make: || Input.{ hi: 0, lo: 1, value_mode: 2, offset_mode: 0, step_raw: 2, step_exp: 0, step_mode: 3, even: False } }),
+		Fuzz.example({ name: "minimum-step", revision: "1", make: || sample(Dec.lowest, 0, True) }),
+		Fuzz.example({ name: "overflow", revision: "1", make: || sample(Dec.highest, 21, True) }),
+	],
 	name: "decRoundTo",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals([
+	"even lower",
+	"even upper",
+	"away positive",
+	"away negative",
+	"below tie",
+	"above tie",
+	"odd step",
+	"minimum step",
+	"overflow",
+	"mutant:truncate-half",
+	"mutant:always-away",
+	"mutant:always-even",
+	"mutant:ties-up",
+	"mutant:saturate",
+	"mutant:spurious-overflow",
+])

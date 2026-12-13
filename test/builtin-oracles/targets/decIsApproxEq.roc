@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import Approx
 
 Input := { a_hi : U64, a_lo : U64, a_mode : U8, b_hi : U64, b_lo : U64, b_mode : U8, delta : U64, rel_raw : U64, rel_mode : U8, abs_raw : U64, abs_mode : U8 }.{
 	parser_for : _
@@ -76,28 +77,37 @@ pick_abs = |input|
 		_ => Dec.highest
 	}
 
-## Reference with the difference computed in raw `I128` attos, independently
-## of `Dec` subtraction and `Dec.abs`. A difference that overflows `I128`
-## exceeds every valid tolerance.
+# Distance is unsigned so even the full span between the endpoints
+# fits. Split the magnitude into whole and fractional attos before
+# scaling to avoid both Dec multiplication and an overflowing I128 product.
 reference : Dec, Dec, Dec, Dec -> Bool
 reference = |a, b, rel, abs| {
-	a_attos = Dec.to_attos(a)
-	b_attos = Dec.to_attos(b)
-	larger = if (a_attos > b_attos) a_attos else b_attos
-	smaller = if (a_attos > b_attos) b_attos else a_attos
-	match I128.minus_try(larger, smaller) {
-		Err(_) => False
-		Ok(diff) => {
-			magnitude = if a == Dec.lowest or b == Dec.lowest {
-				Dec.highest
-			} else {
-				Dec.max(Dec.abs(a), Dec.abs(b))
-			}
-			scaled = rel * magnitude
-			bound = if (abs > scaled) abs else scaled
-			diff <= Dec.to_attos(bound)
-		}
-	}
+	left = a.to_attos()
+	right = b.to_attos()
+	distance = I128.abs_diff(left, right)
+	largest = U128.max(I128.abs_diff(left, 0), I128.abs_diff(right, 0))
+	# |Dec.lowest| exceeds the largest representable tolerance by one atto.
+	magnitude = U128.min(largest, I128.highest.to_u128_wrap())
+	scale = one_attos.to_u128_wrap()
+	rate = rel.to_attos().to_u128_wrap()
+	whole = magnitude.div_trunc_by(scale) * rate
+	fraction = ((magnitude % scale) * rate).div_trunc_by(scale)
+	distance <= abs.to_attos().to_u128_wrap() or distance <= whole + fraction
+}
+
+sample : Dec, Dec, Dec, Dec -> Input
+sample = |a, b, rel, abs| Input.{
+	a_hi: a.to_attos().shr_wrap(64).to_u64_wrap(),
+	a_lo: a.to_attos().to_u64_wrap(),
+	a_mode: 5,
+	b_hi: b.to_attos().shr_wrap(64).to_u64_wrap(),
+	b_lo: b.to_attos().to_u64_wrap(),
+	b_mode: 0,
+	delta: 0,
+	rel_raw: rel.to_attos().to_u64_wrap(),
+	rel_mode: 2,
+	abs_raw: abs.to_attos().to_u64_wrap(),
+	abs_mode: if (abs == Dec.highest) 3 else 1,
 }
 
 ## `Dec.is_approx_eq` must never crash on valid tolerances (including at
@@ -105,16 +115,51 @@ reference = |a, b, rel, abs| {
 ## and monotonic, reduce to `==` with zero tolerances, and never allocate.
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	if input.a_mode > 5 or input.b_mode > 5 or input.rel_mode > 3 or input.abs_mode > 3 {
+		return Fuzz.reject
+	}
 	a = pick_a(input)
 	b = pick_b(input, a)
 	rel = pick_rel(input)
 	abs = pick_abs(input)
 	tol = { rel, abs }
 
+	# Comparing scalar operands requires zero allocations and thus zero bytes.
 	result = Star.expect_allocs_at_most!(0, || Dec.is_approx_eq(a, b, tol))
 
-	if result != reference(a, b, rel, abs) {
-		crash "Dec.is_approx_eq disagreed with the reference definition"
+	expected = reference(a, b, rel, abs)
+	verdict = Approx.check(expected, result)
+	if verdict != Correct {
+		crash "Dec.is_approx_eq ${Str.inspect(verdict)} for ${Str.inspect({ a, b, tol })}"
+	}
+	if a == 8 and b == 6 and rel == 0.25 and abs == 0 {
+		Star.mark!("relative boundary")
+		Approx.mutant!("mutant:scale-by-smaller", expected, False, FalseNegative)
+	}
+	if a == -3 and b == 1 and rel == 0 and abs == 4 {
+		Star.mark!("absolute boundary")
+		Approx.mutant!("mutant:strict-bound", expected, False, FalseNegative)
+	}
+	if a == 8 and b == 5 and rel == 0.25 and abs == 1 {
+		Star.mark!("outside both")
+		Approx.mutant!("mutant:add-bounds", expected, True, FalsePositive)
+	}
+	if a == Dec.lowest and b == 0 and rel == 0 and abs == 0 and !result {
+		Star.mark!("lowest vs zero")
+	}
+	if a == Dec.lowest and b == Dec.highest and abs == Dec.highest and rel == 1 {
+		Star.mark!("full span")
+		Approx.mutant!("mutant:wrapping-distance", expected, True, FalsePositive)
+	}
+	if a == Dec.lowest and b == -0.000000000000000001 and abs == Dec.highest and result {
+		Star.mark!("largest distance")
+	}
+	if a == Dec.lowest and b == Dec.lowest and result {
+		Star.mark!("lowest equal")
+	}
+	if a == 0.000000000000000003 and b == 0.000000000000000001 and rel == 0.5 and abs == 0 {
+		Star.mark!("fractional atto")
+		Approx.mutant!("mutant:round-scaled-bound", expected, True, FalsePositive)
 	}
 
 	if result != Dec.is_approx_eq(b, a, tol) {
@@ -138,9 +183,32 @@ test! = |input| {
 }
 
 target = Fuzz.target_with!({
-	examples: [],
+	examples: [
+		Fuzz.example({ name: "lowest-vs-zero", revision: "1", make: || sample(Dec.lowest, 0, 0, 0) }),
+		Fuzz.example({ name: "full-span", revision: "1", make: || sample(Dec.lowest, Dec.highest, 1, Dec.highest) }),
+		Fuzz.example({ name: "largest-distance", revision: "1", make: || sample(Dec.lowest, -0.000000000000000001, 0, Dec.highest) }),
+		Fuzz.example({ name: "lowest-equal", revision: "1", make: || sample(Dec.lowest, Dec.lowest, 0, 0) }),
+		Fuzz.example({ name: "fractional-atto", revision: "1", make: || sample(0.000000000000000003, 0.000000000000000001, 0.5, 0) }),
+		Fuzz.example({ name: "relative-boundary", revision: "1", make: || sample(8, 6, 0.25, 0) }),
+		Fuzz.example({ name: "absolute-boundary", revision: "1", make: || sample(-3, 1, 0, 4) }),
+		Fuzz.example({ name: "outside-both", revision: "1", make: || sample(8, 5, 0.25, 1) }),
+	],
 	name: "decIsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals([
+	"lowest vs zero",
+	"full span",
+	"largest distance",
+	"lowest equal",
+	"fractional atto",
+	"mutant:wrapping-distance",
+	"mutant:round-scaled-bound",
+	"relative boundary",
+	"absolute boundary",
+	"outside both",
+	"mutant:scale-by-smaller",
+	"mutant:strict-bound",
+	"mutant:add-bounds",
+])

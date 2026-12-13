@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import Approx
 
 Input := { a : F32, b_raw : F32, b_mode : U8, ulps : U8, rel_raw : U64, rel_mode : U8, abs_raw : F32, abs_mode : U8 }.{
 	parser_for : _
@@ -60,25 +61,32 @@ pick_abs = |input| {
 	}
 }
 
-## Independent reference for `|a - b| <= max(abs, rel * max(|a|, |b|))`,
-## written with plain comparisons instead of `is_float_eq`/`is_finite`/`abs`,
-## and with the difference taken as `max - min` rather than `abs(a - b)`.
-finite_ref : F32 -> Bool
-finite_ref = |x| x - x <= 0.0 and x - x >= 0.0
-
+# Classify by exponent and significand bits, independently of is_finite,
+# is_float_eq and abs. Encoded positive magnitudes are in numeric order.
+# Keep arithmetic in the input width to match IEEE rounding at the boundary.
 reference : F32, F32, F32, F32 -> Bool
 reference = |a, b, rel, abs| {
-	if a <= b and a >= b {
-		True
-	} else if finite_ref(a) and finite_ref(b) {
-		diff = F32.max(a, b) - F32.min(a, b)
-		magnitude = F32.max(F32.max(a, 0.0 - a), F32.max(b, 0.0 - b))
-		scaled = rel * magnitude
-		bound = if (abs > scaled) abs else scaled
-		diff <= bound
+	left = a.to_bits().bitwise_and(0x7fffffff)
+	right = b.to_bits().bitwise_and(0x7fffffff)
+	largest = U32.max(left, right)
+	if largest >= 0x7f800000 {
+		largest == 0x7f800000 and a.to_bits() == b.to_bits()
 	} else {
-		False
+		distance = if (a >= b) a - b else b - a
+		distance <= abs or distance <= rel * F32.from_bits(largest)
 	}
+}
+
+sample : F32, F32, U64, F32 -> Input
+sample = |a, b, rel, abs| Input.{
+	a,
+	b_raw: b,
+	b_mode: 0,
+	ulps: 0,
+	rel_raw: rel,
+	rel_mode: 2,
+	abs_raw: abs,
+	abs_mode: 1,
 }
 
 ## `F32.is_approx_eq` must match the reference definition, be symmetric,
@@ -87,16 +95,61 @@ reference = |a, b, rel, abs| {
 ## allocate.
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	if input.b_mode > 5 or input.ulps > 8 or input.rel_mode > 3 or input.abs_mode > 3 {
+		return Fuzz.reject
+	}
 	a = input.a
 	b = pick_b(input)
 	rel = pick_rel(input)
 	abs = pick_abs(input)
 	tol = { rel, abs }
 
+	# Comparing scalar operands requires zero allocations and thus zero bytes.
 	result = Star.expect_allocs_at_most!(0, || F32.is_approx_eq(a, b, tol))
 
-	if result != reference(a, b, rel, abs) {
-		crash "F32.is_approx_eq disagreed with the reference definition"
+	expected = reference(a, b, rel, abs)
+	verdict = Approx.check(expected, result)
+	if verdict != Correct {
+		crash "F32.is_approx_eq ${Str.inspect(verdict)} for ${Str.inspect({ a, b, tol })}"
+	}
+	if a.to_bits() == 0 and b.to_bits() == 0 and rel == 0 and abs == 0 and result {
+		Star.mark!("positive zeros")
+	}
+	if a == 8 and b == 6 and rel == 0.25 and abs == 0 {
+		Star.mark!("relative boundary")
+		Approx.mutant!("mutant:scale-by-smaller", expected, False, FalseNegative)
+	}
+	if a == -3 and b == 1 and rel == 0 and abs == 4 {
+		Star.mark!("absolute boundary")
+		Approx.mutant!("mutant:strict-bound", expected, False, FalseNegative)
+	}
+	if a == 8 and b == 5 and rel == 0.25 and abs == 1 {
+		Star.mark!("outside both")
+		Approx.mutant!("mutant:add-bounds", expected, True, FalsePositive)
+	}
+	if a.to_bits() == 0x80000000 and b.to_bits() == 0 and rel == 0 and abs == 0 {
+		Star.mark!("signed zeros")
+		Approx.mutant!("mutant:bitwise-equality", expected, False, FalseNegative)
+	}
+	if a.is_nan() and b.is_nan() {
+		Star.mark!("NaN pair")
+		Approx.mutant!("mutant:equal-NaNs", expected, True, FalsePositive)
+	}
+	if a.is_infinite() and b.is_infinite() {
+		if a.to_bits() == b.to_bits() and result {
+			Star.mark!("same infinity")
+		}
+		if a.to_bits() != b.to_bits() and rel == 1 {
+			Star.mark!("opposite infinities")
+			Approx.mutant!("mutant:unbounded-infinity", expected, True, FalsePositive)
+		}
+	}
+	if a.to_bits() == 1 and b.to_bits() == 0 and rel == 0 and abs == 0 {
+		Star.mark!("least subnormal")
+		Approx.mutant!("mutant:flush-to-zero", expected, True, FalsePositive)
+	}
+	if a == F32.highest and b == F32.lowest and abs == F32.highest and !result {
+		Star.mark!("infinite difference")
 	}
 
 	if result != F32.is_approx_eq(b, a, tol) {
@@ -125,9 +178,38 @@ test! = |input| {
 }
 
 target = Fuzz.target_with!({
-	examples: [],
+	examples: [
+		Fuzz.example({ name: "positive-zeros", revision: "1", make: || sample(0, 0, 0, 0) }),
+		Fuzz.example({ name: "signed-zeros", revision: "1", make: || sample(F32.from_bits(0x80000000), 0, 0, 0) }),
+		Fuzz.example({ name: "nan-pair", revision: "1", make: || sample(F32.nan, F32.nan, U64.highest, 1) }),
+		Fuzz.example({ name: "same-infinity", revision: "1", make: || sample(F32.infinity, F32.infinity, 0, 0) }),
+		Fuzz.example({ name: "opposite-infinities", revision: "1", make: || sample(F32.infinity, -F32.infinity, U64.highest, 0) }),
+		Fuzz.example({ name: "least-subnormal", revision: "1", make: || sample(F32.from_bits(1), 0, 0, 0) }),
+		Fuzz.example({ name: "overflowing-difference", revision: "1", make: || sample(F32.highest, F32.lowest, U64.highest, F32.highest) }),
+		Fuzz.example({ name: "relative-boundary", revision: "1", make: || sample(8, 6, 0x4000000000000000, 0) }),
+		Fuzz.example({ name: "absolute-boundary", revision: "1", make: || sample(-3, 1, 0, 4) }),
+		Fuzz.example({ name: "outside-both", revision: "1", make: || sample(8, 5, 0x4000000000000000, 1) }),
+	],
 	name: "f32IsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals([
+	"positive zeros",
+	"signed zeros",
+	"NaN pair",
+	"same infinity",
+	"opposite infinities",
+	"least subnormal",
+	"infinite difference",
+	"mutant:bitwise-equality",
+	"mutant:equal-NaNs",
+	"mutant:unbounded-infinity",
+	"mutant:flush-to-zero",
+	"relative boundary",
+	"absolute boundary",
+	"outside both",
+	"mutant:scale-by-smaller",
+	"mutant:strict-bound",
+	"mutant:add-bounds",
+])

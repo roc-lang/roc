@@ -75,15 +75,42 @@ round_ref = |x| {
 	}
 }
 
+Observation : { rounded : Try(Dec, [Overflow]), floored : Try(Dec, [Overflow]), ceiled : Try(Dec, [Overflow]), truncated : Dec }
+
+check : I128, Observation -> [Correct, WrongRound, WrongFloor, WrongCeiling, WrongTrunc]
+check = |attos, observed| {
+	if observed.rounded != round_ref(attos) {
+		WrongRound
+	} else if observed.floored != floor_ref(attos) {
+		WrongFloor
+	} else if observed.ceiled != ceiling_ref(attos) {
+		WrongCeiling
+	} else if observed.truncated.to_attos() != attos - I128.rem_by(attos, one) {
+		WrongTrunc
+	} else {
+		Correct
+	}
+}
+
+sample : Dec -> Input
+sample = |x| {
+	raw = x.to_attos()
+	Input.{ hi: raw.shr_wrap(64).to_u64_wrap(), lo: raw.to_u64_wrap(), mode: 7, fraction: 0 }
+}
+
 ## The whole-number rounding functions must match their references, agree
 ## with their `_try` forms and with `Dec.round_to`, bracket the input, mirror
 ## each other under negation, fix whole numbers, and never allocate.
 test! : Input => Fuzz.Outcome
 test! = |input| {
+	if input.mode > 7 {
+		return Fuzz.reject
+	}
 	x_attos = pick_value(input)
 	x = Dec.from_attos(x_attos)
 
-	{ rounded, floored, ceiled, truncated } = Star.expect_allocs_at_most!(
+	# Scalar arithmetic has no heap storage, so both allocations and bytes are zero.
+	observed = Star.expect_allocs_at_most!(
 		0,
 		|| {
 			rounded: Dec.round_try(x),
@@ -93,17 +120,57 @@ test! = |input| {
 		},
 	)
 
-	if rounded != round_ref(x_attos) {
-		crash "Dec.round_try disagreed with the reference"
+	{ rounded, floored, ceiled, truncated } = observed
+	verdict = check(x_attos, observed)
+	if verdict != Correct {
+		crash "Dec whole rounding ${Str.inspect(verdict)} for ${Str.inspect(x)}: ${Str.inspect(observed)}"
 	}
-	if floored != floor_ref(x_attos) {
-		crash "Dec.floor_try disagreed with the reference"
+
+	# These exact answers also pin the integer model. Check each injected
+	# fault against the passing observation before reporting its goal.
+	if x == -2.5 {
+		if rounded != Ok(-3) or floored != Ok(-3) or ceiled != Ok(-2) or truncated != -2 {
+			crash "incorrect rounding of -2.5"
+		}
+		Star.mark!("negative half")
+		if check(x_attos, { ..observed, rounded: Ok(-2) }) != WrongRound {
+			crash "accepted a negative tie rounded to even"
+		}
+		Star.mark!("mutant:tie-to-even")
+		if check(x_attos, { ..observed, floored: Ok(truncated) }) != WrongFloor {
+			crash "accepted truncation as floor"
+		}
+		Star.mark!("mutant:floor-as-trunc")
+		if check(x_attos, { ..observed, truncated: -3 }) != WrongTrunc {
+			crash "accepted floor as truncation"
+		}
+		Star.mark!("mutant:trunc-as-floor")
 	}
-	if ceiled != ceiling_ref(x_attos) {
-		crash "Dec.ceiling_try disagreed with the reference"
+	if x == 2.5 and rounded == Ok(3) {
+		Star.mark!("positive half")
+		if check(x_attos, { ..observed, ceiled: Ok(truncated) }) != WrongCeiling {
+			crash "accepted truncation as ceiling"
+		}
+		Star.mark!("mutant:ceiling-as-trunc")
 	}
-	if Dec.to_attos(truncated) != x_attos - I128.rem_by(x_attos, one) {
-		crash "Dec.trunc disagreed with the reference"
+	if x_attos == half - 1 and rounded == Ok(0) {
+		Star.mark!("below half")
+	}
+	if x_attos == half + 1 and rounded == Ok(1) {
+		Star.mark!("above half")
+	}
+	if x == 0 and rounded == Ok(0) {
+		Star.mark!("whole zero")
+	}
+	if x == Dec.highest and rounded == Err(Overflow) and ceiled == Err(Overflow) {
+		Star.mark!("positive overflow")
+		if check(x_attos, { ..observed, rounded: Ok(Dec.highest) }) != WrongRound {
+			crash "accepted saturation on overflow"
+		}
+		Star.mark!("mutant:saturating-round")
+	}
+	if x == Dec.lowest and rounded == Err(Overflow) and floored == Err(Overflow) {
+		Star.mark!("negative overflow")
 	}
 
 	if rounded != Dec.round_to_try(x, { step: 1.0, ties: AwayFromZero }) {
@@ -176,9 +243,30 @@ test! = |input| {
 }
 
 target = Fuzz.target_with!({
-	examples: [],
+	examples: [
+		Fuzz.example({ name: "zero", revision: "1", make: || sample(0) }),
+		Fuzz.example({ name: "negative-half", revision: "1", make: || sample(-2.5) }),
+		Fuzz.example({ name: "positive-half", revision: "1", make: || sample(2.5) }),
+		Fuzz.example({ name: "below-half", revision: "1", make: || sample(0.499999999999999999) }),
+		Fuzz.example({ name: "above-half", revision: "1", make: || sample(0.500000000000000001) }),
+		Fuzz.example({ name: "lowest", revision: "1", make: || sample(Dec.lowest) }),
+		Fuzz.example({ name: "highest", revision: "1", make: || sample(Dec.highest) }),
+	],
 	name: "decRound",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
 	test!,
 	show: Str.inspect,
-})
+}).with_goals([
+	"whole zero",
+	"negative half",
+	"positive half",
+	"below half",
+	"above half",
+	"negative overflow",
+	"positive overflow",
+	"mutant:tie-to-even",
+	"mutant:floor-as-trunc",
+	"mutant:trunc-as-floor",
+	"mutant:ceiling-as-trunc",
+	"mutant:saturating-round",
+])
