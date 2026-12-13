@@ -21199,6 +21199,58 @@ test "ARC descriptor-backed outcome requires a tracked result at its call site" 
     }
 }
 
+test "ARC descriptor-backed outcome spends an erased call's closure and argument record" {
+    // The success path's erased call spends the closure and the input; a
+    // success that also returns the spent input consumes it twice, which
+    // rejects the whole capability.
+    for ([_]bool{ false, true }) |reuses_input| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const desc = try d.desc();
+        const input = try d.value(desc, .param);
+        const closure = try d.f.local(try d.f.layouts.insertErasedCallable());
+        const choice = try d.f.local(.u32);
+        const called = try d.value(desc, .frame);
+        const result = try d.value(desc, .result);
+        const success_payloads: []const LIR.LocalId = if (reuses_input) &.{ called, input } else &.{called};
+        const success = try d.op(result, .{ .tag = .{
+            .desc = desc,
+            .discriminant = .{ .immediate = 1 },
+            .payloads = try d.f.span(success_payloads),
+        } }, try d.f.ret(result));
+        const call = try d.op(called, .{ .call_erased = .{ .closure = closure, .args = input } }, success);
+        const failure = try d.op(result, .{ .tag = .{
+            .desc = desc,
+            .discriminant = .{ .immediate = 0 },
+            .payloads = try d.f.span(&.{}),
+        } }, try d.f.ret(result));
+        const proc = try d.proc(&.{ input, closure, choice, desc }, try d.f.switchStmt(choice, call, failure, null), d.dynamic, result);
+        const spec = d.f.store.getProcSpecPtr(proc);
+        spec.exported = true;
+        spec.module_worker = true;
+        try d.run(&.{});
+        // Rows are (discriminant, restituted parameter mask): failure hands
+        // back the input (position 0) and the closure (position 1).
+        try expectU32Span(&d.f.store, d.f.store.getProcSpec(proc).rc_outcomes, if (reuses_input) &.{} else &.{ 0, 0b11, 1, 0 });
+    }
+}
+
+test "ARC descriptor-backed outcome refines through a descriptor discriminant read of the call result" {
+    for ([_]bool{ false, true }) |reads_result| {
+        var d = try DynFixture.init();
+        defer d.deinit();
+        const desc = try d.desc();
+        const result = try d.value(desc, .frame);
+        const other = try d.value(desc, .frame);
+        const disc = try d.f.local(.u32);
+        const ret = try d.f.ret(result);
+        const refine = try d.f.switchStmt(disc, ret, ret, null);
+        const read = try d.op(disc, .{ .tag_discriminant = .{ .base = if (reads_result) result else other, .desc = desc } }, refine);
+        const actual = try arc_solve.findOutcomeRefinement(testing.allocator, &d.f.store, &d.f.layouts, result, read, .{ .start = 0, .len = 2 }, .absent);
+        try testing.expectEqual(if (reads_result) @as(?LIR.CFStmtId, refine) else null, actual);
+    }
+}
+
 test "ARC dynamic product takes independently stored fields and preserves aliases" {
     for ([_]bool{ false, true }) |keep_record| {
         var d = try DynFixture.init();
