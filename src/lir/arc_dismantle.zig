@@ -3446,10 +3446,9 @@ fn summarizeParamReads(
     for (candidate.reads.items) |read| entry.mask |= slotRangeMask(read.slots);
     for (candidate.equivalenced_reads.items) |deferred| entry.mask |= slotRangeMask(deferred.read.slots);
     for (candidate.whole_uses.items) |stmt| {
-        const call = switch (store.getCFStmtImmediate(stmt).*) {
-            .assign_call => |call| call,
-            else => return entry.readsAll(),
-        };
+        const node = store.getCFStmtImmediate(stmt);
+        if (node.* != .assign_call) return entry.readsAll();
+        const call = node.assign_call;
         const args = store.getLocalSpan(call.args);
         for (0..GuardedList.borrowLen(args)) |position| {
             const arg = GuardedList.at(args, position);
@@ -3485,10 +3484,9 @@ fn wholeUseObservation(
     stmt: LIR.CFStmtId,
 ) u64 {
     const every_piece = ~@as(u64, 0);
-    const call = switch (store.getCFStmtImmediate(stmt).*) {
-        .assign_call => |call| call,
-        else => return every_piece,
-    };
+    const node = store.getCFStmtImmediate(stmt);
+    if (node.* != .assign_call) return every_piece;
+    const call = node.assign_call;
     if (solution.tailCallAt(owner, stmt) != null) return every_piece;
     const local_layout = store.getLocal(local).layout_idx;
     const args = store.getLocalSpan(call.args);

@@ -6631,47 +6631,45 @@ const Certifier = struct {
             for (proc_stmts) |stmt_id| {
                 self.current_stmt = stmt_id;
                 const stmt = self.store.getCFStmtImmediate(stmt_id).*;
-                const read: u64 = switch (stmt) {
-                    .assign_ref => |assign| blk: {
-                        if (!aliases.contains(@backingInt(assign.op.source))) continue;
-                        break :blk switch (assign.op.kind) {
-                            .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
-                            .field => arc_read_slots.fieldSlots(
-                                self.layouts,
-                                self.store.getLocal(assign.op.source).layout_idx,
-                                assign.op.index,
-                                self.store.getLocal(assign.target).layout_idx,
-                            ),
-                            .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
+                const read: u64 = if (stmt == .assign_ref) blk: {
+                    const assign = stmt.assign_ref;
+                    if (!aliases.contains(@backingInt(assign.op.source))) continue;
+                    break :blk switch (assign.op.kind) {
+                        .local => if (self.store.getLocal(assign.target).layout_idx == param_layout) continue else ~@as(u64, 0),
+                        .field => arc_read_slots.fieldSlots(
+                            self.layouts,
+                            self.store.getLocal(assign.op.source).layout_idx,
+                            assign.op.index,
+                            self.store.getLocal(assign.target).layout_idx,
+                        ),
+                        .discriminant, .tag_payload, .tag_payload_struct, .list_reinterpret, .nominal => ~@as(u64, 0),
+                    };
+                } else if (stmt == .assign_call) blk: {
+                    const call = stmt.assign_call;
+                    const args = self.store.getLocalSpan(call.args);
+                    const callee_sig = self.sigs.get(call.proc);
+                    const callee_params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
+                    var read: u64 = 0;
+                    for (0..GuardedList.borrowLen(args)) |position| {
+                        const arg = GuardedList.at(args, position);
+                        if (!aliases.contains(@backingInt(arg))) continue;
+                        const bit = arc_sig.paramBit(position) orelse {
+                            read = ~@as(u64, 0);
+                            continue;
                         };
-                    },
-                    .assign_call => |call| blk: {
-                        const args = self.store.getLocalSpan(call.args);
-                        const callee_sig = self.sigs.get(call.proc);
-                        const callee_params = self.store.getLocalSpan(self.store.getProcSpecImmediate(call.proc).args);
-                        var read: u64 = 0;
-                        for (0..GuardedList.borrowLen(args)) |position| {
-                            const arg = GuardedList.at(args, position);
-                            if (!aliases.contains(@backingInt(arg))) continue;
-                            const bit = arc_sig.paramBit(position) orelse {
-                                read = ~@as(u64, 0);
-                                continue;
-                            };
-                            const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
-                            const same_layout = position < GuardedList.borrowLen(callee_params) and
-                                self.store.getLocal(GuardedList.at(callee_params, position)).layout_idx == param_layout;
-                            read |= if (lent_back or !same_layout)
-                                ~@as(u64, 0)
-                            else
-                                self.sigs.paramReadSlots(call.proc, position) orelse ~@as(u64, 0);
-                        }
-                        break :blk read;
-                    },
-                    else => blk: {
-                        var probe = AliasMention{ .aliases = &aliases };
-                        body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
-                        break :blk if (probe.hit) ~@as(u64, 0) else 0;
-                    },
+                        const lent_back = callee_sig.ret_mode == .borrowed and (callee_sig.ret_lenders & bit) != 0;
+                        const same_layout = position < GuardedList.borrowLen(callee_params) and
+                            self.store.getLocal(GuardedList.at(callee_params, position)).layout_idx == param_layout;
+                        read |= if (lent_back or !same_layout)
+                            ~@as(u64, 0)
+                        else
+                            self.sigs.paramReadSlots(call.proc, position) orelse ~@as(u64, 0);
+                    }
+                    break :blk read;
+                } else blk: {
+                    var probe = AliasMention{ .aliases = &aliases };
+                    body_clone.forEachStmtRead(self.store, stmt, &probe, AliasMention.note);
+                    break :blk if (probe.hit) ~@as(u64, 0) else 0;
                 };
                 if (read & refcounted & ~row.slots != 0) {
                     return self.fail("parameter position {d} reads refcounted slots its read-slot row omits", .{row.position});

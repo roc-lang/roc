@@ -318,19 +318,19 @@ test "TCE loop carries only the parameters some tail call changes" {
     var cursor = alias;
     var writes: usize = 0;
     while (true) {
-        switch (store.getCFStmtImmediate(cursor).*) {
-            .set_local => |write| {
-                try std.testing.expectEqual(counter, write.target);
-                writes += 1;
-                cursor = write.next;
-            },
-            .jump => |jump| {
-                try std.testing.expectEqual(join.id, jump.target);
-                break;
-            },
-            inline .assign_ref, .assign_literal => |assign| cursor = assign.next,
-            else => return error.TestUnexpectedResult,
-        }
+        const stmt = store.getCFStmtImmediate(cursor).*;
+        if (stmt == .set_local) {
+            try std.testing.expectEqual(counter, stmt.set_local.target);
+            writes += 1;
+            cursor = stmt.set_local.next;
+        } else if (stmt == .jump) {
+            try std.testing.expectEqual(join.id, stmt.jump.target);
+            break;
+        } else if (stmt == .assign_ref) {
+            cursor = stmt.assign_ref.next;
+        } else if (stmt == .assign_literal) {
+            cursor = stmt.assign_literal.next;
+        } else return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(@as(usize, 1), writes);
 }
