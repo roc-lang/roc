@@ -8843,12 +8843,13 @@ pub fn LirCodeGen(comptime machine_abi: Abi) type {
                 const node_index = indexes.nodeOf(id).?;
                 const node = plan.nodes.items[node_index];
                 const stmt = self.store.getCFStmt(id);
-                // A tail call replaces the frame. A statement continues its
-                // block only when its one successor is its own `next`, which
-                // codegen emits immediately after it, and nothing else
-                // reaches that successor.
-                const tail_call = stmt == .assign_call and stmt.assign_call.tail_call != .none;
-                const continues = !tail_call and node.succ_count == 1 and if (fallthroughStmt(stmt)) |next| blk: {
+                // A frame call replaces the frame and never reaches its
+                // `next`. Any other statement continues its block only when
+                // its one successor is its own `next`, which codegen emits
+                // immediately after it, and nothing else reaches that
+                // successor.
+                const frame_call = stmt == .assign_call and self.store.stmtRowOrDefault(stmt.assign_call.extra).frame_call != .ordinary;
+                const continues = !frame_call and node.succ_count == 1 and if (fallthroughStmt(stmt)) |next| blk: {
                     const succ = plan.edges.items[node.succ.get().?].to;
                     break :blk indexes.nodeOf(next) == succ and plan.nodes.items[succ].pred_count == 1;
                 } else false;
