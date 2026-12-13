@@ -17,12 +17,26 @@ WholeNumber :: {}.{
 	generator = |state| {
 		choice = Fuzz.u8_in(0, 7)(state)
 		match choice.value {
-			0 => Fuzz.str(choice.state)
+			0 => Fuzz.map(Fuzz.list(Fuzz.u8, 256), Str.from_utf8_lossy)(choice.state)
 			1 => Fuzz.map(Fuzz.u64, U64.to_str)(choice.state)
 			2 => Fuzz.map(Fuzz.i64, I64.to_str)(choice.state)
+			3 => scientific(choice.state)
 			_ => composed(choice.state)
 		}
 	}
+
+	## Generate complete fractional literals as well as arbitrary syntax.
+	## Include exponents near both IEEE subnormal and overflow boundaries.
+	scientific : Fuzz.Generator(Str)
+	scientific = Fuzz.map2(
+		Fuzz.u64,
+		Fuzz.u16,
+		|n, bits| {
+			sign = if (bits % 2 == 0) "" else "-"
+			exponent = (bits // 2 % 681).to_i32() - 340
+			"${sign}${(n // 100).to_str()}.${(n % 100).to_str()}e${exponent.to_str()}"
+		},
+	)
 
 	composed : Fuzz.Generator(Str)
 	composed = Fuzz.map2(

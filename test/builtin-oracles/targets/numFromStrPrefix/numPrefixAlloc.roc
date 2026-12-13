@@ -36,7 +36,7 @@ generator = {
 ## `check_list!`).
 shaped_list : Case -> List(U8)
 shaped_list = |case| match case.shape {
-	0 => List.with_capacity(case.body.len()).concat(case.body)
+	0 => case.body.map(|b| b)
 	1 => List.with_capacity(64).concat(case.body)
 	_ => case.junk.concat(case.body).drop_first(case.junk.len())
 }
@@ -45,7 +45,7 @@ shaped_str : Case -> Str
 shaped_str = |case| {
 	s = Str.from_utf8_lossy(case.body)
 	match case.shape {
-		0 => Str.with_capacity(0).concat(s)
+		0 => Str.from_utf8_lossy(s.to_utf8().map(|b| b))
 		1 => Str.with_capacity(64).concat(s)
 		_ => {
 			junk = Str.from_utf8_lossy(case.junk)
@@ -71,12 +71,24 @@ judge = |original, alias, snapshot, holder, allocs, bytes|
 		Correct
 	}
 
+## The ownership probes use the same token boundaries as the value checks.
+## Otherwise every empty remainder would look like a valid suffix.
+remainder : Str, List(U8) -> List(U8)
+remainder = |label, bytes| {
+	len = match label {
+		"F32" | "F64" => NumText.float_token(bytes).len
+		"Dec" => NumText.dec_token(bytes).len
+		_ => NumText.int_token(bytes).len
+	}
+	bytes.drop_first(len)
+}
+
 check_list! : Str, Case, Prefix.Ops(a) => {}
 check_list! = |label, case, ops| {
 	holder = case.junk.concat(case.body)
-	holder_copy = List.with_capacity(holder.len()).concat(holder)
+	holder_copy = holder.map(|b| b)
 	input = if (case.shape == 3) holder.drop_first(case.junk.len()) else shaped_list(case)
-	original = List.with_capacity(input.len()).concat(input)
+	original = input.map(|b| b)
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.utf8_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
@@ -85,8 +97,8 @@ check_list! = |label, case, ops| {
 	}
 	match result {
 		Ok({ rest, .. }) => {
-			if !NumText.is_suffix(original, rest) {
-				crash "${label}: rest ${Str.inspect(rest)} is not a suffix of ${Str.inspect(original)}"
+			if remainder(label, original) != rest {
+				crash "${label}: rest ${Str.inspect(rest)} is not the expected suffix of ${Str.inspect(original)}"
 			}
 			grown = rest.append('!').concat(case.tail)
 			if grown != rest.concat(['!']).concat(case.tail) or grown.drop_last(case.tail.len() + 1) != original.drop_first(original.len() - rest.len()) {
@@ -123,9 +135,9 @@ check_str! : Str, Case, Prefix.Ops(a) => {}
 check_str! = |label, case, ops| {
 	junk = Str.from_utf8_lossy(case.junk)
 	holder = junk.concat(Str.from_utf8_lossy(case.body))
-	holder_bytes = List.with_capacity(0).concat(holder.to_utf8())
+	holder_bytes = holder.to_utf8().map(|b| b)
 	input = if (case.shape == 3) holder.drop_prefix(junk) else shaped_str(case)
-	original = List.with_capacity(0).concat(input.to_utf8())
+	original = input.to_utf8().map(|b| b)
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.str_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
@@ -135,8 +147,8 @@ check_str! = |label, case, ops| {
 	match result {
 		Ok({ rest, .. }) => {
 			rest_bytes = rest.to_utf8()
-			if rest.count_utf8_bytes() != rest_bytes.len() or !NumText.is_suffix(original, rest_bytes) {
-				crash "${label}: rest ${Str.inspect(rest)} (count ${rest.count_utf8_bytes().to_str()}) is not a suffix of ${Str.inspect(input)}"
+			if rest.count_utf8_bytes() != rest_bytes.len() or remainder(label, original) != rest_bytes {
+				crash "${label}: rest ${Str.inspect(rest)} (count ${rest.count_utf8_bytes().to_str()}) is not the expected suffix of ${Str.inspect(input)}"
 			}
 			tail = Str.from_utf8_lossy(case.tail)
 			grown = rest.concat("!").concat(tail)
@@ -152,18 +164,26 @@ check_str! = |label, case, ops| {
 }
 
 ## `rest` must stay valid once the only other reference to the input is gone.
-rest_after_drop : Case, Prefix.Ops(a) -> List(U8)
-rest_after_drop = |case, ops| {
-	parsed = (ops.str_prefix)(shaped_str(case))
+rest_after_drop! : Case, Prefix.Ops(a) => List(U8)
+rest_after_drop! = |case, ops| {
+	input = shaped_str(case)
+	{ value: parsed, stats } = Star.measure!("drop string", || (ops.str_prefix)(input))
+	if stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "prefix parsing an unaliased string allocated"
+	}
 	match parsed {
 		Ok({ rest, .. }) => rest.concat("!").to_utf8()
 		Err(_) => []
 	}
 }
 
-rest_after_drop_list : Case, Prefix.Ops(a) -> List(U8)
-rest_after_drop_list = |case, ops| {
-	parsed = (ops.utf8_prefix)(shaped_list(case))
+rest_after_drop_list! : Case, Prefix.Ops(a) => List(U8)
+rest_after_drop_list! = |case, ops| {
+	input = shaped_list(case)
+	{ value: parsed, stats } = Star.measure!("drop bytes", || (ops.utf8_prefix)(input))
+	if stats.allocs + stats.reallocs != 0 or stats.requested_bytes != 0 {
+		crash "prefix parsing an unaliased byte list allocated"
+	}
 	match parsed {
 		Ok({ rest, .. }) => rest.append('!')
 		Err(_) => []
@@ -179,7 +199,7 @@ chain = |start, ops, fresh| {
 	var $out = []
 	var $steps = 0
 	while $steps < 8 {
-		current = if (fresh) List.with_capacity($input.len()).concat($input) else $input
+		current = if (fresh) $input.map(|b| b) else $input
 		obs = Prefix.observe_list((ops.utf8_prefix)(current), ops.render)
 		$out = $out.append(obs)
 		$input = match (ops.utf8_prefix)(current) {
@@ -189,6 +209,18 @@ chain = |start, ops, fresh| {
 		$steps = $steps + 1
 	}
 	$out
+}
+
+## Find the next scalar boundary without splitting multibyte delimiters.
+skip_scalar : Str -> Str
+skip_scalar = |s| {
+	for count in (1.U64).until(5) {
+		match s.drop_first_bytes(count) {
+			Ok(rest) => return rest
+			Err(BadUtf8) => {}
+		}
+	}
+	crash "scalar exceeds four bytes"
 }
 
 str_chain : Str, Prefix.Ops(a) -> List(Prefix.Obs)
@@ -203,12 +235,7 @@ str_chain = |start, ops| {
 			Ok({ rest, .. }) => rest
 			Err(_) => $input
 		}
-		# Step over one scalar with a seamless slice.
-		first = next.to_utf8().take_first(1)
-		$input = match Str.from_utf8(first) {
-			Ok(one) => next.drop_prefix(one)
-			Err(_) => Str.from_utf8_lossy(next.to_utf8().drop_first(1))
-		}
+		$input = skip_scalar(next)
 		$steps = $steps + 1
 	}
 	$out
@@ -218,12 +245,12 @@ check_type! : Str, Case, Prefix.Ops(a) => {}
 check_type! = |label, case, ops| {
 	check_list!(label, case, ops)
 	check_str!(label, case, ops)
-	list_rest = rest_after_drop_list(case, ops)
-	if !list_rest.is_empty() and !NumText.is_suffix(case.body.append('!'), list_rest) {
+	list_rest = rest_after_drop_list!(case, ops)
+	if !list_rest.is_empty() and remainder(label, case.body).append('!') != list_rest {
 		crash "${label}: rest of a dropped list is ${Str.inspect(list_rest)}"
 	}
-	str_rest = rest_after_drop(case, ops)
-	if !str_rest.is_empty() and !NumText.is_suffix(Str.from_utf8_lossy(case.body).to_utf8().append('!'), str_rest) {
+	str_rest = rest_after_drop!(case, ops)
+	if !str_rest.is_empty() and remainder(label, Str.from_utf8_lossy(case.body).to_utf8()).append('!') != str_rest {
 		crash "${label}: rest of a dropped Str is ${Str.inspect(str_rest)}"
 	}
 	input = shaped_list(case)
@@ -279,6 +306,9 @@ property = Fuzz.target_with!({
 	examples: [
 		("empty", "", 0.U8),
 		("short", "1,2,3", 0),
+		("multibyte delimiters", "1é2€3🦆4", 2),
+		("inline boundary", "12,".concat(Str.repeat("x", 20)), 0),
+		("first heap byte", "12,".concat(Str.repeat("x", 21)), 0),
 		("capacity", "1,2,3", 1),
 		("slice", "1,2,3,4,5,6,7,8,9,10,11,12", 2),
 		("shared heap", "12,abcdefghijklmnopqrstuvwxyz", 3),
@@ -289,7 +319,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |case| "body=${NumText.show_bytes(case.body)} junk=${case.junk.len().to_str()} shape=${case.shape.to_str()} tail=${NumText.show_bytes(case.tail)}",
-}).with_goals(["result", "unique", "reserved", "sliced", "shared", "mutant:copy remainder", "mutant:grow alias", "mutant:lose prefix"])
+}).with_goals(["result", "drop bytes", "drop string", "unique", "reserved", "sliced", "shared", "mutant:copy remainder", "mutant:grow alias", "mutant:lose prefix"])
 
 target = Star.suite([
 	property,

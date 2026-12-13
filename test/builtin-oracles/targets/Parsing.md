@@ -11,6 +11,21 @@ python3 ci/builtin_oracles.py --roc zig-out/bin/roc --replay finding.bin numPref
 python3 ci/builtin_oracles.py --roc zig-out/bin/roc --bench strToU64
 ```
 
+## Inputs and ownership
+
+The whole-number generator mixes bounded byte lists, rendered integers,
+complete signed scientific literals and compositions of individual numeric
+tokens. Malformed UTF-8 becomes replacement characters for the string APIs.
+The prefix targets additionally parse the original bytes, including invalid
+UTF-8 tails. The property checks decoded lengths even when the input came
+directly from a saved example.
+
+Whole-number and float tests measure both a retained string and an
+independent copy. The prefix ownership target checks exact token boundaries
+when the input is retained and after its last other reference is dropped.
+A chain of string parses steps over one complete Unicode delimiter at a
+time. The byte-list chain instead skips one byte between numbers.
+
 ## Reference calculations
 
 * The ten integer widths share a grammar scanner and checked magnitude

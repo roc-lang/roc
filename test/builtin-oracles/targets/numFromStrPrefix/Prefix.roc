@@ -16,7 +16,7 @@ Prefix :: {}.{
 	case_generator : Fuzz.Generator(Case)
 	case_generator = {
 		body: Fuzz.map2(token_pieces(8), pieces(6), List.concat),
-		raw: Fuzz.bytes,
+		raw: Fuzz.list(Fuzz.u8, 256),
 		use_raw: Fuzz.map(Fuzz.u8_in(0, 15), |n| n == 0),
 		tail: pieces(4),
 		terminator: Fuzz.u8_in(0, 3),

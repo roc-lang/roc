@@ -42,6 +42,11 @@ ParseFloat :: {}.{
 					crash "float parser modified its input"
 				}
 				observed = value.map_ok(bits)
+				copy = Str.from_utf8(snapshot.map(|b| b)) ?? crash "snapshot is not UTF-8"
+				duplicate = Star.measure!("parse copy", || parse(copy))
+				if duplicate.value.map_ok(bits) != observed or duplicate.stats.allocs + duplicate.stats.reallocs != 0 or duplicate.stats.requested_bytes != 0 {
+					crash "${name} changed result or allocated on a fresh input"
+				}
 				verdict = FloatOracle.judge(fmt, snapshot, observed)
 				if verdict != Correct {
 					crash "${name}(${Str.inspect(text)}): ${Str.inspect(verdict)}, got ${Str.inspect(observed)}"
@@ -89,7 +94,7 @@ ParseFloat :: {}.{
 				Fuzz.keep
 			},
 			show: Str.inspect,
-		}).with_goals(["parse", "nan", "mutant:lost zero sign", "mutant:one ulp", "mutant:ignore suffix", "mutant:overflow to infinity"].concat(fixtures.map(|(label, _, _)| label)))
+		}).with_goals(["parse", "parse copy", "nan", "mutant:lost zero sign", "mutant:one ulp", "mutant:ignore suffix", "mutant:overflow to infinity"].concat(fixtures.map(|(label, _, _)| label)))
 		Star.suite([
 			property,
 			Bench.workload({ name: "zero-padded float", cases: WholeNumber.sizes, setup: WholeNumber.padded, run: parse, max_growth: Linear }),
