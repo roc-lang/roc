@@ -2069,7 +2069,9 @@ pub fn listConcat(
     return output.uniqueResult(roc_ops);
 }
 
-/// Replace element at index, returning original value. No allocation when unique.
+/// Replace element at index, returning original value, in a list the caller
+/// proved unique (`.InPlace`). Debug builds hold that proof against the
+/// refcount (`RocList.uniqueResult`).
 pub fn listReplaceInPlace(
     list: RocList,
     index: u64,
@@ -2077,6 +2079,7 @@ pub fn listReplaceInPlace(
     element_width: usize,
     out_element: ?[*]u8,
     copy: CopyFallbackFn,
+    roc_ops: *RocOps,
 ) callconv(.c) RocList {
     // INVARIANT: bounds checking happens on the roc side
     //
@@ -2085,7 +2088,7 @@ pub fn listReplaceInPlace(
     // so we don't do a bounds check here. Hence, the list is also non-empty,
     // because inserting into an empty list is always out of bounds,
     // and it's always safe to cast index to usize.
-    return listReplaceInPlaceHelp(list, @as(usize, @intCast(index)), element, element_width, out_element, copy);
+    return listReplaceInPlaceHelp(list, @as(usize, @intCast(index)), element, element_width, out_element, copy).uniqueResult(roc_ops);
 }
 
 /// Replace element at index, ensuring list uniqueness through copy-on-write.
@@ -4349,7 +4352,7 @@ test "listReplaceInPlace basic functionality" {
     // Replace element at index 2 (value 30) with 99
     const new_element: u8 = 99;
     var out_element: u8 = 0;
-    const result = listReplaceInPlace(list, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element)), copy_fn);
+    const result = listReplaceInPlace(list, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element)), copy_fn, test_env.getOps());
     defer result.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
 
     try std.testing.expectEqual(@as(usize, 4), result.len());
@@ -4385,7 +4388,7 @@ test "listReplaceInPlace vs listReplace comparison" {
     const list1 = RocList.fromSlice(u8, data[0..], false, test_env.getOps());
     const new_element1: u8 = 99;
     var out_element1: u8 = 0;
-    const result1 = listReplaceInPlace(list1, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element1))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element1)), copy_fn);
+    const result1 = listReplaceInPlace(list1, 2, @as(?[*]u8, @ptrCast(@constCast(&new_element1))), @sizeOf(u8), @as(?[*]u8, @ptrCast(&out_element1)), copy_fn, test_env.getOps());
     defer result1.decref(@alignOf(u8), @sizeOf(u8), false, null, rcNone, test_env.getOps());
 
     // Test listReplace with same parameters

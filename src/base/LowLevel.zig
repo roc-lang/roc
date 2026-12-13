@@ -749,8 +749,12 @@ pub const LowLevel = enum(u16) {
     ///   The claim covers every path, including arguments that ask for no
     ///   change (equal indices, a zero count, a list too short to reorder):
     ///   such a path still makes a shared input unique before handing it
-    ///   back. The list and string builtins check their results against the
-    ///   claim in debug builds (`RocList.uniqueResult`).
+    ///   back. Debug builds hold the claim against the refcount wherever a
+    ///   builtin produces the result: the list and string builtins
+    ///   (`RocList.uniqueResult`, `RocStr.uniqueResult`), the SIMD list
+    ///   wrappers, the in-place list replace and the box update. The
+    ///   interpreter asserts it on its own SIMD and box update paths. Code
+    ///   a backend emits inline instead of calling a builtin is not checked.
     /// - `args_stored_into`: the op stores its consumed arguments into the
     ///   memory those arguments hold or address. Host-visibility analysis links
     ///   each to every argument stored.
