@@ -123,7 +123,7 @@ Verdict :: {}.{
 			$out = $out.append(make("step ${Ctx.name(step)}", [k.to_u8_wrap()], 0, k.to_u8_wrap(), 0, 5))
 		}
 		for k in (0.U64).until(Ctx.statics.len()) {
-			$out = $out.append(make("static ${Ctx.statics.get(k) ?? ""}", [], (k + 1).to_u8_wrap(), k.to_u8_wrap(), 0, 40))
+			$out = $out.append(make("static ${Ctx.statics.get(k) ?? ""}", [], Ctx.selector(k + 1), k.to_u8_wrap(), 0, 40))
 		}
 		for op in (0.U64).until(op_count) {
 			for s in (0.U64).until(4) {
@@ -135,7 +135,7 @@ Verdict :: {}.{
 		}
 		for op in (0.U64).until(op_count) {
 			for s in (1.U64).until(4) {
-				$out = $out.append(make("empty op ${op.to_str()} shape ${s.to_str()}", [], (op + 7).to_u8_wrap(), op.to_u8_wrap(), s.to_u8_wrap(), 0))
+				$out = $out.append(make("empty op ${op.to_str()} shape ${s.to_str()}", [], Ctx.selector(op + 7), op.to_u8_wrap(), s.to_u8_wrap(), 0))
 			}
 		}
 		$out

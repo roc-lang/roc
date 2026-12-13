@@ -108,20 +108,24 @@ Ctx :: {}.{
 		{ value: measured.value, op: measured.stats, strays: strays + distance(live, expected) }
 	}
 
-	## Allocations a context may make for its own scaffolding (boxes, cells,
-	## recursive nodes). A copy of the delivered value is never part of it.
+	## Allocations a context may make for its own scaffolding: one per box,
+	## erased closure, list cell, recursive node and heap label, two for a
+	## dictionary's entry and bucket lists. A copy of the delivered value is
+	## never part of it, and since a copy made inside a context would leave
+	## both the operation's measurement and the live count unchanged, this
+	## ceiling is what catches one.
 	scaffold : Step, U64 -> U64
 	scaffold = |step, knob|
 		match step {
 			Recursive => depth(knob)
-			Erased => 2
+			Erased => 1
 			Boxed => 1
 			Listed => 1
-			Dicted => 3
+			Dicted => 2
 			Probe => 1
 			BoxUpdate => 2
 			Residual => 1
-			ErasedTwice => 2
+			ErasedTwice => 1
 			PairTag => 1
 			ProbeCall => 2
 			Hold => 1
@@ -190,7 +194,7 @@ Ctx :: {}.{
 
 	## Fixed nestings of contexts, written as direct calls so each construct
 	## appears syntactically rather than only behind the dispatch in
-	## [`deliver!`](#Ctx.deliver). Index 0 means the plan is dispatched.
+	## [`deliver!`](#Ctx.deliver). [`static_index`](#Ctx.static_index) decodes the selector.
 	statics : List(Str)
 	statics = ["box field", "erased try", "twice loop", "recursive question", "dicted spec state", "listed while", "update once branch", "nested fold read", "payload recur tuple", "match boxed erased if", "peek field", "probe erased peek", "within residual", "closure record tag closure", "curried box update early return", "erased twice probe", "guarded map ok mutual", "pair tag break higher order", "peek call probe call"]
 
@@ -222,11 +226,10 @@ Ctx :: {}.{
 	## The steps a route dispatches: the decoded plan followed by `extra`, or
 	## only `extra` after a static composition.
 	tail : U8, List(U8), List(Step) -> List(Step)
-	tail = |fixed, bytes, extra| if (fixed == 0) plan(bytes).concat(extra) else extra
+	tail = |fixed, bytes, extra| if (static_index(fixed) == 0) plan(bytes).concat(extra) else extra
 
-	## Run the static composition `fixed` selects (one of `statics`, counted
-	## from 1, wrapping) and then dispatch `steps_`, or only dispatch `steps_`
-	## when `fixed` is 0.
+	## Run the static composition `fixed` selects and then dispatch `steps_`,
+	## or only dispatch `steps_` when `fixed` selects none.
 	route! : U8, List(Step), s, Env, (s, Env, U64 => Out(s)) => Out(s)
 		where [s.is_eq : s, s -> Bool]
 	route! = |fixed, steps_, v, env, final!| {
@@ -255,8 +258,14 @@ Ctx :: {}.{
 		}
 	}
 
+	## A quarter of selector bytes (those that are 1 modulo 4) choose a static
+	## composition, counted from 1 and wrapping; the rest dispatch the plan.
+	## `selector` is the byte that chooses static composition `index`.
 	static_index : U8 -> U8
-	static_index = |fixed| if (fixed == 0) 0 else 1 + (fixed - 1) % 19
+	static_index = |fixed| if (fixed % 4 != 1) 0 else 1 + (fixed // 4) % 19
+
+	selector : U64 -> U8
+	selector = |index| (4 * (index - 1) + 1).to_u8_wrap()
 
 	## The steps a route runs: the static composition's or the plan's.
 	route_steps : U8, List(Step) -> List(Step)
@@ -558,8 +567,13 @@ Ctx :: {}.{
 	residual! : s, Env, U64, (s, U64 => r) => r
 	residual! = |v, env, strays, k!| {
 		holder = { item: v, other: "residual-field-on-the-heap-".concat(env.knob.to_str()) }
+		size = holder.other.count_utf8_bytes()
 		x = holder.item
-		k!(x, settle!(env, strays))
+		settled = settle!(env, strays)
+		if size < 24 {
+			crash "the other field is a heap string"
+		}
+		k!(x, settled)
 	}
 
 	## A value join one of whose branches returns early instead of reaching
@@ -680,7 +694,14 @@ Ctx :: {}.{
 	pair_tag! = |v, env, strays, k!| {
 		carried = if (env.knob == U64.highest) Lone(env.knob) else Pair(v, "pair-payload-on-the-heap-".concat(env.knob.to_str()))
 		match carried {
-			Pair(x, _) => k!(x, settle!(env, strays))
+			Pair(x, text) => {
+				size = text.count_utf8_bytes()
+				settled = settle!(env, strays)
+				if size < 24 {
+					crash "the other payload is a heap string"
+				}
+				k!(x, settled)
+			}
 			Lone(_) => crash "the knob never reaches U64.highest"
 		}
 	}

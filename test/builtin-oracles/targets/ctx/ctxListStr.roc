@@ -258,15 +258,19 @@ test! = |input| {
 			crash "a temporary released one statement late went undetected"
 		}
 		Star.mark!("mutant:late drop")
+		# Lowercasing items that are already lowercase changes nothing, and
+		# then neither a write through an alias nor a skipped operation shows.
 		changed = expected(op, snapshot, input.knob)
-		if Verdict.alias_check(changed, snapshot) != ChangedAlias {
-			crash "a write through a retained alias went undetected"
+		if changed != snapshot {
+			if Verdict.alias_check(changed, snapshot) != ChangedAlias {
+				crash "a write through a retained alias went undetected"
+			}
+			Star.mark!("mutant:alias write")
+			if Verdict.result_check(snapshot, changed) != Wrong {
+				crash "an operation that returned its input unchanged went undetected"
+			}
+			Star.mark!("mutant:skipped op")
 		}
-		Star.mark!("mutant:alias write")
-		if Verdict.result_check(snapshot, changed) != Wrong {
-			crash "an operation that returned its input unchanged went undetected"
-		}
-		Star.mark!("mutant:skipped op")
 	}
 	Fuzz.keep
 }
