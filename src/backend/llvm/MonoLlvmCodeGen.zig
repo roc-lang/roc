@@ -2315,6 +2315,10 @@ pub const MonoLlvmCodeGen = struct {
                 const function = builder.addFunction(fn_ty, name, .default) catch return error.OutOfMemory;
                 function.setLinkage(.internal, builder);
                 function.setCallConv(self.fastCallConv(proc), builder);
+                var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
+                defer attrs.deinit(builder);
+                try self.addUnwindTableAttr(&attrs);
+                function.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
                 self.tail_drivers.append(self.allocator, .{ .group = proc.tail_group.get().?, .ret_layout = proc.ret_layout, .function = function }) catch return error.OutOfMemory;
                 break :blk &self.tail_drivers.items[self.tail_drivers.items.len - 1];
             };
@@ -2813,11 +2817,27 @@ pub const MonoLlvmCodeGen = struct {
         try self.finishCurrentWipFunction();
     }
 
+    /// Every function this backend defines carries an asynchronous unwind
+    /// table on native targets, so debuggers, crash reporters and sampling
+    /// profilers can unwind through Roc code from any instruction, including
+    /// from inside a prologue or epilogue. The attribute only adds unwind
+    /// metadata: the function's instructions are the same with or without it.
+    /// WebAssembly has no native stack to unwind.
+    fn addUnwindTableAttr(
+        self: *MonoLlvmCodeGen,
+        attrs: *LlvmBuilder.FunctionAttributes.Wip,
+    ) Error!void {
+        const builder = self.builder orelse return error.CompilationFailed;
+        if (self.target.cpu.arch.isWasm()) return;
+        try attrs.addFnAttr(.{ .uwtable = .async }, builder);
+    }
+
     fn addGeneratedFunctionStackProbeAttrs(
         self: *MonoLlvmCodeGen,
         attrs: *LlvmBuilder.FunctionAttributes.Wip,
     ) Error!void {
         const builder = self.builder orelse return error.CompilationFailed;
+        try self.addUnwindTableAttr(attrs);
         if (self.target.cpu.arch != .x86_64 and self.target.cpu.arch != .aarch64) return;
 
         if (self.target.os.tag != .windows) {
@@ -3523,6 +3543,12 @@ pub const MonoLlvmCodeGen = struct {
         const stamp_fn_name = try self.exportedFunctionName(builder, "roc_plugin_stamp_v1");
         const stamp_fn = builder.addFunction(stamp_fn_ty, stamp_fn_name, .default) catch return error.OutOfMemory;
         stamp_fn.setLinkage(.external, builder);
+        {
+            var attrs: LlvmBuilder.FunctionAttributes.Wip = .{};
+            defer attrs.deinit(builder);
+            try self.addUnwindTableAttr(&attrs);
+            stamp_fn.setAttributes(attrs.finish(builder) catch return error.OutOfMemory, builder);
+        }
         self.configureExportCallConv(stamp_fn, builder);
 
         const outer_wip = self.wip;
@@ -16066,6 +16092,7 @@ pub const MonoLlvmCodeGen = struct {
         {
             var attrs_wip: LlvmBuilder.FunctionAttributes.Wip = .{};
             defer attrs_wip.deinit(builder);
+            try self.addUnwindTableAttr(&attrs_wip);
             try attrs_wip.addFnAttr(.@"noinline", builder);
             try attrs_wip.addFnAttr(.cold, builder);
             func.setAttributes(attrs_wip.finish(builder) catch return error.OutOfMemory, builder);

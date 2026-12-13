@@ -17317,3 +17317,376 @@ test "issue 12868: an if/else body copies its large result no more than the earl
         return error.TestUnexpectedResult;
     }
 }
+
+/// Machine code and unwind coverage of one object, for comparing the same
+/// LLVM module compiled with and without `uwtable`.
+const UnwindObjectSummary = struct {
+    /// Every executable section's bytes, in section order.
+    code: []u8,
+    /// Functions the object defines.
+    functions: usize,
+    /// Functions with an unwind entry: compact unwind entries with a nonzero
+    /// encoding in Mach-O, `.eh_frame` FDEs in ELF.
+    unwind_entries: usize,
+
+    fn deinit(self: *UnwindObjectSummary, allocator: Allocator) void {
+        allocator.free(self.code);
+    }
+};
+
+fn objectInt(comptime T: type, bytes: []const u8, offset: usize) TestError!T {
+    if (offset + @sizeOf(T) > bytes.len) return error.TestUnexpectedResult;
+    return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);
+}
+
+fn objectSlice(bytes: []const u8, offset: u64, len: u64) TestError![]const u8 {
+    if (offset > bytes.len or len > bytes.len - offset) return error.TestUnexpectedResult;
+    return bytes[@intCast(offset)..@intCast(offset + len)];
+}
+
+fn cString(bytes: []const u8, offset: usize) TestError![]const u8 {
+    if (offset >= bytes.len) return error.TestUnexpectedResult;
+    const end = std.mem.findScalarPos(u8, bytes, offset, 0) orelse return error.TestUnexpectedResult;
+    return bytes[offset..end];
+}
+
+fn fixedName(bytes: []const u8) []const u8 {
+    return bytes[0 .. std.mem.findScalar(u8, bytes, 0) orelse bytes.len];
+}
+
+/// Summarize a relocatable 64-bit Mach-O object: its `__text` bytes, the
+/// functions its symbol table defines there, and its `__compact_unwind`
+/// entries.
+fn summarizeMachO(allocator: Allocator, bytes: []const u8) TestError!UnwindObjectSummary {
+    if (try objectInt(u32, bytes, 0) != 0xfeedfacf) return error.TestUnexpectedResult;
+    const command_count = try objectInt(u32, bytes, 16);
+    var text_ordinal: ?u8 = null;
+    var text: ?[]const u8 = null;
+    var compact_unwind: ?[]const u8 = null;
+    var eh_frame: ?struct { bytes: []const u8, addr: u64 } = null;
+    var symtab: ?struct { symoff: u32, nsyms: u32, stroff: u32, strsize: u32 } = null;
+    var section_ordinal: u8 = 0;
+    var cursor: usize = 32;
+    for (0..command_count) |_| {
+        const cmd = try objectInt(u32, bytes, cursor);
+        const cmdsize = try objectInt(u32, bytes, cursor + 4);
+        switch (cmd) {
+            0x19 => { // LC_SEGMENT_64
+                const nsects = try objectInt(u32, bytes, cursor + 64);
+                for (0..nsects) |i| {
+                    const section = cursor + 72 + i * 80;
+                    section_ordinal += 1;
+                    const sectname = fixedName(try objectSlice(bytes, section, 16));
+                    const segname = fixedName(try objectSlice(bytes, section + 16, 16));
+                    const size = try objectInt(u64, bytes, section + 40);
+                    const offset = try objectInt(u32, bytes, section + 48);
+                    if (std.mem.eql(u8, segname, "__TEXT") and std.mem.eql(u8, sectname, "__text")) {
+                        text_ordinal = section_ordinal;
+                        text = try objectSlice(bytes, offset, size);
+                    } else if (std.mem.eql(u8, segname, "__LD") and std.mem.eql(u8, sectname, "__compact_unwind")) {
+                        compact_unwind = try objectSlice(bytes, offset, size);
+                    } else if (std.mem.eql(u8, segname, "__TEXT") and std.mem.eql(u8, sectname, "__eh_frame")) {
+                        eh_frame = .{ .bytes = try objectSlice(bytes, offset, size), .addr = try objectInt(u64, bytes, section + 32) };
+                    }
+                }
+            },
+            0x2 => symtab = .{ // LC_SYMTAB
+                .symoff = try objectInt(u32, bytes, cursor + 8),
+                .nsyms = try objectInt(u32, bytes, cursor + 12),
+                .stroff = try objectInt(u32, bytes, cursor + 16),
+                .strsize = try objectInt(u32, bytes, cursor + 20),
+            },
+            else => {},
+        }
+        cursor += cmdsize;
+    }
+    const text_bytes = text orelse return error.TestUnexpectedResult;
+    const table = symtab orelse return error.TestUnexpectedResult;
+    const strings = try objectSlice(bytes, table.stroff, table.strsize);
+
+    // A function has unwind information when a compact unwind entry with a
+    // nonzero encoding or an `__eh_frame` FDE starts at its address. LLVM
+    // describes some functions only with an FDE, from which the linker builds
+    // their compact unwind entries.
+    var covered = std.AutoHashMap(u64, void).init(allocator);
+    defer covered.deinit();
+    if (compact_unwind) |entries| {
+        if (entries.len % 32 != 0) return error.TestUnexpectedResult;
+        var offset: usize = 0;
+        while (offset < entries.len) : (offset += 32) {
+            if (try objectInt(u32, entries, offset + 12) != 0) try covered.put(try objectInt(u64, entries, offset), {});
+        }
+    }
+    if (eh_frame) |frames| try collectFdeStarts(frames.bytes, frames.addr, &covered);
+
+    var functions: usize = 0;
+    var unwind_entries: usize = 0;
+    for (0..table.nsyms) |i| {
+        const entry = table.symoff + i * 16;
+        const n_type = (try objectSlice(bytes, entry + 4, 1))[0];
+        const n_sect = (try objectSlice(bytes, entry + 5, 1))[0];
+        const is_stab = n_type & 0xe0 != 0;
+        const in_section = n_type & 0x0e == 0x0e;
+        if (is_stab or !in_section or n_sect != text_ordinal.?) continue;
+        // `ltmp<n>` marks a section start, not a function.
+        if (std.mem.startsWith(u8, try cString(strings, try objectInt(u32, bytes, entry)), "ltmp")) continue;
+        functions += 1;
+        if (covered.contains(try objectInt(u64, bytes, entry + 8))) unwind_entries += 1;
+    }
+    return .{ .code = try allocator.dupe(u8, text_bytes), .functions = functions, .unwind_entries = unwind_entries };
+}
+
+fn readUleb(bytes: []const u8, cursor: *usize) TestError!u64 {
+    var result: u64 = 0;
+    var shift: u6 = 0;
+    while (true) {
+        if (cursor.* >= bytes.len) return error.TestUnexpectedResult;
+        const byte = bytes[cursor.*];
+        cursor.* += 1;
+        result |= @as(u64, byte & 0x7f) << shift;
+        if (byte & 0x80 == 0) return result;
+        shift = std.math.add(u6, shift, 7) catch return error.TestUnexpectedResult;
+    }
+}
+
+/// Add the start address of every FDE in a Mach-O object's `__eh_frame`
+/// (at `section_addr`) to `starts`. FDE start addresses are PC-relative
+/// (`DW_EH_PE_pcrel`) 8-byte or signed 4-byte values, as each CIE says, and
+/// the object holds the resolved differences.
+fn collectFdeStarts(frames: []const u8, section_addr: u64, starts: *std.AutoHashMap(u64, void)) TestError!void {
+    const PcEncoding = enum { pcrel_absptr, pcrel_sdata4 };
+    var cie_encodings = std.AutoHashMap(usize, PcEncoding).init(starts.allocator);
+    defer cie_encodings.deinit();
+    var at: usize = 0;
+    while (at + 8 <= frames.len) {
+        const len = try objectInt(u32, frames, at);
+        if (len == 0) break;
+        const id_at = at + 4;
+        const id = try objectInt(u32, frames, id_at);
+        if (id == 0) {
+            var cursor = id_at + 5; // id, version
+            const augmentation = try cString(frames, cursor);
+            cursor += augmentation.len + 1;
+            _ = try readUleb(frames, &cursor); // code alignment
+            _ = try readUleb(frames, &cursor); // data alignment (its sign is irrelevant here)
+            _ = try readUleb(frames, &cursor); // return address register
+            if (!std.mem.eql(u8, augmentation, "zR")) return error.TestUnexpectedResult;
+            _ = try readUleb(frames, &cursor); // augmentation data length
+            const encoding: PcEncoding = switch ((try objectSlice(frames, cursor, 1))[0]) {
+                0x10 => .pcrel_absptr,
+                0x1b => .pcrel_sdata4,
+                else => return error.TestUnexpectedResult,
+            };
+            try cie_encodings.put(at, encoding);
+        } else {
+            const cie_at = std.math.sub(usize, id_at, id) catch return error.TestUnexpectedResult;
+            const encoding = cie_encodings.get(cie_at) orelse return error.TestUnexpectedResult;
+            const pc_at = id_at + 4;
+            const delta: i64 = switch (encoding) {
+                .pcrel_absptr => @bitCast(try objectInt(u64, frames, pc_at)),
+                .pcrel_sdata4 => @as(i32, @bitCast(try objectInt(u32, frames, pc_at))),
+            };
+            try starts.put(@bitCast(@as(i64, @bitCast(section_addr + pc_at)) +% delta), {});
+        }
+        at += 4 + len;
+    }
+}
+
+/// Summarize a relocatable 64-bit ELF object: its executable sections'
+/// bytes, the functions its symbol table defines, and its `.eh_frame` FDEs.
+fn summarizeElf(allocator: Allocator, bytes: []const u8) TestError!UnwindObjectSummary {
+    if (!std.mem.eql(u8, try objectSlice(bytes, 0, 4), "\x7fELF")) return error.TestUnexpectedResult;
+    const shoff = try objectInt(u64, bytes, 0x28);
+    const shnum = try objectInt(u16, bytes, 0x3c);
+    const shstrndx = try objectInt(u16, bytes, 0x3e);
+    const SectionHeader = struct { name: u32, kind: u32, flags: u64, offset: u64, size: u64, link: u32 };
+    const sectionHeader = struct {
+        fn read(object: []const u8, base_offset: u64, index: usize) TestError!SectionHeader {
+            const at: usize = @intCast(base_offset + index * 64);
+            return .{
+                .name = try objectInt(u32, object, at),
+                .kind = try objectInt(u32, object, at + 4),
+                .flags = try objectInt(u64, object, at + 8),
+                .offset = try objectInt(u64, object, at + 24),
+                .size = try objectInt(u64, object, at + 32),
+                .link = try objectInt(u32, object, at + 40),
+            };
+        }
+    }.read;
+    const names_header = try sectionHeader(bytes, shoff, shstrndx);
+    const names = try objectSlice(bytes, names_header.offset, names_header.size);
+
+    var code = std.ArrayList(u8).empty;
+    errdefer code.deinit(allocator);
+    var functions: usize = 0;
+    var unwind_entries: usize = 0;
+    for (0..shnum) |index| {
+        const header = try sectionHeader(bytes, shoff, index);
+        const name = try cString(names, header.name);
+        if (header.flags & 0x4 != 0) { // SHF_EXECINSTR
+            try code.appendSlice(allocator, try objectSlice(bytes, header.offset, header.size));
+        } else if (header.kind == 2) { // SHT_SYMTAB
+            const symbols = try objectSlice(bytes, header.offset, header.size);
+            var at: usize = 0;
+            while (at + 24 <= symbols.len) : (at += 24) {
+                const info = symbols[at + 4];
+                const shndx = try objectInt(u16, symbols, at + 6);
+                if (info & 0xf == 2 and shndx != 0) functions += 1; // defined STT_FUNC
+            }
+        } else if (std.mem.eql(u8, name, ".eh_frame")) {
+            const records = try objectSlice(bytes, header.offset, header.size);
+            var at: usize = 0;
+            while (at + 8 <= records.len) {
+                const len = try objectInt(u32, records, at);
+                if (len == 0) break;
+                if (try objectInt(u32, records, at + 4) != 0) unwind_entries += 1; // FDE, not CIE
+                at += 4 + len;
+            }
+        }
+    }
+    return .{ .code = try code.toOwnedSlice(allocator), .functions = functions, .unwind_entries = unwind_entries };
+}
+
+/// Compile `bitcode` to a relocatable object for its own target triple,
+/// optionally with `uwtable` removed from every function first, and summarize
+/// the result.
+fn compileUnwindObject(
+    allocator: Allocator,
+    bitcode: []const u32,
+    strip_uwtable: bool,
+    os: std.Target.Os.Tag,
+) TestError!UnwindObjectSummary {
+    const bindings = @import("llvm_compile").bindings;
+    bindings.initializeAllTargets();
+    const bytes = std.mem.sliceAsBytes(bitcode);
+    const mem_buf = bindings.MemoryBuffer.createMemoryBufferWithMemoryRange(bytes.ptr, bytes.len, "unwind_tables", bindings.Bool.False);
+    defer mem_buf.dispose();
+    const context = bindings.Context.create();
+    defer context.dispose();
+    var module: *bindings.Module = undefined;
+    if (context.parseBitcodeInContext2(mem_buf, &module).toBool()) return error.TestUnexpectedResult;
+    defer module.dispose();
+
+    // A real build merges the builtins, which cannot unwind, into this
+    // module, so LLVM proves that functions calling only builtins (such as
+    // the reference-counting helpers) cannot unwind either, and gives them no
+    // unwind entry unless they ask for one. Declaring the builtins `nounwind`
+    // gives LLVM the same knowledge here.
+    const nounwind_kind = bindings.getEnumAttributeKindForName("nounwind", "nounwind".len);
+    const uwtable_kind = bindings.getEnumAttributeKindForName("uwtable", "uwtable".len);
+    if (nounwind_kind == 0 or uwtable_kind == 0) return error.TestUnexpectedResult;
+    const nounwind = context.createEnumAttribute(nounwind_kind, 0);
+    var function = module.getFirstFunction();
+    while (function) |f| : (function = f.getNextFunction()) {
+        var name_len: usize = 0;
+        const name = f.getName(&name_len)[0..name_len];
+        if (f.isDeclaration().toBool()) {
+            if (std.mem.startsWith(u8, name, "roc_builtins_")) f.addAttributeAtIndex(bindings.attribute_function_index, nounwind);
+        } else if (strip_uwtable) {
+            f.removeEnumAttributeAtIndex(bindings.attribute_function_index, uwtable_kind);
+        }
+    }
+
+    const triple = module.getTargetTriple();
+    var target: *bindings.Target = undefined;
+    var error_message: [*:0]const u8 = undefined;
+    if (bindings.Target.getFromTriple(triple, &target, &error_message).toBool()) return error.TestUnexpectedResult;
+    const machine = bindings.TargetMachine.create(target, triple, null, null, .Aggressive, .PIC, .Default, true, true, .Default, null, false);
+    defer machine.dispose();
+    const emit_options = bindings.TargetMachine.EmitOptions{
+        .is_debug = false,
+        .ir_opt_level = .O3,
+        .time_report_out = null,
+        .tsan = false,
+        .sancov = false,
+        .lto = .None,
+        .allow_fast_isel = false,
+        .allow_machine_outliner = true,
+        .asm_filename = null,
+        .bin_filename = null,
+        .llvm_ir_filename = null,
+        .bitcode_filename = null,
+        .coverage = std.mem.zeroes(bindings.TargetMachine.EmitOptions.Coverage),
+        .no_target_libcalls = false,
+        .lower_memory_intrinsics_to_loops = false,
+    };
+    var object_ptr: [*]u8 = undefined;
+    var object_len: usize = 0;
+    if (machine.emitObjectToMemory(module, &error_message, &emit_options, &object_ptr, &object_len)) return error.TestUnexpectedResult;
+    defer bindings.TargetMachine.freeEmittedObject(object_ptr);
+    const object = object_ptr[0..object_len];
+    return switch (os) {
+        .macos => summarizeMachO(allocator, object),
+        else => summarizeElf(allocator, object),
+    };
+}
+
+test "LLVM unwind tables cover every generated function without changing its instructions" {
+    // Issue 13610: debuggers, crash reporters and sampling profilers unwind
+    // through Roc code from its unwind tables. The program has Roc
+    // procedures, their fast-convention bodies and an out-of-line
+    // reference-counting helper that drops the list of strings.
+    const allocator = std.testing.allocator;
+    const llvm_compile = @import("llvm_compile");
+    const source =
+        \\fib : U64 -> U64
+        \\fib = |n| if n < 2 n else fib(n - 1) + fib(n - 2)
+        \\
+        \\main : U64 -> Str
+        \\main = |n| {
+        \\    text = Str.join_with(List.repeat("alpha beta", n + 3), " ")
+        \\    count = text.split_on(" ").keep_if(|w| !w.is_empty()).len()
+        \\    "${fib(n + 20).to_str()} ${count.to_str()}"
+        \\}
+    ;
+    var lowered_source = try lowerModule(allocator, source, .wrappers);
+    defer lowered_source.deinit(allocator);
+    const lowered = &lowered_source.lowered;
+    const main_proc = try rootProc(lowered);
+    const arg_layouts = try mainProcArgLayouts(allocator, lowered);
+    defer allocator.free(arg_layouts);
+    const entrypoints = [_]llvm_compile.MonoLlvmCodeGen.Entrypoint{.{
+        .symbol_name = "issue_13610_main",
+        .proc = main_proc,
+        .arg_layouts = arg_layouts,
+        .ret_layout = lowered.lir_result.store.getProcSpec(main_proc).ret_layout,
+    }};
+
+    const targets = [_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux },
+        .{ .cpu_arch = .x86_64, .os_tag = .linux },
+    };
+    for (targets) |query| {
+        const target = std.zig.system.resolveTargetQuery(std.testing.io, query) catch return error.TestUnexpectedResult;
+        var bitcode = generate: {
+            var codegen = llvm_compile.MonoLlvmCodeGen.initForLinkedObject(allocator, &lowered.lir_result.store, target);
+            defer codegen.deinit();
+            codegen.layout_store = &lowered.lir_result.layouts;
+            break :generate codegen.generateEntrypointModule("issue_13610", &entrypoints) catch return error.TestUnexpectedResult;
+        };
+        defer bitcode.deinit();
+
+        var with_tables = try compileUnwindObject(allocator, bitcode.bitcode, false, query.os_tag.?);
+        defer with_tables.deinit(allocator);
+        var without_tables = try compileUnwindObject(allocator, bitcode.bitcode, true, query.os_tag.?);
+        defer without_tables.deinit(allocator);
+
+        errdefer std.debug.print("{s}-{s}: {d} functions, {d} unwind entries ({d} without uwtable), code {s}\n", .{
+            @tagName(query.cpu_arch.?),
+            @tagName(query.os_tag.?),
+            with_tables.functions,
+            with_tables.unwind_entries,
+            without_tables.unwind_entries,
+            if (std.mem.eql(u8, with_tables.code, without_tables.code)) "identical" else "different",
+        });
+        try std.testing.expect(with_tables.functions > 0);
+        // Every function has an unwind entry, which the reference-counting
+        // helpers lack without the attribute.
+        try std.testing.expectEqual(with_tables.functions, with_tables.unwind_entries);
+        try std.testing.expect(without_tables.unwind_entries < with_tables.unwind_entries);
+        // The attribute adds unwind metadata only.
+        try std.testing.expectEqualSlices(u8, without_tables.code, with_tables.code);
+    }
+}

@@ -1,11 +1,10 @@
 //! Regression test for https://github.com/roc-lang/roc/issues/13610.
 //!
-//! Apple's arm64 ABI requires x29 to always address a valid frame record, and
-//! clang on Apple targets keeps frame pointers by default. Every function the
-//! LLVM backend defines for an aarch64 macOS target (Roc procedures, their
-//! fast-convention bodies, and generated helpers) carries a `frame-pointer`
-//! attribute of `non-leaf` or `all`, so a profiler can walk the frame-pointer
-//! chain through Roc code.
+//! Debuggers, crash reporters and sampling profilers unwind through Roc code
+//! from its unwind tables. Every function the LLVM backend defines for a
+//! native target (Roc procedures, their fast-convention bodies and generated
+//! helpers) asks LLVM for asynchronous unwind tables, which are correct at
+//! every instruction. WebAssembly has no native stack to unwind.
 
 const std = @import("std");
 const lir = @import("lir");
@@ -42,23 +41,32 @@ fn attributeGroup(ir: []const u8, group: []const u8) ?[]const u8 {
     return ir[start..end];
 }
 
-/// Whether the `define` line's function attributes keep a frame pointer.
-fn keepsFramePointer(ir: []const u8, define_line: []const u8) bool {
-    const keep = [_][]const u8{ "\"frame-pointer\"=\"non-leaf\"", "\"frame-pointer\"=\"all\"" };
-    for (keep) |attr| if (std.mem.find(u8, define_line, attr) != null) return true;
+const UnwindTable = enum { none, sync, async };
+
+/// The unwind table a `define` line's function attributes ask for. LLVM
+/// prints asynchronous tables, its default, as a bare `uwtable`.
+fn unwindTable(ir: []const u8, define_line: []const u8) UnwindTable {
     // Function attribute groups follow the parameter list as ` #<n>`.
-    const params_end = std.mem.findScalarLast(u8, define_line, ')') orelse return false;
+    const params_end = std.mem.findScalarLast(u8, define_line, ')') orelse return .none;
     var tokens = std.mem.tokenizeScalar(u8, define_line[params_end..], ' ');
     while (tokens.next()) |token| {
         if (token.len < 2 or token[0] != '#') continue;
         const group = attributeGroup(ir, token) orelse continue;
-        for (keep) |attr| if (std.mem.find(u8, group, attr) != null) return true;
+        var attrs = std.mem.tokenizeScalar(u8, group, ' ');
+        while (attrs.next()) |attr| {
+            if (std.mem.eql(u8, attr, "uwtable") or std.mem.eql(u8, attr, "uwtable(async)")) return .async;
+            if (std.mem.eql(u8, attr, "uwtable(sync)")) return .sync;
+        }
     }
-    return false;
+    return .none;
 }
 
-fn expectFramePointers(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
-    const target = std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos }) catch return error.TestUnexpectedResult;
+fn expectUnwindTables(
+    lowered: *const lir.CheckedPipeline.LoweredProgram,
+    query: std.Target.Query,
+    expected: UnwindTable,
+) harness.LowerToLirHarnessError!void {
+    const target = std.zig.system.resolveTargetQuery(std.testing.io, query) catch return error.TestUnexpectedResult;
     var codegen = llvm_codegen.MonoLlvmCodeGen.initForLinkedObject(
         std.testing.allocator,
         &lowered.lir_result.store,
@@ -76,20 +84,41 @@ fn expectFramePointers(lowered: *const lir.CheckedPipeline.LoweredProgram) harne
     const text = ir.written();
 
     var defined: usize = 0;
-    var missing: usize = 0;
+    var mismatched: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "define ")) continue;
         defined += 1;
-        if (!keepsFramePointer(text, line)) {
-            missing += 1;
-            std.debug.print("no frame-pointer chain: {s}\n", .{line});
+        const actual = unwindTable(text, line);
+        if (actual != expected) {
+            mismatched += 1;
+            std.debug.print("{s}-{s}: expected {t} unwind table, found {t}: {s}\n", .{
+                @tagName(query.cpu_arch.?),
+                @tagName(query.os_tag.?),
+                expected,
+                actual,
+                line,
+            });
         }
     }
     try std.testing.expect(defined > 0);
-    try std.testing.expectEqual(@as(usize, 0), missing);
+    try std.testing.expectEqual(@as(usize, 0), mismatched);
 }
 
-test "issue 13610: LLVM functions for aarch64 macOS keep a frame-pointer chain" {
-    try harness.runLoweredInspection(app_body, speed_options, expectFramePointers);
+fn expectNativeUnwindTables(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    const native = [_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux },
+        .{ .cpu_arch = .x86_64, .os_tag = .linux },
+        .{ .cpu_arch = .aarch64, .os_tag = .windows },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows },
+        .{ .cpu_arch = .x86_64, .os_tag = .freestanding },
+    };
+    for (native) |query| try expectUnwindTables(lowered, query, .async);
+    try expectUnwindTables(lowered, .{ .cpu_arch = .wasm32, .os_tag = .freestanding }, .none);
+}
+
+test "issue 13610: LLVM functions carry asynchronous unwind tables on native targets" {
+    try harness.runLoweredInspection(app_body, speed_options, expectNativeUnwindTables);
 }
