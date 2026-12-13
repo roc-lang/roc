@@ -21,7 +21,7 @@ test! = |input| {
 	SortProbe.boundary!(n)
 	snapshot = base.map(|value| value)
 	expected = SortNumbers.reference(snapshot, False)
-	shared = Star.measure!("shared", || base.sort())
+	shared = Star.measure!("shared sort", || base.sort())
 	SortProbe.check_budget!(n, Shared(8), shared.stats)
 	if !unchanged(snapshot, base) {
 		crash "sorting a shared list changed the retained alias"
@@ -62,7 +62,7 @@ test! = |input| {
 	}
 
 	spare = base.map(|item| item).reserve(128)
-	unique = Star.measure!("spare capacity", || spare.sort())
+	unique = Star.measure!("reserved sort", || spare.sort())
 	SortProbe.check_budget!(n, Direct(8), unique.stats)
 	SortNumbers.check!(expected, unique.value)
 	if n >= 32 {
