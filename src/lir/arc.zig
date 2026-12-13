@@ -20336,6 +20336,56 @@ test "RC interprocedural: borrowed parameter passed through emits no RC statemen
     try f.expectRc(outer_param, 0, 0, 0);
 }
 
+test "RC interprocedural: two owned arguments retain an extra unit only when the call borrows their place" {
+    for ([_]bool{ true, false }) |same_place| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+
+        const first = try f.local(.str);
+        const reader = try f.local(.str);
+        const last = try f.local(.str);
+        const answer = try f.local(.i64);
+        const read = try f.expectStmt(reader, try f.ret(answer));
+        const consume = try f.assignCall(answer, &.{ first, last }, read);
+        const callee = try f.addProc(&.{ first, reader, last }, consume, .i64);
+
+        const value = try f.local(.str);
+        const view = try f.local(.str);
+        const result = try f.local(.i64);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try f.span(&.{ value, view, value }),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const bind = if (same_place)
+            try f.assignRefLocal(view, value, call)
+        else
+            try f.assignStr(view, "independent", call);
+        const caller = try f.addProc(&.{}, try f.assignStr(value, "shared", bind), .i64);
+        try f.run();
+
+        const emitted_call = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?);
+        const sig: arc_sig.RcSig = .{
+            .borrowed_params = @intCast(f.store.getProcSpecImmediate(emitted_call.proc).rc_borrowed_params),
+        };
+        try testing.expectEqual(arc_sig.Mode.owned, sig.paramMode(0));
+        try testing.expectEqual(arc_sig.Mode.borrowed, sig.paramMode(1));
+        try testing.expectEqual(arc_sig.Mode.owned, sig.paramMode(2));
+
+        // Both owned positions need a unit. The caller can supply one of
+        // them by moving its own unit only when the borrow is independent.
+        if (same_place) {
+            try f.expectRc(value, 2, 1, 0);
+            try f.expectRc(view, 0, 0, 0);
+        } else {
+            try f.expectRc(value, 1, 0, 0);
+            try f.expectRc(view, 0, 1, 0);
+        }
+        try f.expectReachableRcBefore(emitted_call.next, .decref, if (same_place) value else view, .ret);
+    }
+}
+
 test "RC interprocedural: borrowed return borrows the argument in the caller" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

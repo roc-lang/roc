@@ -8128,6 +8128,50 @@ test "certify checks a same-call borrow after consuming its lender's unit" {
     }
 }
 
+test "certify checks a same-call alias or field borrow after every owned transfer" {
+    const Borrow = enum { alias, field };
+    for (std.enums.values(Borrow)) |borrow| {
+        for ([_]bool{ false, true }) |protect| {
+            var f = try CertifyTest.init(testing.allocator);
+            defer f.deinit();
+            const owner = try f.local(f.pair_str);
+            const view = try f.local(if (borrow == .alias) f.pair_str else .str);
+            const result = try f.local(.i64);
+            const callee = try f.store.addProcSpec(.{
+                .name = f.store.freshSyntheticSymbol(),
+                .identity = LIR.ProcIdentity.forTest(1),
+                .args = LIR.LocalSpan.empty(),
+                .body = .none,
+                .ret_layout = .i64,
+            }, .none);
+            const ret = try f.ret(result);
+            const call = try f.store.addCFStmt(.{ .assign_call = .{
+                .target = result,
+                .proc = callee,
+                .args = try f.store.addLocalSpan(&.{ owner, view, owner }),
+                .next = if (protect) try f.decrefStmt(owner, f.pair_str, ret) else ret,
+            } }, .test_fixture);
+            // Both owned positions have a unit. Only the additional retain
+            // keeps the middle borrow live through the final transfer.
+            const transfer = try f.increfStmt(owner, f.pair_str, call);
+            const body = try f.store.addCFStmt(.{ .assign_ref = .{
+                .target = view,
+                .op = if (borrow == .alias) .local(owner) else .field(owner, 0),
+                .next = if (protect) try f.increfStmt(owner, f.pair_str, transfer) else transfer,
+            } }, .test_fixture);
+            _ = try f.addProc(&.{owner}, body, .i64);
+            const sigs = [_]arc_sig.RcSig{arc_sig.RcSig.all_owned.withBorrowedParam(1)};
+            if (protect) {
+                try f.certifyWith(.{ .sigs = &sigs });
+            } else {
+                try testing.expectError(error.Certification, f.certifyWith(.{ .sigs = &sigs }));
+                try testing.expectEqual(@as(?LIR.LocalId, view), f.diag.context_local);
+                try testing.expect(std.mem.find(u8, f.diag.message(), "dead refcounted local") != null);
+            }
+        }
+    }
+}
+
 test "certify accepts an aliased value released through either name" {
     var f = try CertifyTest.init(testing.allocator);
     defer f.deinit();
