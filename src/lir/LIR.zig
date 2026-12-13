@@ -419,7 +419,9 @@ pub const RcReason = enum(u8) {
     /// `ArcPlanTerminal.join.releases`: owned state minus the join entry keep.
     join_entry_balance,
     /// `ArcPlan.entry_releases`: owned state a control-split successor never
-    /// reads.
+    /// reads, and the fields of a held container that nothing observes from
+    /// the start of a plan (a split successor, a procedure body receiving
+    /// its parameters, a join body receiving its join parameters).
     branch_entry,
     /// `ArcPlanTerminal.terminal.releases`: owned state not kept past a
     /// terminal statement.

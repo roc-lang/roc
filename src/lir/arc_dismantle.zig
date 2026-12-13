@@ -1854,8 +1854,13 @@ fn isControlSplit(store: *const LirStore, stmt: LIR.CFStmtId) bool {
 /// other fields or the container's scalar bytes. The points are right after
 /// the container's definition, right after a straight-line statement that
 /// observes one of the dying fields, and where a successor of a control
-/// split that observes one of them begins. A point after which nothing
-/// observes the container at all is its ordinary death and needs no site.
+/// split that observes one of them begins. A container with no defining
+/// statement of its own receives its value where a body begins: an owned
+/// parameter at its procedure's body (`param_body`), a join parameter at the
+/// body of each join among its procedure's statements (`join_param_stmts`)
+/// that lists it among its parameters. Its fields nothing
+/// observes from there on die there. A point after which nothing observes
+/// the container at all is its ordinary death and needs no site.
 fn collectFieldDeaths(
     gpa: Allocator,
     store: *const LirStore,
@@ -1864,9 +1869,12 @@ fn collectFieldDeaths(
     local: LIR.LocalId,
     reads: *const collections.DenseMap(LIR.CFStmtId, ReadKind),
     definition: ?LIR.CFStmtId,
+    param_body: ?LIR.CFStmtId,
+    join_param_stmts: []const LIR.CFStmtId,
     rc_mask: u64,
     sites: *std.ArrayList(FieldDeathSite),
 ) Error!void {
+    if (param_body) |body| try appendBodyFieldDeath(gpa, future_fields, body, rc_mask, sites);
     if (definition) |def_stmt| {
         if (body_clone.linearNextOrNull(store.getCFStmtImmediate(def_stmt).*)) |next| {
             const later = future_fields.observed(next);
@@ -1899,6 +1907,30 @@ fn collectFieldDeaths(
             break;
         }
     }
+    for (join_param_stmts) |stmt_id| {
+        const stmt = store.getCFStmtImmediate(stmt_id);
+        if (stmt.* != .join) continue;
+        const params = store.getLocalSpan(stmt.join.params);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            if (GuardedList.at(params, position) != local) continue;
+            try appendBodyFieldDeath(gpa, future_fields, stmt.join.body, rc_mask, sites);
+            break;
+        }
+    }
+}
+
+/// The fields of a container received where `body` begins that nothing
+/// observes from there on, while something still observes the container.
+fn appendBodyFieldDeath(
+    gpa: Allocator,
+    future_fields: *const FutureFields,
+    body: LIR.CFStmtId,
+    rc_mask: u64,
+    sites: *std.ArrayList(FieldDeathSite),
+) Error!void {
+    const later = future_fields.observed(body);
+    const dead = rc_mask & ~later;
+    if (later != 0 and dead != 0) try sites.append(gpa, .{ .point = .{ .stmt = body, .edge = .entry }, .mask = dead });
 }
 
 const WholeMoveSite = struct {
@@ -4843,7 +4875,15 @@ pub fn compute(
                             site.mask = if (observed == 0 and shell_bit != 0) 0 else rc_mask & ~observed;
                             whole_move_mask |= site.mask;
                         }
-                        if (wants_deaths) try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, rc_mask, &death_sites);
+                        if (wants_deaths) {
+                            // A parameter receives its value where its
+                            // body begins, a join parameter where its joins'
+                            // bodies begin.
+                            const is_join_param = candidate.join_starts.items.len != 0;
+                            const param_body: ?LIR.CFStmtId = if (!is_join_param and candidate.def_count == 0) spine_start else null;
+                            const join_param_stmts: []const LIR.CFStmtId = if (is_join_param) solution.procStatements(@fromBackingInt(@intCast(owner))) else &.{};
+                            try collectFieldDeaths(gpa, store, &future_fields, proc_graphs[owner], local, &read_kinds, redefinition, param_body, join_param_stmts, rc_mask, &death_sites);
+                        }
                         if (candidate_mask == 0 and whole_move_mask == 0) break :solve 0;
                         body_states.clearRetainingCapacity();
                         flow_frames.clearRetainingCapacity();

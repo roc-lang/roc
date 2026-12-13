@@ -30300,30 +30300,39 @@ copied it, until that read. The same holds for `{ input, keep }` when `keep`
 is read after `input`'s last use. A field-death point is a point past which a
 refcounted field is observed on no path while the container is still
 observed, by another field, a whole use, or a scalar read under the spare mask
-bit: right after the container's definition, right after a straight-line
+bit. A container receives its value at its definition, or, with no defining
+statement of its own, where its procedure's body begins (an owned parameter)
+or where each of its joins' bodies begins (a join parameter); a point sits
+right after that definition or at that beginning, right after a straight-line
 statement that observes the dying field, or where a successor of a control
 split that observes it begins. A point after which nothing observes the
 container is its ordinary death and needs none. The observations are the same
-backward solution that demotes takes and masks whole-move sites: a point in a
-loop that does not re-run the container's definition observes itself again
-and releases nothing, the definition reached through a back edge starts a
-fresh value whose observations do not reach back past it, and a write of a
+backward solution that demotes takes and masks whole-move sites. A field a
+loop body still reads in a later iteration is observed at every point of
+that body, so it dies only where no iteration reads it any more: on the
+branch that leaves the loop, or past the loop. The container's definition
+reached through a back edge starts a fresh value whose observations do not
+reach back past it, so a container rebuilt each iteration releases each
+iteration's fields where that iteration stops reading them. A write of a
 join-parameter container ends the old value's observations, so no point is
 placed after such a write. Each point's mask names every field nothing
 observes from there on. Emission releases the masked fields the path still
-holds, after the point's statement or on its branch's entry, and removes them
-from the residual mask; the container stays present with its remaining fields
-or as a representation shell for its later reads. This is the
-earliest-placement rule applied to the stored units of a dismantlable
+holds, after the point's statement or where its body or branch begins, and
+removes them from the residual mask; the container stays present with its
+remaining fields or as a representation shell for its later reads. This is
+the earliest-placement rule applied to the stored units of a dismantlable
 container, which the per-edge residual state already tracks as independent
 resources: the RC statements are the ones the container's death would have
 emitted for those fields, moved to where each field's lifetime ends, and join
 normalization settles a field one path released and another did not exactly
 as it settles a take. Points are solved for struct containers that hold
-their unit in every emission and have no view holding slots; held views,
-tag-union payload views and projected containers keep their ordinary release.
-A container whose only plan is its field-death points still commits its
-field domain, so its eventual death dismantles whatever residual remains.
+their unit in every emission and have no view holding slots and no outcome
+receipt; held views, tag-union payload views, projected containers and
+containers with an outcome receipt keep their ordinary release, since a
+receipt's restoring edges hide observations that only a committed take
+makes right. A container whose only plan is its field-death points still
+commits its field domain, so its eventual death dismantles whatever residual
+remains.
 
 Emission changes in exactly four places. A take emits no retain at its read or
 operand: the value's unit is the container's stored unit for that field,

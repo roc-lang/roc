@@ -2547,7 +2547,8 @@ const ArcPlanTerminal = union(enum) {
 /// different structured ownership contexts.
 const ArcPlan = struct {
     start: LIR.CFStmtId,
-    /// Units a control-split successor receives owned and never reads,
+    /// Units a control-split successor receives owned and never reads, and
+    /// fields of a held container nothing observes from this plan's start,
     /// released before its first statement.
     entry_releases: std.ArrayList(ReleaseDecision) = .empty,
     steps: std.ArrayList(ArcPlanStep) = .empty,
@@ -3505,7 +3506,7 @@ const Inserter = struct {
 
     fn processSolveSegment(self: *Inserter, tasks: *std.ArrayList(SolveTask), segment: *SolveSegment) ResourceError!void {
         if (!self.beginArcPlanUpdate(segment)) return;
-        if (segment.branch) try self.releaseUnreadAtBranchEntry(segment);
+        if (segment.branch) try self.releaseUnreadAtBranchEntry(segment) else try self.releaseDeadFieldsAtEntry(segment);
         while (true) {
             var stop_entry = segment.ctx.stops;
             while (stop_entry) |entry| : (stop_entry = entry.parent) {
@@ -4764,6 +4765,15 @@ const Inserter = struct {
         }
         // A container this successor still reads may hold fields it never
         // observes: they die here too.
+        try self.appendFieldDeaths(&segment.owned, self.dismantles.fieldDeathsAtEntry(segment.cursor), &plan.entry_releases, self.solve_allocator);
+    }
+
+    /// A procedure body receives its parameters, and a join body its join
+    /// parameters, where it begins: the fields of such a container that
+    /// nothing observes from there on die there.
+    fn releaseDeadFieldsAtEntry(self: *Inserter, segment: *SolveSegment) ResourceError!void {
+        const plan = self.arcPlan(segment.plan_index);
+        plan.entry_releases.clearRetainingCapacity();
         try self.appendFieldDeaths(&segment.owned, self.dismantles.fieldDeathsAtEntry(segment.cursor), &plan.entry_releases, self.solve_allocator);
     }
 
@@ -13702,16 +13712,12 @@ test "RC join loop retains an aggregate param projection across the back edge" {
     // edge never rebinds the pair. ARC retains the projection rather than
     // moving it: the take site sits inside the body, so it is itself a later
     // use of field 0 on the next iteration, and the pair is live across the
-    // back edge. The edge therefore carries the pair's full residual mask, and
-    // the pair is released exactly once, never while partially dismantled.
-    //
-    // This pins that retain-not-move outcome. It does NOT cover the partial
-    // residual mask path in `placeSurvivingParam`/`setWithResidual`: no LIR
-    // built through this fixture reaches a back edge holding a strict subset
-    // of an aggregate's committed field places, because any projection whose
-    // aggregate survives the edge must be retained. The exact resource meet in
-    // `absorbBackEdgeParams` is what keeps that path correct if it is ever
-    // reachable; it is not relied on for the behaviour asserted below.
+    // back edge. Field 1 is read on no path, so it dies where the join body
+    // begins (a field-death point); join normalization releases it on the
+    // entering edge, before the loop starts. The back edge therefore carries
+    // the pair with a strict subset of its committed field places, field 0
+    // alone, which `absorbBackEdgeParams` meets exactly, and the exit
+    // releases that field: every unit is released exactly once.
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
     const first = try f.local(.str);
@@ -13757,9 +13763,11 @@ test "RC join loop retains an aggregate param projection across the back edge" {
     _ = try f.addProc(&.{}, join, .i64);
     try f.run();
 
+    // The projection is retained for the call, the second string goes
+    // before the loop starts, and the exit releases the first string.
     try f.expectRc(taken, 1, 0, 0);
-    try f.expectRc(pair, 0, 1, 0);
-    try testing.expectEqual(@as(usize, 2), f.countAllRc());
+    try f.expectRc(pair, 0, 0, 0);
+    try testing.expectEqual(@as(usize, 3), f.countAllRc());
 }
 
 test "RC join loop exit releases body-only list and preserves returned state" {
@@ -19328,6 +19336,72 @@ test "RC a branch that reads only a record's number releases the record's list w
 
     const default_entry = f.walkToSwitch(f.procBody()).default_branch;
     const order = try releaseAndReadOrder(&f, default_entry, record, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC an owned record parameter's list nothing reads is released where the body begins" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A procedure whose types fix an owned record parameter reads only the
+    // record's number, after other work. The list is observed on no path
+    // from the body's start, so it is released there rather than after the
+    // read of the number.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const record = try f.local(record_layout);
+    const other = try f.local(.i64);
+    const read_tag = try f.local(.i64);
+
+    const ret = try f.ret(read_tag);
+    const read = try f.assignRefField(read_tag, record, 1, ret);
+    const body = try f.assignI64(other, 3, read);
+    const proc = try f.addProc(&.{record}, body, .i64);
+    f.store.getProcSpecPtr(proc).stable_signature = true;
+    try f.run();
+
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(proc).rc_borrowed_params);
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.procBody(), record, 1);
+    try testing.expect(order.release < order.read);
+}
+
+test "RC a join parameter record's list nothing reads is released where the join body begins" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // A record handed to a join through its parameter, whose body reads only
+    // the record's number, after other work. The list is observed on no
+    // path from the body's start, so it is released there rather than after
+    // the read of the number.
+    const record_layout = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const built = try f.local(record_layout);
+    const state = try f.local(record_layout);
+    const other = try f.local(.i64);
+    const read_tag = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(read_tag);
+    const read = try f.assignRefField(read_tag, state, 1, ret);
+    const join_body = try f.assignI64(other, 3, read);
+    const enter = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, built, .initialize_join_param, enter);
+    const build = try f.assignStruct(built, &.{ list, tag }, init_state);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const remainder = try f.assignList(list, &.{}, tag_assign);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{state}), .body = join_body, .remainder = remainder } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+
+    try testing.expectEqual(@as(usize, 1), f.countAllRc());
+    const order = try releaseAndReadOrder(&f, f.joinBody(join_id), state, 1);
     try testing.expect(order.release < order.read);
 }
 
