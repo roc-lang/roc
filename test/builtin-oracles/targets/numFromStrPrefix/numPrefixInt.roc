@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import NumText
 import Prefix
 
@@ -34,16 +35,37 @@ check! = |case| {
 
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
+	if !Prefix.valid(case) {
+		return Fuzz.reject
+	}
 	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: Prefix.examples([
+		("U128 maximum", "340282366920938463463374607431768211455,"),
+		("I128 minimum", "-170141183460469231731687303715884105728 "),
+		("U8 overflow", "256"),
+		("negative zero", "-0"),
+		("negative unsigned", "-1"),
+		("radix", "0x7f!"),
+		("no radix digits", "0xg"),
+		("negative exponent", "2e-1"),
+	]),
 	name: "numPrefixInt",
-	# Not a top-level alias: nightly-2026-11-27-f79ae91 panics when an app
-	# constant re-exports an imported record-builder generator.
 	generator: Prefix.case_generator,
 	test!,
 	show: Prefix.show_case,
-})
+}).with_goals(Prefix.goals)
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "integer prefix",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096, 8192],
+		setup: |n| Str.repeat("0", n).concat("1,tail"),
+		run: U128.from_str_prefix,
+		max_growth: Linear,
+	}),
+])

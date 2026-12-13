@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import NumText
 import Prefix
 
@@ -53,6 +54,23 @@ shaped_str = |case| {
 	}
 }
 
+## Check that growing a borrowed suffix leaves the original alias and
+## backing store intact. Split the diagnoses so each mutation must fail
+## for the expected reason, even when the logical contents are identical.
+Verdict : [Correct, Copied, CorruptAlias, CorruptBacking]
+
+judge : List(U8), List(U8), List(U8), List(U8), U64, U64 -> Verdict
+judge = |original, alias, snapshot, holder, allocs, bytes|
+	if allocs != 0 or bytes != 0 {
+		Copied
+	} else if original != alias {
+		CorruptAlias
+	} else if snapshot != holder {
+		CorruptBacking
+	} else {
+		Correct
+	}
+
 check_list! : Str, Case, Prefix.Ops(a) => {}
 check_list! = |label, case, ops| {
 	holder = case.junk.concat(case.body)
@@ -62,7 +80,7 @@ check_list! = |label, case, ops| {
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.utf8_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
-	if allocations != 0 {
+	if allocations != 0 or allocations_stats.requested_bytes != 0 {
 		crash "${label}.from_utf8_prefix allocated ${allocations.to_str()} times"
 	}
 	match result {
@@ -77,8 +95,27 @@ check_list! = |label, case, ops| {
 		}
 		Err(_) => {}
 	}
-	if alias != original or input != original or holder != holder_copy {
+	if input != original or judge(original, alias, holder_copy, holder, allocations, allocations_stats.requested_bytes) != Correct {
 		crash "${label}: parsing or growing rest changed the input: ${Str.inspect(alias)} vs ${Str.inspect(original)}"
+	}
+	if label == "U64" and case.shape == 3 and case.body.len() > 23 and !case.junk.is_empty() {
+		match result {
+			Ok({ rest, .. }) if !rest.is_empty() => {
+				if judge(original, alias, holder_copy, holder, 1, rest.len()) != Copied {
+					crash "copying the remainder went undetected"
+				}
+				Star.mark!("mutant:copy remainder")
+				if judge(original, alias.append('!'), holder_copy, holder, 0, 0) != CorruptAlias {
+					crash "growing the input through an alias went undetected"
+				}
+				Star.mark!("mutant:grow alias")
+				if judge(original, alias, holder_copy, holder.drop_first(case.junk.len()), 0, 0) != CorruptBacking {
+					crash "overwriting the backing prefix went undetected"
+				}
+				Star.mark!("mutant:lose prefix")
+			}
+			_ => {}
+		}
 	}
 }
 
@@ -92,7 +129,7 @@ check_str! = |label, case, ops| {
 	alias = input
 	{ value: result, stats: allocations_stats } = Star.measure!("result", || (ops.str_prefix)(input))
 	allocations = allocations_stats.allocs + allocations_stats.reallocs
-	if allocations != 0 {
+	if allocations != 0 or allocations_stats.requested_bytes != 0 {
 		crash "${label}.from_str_prefix allocated ${allocations.to_str()} times"
 	}
 	match result {
@@ -225,14 +262,42 @@ check! = |case| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
+	if case.shape > 3 or case.body.len() > 1024 or case.tail.len() > 256 or case.junk.len() > 64 {
+		return Fuzz.reject
+	}
 	Star.expect_no_leaks!(|| check!(case))
+	match case.shape {
+		0 => Star.mark!("unique")
+		1 => Star.mark!("reserved")
+		2 => Star.mark!("sliced")
+		_ => Star.mark!("shared")
+	}
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: [
+		("empty", "", 0.U8),
+		("short", "1,2,3", 0),
+		("capacity", "1,2,3", 1),
+		("slice", "1,2,3,4,5,6,7,8,9,10,11,12", 2),
+		("shared heap", "12,abcdefghijklmnopqrstuvwxyz", 3),
+		("malformed", "bad token", 3),
+		("overflow", "1e99999999999999999999999999", 2),
+	].map(|(name, text, shape)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), shape, junk: List.repeat(35.U8, 29), tail: "🦆".to_utf8() } })),
 	name: "numPrefixAlloc",
 	generator,
 	test!,
 	show: |case| "body=${NumText.show_bytes(case.body)} junk=${case.junk.len().to_str()} shape=${case.shape.to_str()} tail=${NumText.show_bytes(case.tail)}",
-})
+}).with_goals(["result", "unique", "reserved", "sliced", "shared", "mutant:copy remainder", "mutant:grow alias", "mutant:lose prefix"])
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "shared suffix",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096, 8192],
+		setup: |n| "42,".concat(Str.repeat("a", n)).to_utf8(),
+		run: |input| U64.from_utf8_prefix(input).map_ok(|v| v.rest.append(33)),
+		max_growth: Linear,
+	}),
+])

@@ -1,6 +1,7 @@
 import pf.Fuzz
 import pf.Star
 import NumText
+import FloatOracle
 
 Prefix :: {}.{
 	# Shared input shape and property checks for the numeric prefix-parser
@@ -94,6 +95,88 @@ Prefix :: {}.{
 			}
 		}
 
+	## Bound parser work independently of the generator. Encoded example
+	## mutations bypass the generator entirely.
+	valid : Case -> Bool
+	valid = |c| c.raw.len() <= 1024 and c.body.len() <= 1024 and c.tail.len() <= 256 and c.terminator <= 3
+
+	examples : List((Str, Str)) -> List(Fuzz.Example(Case))
+	examples = |fixtures| {
+		extra = [
+			("empty", ""),
+			("no number", "x"),
+			("missing exponent", "1e+"),
+			("trailing separator", "1_"),
+			("adjacent separators", "1__2"),
+			("explicit positive", "+1"),
+			("non-ASCII suffix", "42🦆"),
+			("long token", Str.repeat("0", 128).concat("1")),
+			("exponent overflow", "1e99999999999999999999999"),
+		]
+		named = fixtures.concat(extra).map(
+			|(name, text)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), raw: [], use_raw: Bool.False, tail: "after".to_utf8(), terminator: 0.U8 } }),
+		)
+		named.append(Fuzz.example({ name: "non-UTF-8 suffix", revision: "1", make: || { body: [], raw: ['1', 255.U8], use_raw: Bool.True, tail: [128], terminator: 1 } }))
+	}
+
+	goals : List(Str)
+	goals = ["list_result", "str_result", "invalid UTF-8", "out of range", "not a number", "mutant:wrong rest", "mutant:wrong number", "mutant:wrong error", "mutant:copy input"]
+
+	Verdict : [Correct, WrongRest, WrongNumber, WrongError, Allocated]
+	judge : Obs, Obs, U64, U64 -> Verdict
+	judge = |expected, actual, allocs, requested|
+		if allocs != 0 or requested != 0 {
+			Allocated
+		} else {
+			match (expected, actual) {
+				(Parsed(want, remaining), Parsed(got, rest)) =>
+					if want != got {
+						WrongNumber
+					} else if remaining != rest {
+						WrongRest
+					} else {
+						Correct
+					}
+				_ => if (expected == actual) Correct else WrongError
+			}
+		}
+
+	## Feed corrupted observations to the same validator. Restrict the
+	## mutations to features actually exercised on this input.
+	controls! : Obs, U64 => {}
+	controls! = |actual, len| {
+		match actual {
+			Parsed(value, rest) => {
+				if !rest.is_empty() {
+					if judge(actual, Parsed(value, rest.drop_first(1)), 0, 0) != WrongRest {
+						crash "consuming an extra byte went undetected"
+					}
+					Star.mark!("mutant:wrong rest")
+				}
+				if value != "0" {
+					if judge(actual, Parsed("0", rest), 0, 0) != WrongNumber {
+						crash "zeroing the parsed value went undetected"
+					}
+					Star.mark!("mutant:wrong number")
+				}
+				if len > 23 {
+					if judge(actual, actual, 1, len) != Allocated {
+						crash "allocating a copy went undetected"
+					}
+					Star.mark!("mutant:copy input")
+				}
+			}
+			OutOfRange => {
+				if judge(actual, NotANumber, 0, 0) != WrongError {
+					crash "conflating overflow with syntax went undetected"
+				}
+				Star.mark!("mutant:wrong error")
+				Star.mark!("out of range")
+			}
+			NotANumber => Star.mark!("not a number")
+		}
+	}
+
 	## Run both prefix parsers on `bytes` (the `Str` one only when the bytes
 	## are valid UTF-8), with no allocation and no leak, and require that they
 	## agree with `expected`, with `T.from_str` on the consumed token, and with
@@ -107,7 +190,7 @@ Prefix :: {}.{
 			crash "${label}.from_utf8_prefix allocated ${list_allocs.to_str()} times on ${NumText.show_bytes(bytes)}"
 		}
 		list_obs = observe_list(list_result, ops.render)
-		if list_obs != expected {
+		if judge(expected, list_obs, list_allocs, list_allocs_stats.requested_bytes) != Correct {
 			crash "${label}.from_utf8_prefix(${Str.inspect(bytes)}) = ${show_obs(list_obs)}, expected ${show_obs(expected)}"
 		}
 		match Str.from_utf8(bytes) {
@@ -118,12 +201,13 @@ Prefix :: {}.{
 					crash "${label}.from_str_prefix allocated ${str_allocs.to_str()} times on ${Str.inspect(s)}"
 				}
 				str_obs = observe_str(str_result, ops.render)
-				if str_obs != list_obs {
+				if judge(list_obs, str_obs, str_allocs, str_allocs_stats.requested_bytes) != Correct {
 					crash "${label}.from_str_prefix(${Str.inspect(s)}) = ${show_obs(str_obs)} but from_utf8_prefix = ${show_obs(list_obs)}"
 				}
 			}
-			Err(_) => {}
+			Err(_) => Star.mark!("invalid UTF-8")
 		}
+		controls!(list_obs, bytes.len())
 		# Split property and error classification against `T.from_str`.
 		token = bytes.take_first(token_len)
 		match (list_obs, whole(ops, token)) {
@@ -187,49 +271,30 @@ Prefix :: {}.{
 		check_round_trip!(label, ops, lossy, case.terminator, case.tail)
 	}
 
-	## Float family: the reference scanner decides the token, `T.from_str`
-	## the value. A decimal token below `10^max_decimal_order` or a hex token
-	## below `2^max_binary_order` is finite in the type and must not be
-	## `OutOfRange`, and only `inf`/`infinity`/`nan` words may parse to a
-	## non-finite value.
-	check_float! : Case, Str, I64, I64, Ops(a), (a -> Bool) => {}
-	check_float! = |case, label, max_decimal_order, max_binary_order, ops, is_finite| {
+	## Check the whole-token result against exact IEEE rounding bounds
+	## before comparing both prefix parsers with that result.
+	check_float! : Case, Str, FloatOracle.Format, Ops(a), (a -> U64) => {}
+	check_float! = |case, label, fmt, ops, bits| {
 		raw = input(case)
 		lossy = Str.from_utf8_lossy(raw).to_utf8()
 		for bytes in [raw, lossy] {
 			token = NumText.float_token(bytes)
 			token_bytes = bytes.take_first(token.len)
-			parsed = whole(ops, token_bytes)
-			if token.len > 0 and parsed == Err(NoValue) {
-				fits = if token.special {
-					Bool.True
-				} else if token.hex {
-					token.order <= max_binary_order
-				} else {
-					token.order <= max_decimal_order
-				}
-				if fits {
-					crash "${label}: token ${NumText.show_bytes(token_bytes)} (order ${token.order.to_str()}) is rejected by from_str although its value is finite in the type"
-				}
+			text = Str.from_utf8(token_bytes) ?? crash "non-ASCII float token"
+			parsed = (ops.from_str)(text)
+			verdict = FloatOracle.judge(fmt, token_bytes, parsed.map_ok(bits))
+			if verdict != Correct {
+				crash "${label}: ${Str.inspect(verdict)} for ${Str.inspect(text)}"
 			}
-			if token.len > 0 and !token.special {
-				match Str.from_utf8(token_bytes) {
-					Ok(s) => match (ops.from_str)(s) {
-						Ok(v) => if (!is_finite(v)) crash "${label}: finite-syntax token ${Str.inspect(s)} parsed to a non-finite value" else {}
-						Err(_) => {}
-					}
-					Err(_) => {}
-				}
-			}
-			check_bytes!(label, ops, bytes, token.len, expected_obs(bytes, token.len, parsed))
+			observation = parsed.map_ok(ops.render).map_err(|_| NoValue)
+			check_bytes!(label, ops, bytes, token.len, expected_obs(bytes, token.len, observation))
 		}
 		check_round_trip!(label, ops, lossy, case.terminator, case.tail)
 	}
 
 	## Dec: the reference scanner decides the token and the exact scaled
-	## value, so `OutOfRange` must mean the token is inexact or out of range,
-	## and every `Ok` value must equal the exact value (compared through a
-	## canonical plain rendering parsed by `Dec.from_str`).
+	## value, so `OutOfRange` must mean the token is inexact or out of range.
+	## Build the expected Dec directly from its signed attosecond count.
 	check_dec! : Case => {}
 	check_dec! = |case| {
 		ops = dec_ops
@@ -239,11 +304,8 @@ Prefix :: {}.{
 			token = NumText.dec_token(bytes)
 			canonical = match token.value {
 				Scaled(negative, m) if dec_fits(negative, m) => {
-					text = NumText.scaled_text(negative, m)
-					match Dec.from_str(text) {
-						Ok(v) => Ok(v.to_str())
-						Err(_) => crash "Dec.from_str rejected canonical text ${text}"
-					}
+					attos = if (negative) (0.U128).minus_wrap(m) else m
+					Ok(Dec.from_attos(attos.to_i128_wrap()).to_str())
 				}
 				_ => Err(NoValue)
 			}

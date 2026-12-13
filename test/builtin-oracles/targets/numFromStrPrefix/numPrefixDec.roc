@@ -2,6 +2,7 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import Prefix
 
 ## Dec prefix parsing (roc-lang/roc#11705).
@@ -14,16 +15,35 @@ import Prefix
 ## as for integers.
 test! : Prefix.Case => Fuzz.Outcome
 test! = |case| {
+	if !Prefix.valid(case) {
+		return Fuzz.reject
+	}
 	Star.expect_no_leaks!(|| Prefix.check_dec!(case))
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: Prefix.examples([
+		("maximum", "170141183460469231731.687303715884105727,"),
+		("minimum", "-170141183460469231731.687303715884105728"),
+		("underflow", "1e-19"),
+		("exact", "1e-18"),
+		("extra zeros", "1.000000000000000000000"),
+		("leading point", "-.125x"),
+	]),
 	name: "numPrefixDec",
-	# Not a top-level alias: nightly-2026-11-27-f79ae91 panics when an app
-	# constant re-exports an imported record-builder generator.
 	generator: Prefix.case_generator,
 	test!,
 	show: Prefix.show_case,
-})
+}).with_goals(Prefix.goals)
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "decimal prefix",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096, 8192],
+		setup: |n| Str.repeat("0", n).concat("1.25,tail"),
+		run: Dec.from_str_prefix,
+		max_growth: Linear,
+	}),
+])

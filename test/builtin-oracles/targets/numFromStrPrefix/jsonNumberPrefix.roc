@@ -2,7 +2,9 @@ app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/rele
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import NumText
+import JsonGrammar
 import Prefix
 
 ## The builtin Json number decoders, which now scan with the numeric prefix
@@ -32,9 +34,6 @@ generator = {
 	b: Fuzz.u64,
 }.Fuzz
 
-is_ws : U8 -> Bool
-is_ws = |b| b == ' ' or b == '\t' or b == '\n' or b == '\r'
-
 whitespace : U8 -> List(U8)
 whitespace = |n| match n {
 	0 | 1 | 2 | 3 => []
@@ -44,77 +43,27 @@ whitespace = |n| match n {
 	_ => ['\r', '\n']
 }
 
-## End of `D+` at `i`, or `i` when there is no digit.
-digits_end : List(U8), U64 -> U64
-digits_end = |bytes, i| {
-	var $j = i
-	while NumText.is_digit(NumText.at(bytes, $j)) and $j < bytes.len() {
-		$j = $j + 1
-	}
-	$j
-}
+Verdict : [Correct, ChangedNumber, RejectedValid, AcceptedInvalid]
 
-## JSON number grammar, written from RFC 8259. `family` is `UnsignedInt`,
-## `SignedInt`, or `Number`.
-is_json_literal : List(U8), [UnsignedInt, SignedInt, Number] -> Bool
-is_json_literal = |bytes, family| {
-	n = bytes.len()
-	at = |i| NumText.at(bytes, i)
-	start = if (at(0) == '-') 1 else 0
-	if start == 1 and family == UnsignedInt {
-		return Bool.False
-	}
-	int_end = if at(start) == '0' and start < n {
-		start + 1
-	} else if at(start) >= '1' and at(start) <= '9' {
-		digits_end(bytes, start)
-	} else {
-		return Bool.False
-	}
-	if family != Number {
-		return int_end == n
-	}
-	frac_end = if at(int_end) == '.' and int_end < n {
-		e = digits_end(bytes, int_end + 1)
-		if e == int_end + 1 {
-			return Bool.False
-		}
-		e
-	} else {
-		int_end
-	}
-	exp_end = if (at(frac_end) == 'e' or at(frac_end) == 'E') and frac_end < n {
-		sign = if (at(frac_end + 1) == '+' or at(frac_end + 1) == '-') 1 else 0
-		e = digits_end(bytes, frac_end + 1 + sign)
-		if e == frac_end + 1 + sign {
-			return Bool.False
-		}
-		e
-	} else {
-		frac_end
-	}
-	exp_end == n
-}
-
-## Trim JSON whitespace from both ends.
-core : List(U8) -> List(U8)
-core = |bytes| {
-	var $start = 0
-	while $start < bytes.len() and is_ws(NumText.at(bytes, $start)) {
-		$start = $start + 1
-	}
-	var $end = bytes.len()
-	while $end > $start and is_ws(NumText.at(bytes, $end - 1)) {
-		$end = $end - 1
-	}
-	bytes.sublist({ start: $start, len: $end - $start })
+judge : Try(Str, [Rejected]), Try(Str, [Rejected]) -> Verdict
+judge = |expected, actual| match (expected, actual) {
+	(Ok(a), Ok(b)) => if (a == b) Correct else ChangedNumber
+	(Ok(_), Err(_)) => RejectedValid
+	(Err(_), Ok(_)) => AcceptedInvalid
+	(Err(_), Err(_)) => Correct
 }
 
 ## Decode `text` as `T` and compare with the grammar-and-`from_str` oracle.
-check_text! : Str, Str, [UnsignedInt, SignedInt, Number], Try(a, _), (Str -> Try(a, [BadNumStr])), (a -> Str) => {}
-check_text! = |label, text, family, decoded, from_str, render| {
-	literal = core(text.to_utf8())
-	expected = if is_json_literal(literal, family) {
+check_text! : Str, Str, [UnsignedInt, SignedInt, Number], (Str -> Try(a, [InvalidJson(Str)])), (Str -> Try(a, [BadNumStr])), (a -> Str) => {}
+check_text! = |label, text, family, parse, from_str, render| {
+	{ value: decoded, stats } = Star.measure!("parse scalar", || parse(text))
+	# Prefix parsing returns a scalar and a view of the remaining input.
+	# Neither a successful number nor a rejected literal needs a buffer.
+	if stats.allocs != 0 or stats.requested_bytes != 0 {
+		crash "${label}: JSON number parsing allocated on ${Str.inspect(text)}"
+	}
+	literal = JsonGrammar.core(text.to_utf8())
+	expected = if JsonGrammar.is_json_literal(literal, family) {
 		match Str.from_utf8(literal) {
 			Ok(s) => match from_str(s) {
 				Ok(v) => Ok(render(v))
@@ -129,8 +78,36 @@ check_text! = |label, text, family, decoded, from_str, render| {
 		Ok(v) => Ok(render(v))
 		Err(_) => Err(Rejected)
 	}
-	if got != expected {
+	if judge(expected, got) != Correct {
 		crash "${label}: Json.parse(${Str.inspect(text)}) = ${Str.inspect(got)}, expected ${Str.inspect(expected)}"
+	}
+	match got {
+		Ok(value) => {
+			if judge(expected, Err(Rejected)) != RejectedValid {
+				crash "rejecting a valid JSON number went undetected"
+			}
+			Star.mark!("mutant:reject valid")
+			if value != "0" {
+				if judge(expected, Ok("0")) != ChangedNumber {
+					crash "dropping the numeric magnitude went undetected"
+				}
+				Star.mark!("mutant:zero magnitude")
+			}
+		}
+		Err(Rejected) => {
+			if literal == "1_0".to_utf8() {
+				if judge(expected, Ok("10")) != AcceptedInvalid {
+					crash "accepting a Roc-only literal went undetected"
+				}
+				Star.mark!("mutant:allow separators")
+			}
+			if literal == "1,2".to_utf8() {
+				if judge(expected, Ok("1")) != AcceptedInvalid {
+					crash "ignoring the remainder of the document went undetected"
+				}
+				Star.mark!("mutant:allow suffix")
+			}
+		}
 	}
 }
 
@@ -181,18 +158,18 @@ parse_dec = |s| Json.parse(s)
 
 check_texts! : Str => {}
 check_texts! = |text| {
-	check_text!("U8", text, UnsignedInt, parse_u8(text), U8.from_str, U8.to_str)
-	check_text!("I8", text, SignedInt, parse_i8(text), I8.from_str, I8.to_str)
-	check_text!("U16", text, UnsignedInt, parse_u16(text), U16.from_str, U16.to_str)
-	check_text!("I16", text, SignedInt, parse_i16(text), I16.from_str, I16.to_str)
-	check_text!("U32", text, UnsignedInt, parse_u32(text), U32.from_str, U32.to_str)
-	check_text!("I32", text, SignedInt, parse_i32(text), I32.from_str, I32.to_str)
-	check_text!("U64", text, UnsignedInt, parse_u64(text), U64.from_str, U64.to_str)
-	check_text!("I64", text, SignedInt, parse_i64(text), I64.from_str, I64.to_str)
-	check_text!("U128", text, UnsignedInt, parse_u128(text), U128.from_str, U128.to_str)
-	check_text!("I128", text, SignedInt, parse_i128(text), I128.from_str, I128.to_str)
-	check_text!("F32", text, Number, parse_f32(text), F32.from_str, f32_bits)
-	check_text!("F64", text, Number, parse_f64(text), F64.from_str, f64_bits)
+	check_text!("U8", text, UnsignedInt, parse_u8, U8.from_str, U8.to_str)
+	check_text!("I8", text, SignedInt, parse_i8, I8.from_str, I8.to_str)
+	check_text!("U16", text, UnsignedInt, parse_u16, U16.from_str, U16.to_str)
+	check_text!("I16", text, SignedInt, parse_i16, I16.from_str, I16.to_str)
+	check_text!("U32", text, UnsignedInt, parse_u32, U32.from_str, U32.to_str)
+	check_text!("I32", text, SignedInt, parse_i32, I32.from_str, I32.to_str)
+	check_text!("U64", text, UnsignedInt, parse_u64, U64.from_str, U64.to_str)
+	check_text!("I64", text, SignedInt, parse_i64, I64.from_str, I64.to_str)
+	check_text!("U128", text, UnsignedInt, parse_u128, U128.from_str, U128.to_str)
+	check_text!("I128", text, SignedInt, parse_i128, I128.from_str, I128.to_str)
+	check_text!("F32", text, Number, parse_f32, F32.from_str, f32_bits)
+	check_text!("F64", text, Number, parse_f64, F64.from_str, f64_bits)
 }
 
 ## `Json.to_str` output of a value decodes back to it.
@@ -244,14 +221,43 @@ check! = |case| {
 
 test! : Case => Fuzz.Outcome
 test! = |case| {
+	if case.body.len() > 1024 or case.lead > 7 or case.trail > 7 {
+		return Fuzz.reject
+	}
 	Star.expect_no_leaks!(|| check!(case))
 	Fuzz.keep
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: [
+		("zero", "0", 0.U64),
+		("negative zero", "-0", 0x8000000000000000),
+		("decimal", "-123.4e-2", 0x3ff0000000000000),
+		("unsigned", "18446744073709551615", U64.highest),
+		("negative", "-128", 0x7ff0000000000000),
+		("overflow", "1e999", 0.U64),
+		("trailing scalar", "1,2", 2),
+		("leading zero", "01", 3),
+		("leading plus", "+1", 4),
+		("separator", "1_0", 5),
+		("special", "inf", 6),
+		("hex", "0x1", 7),
+		("incomplete fraction", "1.", 8),
+		("incomplete exponent", "1e-", 9),
+	].map(|(name, text, a)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), lead: 6.U8, trail: 7.U8, a, b: 3.U64 } })),
 	name: "jsonNumberPrefix",
 	generator,
 	test!,
 	show: Str.inspect,
-})
+}).with_goals(["parse scalar", "mutant:reject valid", "mutant:zero magnitude", "mutant:allow separators", "mutant:allow suffix"])
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "JSON fraction",
+		cases: [128.U64, 256, 512, 1024, 2048, 4096, 8192],
+		setup: |n| "0.".concat(Str.repeat("1", n)),
+		run: parse_f64,
+		max_growth: Linear,
+	}),
+])
