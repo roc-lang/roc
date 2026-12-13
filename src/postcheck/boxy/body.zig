@@ -596,8 +596,10 @@ const Declaration = struct {
         },
         /// A literal chain frame's dictionaries, at its position in
         /// `alias_scopes`; `composed` is its `DeferredDictionaries.composed`,
-        /// which identifies it.
-        frame: struct { position: usize, composed: [*]?Word, scope: AliasScope },
+        /// which identifies it. A frame declaration lives only while its
+        /// frame is composed (`frameDeclarationDictionary`), so the frame's
+        /// entry is live wherever it is read.
+        frame: struct { position: usize, composed: [*]?Word },
         /// All inputs of an already stored checked function are explicit.
         restored,
         /// The instance an edge of the outer context's callee's body
@@ -8088,7 +8090,7 @@ pub const Builder = struct {
         const descs = try arena.alloc(Word, declaration.bound.len);
         for (declaration.bound, descs) |ty, *desc| desc.* = try self.descWord(ty);
         const literals = try arena.alloc(Word, self.program.worker(declaration.worker).literal_params);
-        for (literals, 0..) |*literal, index| literal.* = try self.scopeFrameLiteral(frame.scope, frame.position, @intCast(index));
+        for (literals, 0..) |*literal, index| literal.* = try self.scopeFrameLiteral(self.alias_scopes.get(frame.position), frame.position, @intCast(index));
         declaration.words = .{ .descs = descs, .literals = literals };
         return declaration.words.?;
     }
@@ -9401,7 +9403,7 @@ pub const Builder = struct {
             .frame => |frame| frame,
             .call, .restored, .forwarded => invariant("a non-frame declaration has unmaterialized types"),
         };
-        const deferred = frame.scope.deferred_dicts.?;
+        const deferred = self.alias_scopes.get(frame.position).deferred_dicts.?;
         declaration.bound = blk: {
             const saved_module = self.module;
             const saved_view = self.view;
@@ -9442,7 +9444,7 @@ pub const Builder = struct {
             .words = null,
             .dicts = dicts,
             .building = building,
-            .source = .{ .frame = .{ .position = position, .composed = deferred.composed.ptr, .scope = self.alias_scopes.get(position) } },
+            .source = .{ .frame = .{ .position = position, .composed = deferred.composed.ptr } },
             .outer = self.declaration,
         };
         return try self.declarationDictionary(&declaration, slot);
