@@ -5548,7 +5548,17 @@ Builtin :: [].{
 			List.sublist(list, { len: n, start: 0 })
 		}
 
-		## Removes every item while preserving the current capacity.
+		## Removes every item.
+		##
+		## A unique list (nothing else refers to it) is cleared in place and keeps
+		## its allocation, so its capacity is unchanged and refilling it does not
+		## allocate. A list built at compile time, such as a list literal, clears
+		## to a new empty list with that list's capacity.
+		##
+		## A list that shares its items with another reference, or is a slice of
+		## a larger list (for example from `drop_first` or `sublist`), clears to
+		## an empty list with a capacity of 0 without allocating. The other
+		## reference's items are left alone.
 		## ```roc
 		## expect [1.I64, 2, 3].clear() == []
 		## ```
