@@ -851,6 +851,30 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        // Rounding by floor(x + 0.5) rounds the sum itself: the largest float
+        // below one half became 1, and an odd integer just past the last
+        // fractional binade became the next even integer.
+        .name = "low_level - float round_to_*_try rounds halfway away from zero exactly",
+        .source =
+        \\{
+        \\    (
+        \\        F64.round_to_i64_try(F64.from_bits(4602678819172646911)),
+        \\        F64.round_to_i64_try(F64.from_bits(13826050856027422719)),
+        \\        F64.round_to_u64_try(4503599627370497.0),
+        \\        F64.round_to_i64_try(-4503599627370497.0),
+        \\        F32.round_to_i32_try(F32.from_bits(1056964607)),
+        \\        F32.round_to_u32_try(8388609.0),
+        \\        F32.round_to_u8_try(F32.from_bits(3204448255)),
+        \\        F32.round_to_i32_try(-8388609.0),
+        \\        (F64.round_to_i64_try(2.5), F64.round_to_i64_try(-2.5), F64.round_to_i64_try(0.5), F64.round_to_i64_try(-0.5)),
+        \\        (F32.round_to_i32_try(2.5), F32.round_to_i32_try(-2.5), F32.round_to_u8_try(254.5), F32.round_to_u8_try(255.5)),
+        \\        (F64.round_to_i64_try(F64.div_by(1.0, 0.0)), F64.round_to_i64_try(F64.div_by(0.0, 0.0)), F32.round_to_i32_try(F32.div_by(-1.0, 0.0))),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(0), Ok(0), Ok(4503599627370497), Ok(-4503599627370497), Ok(0), Ok(8388609), Ok(0), Ok(-8388609), (Ok(3), Ok(-3), Ok(1), Ok(-1)), (Ok(3), Ok(-3), Ok(255), Err(OutOfRange)), (Err(OutOfRange), Err(OutOfRange), Err(OutOfRange)))" },
+    },
+    .{
         .name = "low_level - Dec.abs lowest crashes on overflow",
         .source = "Dec.abs(Dec.lowest)",
         .expected = .{ .crash = {} },
