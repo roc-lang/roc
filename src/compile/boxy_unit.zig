@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const base = @import("base");
+const collections = @import("collections");
 const check = @import("check");
 const lir = @import("lir");
 const backend = @import("backend");
@@ -385,16 +386,39 @@ fn recordInterfaces(interfaces: *ExportInterfaces, entry: object_cache.Entry) Al
         .table_needs = record.table_needs,
         .template = record.template,
         .visible = record.visible,
+        .procedure = record.procedure,
     });
 }
 
-/// The export records of `lowered`'s exported procedures, recorded in
-/// `interfaces`. The caller owns the result.
+/// The export records of `lowered`'s exported procedures, and of the
+/// templates it names without emitting their workers
+/// (`LirProgram.BoxyScopeTemplate`), recorded in `interfaces`. The caller
+/// owns the result.
 pub fn exportRecords(gpa: Allocator, lowered: *const lir.CheckedPipeline.LoweredProgram, interfaces: *ExportInterfaces) Allocator.Error![]object_cache.ExportRecord {
     const procs = &lowered.lir_result.store;
-    const records = try gpa.alloc(object_cache.ExportRecord, lowered.lir_result.exported_procs.items.len);
+    const proc_count = lowered.lir_result.exported_procs.items.len;
+    const scopes = lowered.lir_result.boxy_scope_templates.items;
+    const records = try gpa.alloc(object_cache.ExportRecord, proc_count + scopes.len);
     errdefer gpa.free(records);
-    for (lowered.lir_result.exported_procs.items, records) |proc, *record| {
+    for (scopes, records[proc_count..]) |scope, *record| {
+        const template: collections.OptionalU32 = .some(scope.template);
+        try interfaces.put(scope.identity, .{ .template = template, .procedure = false });
+        record.* = .{
+            .identity = scope.identity.bytes,
+            .rc_borrowed_params = 0,
+            .rc_ret_lenders = 0,
+            .rc_read_only_params = 0,
+            .rc_ret_unique_fields = 0,
+            .rc_ret_borrowed = false,
+            .rc_ret_unique = false,
+            .may_leave_pending = false,
+            .tail_carry = false,
+            .rc_ret_conditions = &.{},
+            .template = template,
+            .procedure = false,
+        };
+    }
+    for (lowered.lir_result.exported_procs.items, records[0..proc_count]) |proc, *record| {
         const identity = procs.getProcSpecImmediate(proc).identity;
         const boxy_export = lowered.lir_result.boxy_exports.get(identity) orelse
             base.invariant("an exported procedure has no export record of its unit", .{});

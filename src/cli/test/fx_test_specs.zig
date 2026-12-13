@@ -420,6 +420,11 @@ pub const io_spec_tests = [_]TestSpec{
         .description = "Exact procedure aliases forward across modules while computed callables retain their evaluated values",
     },
     .{
+        .roc_file = "test/fx/reexported_closure_constant/app.roc",
+        .io_spec = "1>spec: 3 40 5|1>scaled: 24|1>via_function: 24|1>add_one: 12|1>adder: 13|1>chained spec: 10 110 12|1>chained scaled: 40",
+        .description = "Regression test: constants re-exporting another module's constants whose stored function values hold lambdas written in those constants' bodies, read by compile-time evaluation through the defining module's object",
+    },
+    .{
         .roc_file = "test/fx/issue_10038_top_level_dict.roc",
         .io_spec = "0<a|1>b",
         .description = "Regression test: runtime lookup honors a comptime Dict's deterministic seed",

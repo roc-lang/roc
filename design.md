@@ -21120,9 +21120,10 @@ and Per-Module Output is the invariant that makes it possible:
   are not hashed again. This is a checked interface digest, never a
   payload-integrity hash. The v4 export records digest covers only visible
   records and includes their outcome tables and function parameter masks.
-  Object format 25 carries each record's outcome table, function parameter
-  masks, template position and visibility and
-  invalidates the older entries. Its inputs
+  Object format 31 carries each record's outcome table, function parameter
+  masks, template position and visibility, and whether it is a record of an
+  emitted worker or only locates a template the object names without
+  emitting it (Stored Function Values), and invalidates the older entries. Its inputs
   remain the module's own export records and its imports, never its
   importers or other modules in the program. There
   is no index, no manifest, no second cache the file refers to, and nothing
@@ -21797,7 +21798,17 @@ stored function value's digest changes only when the value does, not when an
 edit elsewhere in a module moves its templates. A needs list and a function
 unit's metadata, which are read against modules built apart from them, name a
 template by its worker's identity alone, which the reader resolves through the
-worker's export record.
+worker's export record. That includes a template whose worker the unit names
+but does not emit: a lambda's encoding names its owner's template and its outer
+workers, and a lambda written in a stored root's own body has the root's entry
+wrapper as its owner and its outermost worker, which the unit never emits
+(below). Such a function value
+reaches another unit's metadata reader whenever that unit's compile-time
+evaluation runs this module's code that restores it, as a constant whose value
+is an imported constant holding it does. So the unit's object also records the
+position of each such template under its worker's identity
+(`recordScopeTemplates`, `LirProgram.BoxyScopeTemplate`): a record with no
+calling contract, never visible, which no unit calls or fills a table through.
 
 Function types share one descriptor, so a descriptor cannot be read back into
 a type by its structure. A function value's table names its inputs instead:

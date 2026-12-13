@@ -205,6 +205,11 @@ pub const ExportInterface = struct {
     /// Whether another unit may read this interface: the module's export
     /// digest covers only these (`LirProgram.BoxyExport.visible`).
     visible: bool = false,
+    /// Whether the record is of a worker the module's object emits. A
+    /// template the object names without emitting its worker
+    /// (`LirProgram.BoxyScopeTemplate`) has a record that only locates it,
+    /// and no unit calls it or fills its table.
+    procedure: bool = true,
 };
 
 /// The export interfaces of every object a unit imports, by worker identity.
@@ -1640,6 +1645,7 @@ pub const Program = struct {
         const proc = self.result.store.getProcSpecPtr(imported.proc);
         const interface = unit.imports.get(proc.identity) orelse
             invariant("a call reached a worker of an imported module whose object exports no such worker");
+        if (std.debug.runtime_safety and !interface.procedure) invariant("a call reached a template its module's object names but does not emit (`recordScopeTemplates`)");
         if (std.debug.runtime_safety and !interface.visible) invariant("a call reached a worker its module's export digest leaves out (`recordExports`)");
         proc.rc_borrowed_params = interface.rc_borrowed_params;
         proc.rc_ret_borrowed = interface.rc_ret_borrowed;
@@ -4625,6 +4631,7 @@ pub const Program = struct {
             const unit = self.moduleUnit() orelse invariant("an imported worker outside a module unit");
             const interface = unit.imports.get(self.result.store.getProcSpecImmediate(target.proc).identity) orelse
                 invariant("a type table names a worker of an imported module whose object exports no such worker");
+            if (std.debug.runtime_safety and !interface.procedure) invariant("a type table names a template its module's object names but does not emit (`recordScopeTemplates`)");
             if (interface.table_needs.len == 0) invariant("an imported worker with inputs exports no needs");
             if (std.debug.runtime_safety and !interface.visible) invariant("a type table names a worker its module's export digest leaves out (`recordExports`)");
             const decoded = try StoredFn.decodeNeeds(self, interface.table_needs);
@@ -5491,6 +5498,86 @@ fn recordExports(program: *Program, stored_value_workers: []const WorkerId) Allo
             .lambda, .method_entry, .default, .adapter, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => .none,
         };
         program.result.boxy_exports.putAssumeCapacity(program.result.store.getProcSpecImmediate(worker.proc).identity, .{ .template = template, .visible = is_visible });
+    }
+    try recordScopeTemplates(program);
+}
+
+/// Record the position of every template of this unit's modules that a
+/// link's encoding of one of its workers names but whose worker the unit
+/// does not emit (`LirProgram.BoxyScopeTemplate`).
+///
+/// A link's encoding (function metadata, a needs list) names a lambda by its
+/// owner's template and its outer workers, and a template by its worker's
+/// identity, which a reader resolves through the template's record
+/// (`StoredFn.Decoder.template`). A lambda written in the body of a
+/// constant, a callable binding or a polymorphic constant's instance whose
+/// value is stored has that root's entry wrapper as its owner and its
+/// outermost scope, and the unit neither lowers nor emits the wrapper
+/// (design.md "Stored Function Values"), so no record of an emitted worker
+/// locates it. Yet the function value such a lambda builds reaches another
+/// unit's function metadata reader whenever that unit's compile-time
+/// evaluation runs code of this module's object that restores the value, as
+/// a constant reading an exposed constant that holds it does. A scope's
+/// record carries its template's position and no calling contract, so no
+/// unit calls the wrapper or fills a table through it; like every template
+/// position it is no part of the export digest.
+fn recordScopeTemplates(program: *Program) Allocator.Error!void {
+    const allocator = program.allocator;
+    var scopes: std.AutoArrayHashMapUnmanaged(LIR.ProcIdentity, u32) = .empty;
+    defer scopes.deinit(allocator);
+    const Scopes = struct {
+        program: *Program,
+        scopes: *std.AutoArrayHashMapUnmanaged(LIR.ProcIdentity, u32),
+
+        fn add(self: @This(), module_index: ModuleIndex, template: checked_names.CheckedProcedureTemplateId, binding: TemplateBinding) Allocator.Error!void {
+            // Another module's template is located by its own unit's records.
+            if (!self.program.ownsModule(module_index)) return;
+            const identity = self.program.templateIdentity(module_index, template, binding);
+            if (self.program.result.boxy_exports.contains(identity)) return;
+            try self.scopes.put(self.program.allocator, identity, @backingInt(template));
+        }
+    };
+    const record: Scopes = .{ .program = program, .scopes = &scopes };
+    for (program.workers.items) |worker| {
+        if (worker.imported or !worker.lowered) continue;
+        // The templates a link's encoding of this worker names
+        // (`StoredFn.Encoder.worker`), outward from it up to a worker the
+        // unit lowers, whose own encoding this loop reaches by itself.
+        var key = worker.key;
+        while (true) {
+            const outer = switch (key) {
+                .lambda => |lambda| blk: {
+                    switch ((try program.lambdaSite(lambda.module, lambda.expr)).owner) {
+                        .template => |owner| try record.add(owner.module, owner.template, .generic),
+                        .default => {},
+                    }
+                    break :blk lambda.outer;
+                },
+                .adapter => |adapter| adapter.outer,
+                .method_entry => |target| target,
+                .literal_thunk => |thunk| thunk.target,
+                .template => |template| {
+                    try record.add(template.module, template.template, template.binding);
+                    break;
+                },
+                .default, .structural, .structural_map, .root, .codec, .static_data, .inline_literal, .crash_dictionary, .convert, .root_slot, .root_restore, .callable_eval_entry => break,
+            };
+            const next = program.worker(outer);
+            if (next.lowered and !next.imported) break;
+            key = next.key;
+        }
+    }
+    const ByIdentity = struct {
+        keys: []const LIR.ProcIdentity,
+        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
+            return std.mem.order(u8, &self.keys[a].bytes, &self.keys[b].bytes) == .lt;
+        }
+    };
+    scopes.sort(ByIdentity{ .keys = scopes.keys() });
+    const result_allocator = program.result.store.allocator;
+    try program.result.boxy_scope_templates.ensureTotalCapacity(result_allocator, scopes.count());
+    for (scopes.keys(), scopes.values()) |identity, template| {
+        program.result.boxy_scope_templates.appendAssumeCapacity(.{ .identity = identity, .template = template });
     }
 }
 
