@@ -51,17 +51,19 @@ op_gen = |state0| {
 	{ value: v, state: state3 } = state2.u64_in_inclusive_range(100, 199)
 	{ value: small, state: state4 } = state3.u64_in_inclusive_range(0, 7)
 	{ value: groups, state: state5 } = Fuzz.list(group_gen, 6)(state4)
+	# Repetitions past one growth step, so building by appending would show.
+	{ value: reps, state: state6 } = state5.u64_in_inclusive_range(0, 20)
 	k = small.to_u8_wrap()
 	op = match kind {
 		0 => Insert(pos, v)
 		1 => Rev
 		2 => Intersperse(v)
 		3 => ChunksOf(k)
-		4 => Repeat(k, v)
+		4 => Repeat(reps.to_u8_wrap(), v)
 		5 => FromIter(if (small < 3) Forward else if (small < 6) Backward else Unsized)
 		_ => Join(groups, small % 2 == 0)
 	}
-	{ value: op, state: state5 }
+	{ value: op, state: state6 }
 }
 
 case_gen : Fuzz.Generator(Case)
@@ -411,7 +413,7 @@ cases = [
 	{ name: "insert ends", case: { values: ten, steps: across(Insert(Front(0), 120)).concat(across(Insert(Past(0), 121))).concat(across(Insert(Past(1), 122))) } },
 	{ name: "rev and intersperse", case: { values: ten, steps: across(Rev).concat(across(Intersperse(130))) } },
 	{ name: "chunks", case: { values: ten, steps: [ChunksOf(0), ChunksOf(1), ChunksOf(3), ChunksOf(5), ChunksOf(7), ChunksOf(10)].map(|op| { shape: Slice(2), op }).concat(across(ChunksOf(4))) } },
-	{ name: "repeat", case: { values: [1], steps: [Repeat(0, 140), Repeat(1, 141), Repeat(7, 142)].map(|op| { shape: Exact, op }).concat([{ shape: Carried, op: Intersperse(143) }, { shape: Carried, op: Rev }, { shape: Carried, op: Insert(Front(2), 144) }]) } },
+	{ name: "repeat", case: { values: [1], steps: [Repeat(0, 140), Repeat(1, 141), Repeat(7, 142), Repeat(20, 145)].map(|op| { shape: Exact, op }).concat([{ shape: Carried, op: Intersperse(143) }, { shape: Carried, op: Rev }, { shape: Carried, op: Insert(Front(2), 144) }]) } },
 	{ name: "from_iter", case: { values: ten, steps: across(FromIter(Forward)).concat(across(FromIter(Backward))).concat(across(FromIter(Unsized))) } },
 	{ name: "join shapes", case: { values: ten, steps: [Join([{ size: 3, inner: Own }, { size: 0, inner: Cut(2) }, { size: 2, inner: Alias }, { size: 1, inner: Cut(3) }, { size: 0, inner: Own }], False), Join([{ size: 4, inner: Cut(1) }, { size: 9, inner: Alias }], True), Join([{ size: 0, inner: Own }], False)].map(|op| { shape: Exact, op }) } },
 	{ name: "shared carried", case: { values: [3, 4, 5, 6], steps: [{ shape: Shared, op: Intersperse(150) }, { shape: Carried, op: Insert(Back(0), 151) }, { shape: Carried, op: Rev }, { shape: Carried, op: ChunksOf(3) }, { shape: SharedSlice(4), op: Insert(Front(1), 152) }] } },
