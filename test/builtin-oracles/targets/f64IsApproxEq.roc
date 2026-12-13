@@ -127,6 +127,10 @@ test! = |input| {
 		Star.mark!("outside both")
 		Approx.mutant!("mutant:add-bounds", expected, True, FalsePositive)
 	}
+	if a == 8 and b == 5 and rel == 0.25 and abs == 3 {
+		Star.mark!("absolute dominates")
+		Approx.mutant!("mutant:ignore-abs-when-rel", expected, False, FalseNegative)
+	}
 	if a.to_bits() == 0x8000000000000000 and b.to_bits() == 0 and rel == 0 and abs == 0 {
 		Star.mark!("signed zeros")
 		Approx.mutant!("mutant:bitwise-equality", expected, False, FalseNegative)
@@ -189,6 +193,7 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "relative-boundary", revision: "1", make: || sample(8, 6, 0x4000000000000000, 0) }),
 		Fuzz.example({ name: "absolute-boundary", revision: "1", make: || sample(-3, 1, 0, 4) }),
 		Fuzz.example({ name: "outside-both", revision: "1", make: || sample(8, 5, 0x4000000000000000, 1) }),
+		Fuzz.example({ name: "absolute-dominates", revision: "1", make: || sample(8, 5, 0x4000000000000000, 3) }),
 	],
 	name: "f64IsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
@@ -212,4 +217,6 @@ target = Fuzz.target_with!({
 	"mutant:scale-by-smaller",
 	"mutant:strict-bound",
 	"mutant:add-bounds",
+	"absolute dominates",
+	"mutant:ignore-abs-when-rel",
 ])

@@ -54,6 +54,9 @@ pick_b = |input, a| {
 	}
 }
 
+lowest_successor : Dec
+lowest_successor = Dec.from_attos(I128.lowest + 1)
+
 one_attos : I128
 one_attos = 1_000_000_000_000_000_000
 
@@ -144,6 +147,15 @@ test! = |input| {
 		Star.mark!("outside both")
 		Approx.mutant!("mutant:add-bounds", expected, True, FalsePositive)
 	}
+	if a == 8 and b == 5 and rel == 0.25 and abs == 3 {
+		Star.mark!("absolute dominates")
+		Approx.mutant!("mutant:ignore-abs-when-rel", expected, False, FalseNegative)
+	}
+	# |Dec.lowest| does not fit in a Dec, but its magnitude still scales rel.
+	if a == Dec.lowest and b == lowest_successor and rel == 0.000000000000000001 and abs == 0 {
+		Star.mark!("lowest relative")
+		Approx.mutant!("mutant:lowest-magnitude-zero", expected, False, FalseNegative)
+	}
 	if a == Dec.lowest and b == 0 and rel == 0 and abs == 0 and !result {
 		Star.mark!("lowest vs zero")
 	}
@@ -192,6 +204,8 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "relative-boundary", revision: "1", make: || sample(8, 6, 0.25, 0) }),
 		Fuzz.example({ name: "absolute-boundary", revision: "1", make: || sample(-3, 1, 0, 4) }),
 		Fuzz.example({ name: "outside-both", revision: "1", make: || sample(8, 5, 0.25, 1) }),
+		Fuzz.example({ name: "absolute-dominates", revision: "1", make: || sample(8, 5, 0.25, 3) }),
+		Fuzz.example({ name: "lowest-relative", revision: "1", make: || sample(Dec.lowest, lowest_successor, 0.000000000000000001, 0) }),
 	],
 	name: "decIsApproxEq",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
@@ -211,4 +225,8 @@ target = Fuzz.target_with!({
 	"mutant:scale-by-smaller",
 	"mutant:strict-bound",
 	"mutant:add-bounds",
+	"absolute dominates",
+	"mutant:ignore-abs-when-rel",
+	"lowest relative",
+	"mutant:lowest-magnitude-zero",
 ])
