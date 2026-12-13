@@ -17624,9 +17624,13 @@ Builtin :: [].{
 			to_u128_wrap : Dec -> U128
 
 			## Convert a [Dec] to a [U128], returning `Err(OutOfRange)` if the
-			## value is negative. The fractional part is truncated toward zero.
+			## integer part is negative. The fractional part is truncated toward
+			## zero before the range check, so a value between `-1` and `0` has
+			## integer part `0` and succeeds.
 			## ```roc
 			## expect Dec.to_u128_try(42.5) == Ok(42)
+			##
+			## expect Dec.to_u128_try(-0.5) == Ok(0)
 			##
 			## expect Dec.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -18630,12 +18634,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F32 -> U8
 
-			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F32] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F32.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F32.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -18651,11 +18659,17 @@ Builtin :: [].{
 			to_u16_wrap : F32 -> U16
 
 			## Convert an [F32] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F32 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f32_to_u16_try_unsafe(num))
@@ -18669,11 +18683,17 @@ Builtin :: [].{
 			to_u32_wrap : F32 -> U32
 
 			## Convert an [F32] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F32 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f32_to_u32_try_unsafe(num))
@@ -18687,11 +18707,17 @@ Builtin :: [].{
 			to_u64_wrap : F32 -> U64
 
 			## Convert an [F32] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F32 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f32_to_u64_try_unsafe(num))
@@ -18705,11 +18731,18 @@ Builtin :: [].{
 			to_u128_wrap : F32 -> U128
 
 			## Convert an [F32] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F32.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F32.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F32.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F32 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f32_to_u128_try_unsafe(num))
@@ -19645,12 +19678,16 @@ Builtin :: [].{
 			## ```
 			to_u8_wrap : F64 -> U8
 
-			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## Convert an [F64] to a [U8], returning `Err(OutOfRange)` if the integer
+			## part does not fit, or if the value is `NaN`, `inf`, or `-inf`. The
+			## fractional part is truncated toward zero before the range check, so a
+			## value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `255` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u8_try(42.7) == Ok(42)
+			##
+			## expect F64.to_u8_try(-0.5) == Ok(0)
 			##
 			## expect F64.to_u8_try(-1.0) == Err(OutOfRange)
 			## ```
@@ -19666,11 +19703,17 @@ Builtin :: [].{
 			to_u16_wrap : F64 -> U16
 
 			## Convert an [F64] to a [U16], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `65535` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u16_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u16_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u16_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u16_try : F64 -> Try(U16, [OutOfRange])
 			to_u16_try = |num| out_of_range_try(f64_to_u16_try_unsafe(num))
@@ -19684,11 +19727,17 @@ Builtin :: [].{
 			to_u32_wrap : F64 -> U32
 
 			## Convert an [F64] to a [U32], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `4294967295` succeed; other values
+			## return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u32_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u32_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u32_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u32_try : F64 -> Try(U32, [OutOfRange])
 			to_u32_try = |num| out_of_range_try(f64_to_u32_try_unsafe(num))
@@ -19702,11 +19751,17 @@ Builtin :: [].{
 			to_u64_wrap : F64 -> U64
 
 			## Convert an [F64] to a [U64], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to `18446744073709551615` succeed; other
+			## values return `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u64_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u64_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u64_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u64_try : F64 -> Try(U64, [OutOfRange])
 			to_u64_try = |num| out_of_range_try(f64_to_u64_try_unsafe(num))
@@ -19720,11 +19775,18 @@ Builtin :: [].{
 			to_u128_wrap : F64 -> U128
 
 			## Convert an [F64] to a [U128], returning `Err(OutOfRange)` if the
-			## integer part does not fit, if the value is negative, or if the
-			## value is `NaN`, `inf`, or `-inf`. The fractional part is
-			## truncated toward zero.
+			## integer part does not fit, or if the value is `NaN`, `inf`, or `-inf`.
+			## The fractional part is truncated toward zero before the range check,
+			## so a value between `-1` and `0` has integer part `0` and succeeds.
+			## Integer-part values from `0` to
+			## `340282366920938463463374607431768211455` succeed; other values return
+			## `Err(OutOfRange)`.
 			## ```roc
 			## expect F64.to_u128_try(42.5) == Ok(42)
+			##
+			## expect F64.to_u128_try(-0.5) == Ok(0)
+			##
+			## expect F64.to_u128_try(-1.0) == Err(OutOfRange)
 			## ```
 			to_u128_try : F64 -> Try(U128, [OutOfRange])
 			to_u128_try = |num| out_of_range_try(f64_to_u128_try_unsafe(num))
