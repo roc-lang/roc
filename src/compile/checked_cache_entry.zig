@@ -1,5 +1,6 @@
 //! Combined typing and finalized checked-module cache envelope.
 const std = @import("std");
+const base = @import("base");
 const can = @import("can");
 const check = @import("check");
 const collections = @import("collections");
@@ -9,7 +10,6 @@ const CheckedArtifact = check.CheckedArtifact;
 const CompactWriter = collections.CompactWriter;
 const Allocator = std.mem.Allocator;
 pub const CacheData = @import("cache_module.zig").CacheModule.CacheData;
-const CacheManager = @import("cache_manager.zig").CacheManager;
 
 /// Serialized metadata owns an allocation or borrows the checked mapping.
 pub const Metadata = struct {
@@ -27,9 +27,6 @@ pub const Context = struct {
     scope: check.CheckingDependencies.Scope,
     owner_envs: []const *const ModuleEnv,
     cached: ?CacheData = null,
-    /// Where `cached` was loaded from, so a corrupt entry can be discarded.
-    manager: ?*CacheManager = null,
-    entries_dir: []const u8 = "",
     pub fn deinit(self: *Context) void {
         if (self.cached) |data| data.deinit(self.allocator);
         self.scope.deinit();
@@ -43,11 +40,11 @@ pub const checked_module_cache_magic = "roc-mod-cache-v14";
 
 // The envelope identifies the typing-addressed entry and its full finalized
 // snapshot independently. Aligned bodies hold the environment once, publication
-// metadata, the finalized artifact, then its reports. Admission checks version and
-// identities and bounds-checks each body against the loaded payload; the lengths
-// the file records at both ends, checked before this envelope is read, are its
-// length check. Never
-// hash or recursively scan the payload for integrity. Atomic replacement leaves
+// metadata, the finalized artifact, then its reports. The lengths the file
+// records at both ends, checked before this envelope is read, are the only
+// check a release build makes; Debug builds also check the version, the
+// identities and each body's bounds (design.md "Cache storage"). Never hash
+// or recursively scan the payload for integrity. Atomic replacement leaves
 // readers' mappings intact.
 const checked_module_cache_header_fields_len: usize = checked_module_cache_magic.len + 32 + 32 + 8 + 8 + 32 + 32 + 8 + 8;
 
@@ -136,65 +133,37 @@ pub fn writeTypedHeader(
     @memset(dest[offset..checked_module_cache_header_len], 0);
 }
 
-/// Validate the envelope version and storage key and bounds-check the bodies,
-/// returning slices borrowed from `bytes`. Returns null for an incompatible or
-/// malformed envelope without inspecting body contents. Each body must lie
-/// inside `bytes`, which is a bounds check for slicing: whether the file is as
-/// long as it was written is the check of the lengths the file records at both
-/// ends, so bytes after
-/// the last body are not rejected here.
+/// The bodies of a checked-module envelope, as slices borrowed from `bytes`.
+/// The cache identity that named the file is the compiler's compatibility and
+/// `key`, so the envelope's version, storage key and body lengths are the
+/// ones its writer recorded; Debug builds check them (design.md "Cache
+/// storage"). Bytes after the last body are not the envelope's concern.
 pub fn decodeCheckedCacheEnvelope(
     comptime entry: CheckedEnvelopeEntry,
     key: check.CheckedArtifact.CheckedModuleArtifactKey,
     bytes: []const u8,
-) ?CheckedModuleCacheBodies {
-    if (bytes.len < checked_module_cache_header_len) return null;
-    var offset: usize = 0;
-    if (!std.mem.eql(u8, bytes[offset..][0..checked_module_cache_magic.len], checked_module_cache_magic)) return null;
-    offset += checked_module_cache_magic.len;
-    // Reject (as a cache miss) an entry whose envelope or body layouts differ
-    // from this compiler's.
-    if (!std.mem.eql(u8, bytes[offset..][0..32], &cache_versioning.entryVersionHash(entry.versioned()))) return null;
-    offset += 32;
-    if (!std.mem.eql(u8, bytes[offset..][0..32], &key.bytes)) return null;
-    offset += 32;
-    // Cast the on-disk u64 lengths to usize up front: this both keeps every
-    // downstream index/slice in usize (so the cache compiles for 32-bit targets
-    // like wasm32) and rejects a corrupt entry whose length cannot fit the host
-    // address space as a cache miss rather than crashing.
-    const env_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+) CheckedModuleCacheBodies {
+    if (base.checks_cache_contents) checkEnvelope(entry, key, bytes);
+    var offset: usize = checked_module_cache_magic.len + 32 + 32;
+    const env_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset += 8;
-    const artifact_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+    const artifact_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset += 8;
     const pin_validation_hash = bytes[offset..][0..32].*;
     offset += 32;
     const complete_key: CheckedArtifact.CheckedModuleArtifactKey = .{ .bytes = bytes[offset..][0..32].* };
     offset += 32;
-    const metadata_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+    const metadata_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset += 8;
-    const reports_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return null;
+    const reports_len: usize = @intCast(std.mem.readInt(u64, bytes[offset..][0..8], .little));
     offset = checked_module_cache_header_len;
 
-    const remaining = bytes.len - offset;
-    if (env_len > remaining) return null;
-    const env_padding = checkedModuleCacheEnvPadding(env_len);
-    if (env_padding > remaining - env_len) return null;
-    const after_env = remaining - env_len - env_padding;
-    if (metadata_len > after_env) return null;
-    const metadata_padding = checkedModuleCacheEnvPadding(metadata_len);
-    if (metadata_padding > after_env - metadata_len) return null;
-    const after_metadata = after_env - metadata_len - metadata_padding;
-    if (artifact_len > after_metadata) return null;
-    const artifact_padding = if (reports_len == 0) 0 else checkedModuleCacheEnvPadding(artifact_len);
-    if (artifact_padding > after_metadata - artifact_len) return null;
-    if (reports_len > after_metadata - artifact_len - artifact_padding) return null;
-
     const env_body = bytes[offset..][0..env_len];
-    offset += env_len + env_padding;
+    offset += env_len + checkedModuleCacheEnvPadding(env_len);
     const metadata_body = bytes[offset..][0..metadata_len];
-    offset += metadata_len + metadata_padding;
+    offset += metadata_len + checkedModuleCacheEnvPadding(metadata_len);
     const artifact_body = bytes[offset..][0..artifact_len];
-    offset += artifact_len + artifact_padding;
+    offset += artifact_len + if (reports_len == 0) 0 else checkedModuleCacheEnvPadding(artifact_len);
     const reports_body = bytes[offset..][0..reports_len];
 
     return .{
@@ -207,13 +176,65 @@ pub fn decodeCheckedCacheEnvelope(
     };
 }
 
-/// Decode a checked-module envelope and require its env and artifact bodies to
-/// hold their serialized headers. Returned body slices borrow `bytes`.
-pub fn decodeCheckedModuleCacheEntry(key: CheckedArtifact.CheckedModuleArtifactKey, bytes: []const u8) ?CheckedModuleCacheBodies {
-    const bodies = decodeCheckedCacheEnvelope(.checked_module, key, bytes) orelse return null;
-    if (bodies.env_body.len < @sizeOf(ModuleEnv.Serialized)) return null;
-    if (bodies.artifact_body.len < @sizeOf(CheckedArtifact.CheckedModuleArtifact.Serialized)) return null;
-    if (bodies.reports_body.len != 0 and bodies.reports_body.len < @sizeOf(check.CheckedReports.Serialized)) return null;
+/// Debug builds: the envelope's magic, version and storage key are its
+/// writer's, and every body lies inside `bytes`.
+fn checkEnvelope(
+    comptime entry: CheckedEnvelopeEntry,
+    key: check.CheckedArtifact.CheckedModuleArtifactKey,
+    bytes: []const u8,
+) void {
+    if (!envelopeValid(entry, key, bytes)) base.invariant("a checked cache entry's envelope is not the one its writer recorded for key {x}", .{&key.bytes});
+}
+
+fn envelopeValid(
+    comptime entry: CheckedEnvelopeEntry,
+    key: check.CheckedArtifact.CheckedModuleArtifactKey,
+    bytes: []const u8,
+) bool {
+    if (bytes.len < checked_module_cache_header_len) return false;
+    var offset: usize = 0;
+    if (!std.mem.eql(u8, bytes[offset..][0..checked_module_cache_magic.len], checked_module_cache_magic)) return false;
+    offset += checked_module_cache_magic.len;
+    if (!std.mem.eql(u8, bytes[offset..][0..32], &cache_versioning.entryVersionHash(entry.versioned()))) return false;
+    offset += 32;
+    if (!std.mem.eql(u8, bytes[offset..][0..32], &key.bytes)) return false;
+    offset += 32;
+    const env_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+    offset += 8;
+    const artifact_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+    offset += 8 + 32 + 32;
+    const metadata_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+    offset += 8;
+    const reports_len = std.math.cast(usize, std.mem.readInt(u64, bytes[offset..][0..8], .little)) orelse return false;
+
+    const remaining = bytes.len - checked_module_cache_header_len;
+    if (env_len > remaining) return false;
+    const env_padding = checkedModuleCacheEnvPadding(env_len);
+    if (env_padding > remaining - env_len) return false;
+    const after_env = remaining - env_len - env_padding;
+    if (metadata_len > after_env) return false;
+    const metadata_padding = checkedModuleCacheEnvPadding(metadata_len);
+    if (metadata_padding > after_env - metadata_len) return false;
+    const after_metadata = after_env - metadata_len - metadata_padding;
+    if (artifact_len > after_metadata) return false;
+    const artifact_padding = if (reports_len == 0) 0 else checkedModuleCacheEnvPadding(artifact_len);
+    if (artifact_padding > after_metadata - artifact_len) return false;
+    return reports_len <= after_metadata - artifact_len - artifact_padding;
+}
+
+/// Decode a checked-module envelope. Debug builds check that its env and
+/// artifact bodies hold their serialized headers. Returned body slices
+/// borrow `bytes`.
+pub fn decodeCheckedModuleCacheEntry(key: CheckedArtifact.CheckedModuleArtifactKey, bytes: []const u8) CheckedModuleCacheBodies {
+    const bodies = decodeCheckedCacheEnvelope(.checked_module, key, bytes);
+    if (base.checks_cache_contents) {
+        if (bodies.env_body.len < @sizeOf(ModuleEnv.Serialized) or
+            bodies.artifact_body.len < @sizeOf(CheckedArtifact.CheckedModuleArtifact.Serialized) or
+            (bodies.reports_body.len != 0 and bodies.reports_body.len < @sizeOf(check.CheckedReports.Serialized)))
+        {
+            base.invariant("a checked cache entry's bodies are shorter than their headers for key {x}", .{&key.bytes});
+        }
+    }
     return bodies;
 }
 
@@ -222,28 +243,23 @@ pub fn decodeCheckedModuleCacheEntry(key: CheckedArtifact.CheckedModuleArtifactK
 /// solved further by checking, so it takes the entry over from `context`.
 pub fn restoreTyping(context: *Context, env: *ModuleEnv) Allocator.Error!?check.CheckingReuse {
     const data = context.cached orelse return null;
-    const bodies = decodeCheckedModuleCacheEntry(context.key, data.data()) orelse return null;
-    if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) return null;
+    const bodies = decodeCheckedModuleCacheEntry(context.key, data.data());
     const encoded: *const check.CheckingReuse.Serialized = @ptrCast(@alignCast(bodies.metadata_body.ptr));
-    check.validateSerialized(check.CheckingReuse.Serialized, encoded, bodies.metadata_body.len) catch {
-        if (context.manager) |manager| manager.rejectEntry(.checked, .checked, context.key.bytes, context.entries_dir, data.stamp, "its typing metadata fails validation", .{});
-        return null;
-    };
+    if (base.checks_cache_contents) {
+        if (bodies.metadata_body.len < @sizeOf(check.CheckingReuse.Serialized)) base.invariant("a checked cache entry's typing metadata body is shorter than its header", .{});
+        check.validateSerialized(check.CheckingReuse.Serialized, encoded, bodies.metadata_body.len) catch base.invariant("a checked cache entry's typing metadata fails validation", .{});
+    }
     const metadata = encoded.deserialize(@intFromPtr(encoded));
+    // The typing key does not name the regions its stored diagnostics read
+    // in other modules, so an entry whose sources have since shifted is a miss.
     if (!metadata.outcome.sourcesMatch(&context.scope)) return null;
     const serialized: *const ModuleEnv.Serialized = @ptrCast(@alignCast(bodies.env_body.ptr));
-    serialized.validate(bodies.env_body.len) catch {
-        if (context.manager) |manager| manager.rejectEntry(.checked, .checked, context.key.bytes, context.entries_dir, data.stamp, "its module environment fails validation", .{});
-        return null;
-    };
+    if (base.checks_cache_contents) serialized.validate(bodies.env_body.len) catch base.invariant("a checked cache entry's module environment fails validation", .{});
     var cached = try serialized.deserializeInPlace(@intFromPtr(serialized), env.gpa, env.common.source, env.module_name, .writable);
     errdefer cached.deinit();
     // The restored env replaces `env` over the same source, whose digest the
-    // entry's key hashed. An entry that records another digest is corrupt.
-    if (!cached.source_digest.eql(env.source_digest)) {
-        cached.deinit();
-        return null;
-    }
+    // entry's key hashed.
+    if (base.checks_cache_contents and !cached.source_digest.eql(env.source_digest)) base.invariant("a checked cache entry records another source digest than the one its key hashed", .{});
     metadata.bindReferences(&cached, &context.scope) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.IncompatibleReferences => {

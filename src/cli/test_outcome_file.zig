@@ -97,30 +97,33 @@ pub const Outcome = struct {
 /// file's bytes.
 pub const Outcomes = []const Outcome;
 
+/// Whether reading a file checks that this compiler wrote it.
+const checks = base.checks_cache_contents;
+
 const Reader = struct {
     bytes: []const u8,
     offset: usize = 0,
 
     fn u8_(self: *Reader) ?u8 {
-        if (self.offset >= self.bytes.len) return null;
+        if (checks and self.offset >= self.bytes.len) return null;
         defer self.offset += 1;
         return self.bytes[self.offset];
     }
 
     fn u32_(self: *Reader) ?u32 {
-        if (self.bytes.len - self.offset < 4) return null;
+        if (checks and self.bytes.len - self.offset < 4) return null;
         defer self.offset += 4;
         return std.mem.readInt(u32, self.bytes[self.offset..][0..4], .little);
     }
 
     fn u64_(self: *Reader) ?u64 {
-        if (self.bytes.len - self.offset < 8) return null;
+        if (checks and self.bytes.len - self.offset < 8) return null;
         defer self.offset += 8;
         return std.mem.readInt(u64, self.bytes[self.offset..][0..8], .little);
     }
 
     fn slice(self: *Reader, len: usize) ?[]const u8 {
-        if (self.bytes.len - self.offset < len) return null;
+        if (checks and self.bytes.len - self.offset < len) return null;
         defer self.offset += len;
         return self.bytes[self.offset..][0..len];
     }
@@ -130,14 +133,14 @@ const Reader = struct {
     }
 };
 
-/// The outcomes `bytes` records. A file this version did not write, or one
-/// that does not decode completely as outcomes in strictly increasing
-/// order, records none: it is a miss for every root, and the next
-/// publication replaces it.
+/// The outcomes `bytes` records. Only this compiler writes these files and
+/// their key names it, so only Debug builds check that `bytes` decodes
+/// completely as outcomes in strictly increasing order (design.md "Cache
+/// storage").
 pub fn parse(allocator: Allocator, bytes: []const u8) Allocator.Error!Outcomes {
     return parseAll(allocator, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Malformed => return &.{},
+        error.Malformed => base.invariant("a test outcome file is not one this compiler wrote", .{}),
     };
 }
 
@@ -146,36 +149,36 @@ const ParseError = Allocator.Error || error{Malformed};
 fn parseAll(allocator: Allocator, bytes: []const u8) ParseError!Outcomes {
     var reader = Reader{ .bytes = bytes };
     const head = reader.slice(magic.len) orelse return error.Malformed;
-    if (!std.mem.eql(u8, head, magic)) return error.Malformed;
+    if (checks and !std.mem.eql(u8, head, magic)) return error.Malformed;
     const count = reader.u32_() orelse return error.Malformed;
     // Every entry holds at least its order and its flags.
-    if (count > (bytes.len - reader.offset) / 6) return error.Malformed;
+    if (checks and count > (bytes.len - reader.offset) / 6) return error.Malformed;
     var outcomes: std.ArrayList(Outcome) = .empty;
     errdefer outcomes.deinit(allocator);
     errdefer freeOutcomeList(allocator, outcomes.items);
     try outcomes.ensureTotalCapacity(allocator, count);
     for (0..count) |index| {
         const order = reader.u32_() orelse return error.Malformed;
-        if (index != 0 and outcomes.items[index - 1].order >= order) return error.Malformed;
+        if (checks and index != 0 and outcomes.items[index - 1].order >= order) return error.Malformed;
         const passed = switch (reader.u8_() orelse return error.Malformed) {
             0 => false,
             1 => true,
-            else => return error.Malformed,
+            else => if (checks) return error.Malformed else unreachable,
         };
         const region: ?Region = switch (reader.u8_() orelse return error.Malformed) {
             0 => null,
             1 => .{ .start = reader.u32_() orelse return error.Malformed, .end = reader.u32_() orelse return error.Malformed },
-            else => return error.Malformed,
+            else => if (checks) return error.Malformed else unreachable,
         };
         const detail: Detail = switch (reader.u8_() orelse return error.Malformed) {
             0 => .none,
             1 => .source,
             2 => .{ .message = reader.string() orelse return error.Malformed },
-            else => return error.Malformed,
+            else => if (checks) return error.Malformed else unreachable,
         };
-        if (passed and detail != .none) return error.Malformed;
+        if (checks and passed and detail != .none) return error.Malformed;
         const event_count = reader.u32_() orelse return error.Malformed;
-        if (event_count > (bytes.len - reader.offset) / 6) return error.Malformed;
+        if (checks and event_count > (bytes.len - reader.offset) / 6) return error.Malformed;
         const events = try allocator.alloc(Event, event_count);
         errdefer allocator.free(events);
         for (events) |*event| {
@@ -186,7 +189,7 @@ fn parseAll(allocator: Allocator, bytes: []const u8) ParseError!Outcomes {
             };
         }
         const inline_count = reader.u32_() orelse return error.Malformed;
-        if (inline_count > (bytes.len - reader.offset) / 56) return error.Malformed;
+        if (checks and inline_count > (bytes.len - reader.offset) / 56) return error.Malformed;
         const inline_expects = try allocator.alloc(InlineExpect, inline_count);
         errdefer allocator.free(inline_expects);
         for (inline_expects, 0..) |*inline_expect, inline_index| {
@@ -197,8 +200,8 @@ fn parseAll(allocator: Allocator, bytes: []const u8) ParseError!Outcomes {
                 .passed = reader.u64_() orelse return error.Malformed,
                 .failed = reader.u64_() orelse return error.Malformed,
             };
-            if (inline_expect.passed == 0 and inline_expect.failed == 0) return error.Malformed;
-            if (inline_index != 0 and !inlineExpectLessThan(inline_expects[inline_index - 1], inline_expect.*)) return error.Malformed;
+            if (checks and inline_expect.passed == 0 and inline_expect.failed == 0) return error.Malformed;
+            if (checks and inline_index != 0 and !inlineExpectLessThan(inline_expects[inline_index - 1], inline_expect.*)) return error.Malformed;
         }
         outcomes.appendAssumeCapacity(.{
             .order = order,
@@ -209,7 +212,7 @@ fn parseAll(allocator: Allocator, bytes: []const u8) ParseError!Outcomes {
             .inline_expects = inline_expects,
         });
     }
-    if (reader.offset != bytes.len) return error.Malformed;
+    if (checks and reader.offset != bytes.len) return error.Malformed;
     return try outcomes.toOwnedSlice(allocator);
 }
 
@@ -372,7 +375,7 @@ test "the file key names every input it is a function of" {
     try std.testing.expectEqualSlices(u8, &inputs.key(), &inputs.key());
 }
 
-test "a file records its outcomes and anything else records none" {
+test "a file records its outcomes" {
     const allocator = std.testing.allocator;
     const events = [_]Event{ .{ .stream = 0, .kind = 0, .payload = "dbg: 1" }, .{ .stream = 1, .kind = 1, .payload = "" } };
     const inline_expects = [_]InlineExpect{
@@ -401,26 +404,22 @@ test "a file records its outcomes and anything else records none" {
         defer free(allocator, parsed);
         try std.testing.expectEqual(@as(usize, 0), parsed.len);
     }
-    for (0..bytes.len) |len| {
-        const parsed = try parse(allocator, bytes[0..len]);
-        defer free(allocator, parsed);
-        try std.testing.expectEqual(@as(usize, 0), parsed.len);
-    }
-    const damaged = try allocator.dupe(u8, bytes);
+}
+
+fn parseOutcomesOutOfOrder() void {
+    const allocator = std.testing.allocator;
+    var builder = Builder.init(allocator) catch unreachable;
+    defer builder.deinit(allocator);
+    for ([_]u32{ 3, 5 }) |order| builder.append(allocator, .{ .order = order, .passed = true, .region = null, .detail = .none, .events = &.{}, .inline_expects = &.{} }) catch unreachable;
+    const damaged = allocator.dupe(u8, builder.written()) catch unreachable;
     defer allocator.free(damaged);
-    damaged[0] ^= 0x40;
-    {
-        const parsed = try parse(allocator, damaged);
-        defer free(allocator, parsed);
-        try std.testing.expectEqual(@as(usize, 0), parsed.len);
-    }
-    damaged[0] ^= 0x40;
     // The second entry's order, lowered below the first's.
     const second_order = magic.len + 4 + 4 + 1 + 1 + 1 + 4 + 4;
     std.mem.writeInt(u32, damaged[second_order..][0..4], 0, .little);
-    {
-        const parsed = try parse(allocator, damaged);
-        defer free(allocator, parsed);
-        try std.testing.expectEqual(@as(usize, 0), parsed.len);
-    }
+    free(allocator, parse(allocator, damaged) catch unreachable);
+}
+
+test "Debug builds reject a test outcome file whose roots are out of order" {
+    if (!checks) return error.SkipZigTest;
+    try base.death_test.expectPanic("test outcome file is not one this compiler wrote", parseOutcomesOutOfOrder, .{});
 }

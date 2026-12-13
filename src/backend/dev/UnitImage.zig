@@ -35,6 +35,7 @@
 //! This file depends on `std` alone, so Roc's build graph can convert the
 //! support objects with it.
 const std = @import("std");
+const base = @import("base");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
@@ -376,7 +377,8 @@ const Header = extern struct {
 /// The alignment an image's bytes need in memory for `View`.
 pub const alignment: std.mem.Alignment = .@"16";
 
-/// Why bytes are not an image this compiler wrote.
+/// Why bytes are not an image this compiler wrote, which only Debug builds
+/// check.
 pub const ReadError = error{InvalidImage};
 
 /// Read access to an encoded image, borrowing its bytes.
@@ -384,7 +386,14 @@ pub const View = struct {
     bytes: []align(alignment.toByteUnits()) const u8,
     header: Header,
 
+    /// View `bytes`, which only this compiler writes. Debug builds check
+    /// that they are an image it wrote (design.md "Cache storage").
     pub fn init(bytes: []align(alignment.toByteUnits()) const u8) ReadError!View {
+        if (base.checks_cache_contents) try check(bytes);
+        return .{ .bytes = bytes, .header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]) };
+    }
+
+    fn check(bytes: []align(alignment.toByteUnits()) const u8) ReadError!void {
         if (bytes.len < @sizeOf(Header)) return error.InvalidImage;
         const header = std.mem.bytesToValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &header.magic, &magic)) return error.InvalidImage;
@@ -422,7 +431,6 @@ pub const View = struct {
             header.data_atoms_offset % @alignOf(u32) != 0 or header.edge_starts_offset % @alignOf(u32) != 0 or
             header.edges_offset % @alignOf(u32) != 0 or header.roots_offset % @alignOf(u32) != 0 or
             header.ref_starts_offset % @alignOf(u32) != 0 or header.refs_offset % @alignOf(Ref) != 0) return error.InvalidImage;
-        return .{ .bytes = bytes, .header = header };
     }
 
     pub fn block(self: View) []const u8 {
@@ -3766,7 +3774,8 @@ test "objects link to each other inside one image, strong over weak" {
     try std.testing.expectEqual(@as(usize, 3), view.exports().len);
 }
 
-test "a corrupt image is rejected" {
+test "Debug builds reject a corrupt image" {
+    if (!base.checks_cache_contents) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var text: [4]u8 = @splat(0xc3);
     const object = try TestObject.encode(allocator, &.{
