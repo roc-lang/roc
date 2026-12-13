@@ -176,3 +176,9 @@ elemsDictCapacity targets/elems/dictCapacity.roc 0500060d0102
 elemsSetHash targets/elems/setHash.roc 0302010003013e3f00
 elemsSetBuild targets/elems/setBuild.roc 05030503090100020304
 elemsSetCodec targets/elems/setCodec.roc 3f003e0903090401
+elemsTryPure targets/elems/tryPure.roc 0101011e1f0001001b0127
+elemsTryEffect targets/elems/tryEffect.roc 0001001e030101021b1c00
+elemsTryHash targets/elems/tryHash.roc 01001e1f18270002031c
+elemsTryCodec targets/elems/tryCodec.roc 0201ff0003020718011e1f
+elemsBox targets/elems/boxOps.roc 041e2700180127
+elemsBool targets/elems/boolOps.roc 0154021718ff05
