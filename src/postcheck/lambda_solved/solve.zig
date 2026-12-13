@@ -8143,6 +8143,63 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
     }
 }
 
+test "issue 13498: a solve after a row join leaves unsolved only first-order functions with no joined row" {
+    // design.md "First-Order Functions": `join` widens `[First]` into
+    // `[First, Second]`, so the bodies are solved twice. The second solve
+    // leaves `other` unsolved, since its only row is one no join changes,
+    // and solves `narrow`, whose row is joined. The sharing solve leaves
+    // neither unsolved: it relates every row-bearing body to find the joins.
+    const allocator = std.testing.allocator;
+    var lifted = emptyLiftedProgramForTest(allocator);
+    var lifted_owned = true;
+    errdefer if (lifted_owned) lifted.deinit();
+    const first = try lifted.names.internTagLabel("First");
+    const second = try lifted.names.internTagLabel("Second");
+    const third = try lifted.names.internTagLabel("Third");
+    const narrow = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = first, .checked_name = first, .payloads = .empty() },
+    }) });
+    const wide = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = first, .checked_name = first, .payloads = .empty() },
+        .{ .name = second, .checked_name = second, .payloads = .empty() },
+    }) });
+    const other = try lifted.types.add(.{ .tag_union = try lifted.types.addTags(&.{
+        .{ .name = third, .checked_name = third, .payloads = .empty() },
+    }) });
+    var symbols: Common.SymbolGen = .{};
+    // Only type flow is under test; no execution reads these values.
+    const joined_value = try lifted.addExpr(.{ .ty = narrow, .data = .uninitialized });
+    const widened = try lifted.addExpr(.{ .ty = wide, .data = .{ .row_widen = .{ .value = joined_value } } });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = widened }, .ret = wide });
+    const other_value = try lifted.addExpr(.{ .ty = other, .data = .uninitialized });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = other_value }, .ret = other });
+    const narrow_value = try lifted.addExpr(.{ .ty = narrow, .data = .uninitialized });
+    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = narrow_value }, .ret = narrow });
+    var program = Ast.Program.init(allocator, lifted);
+    lifted_owned = false;
+    lifted = undefined;
+    defer program.deinit();
+    var masks = try computeReachabilityMasks(allocator, program.lifted.view().types);
+    program.binding_groups = program.lifted.bindingGroupsClassified(allocator, .{
+        .contains_callable = &masks.contains_callable,
+        .contains_tag_row = &masks.contains_tag_row,
+    }) catch |err| {
+        masks.deinit(allocator);
+        return err;
+    };
+    var counters: WorkCounters = .{};
+    var solver = try solveProgramWithMasks(allocator, &program, masks, .binding_groups, &counters, null);
+    defer solver.deinit();
+    try std.testing.expectEqual(@as(u64, 2), counters.body_solves);
+    try std.testing.expectEqual(@as(u64, 1), counters.bypassed_groups);
+    try std.testing.expect(solver.row_joined.isSet(@backingInt(narrow)));
+    try std.testing.expect(!solver.row_joined.isSet(@backingInt(other)));
+    // The unsolved body's expression has its Monotype's own row.
+    const other_ty = program.expr_tys.items[@backingInt(other_value)];
+    try std.testing.expectEqual(@as(usize, 1), (try solver.shapeContent(other_ty)).tag_union.count());
+    try std.testing.expectEqual(@as(usize, 2), (try solver.shapeContent(solver.inferredExpr(joined_value))).tag_union.count());
+}
+
 test "a program solves its bodies again only when a row join can change a row" {
     // design.md "Row Joins": the sharing solve's solution is the program's
     // unless it related a row-bearing Monotype to a different Monotype.

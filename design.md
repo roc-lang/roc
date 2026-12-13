@@ -14295,8 +14295,8 @@ Sharing a clone only adds relations, so the sharing solve relates every pair
 that a solve sharing fewer clones does. Both solves generalize binding groups
 the same way (see "Lambda Set Generalization"), and an instantiation's images
 carry the Monotypes of the scheme nodes they stand for, so the pairs a polymorphic solve
-relates are pairs of the same Monotypes; the sharing solve finishes and
-generalizes every group, since its solution may be the program's. When it records no row-bearing
+relates are pairs of the same Monotypes; the sharing solve finishes every group and
+generalizes every group it solves (First-Order Functions), since its solution may be the program's. When it records no row-bearing
 Monotype, no row was joined, every clone it shared is one no join can change,
 and its solution is the program's: a program without row joins solves its
 bodies once. Otherwise the recorded row-bearing Monotypes, every Monotype

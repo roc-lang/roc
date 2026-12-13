@@ -16351,7 +16351,9 @@ test "issue 13560: curried lambdas solve in linear work" {
 }
 
 /// A chain of `count` first-order `I64 -> I64` functions, each calling the
-/// one before it `calls` times, with `main` calling the last one twice.
+/// one before it once and the first one `calls` more times, with `main`
+/// calling the last one twice. `main` is evaluated at compile time, so every
+/// function makes a constant number of calls that reach the chain.
 fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usize) std.mem.Allocator.Error![]u8 {
     var source: std.ArrayList(u8) = .empty;
     errdefer source.deinit(allocator);
@@ -16361,11 +16363,15 @@ fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usiz
         try source.appendSlice(allocator, head);
         if (index == 0) {
             try source.appendSlice(allocator, "x + 1");
-        } else for (0..calls) |call| {
-            if (call != 0) try source.appendSlice(allocator, " + ");
-            const term = try std.fmt.allocPrint(allocator, "f{d}(x + {d}) * 2", .{ index - 1, call });
-            defer allocator.free(term);
-            try source.appendSlice(allocator, term);
+        } else {
+            const previous = try std.fmt.allocPrint(allocator, "f{d}(x) * 2", .{index - 1});
+            defer allocator.free(previous);
+            try source.appendSlice(allocator, previous);
+            for (0..calls) |call| {
+                const term = try std.fmt.allocPrint(allocator, " + f0(x + {d})", .{call});
+                defer allocator.free(term);
+                try source.appendSlice(allocator, term);
+            }
         }
         try source.appendSlice(allocator, "\n\n");
     }
@@ -16443,7 +16449,7 @@ test "issue 13498: first-order bypass keeps closures, function values and row jo
         \\        Big(n) => n
         \\    }
         \\
-        \\widen : I64 -> [Huge, ..]
+        \\widen : I64 -> [Huge, Small, Big(I64)]
         \\widen = |n| if n > 100 { Huge } else { classify(n) }
         \\
         \\widened_value : I64 -> I64

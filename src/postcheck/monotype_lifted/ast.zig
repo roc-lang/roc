@@ -1745,6 +1745,7 @@ pub const Program = struct {
         const group_starts = try starts.toOwnedSlice(allocator);
         errdefer allocator.free(group_starts);
         const shares_exprs = try allocator.alloc(bool, group_starts.len - 1);
+        errdefer allocator.free(shares_exprs);
         for (shares_exprs, 0..) |*shares, group_index| {
             shares.* = for (fns[group_starts[group_index]..group_starts[group_index + 1]]) |fn_id| {
                 if (sharing.isSet(@backingInt(fn_id))) break true;
