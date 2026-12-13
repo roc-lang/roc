@@ -1172,7 +1172,7 @@ Builtin :: [].{
 					match state {
 						Input(raw) => {
 							empty = Json.consume_empty_json_object(raw)?
-							Ok(JsonState.Input(Str.trim_start(empty.after)))
+							Ok(JsonState.Input(json_trim_start(empty.after)))
 						}
 					}
 				} else if count == 1 {
@@ -2215,8 +2215,50 @@ Builtin :: [].{
 			take_header_value : Str -> Try({ value : Str, after : Str }, [BadHeader])
 			take_header_value = |raw|
 				match Str.split_first(raw, "\r\n") {
-					Ok({ before, after }) => Ok({ value: Str.trim(before), after })
-					Err(NotFound) => Ok({ value: Str.trim(raw), after: "" })
+					Ok({ before, after }) => Ok({ value: HttpHeader.trim_ows(before), after })
+					Err(NotFound) => Ok({ value: HttpHeader.trim_ows(raw), after: "" })
+				}
+
+			## Drop the optional whitespace around a header value (RFC 9110
+			## `OWS`: spaces and horizontal tabs) as a zero-copy slice. Unlike
+			## Str.trim, every other byte, including other Unicode whitespace
+			## such as a form feed or a no-break space, is part of the value.
+			trim_ows : Str -> Str
+			trim_ows = |s| {
+				len = Str.count_utf8_bytes(s)
+				var $start = 0
+				while $start < len {
+					if HttpHeader.is_ows(str_get_utf8_byte_unsafe(s, $start)) {
+						$start = $start + 1
+					} else {
+						break
+					}
+				}
+
+				var $end = len
+				while $end > $start {
+					if HttpHeader.is_ows(str_get_utf8_byte_unsafe(s, $end - 1)) {
+						$end = $end - 1
+					} else {
+						break
+					}
+				}
+
+				if $start == 0 and $end == len {
+					s
+				} else if $start == $end {
+					""
+				} else {
+					# both cuts are next to ASCII whitespace, so they are UTF-8 boundaries
+					str_substring_unsafe(s, $start, $end - $start)
+				}
+			}
+
+			is_ows : U8 -> Bool
+			is_ows = |byte|
+				match byte {
+					' ' | '\t' => True
+					_ => False
 				}
 
 			underscores_to_dashes : Str -> Str
