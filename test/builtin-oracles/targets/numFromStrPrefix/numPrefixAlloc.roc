@@ -293,6 +293,20 @@ test! = |case| {
 		return Fuzz.reject
 	}
 	Star.expect_no_leaks!(|| check!(case))
+	# The remainder model must place these boundaries differently for the
+	# families, or a parser that misplaces them would go unnoticed.
+	if case.body == "1.,2".to_utf8() {
+		if remainder("I8", case.body) != ".,2".to_utf8() or remainder("Dec", case.body) != ",2".to_utf8() {
+			crash "the remainder model misplaced the point"
+		}
+		Star.mark!("mutant:misplace point")
+	}
+	if case.body == "-Infinity,1".to_utf8() {
+		if remainder("F64", case.body) != ",1".to_utf8() {
+			crash "the remainder model shortened infinity"
+		}
+		Star.mark!("mutant:shorten infinity")
+	}
 	match case.shape {
 		0 => Star.mark!("unique")
 		1 => Star.mark!("reserved")
@@ -314,12 +328,15 @@ property = Fuzz.target_with!({
 		("shared heap", "12,abcdefghijklmnopqrstuvwxyz", 3),
 		("malformed", "bad token", 3),
 		("overflow", "1e99999999999999999999999999", 2),
+		("trailing point", "1.,2", 0),
+		("separator", "1_2,3", 1),
+		("infinity", "-Infinity,1", 3),
 	].map(|(name, text, shape)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), shape, junk: List.repeat(35.U8, 29), tail: "🦆".to_utf8() } })),
 	name: "numPrefixAlloc",
 	generator,
 	test!,
 	show: |case| "body=${NumText.show_bytes(case.body)} junk=${case.junk.len().to_str()} shape=${case.shape.to_str()} tail=${NumText.show_bytes(case.tail)}",
-}).with_goals(["result", "drop bytes", "drop string", "unique", "reserved", "sliced", "shared", "mutant:copy remainder", "mutant:grow alias", "mutant:lose prefix"])
+}).with_goals(["result", "drop bytes", "drop string", "unique", "reserved", "sliced", "shared", "mutant:copy remainder", "mutant:grow alias", "mutant:lose prefix", "mutant:misplace point", "mutant:shorten infinity"])
 
 target = Star.suite([
 	property,

@@ -112,6 +112,9 @@ Prefix :: {}.{
 			("non-ASCII suffix", "42🦆"),
 			("long token", Str.repeat("0", 128).concat("1")),
 			("exponent overflow", "1e99999999999999999999999"),
+			("valid separator", "1_2,"),
+			("trailing point", "1.,"),
+			("heap remainder", "7;".concat(Str.repeat("x", 30))),
 		]
 		named = fixtures.concat(extra).map(
 			|(name, text)| Fuzz.example({ name, revision: "1", make: || { body: text.to_utf8(), raw: [], use_raw: Bool.False, tail: "after".to_utf8(), terminator: 0.U8 } }),
@@ -120,7 +123,7 @@ Prefix :: {}.{
 	}
 
 	goals : List(Str)
-	goals = ["list_result", "str_result", "invalid UTF-8", "out of range", "not a number", "mutant:wrong rest", "mutant:wrong number", "mutant:wrong error", "mutant:copy input"]
+	goals = ["list_result", "str_result", "invalid UTF-8", "out of range", "not a number", "mutant:wrong rest", "mutant:wrong number", "mutant:wrong error", "mutant:copy input", "mutant:reject value", "mutant:stop at separator", "mutant:misplace point"]
 
 	Verdict : [Correct, WrongRest, WrongNumber, WrongError, Allocated]
 	judge : Obs, Obs, U64, U64 -> Verdict
@@ -159,6 +162,10 @@ Prefix :: {}.{
 					}
 					Star.mark!("mutant:wrong number")
 				}
+				if judge(actual, OutOfRange, 0, 0) != WrongError {
+					crash "rejecting a representable token went undetected"
+				}
+				Star.mark!("mutant:reject value")
 				if len > 23 {
 					if judge(actual, actual, 1, len) != Allocated {
 						crash "allocating a copy went undetected"
@@ -208,6 +215,25 @@ Prefix :: {}.{
 			Err(_) => Star.mark!("invalid UTF-8")
 		}
 		controls!(list_obs, bytes.len())
+		# A separator between digits and a point after them move the token
+		# boundary. Integers stop before the point and other types take it.
+		match list_obs {
+			Parsed(_, _) if bytes == "1_2,".to_utf8() => {
+				stopped = whole(ops, "1".to_utf8()) ?? crash "${label}.from_str rejected 1"
+				if judge(list_obs, Parsed(stopped, "_2,".to_utf8()), 0, 0) != WrongNumber {
+					crash "stopping at a separator went undetected"
+				}
+				Star.mark!("mutant:stop at separator")
+			}
+			Parsed(value, rest) if bytes == "1.,".to_utf8() => {
+				moved = if (rest.starts_with(['.'])) rest.drop_first(1) else ['.'].concat(rest)
+				if judge(list_obs, Parsed(value, moved), 0, 0) != WrongRest {
+					crash "misplacing the token boundary at a point went undetected"
+				}
+				Star.mark!("mutant:misplace point")
+			}
+			_ => {}
+		}
 		# Split property and error classification against `T.from_str`.
 		token = bytes.take_first(token_len)
 		match (list_obs, whole(ops, token)) {

@@ -143,6 +143,12 @@ test! = |case| {
 		}
 		Star.mark!("mutant:lost zero sign")
 	}
+	if case.a == 0x80000000 {
+		if judge(F32.from_bits(0x80000000), 0.0, same_f32, case.tail, case.tail) != ChangedValue {
+			crash "F32 negative zero losing its sign went undetected"
+		}
+		Star.mark!("mutant:lost F32 zero sign")
+	}
 	Fuzz.keep
 }
 
@@ -154,12 +160,21 @@ property = Fuzz.target_with!({
 		("infinity", 0x7ff0000000000000, 9, 3, "🦆".to_utf8()),
 		("subnormals", 1, 2, 0, [128]),
 		("heap suffix", 0x3ff0000000000000, U64.highest, 1, List.repeat('a', 64)),
+		# The signed extremes of each narrower width, the F32 negative zero
+		# and, with all low bits set, the I128 maximum.
+		("I8 extremes", 0x7f, 0x80, 0, []),
+		("I8 minimum", 0x80, 0, 1, []),
+		("I16 maximum", 0x7fff, 0, 2, []),
+		("I16 minimum", 0x8000, 0, 3, []),
+		("I32 maximum", 0x7fffffff, 0, 0, []),
+		("I32 minimum and F32 negative zero", 0x80000000, 0, 1, "more".to_utf8()),
+		("I64 and I128 maximum", 0x7fffffffffffffff, U64.highest, 2, []),
 	].map(|(name, a, b, terminator, tail)| Fuzz.example({ name, revision: "1", make: || { a, b, terminator, tail } })),
 	name: "numPrefixRoundTrip",
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(["parse bytes", "UTF-8", "invalid UTF-8", "mutant:lost terminator", "mutant:lost tail", "mutant:lost zero sign"])
+}).with_goals(["parse bytes", "UTF-8", "invalid UTF-8", "mutant:lost terminator", "mutant:lost tail", "mutant:lost zero sign", "mutant:lost F32 zero sign"])
 
 target = Star.suite([
 	property,

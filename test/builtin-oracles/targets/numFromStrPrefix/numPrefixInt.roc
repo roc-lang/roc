@@ -42,17 +42,43 @@ test! = |case| {
 	Fuzz.keep
 }
 
+## Each width's maximum, minimum and the adjacent values outside it. Every
+## input is checked against all ten types.
+edges : List((Str, Str))
+edges = [
+	("U8", 255.U128, 0.U128),
+	("I8", 127, 128),
+	("U16", 65535, 0),
+	("I16", 32767, 32768),
+	("U32", 4294967295, 0),
+	("I32", 2147483647, 2147483648),
+	("U64", 18446744073709551615, 0),
+	("I64", 9223372036854775807, 9223372036854775808),
+	("I128", 170141183460469231731687303715884105727, 170141183460469231731687303715884105728),
+].join_map(
+	|(label, positive, negative)| {
+		top = [("${label} maximum", "${positive.to_str()};"), ("${label} above maximum", "${(positive + 1).to_str()};")]
+		if negative == 0 {
+			top
+		} else {
+			top.concat([("${label} minimum", "-${negative.to_str()};"), ("${label} below minimum", "-${(negative + 1).to_str()};")])
+		}
+	},
+).drop_if(|(label, _)| label == "I128 minimum")
+
 property = Fuzz.target_with!({
-	examples: Prefix.examples([
-		("U128 maximum", "340282366920938463463374607431768211455,"),
-		("I128 minimum", "-170141183460469231731687303715884105728 "),
-		("U8 overflow", "256"),
-		("negative zero", "-0"),
-		("negative unsigned", "-1"),
-		("radix", "0x7f!"),
-		("no radix digits", "0xg"),
-		("negative exponent", "2e-1"),
-	]),
+	examples: Prefix.examples(
+		[
+			("U128 maximum", "340282366920938463463374607431768211455,"),
+			("I128 minimum", "-170141183460469231731687303715884105728 "),
+			("U8 overflow", "256"),
+			("negative zero", "-0"),
+			("negative unsigned", "-1"),
+			("radix", "0x7f!"),
+			("no radix digits", "0xg"),
+			("negative exponent", "2e-1"),
+		].concat(edges),
+	),
 	name: "numPrefixInt",
 	generator: Prefix.case_generator,
 	test!,
