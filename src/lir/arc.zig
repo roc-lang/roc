@@ -16061,6 +16061,132 @@ test "RC borrow keeps the lender alive past a consuming use of the lender" {
     try testing.expectEqual(@as(usize, 3), f.countAllRc());
 }
 
+/// Builds `list = ["s"]; elem = list_get_unsafe(list, 0)`, then `consume`
+/// over `list`, then a read of `elem`, then `after`, returning `grown`.
+const MutationCrossingFixture = struct {
+    list: LIR.LocalId,
+    elem: LIR.LocalId,
+    grown: LIR.LocalId,
+
+    const Consume = union(enum) {
+        reserve,
+        call: LIR.LirProcSpecId,
+    };
+
+    fn build(f: *ArcTest, consume: Consume, read_list_after: bool) Allocator.Error!struct { MutationCrossingFixture, LIR.LirProcSpecId } {
+        const s = try f.local(.str);
+        const list = try f.local(f.list_str);
+        const index = try f.local(.i64);
+        const elem = try f.local(.str);
+        const spare = try f.local(.i64);
+        const grown = try f.local(f.list_str);
+        const len = try f.local(.i64);
+        const ret = try f.ret(grown);
+        const after = if (read_list_after) try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = len,
+            .op = .list_len,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+            .args = try f.span(&.{list}),
+            .next = ret,
+        } }, .test_fixture) else ret;
+        const use_elem = try f.expectStmt(elem, after);
+        const consuming = switch (consume) {
+            .reserve => try f.store.addCFStmt(.{ .assign_low_level = .{
+                .target = grown,
+                .op = .list_reserve,
+                .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+                .args = try f.span(&.{ list, spare }),
+                .next = use_elem,
+            } }, .test_fixture),
+            .call => |callee| try f.store.addCFStmt(.{ .assign_call = .{
+                .target = grown,
+                .proc = callee,
+                .args = try f.span(&.{list}),
+                .next = use_elem,
+            } }, .test_fixture),
+        };
+        const spare_assign = try f.assignI64(spare, 1, consuming);
+        const get = try f.store.addCFStmt(.{ .assign_low_level = .{
+            .target = elem,
+            .op = .list_get_unsafe,
+            .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_get_unsafe.rcEffect()),
+            .args = try f.span(&.{ list, index }),
+            .next = spare_assign,
+        } }, .test_fixture);
+        const index_assign = try f.assignI64(index, 0, get);
+        const list_assign = try f.assignList(list, &.{s}, index_assign);
+        const body = try f.assignStr(s, "s", list_assign);
+        const proc = try f.addProc(&.{}, body, f.list_str);
+        return .{ .{ .list = list, .elem = elem, .grown = grown }, proc };
+    }
+};
+
+test "RC element borrow read after a uniqueness-checked consume of its list retains the element" {
+    // The borrow would keep the list live, and so shared, across the
+    // check, which would then copy. Owning the element retains only the
+    // element, and the list reaches the check with its single unit.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .reserve, false);
+    try f.run();
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
+test "RC element borrow stays borrowed when its list is read after the checked consume" {
+    // The list itself is live after the check, so the check sees it shared
+    // whatever the element does; retaining the element would only add a
+    // pair of count updates.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const fixture, _ = try MutationCrossingFixture.build(&f, .reserve, true);
+    try f.run();
+    try f.expectRc(fixture.list, 1, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC element borrow stays borrowed across a consume that checks no count" {
+    // The callee's signature names no parameter that reaches a uniqueness
+    // check, so keeping the list live costs the same one pair of count
+    // updates as retaining the element, and the borrow stays.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const callee = try f.addBodylessProc(f.list_str);
+    const fixture, _ = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    try f.run();
+    try f.expectRc(fixture.list, 1, 1, 0);
+    try f.expectRc(fixture.elem, 0, 0, 0);
+}
+
+test "RC element borrow read after a call whose callee checks its list retains the element" {
+    // The callee consumes its parameter, through a pure alias, at a runtime
+    // uniqueness check, so its signature marks the parameter checked and
+    // the caller detaches the element borrow as it would around the check
+    // itself.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const alias = try f.local(f.list_str);
+    const spare = try f.local(.i64);
+    const reserved = try f.local(f.list_str);
+    const callee_ret = try f.ret(reserved);
+    const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ alias, spare }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const spare_assign = try f.assignI64(spare, 1, reserve);
+    const callee_body = try f.assignRefLocal(alias, param, spare_assign);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const fixture, const caller = try MutationCrossingFixture.build(&f, .{ .call = callee }, false);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 1), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try f.expectRc(fixture.list, 0, 0, 0);
+    try f.expectRc(fixture.elem, 1, 1, 0);
+}
+
 test "RC borrow: reassigned lender forces the read to stay owned" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
