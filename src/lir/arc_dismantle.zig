@@ -3423,13 +3423,12 @@ fn readsThroughHeldView(analysis: *const Analysis, held: *const std.AutoHashMapU
 }
 
 /// The slots tracked borrowed parameter `param` reads directly, from its
-/// candidate's occurrences, and an edge for each borrowed call it forwards
+/// candidate's occurrences, and a forward for each borrowed call it passes
 /// the parameter to. An occurrence that is neither reads every slot.
 fn summarizeParamReads(
     gpa: Allocator,
     analysis: *Analysis,
     store: *const LirStore,
-    solution: *const arc_solve.Solution,
     summary: *arc_read_slots.Summary,
     entry_index: u32,
     param: LIR.LocalId,
@@ -3455,8 +3454,7 @@ fn summarizeParamReads(
         for (0..GuardedList.borrowLen(args)) |position| {
             const arg = GuardedList.at(args, position);
             if (analysis.isView(arg) or analysis.resolveRoot(arg) != param) continue;
-            const target = summary.forwardTarget(store, solution, call.proc, arg, position) orelse return entry.readsAll();
-            try summary.edges.append(gpa, .{ .from = entry_index, .to = target });
+            if (!try summary.addForward(gpa, store, entry_index, call.proc, arg, position)) return summary.entries.items[entry_index].readsAll();
         }
     }
 }
@@ -3477,6 +3475,8 @@ fn slotRangeMask(range: SlotRange) u64 {
 fn wholeUseObservation(
     store: *const LirStore,
     solution: *const arc_solve.Solution,
+    read_summary: *const arc_read_slots.Summary,
+    owned_benefits: []const arc_sig.ParamMask,
     analysis: *const Analysis,
     owner: LIR.LirProcSpecId,
     local: LIR.LocalId,
@@ -3498,7 +3498,11 @@ fn wholeUseObservation(
         const arg = GuardedList.at(args, position);
         if (analysis.isView(arg) or analysis.resolveRoot(arg) != local) continue;
         if (store.getLocal(arg).layout_idx != local_layout) return every_piece;
-        read_slots |= solution.sigTable().paramReadSlots(call.proc, position) orelse return every_piece;
+        // A callee whose owned variant takes a field of this position is a
+        // mandatory variant for a dying container, which moves it whole.
+        const bit = arc_sig.paramBit(position) orelse return every_piece;
+        if ((owned_benefits[@backingInt(call.proc)] & bit) != 0) return every_piece;
+        read_slots |= read_summary.paramReads(solution, call.proc, position) orelse return every_piece;
         passed = true;
     }
     if (!passed) return every_piece;
@@ -3916,23 +3920,22 @@ pub fn compute(
 
     // Classification recorded every occurrence of each borrowed struct
     // parameter on its candidate, which is all its read slots need (design.md
-    // "Borrowed Read Slots"). Solving them here, before any candidate, lets
-    // a whole use by a borrowed call observe only what its callee reads.
-    {
-        var summary = try arc_read_slots.Summary.init(gpa, store, layouts, rc_local, solution);
-        defer summary.deinit(gpa);
-        for (0..summary.first_entry.len - 1) |proc_index| {
-            const first = summary.first_entry[proc_index];
-            const count = summary.first_entry[proc_index + 1] - first;
-            if (count == 0) continue;
-            const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
-            for (first..first + count) |entry_index| {
-                const param = GuardedList.at(params, summary.entries.items[entry_index].position);
-                try summarizeParamReads(gpa, &analysis, store, solution, &summary, @intCast(entry_index), param);
-            }
+    // "Borrowed Read Slots"). Each component's slots are solved once its
+    // signatures are final, before any caller is solved, so a whole use by a
+    // borrowed call observes only what its callee reads.
+    var read_summary = try arc_read_slots.Summary.init(gpa, store, layouts, rc_local, solution);
+    defer read_summary.deinit(gpa);
+    for (0..read_summary.first_entry.len - 1) |proc_index| {
+        const first = read_summary.first_entry[proc_index];
+        const count = read_summary.first_entry[proc_index + 1] - first;
+        if (count == 0) continue;
+        const params = store.getLocalSpan(store.getProcSpecImmediate(@fromBackingInt(@intCast(@as(u32, @intCast(proc_index))))).args);
+        for (first..first + count) |entry_index| {
+            const param = GuardedList.at(params, read_summary.entries.items[entry_index].position);
+            try summarizeParamReads(gpa, &analysis, store, &read_summary, @intCast(entry_index), param);
         }
-        try summary.publish(gpa, store, layouts, solution);
     }
+    try read_summary.finishForwards(gpa);
 
     // Second phase: verify the surviving candidates' read shapes and spines,
     // and build the output.
@@ -4679,7 +4682,7 @@ pub fn compute(
                         const observed = if (entry.view or union_root != null)
                             ~@as(u64, 0)
                         else
-                            wholeUseObservation(store, solution, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
+                            wholeUseObservation(store, solution, &read_summary, result.owned_only_param_benefits, &analysis, @fromBackingInt(@intCast(owner)), local, pieces.items, rc_mask, stmt);
                         const slot = try read_kinds.getOrPut(stmt);
                         if (slot.found_existing) {
                             slot.value_ptr.bit |= observed;
@@ -5449,7 +5452,9 @@ pub fn compute(
             }
             if (mask != 0) solution.ownParams(proc, mask);
         }
+        read_summary.publishComponent(solution, scc_procs);
     }
+    try read_summary.writeRows(gpa, store, layouts, solution);
     // Materialize only equivalences whose representative holds a committed
     // take. Lookup-only projections retain their original LIR and ownership
     // schedule.

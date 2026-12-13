@@ -1504,16 +1504,7 @@ pub const Interpreter = struct {
     /// never reads, as a residual-shell span (`LirProcSpec.rc_param_unread_slots`).
     fn unreadParamSlots(self: *const LirInterpreter, proc_spec: LirProcSpec, position: usize) LIR.U32Span {
         if (position >= 64 or (proc_spec.rc_borrowed_params & (@as(u64, 1) << @intCast(position))) == 0) return .empty();
-        const words = self.store.getU32Span(proc_spec.rc_param_unread_slots);
-        var cursor: u32 = 0;
-        while (cursor < words.len) {
-            const count = GuardedList.at(words, cursor + 1);
-            if (GuardedList.at(words, cursor) == position) {
-                return .{ .start = proc_spec.rc_param_unread_slots.start + cursor + 2, .len = count };
-            }
-            cursor += 2 + count;
-        }
-        return .empty();
+        return self.store.paramUnreadSlots(proc_spec, position);
     }
 
     fn setLocalCheckedWithResidualShell(

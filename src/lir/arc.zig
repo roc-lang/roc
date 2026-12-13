@@ -3045,7 +3045,9 @@ const Inserter = struct {
         all_rc_fields_absent: bool,
         shell_view: ?LIR.LocalId,
     ) ResourceError!LIR.U32Span {
-        if (absent_mask == 0 and !all_rc_fields_absent) return .empty();
+        if (absent_mask == 0 and !all_rc_fields_absent) {
+            return if (assign.op.kind == .local and shell_view == null) self.unreadParamShell(assign.op.source, assign.target) else .empty();
+        }
         switch (assign.op.kind) {
             .local => if (self.store.getLocal(assign.op.source).layout_idx != self.store.getLocal(assign.target).layout_idx) {
                 arcInvariant("ARC attached representation-shell fields to a layout-changing alias");
@@ -3107,6 +3109,24 @@ const Inserter = struct {
         }
         try self.appendAbsentSlots(container, ~absent_mask, target_layout, first, first, &absent);
         return try self.store.addU32Span(absent.items);
+    }
+
+    /// The slots a same-layout borrowed alias of a borrowed struct parameter
+    /// may lack: the parameter's unread slots, which its caller may have
+    /// given away (design.md "Borrowed Read Slots"). The alias shares the
+    /// parameter's representation, so it shares that shell.
+    fn unreadParamShell(self: *Inserter, source: LIR.LocalId, target: LIR.LocalId) LIR.U32Span {
+        if (!self.isBindingBorrowed(target)) return .empty();
+        const param = self.ownershipPlaceLeader(source);
+        const layout_idx = self.store.getLocal(param).layout_idx;
+        if (layout_idx != self.store.getLocal(source).layout_idx or layout_idx != self.store.getLocal(target).layout_idx) return .empty();
+        const spec = self.store.getProcSpecImmediate(self.current_proc);
+        const params = self.store.getLocalSpan(spec.args);
+        const position = for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |index| {
+            if (GuardedList.at(params, index) == param) break index;
+        } else return .empty();
+        if (self.current_sig.paramMode(position) != .borrowed) return .empty();
+        return self.store.paramUnreadSlots(spec.*, position);
     }
 
     const ViewShellShape = struct {
@@ -11773,6 +11793,111 @@ test "RC field take runs before a borrowed call that forwards to a callee never 
 test "RC field take waits for a borrowed call whose callee reads the field" {
     try testing.expectEqual(@as(usize, 1), try retainsBeforeBorrowedCall(0, false));
     try testing.expectEqual(@as(usize, 1), try retainsBeforeBorrowedCall(0, true));
+}
+
+test "RC borrowed alias of a parameter names the slots its procedure never reads" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // helper(p) = { q = p; r = q.1; 1 } reads only field 1 of the pair, so
+    // its caller may have given field 0 away; the alias shares that shell.
+    const param = try f.local(f.pair_list);
+    const alias = try f.local(f.pair_list);
+    const read = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const ret = try f.ret(count);
+    const one = try f.assignI64(count, 1, ret);
+    const read_field = try f.assignRefField(read, alias, 1, one);
+    const body = try f.assignRefLocal(alias, param, read_field);
+    const helper = try f.addProc(&.{param}, body, .i64);
+
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const result = try f.local(.i64);
+    const caller_ret = try f.ret(result);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = helper,
+        .args = try f.span(&.{pair}),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, call);
+    const make_right = try f.assignList(right, &.{}, make_pair);
+    const make_left = try f.assignList(left, &.{}, make_right);
+    _ = try f.addProc(&.{}, make_left, .i64);
+    try f.run();
+
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(helper).rc_borrowed_params & 1);
+    const shell = (try residualShellOf(&f, alias)) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(shell);
+    try testing.expectEqualSlices(u32, &.{0}, shell);
+}
+
+test "RC field take waits for a borrowed call forwarding to a position dismantling made owned" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    // inner(p) = { t = p.1; consume(t); 1 } is exported, so its owned
+    // variant's take of field 1 makes dismantling own its parameter. Its
+    // phase-one signature borrowed the pair and read only field 1.
+    const inner_param = try f.local(f.pair_list);
+    const inner_field = try f.local(f.list_i64);
+    const inner_consumed = try f.local(f.list_i64);
+    const inner_count = try f.local(.i64);
+    const inner_ret = try f.ret(inner_count);
+    const inner_one = try f.assignI64(inner_count, 1, inner_ret);
+    const inner_consume = try f.assignCall(inner_consumed, &.{inner_field}, inner_one);
+    const inner_body = try f.assignRefField(inner_field, inner_param, 1, inner_consume);
+    const inner = try f.addProc(&.{inner_param}, inner_body, .i64);
+    f.store.getProcSpecPtr(inner).exported = true;
+
+    // outer(q) = { n = inner(q); r = q.1; n } borrows the pair, forwards it,
+    // and reads field 1 afterwards.
+    const outer_param = try f.local(f.pair_list);
+    const outer_result = try f.local(.i64);
+    const outer_read = try f.local(f.list_i64);
+    const outer_ret = try f.ret(outer_result);
+    const outer_after = try f.assignRefField(outer_read, outer_param, 1, outer_ret);
+    const outer_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = outer_result,
+        .proc = inner,
+        .args = try f.span(&.{outer_param}),
+        .next = outer_after,
+    } }, .test_fixture);
+    const outer = try f.addProc(&.{outer_param}, outer_call, .i64);
+
+    const left = try f.local(f.list_i64);
+    const right = try f.local(f.list_i64);
+    const pair = try f.local(f.pair_list);
+    const taken = try f.local(f.list_i64);
+    const grown = try f.local(f.list_i64);
+    const count = try f.local(.i64);
+    const other = try f.local(f.list_i64);
+    const result = try f.local(f.pair_list);
+    const ret = try f.ret(result);
+    const rebuild = try f.assignStruct(result, &.{ grown, other }, ret);
+    const read_other = try f.assignRefField(other, pair, 1, rebuild);
+    const call_outer = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = count,
+        .proc = outer,
+        .args = try f.span(&.{pair}),
+        .next = read_other,
+    } }, .test_fixture);
+    const consume = try f.assignCall(grown, &.{taken}, call_outer);
+    const take = try f.assignRefField(taken, pair, 0, consume);
+    const make_pair = try f.assignStruct(pair, &.{ left, right }, take);
+    const make_right = try f.assignList(right, &.{}, make_pair);
+    const make_left = try f.assignList(left, &.{}, make_right);
+    _ = try f.addProc(&.{}, make_left, f.pair_list);
+    try f.run();
+
+    // `inner` owns its parameter, so `outer` passes the whole pair to an
+    // owned position and reads every field: the take of field 0 cannot run
+    // before the call.
+    try testing.expectEqual(@as(u64, 0), f.store.getProcSpecImmediate(inner).rc_borrowed_params & 1);
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(outer).rc_borrowed_params & 1);
+    try testing.expectEqual(@as(usize, 1), f.countRc(taken, .incref));
 }
 
 test "RC field takes apply to a record rebuilt on every loop iteration" {

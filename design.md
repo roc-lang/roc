@@ -30541,9 +30541,17 @@ any occurrence that disqualifies it, so no further walk over any body runs:
   through a borrowed return;
 - any other use, a lent result included, reads every slot.
 
-The rows are the least fixed point of those equations over the call graph,
-so a recursive helper that only forwards the parameter reads only what its
-non-recursive paths read. A procedure records a row only for a position
+Dismantling may still turn borrowed positions owned while it solves
+call-graph components, callees first (owned-only benefits of exported
+procedures and module workers, and parameters every return forwards whole).
+A forward is only exact once its callee's signature is final, so the rows of
+a component are solved right after that component publishes its signatures:
+a forward into an earlier component takes the callee's published row, a
+forward to a position its final signature owns or lends back reads every
+slot, and forwards within the component are the least fixed point of those
+equations, so a recursive helper that only forwards the parameter reads only
+what its non-recursive paths read. While a component is being solved, a call
+to one of its own procedures reads every slot. A procedure records a row only for a position
 that reads fewer than all of its refcounted slots, in its signature table
 (`SigTable.read_slot_spans`); a position without a row reads every slot.
 Ownership variants share their source's body, and with it its rows. Pinned
@@ -30556,7 +30564,9 @@ direct call that passes it only at borrowed positions: the call observes the
 container pieces holding the read slots, and the inline representation,
 instead of every piece. A take of another field may then run before the
 call. A frame-replacing call observes every piece, because it moves its
-arguments out of the frame it replaces. Emission never turns such a borrowed
+arguments out of the frame it replaces, and so does a call at a position
+whose callee's owned variant takes a field: that variant is the mandatory
+schedule for a dying container, which it receives whole. Emission never turns such a borrowed
 position into an owned transfer (an owned variant for a field take, a
 borrowed return, a unique seed) while the container's residual lacks a field:
 the shell holds no unit of the fields it gave away.
@@ -30569,7 +30579,8 @@ every borrowed call position it rejects a taken slot of the argument's
 container that the callee's row (or every slot, without a row) names. The
 debug interpreter validates a borrowed parameter's value without the slots
 its procedure never reads (`LirProcSpec.rc_param_unread_slots`), which may
-hold stale bytes of a field its caller gave away.
+hold stale bytes of a field its caller gave away; ARC names the same slots
+on the residual shell of a borrowed same-layout alias of that parameter.
 
 ### Debug Borrow Certifier
 
