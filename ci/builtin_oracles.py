@@ -2,8 +2,10 @@
 """Run the vendored roc-star applications with the compiler under test."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -112,6 +114,7 @@ def main():
     mode.add_argument("--smoke", action="store_true", help="check all examples, goals and original seeds")
     mode.add_argument("--replay", type=Path, help="replay a saved input against one target")
     mode.add_argument("--bench", action="store_true", help="run a target's growth workloads locally")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="targets to run concurrently")
     parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
     targets = inventory(ROOT)
@@ -120,6 +123,10 @@ def main():
     selected = args.targets or list(targets)
     if len(set(selected)) != len(selected) or set(selected) - targets.keys():
         parser.error("duplicate or unknown target")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.bench:
+        args.jobs = 1  # Concurrent targets would disturb each other's measurements.
     roc = args.roc.resolve(strict=True)
     flags = dependencies()
     args.out.mkdir(exist_ok=True, parents=True)
@@ -128,20 +135,28 @@ def main():
     version = subprocess.check_output([roc, "version"], text=True).strip()
     (results / "build.txt").write_text(f"{revision}\n{roc}\n{version}\n--opt=speed\n{PACKAGES}\n")
     print(f"{version}, {revision}, reports in {results}", flush=True)
-    failed = []
-    for name in selected:
+
+    def attempt(name):
         directory = results / name
         try:
             run_target(roc, flags, name, *targets[name], directory, args)
+            return name, None
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
-            print(f"{name}: {err}", file=sys.stderr)
-            for path in [directory / "build.log", *directory.glob("*/run.log")]:
-                if path.exists():
-                    print(path.read_text(errors="replace")[-4000:], file=sys.stderr)
-            print(f"Reproduce: python3 ci/builtin_oracles.py --roc {roc} --smoke {name}", file=sys.stderr)
-            failed.append(name)
+            logs = [path.read_text(errors="replace")[-4000:]
+                    for path in [directory / "build.log", *sorted(directory.glob("*/run.log"))] if path.exists()]
+            return name, "\n".join([f"{name}: {err}", *logs,
+                                     f"Reproduce: python3 ci/builtin_oracles.py --roc {roc} --smoke {name}"])
         finally:
             (directory / name).unlink(missing_ok=True)
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for name, failure in pool.map(attempt, selected):
+            if failure:
+                print(failure, file=sys.stderr, flush=True)
+                failed.append(name)
+            else:
+                print(f"{name}: passed", flush=True)
     print(f"{len(selected) - len(failed)}/{len(selected)} passed")
     if failed:
         sys.exit(f"Failed: {', '.join(failed)}")
