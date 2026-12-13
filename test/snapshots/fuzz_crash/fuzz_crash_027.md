@@ -1579,9 +1579,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 70 38) (end 70 42) (annotation error) (line-text "\t\t\"foo\" | \"bar\" => 20[1, 2, 3, .. as rest] # Aftet"))))
 	(report
@@ -1608,9 +1608,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 74 23) (end 74 27) (annotation error) (line-text "\t\t[1, 2 | 5, 3, .. as rest] => 123"))))
 	(report
@@ -1622,9 +1622,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "ist")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_ist")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 76 1) (end 76 4) (annotation error) (line-text "ist"))))
 	(report
@@ -1664,9 +1664,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "rest")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_rest")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 82 21) (end 82 27) (annotation error) (line-text "\t\t{ foo: 1, bar: 2, ..rest } => 12->add(34)"))))
 	(report
@@ -1693,9 +1693,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "b")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_b")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 62 2) (end 62 3) (annotation error) (line-text "\tb,"))))
 	(report
@@ -1792,9 +1792,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "tag_with")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_tag_with")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 119 2) (end 119 10) (annotation error) (line-text "\ttag_with = Ok(number)"))))
 	(report
@@ -1806,9 +1806,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "ited")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_ited")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 120 2) (end 120 6) (annotation error) (line-text "\tited = \"Hello, ${world}\""))))
 	(report
@@ -1820,9 +1820,9 @@ TOO FEW ARGS - fuzz_crash_027.md:111:2:113:3
 			(annotated symbol-unqualified "list")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_list")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "fuzz_crash_027.md") (start 121 2) (end 121 6) (annotation error) (line-text "\tlist = ["))))
 	(report
