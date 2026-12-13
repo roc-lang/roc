@@ -22127,3 +22127,428 @@ test "ARC inline ownership sets answer every operation as tree sets do" {
         }
     }
 }
+
+// Field-death points: shapes whose loops, joins, shared tails, views, tag
+// payloads, whole moves and takes meet a field released before its
+// container's last read. The debug certifier that `insert` runs checks every
+// path's balance.
+
+fn listAndNumberLayout(f: *ArcTest) !layout_mod.Idx {
+    return try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = .i64 },
+    });
+}
+
+fn twoListsAndNumberLayout(f: *ArcTest) !layout_mod.Idx {
+    return try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.list_i64 },
+        .{ .index = 1, .layout = f.list_i64 },
+        .{ .index = 2, .layout = .i64 },
+    });
+}
+
+test "RC field death: a loop over a record defined before it, whose exit branch reads the list" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t2 = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    // rec = {list, tag}; join L(i) { t = rec.1; switch i { 1 => x = rec.0; expect x; t2 = rec.1; ret t2; _ => next_i = 0; i := next_i; jump L } }
+    const ret = try f.ret(t2);
+    const read_t2 = try f.assignRefField(t2, rec, 1, ret);
+    const use_x = try f.expectStmt(x, read_t2);
+    const exit_arm = try f.assignRefField(x, rec, 0, use_x);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(i, exit_arm, loop_arm, null);
+    const body = try f.assignRefField(t, rec, 1, dispatch);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = i2_init } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a list read before a loop that reads only the record's number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(i, ret, loop_arm, null);
+    const body = try f.assignRefField(t, rec, 1, dispatch);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const use_x = try f.expectStmt(x, i2_init);
+    const read_x = try f.assignRefField(x, rec, 0, use_x);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = read_x } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a record rebuilt each loop iteration whose list dies mid-iteration" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const t = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const join_id = f.freshJoinPointId();
+
+    // join L(i) { list = []; tag = 7; rec = {list, tag}; x = rec.0; expect x; t = rec.1; switch t { 1 => ret t; _ => i := next_i; jump L } }
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const loop_arm = try f.assignI64(next_i, 0, rebind);
+    const dispatch = try f.switchStmt(t, ret, loop_arm, null);
+    const read_t = try f.assignRefField(t, rec, 1, dispatch);
+    const use_x = try f.expectStmt(x, read_t);
+    const read_x = try f.assignRefField(x, rec, 0, use_x);
+    const build = try f.assignStruct(rec, &.{ list, tag }, read_x);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const body = try f.assignList(list, &.{}, tag_assign);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{i}), .body = body, .remainder = i2_init } }, .test_fixture);
+    _ = try f.addProc(&.{}, join, .i64);
+    try f.run();
+}
+
+test "RC field death: a join-parameter record rebound on the loop back edge" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec0 = try f.local(rl);
+    const state = try f.local(rl);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const l2 = try f.local(f.list_i64);
+    const rec2 = try f.local(rl);
+    const join_id = f.freshJoinPointId();
+
+    // join L(state) { x = state.0; expect x; t = state.1; switch t { 1 => ret t; _ => l2 = []; rec2 = {l2, t}; state := rec2; jump L } }
+    const ret = try f.ret(t);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const rebind = try f.setLocal(state, rec2, .initialize_join_param, back);
+    const build2 = try f.assignStruct(rec2, &.{ l2, t }, rebind);
+    const loop_arm = try f.assignList(l2, &.{}, build2);
+    const dispatch = try f.switchStmt(t, ret, loop_arm, null);
+    const read_t = try f.assignRefField(t, state, 1, dispatch);
+    const use_x = try f.expectStmt(x, read_t);
+    const body = try f.assignRefField(x, state, 0, use_x);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const init_state = try f.setLocal(state, rec0, .initialize_join_param, init_jump);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{state}), .body = body, .remainder = init_state } }, .test_fixture);
+    const build = try f.assignStruct(rec0, &.{ list, tag }, join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a switch with a continuation whose arms each read a different list" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const c = try f.local(.i64);
+    const xa = try f.local(f.list_i64);
+    const xb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const cont = try f.assignRefField(t, rec, 2, ret);
+    const use_a = try f.expectStmt(xa, cont);
+    const arm1 = try f.assignRefField(xa, rec, 0, use_a);
+    const use_b = try f.expectStmt(xb, cont);
+    const arm2 = try f.assignRefField(xb, rec, 1, use_b);
+    const dispatch = try f.switchStmt(c, arm1, arm2, cont);
+    const c_assign = try f.assignI64(c, 1, dispatch);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, c_assign);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a shared tail that is one arm's start and the other arm's suffix" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const c = try f.local(.i64);
+    const xa = try f.local(f.list_i64);
+    const xb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 2, ret);
+    const use_a = try f.expectStmt(xa, read_t);
+    const tail = try f.assignRefField(xa, rec, 0, use_a);
+    const use_b = try f.expectStmt(xb, tail);
+    const arm1 = try f.assignRefField(xb, rec, 1, use_b);
+    const dispatch = try f.switchStmt(c, arm1, tail, null);
+    const c_assign = try f.assignI64(c, 1, dispatch);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, c_assign);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a borrowed view of a nested record read after its dead slot is released" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.pair_list },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const inner = try f.local(f.pair_list);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const v = try f.local(f.pair_list);
+    const y = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_y = try f.expectStmt(y, read_t);
+    const read_y = try f.assignRefField(y, v, 1, use_y);
+    const read_v = try f.assignRefField(v, rec, 0, read_y);
+    const build = try f.assignStruct(rec, &.{ inner, n }, read_v);
+    const n_assign = try f.assignI64(n, 7, build);
+    const build_inner = try f.assignStruct(inner, &.{ a, b }, n_assign);
+    const b_assign = try f.assignList(b, &.{}, build_inner);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a tag union field read for its discriminant and its payload on one arm" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.tag_str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const s = try f.local(.str);
+    const tg = try f.local(f.tag_str);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const u = try f.local(f.tag_str);
+    const d = try f.local(.u32);
+    const p = try f.local(.str);
+    const t = try f.local(.i64);
+    const t2 = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_p = try f.expectStmt(p, read_t);
+    const arm1 = try f.assignTagPayload(p, u, use_p);
+    const ret2 = try f.ret(t2);
+    const arm2 = try f.assignRefField(t2, rec, 1, ret2);
+    const dispatch = try f.switchStmt(d, arm1, arm2, null);
+    const read_d = try f.assignDiscriminant(d, u, dispatch);
+    const read_u = try f.assignRefField(u, rec, 0, read_d);
+    const build = try f.assignStruct(rec, &.{ tg, n }, read_u);
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_tag = try f.assignTag(tg, 1, s, n_assign);
+    const start = try f.assignStr(s, "payload", make_tag);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a tag union field read only for its discriminant" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outer = try f.layouts.putStructFields(&[_]layout_mod.StructField{
+        .{ .index = 0, .layout = f.tag_str },
+        .{ .index = 1, .layout = .i64 },
+    });
+    const s = try f.local(.str);
+    const tg = try f.local(f.tag_str);
+    const n = try f.local(.i64);
+    const rec = try f.local(outer);
+    const u = try f.local(f.tag_str);
+    const d = try f.local(.u32);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 1, ret);
+    const use_d = try f.expectStmt(d, read_t);
+    const read_d = try f.assignDiscriminant(d, u, use_d);
+    const read_u = try f.assignRefField(u, rec, 0, read_d);
+    const build = try f.assignStruct(rec, &.{ tg, n }, read_u);
+    const n_assign = try f.assignI64(n, 7, build);
+    const make_tag = try f.assignTag(tg, 1, s, n_assign);
+    const start = try f.assignStr(s, "payload", make_tag);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a record moved whole on one arm and read for its number on the other" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const c = try f.local(.i64);
+    const moved = try f.local(.i64);
+    const t = try f.local(.i64);
+    const t2 = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+
+    const ret1 = try f.ret(moved);
+    const arm1 = try f.assignCall(moved, &.{rec}, ret1);
+    const ret2 = try f.ret(t2);
+    const read_t2 = try f.assignRefField(t2, rec, 1, ret2);
+    const use_x = try f.expectStmt(x, read_t2);
+    const arm2 = try f.assignRefField(x, rec, 0, use_x);
+    const dispatch = try f.switchStmt(c, arm1, arm2, null);
+    const read_t = try f.assignRefField(t, rec, 1, dispatch);
+    const c_assign = try f.assignI64(c, 1, read_t);
+    const build = try f.assignStruct(rec, &.{ list, tag }, c_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: one field taken by a call and another released after its last read" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const tl = try twoListsAndNumberLayout(&f);
+    const a = try f.local(f.list_i64);
+    const b = try f.local(f.list_i64);
+    const n = try f.local(.i64);
+    const rec = try f.local(tl);
+    const xa = try f.local(f.list_i64);
+    const ra = try f.local(.i64);
+    const yb = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+
+    const ret = try f.ret(t);
+    const read_t = try f.assignRefField(t, rec, 2, ret);
+    const use_yb = try f.expectStmt(yb, read_t);
+    const read_yb = try f.assignRefField(yb, rec, 1, use_yb);
+    const consume = try f.assignCall(ra, &.{xa}, read_yb);
+    const read_xa = try f.assignRefField(xa, rec, 0, consume);
+    const build = try f.assignStruct(rec, &.{ a, b, n }, read_xa);
+    const n_assign = try f.assignI64(n, 7, build);
+    const b_assign = try f.assignList(b, &.{}, n_assign);
+    const start = try f.assignList(a, &.{}, b_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: an if whose one arm reads the list joining a body that reads the number" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const c = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const join_id = f.freshJoinPointId();
+
+    const ret = try f.ret(t);
+    const jbody = try f.assignRefField(t, rec, 1, ret);
+    const j1 = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const use_x = try f.expectStmt(x, j1);
+    const arm1 = try f.assignRefField(x, rec, 0, use_x);
+    const j2 = try f.store.addCFStmt(.{ .jump = .{ .target = join_id } }, .test_fixture);
+    const dispatch = try f.switchStmt(c, arm1, j2, null);
+    const join = try f.store.addCFStmt(.{ .join = .{ .id = join_id, .params = try f.span(&.{}), .body = jbody, .remainder = dispatch } }, .test_fixture);
+    const c_assign = try f.assignI64(c, 1, join);
+    const build = try f.assignStruct(rec, &.{ list, tag }, c_assign);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
+
+test "RC field death: a loop exiting through a join, reading the list only on its continue path" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const rl = try listAndNumberLayout(&f);
+    const list = try f.local(f.list_i64);
+    const tag = try f.local(.i64);
+    const rec = try f.local(rl);
+    const i = try f.local(.i64);
+    const next_i = try f.local(.i64);
+    const x = try f.local(f.list_i64);
+    const t = try f.local(.i64);
+    const exit_id = f.freshJoinPointId();
+    const loop_id = f.freshJoinPointId();
+
+    // join Exit() { t = rec.1; ret t } in
+    //   join L(i) { switch i { 1 => x = rec.0; expect x; i := next_i; jump L; _ => jump Exit } } in ...
+    const ret = try f.ret(t);
+    const exit_body = try f.assignRefField(t, rec, 1, ret);
+    const to_exit = try f.store.addCFStmt(.{ .jump = .{ .target = exit_id } }, .test_fixture);
+    const back = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const rebind = try f.setLocal(i, next_i, .initialize_join_param, back);
+    const i2_zero = try f.assignI64(next_i, 0, rebind);
+    const use_x = try f.expectStmt(x, i2_zero);
+    const arm1 = try f.assignRefField(x, rec, 0, use_x);
+    const dispatch = try f.switchStmt(i, arm1, to_exit, null);
+    const init_jump = try f.store.addCFStmt(.{ .jump = .{ .target = loop_id } }, .test_fixture);
+    const init_i = try f.setLocal(i, next_i, .initialize_join_param, init_jump);
+    const i2_init = try f.assignI64(next_i, 1, init_i);
+    const loop = try f.store.addCFStmt(.{ .join = .{ .id = loop_id, .params = try f.span(&.{i}), .body = dispatch, .remainder = i2_init } }, .test_fixture);
+    const exit_join = try f.store.addCFStmt(.{ .join = .{ .id = exit_id, .params = try f.span(&.{}), .body = exit_body, .remainder = loop } }, .test_fixture);
+    const build = try f.assignStruct(rec, &.{ list, tag }, exit_join);
+    const tag_assign = try f.assignI64(tag, 7, build);
+    const start = try f.assignList(list, &.{}, tag_assign);
+    _ = try f.addProc(&.{}, start, .i64);
+    try f.run();
+}
