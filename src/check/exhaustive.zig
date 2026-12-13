@@ -2687,7 +2687,8 @@ const CollectedCtorsSketched = union(enum) {
     },
     /// List patterns found
     lists: []const ListArity,
-    /// Literal patterns found (cannot be exhaustive for infinite domains)
+    /// Only literal and string patterns found, no wildcard. Literal domains
+    /// are infinite, so a value equal to no listed literal reaches no row.
     literals,
 };
 
@@ -3136,6 +3137,7 @@ const ExhaustiveFrame = union(enum) {
     prepend_anything: ?Var,
     ctors: ExhaustiveCtorsFrame,
     lists: ExhaustiveListsFrame,
+    literals: ExhaustiveLiteralsFrame,
 };
 
 /// Check each possible constructor. Seeing a constructor in a row does not
@@ -3169,6 +3171,66 @@ const ExhaustiveListsFrame = struct {
     specialized: SketchedMatrix = undefined,
     specialized_types: ColumnTypes = undefined,
 };
+
+/// A first column of literals and string patterns, none a wildcard. A value
+/// equal to no literal reaches no row. A value equal to a literal reaches the
+/// rows naming that literal, and a value a string pattern matches reaches that
+/// pattern's row: like usefulness, a string pattern is not assumed to cover
+/// any literal, nor a literal any string pattern. Each such case is a
+/// specialized matrix of the remaining columns, checked like a constructor's,
+/// so those columns are walked whatever their position in the scrutinee.
+const ExhaustiveLiteralsFrame = struct {
+    /// Missing rows found so far, across every case checked.
+    found_rows: std.ArrayListUnmanaged([]const Pattern) = .empty,
+    column_types: ColumnTypes,
+    /// For each case, the first-column pattern of its missing rows.
+    heads: []const Pattern,
+    /// For each case, the rows its values reach, first column dropped.
+    cases: []const SketchedMatrix,
+    index: usize = 0,
+
+    const Cases = struct { heads: []const Pattern, cases: []const SketchedMatrix };
+};
+
+/// The cases of an `ExhaustiveLiteralsFrame` for `matrix`, whose first column
+/// holds only literals and string patterns. The first case is the values equal
+/// to no literal, reaching no row; then each distinct literal, in order of
+/// first appearance; then each string pattern's row.
+fn literalCases(
+    allocator: std.mem.Allocator,
+    matrix: SketchedMatrix,
+    first_col_type: Var,
+) error{OutOfMemory}!ExhaustiveLiteralsFrame.Cases {
+    var literal_case: std.AutoHashMapUnmanaged(Literal, usize) = .empty;
+    defer literal_case.deinit(allocator);
+    var heads: std.ArrayListUnmanaged(Pattern) = .empty;
+    var case_rows: std.ArrayListUnmanaged(std.ArrayListUnmanaged([]const UnresolvedPattern)) = .empty;
+    try heads.append(allocator, .{ .anything = first_col_type });
+    try case_rows.append(allocator, .empty);
+    for (matrix.rows) |row| {
+        std.debug.assert(row.len > 0);
+        switch (row[0]) {
+            .literal => |lit| {
+                const entry = try literal_case.getOrPut(allocator, lit);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = heads.items.len;
+                    try heads.append(allocator, .{ .literal = lit });
+                    try case_rows.append(allocator, .empty);
+                }
+                try case_rows.items[entry.value_ptr.*].append(allocator, row[1..]);
+            },
+            .str_pattern => {
+                try heads.append(allocator, .{ .anything = first_col_type });
+                try case_rows.append(allocator, .empty);
+                try case_rows.items[case_rows.items.len - 1].append(allocator, row[1..]);
+            },
+            .anything, .ctor, .known_ctor, .list => exhaustiveInvariant("a literal column holds a wildcard, constructor or list pattern", .{}),
+        }
+    }
+    const cases = try allocator.alloc(SketchedMatrix, case_rows.items.len);
+    for (case_rows.items, cases) |rows, *case| case.* = SketchedMatrix.init(allocator, rows.items);
+    return .{ .heads = heads.items, .cases = cases };
+}
 
 /// Every row of patterns no row of a matrix matches, one pattern per column.
 /// None means the matrix is exhaustive.
@@ -3388,26 +3450,22 @@ fn exhaustiveEnter(
                 ctor_info.union_info.alternatives[0 .. num_alts - 1]
             else
                 ctor_info.union_info.alternatives;
-            var all_inhabited_real_ctors_found = true;
-            const can_close = closed_for_coverage or (flex != null and !ctor_info.has_wildcards and !ctx.kept_open.contains(flex.?));
-            const omit_open = has_open_synthetic and (can_close or close_open_extension);
-            if (closed_for_coverage) {
-                try ctx.ext_vars_to_close.append(allocator, flex.?);
-            } else if (can_close) {
+            // The tail closes here when coverage needs it closed, or when
+            // this column names every inhabited tag without a wildcard. Only
+            // then is its open alternative left unchecked; elsewhere a value
+            // with another tag in its place is checked like any other, and
+            // missing one closes the tail for coverage.
+            const closes_here = if (closed_for_coverage) true else if (flex != null and !ctor_info.has_wildcards and !ctx.kept_open.contains(flex.?)) names_all: {
                 for (real_alternatives) |alt| {
                     if (ctor_info.found_set.contains(alt.tag_id)) continue;
                     if (ctorNeverConstructed(call.constructed_tags, ctor_info.union_info, alt)) continue;
-                    if (!try alt.inhabited(ctor_info.union_info, column_types)) {
-                        continue;
-                    }
-
-                    all_inhabited_real_ctors_found = false;
-                    break;
+                    if (!try alt.inhabited(ctor_info.union_info, column_types)) continue;
+                    break :names_all false;
                 }
-                if (all_inhabited_real_ctors_found) {
-                    try ctx.ext_vars_to_close.append(allocator, flex.?);
-                }
-            }
+                break :names_all true;
+            } else false;
+            if (closes_here) try ctx.ext_vars_to_close.append(allocator, flex.?);
+            const omit_open = has_open_synthetic and (closes_here or close_open_extension);
             const frame: ExhaustiveCtorsFrame = .{
                 .matrix = if (ctor_info.union_info.render_as == .tag) try matrix.indexTags() else matrix,
                 .column_types = column_types,
@@ -3438,9 +3496,13 @@ fn exhaustiveEnter(
         },
 
         .literals => {
-            // Literal domains are infinite, so a value outside the listed literals
-            // reaches no row; every column of that value is unconstrained.
-            return .{ .done = try wildcardMissingRows(allocator, column_types) };
+            const literal_cases = try literalCases(allocator, matrix, first_col_type);
+            try frames.append(allocator, .{ .literals = .{
+                .column_types = column_types,
+                .heads = literal_cases.heads,
+                .cases = literal_cases.cases,
+            } });
+            return .pushed;
         },
     }
 }
@@ -3548,6 +3610,19 @@ fn exhaustiveResume(
                 return .{ .call = .{ .matrix = lists.specialized, .column_types = lists.specialized_types, .close_open_extension = false } };
             }
             return .{ .done = lists.found_rows.items };
+        },
+
+        .literals => |*literals| {
+            if (input) |rows| {
+                const head = literals.heads[literals.index - 1];
+                for (rows) |rest| try literals.found_rows.append(allocator, try missingRowWithHead(allocator, head, rest));
+            }
+            if (literals.index < literals.cases.len) {
+                const case = literals.cases[literals.index];
+                literals.index += 1;
+                return .{ .call = .{ .matrix = case, .column_types = literals.column_types.dropFirst(), .close_open_extension = false } };
+            }
+            return .{ .done = literals.found_rows.items };
         },
     }
 }

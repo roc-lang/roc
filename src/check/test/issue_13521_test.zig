@@ -75,3 +75,28 @@ test "issue 13521: exhaustive diagonal tuple match coverage grows polynomially i
 test "issue 13521: non-exhaustive diagonal tuple match coverage grows polynomially in columns" {
     try expectPolynomialGrowth(false);
 }
+
+test "issue 13521: a tag column after a literal column closes like one before it" {
+    const source =
+        \\tag_first = |x, n| match (x, n) {
+        \\    (A, 0) => 1.I64
+        \\    (B, 1) => 2
+        \\}
+        \\literal_first = |x, n| match (n, x) {
+        \\    (0, A) => 1.I64
+        \\    (1, B) => 2
+        \\}
+        \\str_first = |x, s| match (s, x) {
+        \\    ("a", A) => 1.I64
+        \\    ("b", B) => 2
+        \\}
+    ;
+    var env = try TestEnv.init("Test", source);
+    defer env.deinit();
+    for ([_][]const u8{ "tag_first", "literal_first", "str_first" }) |name| {
+        const def_type = try env.allocDefType(std.testing.allocator, name);
+        defer std.testing.allocator.free(def_type);
+        if (!std.mem.startsWith(u8, def_type, "[A, B], ")) std.debug.print("{s} : {s}\n", .{ name, def_type });
+        try std.testing.expect(std.mem.startsWith(u8, def_type, "[A, B], "));
+    }
+}
