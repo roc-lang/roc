@@ -30,7 +30,11 @@ duplicate an item, corrupt a payload, and swap an ordered or tied pair.
 Each mutant must trigger its specific diagnosis. A goal records the kill
 only after the unmodified result passes the same checker.
 `SortNumbers` tests a shorter list, swapped extremes and a duplicated
-extreme against the independently built result. The aliasing target also
+extreme against the independently built result. Its word-boundary
+example also rejects an order by the low 32 bits, and its two-item
+pairs reject returning the input unchanged. `SortKeys` keeps the whole
+value as the key for a zero modulus, so a key comparison that drops the
+high word fails on its wide-key example. The aliasing target also
 feeds the reordered result to its retained-source check to simulate a
 write through an alias.
 
