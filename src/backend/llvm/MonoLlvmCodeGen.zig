@@ -7548,7 +7548,7 @@ pub const MonoLlvmCodeGen = struct {
                 ) catch return error.OutOfMemory;
                 const negated = wip.extractValue(overflow_result, &.{0}, "") catch return error.OutOfMemory;
                 const overflowed = wip.extractValue(overflow_result, &.{1}, "") catch return error.OutOfMemory;
-                try self.emitCrashIf(overflowed, checkedOverflowMessage(checked));
+                try self.emitCrashIf(overflowed, CheckedArithmetic.overflowMessageForLayout(checked, target_layout) orelse unreachable); // checked is num_negate_checked, which overflowMessageForLayout always names
                 break :blk negated;
             }
             break :blk wip.neg(value, "") catch return error.OutOfMemory;

@@ -7861,7 +7861,13 @@ pub const Interpreter = struct {
                 checkedIntSub(i128, av, bv) orelse return self.checkedOverflow(op_tag)
             else
                 av -% bv,
-            .negate => -%av,
+            .negate => blk: {
+                if (checked_op != null and av == std.math.minInt(i128)) {
+                    const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked negate op is num_negate_checked, which has a Dec overflow message
+                    return self.triggerCrash(message);
+                }
+                break :blk -%av;
+            },
             .abs => blk: {
                 if (checked_op != null and av == std.math.minInt(i128)) {
                     const message = CheckedArithmetic.overflowMessageForLayout(checked_op.?, .dec) orelse unreachable; // the only checked abs op is num_abs_checked, which has a Dec overflow message

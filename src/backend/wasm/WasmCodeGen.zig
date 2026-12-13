@@ -4827,7 +4827,7 @@ fn emitCheckedScalarDivRemMod(self: *Self, checked_op: LIR.LowLevel, plain_op: N
 }
 
 fn emitCheckedScalarUnary(self: *Self, checked_op: LIR.LowLevel, plain_op: NumericOp, args: anytype, layout_idx: layout.Idx, vt: ValType) Allocator.Error!void {
-    if (!CheckedArithmetic.isSignedIntegerLayout(layout_idx)) unreachable; // checkedOp mints num_negate_checked and num_abs_checked only for signed integers; Dec takes the composite path
+    if (!CheckedArithmetic.isSignedIntegerLayout(layout_idx)) unreachable; // the scalar path sees num_negate_checked and num_abs_checked only for signed integers; Dec and I128 take the composite path
 
     const value = try self.emitScalarArgLocal(GuardedList.at(args, 0), vt);
     try self.emitScalarEqConst(value, signedMinForScalar(layout_idx), vt);
