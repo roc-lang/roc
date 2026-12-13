@@ -18,7 +18,8 @@ import JsonRef
 ## * A rendering of the model with random JSON whitespace, escapes, member
 ##   order, unknown members of arbitrary JSON (skipped), and trailing commas
 ##   in TrailingCommas mode decodes to the document.
-## * After a random byte edit, the strict RFC 8259 reference decides: valid
+## * After a random byte edit (dropped, inserted, replaced, truncated or
+##   appended after the document), the strict RFC 8259 reference decides: valid
 ##   documents decode to the reference's typed value, malformed text is
 ##   rejected (its message is unspecified), type errors are
 ##   `InvalidJson("Invalid JSON")`, and a missing required field is
@@ -188,6 +189,7 @@ edited = |input, text| {
 	at = input.at.to_u64() % text.len()
 	b = edit_bytes.get(input.byte.to_u64() % edit_bytes.len()) ?? ' '
 	changed = match input.edit % 8 {
+		3 => text.append(b)
 		4 => text.drop_at(at)
 		5 => text.insert(at, b) ?? text
 		6 => text.set(at, b) ?? text
@@ -367,6 +369,9 @@ test! = |input| {
 			if mode != Trailing and input.edit % 8 == 5 and input.byte.to_u64() % edit_bytes.len() == 0 {
 				Star.mark!("stray comma")
 			}
+			if input.edit % 8 == 3 {
+				Star.mark!("text after the document")
+			}
 		}
 		Typed(conv) => {
 			if conv.errs.unspecified {
@@ -457,6 +462,10 @@ locate = |input, needle, offset| {
 	crash "example needle ${needle} not found in ${Str.from_utf8_lossy(text)}"
 }
 
+## Point the edit `back` bytes before the end of the rendered text.
+from_end : Input, U64 -> Input
+from_end = |input, back| { ..input, at: (rendered_of(input).len() - back).to_u16_wrap() }
+
 example : Str, Input -> Fuzz.Example(Input)
 example = |name, input| Fuzz.example({ name, revision: "1", make: || input })
 
@@ -486,6 +495,9 @@ property = Fuzz.target_with!({
 		example("missing camel field", locate({ ..base, mode: 2, edit: 4, shape: [0, 0, 0] }, "\"firstName\"", 2)),
 		example("negative unsigned", locate({ ..base, edit: 5, byte: 12 }, "\"small\":", 8)),
 		example("stray comma", locate({ ..base, edit: 5, byte: 0 }, "}", 0)),
+		example("trailing comma in default mode", from_end({ ..base, edit: 5, byte: 0 }, 1)),
+		example("NUL after the document", { ..base, edit: 3, byte: 15 }),
+		example("comma after the document", { ..base, edit: 3, byte: 0 }),
 		example("vertical tab before the document", { ..base, edit: 5, byte: 8, at: 0 }),
 		example("form feed before the document", { ..base, edit: 5, byte: 9, at: 0 }),
 		example("truncated", { ..base, edit: 7, at: 40 }),
@@ -508,6 +520,7 @@ property = Fuzz.target_with!({
 	"syntax error",
 	"non-JSON whitespace",
 	"stray comma",
+	"text after the document",
 	"missing field",
 	"type error",
 	"valid document",
