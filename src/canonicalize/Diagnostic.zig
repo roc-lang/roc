@@ -52,6 +52,16 @@ pub const Diagnostic = union(enum) {
         mutable,
     };
 
+    /// How an unused binder was introduced, which decides how it can be
+    /// marked as intentionally unused.
+    pub const UnusedBinder = enum(u1) {
+        /// An ordinary binder, which can be renamed to `_name`.
+        variable,
+        /// A shorthand record field like `x` in `{ x, y }`. Its name is also
+        /// the field's label, so it is written as `x: _x` instead.
+        shorthand_record_field,
+    };
+
     /// A pattern position whose binders can never be `var`s.
     pub const VarBinderPosition = enum(u1) {
         match_branch,
@@ -428,6 +438,7 @@ pub const Diagnostic = union(enum) {
     },
     unused_variable: struct {
         ident: Ident.Idx,
+        binder: UnusedBinder,
         region: Region,
     },
     used_underscore_variable: struct {

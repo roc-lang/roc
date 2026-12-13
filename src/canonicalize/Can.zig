@@ -328,6 +328,10 @@ is_entry_module: bool = false,
 pending_provides_entries: std.ArrayListUnmanaged(PendingProvidesEntry) = .empty,
 /// Tracks which pattern indices have been used/referenced
 used_patterns: collections.DenseMap(Pattern.Idx, void),
+/// Binders introduced by shorthand record fields, like `x` in `{ x, y }`.
+/// Their name is also the field's label, so an unused one is reported with
+/// advice to write the field as `x: _x`.
+shorthand_record_field_binders: collections.DenseMap(Pattern.Idx, void),
 /// Patterns for values that resolve from module-global storage rather than
 /// closure capture.
 globally_resolvable_patterns: collections.DenseMap(Pattern.Idx, void),
@@ -532,6 +536,7 @@ pub const state_inventory = state_discipline.inventory(Self, .{
     .is_entry_module = .input,
     .pending_provides_entries = .settled,
     .used_patterns = .keyed,
+    .shorthand_record_field_binders = .keyed,
     .globally_resolvable_patterns = .keyed,
     .builtin_auto_imported_types = .input,
     .builtin_type_names_declared_in_source = .input,
@@ -979,6 +984,7 @@ pub fn deinit(
     self.active_decl_import_alias_entries.deinit(gpa);
     self.forward_prepared_import_aliases.deinit();
     self.used_patterns.deinit();
+    self.shorthand_record_field_binders.deinit();
     self.globally_resolvable_patterns.deinit();
     self.builtin_auto_imported_types.deinit();
     self.builtin_type_names_declared_in_source.deinit();
@@ -1068,6 +1074,7 @@ fn initInternal(
         .ident_bindings = .init(gpa),
         .alias_bindings = .init(gpa),
         .used_patterns = .init(gpa),
+        .shorthand_record_field_binders = .init(gpa),
         .forward_prepared_import_aliases = .init(gpa),
         .parser_type_decl_states = .init(gpa),
         .forward_type_scope_eligibility = .init(gpa),
@@ -18295,6 +18302,10 @@ fn canonicalizePatternInGroup(
                 const destruct_idx = try self.env.addRecordDestruct(record_destruct, field_region);
                 try self.env.store.addScratchRecordDestruct(destruct_idx);
 
+                if (!field.rest and duplicate_binder == null) {
+                    try self.shorthand_record_field_binders.put(assign_pattern_idx, {});
+                }
+
                 // Introduce the identifier into scope (an adopted binder is
                 // already there, and a duplicate binder binds nothing)
                 if (duplicate_binder == null and adopted_binder == null) {
@@ -21047,7 +21058,7 @@ fn checkUsedUnderscoreVariable(
 
 fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Allocator.Error!void {
     // Define the type for unused variables
-    const UnusedVar = struct { ident: base.Ident.Idx, region: Region };
+    const UnusedVar = struct { ident: base.Ident.Idx, binder: Diagnostic.UnusedBinder, region: Region };
 
     // Collect all unused variables first so we can sort them
     var unused_vars = std.ArrayList(UnusedVar).empty;
@@ -21098,6 +21109,10 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
         // Collect unused variable for sorting
         try unused_vars.append(self.env.gpa, .{
             .ident = ident_idx,
+            .binder = if (self.shorthand_record_field_binders.contains(pattern_idx))
+                .shorthand_record_field
+            else
+                .variable,
             .region = region,
         });
     }
@@ -21114,6 +21129,7 @@ fn checkScopeForUnusedVariables(self: *Self, scope: *const Scope) std.mem.Alloca
     for (unused_vars.items) |unused| {
         try self.env.pushDiagnostic(Diagnostic{ .unused_variable = .{
             .ident = unused.ident,
+            .binder = unused.binder,
             .region = unused.region,
         } });
     }

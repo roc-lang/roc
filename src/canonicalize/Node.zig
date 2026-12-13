@@ -1278,7 +1278,7 @@ pub const Payload = extern union {
     };
 
     /// Diagnostics with a single identifier.
-    /// Used by: diag_ident_not_in_scope, diag_unused_variable, diag_undeclared_type, etc.
+    /// Used by: diag_ident_not_in_scope, diag_undeclared_type, etc.
     pub const DiagSingleIdent = extern struct {
         ident: u32, // @bitCast(Ident.Idx)
         _padding: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
