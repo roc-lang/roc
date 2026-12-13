@@ -6454,10 +6454,12 @@ Builtin :: [].{
 			})
 		}
 
-		## Returns the number of entries the dictionary can hold before growing.
+		## Returns the number of entries the dictionary can hold before growing:
+		## inserting new keys until it holds this many reallocates neither its
+		## entries nor its hash table.
 		capacity : Dict(_k, _v) -> U64
 		capacity = |dict| match dict {
-			HashMap(data) => data.max_entries_before_grow
+			HashMap(data) => dict_data_capacity(data)
 		}
 
 		## Ensure this dictionary has room for at least this many additional entries.
@@ -6489,16 +6491,33 @@ Builtin :: [].{
 			}
 		}
 
-		## Remove every entry while preserving the current capacity.
+		## Removes every entry.
+		##
+		## A unique dictionary (nothing else refers to its storage) is cleared in
+		## place and keeps its allocations, so its capacity is unchanged and
+		## refilling it does not allocate. A dictionary built at compile time
+		## clears to a new empty dictionary with that dictionary's capacity.
+		##
+		## A dictionary that shares its entries with another reference clears to
+		## an empty dictionary with a capacity of 0 without allocating. The other
+		## reference's entries are left alone.
 		clear : Dict(k, v) -> Dict(k, v)
 		clear = |dict| match dict {
 			HashMap(data) => {
-				HashMap({
-					entries: List.take_first(data.entries, 0),
-					buckets: List.map(data.buckets, |_| dict_empty_bucket),
-					max_entries_before_grow: data.max_entries_before_grow,
-					shifts: data.shifts,
-				})
+				entries = List.clear(data.entries)
+				if List.capacity(entries) == 0 {
+					# The entries were shared (or held no room), so the cleared
+					# dictionary has no room either: drop the bucket table
+					# rather than copy it.
+					HashMap({ entries, buckets: [], max_entries_before_grow: 0, shifts: dict_shifts_for_current_seed(dict_initial_shifts) })
+				} else {
+					HashMap({
+						entries,
+						buckets: List.map(data.buckets, |_| dict_empty_bucket),
+						max_entries_before_grow: data.max_entries_before_grow,
+						shifts: data.shifts,
+					})
+				}
 			}
 		}
 
@@ -7224,7 +7243,9 @@ Builtin :: [].{
 		with_capacity : U64 -> Set(_item)
 		with_capacity = |requested| Set.(Dict.with_capacity(requested))
 
-		## Returns the number of values the set can hold before growing its hash table.
+		## Returns the number of values the set can hold before growing: inserting
+		## new values until it holds this many reallocates neither its storage nor
+		## its hash table.
 		capacity : Set(_item) -> U64
 		capacity = |Set.(dict)| Dict.capacity(dict)
 
@@ -7238,7 +7259,16 @@ Builtin :: [].{
 			where [item.to_hash : item, Hasher -> Hasher]
 		release_excess_capacity = |Set.(dict)| Set.(Dict.release_excess_capacity(dict))
 
-		## Removes every value while preserving the current capacity.
+		## Removes every value.
+		##
+		## A unique set (nothing else refers to its storage) is cleared in place
+		## and keeps its allocations, so its capacity is unchanged and refilling
+		## it does not allocate. A set built at compile time clears to a new empty
+		## set with that set's capacity.
+		##
+		## A set that shares its values with another reference clears to an empty
+		## set with a capacity of 0 without allocating. The other reference's
+		## values are left alone.
 		clear : Set(item) -> Set(item)
 		clear = |Set.(dict)| Set.(Dict.clear(dict))
 
@@ -24265,6 +24295,13 @@ dict_next_bucket_index = |bucket_index, bucket_count|
 	} else {
 		bucket_index + 1
 	}
+
+# The entry list and the bucket table are sized separately: the table rounds
+# up to a power of two, so its growth threshold can exceed the room in the
+# entry list, and an entry list can outgrow the threshold through appends.
+# The dictionary holds new entries without growing only while both have room.
+dict_data_capacity : Dict.DictData(k, v) -> U64
+dict_data_capacity = |data| List.capacity(data.entries).min(data.max_entries_before_grow)
 
 dict_ensure_capacity : Dict.DictData(k, v), U64 -> Dict.DictData(k, v)
 	where [k.to_hash : k, Hasher -> Hasher]

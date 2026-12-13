@@ -7120,6 +7120,117 @@ const core_tests = [_]TestCase{
         ,
         .expected = .{ .inspect_str = "[(3, \"three\"), (2, \"two\")]" },
     },
+    // `Dict.capacity` is the number of entries a dictionary holds before
+    // growing, so filling a table up to it must not touch the allocator. The
+    // bucket table rounds up to a power of two, so its growth threshold can
+    // exceed the room in the entry list; these counts catch a capacity that
+    // reports the threshold instead.
+    .{
+        .name = "Dict.with_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.with_capacity(5)
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.reserve fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.empty().reserve(5)
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.release_excess_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    start : Dict(U64, U64)
+        \\    start = Dict.with_capacity(64)
+        \\    var $full = start
+        \\    for k in (0.U64).until(5) {
+        \\        $full = $full.insert(k, k)
+        \\    }
+        \\    table = $full.release_excess_capacity()
+        \\    cap = table.capacity()
+        \\    var $d = table
+        \\    for k in (5.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The first table's entry list and buckets, then the trimmed entry
+        // list and the rebuilt bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 4 } },
+    },
+    .{
+        .name = "Dict.clear of a unique table keeps the capacity it reports",
+        .source =
+        \\{
+        \\    table : Dict(U64, U64)
+        \\    table = Dict.with_capacity(5).insert(100, 100)
+        \\    cleared = table.clear()
+        \\    cap = cleared.capacity()
+        \\    var $d = cleared
+        \\    for k in (0.U64).until(cap) {
+        \\        $d = $d.insert(k, k)
+        \\    }
+        \\    if cap >= 5 and $d.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table, kept through the clear.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Dict.clear of a shared table clears to no capacity without allocating",
+        .source =
+        \\{
+        \\    original : Dict(U64, U64)
+        \\    original = Dict.with_capacity(5).insert(100, 100)
+        \\    cleared = original.clear()
+        \\    if cleared.capacity() == 0 and cleared.is_empty() and original.len() == 1 and original.get(100) == Ok(100) { "ok" } else { "bad" }
+        \\}
+        ,
+        // Only the original's entry list and bucket table: the cleared
+        // dictionary neither copies the buckets nor reserves entries.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
+    .{
+        .name = "Set.with_capacity fills to its reported capacity without growing",
+        .source =
+        \\{
+        \\    set : Set(U64)
+        \\    set = Set.with_capacity(13)
+        \\    cap = set.capacity()
+        \\    var $s = set
+        \\    for k in (0.U64).until(cap) {
+        \\        $s = $s.insert(k)
+        \\    }
+        \\    if cap >= 13 and $s.len() == cap { "ok" } else { "bad" }
+        \\}
+        ,
+        // The entry list and the bucket table.
+        .expected = .{ .allocations_at_most = .{ .output = "ok", .max_allocations = 2 } },
+    },
     .{
         .name = "inspect: Set.fold sums the values",
         .source = "Set.fold(Set.from_list([1, 2, 3.U64]), 0, |sum, item| sum + item)",
