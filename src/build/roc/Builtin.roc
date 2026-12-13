@@ -25176,21 +25176,49 @@ dec_round_to_multiple_try = |self, step_attos, ties| {
 	dec_attos_multiple_try(quotient, step_attos)
 }
 
+# Round to the nearest whole number, halfway values away from zero. The
+# distance between a float and its floor or ceiling is exact (it holds only the
+# value's fractional bits), so comparing it with one half decides the rounding
+# exactly; adding one half first would round the sum itself, turning
+# 0.49999997 into 1 and an odd integer above 2^23 into the next even one. The
+# step to the next whole number is only taken when a fraction exists, where it
+# is exact too. NaN and infinities stay NaN or infinite.
 f32_round_to_whole : F32 -> F32
 f32_round_to_whole = |self| {
 	if self >= 0 {
-		f32_floor_unsafe(self + 0.5)
+		floored = f32_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f32_ceiling_unsafe(self - 0.5)
+		ceiled = f32_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
+# The F64 counterpart of `f32_round_to_whole`.
 f64_round_to_whole : F64 -> F64
 f64_round_to_whole = |self| {
 	if self >= 0 {
-		f64_floor_unsafe(self + 0.5)
+		floored = f64_floor_unsafe(self)
+		if self - floored >= 0.5 {
+			floored + 1.0
+		} else {
+			floored
+		}
 	} else {
-		f64_ceiling_unsafe(self - 0.5)
+		ceiled = f64_ceiling_unsafe(self)
+		if ceiled - self >= 0.5 {
+			ceiled - 1.0
+		} else {
+			ceiled
+		}
 	}
 }
 
