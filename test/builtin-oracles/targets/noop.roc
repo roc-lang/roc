@@ -5,11 +5,12 @@ import pf.Star
 
 ## Both counters must detect a real allocation. Keeping the runtime-sized
 ## buffer through the measurement boundary prevents dead-code elimination.
+## An idle region also frees nothing and leaves the live set unchanged.
 no_traffic : Star.Stats -> Bool
-no_traffic = |stats| stats.allocs == 0 and stats.reallocs == 0 and stats.requested_bytes == 0
+no_traffic = |stats| stats.allocs == 0 and stats.reallocs == 0 and stats.deallocs == 0 and stats.requested_bytes == 0 and stats.exit_live_allocs == stats.entry_live_allocs
 
-test! : U8 => Fuzz.Outcome
-test! = |size| {
+check! : U8 => {}
+check! = |size| {
 	before = Star.alloc_count!()
 	idle = Star.measure!("idle", || {})
 	if Star.alloc_count!() != before or !no_traffic(idle.stats) {
@@ -25,6 +26,20 @@ test! = |size| {
 		crash "allocation control missed the runtime buffer"
 	}
 	Star.mark!("mutant:allocated")
+	# The buffer is still live at the boundary, as a leaked one would be.
+	if active.stats.exit_live_allocs != active.stats.entry_live_allocs + 1 {
+		crash "allocation control missed the retained buffer"
+	}
+	Star.mark!("mutant:retained")
+	if no_traffic({ ..idle.stats, deallocs: 1 }) {
+		crash "a free in the idle region went undetected"
+	}
+	Star.mark!("mutant:freed")
+}
+
+test! : U8 => Fuzz.Outcome
+test! = |size| {
+	Star.expect_no_leaks!(|| check!(size))
 	Fuzz.keep
 }
 
@@ -34,4 +49,4 @@ target = Fuzz.target_with!({
 	generator: Fuzz.u8,
 	test!,
 	show: Str.inspect,
-}).with_goals(["idle", "allocate", "mutant:allocated"])
+}).with_goals(["idle", "allocate", "mutant:allocated", "mutant:retained", "mutant:freed"])
