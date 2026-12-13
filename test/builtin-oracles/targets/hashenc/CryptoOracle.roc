@@ -334,14 +334,18 @@ CryptoOracle :: {}.{
 			Err(_) => crash "from_bytes rejected 32 bytes"
 		}
 
-		# A digest one bit away is a different digest.
-		flip = (input.at % 32).to_u64()
-		near = expected.update(flip, |b| b.bitwise_xor(1)) ?? crash "flip index"
-		match (algo.from_bytes)(near) {
-			Ok(other) => if (algo.is_eq)(other, digest) {
-				crash "is_eq ignored a flipped bit"
-			} else {}
-			Err(_) => crash "from_bytes rejected 32 bytes"
+		# A digest one bit away, in either half, is a different digest.
+		for flip in [(input.at % 16).to_u64(), 16 + (input.at % 16).to_u64()] {
+			near = expected.update(flip, |b| b.bitwise_xor(1)) ?? crash "flip index"
+			match (algo.from_bytes)(near) {
+				Ok(other) =>
+					if (algo.is_eq)(other, digest) {
+						crash "is_eq ignored a flipped bit in byte ${flip.to_str()}"
+					} else {
+						{}
+					}
+				Err(_) => crash "from_bytes rejected 32 bytes"
+			}
 		}
 
 		# Wrong byte lengths report the expected and actual lengths.

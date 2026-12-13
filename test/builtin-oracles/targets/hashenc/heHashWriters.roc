@@ -383,7 +383,10 @@ fixed = [
 ]
 
 examples : List(Fuzz.Example(Input))
-examples = fixed.concat(List.from_iter((0.U8).until(16)).map(|k| example("change kind ${k.to_str()}", [spec(k, 0x00FF00FF00FF00FF, 3, ascii("abcd"))], 2, 0, 0, 2, 0)))
+examples =
+	fixed
+		.concat(List.from_iter((0.U8).until(16)).map(|k| example("change kind ${k.to_str()}", [spec(k, 0x00FF00FF00FF00FF, 3, ascii("abcd"))], 2, 0, 0, 2, 0)))
+		.concat(List.from_iter((0.U8).until(16)).map(|k| example("change top bit of kind ${k.to_str()}", [spec(k, 0x00FF00FF00FF00FF, 3, ascii("abcd"))], 2, 0, 0, 255, 0)))
 
 kinds : List(Str)
 kinds = ["bool", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "dec", "bytes", "str"]
