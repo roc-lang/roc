@@ -1,106 +1,182 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
+import pf.Star
+import PullTrace
+import PullStream
 
-## Laziness and `map` over `Stream.custom` (roc-lang/roc#11695).
-## Building a stream, reading its size hint, and wrapping it in `map`
-## layers must never run `advance!` (the probe source crashes if it does).
-## Driving a mapped list-backed source for `pulls` steps must yield the
-## transformed items in source order, one source index per pull, and stopping
-## early must not disturb anything.
 Case : { items : List(Str), layers : U8, pulls : U8, known : Bool }
 
-case_gen : Fuzz.Generator(Case)
-case_gen = |state0| {
-	{ value: items, state: s1 } = Fuzz.list(Fuzz.str, 40)(state0)
-	{ value: layers, state: s2 } = Fuzz.u8_in(0, 3)(s1)
-	{ value: pulls, state: s3 } = Fuzz.u8(s2)
-	{ value: flag, state: s4 } = Fuzz.u8(s3)
-	{ value: { items, layers, pulls, known: flag % 2 == 0 }, state: s4 }
-}
+generator : Fuzz.Generator(Case)
+generator = {
+	items: PullTrace.items,
+	layers: Fuzz.u8_in(0, 3),
+	pulls: Fuzz.u8,
+	known: Fuzz.map(Fuzz.u8, |n| n % 2 == 0),
+}.Fuzz
 
-wrap : Stream(Str), U8, Bool -> Stream(Str)
-wrap = |stream, layers, effectful|
+## Alternate transforms so that a change in evaluation order is observable.
+wrap : Stream(Str), U8, Bool, Bool -> Stream(Str)
+wrap = |stream, layers, bang, trace|
 	if layers == 0 {
 		stream
-	} else if effectful {
-		wrap(Stream.map(stream, |s| "${s}!"), layers - 1, !effectful)
 	} else {
-		wrap(Stream.map(stream, |s| "${s}?"), layers - 1, !effectful)
-	}
-
-suffix : U8, Bool -> Str
-suffix = |layers, effectful|
-	if layers == 0 {
-		""
-	} else if effectful {
-		"!${suffix(layers - 1, !effectful)}"
-	} else {
-		"?${suffix(layers - 1, !effectful)}"
-	}
-
-test! : Case => Fuzz.Outcome
-test! = |{ items, layers, pulls, known }| {
-	probe_hint = if (known) Ok(items.len()) else Err(Unknown)
-	probe : Stream(Str)
-	probe = Stream.custom({}, probe_hint, |_| crash "advance! ran before the stream was pulled")
-	if Stream.len_if_known(probe) != probe_hint {
-		crash "len_if_known changed the probe hint"
-	}
-	_ = wrap(probe, layers, known)
-	_ = Stream.map(probe, |s| "${s}#")
-
-	hint = if (known) Ok(items.len()) else Err(Unknown)
-	indexed = Stream.custom(
-		0,
-		hint,
-		|index| match items.get(index) {
-			Ok(value) => Ok(("${index.to_str()}:${value}", index + 1))
-			Err(_) => Err(NoMore)
-		},
-	)
-	mapped = wrap(indexed, layers, known)
-	if Stream.len_if_known(mapped) != hint {
-		crash "map changed the size hint"
-	}
-	tail = suffix(layers, known)
-	limit = pulls.to_u64()
-	var $rest = mapped
-	var $pulled = 0
-	var $done = Bool.False
-	while !$done and $pulled < limit {
-		match Stream.next!($rest) {
-			One({ item, rest }) => {
-				expected = match items.get($pulled) {
-					Ok(value) => "${$pulled.to_str()}:${value}${tail}"
-					Err(_) => {
-						crash "mapped stream produced more items than the source"
-					}
+		layer = Stream.map(
+			stream,
+			|s| {
+				if trace {
+					Star.mark!("transform")
 				}
-				if item != expected {
-					crash "pull ${$pulled.to_str()} produced the wrong mapped item"
-				}
-				$pulled = $pulled + 1
-				$rest = rest
-			}
-			Skip(_) => {
-				crash "mapped Stream.custom produced a Skip"
-			}
-			Done => {
-				$done = Bool.True
-			}
-		}
+				if (bang) "${s}!" else "${s}?"
+			},
+		)
+		wrap(layer, layers - 1, !bang, trace)
 	}
-	if $done and $pulled != items.len() {
-		crash "mapped stream ended after ${$pulled.to_str()} of ${items.len().to_str()} items"
+
+Verdict : [Correct, PulledTooFar, LostItems, ChangedItems, WrongEnd, OverBudget]
+
+Observation : { values : List(Str), done : Bool }
+
+judge : Observation, Observation, U64, U64 -> Verdict
+judge = |expected, observed, allocations, bytes| {
+	count = expected.values.len()
+	# A pull creates step closures for up to four transforms, a formatted
+	# index and at most three one-byte extensions of a bounded payload.
+	if allocations > 32 * count + 24 or bytes > 6144 * count + 2048 {
+		return OverBudget
 	}
-	Fuzz.keep
+	if observed.values.len() > count {
+		return PulledTooFar
+	}
+	if observed.values.len() < count {
+		return LostItems
+	}
+	if observed.values != expected.values {
+		return ChangedItems
+	}
+	if (observed.done == expected.done) Correct else WrongEnd
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+drive! : Stream(Str), U64 => Observation
+drive! = |stream, limit| {
+	var $rest = stream
+	var $values = []
+	while $values.len() < limit {
+		match Stream.next!($rest) {
+			One({ item, rest }) => {
+				$values = $values.append(item)
+				$rest = rest
+			}
+			Skip(_) => crash "mapped custom stream produced a skip"
+			Done => return { values: $values, done: Bool.True }
+		}
+	}
+	{ values: $values, done: Bool.False }
+}
+
+check! : Case => {}
+check! = |case| {
+	{ items, known, layers, pulls } = case
+	hint = if (known) Ok(items.len()) else Err(Unknown)
+	limit = pulls.to_u64()
+	count = U64.min(limit, items.len())
+	done = limit > items.len()
+	# Model the suffix independently of the recursive wrapper.
+	suffixes = if (known) ["", "!", "!?", "!?!"] else ["", "?", "?!", "?!?"]
+	suffix = suffixes.get(layers.to_u64()) ?? crash "invalid layers"
+	raw = items.take_first(count).map_with_index(|s, i| "${i.to_str()}:${s}")
+	expected = { values: raw.map(|s| s.concat(suffix)), done }
+
+	# Both constructing a pipeline and reading its hint must be lazy.
+	build = Star.measure!(
+		"build",
+		|| {
+			Star.forbidden!("advance")
+			Star.forbidden!("transform")
+			source = PullStream.source({ items, hint })
+			indexed = Stream.map(source, |v| "${v.index.to_str()}:${v.value}")
+			mapped = wrap(indexed, layers, known, Bool.True)
+			if Stream.len_if_known(source) != hint or Stream.len_if_known(mapped) != hint {
+				crash "map changed the size hint"
+			}
+			mapped
+		},
+	)
+	if build.stats.allocs + build.stats.reallocs > 16 or build.stats.requested_bytes > 2048 {
+		crash "building a lazy stream exceeded its fixed-size budget"
+	}
+	result = Star.measure!(
+		"drive",
+		|| {
+			Star.count!("advance", count + (if (done) 1 else 0))
+			Star.count!("transform", count * layers.to_u64())
+			drive!(build.value, limit)
+		},
+	)
+	failure = judge(expected, result.value, result.stats.allocs + result.stats.reallocs, result.stats.requested_bytes)
+	if failure != Correct {
+		crash "mapped stream ${Str.inspect(failure)}: ${Str.inspect(expected)}, ${Str.inspect(result)}"
+	}
+	if count == 0 and !done {
+		Star.mark!("unpulled")
+	}
+	if count < items.len() {
+		next = items.get(count) ?? crash "nonempty tail"
+		extra = "${count.to_str()}:${next}${suffix}"
+		if judge(expected, { values: expected.values.append(extra), done }, 0, 0) != PulledTooFar {
+			crash "an extra pull went undetected"
+		}
+		Star.mark!("mutant:extra pull")
+	}
+	if count > 0 and layers > 0 {
+		if judge(expected, { values: raw, done }, 0, 0) != ChangedItems {
+			crash "skipped mapping went undetected"
+		}
+		Star.mark!("mutant:skip map")
+	}
+	if done {
+		if judge(expected, { values: expected.values, done: Bool.False }, 0, 0) != WrongEnd {
+			crash "missing end of stream went undetected"
+		}
+		Star.mark!("mutant:missing Done")
+	}
+}
+
+test! : Case => Fuzz.Outcome
+test! = |case| {
+	if case.layers > 3 {
+		return Fuzz.reject
+	}
+	PullTrace.exercise!(case.items, || check!(case))
+}
+
+property = Fuzz.target_with!({
 	name: "streamCustomLazyMap",
-	generator: case_gen,
+	generator,
 	test!,
 	show: Str.inspect,
-})
+	examples: [
+		("empty", [], 0.U8, 1.U8, Bool.True),
+		("zero demand", PullTrace.sample, 3, 0, Bool.True),
+		("one pull", PullTrace.sample, 1, 1, Bool.False),
+		("short circuit", PullTrace.sample, 2, 3, Bool.True),
+		("exact demand", PullTrace.sample, 3, 5, Bool.False),
+		("drive to Done", PullTrace.sample, 3, 255, Bool.True),
+		("wide elements", List.repeat(Str.repeat("🦆", 64), 80), 3, 81, Bool.False),
+	].map(|(name, items, layers, pulls, known)| Fuzz.example({ name, revision: "1", make: || { items, layers, pulls, known } })),
+}).with_goals(["build", "drive", "advance", "transform", "unpulled", "mutant:extra pull", "mutant:skip map", "mutant:missing Done"])
+
+target = Star.suite([
+	property,
+	Bench.workload!({
+		name: "three lazy maps",
+		cases: PullTrace.sizes,
+		setup!: |n| {
+			source = PullStream.untraced({ items: List.repeat("abc", n), hint: Ok(n) })
+			wrap(Stream.map(source, |v| v.value), 3, Bool.True, Bool.False)
+		},
+		run!: Stream.collect!,
+		max_growth: Linear,
+	}),
+])

@@ -1,40 +1,61 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
+import pf.Star
+import PullTrace
+import PullStream
 
-## `Stream.collect!` pre-sizes from `Ok(n)` and uses the unchecked
-## `list_append_unsafe` while that reservation lasts. `Stream.custom` takes the
-## hint from the caller, so this target passes hints that under- and
-## over-count the real items and checks `collect!` still returns exactly the
-## produced items without crashing or corrupting memory (roc-lang/roc#11695).
-## An undercount used to crash with "Integer subtraction overflowed" from the
-## `Ok(l - 1)` countdown; it now degrades to `Err(Unknown)`.
-Case : { items : List(Str), hint : U8 }
+## A stream may outlive any user-provided reservation. The next hint
+## after an extra element must be Unknown and stay that way.
+valid_hint = |_n, k| k <= 255
 
-case_gen : Fuzz.Generator(Case)
-case_gen = Fuzz.map2(Fuzz.list(Fuzz.str, 80), Fuzz.u8, |items, hint| { items, hint })
+generator : Fuzz.Generator(PullTrace.Case)
+generator = Fuzz.map2(PullTrace.items, Fuzz.u8, |items, k| { items, hint: Ok(k.to_u64()) })
 
-test! : Case => Fuzz.Outcome
-test! = |{ items, hint }| {
-	stream = Stream.custom(
-		0,
-		Ok(hint.to_u64()),
-		|index| match items.get(index) {
-			Ok(value) => Ok((value, index + 1))
-			Err(_) => Err(NoMore)
-		},
-	)
-	collected = Stream.collect!(stream)
-	if collected != items {
-		crash "collect! with Ok(${hint.to_str()}) over ${items.len().to_str()} items did not return the source"
+check! : PullTrace.Case => {}
+check! = |case| {
+	xs = case.items
+	n = xs.len()
+	collected = PullStream.collect!(case)
+	match case.hint {
+		Ok(k) if k < n => {
+			shortened = collected.take_first(k)
+			if PullTrace.judge(xs, case.hint, shortened, 0, 0) != WrongLength {
+				crash "truncation at the reservation went undetected"
+			}
+			Star.mark!("mutant:stop at hint")
+		}
+		_ => {}
 	}
-	Fuzz.keep
+	PullStream.walk!(case)
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+test! : PullTrace.Case => Fuzz.Outcome
+test! = |case| PullTrace.test!(case, valid_hint, check!)
+
+property = Fuzz.target_with!({
+	examples: PullTrace.examples.concat([
+		PullTrace.example("overestimate", PullTrace.sample, Ok(132)),
+		PullTrace.example("empty reservation", [], Ok(127)),
+		PullTrace.example("zero reservation", PullTrace.sample, Ok(0)),
+		PullTrace.example("one short", PullTrace.sample, Ok(4)),
+		PullTrace.example("grow after known prefix", List.repeat("abc", 80), Ok(1)),
+		PullTrace.example("maximum reservation", [], Ok(255)),
+	]),
 	name: "streamCustomBadHint",
-	generator: case_gen,
+	generator,
 	test!,
 	show: Str.inspect,
-})
+}).with_goals(PullTrace.goals.append("overestimate").append("underestimate").append("advance").append("mutant:stop at hint"))
+
+target = Star.suite([
+	property,
+	Bench.workload!({
+		name: "stream collection",
+		cases: PullTrace.sizes,
+		setup!: |n| PullStream.untraced({ items: List.repeat("abc", n), hint: Ok(1) }),
+		run!: Stream.collect!,
+		max_growth: Linear,
+	}),
+])

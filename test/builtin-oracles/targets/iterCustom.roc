@@ -1,110 +1,85 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
+import PullTrace
 
-## Differential check for `Iter.custom` with caller-supplied size hints. A
-## list-backed source is driven three ways -- `List.from_iter` (which
-## pre-sizes from `Ok(n)` and appends unchecked), `List.from_iter` through
-## a `map`, and a manual `Iter.next` walk -- and each must reproduce the list.
-## The walk also checks the hint counts down per item and that a finished
-## iterator stays `Done`. Everything must release its allocations.
-##
-## Hints are exact, over-counted, or `Err(Unknown)`. `Ok(n)` is a promise: a
-## source that yields more than n items deliberately crashes on the countdown
-## before the extra item reaches the unchecked append, so under-counts are
-## not generated.
-Case : { items : List(Str), hint : [Known(U64), Unknown] }
+## Iter.custom accepts an upper bound. Underestimates violate the
+## documented precondition and have no defined result to compare.
+valid_hint = |n, k| k >= n and k <= n + 127
 
-case_gen : Fuzz.Generator(Case)
-case_gen = Fuzz.map2(
-	Fuzz.list(Fuzz.str, 80),
-	Fuzz.u8,
-	|items, h| {
-		hint = if (h == 255) Unknown else if (h >= 128) Known(items.len()) else Known(items.len() + h.to_u64())
-		{ items, hint }
+generator = PullTrace.generator
+
+source : PullTrace.Case -> Iter(PullTrace.Item)
+source = |case| Iter.custom(
+	0,
+	case.hint,
+	|index| match case.items.get(index) {
+		Ok(value) => Ok(({ index, value }, index + 1))
+		Err(_) => Err(NoMore)
 	},
 )
 
-source : List(Str), Try(U64, [Unknown]) -> Iter({ index : U64, value : Str })
-source = |items, hint|
-	Iter.custom(
-		0,
-		hint,
-		|index| match items.get(index) {
-			Ok(value) => Ok(({ index, value }, index + 1))
-			Err(_) => Err(NoMore)
-		},
-	)
-
-check! : Case => {}
+check! : PullTrace.Case => {}
 check! = |case| {
-	items = case.items
-	hint = match case.hint {
-		Known(n) => Ok(n)
-		Unknown => Err(Unknown)
+	xs = case.items
+	n = xs.len()
+	direct = source(case)
+	collected = Star.measure!("collect", || List.from_iter(direct))
+	PullTrace.check!(case, collected.value, collected.stats)
+	transformed = source(case).map(|item| item.value)
+	mapped = Star.measure!("mapped", || List.from_iter(transformed))
+	if mapped.value != xs {
+		crash "mapped iterator changed the payloads"
 	}
-	values = List.from_iter(source(items, hint)).map(|item| item.value)
-	if values != items {
-		crash "List.from_iter over Iter.custom with ${Str.inspect(hint)} did not return the source"
+	if mapped.stats.allocs + mapped.stats.reallocs > 12 * n + 16 or mapped.stats.requested_bytes > 1280 * n + 64 * (case.hint ?? 0) + 1024 {
+		crash "mapped iterator exceeded its budget"
 	}
-	mapped = List.from_iter(source(items, hint).map(|item| item.value))
-	if mapped != items {
-		crash "List.from_iter over a mapped Iter.custom did not return the source"
-	}
-
-	var $rest = source(items, hint)
-	var $pulled = 0
-	var $done = Bool.False
-	while !$done {
-		if Iter.len_if_known($rest) != hint.map_ok(|n| n - $pulled) {
-			crash "len_if_known was ${Str.inspect(Iter.len_if_known($rest))} after ${$pulled.to_str()} pulls from ${Str.inspect(hint)}"
-		}
+	var $rest = source(case)
+	var $pulled = 0.U64
+	while Bool.True {
+		PullTrace.check_hint!(case.hint, $pulled, Iter.len_if_known($rest))
 		match Iter.next($rest) {
 			One({ item, rest }) => {
-				if item.index != $pulled {
-					crash "pull ${$pulled.to_str()} produced source index ${item.index.to_str()}"
-				}
+				PullTrace.check_item!(xs, $pulled, item)
 				$pulled = $pulled + 1
 				$rest = rest
 			}
-			Skip(_) => {
-				crash "Iter.custom produced a Skip"
-			}
-			Done => {
-				$done = Bool.True
-			}
+			Skip(_) => crash "unexpected skip"
+			Done => break
 		}
 	}
-	if $pulled != items.len() {
-		crash "Iter.next walk produced ${$pulled.to_str()} items, expected ${items.len().to_str()}"
+	if $pulled != n {
+		crash "iterator ended early"
 	}
 	match Iter.next($rest) {
-		Done => {}
-		_ => {
-			crash "a finished iterator produced another step"
-		}
+		Done => Star.mark!("repeated Done")
+		_ => crash "a finished iterator produced another step"
 	}
 }
 
-test! : Case => Fuzz.Outcome
-test! = |case| {
-	if case.items.len() > 80 {
-		return Fuzz.reject
-	}
-	match case.hint {
-		Known(n) if n < case.items.len() or n > case.items.len() + 127 => return Fuzz.reject
-		_ => {}
-	}
+test! : PullTrace.Case => Fuzz.Outcome
+test! = |case| PullTrace.test!(case, valid_hint, check!)
 
-	Star.expect_no_leaks!(|| check!(case))
-	Fuzz.keep
-}
-
-target = Fuzz.target_with!({
-	examples: [],
+property = Fuzz.target_with!({
+	examples: PullTrace.examples.concat([
+		PullTrace.example("overestimate", PullTrace.sample, Ok(132)),
+		PullTrace.example("empty reservation", [], Ok(127)),
+	]),
 	name: "iterCustom",
-	generator: case_gen,
+	generator,
 	test!,
 	show: Str.inspect,
-})
+}).with_goals(PullTrace.goals.append("overestimate").append("mapped"))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "known-length iterator",
+		cases: PullTrace.sizes,
+		setup: |n| source({ items: List.repeat("abc", n), hint: Ok(n) }),
+		run: List.from_iter,
+		max_growth: Linear,
+	}),
+])
