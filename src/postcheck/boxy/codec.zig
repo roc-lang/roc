@@ -221,7 +221,11 @@ fn convertIn(program: *Program, env: types.Env, ty: checked.CheckedTypeId) Alloc
 /// results' rows vary with a use. A variable that seals to its row default is
 /// no variable of the family either: no generated code can produce a value at
 /// such a row's tail, so a use wider than the sealed row converts at
-/// `constructorAt` (design.md "Sealed Result Rows").
+/// `constructorAt` (design.md "Sealed Result Rows"). Nor is a variable the
+/// family's representation never holds: the phantom `_shape` argument of
+/// `Encoding.FieldName.FieldNames` and `Encoding.FieldName` is no runtime
+/// data (`argumentsAreRepresented`), so no use's type relates it and no
+/// descriptor could describe a value of it.
 fn contractEnv(program: *Program, module: ModuleIndex, constructor_ty: checked.CheckedTypeId, shape_ty: checked.CheckedTypeId, forwarded_subjects: []const checked.CheckedTypeId) Allocator.Error!types.Env {
     const allocator = program.allocator;
     const store = program.module(module).types();
@@ -253,7 +257,7 @@ fn contractEnv(program: *Program, module: ModuleIndex, constructor_ty: checked.C
                 try pending.append(allocator, record.ext);
             },
             .tuple => |items| try pending.appendSlice(allocator, items),
-            .nominal => |nominal| try pending.appendSlice(allocator, nominal.args),
+            .nominal => |nominal| if (argumentsAreRepresented(nominal)) try pending.appendSlice(allocator, nominal.args),
             .function => |function| {
                 try pending.appendSlice(allocator, function.args);
                 try pending.append(allocator, function.ret);
@@ -275,6 +279,23 @@ fn contractEnv(program: *Program, module: ModuleIndex, constructor_ty: checked.C
     const bound = try arena.alloc(TypeId, vars.items.len);
     for (bound, 0..) |*slot, index| slot.* = try program.store.variable(@intCast(index));
     return .{ .module = module, .vars = try arena.dupe(checked.CheckedTypeId, vars.items), .bound = bound };
+}
+
+/// Whether a nominal's Boxy representation holds its arguments. The
+/// serialization evidence `Encoding.FieldName.FieldNames(_shape)` and
+/// `Encoding.FieldName(_shape)` converts to the list of field handles and to
+/// one field handle whatever `_shape` is (`Converter.nominalNode`): the
+/// phantom ties a handle to its field set for checking only (design.md
+/// "Structural Serialization Methods").
+fn argumentsAreRepresented(nominal: @FieldType(checked.CheckedTypePayload, "nominal")) bool {
+    const builtin_nominal = switch (nominal.representation) {
+        .builtin => |builtin_nominal| builtin_nominal,
+        .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => return true,
+    };
+    return switch (checked.builtinRuntimeEncoding(builtin_nominal)) {
+        .fields, .field => false,
+        .primitive, .bool_tag_union, .try_nominal, .list, .box, .declared_backing, .parse_tag_union_spec => true,
+    };
 }
 
 fn listElem(program: *Program, list_ty: TypeId) TypeId {

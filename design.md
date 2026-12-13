@@ -19504,7 +19504,15 @@ dynamic capture record (`beginDynamicErased`), and its callables are packed as
 dynamic closures.
 So a variable of the derivation's constructor type that seals to its row
 default (`variableSealsToRowDefault`) is no variable of the family
-(`contractEnv`), and takes no hidden descriptor. A family's helpers then have
+(`contractEnv`), and takes no hidden descriptor. Neither is a variable that
+occurs in the constructor type only as the phantom `_shape` argument of
+`Encoding.FieldName.FieldNames` or `Encoding.FieldName`: their
+representation is the field-handle list and the field handle whatever
+`_shape` is, so the family's converted types never hold the variable and no
+use's callable type relates it. A format that stores
+`FieldNames.shortest_name` (`Format.Default(FieldNames.shortest_name)`) and
+never ties it to the field names its methods receive leaves that function's
+`_shape` undetermined in the constructor type. A family's helpers then have
 closed results, whose descriptors are static and whose values are ordinary
 locals, however many distinct field types a record has. A rigid tail, a bare
 variable with no row default, and a tail whose constraints closing the row
