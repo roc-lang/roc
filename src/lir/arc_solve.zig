@@ -3080,49 +3080,42 @@ fn solveCheckedParams(solver: *Solver) SolveError!void {
         solver.sigs[site.proc].checked_params |= bit;
     }
     for (solver.sigs, 0..) |sig, proc_index| {
-        for (0..tracked) |position| {
-            if ((sig.checked_params & arc_sig.paramBit(position).?) == 0) continue;
-            try work.append(allocator, @intCast(proc_index * tracked + position));
+        var bits = sig.checked_params;
+        while (bits != 0) : (bits &= bits - 1) {
+            try work.append(allocator, @intCast(proc_index * tracked + @ctz(bits)));
         }
     }
 
-    // Each edge leads from a callee parameter position to the caller
-    // parameter position whose unit the call passes there.
-    const Edge = struct { callee: u32, caller: u32 };
-    var edges = std.ArrayList(Edge).empty;
-    defer edges.deinit(allocator);
-    for (solver.direct_calls.items) |call| {
-        const args = solver.store.getLocalSpan(call.args);
-        for (0..@min(GuardedList.borrowLen(args), tracked)) |position| {
-            const bit = paramBitOfUnit(solver, call.caller, GuardedList.at(args, position)) orelse continue;
-            try edges.append(allocator, .{
-                .callee = @intCast(@backingInt(call.callee) * tracked + position),
-                .caller = @intCast(call.caller * tracked + @ctz(bit)),
-            });
-        }
-    }
-    if (edges.items.len != 0 and work.items.len != 0) {
-        const key_count = solver.sigs.len * tracked;
-        const offsets = try allocator.alloc(u32, key_count + 1);
+    // Propagate from each newly checked callee position to the direct calls
+    // that pass an argument there, so only the arguments at checked
+    // positions are traced back to the caller's parameters.
+    if (work.items.len != 0 and solver.direct_calls.items.len != 0) {
+        const proc_count = solver.sigs.len;
+        const offsets = try allocator.alloc(u32, proc_count + 1);
         defer allocator.free(offsets);
         @memset(offsets, 0);
-        for (edges.items) |edge| offsets[edge.callee + 1] += 1;
+        for (solver.direct_calls.items) |call| offsets[@backingInt(call.callee) + 1] += 1;
         for (1..offsets.len) |index| offsets[index] += offsets[index - 1];
-        const callers = try allocator.alloc(u32, edges.items.len);
-        defer allocator.free(callers);
-        const fill = try allocator.dupe(u32, offsets[0..key_count]);
+        const calls = try allocator.alloc(u32, solver.direct_calls.items.len);
+        defer allocator.free(calls);
+        const fill = try allocator.dupe(u32, offsets[0..proc_count]);
         defer allocator.free(fill);
-        for (edges.items) |edge| {
-            callers[fill[edge.callee]] = edge.caller;
-            fill[edge.callee] += 1;
+        for (solver.direct_calls.items, 0..) |call, index| {
+            calls[fill[@backingInt(call.callee)]] = @intCast(index);
+            fill[@backingInt(call.callee)] += 1;
         }
         while (work.pop()) |key| {
-            for (callers[offsets[key]..offsets[key + 1]]) |caller| {
-                const caller_sig = &solver.sigs[caller / tracked];
-                const bit = arc_sig.paramBit(caller % tracked).?;
+            const callee = key / tracked;
+            const position = key % tracked;
+            for (calls[offsets[callee]..offsets[callee + 1]]) |call_index| {
+                const call = solver.direct_calls.items[call_index];
+                const args = solver.store.getLocalSpan(call.args);
+                if (position >= GuardedList.borrowLen(args)) continue;
+                const bit = paramBitOfUnit(solver, call.caller, GuardedList.at(args, position)) orelse continue;
+                const caller_sig = &solver.sigs[call.caller];
                 if ((caller_sig.checked_params & bit) != 0) continue;
                 caller_sig.checked_params |= bit;
-                try work.append(allocator, caller);
+                try work.append(allocator, @intCast(call.caller * tracked + @ctz(bit)));
             }
         }
     }
