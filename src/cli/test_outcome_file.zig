@@ -406,17 +406,17 @@ test "a file records its outcomes" {
     }
 }
 
-fn parseOutcomesOutOfOrder() void {
+fn parseOutcomesOutOfOrder() Allocator.Error!void {
     const allocator = std.testing.allocator;
-    var builder = Builder.init(allocator) catch unreachable;
+    var builder = try Builder.init(allocator);
     defer builder.deinit(allocator);
-    for ([_]u32{ 3, 5 }) |order| builder.append(allocator, .{ .order = order, .passed = true, .region = null, .detail = .none, .events = &.{}, .inline_expects = &.{} }) catch unreachable;
-    const damaged = allocator.dupe(u8, builder.written()) catch unreachable;
+    for ([_]u32{ 3, 5 }) |order| try builder.append(allocator, .{ .order = order, .passed = true, .region = null, .detail = .none, .events = &.{}, .inline_expects = &.{} });
+    const damaged = try allocator.dupe(u8, builder.written());
     defer allocator.free(damaged);
     // The second entry's order, lowered below the first's.
     const second_order = magic.len + 4 + 4 + 1 + 1 + 1 + 4 + 4;
     std.mem.writeInt(u32, damaged[second_order..][0..4], 0, .little);
-    free(allocator, parse(allocator, damaged) catch unreachable);
+    free(allocator, try parse(allocator, damaged));
 }
 
 test "Debug builds reject a test outcome file whose roots are out of order" {

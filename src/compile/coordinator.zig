@@ -308,11 +308,11 @@ test "checked module cache header decodes the bodies it describes" {
     try std.testing.expectEqual(@as(usize, artifact_len), decodeCheckedCacheEnvelope(.platform_pairing, key, &pairing_entry).artifact_body.len);
 }
 
-fn decodePairingEnvelopeAsCheckedModule() void {
+fn decodePairingEnvelopeAsCheckedModule() error{}!void {
     const key = checkedModuleCacheTestKey(0xAB);
     const env_len = @sizeOf(ModuleEnv.Serialized);
     const artifact_len = @sizeOf(check.CheckedArtifact.CheckedModuleArtifact.Serialized);
-    var entry: [checked_module_cache_header_len + env_len + comptime checkedModuleCacheBodyPadding(env_len) + artifact_len]u8 = @splat(0);
+    var entry: [checked_module_cache_header_len + env_len + checkedModuleCacheBodyPadding(env_len) + artifact_len]u8 = @splat(0);
     writeCheckedModuleCacheHeader(.platform_pairing, entry[0..checked_module_cache_header_len], key, env_len, artifact_len, 0, @splat(0));
     _ = decodeCheckedModuleCacheEntry(key, &entry);
 }
