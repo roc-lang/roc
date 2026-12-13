@@ -1891,13 +1891,12 @@ const Lowerer = struct {
         self: *Lowerer,
         where: LowerSite,
         source_fn: Lifted.Fn,
-        body_expr: Lifted.ExprId,
     ) Common.LowerError!LIR.InlineScopeId {
         return try self.result.store.addInlineScope(.{
             .source_identity = self.inlineSourceIdentity(source_fn.symbol),
             .copies_site_code = self.inlineSourceIsSite(source_fn.symbol),
             .source_name = try self.lowerInlineScopeSourceName(source_fn.symbol),
-            .source_loc = self.solved.lifted.exprLoc(body_expr),
+            .source_loc = source_fn.decl_loc,
             .call_site = where.loc,
             .parent = where.inline_scope,
         });
@@ -3278,7 +3277,7 @@ const Lowerer = struct {
         }
 
         const proc_loc: base.SourceLoc = switch (source_fn.body) {
-            .roc => |body_id| self.solved.lifted.exprLoc(body_id),
+            .roc => source_fn.decl_loc,
             .hosted => base.SourceLoc.none,
         };
         const args_span = try self.result.store.addLocalSpan(arg_locals);
@@ -8879,7 +8878,7 @@ const Lowerer = struct {
         // The callee body's lifted inline scopes are rebased under the known
         // call's scope, whose call site is this call.
         var callee_parent = task.where;
-        callee_parent.outer = try self.addKnownCallInlineScope(task.where, source_fn, task.body_expr);
+        callee_parent.outer = try self.addKnownCallInlineScope(task.where, source_fn);
         callee_parent.owner = callee_spec_fn;
         // The callee's body reads its types under the callee's instance.
         task.saved_env = self.type_env;
@@ -16117,6 +16116,7 @@ test "compact comptime root descriptors survive solved teardown and direct LIR l
     const read = try lifted.addExpr(.{ .ty = bool_ty, .data = .{ .comptime_value = .{ .root = @fromBackingInt(@intCast(1)), .initializer = witness } } });
     for ([_]Lifted.ExprId{ produced, read }, 0..) |body, index| {
         const fn_id = try lifted.addFn(.{
+            .decl_loc = .none,
             .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(index)))),
             .args = .empty(),
             .captures = .empty(),

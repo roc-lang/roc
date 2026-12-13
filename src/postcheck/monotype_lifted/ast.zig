@@ -120,6 +120,10 @@ pub const Fn = struct {
     /// has no function template (`Mono.Def.root_identity`). Null when
     /// `source` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined (`Mono.Def.decl_loc`): the lambda it
+    /// was written as, or the expression it evaluates. A procedure lowered
+    /// from this function is located here.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     captures: Span(TypedLocal),
     body: FnBody,
@@ -2780,6 +2784,7 @@ fn addSourceDigestFn(
     ret_ty: Type.TypeId,
 ) std.mem.Allocator.Error!FnId {
     return program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .source = source,
         .args = Span(TypedLocal).empty(),
@@ -2872,6 +2877,7 @@ test "lifted source digest drops caller provenance and keeps generated bodies ap
     // A SpecConstr clone shares its source's template and is a distinct
     // procedure at a distinct call pattern.
     const clone_fn = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .source = ordinary,
         .spec_constr_pattern = testSourceDigestKey(9),
@@ -2920,6 +2926,7 @@ test "code reaching the app digests what it reaches there and names its app call
             .data = .{ .call_proc = .{ .callee = .{ .lifted = callee }, .args = Span(ExprId).empty() } },
         });
         callers[index] = try program.addFn(.{
+            .decl_loc = .none,
             .symbol = symbols.fresh(),
             .source = ordinary,
             .args = Span(TypedLocal).empty(),
@@ -2934,6 +2941,7 @@ test "code reaching the app digests what it reaches there and names its app call
         .data = .{ .call_proc = .{ .callee = .{ .lifted = callers[1] }, .args = Span(ExprId).empty() } },
     });
     const outer = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .source = ordinary,
         .args = Span(TypedLocal).empty(),
@@ -2985,6 +2993,7 @@ test "binding groups are the reference graph's components, callee-first" {
     for (bodies, fn_ids) |maybe_body, fn_id| {
         const body: FnBody = if (maybe_body) |data| .{ .roc = try program.addExpr(.{ .ty = ret_ty, .data = data }) } else .{ .hosted = .empty() };
         program.setFn(fn_id, .{
+            .decl_loc = .none,
             .symbol = symbols.fresh(),
             .args = Span(TypedLocal).empty(),
             .captures = Span(TypedLocal).empty(),
@@ -3016,6 +3025,7 @@ test "issue 13197: a closure its encloser no longer names shares no local with i
     _ = program.ensureLiftCaptureId(arg);
     const encloser_body = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg } });
     const encloser = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = ty }}),
         .captures = Span(TypedLocal).empty(),
@@ -3024,6 +3034,7 @@ test "issue 13197: a closure its encloser no longer names shares no local with i
     });
     const closure_body = try program.addExpr(.{ .ty = ty, .data = .{ .local = arg } });
     const closure = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .args = Span(TypedLocal).empty(),
         .captures = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = ty }}),
@@ -3032,6 +3043,7 @@ test "issue 13197: a closure its encloser no longer names shares no local with i
     });
     const unrelated_body = try program.addExpr(.{ .ty = ty, .data = .unit });
     const unrelated = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = symbols.fresh(),
         .args = Span(TypedLocal).empty(),
         .captures = Span(TypedLocal).empty(),
@@ -3062,11 +3074,11 @@ test "a folded match resolves only a layout-resolved site to the branch its answ
     const one: can.CIR.IntValue = .{ .bytes = @bitCast(@as(i128, 1)), .kind = .i128 };
 
     const reuse_op = try program.addExpr(.{ .ty = ty, .data = .{ .low_level = .{ .op = .list_map_can_reuse, .args = .empty() } } });
-    const reuse_wrapper = try program.addFn(.{ .symbol = @fromBackingInt(@intCast(1)), .args = .empty(), .captures = .empty(), .body = .{ .roc = reuse_op }, .ret = ty });
+    const reuse_wrapper = try program.addFn(.{ .decl_loc = .none, .symbol = @fromBackingInt(@intCast(1)), .args = .empty(), .captures = .empty(), .body = .{ .roc = reuse_op }, .ret = ty });
     const size_op = try program.addExpr(.{ .ty = ty, .data = .{ .low_level = .{ .op = .list_item_size_at_most, .args = .empty() } } });
-    const size_wrapper = try program.addFn(.{ .symbol = @fromBackingInt(@intCast(3)), .args = .empty(), .captures = .empty(), .body = .{ .roc = size_op }, .ret = ty });
+    const size_wrapper = try program.addFn(.{ .decl_loc = .none, .symbol = @fromBackingInt(@intCast(3)), .args = .empty(), .captures = .empty(), .body = .{ .roc = size_op }, .ret = ty });
     const other_body = try program.addExpr(.{ .ty = ty, .data = .{ .int_lit = zero } });
-    const other_fn = try program.addFn(.{ .symbol = @fromBackingInt(@intCast(2)), .args = .empty(), .captures = .empty(), .body = .{ .roc = other_body }, .ret = ty });
+    const other_fn = try program.addFn(.{ .decl_loc = .none, .symbol = @fromBackingInt(@intCast(2)), .args = .empty(), .captures = .empty(), .body = .{ .roc = other_body }, .ret = ty });
 
     const reuse_scrutinee = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = reuse_wrapper }, .args = .empty() } } });
     const size_scrutinee = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = size_wrapper }, .args = .empty() } } });

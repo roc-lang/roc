@@ -150,6 +150,7 @@ fn prefix(allocator: Allocator, extra: usize, ids: *PrefixIds) Allocator.Error!A
     _ = try p.addTypedLocalSpan(&.{.{ .local = ids.local, .ty = ty }});
     for (0..2) |i| {
         ids.functions[i] = try p.addFn(.{
+            .decl_loc = .none,
             .symbol = @fromBackingInt(@intCast(10 + @as(u32, @intCast(i)))),
             .args = .empty(),
             .captures = .empty(),

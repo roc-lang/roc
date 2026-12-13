@@ -7807,7 +7807,7 @@ test "lambda solved traverses deep sequential and nested expressions without nat
         body = try lifted.addExpr(.{ .ty = unit_ty, .data = .{ .typed_boundary = .{ .value = body } } });
         body = try lifted.addExpr(.{ .ty = unit_ty, .data = .{ .let_ = .{ .bind = bind, .value = unit, .rest = body } } });
     }
-    _ = try lifted.addFn(.{ .symbol = @fromBackingInt(@intCast(50_001)), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = unit_ty });
+    _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = @fromBackingInt(@intCast(50_001)), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = unit_ty });
     var program = Ast.Program.init(allocator, lifted);
     lifted_owned = false;
     lifted = undefined;
@@ -7839,13 +7839,13 @@ test "issue 13197: a monomorphic group's function type stays its group's when a 
     const shared = try lifted.addExpr(.{ .ty = int, .data = .uninitialized });
 
     const ignored = try lifted.addLocal(symbols.fresh(), callback);
-    const shared_a = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = ignored, .ty = callback }}), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
-    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
+    const shared_a = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = ignored, .ty = callback }}), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
+    _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = shared }, .ret = int });
 
     const passed = try lifted.addLocal(symbols.fresh(), callback);
     const pass_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = passed } });
     const pass_body = try lifted.addExpr(.{ .ty = int, .data = .{ .call_proc = .{ .callee = .{ .lifted = shared_a }, .args = try lifted.addExprSpan(&.{pass_arg}) } } });
-    const pass = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = passed, .ty = callback }}), .captures = .empty(), .body = .{ .roc = pass_body }, .ret = int });
+    const pass = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = passed, .ty = callback }}), .captures = .empty(), .body = .{ .roc = pass_body }, .ret = int });
 
     const used = try lifted.addLocal(symbols.fresh(), callback);
     const direct_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = used } });
@@ -7853,7 +7853,7 @@ test "issue 13197: a monomorphic group's function type stays its group's when a 
     const through_arg = try lifted.addExpr(.{ .ty = callback, .data = .{ .local = used } });
     const through = try lifted.addExpr(.{ .ty = int, .data = .{ .call_proc = .{ .callee = .{ .lifted = pass }, .args = try lifted.addExprSpan(&.{through_arg}) } } });
     const use_body = try lifted.addExpr(.{ .ty = pair, .data = .{ .tuple = try lifted.addExprSpan(&.{ direct, through }) } });
-    _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = used, .ty = callback }}), .captures = .empty(), .body = .{ .roc = use_body }, .ret = pair });
+    _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = try lifted.addTypedLocalSpan(&.{.{ .local = used, .ty = callback }}), .captures = .empty(), .body = .{ .roc = use_body }, .ret = pair });
 
     var program = Ast.Program.init(allocator, lifted);
     lifted_owned = false;
@@ -7895,7 +7895,7 @@ test "lambda solved compact record updates relate only unchanged field represent
         .base = base,
         .fields = try lifted.addFieldExprSpan(&.{.{ .name = b, .value = value }}),
     } } });
-    _ = try lifted.addFn(.{ .symbol = @fromBackingInt(@intCast(1)), .args = try lifted.addTypedLocalSpan(&.{.{ .local = local, .ty = base_ty }}), .captures = .empty(), .body = .{ .roc = update }, .ret = result_ty });
+    _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = @fromBackingInt(@intCast(1)), .args = try lifted.addTypedLocalSpan(&.{.{ .local = local, .ty = base_ty }}), .captures = .empty(), .body = .{ .roc = update }, .ret = result_ty });
     var program = Ast.Program.init(allocator, lifted);
     lifted_owned = false;
     lifted = undefined;
@@ -7964,7 +7964,7 @@ test "lambda solved Try sequences join forwarded error payloads with their resul
             else
                 .{ .try_sequence = .{ .try_expr = input, .ok_local = value_local, .ok_body = ok_body } } });
             const widened = try lifted.addExpr(.{ .ty = wide_try, .data = .{ .row_widen = .{ .value = sequence } } });
-            _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = widened }, .ret = wide_try });
+            _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = widened }, .ret = wide_try });
             var program = Ast.Program.init(allocator, lifted);
             lifted_owned = false;
             lifted = undefined;
@@ -8003,7 +8003,7 @@ test "a program solves its bodies once whether or not a row join can change a ro
         // Only type flow is under test; no execution reads this value.
         const value = try lifted.addExpr(.{ .ty = narrow, .data = .uninitialized });
         const body = if (joins) try lifted.addExpr(.{ .ty = wide, .data = .{ .row_widen = .{ .value = value } } }) else value;
-        _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = if (joins) wide else narrow });
+        _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = if (joins) wide else narrow });
         var program = Ast.Program.init(allocator, lifted);
         lifted_owned = false;
         lifted = undefined;
@@ -8031,7 +8031,7 @@ test "expressions and patterns no function body reaches share one type per Monot
         var symbols: Common.SymbolGen = .{};
         // Only type flow is under test; no execution reads these values.
         const body = try lifted.addExpr(.{ .ty = number, .data = .uninitialized });
-        _ = try lifted.addFn(.{ .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = number });
+        _ = try lifted.addFn(.{ .decl_loc = .none, .symbol = symbols.fresh(), .args = .empty(), .captures = .empty(), .body = .{ .roc = body }, .ret = number });
         var first_expr: ?Lifted.ExprId = null;
         var last_expr: Lifted.ExprId = undefined;
         var first_pat: ?Lifted.PatId = null;

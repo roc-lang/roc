@@ -1886,6 +1886,10 @@ pub const Def = struct {
     /// static-data request thunk or a procedure-binding root, identified by
     /// the checked request that produced it. Null when `fn_def` is present.
     root_identity: ?names.TypeDigest = null,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: FnBody,
     ret: Type.TypeId,
@@ -1930,6 +1934,10 @@ pub const NestedDef = struct {
     symbol: Common.Symbol,
     fn_def: FnTemplate,
     fn_id: FnId,
+    /// Where the function is defined: the lambda it was written as, or for a
+    /// function that is not a source lambda, the expression it evaluates.
+    /// Debug info names this as the procedure's declaration.
+    decl_loc: base.SourceLoc,
     args: Span(TypedLocal),
     body: ExprId,
     ret: Type.TypeId,
@@ -2845,6 +2853,11 @@ pub const ProgramBuilder = struct {
         try self.expr_regions.append(self.allocator, self.current_region);
         if (exprRowJoinEdge(self, expr)) |edge| try self.row_join_edges.append(self.allocator, edge);
         return id;
+    }
+
+    /// The source location `addExpr` recorded for `id`.
+    pub fn exprLoc(self: *const ProgramBuilder, id: ExprId) base.SourceLoc {
+        return self.expr_locs.get(@backingInt(id));
     }
 
     pub fn exprsView(self: *const ProgramBuilder) []const Expr {

@@ -106,3 +106,52 @@ test "issue 13608: a function's DWARF decl_line is the line it is defined on" {
         }
     }.inspect);
 }
+
+const nested_body =
+    \\outer : U64 -> U64
+    \\outer = |n| {
+    \\    inner = |m|
+    \\        m * 7 + n
+    \\    inner(n) + inner(n + 1)
+    \\}
+    \\
+    \\main! = |args| {
+    \\    echo!(outer(args.len()).to_str())
+    \\    Ok({})
+    \\}
+;
+
+/// Lower `nested_body` with `strategy` and check that `outer` and its local
+/// `inner` are located at their lambdas rather than their bodies.
+fn expectNestedLocatedAtDefinitions(strategy: @import("base").SpecializationStrategy) !void {
+    try harness.expectLirInspectionWithOptions(nested_body, .{ .specialization_strategy = strategy }, struct {
+        fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
+            var outer_located = false;
+            var inner_located = false;
+            for (store.getProcSpecs(), 0..) |_, index| {
+                const id: lir.LIR.LirProcSpecId = @enumFromInt(index);
+                const loc = store.procLoc(id);
+                if (store.procDebugName(id)) |name| if (endsWithName(name, "outer")) {
+                    try std.testing.expectEqual(@as(u32, 2 + header_lines), loc.line);
+                    outer_located = true;
+                };
+                // `inner`'s lambda `|m|` starts on line 3; its body on line 4.
+                if (loc.line == 4 + header_lines) {
+                    std.debug.print("a procedure is located at a body line: {d}:{d}\n", .{ loc.line, loc.column });
+                    return error.TestUnexpectedResult;
+                }
+                if (loc.line == 3 + header_lines and loc.column == 13) inner_located = true;
+            }
+            try std.testing.expect(outer_located);
+            try std.testing.expect(inner_located);
+        }
+    }.inspect);
+}
+
+test "issue 13608: lambda-set specialized procedures are located at their lambdas" {
+    try expectNestedLocatedAtDefinitions(.lss);
+}
+
+test "issue 13608: boxy procedures are located at their lambdas" {
+    try expectNestedLocatedAtDefinitions(.boxy);
+}

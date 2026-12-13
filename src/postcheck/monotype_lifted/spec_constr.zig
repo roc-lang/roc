@@ -2543,6 +2543,7 @@ const Pass = struct {
             for (plan.specs.items) |*spec| {
                 const symbol = self.symbols.fresh();
                 const fn_id = try self.program.addFn(.{
+                    .decl_loc = source_fn.decl_loc,
                     .symbol = symbol,
                     .source = source_fn.source,
                     .root_identity = source_fn.root_identity,
@@ -3062,6 +3063,7 @@ const Pass = struct {
 
         const symbol = self.symbols.fresh();
         const prefix_fn = try program.addFn(.{
+            .decl_loc = source_fn.decl_loc,
             .symbol = symbol,
             .source = source_fn.source,
             .root_identity = source_fn.root_identity,
@@ -3399,6 +3401,7 @@ const Pass = struct {
         const source_fn = self.program.getFnAt(raw);
         const symbol = self.symbols.fresh();
         const fn_id_reserved = try self.program.addFn(.{
+            .decl_loc = source_fn.decl_loc,
             .symbol = symbol,
             .source = source_fn.source,
             .root_identity = source_fn.root_identity,
@@ -3486,6 +3489,7 @@ const Pass = struct {
         const shapes = self.program.finishFnShapes(outer_shapes);
 
         self.program.setFn(spec_fn_id, .{
+            .decl_loc = source_fn.decl_loc,
             .symbol = symbol,
             .source = source_fn.source,
             .root_identity = source_fn.root_identity,
@@ -3643,6 +3647,7 @@ const Pass = struct {
         // re-created, so the rewritten body keeps the source body's shapes.
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
+            .decl_loc = fn_.decl_loc,
             .symbol = fn_.symbol,
             .source = fn_.source,
             .spec_constr_pattern = fn_.spec_constr_pattern,
@@ -3686,6 +3691,7 @@ const Pass = struct {
         // re-created, so the rewritten body keeps the source body's shapes.
         const shapes = self.program.finishFnShapes(outer_shapes).merged(fn_.shapes);
         self.program.setFn(fn_id, .{
+            .decl_loc = fn_.decl_loc,
             .symbol = fn_.symbol,
             .source = fn_.source,
             .spec_constr_pattern = fn_.spec_constr_pattern,
@@ -11143,6 +11149,7 @@ const Cloner = struct {
                 self.crossing_root_fn = task.saved_root_fn;
                 self.worker_source_fn = task.saved_worker_source_fn;
                 self.pass.program.setFn(task.worker_fn_id, .{
+                    .decl_loc = task.source_fn.decl_loc,
                     .symbol = task.symbol,
                     .source = task.source_fn.source,
                     .args = task.args_span,
@@ -11255,6 +11262,7 @@ const Cloner = struct {
         var worker_source = source_fn.source orelse Common.invariant("callable worker lacks frozen source authority");
         worker_source.frozen_worker = worker_key.template.bytes ++ worker_key.callable_abi.bytes ++ worker_key.capture_abi.bytes;
         task.worker_fn_id = try self.pass.program.addFn(.{
+            .decl_loc = source_fn.decl_loc,
             .symbol = task.symbol,
             .source = worker_source,
             .args = task.args_span,
@@ -14267,7 +14275,7 @@ const Cloner = struct {
         self.current_inline_scope = try self.pass.program.addInlineScope(.{
             .source_symbol = source_fn.symbol,
             .source_loc = switch (self.pass.sourceBody(callee)) {
-                .roc => |body| self.pass.program.exprLoc(body),
+                .roc => source_fn.decl_loc,
                 .hosted => SourceLoc.none,
             },
             .call_site = call_site,
@@ -16642,6 +16650,7 @@ test "SpecConstr keeps a transparent recursive anchor and its initializer bindin
     try std.testing.expectEqual(runtime_anchor.runtime, output_block.final_expr);
 
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = .empty(),
@@ -16875,6 +16884,7 @@ test "call-pattern scans direct call and function reference capture operands" {
         .value = return_expr,
     }});
     const callee = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
         .captures = try program.addTypedLocalSpan(&.{.{ .local = local, .ty = unit_ty }}),
@@ -16966,6 +16976,7 @@ test "staged SpecConstr discovery admits source order with duplicates and bounde
         const unit = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
         const arg = try program.addLocal(@fromBackingInt(@intCast(1)), tag_ty);
         const target = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(2)),
             .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = tag_ty }}),
@@ -16991,6 +17002,7 @@ test "staged SpecConstr discovery admits source order with duplicates and bounde
                 .captures = .empty(),
             } } });
             _ = try program.addFn(.{
+                .decl_loc = .none,
                 .shapes = program.finishFnShapes(.{}),
                 .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(index + 3)))),
                 .args = .empty(),
@@ -17132,6 +17144,7 @@ test "issue 13197: a specialization binds capture locals its source function doe
     const capture_id = program.ensureLiftCaptureId(capture);
     const source_body = try program.addExpr(.{ .ty = str_ty, .data = .{ .local = capture } });
     const source_fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(3)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = source_arg, .ty = tag_ty }}),
@@ -17175,6 +17188,7 @@ test "staged SpecConstr submission failure drains accepted tasks" {
     const unit_ty = try program.types.add(.zst);
     const unit = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const target = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
         .args = .empty(),
@@ -17189,6 +17203,7 @@ test "staged SpecConstr submission failure drains accepted tasks" {
     } } });
     for (0..4) |index| {
         _ = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}).merged(.{ .direct_call = true }),
             .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(index + 2)))),
             .args = .empty(),
@@ -17249,6 +17264,7 @@ fn specConstrSelectionProgramForTest(allocator: Allocator) Allocator.Error!struc
         .rest = local_ref,
     } } });
     const fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = symbols.fresh(),
         .args = .empty(),
@@ -17306,6 +17322,7 @@ fn checkSpecConstrRequestAllocationFailure(allocator: Allocator) (Allocator.Erro
     const tuple = try program.addExpr(.{ .ty = tuple_ty, .data = .{ .tuple = try program.addExprSpan(&.{unit}) } });
     const arg = try program.addLocal(symbols.fresh(), tuple_ty);
     const target = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = symbols.fresh(),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = tuple_ty }}),
@@ -17318,6 +17335,7 @@ fn checkSpecConstrRequestAllocationFailure(allocator: Allocator) (Allocator.Erro
         .args = try program.addExprSpan(&.{tuple}),
     } } });
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = symbols.fresh(),
         .args = .empty(),
@@ -17362,6 +17380,7 @@ test "issue 10313 value-aware call-pattern collection does not append lifted IR"
         .rest = unit_expr,
     } } });
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(3)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = unit_ty }}),
@@ -17392,6 +17411,7 @@ test "a specialization call redirected to its own body records the self call in 
     const source_arg = try program.addLocal(@fromBackingInt(1), unit_ty);
     const source_body = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const source_fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = try program.addTypedLocalSpan(&.{.{ .local = source_arg, .ty = unit_ty }}),
@@ -17415,6 +17435,7 @@ test "a specialization call redirected to its own body records the self call in 
         .captures = Ast.Span(Ast.CaptureOperand).empty(),
     } } });
     program.setFn(spec_fn_id, .{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(outer_shapes),
         .symbol = @fromBackingInt(4),
         .args = try program.addTypedLocalSpan(&.{.{ .local = spec_arg, .ty = unit_ty }}),
@@ -17450,6 +17471,7 @@ test "procedure uses count only calls in functions the roots reach" {
 
     const unit_ty = try program.types.add(.zst);
     const callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(1),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -17464,6 +17486,7 @@ test "procedure uses count only calls in functions the roots reach" {
             .args = Ast.Span(Ast.ExprId).empty(),
         } } });
         caller.* = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(2 + index)),
             .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -17526,6 +17549,7 @@ test "SpecConstr admission uses body size and worker count before cloning" {
     }
 
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -17534,6 +17558,7 @@ test "SpecConstr admission uses body size and worker count before cloning" {
         .ret = unit_ty,
     });
     const large_fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -17580,6 +17605,7 @@ test "SpecConstr worker budget leaves further distinct call patterns as residual
     const unit = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const arg = try program.addLocal(@fromBackingInt(1), tag_ty);
     const target = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = tag_ty }}),
@@ -17638,6 +17664,7 @@ test "SpecConstr redirects a call to its most specific accepting worker" {
     const source_arg = try program.addLocal(@fromBackingInt(1), tag_ty);
     const source_body = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const source_fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = try program.addTypedLocalSpan(&.{.{ .local = source_arg, .ty = tag_ty }}),
@@ -17654,6 +17681,7 @@ test "SpecConstr redirects a call to its most specific accepting worker" {
     var worker_ids: [2]Ast.FnId = undefined;
     for (&worker_ids, 3..) |*worker_id, symbol| {
         worker_id.* = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(symbol)),
             .args = .empty(),
@@ -17690,6 +17718,7 @@ test "SpecConstr redirects a call to its most specific accepting worker" {
         .captures = .empty(),
     } } });
     program.setFn(caller_fn_id, .{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(outer_shapes),
         .symbol = @fromBackingInt(5),
         .args = .empty(),
@@ -17722,6 +17751,7 @@ test "a callable worker's body is a root context for inline productivity" {
 
     const built = try program.addExpr(.{ .ty = ty, .data = .{ .tag = .{ .name = tag_a, .payloads = .empty() } } });
     const make = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(1),
         .args = .empty(),
@@ -17731,6 +17761,7 @@ test "a callable worker's body is a root context for inline productivity" {
     });
     const make_call = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = make }, .args = .empty() } } });
     const middle = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = .empty(),
@@ -17746,6 +17777,7 @@ test "a callable worker's body is a root context for inline productivity" {
         .branches = try program.addBranchSpan(&.{.{ .pat = a_pat, .body = unit_expr }}),
     } } });
     const outer = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(3),
         .args = .empty(),
@@ -17789,6 +17821,7 @@ test "a callable worker's body inlines a call that builds the worker's source" {
     const ty = try program.types.add(.zst);
 
     const unrelated = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(1),
         .args = .empty(),
@@ -17797,6 +17830,7 @@ test "a callable worker's body inlines a call that builds the worker's source" {
         .ret = ty,
     });
     const step = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = .empty(),
@@ -17814,6 +17848,7 @@ test "a callable worker's body inlines a call that builds the worker's source" {
         }
     };
     const adapter = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(3),
         .args = .empty(),
@@ -17822,6 +17857,7 @@ test "a callable worker's body inlines a call that builds the worker's source" {
         .ret = ty,
     });
     const other = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(4),
         .args = .empty(),
@@ -17832,6 +17868,7 @@ test "a callable worker's body inlines a call that builds the worker's source" {
     const adapter_call = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = adapter }, .args = .empty() } } });
     const other_call = try program.addExpr(.{ .ty = ty, .data = .{ .call_proc = .{ .callee = .{ .lifted = other }, .args = .empty() } } });
     program.setFn(step, .{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = .empty(),
@@ -17922,6 +17959,7 @@ test "a known record entering a loop is productive only through the parts the lo
             var typed: [1]Ast.TypedLocal = undefined;
             for (args, 0..) |arg, i| typed[i] = .{ .local = arg, .ty = self.ty };
             return self.program.addFn(.{
+                .decl_loc = .none,
                 .shapes = self.program.finishFnShapes(.{}),
                 .symbol = self.symbol(),
                 .args = try self.program.addTypedLocalSpan(typed[0..args.len]),
@@ -18024,6 +18062,7 @@ test "SpecConstr bounds cumulative inlining across small acyclic wrappers" {
     const unit_expr = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     var result_ty = unit_ty;
     var callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18053,6 +18092,7 @@ test "SpecConstr bounds cumulative inlining across small acyclic wrappers" {
             .data = .{ .tuple = try program.addExprSpan(&.{ first, second }) },
         });
         callee = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(depth + 2)))),
             .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18117,6 +18157,7 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
     const leaf_arg = try program.addLocal(@fromBackingInt(@intCast(1)), pair_ty);
     var result_ty = unit_ty;
     var callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = leaf_arg, .ty = pair_ty }}),
@@ -18150,6 +18191,7 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
             pair_ty,
         );
         callee = try program.addFn(.{
+            .decl_loc = .none,
             .shapes = program.finishFnShapes(.{}),
             .symbol = @fromBackingInt(@intCast(@as(u32, @intCast(depth + 12)))),
             .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = pair_ty }}),
@@ -18168,6 +18210,7 @@ test "issue 10760 SpecConstr bounds cloning of rewritten inline bodies" {
         .captures = Ast.Span(Ast.CaptureOperand).empty(),
     } } });
     const root_fn = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(@as(u32, 1000))),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18249,6 +18292,7 @@ test "issue 12505 SpecConstr charges wide record update expansion to inline grow
         .fields = try program.addFieldExprSpan(&.{.{ .name = fields[0].name, .value = replacement }}),
     } } });
     const callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = record_ty }}),
@@ -18297,6 +18341,7 @@ test "value-aware call-pattern collection keeps generic producer calls opaque" {
     });
 
     const producer = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18307,6 +18352,7 @@ test "value-aware call-pattern collection keeps generic producer calls opaque" {
 
     const consumer_arg = try program.addLocal(@fromBackingInt(@intCast(2)), tuple_ty);
     const consumer = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(3)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = consumer_arg, .ty = tuple_ty }}),
@@ -18324,6 +18370,7 @@ test "value-aware call-pattern collection keeps generic producer calls opaque" {
         .args = try program.addExprSpan(&.{producer_call}),
     } } });
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(4)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18345,6 +18392,7 @@ test "value-aware call-pattern collection keeps generic producer calls opaque" {
         .rest = let_arg_consumer_call,
     } } });
     _ = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(6)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18386,6 +18434,7 @@ test "a direct call inlines only where its surroundings consume the result it co
         .final_expr = tag,
     } } });
     const callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(1)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18401,6 +18450,7 @@ test "a direct call inlines only where its surroundings consume the result it co
         } },
     });
     const discarding = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18424,6 +18474,7 @@ test "a direct call inlines only where its surroundings consume the result it co
     } } });
     const arm = try program.addExpr(.{ .ty = unit_ty, .data = .unit });
     const matching = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(3)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18496,6 +18547,7 @@ test "whole-body normalization does not inline a recursive function into itself"
         }),
     } } });
     program.setFn(rec_fn, .{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg, .ty = union_ty }}),
@@ -18552,6 +18604,7 @@ test "issue 10168 SpecConstr clones every capture when nested cloning grows the 
         .ty = unit_ty,
     }});
     const nested_fn = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(2)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -18591,6 +18644,7 @@ test "issue 10168 SpecConstr clones every capture when nested cloning grows the 
         .{ .local = second_local, .ty = unit_ty },
     });
     const outer_fn = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(5)),
         .args = Ast.Span(Ast.TypedLocal).empty(),
@@ -19072,6 +19126,7 @@ test "whole-body normalization resolves binder-equivalent argument locals" {
     const equivalent = try program.addLocalWithBinder(@fromBackingInt(@intCast(2)), ty, binder);
     const equivalent_ref = try program.addExpr(.{ .ty = ty, .data = .{ .local = equivalent } });
     const fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(3)),
         .args = try program.addTypedLocalSpan(&.{.{ .local = argument, .ty = ty }}),
@@ -19254,6 +19309,7 @@ test "SpecConstr loop projection scan is stack safe on deep sequential expressio
 // These fixtures exercise the exit ABI independently of front-end inlining.
 fn testExitProducer(program: *Ast.Program, ty: Type.TypeId, symbol: u32) std.mem.Allocator.Error!Ast.ExprId {
     const fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(@intCast(symbol)),
         .args = .empty(),
@@ -19659,6 +19715,7 @@ test "SpecConstr reads a mutable version bound ahead of the operand that assigne
         .final_expr = later_read,
     } } });
     const fn_id = try program.addFn(.{
+        .decl_loc = .none,
         .symbol = @fromBackingInt(@intCast(3)),
         .args = .empty(),
         .captures = .empty(),
@@ -19698,6 +19755,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         }),
     } } });
     const size_wrapper = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(3),
         .args = try program.addTypedLocalSpan(&.{
@@ -19720,6 +19778,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         }),
     } } });
     const reuse_wrapper = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(6),
         .args = try program.addTypedLocalSpan(&.{
@@ -19740,6 +19799,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         }),
     } } });
     const len_wrapper = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(8),
         .args = try program.addTypedLocalSpan(&.{
@@ -19801,6 +19861,7 @@ test "SpecConstr keeps layout-resolved builtin wrappers as direct calls for LIR 
         .final_expr = reuse_match,
     } } });
     const caller = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(12),
         .args = try program.addTypedLocalSpan(&.{
@@ -19953,6 +20014,7 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
         .final_expr = match_expr,
     } } });
     const callee = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(2),
         .args = try program.addTypedLocalSpan(&.{.{ .local = arg_local, .ty = ty }}),
@@ -19966,6 +20028,7 @@ test "issue 13419: argument-only crossing defers to call-pattern worker outside 
         .args = try program.addExprSpan(&.{tag_expr}),
     } } });
     const caller = try program.addFn(.{
+        .decl_loc = .none,
         .shapes = program.finishFnShapes(.{}),
         .symbol = @fromBackingInt(3),
         .args = .empty(),
