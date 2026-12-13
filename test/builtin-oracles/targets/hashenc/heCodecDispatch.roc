@@ -398,8 +398,8 @@ test! = |input| {
 	# Str and Bool
 	s = Str.from_utf8_lossy(input.text)
 	enc_str = Star.measure!("encode Str", || s.encode(fmt))
-	if !judge_encoded("str:${s}", enc_str.value) or !budget_ok(enc_str.stats, 2) {
-		crash "Str.encode returned ${Str.inspect(enc_str.value)}"
+	if !judge_encoded("str:${s}", enc_str.value) or !budget_ok(enc_str.stats, 1) {
+		crash "Str.encode returned ${Str.inspect(enc_str.value)} with ${Str.inspect(enc_str.stats)}"
 	}
 	src_str = source(input.sliced, ["str:${s}"])
 	dec_str = Star.measure!("decode Str", || Str.decode(src_str, fmt))
@@ -462,6 +462,7 @@ property = Fuzz.target_with!({
 		example("signed minimums", { a: 0x8000000000000000, b: 0, text: "str:nested".to_utf8(), items: [1], sliced: False }),
 		example("non-finite float bits", { a: 0x7FF8000000000000, b: 0x7FC00000, text: [0x22, 0x5C], items: List.repeat(7, 20), sliced: True }),
 		example("small fraction", { a: 0, b: 1, text: "tail".to_utf8(), items: [0], sliced: False }),
+		example("heap-allocated string", { a: 1, b: 2, text: List.repeat('q', 40), items: [3], sliced: False }),
 	],
 	test!,
 	show: Str.inspect,
