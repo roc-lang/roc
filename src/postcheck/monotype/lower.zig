@@ -12818,10 +12818,10 @@ const Builder = struct {
                     .args = try self.activeTypeStore().addSpan(args),
                     .backing = switch (nominal.representation) {
                         .opaque_without_backing => .none,
-                        .builtin, .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability => .some(.{
-                            .ty = try self.lowerNominalBackingType(view, nominal, args),
-                            .use = backing_use,
-                        }),
+                        .builtin, .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability => backing: {
+                            const lowered = try self.lowerNominalBackingType(view, nominal, args);
+                            break :backing .some(.{ .ty = lowered.ty, .use = backing_use, .authority = lowered.authority });
+                        },
                     },
                 };
                 const ops = try self.declaredOrderOps(view, nominal);
@@ -12889,12 +12889,16 @@ const Builder = struct {
         return .{ .tag_union = .empty() };
     }
 
+    /// A nominal's lowered backing and the authority it carries: a codec
+    /// representation's generated backing, or the declared one.
+    const LoweredNominalBacking = struct { ty: Type.TypeId, authority: Type.BackingAuthority };
+
     fn lowerNominalBackingType(
         self: *Builder,
         view: ModuleView,
         nominal: checked.CheckedNominalType,
         mono_args: []const Type.TypeId,
-    ) Allocator.Error!Type.TypeId {
+    ) Allocator.Error!LoweredNominalBacking {
         const destination_types = self.activeTypeStore();
         const destination_names = self.activeNameStore();
         const workspace = if (self.active_body_draft) |draft| draft.spec_job_workspace else null;
@@ -12927,12 +12931,24 @@ const Builder = struct {
         for (mono_args, 0..) |mono_arg, index| {
             arg_nodes[index] = try graph.importMono(mono_arg);
         }
-        const backing_node = try ctx.instNominalDeclarationBackingNode(source, arg_nodes);
+        // A codec type over a closed record shape is its generated
+        // representation (design.md "Codec Representations").
+        const representation: ?CodecRepresentationKind = if (codecRepresentationKind(&nominal)) |kind|
+            (if (try graph.codecShapeRecordFields(arg_nodes[0]) != null) kind else null)
+        else
+            null;
+        const backing_node = if (representation) |kind| switch (kind) {
+            .field => try ctx.instNominalDeclarationBackingNode(source, arg_nodes),
+            .fields => try ctx.generatedFieldNamesBackingNode(arg_nodes[0], try ctx.instCodecFieldNameNode(source.view, arg_nodes)),
+        } else try ctx.instNominalDeclarationBackingNode(source, arg_nodes);
         try graph.freezeRelations();
         // The arguments are already finished types of this store, so the
         // backing refers to them rather than to sealed copies.
         const backing = try graph.sealNodeOverFinished(backing_node, mono_args);
-        return try self.structuralBackingForNominal(view, nominal, mono_args, backing);
+        return .{
+            .ty = try self.structuralBackingForNominal(view, nominal, mono_args, backing),
+            .authority = if (representation != null) .generated_private else .checked_public,
+        };
     }
 
     fn structuralBackingForNominal(
@@ -15020,6 +15036,38 @@ const Builder = struct {
         return scope;
     }
 
+    /// Give each codec type whose shape became a closed record after it was
+    /// instantiated its generated representation, as instantiation gives one
+    /// whose shape already was (design.md "Codec Representations"): the
+    /// representation is built from the shape and joins the type's class.
+    fn materializePendingCodecViews(self: *Builder, body_draft: *BodyDraftStore, graph: *InstGraph) Allocator.Error!void {
+        var index: usize = 0;
+        while (index < body_draft.pending_codec_views.items.len) : (index += 1) {
+            const pending = body_draft.pending_codec_views.items[index];
+            const named = switch (try graph.content(pending.node)) {
+                .named => |named| named,
+                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_tag_union, .empty_record, .erased, .zst, .hole => Common.invariant("a codec type's class lost its named content"),
+            };
+            const backing = named.backing.get() orelse Common.invariant("a codec type had no backing");
+            // A producer's representation already joined the class.
+            if (backing.authority == .generated_private) continue;
+            if (try graph.codecShapeRecordFields(named.args[0]) == null) continue;
+            var ctx = try BodyContext.init(self.allocator, self, pending.builtin_view, .{
+                .proc_base = undefined, // type-only context; building a representation reads no owner template
+                .template = undefined, // type-only context; building a representation reads no owner template
+            }, graph, body_draft);
+            defer ctx.deinit();
+            const args = try graph.arena().dupe(NodeId, named.args);
+            const generated_backing = switch (pending.kind) {
+                .field => backing.node,
+                .fields => try ctx.generatedFieldNamesBackingNode(args[0], try ctx.instCodecFieldNameNode(pending.builtin_view, args)),
+            };
+            const generated = try ctx.cloneGraphNamedWithGeneratedBacking(pending.node, args, generated_backing);
+            try relateRequestComponent(graph, pending.node, generated);
+        }
+    }
+
     fn finalizeDraftConstUse(
         self: *Builder,
         body_draft: *BodyDraftStore,
@@ -16407,6 +16455,7 @@ const Builder = struct {
         }
         const finalization_guard = FinalBodyOutputGuard.begin(self);
         try self.prepareDraftDeferredExprs(body_draft, graph);
+        try self.materializePendingCodecViews(body_draft, graph);
         try graph.freezeRelations();
         var impossibility_evaluator = FrozenRuntimeImpossibilityProofEvaluator.init(self.allocator, .{ .graph = graph }, body_draft);
         defer impossibility_evaluator.deinit();
@@ -19934,6 +19983,14 @@ comptime {
     std.debug.assert(@sizeOf(StoredCaptureWitness) == 12);
 }
 
+/// A codec type instantiated while its shape was not yet a closed record: its
+/// node, which codec type it is, and the module declaring it.
+const PendingCodecView = struct {
+    node: NodeId,
+    kind: CodecRepresentationKind,
+    builtin_view: ModuleView,
+};
+
 const BodyDraftStore = struct {
     allocator: Allocator,
     /// Generated-codec contracts this draft's graph instantiated without
@@ -19987,6 +20044,10 @@ const BodyDraftStore = struct {
     prepared_field_defaults: std.ArrayList(DraftPreparedFieldDefault),
     local_proc_contexts: std.ArrayList(LocalProcContext),
     deferred_inspects: std.ArrayList(DraftDeferredInspect),
+    /// Codec types instantiated before their shape was a closed record. Each
+    /// whose shape is one by relation freeze takes its generated
+    /// representation then (design.md "Codec Representations").
+    pending_codec_views: std.ArrayList(PendingCodecView),
     prepared_inspect_methods: std.ArrayList(DraftPreparedInspectMethod),
     structural_eq_method_calls: std.ArrayList(DraftStructuralEqMethodCall),
     runtime_value_demands: std.ArrayList(DraftRuntimeValueDemand),
@@ -20183,6 +20244,7 @@ const BodyDraftStore = struct {
             .prepared_field_defaults = .empty,
             .local_proc_contexts = .empty,
             .deferred_inspects = .empty,
+            .pending_codec_views = .empty,
             .prepared_inspect_methods = .empty,
             .structural_eq_method_calls = .empty,
             .runtime_value_demands = .empty,
@@ -20419,6 +20481,7 @@ const BodyDraftStore = struct {
         self.structural_eq_method_calls.deinit(self.allocator);
         self.prepared_inspect_methods.deinit(self.allocator);
         self.deferred_inspects.deinit(self.allocator);
+        self.pending_codec_views.deinit(self.allocator);
         self.deferred_structural_serializations.deinit(self.allocator);
         self.deferred_stored_codec_restores.deinit(self.allocator);
         self.deferred_callsite_intrinsics.deinit(self.allocator);
@@ -29903,6 +29966,49 @@ const BodyContext = struct {
         return (try self.runInst(.{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{ .source = source, .args = args }) })).get(.node);
     }
 
+    /// `FieldName(shape)` for the `FieldNames(shape)` arguments `args`,
+    /// instantiated from the declaration in `builtin_view`.
+    fn instCodecFieldNameNode(self: *BodyContext, builtin_view: ModuleView, args: []NodeId) Allocator.Error!NodeId {
+        return (try self.runInst(.{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{
+            .source = codecFieldNameSource(builtin_view),
+            .args = args,
+            .root = true,
+        }) })).get(.node);
+    }
+
+    /// The `FieldName` declaration of the module declaring `FieldNames`.
+    fn codecFieldNameSource(builtin_view: ModuleView) NominalInstantiationSource {
+        return .{
+            .view = builtin_view,
+            .declaration = builtin_view.types.builtinNominalDeclaration(.field) orelse
+                Common.invariant("the module declaring FieldNames declared no FieldName"),
+        };
+    }
+
+    /// The generated backing of `FieldNames(shape)` over the closed record
+    /// `shape_node`, whose items are `field_handle`, the representation of
+    /// `FieldName(shape)`: one item per field of the shape, then the shortest
+    /// and longest renamed name lengths.
+    fn generatedFieldNamesBackingNode(self: *BodyContext, shape_node: NodeId, field_handle: NodeId) Allocator.Error!NodeId {
+        const field_count = ((try self.graph.codecShapeRecordFields(shape_node)) orelse
+            Common.invariant("a FieldNames representation's shape was not a closed record")).len;
+        const item_fields = try self.graph.arena().alloc(InstField, field_count);
+        for (item_fields, 0..) |*field, index| {
+            field.* = .{
+                .name = try self.generatedFieldNamesItemFieldName(index),
+                .ty = field_handle,
+                .default = .none,
+            };
+        }
+        const items = try self.graphClosedRecord(item_fields);
+        const u64_node = try self.graph.newNode(.{ .primitive = .u64 });
+        return try self.graphClosedRecord(&.{
+            .{ .name = try self.nameStoreMut().internRecordFieldLabel("items"), .ty = items, .default = .none },
+            .{ .name = try self.nameStoreMut().internRecordFieldLabel("shortest_name"), .ty = u64_node, .default = .none },
+            .{ .name = try self.nameStoreMut().internRecordFieldLabel("longest_name"), .ty = u64_node, .default = .none },
+        });
+    }
+
     // Instantiation //
     //
     // A checked type instantiates its component types from inside its own
@@ -30593,6 +30699,12 @@ const BodyContext = struct {
         checked_ty: checked.CheckedTypeId,
         nominal: checked.CheckedNominalType,
         args: []NodeId = &.{},
+        /// Set when the nominal is a codec type over a closed record shape,
+        /// which instantiates as its generated representation.
+        representation: ?CodecRepresentationKind = null,
+        /// The declaring module of a codec type that instantiated before its
+        /// shape was a closed record.
+        pending_codec_view: ?ModuleView = null,
         backing: ?InstBacking = null,
         def: Type.TypeDef = undefined,
         named_type: Type.NamedType = undefined,
@@ -30634,27 +30746,56 @@ const BodyContext = struct {
                         const source = self.nominalInstantiationSource(nominal) orelse
                             Common.invariant("nominal backing instantiation could not resolve a declaration-backed nominal");
                         frame.cursor = @backingInt(InstNominalCursor.backing);
+                        // A codec type over a closed record shape is its
+                        // generated representation (design.md "Codec
+                        // Representations").
+                        if (codecRepresentationKind(nominal)) |kind| if (try self.graph.codecShapeRecordFields(task.args[0]) == null) {
+                            task.pending_codec_view = source.view;
+                        } else {
+                            task.representation = kind;
+                            switch (kind) {
+                                .field => {},
+                                .fields => return .{ .call = .{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{
+                                    .source = codecFieldNameSource(source.view),
+                                    .args = task.args,
+                                    .root = true,
+                                }) } },
+                            }
+                        };
                         return .{ .call = .{ .decl_backing = try self.boxInstTask(InstDeclBackingTask, .{ .source = source, .args = task.args }) } };
                     },
                 }
                 return self.instNominalDeclaredOrder(frame, task);
             },
             InstNominalCursor.backing => {
-                task.backing = .{
-                    .node = input.?.get(.node),
-                    .use = if (nominal.is_opaque) .runtime_layout_only else .inspectable,
-                };
+                const use: Type.BackingUse = if (nominal.is_opaque) .runtime_layout_only else .inspectable;
+                task.backing = if (task.representation) |kind| .{
+                    .node = switch (kind) {
+                        .field => input.?.get(.node),
+                        .fields => try self.generatedFieldNamesBackingNode(task.args[0], input.?.get(.node)),
+                    },
+                    .use = use,
+                    .authority = .generated_private,
+                } else .{ .node = input.?.get(.node), .use = use };
                 return self.instNominalDeclaredOrder(frame, task);
             },
-            InstNominalCursor.declared_order => return .{ .ret = .{ .node = try self.graph.newNode(try self.graph.namedContent(.{
-                .named_type = task.named_type,
-                .def = task.def,
-                .kind = if (nominal.is_opaque) .@"opaque" else .nominal,
-                .builtin_owner = .of(builtinOwner(nominal.builtin)),
-                .args = task.args,
-                .backing = .of(task.backing),
-                .declared_order = input.?.get(.declared_order),
-            })) } },
+            InstNominalCursor.declared_order => {
+                const node = try self.graph.newNode(try self.graph.namedContent(.{
+                    .named_type = task.named_type,
+                    .def = task.def,
+                    .kind = if (nominal.is_opaque) .@"opaque" else .nominal,
+                    .builtin_owner = .of(builtinOwner(nominal.builtin)),
+                    .args = task.args,
+                    .backing = .of(task.backing),
+                    .declared_order = input.?.get(.declared_order),
+                }));
+                if (task.pending_codec_view) |builtin_view| try self.draft.pending_codec_views.append(self.allocator, .{
+                    .node = node,
+                    .kind = codecRepresentationKind(nominal).?,
+                    .builtin_view = builtin_view,
+                });
+                return .{ .ret = .{ .node = node } };
+            },
         }
     }
 
@@ -30775,14 +30916,23 @@ const BodyContext = struct {
         field_kind_scope: ?*collections.DenseMap(checked.CheckedTypeId, InstantiatedFieldKind) = null,
         scope_pushed: bool = false,
         field_kind_scope_pushed: bool = false,
+        /// Instantiate the declaration's own nominal type, rather than its
+        /// backing, at `args`.
+        root: bool = false,
     };
 
     fn stepInstDeclBacking(self: *BodyContext, frame: *InstFrame, task: *InstDeclBackingTask, input: ?InstResult) Allocator.Error!InstStep {
         const source = task.source;
         if (frame.cursor == 1) {
             self.leaveDeclBackingScopes(task);
+            if (task.root) return .{ .ret = .{ .node = input.?.get(.node) } };
             try self.graph.unify(task.placeholder, input.?.get(.node));
             return .{ .ret = .{ .node = task.placeholder } };
+        }
+        if (task.root) {
+            frame.cursor = 1;
+            try self.enterDeclScopes(task, source.view, source.declaration, task.args);
+            return instOccurrenceStep(source.declaration.declaration_root, .owned);
         }
         const declaration_id: u32 = @backingInt(source.declaration.id);
         if (self.graph.nominalBackingNode(source.view.key.bytes, declaration_id, task.args)) |cached| {
@@ -42877,6 +43027,7 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         if (arg_tys.len != 2 or lowered_args.len != 2) Common.invariant("FieldNames.rename_fields reached Monotype with an unexpected arity");
         self.assertSameType(arg_tys[0], ret_ty, "FieldNames.rename_fields result type differed from its field set argument");
+        if (self.fieldNamesShapeHasNoProducer(arg_tys[0])) return try self.zeroBranchMatchAtTypeCell(lowered_args[0], .{ .sealed = ret_ty });
 
         const fields_value = lowered_args[0];
         const rename_value = lowered_args[1];
@@ -43068,6 +43219,7 @@ const BodyContext = struct {
     ) Allocator.Error!DraftExprId {
         if (arg_tys.len != 1 or lowered_args.len != 1) Common.invariant("FieldNames name bound reached Monotype with an unexpected arity");
         if (!self.typeHasBuiltinOwner(ret_ty, .u64)) Common.invariant("FieldNames name bound result was not U64");
+        if (self.fieldNamesShapeHasNoProducer(arg_tys[0])) return try self.zeroBranchMatchAtTypeCell(lowered_args[0], .{ .sealed = ret_ty });
 
         const fields_value = lowered_args[0];
         const info = self.generatedFieldNamesBackingInfo(arg_tys[0]) orelse
@@ -43388,6 +43540,7 @@ const BodyContext = struct {
             .for_size => 2,
         };
         if (arg_tys.len != expected_arity or lowered_args.len != expected_arity) Common.invariant("FieldNames iterator reached Monotype with an unexpected arity");
+        if (self.fieldNamesShapeHasNoProducer(arg_tys[0])) return try self.zeroBranchMatchAtTypeCell(lowered_args[0], .{ .sealed = ret_ty });
 
         const shape_ty = self.fieldsShapeType(arg_tys[0]);
         const fields = try GuardedList.dupe(self.allocator, Type.Field, self.recordFieldsForShape(shape_ty));
@@ -44130,6 +44283,18 @@ const BodyContext = struct {
                 break :blk GuardedList.at(args, 0);
             },
             .primitive, .record, .tuple, .tag_union, .list, .box, .func, .erased, .zst, .hole => Common.invariant("FieldNames value was not a named type"),
+        };
+    }
+
+    /// Whether the `FieldNames` subject type `fields_ty` is over a shape that
+    /// is no record. Only a generated parser produces a `FieldNames` value, and
+    /// only for a record shape (design.md "Codec Representations"), so no
+    /// value of such a type exists anywhere and a body consuming one is
+    /// unreachable.
+    fn fieldNamesShapeHasNoProducer(self: *BodyContext, fields_ty: Type.TypeId) bool {
+        return switch (shapeContent(self.typeStore(), self.fieldsShapeType(fields_ty))) {
+            .record, .zst => false,
+            .primitive, .named, .tuple, .tag_union, .list, .box, .func, .erased, .hole => true,
         };
     }
 
@@ -64418,25 +64583,7 @@ const BodyContext = struct {
             field_handle_backing,
         );
 
-        const record_fields = switch ((try self.graph.content((try self.graphShapeNode(shape_node))))) {
-            .zst, .empty_record => &.{},
-            .record => (try self.graph.recordNodes((try self.graphShapeNode(shape_node)))).fields,
-            .redirect, .leaf, .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .named, .empty_tag_union, .erased, .hole => Common.invariant("generated parse tag-union specification shape was not a record"),
-        };
-        const item_fields = try self.graph.arena().alloc(InstField, record_fields.len);
-        for (item_fields, 0..) |*field, index| {
-            field.* = .{
-                .name = try self.generatedFieldNamesItemFieldName(index),
-                .ty = field_handle,
-                .default = .none,
-            };
-        }
-        const items = try self.graphClosedRecord(item_fields);
-        const fields_backing = try self.graphClosedRecord(&.{
-            .{ .name = try self.nameStoreMut().internRecordFieldLabel("items"), .ty = items, .default = .none },
-            .{ .name = try self.nameStoreMut().internRecordFieldLabel("shortest_name"), .ty = u64_node, .default = .none },
-            .{ .name = try self.nameStoreMut().internRecordFieldLabel("longest_name"), .ty = u64_node, .default = .none },
-        });
+        const fields_backing = try self.generatedFieldNamesBackingNode(shape_node, field_handle);
         const fields_node = try self.cloneGraphNamedWithGeneratedBacking(
             target.args[1],
             &.{shape_node},
@@ -74626,6 +74773,21 @@ fn nominalHasDeclarationBacking(nominal: checked.CheckedNominalType) bool {
         .local_box_payload_capability,
         .imported_box_payload_capability,
         => true,
+    };
+}
+
+/// The codec types whose closed instances lower as their generated
+/// representation (design.md "Codec Representations").
+const CodecRepresentationKind = enum { field, fields };
+
+fn codecRepresentationKind(nominal: *const checked.CheckedNominalType) ?CodecRepresentationKind {
+    return switch (nominal.representation) {
+        .builtin => |builtin| switch (checked.builtinRuntimeEncoding(builtin)) {
+            .fields => .fields,
+            .field => .field,
+            .primitive, .list, .box, .bool_tag_union, .try_nominal, .declared_backing, .parse_tag_union_spec => null,
+        },
+        .local_declaration, .imported_declaration, .local_box_payload_capability, .imported_box_payload_capability, .opaque_without_backing => null,
     };
 }
 

@@ -15,7 +15,21 @@ pub const tests = regression_cases ++
     underEachStrategy(imported_top_level_nominal_record_destructure_read_from_method) ++
     underEachStrategy(field_name_used_as_function_value) ++
     underEachStrategy(field_names_intrinsics_used_as_function_values) ++
-    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value);
+    underEachStrategy(parse_tag_union_spec_parse_used_as_function_value) ++
+    underEachStrategy(polymorphic_constant_of_lambdas_read_in_format_method) ++
+    underEachStrategy(polymorphic_constant_of_procedures_read_in_format_method) ++
+    underEachStrategy(polymorphic_constant_calling_field_names_ops_read_in_format_method) ++
+    underEachStrategy(field_names_wrappers_in_constant_list_read_in_format_method) ++
+    underEachStrategy(field_names_wrappers_in_constant_record_read_in_format_method) ++
+    underEachStrategy(field_names_wrapper_in_constant_box_read_in_format_method) ++
+    underEachStrategy(field_names_wrappers_in_constant_rebound_locally_in_format_method) ++
+    underEachStrategy(format_carries_field_names_wrapper) ++
+    underEachStrategy(format_carries_boxed_field_names_wrapper) ++
+    underEachStrategy(constant_format_carries_field_names_wrapper) ++
+    underEachStrategy(format_carries_lambda_calling_field_names_op) ++
+    underEachStrategy(format_carries_field_names_iter_wrapper) ++
+    underEachStrategy(field_names_wrappers_stored_and_never_called) ++
+    underEachStrategy(field_names_wrappers_in_constant_never_called);
 
 /// `case` lowered with specialization, then without (`--specialize=no`).
 /// The wasm evaluator runs a module without the Boxy runtime object that a
@@ -2548,4 +2562,778 @@ const regression_cases = [_]TestCase{
         // the unique seamless slice and the inner list in place.
         .expected = .{ .allocations_at_most = .{ .output = "2", .max_allocations = 5, .optimized = true } },
     },
+};
+
+// A polymorphic constant holding functions over its variable `a`, read inside
+// a custom format's `parse_record_field` at `a = FieldNames(_shape)`. A codec
+// contract specializes the method, so the read names the instance by its
+// closed type. The instance's root, `FieldNames({ foo_bar : Str })`, once
+// lowered as the public view, so the read found no instance at the
+// representation it holds, and the root's own evaluation lowered its lambdas
+// over a value no parser builds.
+const name_bounds_format_source =
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                lens = name_bounds.map(|bound| bound(fields))
+    \\                if lens == [7, 7] {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+;
+
+const polymorphic_constant_of_lambdas_read_in_format_method: TestCase = .{
+    .name = "polymorphic constant of lambdas read inside a custom format's parse_record_field",
+    .source_kind = .module,
+    .source = "name_bounds = [|_f| 7.U64, |_f| 7.U64]\n\n" ++ name_bounds_format_source,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const polymorphic_constant_of_procedures_read_in_format_method: TestCase = .{
+    .name = "polymorphic constant of top-level procedures read inside a custom format's parse_record_field",
+    .source_kind = .module,
+    .source = "name_bounds = [ident_len, ident_len]\n\nident_len = |_f| 7.U64\n\n" ++ name_bounds_format_source,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const polymorphic_constant_calling_field_names_ops_read_in_format_method: TestCase = .{
+    .name = "polymorphic constant of lambdas calling FieldNames operations read inside a custom format's parse_record_field",
+    .source_kind = .module,
+    .source = "name_bounds = [|f| Encoding.FieldName.FieldNames.shortest_name(f), |f| Encoding.FieldName.FieldNames.longest_name(f)]\n\n" ++ name_bounds_format_source,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+// A FieldNames type over a closed record shape has one Monotype, the generated
+// representation, wherever it is lowered (design.md "Codec Representations").
+// Each case below once lowered a wrapper or lambda over the public view where
+// the value was created (a constant's own evaluation, an expect body, a format
+// value) while the format method calling it received the representation, so
+// the two specializations disagreed. The never-called cases are over a
+// decided `[]` shape, which no parser produces.
+const field_names_wrappers_in_constant_list_read_in_format_method: TestCase = .{
+    .name = "FieldNames wrappers in a top-level constant list called inside a custom format",
+    .source_kind = .module,
+    .source =
+    \\bounds = [Encoding.FieldName.FieldNames.shortest_name, Encoding.FieldName.FieldNames.longest_name]
+    \\
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                lens = bounds.map(|bound| bound(fields))
+    \\                ok = lens == [7, 7]
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const field_names_wrappers_in_constant_record_read_in_format_method: TestCase = .{
+    .name = "FieldNames wrappers in a top-level constant record called inside a custom format",
+    .source_kind = .module,
+    .source =
+    \\bounds = { short: Encoding.FieldName.FieldNames.shortest_name, long: Encoding.FieldName.FieldNames.longest_name }
+    \\
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = [(bounds.short)(fields), (bounds.long)(fields)] == [7, 7]
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const field_names_wrapper_in_constant_box_read_in_format_method: TestCase = .{
+    .name = "a FieldNames wrapper in a top-level constant box called inside a custom format",
+    .source_kind = .module,
+    .source =
+    \\bound = Box.box(Encoding.FieldName.FieldNames.shortest_name)
+    \\
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = Box.unbox(bound)(fields) == 7
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const field_names_wrappers_in_constant_rebound_locally_in_format_method: TestCase = .{
+    .name = "FieldNames wrappers in a top-level constant rebound locally inside a custom format",
+    .source_kind = .module,
+    .source =
+    \\bounds = [Encoding.FieldName.FieldNames.shortest_name, Encoding.FieldName.FieldNames.longest_name]
+    \\
+    \\Format := [Default].{
+    \\    missing_field : Format, Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format, Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format, State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format, State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field : Format,
+    \\    Encoding.FieldName.FieldNames(_shape),
+    \\    State -> Try(
+    \\        [
+    \\            Field({ field : Encoding.FieldName(_shape), rest : State }),
+    \\            TryField({ name : Str, rest : State }),
+    \\            TryFieldCaseless({ name : Str, rest : State }),
+    \\            Continue(State),
+    \\            Done(State),
+    \\        ],
+    \\        [FormatError],
+    \\    )
+    \\    parse_record_field = |_format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                local = bounds
+    \\                lens = local.map(|bound| bound(fields))
+    \\                ok = lens == [7, 7]
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format, State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format, State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(Format.Default)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse("point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const format_carries_field_names_wrapper: TestCase = .{
+    .name = "a format value carrying a FieldNames wrapper into its parse_record_field",
+    .source_kind = .module,
+    .source =
+    \\
+    \\Format(f) := [Default(f)].{
+    \\    missing_field : Format(f), Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format(f), Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format(f), State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format(f), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field = |format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = match format {
+    \\                    Default(bound) => bound(fields) == 7
+    \\                }
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format(f), State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format(f), State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Format(f), Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format(f) -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |format, input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(format)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse(Format.Default(Encoding.FieldName.FieldNames.shortest_name), "point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const format_carries_boxed_field_names_wrapper: TestCase = .{
+    .name = "a format value carrying a boxed FieldNames wrapper into its parse_record_field",
+    .source_kind = .module,
+    .source =
+    \\
+    \\Format(f) := [Default(Box(f))].{
+    \\    missing_field : Format(f), Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format(f), Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format(f), State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format(f), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field = |format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = match format {
+    \\                    Default(bound) => Box.unbox(bound)(fields) == 7
+    \\                }
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format(f), State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format(f), State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Format(f), Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format(f) -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |format, input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(format)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse(Format.Default(Box.box(Encoding.FieldName.FieldNames.shortest_name)), "point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const constant_format_carries_field_names_wrapper: TestCase = .{
+    .name = "a top-level constant format carrying a FieldNames wrapper into its parse_record_field",
+    .source_kind = .module,
+    .source =
+    \\fmt = Format.Default(Encoding.FieldName.FieldNames.shortest_name)
+    \\
+    \\Format(f) := [Default(f)].{
+    \\    missing_field : Format(f), Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format(f), Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format(f), State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format(f), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field = |format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = match format {
+    \\                    Default(bound) => bound(fields) == 7
+    \\                }
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format(f), State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format(f), State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Format(f), Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format(f) -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |format, input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(format)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse(fmt, "point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const format_carries_lambda_calling_field_names_op: TestCase = .{
+    .name = "a format value carrying a lambda that calls a FieldNames operation",
+    .source_kind = .module,
+    .source =
+    \\
+    \\Format(f) := [Default(f)].{
+    \\    missing_field : Format(f), Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format(f), Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format(f), State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format(f), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field = |format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = match format {
+    \\                    Default(bound) => bound(fields) == 7
+    \\                }
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format(f), State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format(f), State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Format(f), Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format(f) -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |format, input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(format)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse(Format.Default(|fs| Encoding.FieldName.FieldNames.shortest_name(fs)), "point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const format_carries_field_names_iter_wrapper: TestCase = .{
+    .name = "a format value carrying the FieldNames.iter wrapper into its parse_record_field",
+    .source_kind = .module,
+    .source =
+    \\
+    \\Format(f) := [Default(f)].{
+    \\    missing_field : Format(f), Str -> [FormatError]
+    \\    missing_field = |_, _| FormatError
+    \\
+    \\    rename_field : Format(f), Str -> Str
+    \\    rename_field = |_, name| name
+    \\
+    \\    parse_str : Format(f), State -> Try({ value : Str, rest : State }, [FormatError])
+    \\    parse_str = |_, state|
+    \\        match state {
+    \\            Present(value) => Ok({ value, rest: Done })
+    \\            Done => Err(FormatError)
+    \\        }
+    \\
+    \\    parse_record_start : Format(f), State -> Try([Counted({ len : U64, rest : State }), Uncounted(State)], [FormatError])
+    \\    parse_record_start = |_, state| Ok(Uncounted(state))
+    \\
+    \\    parse_record_field = |format, fields, state|
+    \\        match state {
+    \\            Present(_) => {
+    \\                ok = match format {
+    \\                    Default(bound) => List.from_iter(bound(fields)).map(Encoding.FieldName.name) == ["foo_bar"]
+    \\                }
+    \\                if ok {
+    \\                    match List.from_iter(fields.iter()).first() {
+    \\                        Ok(field) => Ok(Field({ field, rest: state }))
+    \\                        Err(_) => Err(FormatError)
+    \\                    }
+    \\                } else {
+    \\                    Err(FormatError)
+    \\                }
+    \\            }
+    \\            Done => Ok(Done(state))
+    \\        }
+    \\
+    \\    parse_record_after_field : Format(f), State -> Try([Continue(State), Done(State)], [FormatError])
+    \\    parse_record_after_field = |_, state| Ok(Continue(state))
+    \\
+    \\    skip_record_field : Format(f), State -> Try(State, [FormatError])
+    \\    skip_record_field = |_, _| Ok(Done)
+    \\}
+    \\
+    \\State := [Present(Str), Done]
+    \\
+    \\parse : Format(f), Str -> Try(a, [FormatError])
+    \\    where [
+    \\        a.parser_for : Format(f) -> (State -> Try({ value : a, rest : State }, [FormatError])),
+    \\    ]
+    \\parse = |format, input| {
+    \\    Shape : a
+    \\    parse_shape = Shape.parser_for(format)
+    \\    parsed = parse_shape(State.Present(input))?
+    \\    Ok(parsed.value)
+    \\}
+    \\
+    \\main : Try({ foo_bar : Str }, [FormatError])
+    \\main = parse(Format.Default(Encoding.FieldName.FieldNames.iter), "point-free")
+    ,
+    .expected = .{ .inspect_str = "Ok({ foo_bar: \"point-free\" })" },
+};
+
+const field_names_wrappers_stored_and_never_called: TestCase = .{
+    .name = "FieldNames wrappers stored in lists and never called",
+    .source_kind = .module,
+    .source =
+    \\main = {
+    \\    bounds = [Encoding.FieldName.FieldNames.shortest_name, Encoding.FieldName.FieldNames.longest_name]
+    \\    iters = [Encoding.FieldName.FieldNames.iter]
+    \\    sized = [Encoding.FieldName.FieldNames.for_size]
+    \\    renames = [Encoding.FieldName.FieldNames.rename_fields]
+    \\    handles = [Encoding.FieldName.name]
+    \\    bounds.len() + iters.len() + sized.len() + renames.len() + handles.len()
+    \\}
+    ,
+    .expected = .{ .inspect_str = "6" },
+};
+
+const field_names_wrappers_in_constant_never_called: TestCase = .{
+    .name = "FieldNames wrappers held by a top-level constant and never called",
+    .source_kind = .module,
+    .source =
+    \\bounds = [Encoding.FieldName.FieldNames.shortest_name, Encoding.FieldName.FieldNames.longest_name]
+    \\
+    \\main = bounds.len()
+    ,
+    .expected = .{ .inspect_str = "2" },
 };

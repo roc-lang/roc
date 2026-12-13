@@ -12332,8 +12332,45 @@ A codec representation is the generated-private `FieldNames`, `FieldName` or
 is the only runtime representation of its named type at its arguments: no
 value of the type has the declared public backing as its layout, and a
 `FieldNames` or `ParseTagUnionSpec` consumer reads the renamed field names
-from the generated backing. Every type that denotes such a value therefore
-takes the representation:
+from the generated backing.
+
+**A closed `FieldNames` or `FieldName` type has one Monotype.** A
+`FieldNames(S)` or `FieldName(S)` whose shape `S` is a closed record (or the
+empty record) is the generated representation, which is a function of `S`
+alone: `FieldName(S)` keeps its declared `{ index : U64, name : Str, name_len
+: U64 }` backing with generated-private authority, and `FieldNames(S)` is
+backed by one `FieldName(S)` item per field of `S` followed by the shortest
+and longest renamed name lengths (`BodyContext.generatedFieldNamesBackingNode`,
+the constructor a derived parser's `parse_record_field` call uses too).
+Monotype builds the representation wherever it makes such a type:
+
+- lowering a checked type into the type store
+  (`Builder.lowerNominalBackingType`): a compile-time root's type, a sealed
+  request, a stored constant's type;
+- instantiating a checked type into a graph (`stepInstNominal`);
+- relation freeze, for a type whose shape became a closed record only after
+  it was instantiated (`Builder.materializePendingCodecViews`).
+
+Every specialization that meets a value of such a type therefore names the
+same Monotype, however the value got there: a function value carried in a
+format value, a box or a constant, a polymorphic constant's instance root read
+inside a codec method, or a call-site intrinsic's wrapper. A specialization
+is keyed by its types, so nothing could carry the representation from a
+producer to a consumer across that boundary otherwise.
+
+A `FieldNames(S)` or `FieldName(S)` whose closed shape is no record (a decided
+`[]`, `Str`) keeps its public view. Derived parsers build `FieldNames` only
+for record shapes, so no value of that type exists anywhere, and a
+`FieldNames` operation on such a subject lowers as the zero-branch match on it
+(`fieldNamesShapeHasNoProducer`), as a body consuming any proven-uninhabited
+value does. `fns = [FieldNames.shortest_name]` read only by `fns.len()` is one:
+no use fixes the shape, so it is decided.
+
+**`ParseTagUnionSpec`, and a shape that is still open.** A
+`ParseTagUnionSpec`'s generated backing holds the field labels of the record
+shapes its payload parsers reach under the active codec contract, so it is not
+built from its type alone. It, and a `FieldNames` or `FieldName` type while
+its shape is still open, takes the representation through relations instead:
 
 - A checked type variable carries no public structure of its own, so one
   related to a codec representation (such as a codec method's unannotated
@@ -12387,18 +12424,16 @@ and adopts the completed result. This holds for a direct call, a method
 dispatch, and a branch of an `if` or `match` that is such a call, which
 contributes the completed callee's result to the shared result selection.
 
-Because every `FieldNames` value is the generated representation, the
-`FieldNames` operations (`iter`, `for_size`, `shortest_name`, `longest_name`,
-`rename_fields`) read their names only from the generated backing. An
-operation reads its subject's type from its request, and some subject
-expressions (a `match`, or a call through a function value) have no evidence
-to hand the request before they are lowered. While the request still holds
-the subject's public named type, the subject is lowered first at the
-request's own cell, which gives that cell the representation, and the
-operation reads its argument types afterwards. A `FieldNames` argument
-without it is a compiler invariant violation; there is no lowering that reads
-a record's own field labels in its place, since that would silently drop the
-format's renames.
+The `FieldNames` operations (`iter`, `for_size`, `shortest_name`,
+`longest_name`, `rename_fields`) read their names only from the generated
+backing. An operation reads its subject's type from its request, and some
+subject expressions (a `match`, or a call through a function value) have no
+evidence to hand the request before they are lowered; while the request's
+shape is still open, the subject is lowered first at the request's own cell,
+and the operation reads its argument types afterwards. A subject whose shape
+is a closed record and that is not the representation is a compiler invariant
+violation; there is no lowering that reads a record's own field labels in its
+place, since that would silently drop the format's renames.
 
 #### Callable Flow Across Generated Representations
 
