@@ -9747,12 +9747,14 @@ fn unifyNominalConstructorBacking(
 /// (`CIR.Pattern.Idx`), and standalone checked expressions (`CIR.Expr.Idx`,
 /// REPL roots), once the settled walk has found a cycle. Returns whether the
 /// root's type was rejected (and set to `.err`); every variable a rejected
-/// root's type reaches is added to `reported`.
+/// root's type reaches is added to `reported`, and the rejected variable to
+/// `rejected`.
 fn checkForInfiniteType(
     self: *Self,
     comptime Idx: anytype,
     idx: Idx,
     reported: *collections.DenseMap(Var, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!bool {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -9786,6 +9788,7 @@ fn checkForInfiniteType(
     });
     try occurs.collectReachable(self.types, &self.occurs_scratch, var_, reported);
     try self.types.setVarContent(var_, .err);
+    try rejected.append(self.gpa, var_);
     return true;
 }
 
@@ -10856,20 +10859,42 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
 
     var reported = collections.DenseMap(Var, void).init(self.gpa);
     defer reported.deinit();
-    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported);
-    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
-    defer rejected_defs.deinit();
-    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs);
-    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
-
+    // Every variable this check makes `.err`.
     var rejected: std.ArrayListUnmanaged(Var) = .empty;
     defer rejected.deinit(self.gpa);
+    if (repl_root) |expr_idx| _ = try self.checkForInfiniteType(CIR.Expr.Idx, expr_idx, &reported, &rejected);
+    var rejected_defs = collections.DenseMap(CIR.Def.Idx, void).init(self.gpa);
+    defer rejected_defs.deinit();
+    try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs, &rejected);
+
+    // A use of a generalized binding copies its scheme, so a binding whose
+    // type reaches a rejected cycle gives each use a copy of the cycle. The
+    // binding's root has reported it; each copy is broken without a report
+    // of its own, and the use is retired with the binding.
+    var copied = collections.DenseMap(Var, void).init(self.gpa);
+    defer copied.deinit();
+    if (rejected.items.len != 0) {
+        var reach = RejectedTypeReach.init(self.gpa);
+        defer reach.deinit(self.gpa);
+        for (rejected.items) |var_| try reach.memo.put(self.types.resolveVar(var_).var_, true);
+        for (self.value_lookup_tracking.items) |entry| {
+            if (!try reach.reaches(self, ModuleEnv.varFrom(entry.pattern_idx))) continue;
+            try occurs.collectReachable(self.types, &self.occurs_scratch, ModuleEnv.varFrom(entry.expr_idx), &copied);
+        }
+    }
+
+    const rejected_roots_len = rejected.items.len;
     for (cycles) |cycle| {
         if (reported.contains(self.types.resolveVar(cycle.head).var_)) continue;
         // A row the settled walk rejected may have broken the cycle.
         const occurs_result = try occurs.occurs(self.types, &self.occurs_scratch, cycle.head);
         if (occurs_result == .valid) continue;
         const err_var = self.occurs_scratch.err_var.?;
+        if (copied.contains(self.types.resolveVar(cycle.head).var_)) {
+            try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
+            try rejected.append(self.gpa, err_var);
+            continue;
+        }
         const source_var = self.infiniteTypeSourceVar(cycle, err_var);
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
@@ -10885,9 +10910,11 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
         try rejected.append(self.gpa, err_var);
     }
-    for (rejected.items) |var_| {
+    for (rejected.items[rejected_roots_len..]) |var_| {
         try self.types.setVarContent(var_, .err);
     }
+    try self.retireCodeReachingRejectedTypes(rejected.items, repl_root, &rejected_defs);
+    try self.retireDispatchesOfRejectedDefs(&rejected_defs, env);
 }
 
 /// One type variable flowing into another through a recorded scheme use
@@ -11244,6 +11271,7 @@ fn checkBindingRootsForInfiniteTypes(
     self: *Self,
     reported: *collections.DenseMap(Var, void),
     rejected_defs: *collections.DenseMap(CIR.Def.Idx, void),
+    rejected: *std.ArrayListUnmanaged(Var),
 ) std.mem.Allocator.Error!void {
     const trace = tracy.trace(@src());
     defer trace.end();
@@ -11257,7 +11285,7 @@ fn checkBindingRootsForInfiniteTypes(
     // root's binders carry parts of it, so the statement and every use of its
     // binders become runtime errors, as for a rejected pattern/RHS relation.
     for (self.local_binding_roots.items) |root| {
-        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported)) continue;
+        if (!try self.checkForInfiniteType(CIR.Pattern.Idx, root.pattern, reported, rejected)) continue;
         const initialized = root.initialized orelse continue;
         try self.erroneous_value_exprs.put(self.gpa, initialized.expr, {});
         try self.erroneous_statements.put(self.gpa, initialized.statement, .some(initialized.expr));
@@ -11265,7 +11293,7 @@ fn checkBindingRootsForInfiniteTypes(
     }
     for (0..self.cir.all_defs.span.len) |def_offset| {
         const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
-        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported)) {
+        if (try self.checkForInfiniteType(CIR.Def.Idx, def_idx, reported, rejected)) {
             try rejected_defs.put(def_idx, {});
         }
     }
@@ -11294,6 +11322,245 @@ fn retireDispatchesOfRejectedDefs(
         try self.markStaticDispatchRejected(constraint);
     }
 }
+
+/// Retire the code whose types reach a type the settled infinite-type check
+/// rejected (`rejected`, each now `.err`). A rejected variable is part of a
+/// class that other code shares: in `d.update(k, |v| { b = v.ok_or(0)
+/// b + 1 })` the cycle is `b`'s type, and the lambda's parameter, the call,
+/// `d`, and every later value derived from `d` hold the same class. Post-check
+/// lowering instantiates each of those types, so each such construct is
+/// retired exactly as one whose type a relation rejected: an expression
+/// becomes a runtime error, a statement that binds such a pattern binds
+/// nothing, and a definition whose type reaches one is rejected with the
+/// definitions the check rejected itself. Only the outermost construct is
+/// retired; the code inside it is never lowered. The report belongs to the
+/// rejected root or cycle, so nothing here reports.
+fn retireCodeReachingRejectedTypes(
+    self: *Self,
+    rejected: []const Var,
+    repl_root: ?CIR.Expr.Idx,
+    rejected_defs: *collections.DenseMap(CIR.Def.Idx, void),
+) std.mem.Allocator.Error!void {
+    if (rejected.len == 0) return;
+    var reach = RejectedTypeReach.init(self.gpa);
+    defer reach.deinit(self.gpa);
+    for (rejected) |var_| try reach.memo.put(self.types.resolveVar(var_).var_, true);
+
+    var sweep = RejectedTypeSweep{ .checker = self, .reach = &reach };
+    defer sweep.work.deinit(self.gpa);
+    if (repl_root) |expr_idx| try sweep.work.append(self.gpa, expr_idx);
+    for (0..self.cir.all_defs.span.len) |def_offset| {
+        const def_idx = self.cir.store.defAt(self.cir.all_defs, def_offset);
+        if (rejected_defs.contains(def_idx)) continue;
+        const def_var = ModuleEnv.varFrom(def_idx);
+        if (try reach.reaches(self, def_var)) {
+            try self.types.setVarContent(def_var, .err);
+            try rejected_defs.put(def_idx, {});
+            continue;
+        }
+        try sweep.work.append(self.gpa, self.cir.store.getDef(def_idx).expr);
+    }
+    // A top-level statement (an `expect`) binds nothing.
+    var top_level = RejectedTypeChildren{ .sweep = &sweep };
+    for (self.cir.store.sliceStatements(self.cir.all_statements)) |statement| {
+        try self.visitStatementChildren(statement, &top_level);
+    }
+    while (sweep.work.pop()) |expr_idx| try sweep.expr(expr_idx);
+}
+
+/// Whether a type variable reaches a variable the settled infinite-type check
+/// rejected, memoized over one sweep (`retireCodeReachingRejectedTypes`), so
+/// the sweep costs time linear in the types it reads. No checked type holds a
+/// cycle once the check has rejected them all, so each variable's answer is
+/// final when its children's are.
+const RejectedTypeReach = struct {
+    memo: collections.DenseMap(Var, bool),
+    stack: std.ArrayListUnmanaged(Frame) = .empty,
+
+    const Frame = struct { var_: Var, children_done: bool };
+
+    fn init(gpa: Allocator) RejectedTypeReach {
+        return .{ .memo = collections.DenseMap(Var, bool).init(gpa) };
+    }
+
+    fn deinit(self: *RejectedTypeReach, gpa: Allocator) void {
+        self.memo.deinit();
+        self.stack.deinit(gpa);
+    }
+
+    fn reaches(self: *RejectedTypeReach, checker: *Self, root: Var) Allocator.Error!bool {
+        const root_var = checker.types.resolveVar(root).var_;
+        if (self.memo.get(root_var)) |known| return known;
+        try self.stack.append(checker.gpa, .{ .var_ = root_var, .children_done = false });
+        while (self.stack.pop()) |frame| {
+            if (!frame.children_done) {
+                if (self.memo.contains(frame.var_)) continue;
+                // Provisional while the children are read.
+                try self.memo.put(frame.var_, false);
+                try self.stack.append(checker.gpa, .{ .var_ = frame.var_, .children_done = true });
+                _ = try self.forEachChild(checker, frame.var_, pushChild);
+            } else {
+                try self.memo.put(frame.var_, try self.forEachChild(checker, frame.var_, childReaches));
+            }
+        }
+        return self.memo.get(root_var).?;
+    }
+
+    fn pushChild(self: *RejectedTypeReach, checker: *Self, child: Var) Allocator.Error!bool {
+        const child_var = checker.types.resolveVar(child).var_;
+        if (!self.memo.contains(child_var)) try self.stack.append(checker.gpa, .{ .var_ = child_var, .children_done = false });
+        return false;
+    }
+
+    fn childReaches(self: *RejectedTypeReach, checker: *Self, child: Var) Allocator.Error!bool {
+        return self.memo.get(checker.types.resolveVar(child).var_).?;
+    }
+
+    /// Apply `step` to each child of `var_`'s type, stopping at the first
+    /// that returns true, and return whether one did.
+    fn forEachChild(
+        self: *RejectedTypeReach,
+        checker: *Self,
+        var_: Var,
+        comptime step: fn (*RejectedTypeReach, *Self, Var) Allocator.Error!bool,
+    ) Allocator.Error!bool {
+        const types = checker.types;
+        switch (types.resolveVar(var_).desc.content) {
+            .flex, .rigid, .field_presence, .err => {},
+            .alias => |alias| {
+                if (try step(self, checker, types.getAliasBackingVar(alias))) return true;
+                for (types.sliceAliasArgs(alias)) |arg| if (try step(self, checker, arg)) return true;
+            },
+            .structure => |flat_type| switch (flat_type) {
+                .tuple => |tuple| for (types.sliceVars(tuple.elems)) |elem| if (try step(self, checker, elem)) return true,
+                .nominal_type => |nominal| for (types.sliceNominalArgs(nominal)) |arg| if (try step(self, checker, arg)) return true,
+                .fn_pure, .fn_effectful, .fn_unbound => |func| {
+                    for (types.sliceVars(func.args)) |arg| if (try step(self, checker, arg)) return true;
+                    if (try step(self, checker, func.ret)) return true;
+                },
+                .record => |record| {
+                    for (types.getRecordFieldsSlice(record.fields).items(.presence)) |presence| {
+                        if (try step(self, checker, presence.typeVar())) return true;
+                        if (presence.presenceVar()) |presence_var| if (try step(self, checker, presence_var)) return true;
+                    }
+                    if (try step(self, checker, record.ext)) return true;
+                },
+                .tag_union => |tag_union| {
+                    for (types.getTagsSlice(tag_union.tags).items(.args)) |tag_args| {
+                        for (types.sliceVars(tag_args)) |arg| if (try step(self, checker, arg)) return true;
+                    }
+                    if (try step(self, checker, tag_union.ext)) return true;
+                },
+                .empty_record, .empty_tag_union => {},
+            },
+        }
+        return false;
+    }
+};
+
+/// The top-down walk of `retireCodeReachingRejectedTypes`: it stops at each
+/// construct it retires and descends into every other.
+const RejectedTypeSweep = struct {
+    checker: *Self,
+    reach: *RejectedTypeReach,
+    work: std.ArrayListUnmanaged(CIR.Expr.Idx) = .empty,
+
+    fn expr(self: *RejectedTypeSweep, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
+        const checker = self.checker;
+        if (checker.cir.store.exprKind(expr_idx) == .e_runtime_error) return;
+        if (checker.erroneous_value_exprs.contains(expr_idx)) return;
+        if (try self.exprReaches(expr_idx)) return checker.markErroneousValueExpr(expr_idx);
+        if (checker.cir.store.exprAs(expr_idx, .e_block)) |block| {
+            for (checker.cir.store.sliceStatements(block.stmts)) |stmt_idx| try self.statement(stmt_idx);
+            return self.work.append(checker.gpa, block.final_expr);
+        }
+        // A lambda's parameters are part of its type; a `match` branch
+        // pattern or a `for` pattern binds from a value of its own type, so
+        // the construct binding it is retired.
+        var children = RejectedTypeChildren{ .sweep = self };
+        const work_len = self.work.items.len;
+        try checker.visitExprChildren(expr_idx, &children);
+        if (children.binds_rejected) {
+            self.work.items.len = work_len;
+            try checker.markErroneousValueExpr(expr_idx);
+        }
+    }
+
+    /// Whether an expression's own type, or a call's or dispatch's own
+    /// callable type, reaches a rejected type.
+    fn exprReaches(self: *RejectedTypeSweep, expr_idx: CIR.Expr.Idx) Allocator.Error!bool {
+        const checker = self.checker;
+        if (try self.reach.reaches(checker, ModuleEnv.varFrom(expr_idx))) return true;
+        var roots = OwnTypeRoots{ .sweep = self };
+        switch (output_type_roots.nodeTypeRoots(checker.cir.store.nodes.get(ModuleEnv.nodeIdxFrom(expr_idx)).tag)) {
+            .none => {},
+            .call => try output_type_roots.forEachCallTypeRoot(checker.cir, expr_idx, &roots),
+            .static_dispatch => try output_type_roots.forEachStaticDispatchTypeRoot(checker.cir, expr_idx, &roots),
+        }
+        return roots.found;
+    }
+
+    fn statement(self: *RejectedTypeSweep, stmt_idx: CIR.Statement.Idx) Allocator.Error!void {
+        const checker = self.checker;
+        if (checker.erroneous_statements.contains(stmt_idx)) return;
+        var children = RejectedTypeChildren{ .sweep = self };
+        const work_len = self.work.items.len;
+        try checker.visitStatementChildren(stmt_idx, &children);
+        if (!children.binds_rejected) return;
+        self.work.items.len = work_len;
+        // The statement binds nothing; the value it binds from crashes where
+        // the statement runs.
+        const store = &checker.cir.store;
+        const pattern, const value: ?CIR.Expr.Idx = switch (store.statementKind(stmt_idx)) {
+            .s_decl => .{ store.statementView(stmt_idx).s_decl.get(.pattern), store.statementView(stmt_idx).s_decl.get(.expr) },
+            .s_var => .{ store.statementView(stmt_idx).s_var.get(.pattern_idx), store.statementView(stmt_idx).s_var.get(.expr) },
+            .s_reassign => .{ store.statementView(stmt_idx).s_reassign.get(.pattern_idx), store.statementView(stmt_idx).s_reassign.get(.expr) },
+            .s_var_uninitialized => .{ store.statementView(stmt_idx).s_var_uninitialized.get(.pattern_idx), null },
+            .s_for => .{ store.statementView(stmt_idx).s_for.get(.patt), store.statementView(stmt_idx).s_for.get(.expr) },
+            .s_dbg, .s_expr, .s_expect, .s_while, .s_infinite_loop, .s_breakable_loop, .s_return, .s_crash, .s_break, .s_import, .s_alias_decl, .s_nominal_decl, .s_where_alias_decl, .s_type_anno, .s_type_var_alias, .s_runtime_error => unreachable, // only binding and loop statements bind a pattern
+        };
+        if (store.statementKind(stmt_idx) != .s_reassign) try checker.poisonPatternBindings(pattern);
+        if (value) |value_expr| {
+            if (store.exprKind(value_expr) != .e_runtime_error) try checker.markErroneousValueExpr(value_expr);
+            try checker.erroneous_statements.put(checker.gpa, stmt_idx, .some(value_expr));
+        } else {
+            try checker.erroneous_statements.put(checker.gpa, stmt_idx, .none);
+        }
+    }
+
+    const OwnTypeRoots = struct {
+        sweep: *RejectedTypeSweep,
+        found: bool = false,
+
+        pub fn visit(self: *OwnTypeRoots, var_: Var) Allocator.Error!void {
+            if (!self.found) self.found = try self.sweep.reach.reaches(self.sweep.checker, var_);
+        }
+
+        pub fn visitRequired(self: *OwnTypeRoots, var_: ?Var, comptime message: []const u8) Allocator.Error!void {
+            try self.visit(var_ orelse base.invariant("type checker invariant violated: " ++ message, .{}));
+        }
+    };
+};
+
+/// The children of one construct, for `RejectedTypeSweep`: child expressions
+/// are queued, and a bound pattern whose type reaches a rejected type marks
+/// the construct as binding one.
+const RejectedTypeChildren = struct {
+    sweep: *RejectedTypeSweep,
+    binds_rejected: bool = false,
+
+    fn expr(self: *RejectedTypeChildren, expr_idx: CIR.Expr.Idx) Allocator.Error!void {
+        try self.sweep.work.append(self.sweep.checker.gpa, expr_idx);
+    }
+
+    fn boundPattern(self: *RejectedTypeChildren, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        if (!self.binds_rejected) self.binds_rejected = try self.sweep.reach.reaches(self.sweep.checker, ModuleEnv.varFrom(pattern));
+    }
+
+    fn reassignTarget(self: *RejectedTypeChildren, pattern: CIR.Pattern.Idx) Allocator.Error!void {
+        try self.boundPattern(pattern);
+    }
+};
 
 /// The dispatch constraint whose callable is exactly `fn_var`. Only failure
 /// paths ask, so the scan costs nothing when dispatch succeeds.
