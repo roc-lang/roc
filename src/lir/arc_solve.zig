@@ -3175,8 +3175,26 @@ fn demandMutationCrossingBorrows(solver: *Solver, binding: *BindingResult) Solve
     defer pinned_members.deinit(allocator);
     var detachable: std.ArrayList(Detachable) = .empty;
     defer detachable.deinit(allocator);
+    var anchors = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, binding.leader.len);
+    defer anchors.deinit(allocator);
     var any = false;
     while (true) {
+        // Only a lender some borrowed component is anchored on can have a
+        // detachable member; a site whose alias chain reaches none is
+        // skipped without building the places.
+        anchors.unsetAll();
+        var components = solver.component_borrow.iterator(.{});
+        while (components.next()) |component| {
+            if (binding.borrowed.isSet(component) and !solver.demand[component]) anchors.set(binding.leader[component]);
+        }
+        var candidate = false;
+        for (sites.items) |site| {
+            if (anchoredAlongChain(solver, binding, &anchors, solver.domain.indexOf(site.local).?)) {
+                candidate = true;
+                break;
+            }
+        }
+        if (!candidate) return any;
         var places = try EdgeRows.build(allocator, binding.leader.len, binding.leader);
         defer places.deinit(allocator);
         var order: ?UseOrder = null;
@@ -3185,7 +3203,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, binding: *BindingResult) Solve
         var demanded = false;
         for (sites.items) |site| {
             const consumed = solver.domain.indexOf(site.local).?;
-            if (binding.borrowed.isSet(consumed)) continue;
+            if (!anchoredAlongChain(solver, binding, &anchors, consumed)) continue;
             pinned_members.clearRetainingCapacity();
             detachable.clearRetainingCapacity();
             // The consumed unit is the operand's, carried to it through pure
@@ -3227,6 +3245,17 @@ fn demandMutationCrossingBorrows(solver: *Solver, binding: *BindingResult) Solve
         binding.deinit(allocator);
         binding.* = resolved;
     }
+}
+
+/// Whether `consumed` is owned and it, or an owned local its pure alias
+/// chain leads back to, is in `anchors`.
+fn anchoredAlongChain(solver: *const Solver, binding: *const BindingResult, anchors: *const std.bit_set.DynamicBitSetUnmanaged, consumed: u32) bool {
+    var lender = consumed;
+    while (!binding.borrowed.isSet(lender)) {
+        if (anchors.isSet(lender)) return true;
+        lender = solver.alias_source[lender].get() orelse return false;
+    }
+    return false;
 }
 
 /// The link of `member`'s lender chain nearest `lender` that is a
