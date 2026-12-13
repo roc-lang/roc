@@ -66,6 +66,42 @@ parse_user("{\"name\": \"Sam\"}") # Ok({ name: "Sam", nickname: <missing>, email
 Fields which are neither optional, defaulted, nor a `Try` of `[Missing]` are required.
 If they're absent, JSON returns `InvalidJson` with a message naming the missing field.
 
+### Null
+
+JSON has a `null` value, and it's a different thing from leaving a field out. `{"email": null}` says
+there's an `email` field whose value is `null`, whereas `{}` doesn't mention `email` at all. A `Try` whose
+error is `[Null]` accepts `null`, and parses it as `Err(Null)`:
+
+```roc
+parse_user : Str -> Try({ email : Try(Str, [Null]) }, [InvalidJson(Str)])
+parse_user = |json| Json.parse(json)
+
+parse_user("{\"email\": \"sam@example.com\"}") # Ok({ email: Ok("sam@example.com") })
+parse_user("{\"email\": null}") # Ok({ email: Err(Null) })
+parse_user("{}") # Err(InvalidJson("Missing field: email"))
+```
+
+This works anywhere a value can appear, not just in record fields. For example, a `List(Try(I64, [Null]))`
+parses `[1, null, 3]` as `[Ok(1), Err(Null), Ok(3)]`.
+
+By design, `[Missing]` and `[Null]` are never treated as the same thing. A `Try(Str, [Missing])` field
+doesn't accept `null`, and a `Try(Str, [Null])` field doesn't accept being left out. Keeping them apart
+means encoding gives back what parsing read: `Json.to_str` writes `Err(Null)` as `null` and leaves out a
+field holding `Err(Missing)`. If `null` parsed as `Err(Missing)`, encoding that value would silently
+drop the field, which matters to programs where "set to `null`" and "not mentioned" mean different things
+(such as a request that updates only the fields it mentions).
+
+When a field might be either absent or `null`, nest one `Try` inside the other:
+
+```roc
+parse_item : Str -> Try({ count : Try(Try(I64, [Null]), [Missing]) }, [InvalidJson(Str)])
+parse_item = |json| Json.parse(json)
+
+parse_item("{}") # Ok({ count: Err(Missing) })
+parse_item("{\"count\": null}") # Ok({ count: Ok(Err(Null)) })
+parse_item("{\"count\": 3}") # Ok({ count: Ok(Ok(3)) })
+```
+
 ### Nominal Types
 
 [Nominal types](types#nominal-types) aren't parseable or encodable automatically, because their authors may
