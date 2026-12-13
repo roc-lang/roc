@@ -401,18 +401,28 @@ test! = |ops| {
 		}
 		Err(_) => {}
 	}
-	# Check every reserve against the dictionary it started from.
-	var $reserving = Dict.empty()
+	# Replay each operation against the state it started from.
+	var $before = { dict: Dict.empty(), model: [], snapshots: [] }
 	for op in ops {
 		match op {
 			Reserve(extra) => {
-				if Dict.capacity($reserving) < Dict.len($reserving) + extra.to_u64() {
+				if Dict.capacity($before.dict) < Dict.len($before.dict) + extra.to_u64() {
 					Star.mark!("mutant:ignored reserve")
 				}
 			}
+			# An exclusive cutoff keeps or drops a different set of entries.
+			KeepIfGe(t) | DropIfGe(t) => {
+				if $before.model.keep_if(|(_, v)| v > t).len() != $before.model.keep_if(|(_, v)| v >= t).len() {
+					Star.mark!("mutant:exclusive cutoff")
+				}
+			}
+			KeepSharedWith(pairs) if pairs.is_empty() and !$before.model.is_empty() => Star.mark!("mutant:empty intersection")
 			_ => {}
 		}
-		$reserving = apply_op({ dict: $reserving, model: [], snapshots: [] }, op).dict
+		if $before.model.any(|(k, _)| k == 63) {
+			Star.mark!("highest key")
+		}
+		$before = { ..apply_op($before, op), snapshots: [] }
 	}
 	if !final.snapshots.is_empty() {
 		Star.mark!("retained")
@@ -440,6 +450,7 @@ cases = [
 	("growth", List.repeat(0.U8, 32).map_with_index(|_, i| Insert(i.to_u8_wrap(), i.to_u8_wrap()))),
 	("remove-neighbors", [Insert(1, 1), Insert(2, 2), Insert(3, 3), Remove(2), Reserve(0), Insert(4, 4), RemoveAllKeys([1, 4]), Reserve(200)]),
 	("keep-last", [Insert(1, 200), Insert(2, 3), KeepIfGe(100), Insert(3, 50), DropIfGe(100)]),
+	("boundaries", [Insert(63, 7), Insert(0, 9), DropIfGe(9), KeepSharedWith([])]),
 ]
 
 property = Fuzz.target_with!({
@@ -448,7 +459,7 @@ property = Fuzz.target_with!({
 	generator: ops_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "highest key", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve", "mutant:exclusive cutoff", "mutant:empty intersection"]))
 
 target = Star.suite([
 	property,
