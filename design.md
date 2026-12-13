@@ -5253,6 +5253,15 @@ includes the module's CheckedModule. Post-build consumers of checked modules
 reports, and they read checked modules through `ModuleState.checkedModule`,
 whose CheckedModule is not optional.
 
+Every report also carries a `Report.Cause`, chosen where the report is
+created: `source` when the compiler rejected a module's source text (syntax,
+naming, import, type or compile-time evaluation problems), and `build` for
+everything else (missing or unreadable files, unresolved packages, invalid
+invocations or configuration, unimplemented features, internal failures). A
+command that draws a conclusion from a failed build reads this field, never a
+report's title or text. `roc bump` is one: when every error in the old package
+has the `source` cause, it requires a major bump instead of failing.
+
 Workers carry source-read and type-check operational errors through the existing
 result channel as explicit stage/error data. The coordinator preserves the
 failing module's observed file state and records the failure for reporting, then
@@ -25862,6 +25871,13 @@ pairs are a bisimulation. To avoid comparing every distinct callback passed
 to a method with every earlier one, discovery indexes occurrences by their
 scheme nodes' outer constructors and distinct lambda symbols. Those must
 agree for equal occurrences; a matching index key never establishes equality.
+While one group's occurrences are classified, comparisons reuse each other's
+proofs. A pair of types an earlier successful comparison related is equal,
+so a later comparison skips it. A failed trial's members are unequal whatever
+was assumed around them, because a comparison reaches a mismatch only through
+pairs it compared and never through an assumption, so the same pairing is
+never tried again. Neither carries over to the next group: once a group is
+classified, its instances and classes change what its types resolve to.
 Equal occurrences are one instance, and
 each pair of types their comparison related becomes one class.
 
@@ -26625,6 +26641,15 @@ a pending diagnostic, so the evaluator reports the site's empirical failure
 whichever strategy lowered the root; every other failed test ends in a
 `crash` with the message `pattern match failed`, so both strategies report
 the same crash.
+
+String shapes overlap (`"ab"` matches both `"a${_}"` and `"${_}b"`), and a
+`str_match_set` takes only its first matching arm. A string row that can still
+fail after its string test passes (its guard, another column, or a refutable
+capture) therefore ends its test group whenever a later row of the group could
+match the same string with another shape, and the rows after it test again in
+the next group. Rows of one shape share an arm and retry each other in source
+order, and two different string literals never match the same string, so
+neither needs a split.
 
 A `str_match_set` tries its arms in order, and a backend may decide any group
 of arms together when the outcome equals trying them in order. The LLVM
@@ -29366,7 +29391,12 @@ For a low-level operation, ownership-transferring positions are exactly
 operand supplies a stored unit to the result, and emission may move its existing
 unit instead of retaining it. That entry unit is therefore spent on this path,
 just like an aggregate operand; it cannot also be promised back to the caller.
-Pure same-value aliases preserve this transfer identity. For a checked list
+Same-value bindings preserve this transfer identity: a pure alias, a list
+reinterpretation, a nominal wrap, a dynamic copy, and a string-pattern capture
+view, whose owned unit retains through the match source, so moving the capture
+into a result spends the source's entry unit. A binding defined more than once
+has an ambiguous same-value origin: a transfer of it rejects the capability
+when any of its definitions may carry the parameter. For a checked list
 replacement, success spends both the list and replacement item, while
 failure may restitute both untouched entry units. Ordinary borrowing reads
 continue to preserve the entry bit.
