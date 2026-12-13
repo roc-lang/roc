@@ -16351,17 +16351,23 @@ test "issue 13560: curried lambdas solve in linear work" {
 }
 
 /// A chain of `count` first-order `I64 -> I64` functions, each calling the
-/// one before it, with `main` calling the last one twice.
-fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize) std.mem.Allocator.Error![]u8 {
+/// one before it `calls` times, with `main` calling the last one twice.
+fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize, calls: usize) std.mem.Allocator.Error![]u8 {
     var source: std.ArrayList(u8) = .empty;
     errdefer source.deinit(allocator);
     for (0..count) |index| {
-        const def = if (index == 0)
-            try std.fmt.allocPrint(allocator, "f0 : I64 -> I64\nf0 = |x| x + 1\n\n", .{})
-        else
-            try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| f{d}(x) * 2 + f{d}(x + 1)\n\n", .{ index, index, index - 1, index - 1 });
-        defer allocator.free(def);
-        try source.appendSlice(allocator, def);
+        const head = try std.fmt.allocPrint(allocator, "f{d} : I64 -> I64\nf{d} = |x| ", .{ index, index });
+        defer allocator.free(head);
+        try source.appendSlice(allocator, head);
+        if (index == 0) {
+            try source.appendSlice(allocator, "x + 1");
+        } else for (0..calls) |call| {
+            if (call != 0) try source.appendSlice(allocator, " + ");
+            const term = try std.fmt.allocPrint(allocator, "f{d}(x + {d}) * 2", .{ index - 1, call });
+            defer allocator.free(term);
+            try source.appendSlice(allocator, term);
+        }
+        try source.appendSlice(allocator, "\n\n");
     }
     const main = try std.fmt.allocPrint(allocator, "main : I64\nmain = f{d}(3) + f{d}(4)\n", .{ count - 1, count - 1 });
     defer allocator.free(main);
@@ -16369,31 +16375,97 @@ fn firstOrderChainSource(allocator: std.mem.Allocator, count: usize) std.mem.All
     return try source.toOwnedSlice(allocator);
 }
 
+/// What solving a first-order program made: its types, its scheme nodes,
+/// and the instantiations references made beyond each binding group's own
+/// identity row.
+const FirstOrderSolve = struct {
+    types: usize,
+    scheme_nodes: usize,
+    reference_instantiations: usize,
+};
+
+fn firstOrderSolve(solved: *const postcheck.LambdaSolved.Ast.Program) TestError!FirstOrderSolve {
+    return .{
+        .types = solved.types.varCount(),
+        .scheme_nodes = solved.poly.scheme_nodes.items.len,
+        .reference_instantiations = solved.poly.instantiations.items.len - solved.binding_groups.count(),
+    };
+}
+
 // repro for https://github.com/roc-lang/roc/issues/13498
-// Functions that neither take, return, capture nor build callables, and make
-// only direct calls to such functions, need no lambda-set solving: Lambda
-// Solved does not generalize them into schemes, instantiate them at their
-// direct call sites, or solve their bodies into solved types. So a program
-// made only of them solves to the same number of solved types, scheme nodes
-// and instantiations however many such functions and calls it has.
+// A function with no function type in its signature or anywhere in its body,
+// that no function value names, needs no lambda-set solving (design.md
+// "First-Order Functions"): Lambda Solved leaves its body unsolved, gives it
+// no scheme, and instantiates nothing where it is called. Solving such a
+// program then makes no scheme nodes and no instantiations however many calls
+// it has, and the same number of solved types however much body each
+// function has.
 test "issue 13498: pure first-order functions bypass lambda-set solving" {
-    const allocator = std.testing.allocator;
-    var sizes: [3]SolvedSize = undefined;
-    for ([_]usize{ 4, 8, 16 }, &sizes) |count, *out| {
-        const source = try firstOrderChainSource(allocator, count);
-        defer allocator.free(source);
-        out.* = try inspectSolved(source, SolvedSize, solvedSize, .none);
+    for ([_]usize{ 4, 16 }) |count| {
+        var sizes: [2]FirstOrderSolve = undefined;
+        for ([_]usize{ 2, 8 }, &sizes) |calls, *out| {
+            const source = try firstOrderChainSource(std.testing.allocator, count, calls);
+            defer std.testing.allocator.free(source);
+            out.* = try inspectSolved(source, FirstOrderSolve, firstOrderSolve, .none);
+            try std.testing.expectEqual(@as(usize, 0), out.scheme_nodes);
+            try std.testing.expectEqual(@as(usize, 0), out.reference_instantiations);
+        }
+        try std.testing.expectEqual(sizes[0].types, sizes[1].types);
     }
-    var all_constant = true;
-    inline for (@typeInfo(SolvedSize).@"struct".field_names) |field_name| {
-        const small = @field(sizes[0], field_name);
-        const medium = @field(sizes[1], field_name);
-        const large = @field(sizes[2], field_name);
-        const constant = small == medium and medium == large;
-        if (!constant) std.debug.print("issue 13498 {s} grew with first-order functions: {d}->{d}->{d}\n", .{ field_name, small, medium, large });
-        all_constant = all_constant and constant;
-    }
-    try std.testing.expect(all_constant);
+}
+
+// design.md "First-Order Functions": a function whose signature holds no
+// function type still has its body solved when that body builds a closure or
+// calls a higher-order function, when a function value names it, or when one
+// of its tag rows is joined into a wider row. Every other first-order
+// function, tag unions included, is left unsolved, and the program computes
+// the same values either way.
+test "issue 13498: first-order bypass keeps closures, function values and row joins" {
+    try expectOptimizedDbgEvents(
+        \\double : I64 -> I64
+        \\double = |x| x * 2
+        \\
+        \\with_closure : I64 -> I64
+        \\with_closure = |n| List.fold(List.map([n, n + 1], |v| v + n), 0, |acc, v| acc + v)
+        \\
+        \\apply : (I64 -> I64), I64 -> I64
+        \\apply = |f, x| f(x)
+        \\
+        \\Size : [Small, Big(I64)]
+        \\
+        \\classify : I64 -> Size
+        \\classify = |n| if n > 10 { Big(n) } else { Small }
+        \\
+        \\size_value : Size -> I64
+        \\size_value = |size|
+        \\    match size {
+        \\        Small => 0
+        \\        Big(n) => n
+        \\    }
+        \\
+        \\widen : I64 -> [Huge, ..]
+        \\widen = |n| if n > 100 { Huge } else { classify(n) }
+        \\
+        \\widened_value : I64 -> I64
+        \\widened_value = |n|
+        \\    match widen(n) {
+        \\        Huge => 1000
+        \\        Small => 0
+        \\        Big(k) => k
+        \\    }
+        \\
+        \\main : I64
+        \\main = {
+        \\    dbg double(3)
+        \\    dbg with_closure(2)
+        \\    dbg apply(double, 5)
+        \\    dbg size_value(classify(20))
+        \\    dbg size_value(classify(1))
+        \\    dbg widened_value(500)
+        \\    dbg widened_value(50)
+        \\    0
+        \\}
+    , &.{ "6", "9", "10", "20", "0", "1000", "50" });
 }
 
 /// How the instances of a definer group classify the references its bodies

@@ -271,6 +271,9 @@ pub const WorkCounters = struct {
     lambda_copies: u64 = 0,
     /// Members offered to final ordering, including already ordered spans.
     ordered_members: u64 = 0,
+    /// Binding groups whose bodies the solve left unsolved, as first-order
+    /// (design.md "First-Order Functions").
+    bypassed_groups: u64 = 0,
     /// Binding groups given a nonempty scheme, and their scheme nodes.
     generic_groups: u64 = 0,
     scheme_nodes: u64 = 0,
@@ -359,12 +362,19 @@ fn runWith(
     var program = Ast.Program.init(allocator, lifted);
     errdefer program.deinit();
     try OwnCaptures.run(&program.lifted);
-    program.binding_groups = try program.lifted.bindingGroups(allocator);
+    var masks = try computeReachabilityMasks(allocator, program.lifted.view().types);
+    var masks_owned = true;
+    errdefer if (masks_owned) masks.deinit(allocator);
+    program.binding_groups = try program.lifted.bindingGroupsClassified(allocator, .{
+        .contains_callable = &masks.contains_callable,
+        .contains_tag_row = &masks.contains_tag_row,
+    });
     if (@import("builtin").mode == .debug) try verifyGroupOwnedLocals(allocator, &program.lifted, program.binding_groups);
 
     var counters: WorkCounters = .{};
     const counted = diagnostics.isSet(.lambda_solve_stats);
-    var solver = try solveProgram(allocator, &program, order, if (counted) &counters else null, timing);
+    masks_owned = false;
+    var solver = try solveProgramWithMasks(allocator, &program, masks, order, if (counted) &counters else null, timing);
     defer solver.deinit();
     try Instances.discover(allocator, &program, solver.imageSource());
     if (counted) {
@@ -415,9 +425,16 @@ fn verifyGroupOwnedLocals(allocator: Allocator, lifted: *const Lifted.Program, g
 /// solved again with every row-joined Monotype (`closeRowJoinedTypes`) cloned
 /// per occurrence.
 fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, counters: ?*WorkCounters, timing: ?*Timing) Common.LowerError!Solver {
+    return try solveProgramWithMasks(allocator, program, try computeReachabilityMasks(allocator, program.lifted.view().types), order, counters, timing);
+}
+
+/// `solveProgram` with the program's `ReachabilityMasks`, which the solve
+/// takes ownership of.
+fn solveProgramWithMasks(allocator: Allocator, program: *Ast.Program, owned_masks: ReachabilityMasks, order: BodyOrder, counters: ?*WorkCounters, timing: ?*Timing) Common.LowerError!Solver {
     var step_started: i96 = if (timing) |active| active.now() else 0;
+    var masks = owned_masks;
     var row_joined = joins: {
-        var sharing = try Solver.init(allocator, program);
+        var sharing = try Solver.initWithMasks(allocator, program, masks);
         errdefer sharing.deinit();
         sharing.counters = counters;
         sharing.body_order = order;
@@ -436,16 +453,20 @@ fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, c
             if (timing) |active| _ = active.lap(step_started, &active.solve_ns);
             return sharing;
         }
+        masks = sharing.takeMasks();
         sharing.deinit();
         break :joins sides;
     };
     var solver = init: {
         errdefer row_joined.deinit(allocator);
-        program.resetSolution();
-        if (counters) |counted| counted.* = .{ .body_solves = counted.body_solves };
-        try closeRowJoinedTypes(allocator, program, &row_joined);
+        {
+            errdefer masks.deinit(allocator);
+            program.resetSolution();
+            if (counters) |counted| counted.* = .{ .body_solves = counted.body_solves };
+            try closeRowJoinedTypes(allocator, program, &masks.contains_tag_row, &row_joined);
+        }
         if (timing) |active| step_started = active.lap(step_started, &active.analysis_ns);
-        break :init try Solver.init(allocator, program);
+        break :init try Solver.initWithMasks(allocator, program, masks);
     };
     errdefer solver.deinit();
     solver.body_order = order;
@@ -461,11 +482,9 @@ fn solveProgram(allocator: Allocator, program: *Ast.Program, order: BodyOrder, c
 /// Close the row-bearing Monotypes a sharing solve recorded (`solveProgram`)
 /// over structurally equal Monotypes and over every type containing one,
 /// giving the Monotypes whose rows a row join can change.
-fn closeRowJoinedTypes(allocator: Allocator, program: *Ast.Program, found: *std.DynamicBitSetUnmanaged) Common.LowerError!void {
+fn closeRowJoinedTypes(allocator: Allocator, program: *Ast.Program, contains_tag_row: *const std.DynamicBitSetUnmanaged, found: *std.DynamicBitSetUnmanaged) Common.LowerError!void {
     const lifted_types = &program.lifted.types;
     const view = lifted_types.view();
-    var rows = try computeReachabilityMasks(allocator, view);
-    defer rows.deinit(allocator);
 
     // A structurally equal Monotype under another id is the same type to
     // unification, so it joins exactly where this one does.
@@ -475,7 +494,7 @@ fn closeRowJoinedTypes(allocator: Allocator, program: *Ast.Program, found: *std.
     while (joined.next()) |index| {
         try joined_digests.put(lifted_types.equalityDigest(&program.lifted.names, @fromBackingInt(@intCast(index))), {});
     }
-    var row_types = rows.contains_tag_row.iterator(.{});
+    var row_types = contains_tag_row.iterator(.{});
     while (row_types.next()) |index| {
         if (found.isSet(index)) continue;
         if (joined_digests.contains(lifted_types.equalityDigest(&program.lifted.names, @fromBackingInt(@intCast(index))))) found.set(index);
@@ -542,6 +561,9 @@ const Solver = struct {
     /// Set only while the sharing solve of `solveProgram` relates bodies:
     /// the Monotypes a unification related to a different Monotype.
     join_sides: ?std.DynamicBitSetUnmanaged = null,
+    /// Per binding group: whether this solve leaves its bodies unsolved
+    /// (`bypassesGroup`, design.md "First-Order Functions").
+    bypassed_groups: std.DynamicBitSetUnmanaged = .{},
     /// Finalization's clone of each lifted Monotype, shared by every
     /// untouched leaf of it.
     shared_clones: collections.DenseMap(MonoType.TypeId, Type.TypeVarId),
@@ -709,6 +731,14 @@ const Solver = struct {
     };
 
     fn init(allocator: Allocator, program: *Ast.Program) Allocator.Error!Solver {
+        return try initWithMasks(allocator, program, try computeReachabilityMasks(allocator, program.lifted.view().types));
+    }
+
+    /// A solver of `program`, taking ownership of `owned_masks`, the
+    /// program's `ReachabilityMasks`, even when it fails.
+    fn initWithMasks(allocator: Allocator, program: *Ast.Program, owned_masks: ReachabilityMasks) Allocator.Error!Solver {
+        var masks = owned_masks;
+        errdefer masks.deinit(allocator);
         const lifted = program.lifted.view();
 
         // `solveBodies` types every local before anything reads one.
@@ -730,9 +760,6 @@ const Solver = struct {
 
         var generated_backing_pats = try std.DynamicBitSetUnmanaged.initEmpty(allocator, lifted.pats.len);
         errdefer generated_backing_pats.deinit(allocator);
-
-        var masks = try computeReachabilityMasks(allocator, lifted.types);
-        errdefer masks.deinit(allocator);
 
         const row_joined = try std.DynamicBitSetUnmanaged.initEmpty(allocator, lifted.types.types.len);
 
@@ -840,6 +867,7 @@ const Solver = struct {
         self.shared_clones.deinit();
         self.leaf_origins.deinit();
         if (self.join_sides) |*sides| sides.deinit(self.allocator);
+        self.bypassed_groups.deinit(self.allocator);
         self.row_joined.deinit(self.allocator);
         self.contains_tag_row.deinit(self.allocator);
         self.contains_callable.deinit(self.allocator);
@@ -864,6 +892,22 @@ const Solver = struct {
     fn setRowJoined(self: *Solver, row_joined: std.DynamicBitSetUnmanaged) void {
         self.row_joined.deinit(self.allocator);
         self.row_joined = row_joined;
+    }
+
+    /// Give up the program's `ReachabilityMasks`, for the next solver of
+    /// the same program.
+    fn takeMasks(self: *Solver) ReachabilityMasks {
+        const masks: ReachabilityMasks = .{
+            .contains_callable = self.contains_callable,
+            .contains_tag_row = self.contains_tag_row,
+            .reaches_cycle = self.reaches_cycle,
+            .cycle_components = self.cycle_components,
+        };
+        self.contains_callable = .{};
+        self.contains_tag_row = .{};
+        self.reaches_cycle = .{};
+        self.cycle_components = &.{};
+        return masks;
     }
 
     fn solve(self: *Solver) Allocator.Error!void {
@@ -900,8 +944,12 @@ const Solver = struct {
         self.countWork(.functions, self.lifted.fns.len);
         const groups = self.program.binding_groups;
         if (groups.fns.len != self.lifted.fns.len) Common.invariant("Lambda Solved binding groups did not cover every lifted function");
+        try self.findBypassedGroups();
         if (self.body_order == .fn_ids) {
-            for (self.lifted.fns, 0..) |fn_, index| try self.solveFn(@fromBackingInt(@intCast(@as(u32, @intCast(index)))), fn_);
+            for (self.lifted.fns, 0..) |fn_, index| {
+                if (self.bypassed_groups.isSet(self.program.poly.fn_groups.items[index])) continue;
+                try self.solveFn(@fromBackingInt(@intCast(@as(u32, @intCast(index)))), fn_);
+            }
             try self.finishBindingGroup(groups.fns);
             return;
         }
@@ -909,6 +957,13 @@ const Solver = struct {
             const group = groups.group(group_index);
             self.beginGroup(@intCast(group_index));
             if (self.generalizing) try self.claimFunctionTypes(@intCast(group_index), group);
+            if (self.bypassed_groups.isSet(group_index)) {
+                // Solving would relate only types that are one shared clone
+                // wherever they occur, and give the group an empty scheme;
+                // finalization types its bodies (`finishSolve`).
+                try self.finishBindingGroup(group);
+                continue;
+            }
             if (self.body_order == .binding_groups_reversed) {
                 var index = group.len;
                 while (index > 0) {
@@ -925,6 +980,76 @@ const Solver = struct {
         }
         self.current_group = null;
         self.program.types.escape_watch = null;
+    }
+
+    /// Decide which binding groups this solve leaves unsolved
+    /// (`bypassesGroup`).
+    fn findBypassedGroups(self: *Solver) Allocator.Error!void {
+        const groups = self.program.binding_groups;
+        self.bypassed_groups.deinit(self.allocator);
+        self.bypassed_groups = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, groups.count());
+        // Groups taken without `TypeClasses` classify no function.
+        if (groups.first_order.bit_length == 0) return;
+        for (0..groups.count()) |group_index| {
+            if (!try self.bypassesGroup(groups.group(group_index))) continue;
+            self.bypassed_groups.set(group_index);
+            self.countWork(.bypassed_groups, 1);
+            if (@import("builtin").mode == .debug) for (groups.group(group_index)) |fn_id| try self.verifyBypassedLocals(fn_id);
+        }
+    }
+
+    /// Whether solving the group of `fns` cannot change any type and gives
+    /// it an empty scheme, so its bodies need no solving (design.md
+    /// "First-Order Functions"). Each function must be first-order: no
+    /// function type in any of its types, so no lambda set, and no `fn_ref`
+    /// naming it, so its own lambda set is never read. Every type it has
+    /// must also be one shared clone wherever it occurs, which it is when it
+    /// holds no tag row a join can change. A sharing solve finds the joins
+    /// by relating bodies, so it leaves unsolved only functions with no tag
+    /// row; a solve after it knows the row-joined Monotypes.
+    fn bypassesGroup(self: *Solver, fns: []const Lifted.FnId) Allocator.Error!bool {
+        const groups = self.program.binding_groups;
+        for (fns) |fn_id| {
+            const raw = @backingInt(fn_id);
+            if (!groups.first_order.isSet(raw)) return false;
+            if (groups.row_free.isSet(raw)) continue;
+            if (self.join_sides != null) return false;
+            if (self.fnReachesRowJoined(fn_id)) return false;
+        }
+        return true;
+    }
+
+    /// Whether a row-joined Monotype is a type of function `fn_id`: of an
+    /// argument, a capture slot, its result, or an expression of its body,
+    /// as the walk that found the binding groups recorded them
+    /// (`Lifted.BindingGroups.rowTypes`). Row joins mark every Monotype
+    /// containing a joined one, so a local or pattern of such a type is the
+    /// type of an expression that reads or produces it.
+    fn fnReachesRowJoined(self: *Solver, fn_id: Lifted.FnId) bool {
+        for (self.program.binding_groups.rowTypes(fn_id)) |ty| {
+            if (self.row_joined.isSet(@backingInt(ty))) return true;
+        }
+        return false;
+    }
+
+    /// Debug builds: every local an unsolved function names has a type its
+    /// classification covers, one with no function type and no tag row a
+    /// join can change.
+    fn verifyBypassedLocals(self: *Solver, fn_id: Lifted.FnId) Allocator.Error!void {
+        const Visitor = struct {
+            solver: *Solver,
+
+            pub fn bindLocal(visitor: *@This(), local: Lifted.LocalId) Allocator.Error!void {
+                const solver = visitor.solver;
+                const ty = @backingInt(solver.lifted.locals[@backingInt(local)].ty);
+                if (solver.contains_callable.isSet(ty)) Common.invariant("an unsolved first-order function names a local holding a function");
+                if (solver.contains_tag_row.isSet(ty) and (solver.join_sides != null or solver.row_joined.isSet(ty))) {
+                    Common.invariant("an unsolved first-order function names a local holding a tag row a join can change");
+                }
+            }
+        };
+        var visitor: Visitor = .{ .solver = self };
+        try self.program.lifted.visitFnLocals(self.allocator, fn_id, &visitor);
     }
 
     /// Apply the erasure requirements a binding group's own types carry once
