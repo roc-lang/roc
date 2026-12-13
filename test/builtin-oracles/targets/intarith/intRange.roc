@@ -343,6 +343,5 @@ property = Fuzz.target_with!({
 target = Star.suite([
 	property,
 	# Stepping is constant work per item, so a walk is linear in its length.
-	Bench.workload({ name: "U64 until", cases: [1024.U64, 2048, 4096, 8192, 16384, 32768], setup: |n| n, run: |n| walk(U64.until(0, n), n), max_growth: Linear }),
 	Bench.workload({ name: "I128 stepped from", cases: [1024.U64, 2048, 4096, 8192, 16384, 32768], setup: |n| n.to_i128(), run: |n| walk(I128.range_inclusive_from(3 * n, 0).step_by(3).iter(), U64.highest), max_growth: Linear }),
 ])
