@@ -56,3 +56,59 @@ fn expectLambdaDebugNames(lowered: *const lir.CheckedPipeline.LoweredProgram) ha
         try std.testing.expect(found);
     }
 }
+
+/// The harness's platform header puts the first line of a test's source at
+/// line 8 of the module.
+const local_functions_source =
+    \\scaled : List(U64), U64 -> List(U64)
+    \\scaled = |xs, k| {
+    \\    helper = |x| x * k + 1
+    \\    pure = |x| x + 1
+    \\    xs.map(|x| helper(pure(x))).map(|y| List.len(List.map([y], |z| z + k)))
+    \\}
+    \\
+    \\main! = |args| {
+    \\    n = args.len() + 1000
+    \\    xs = List.repeat(3, n)
+    \\    echo!(scaled(xs, n).len().to_str())
+    \\    Ok({})
+    \\}
+;
+
+const local_function_names = [_][]const u8{
+    // A capturing local function, lifted as a nested procedure.
+    "scaled.helper",
+    // A local function capturing nothing, promoted to a procedure of its own.
+    "scaled.pure",
+    "scaled.lambda@12:12",
+    "scaled.lambda@12:37",
+    // A lambda inside another lambda is named after the nearest enclosing
+    // procedure that has a name of its own.
+    "scaled.lambda@12:64",
+};
+
+test "issue 13609: local functions and lambdas carry their source names (lss)" {
+    try harness.runLoweredInspection(local_functions_source, .{ .specialization_strategy = .lss }, expectLocalFunctionNames);
+}
+
+test "issue 13609: local functions and lambdas carry their source names (boxy)" {
+    try harness.runLoweredInspection(local_functions_source, .{ .specialization_strategy = .boxy }, expectLocalFunctionNames);
+}
+
+fn expectLocalFunctionNames(lowered: *const lir.CheckedPipeline.LoweredProgram) harness.LowerToLirHarnessError!void {
+    const store = &lowered.lir_result.store;
+    for (local_function_names) |expected| {
+        var found = false;
+        for (0..store.getProcSpecs().len) |index| {
+            const name = store.procDebugName(@fromBackingInt(@intCast(index))) orelse continue;
+            if (std.mem.eql(u8, name, expected)) found = true;
+        }
+        if (!found) {
+            std.debug.print("no procedure named `{s}`; procedure debug names:\n", .{expected});
+            for (0..store.getProcSpecs().len) |index| {
+                std.debug.print("  {d}: {s}\n", .{ index, store.procDebugName(@fromBackingInt(@intCast(index))) orelse "(none)" });
+            }
+        }
+        try std.testing.expect(found);
+    }
+}

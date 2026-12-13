@@ -18994,11 +18994,19 @@ pub const NestedProcSite = struct {
     direct_calls_only: bool = false,
     checked_expr: collections.OptionalId(CIR.Expr.Idx),
     checked_pattern: collections.OptionalId(CIR.Pattern.Idx),
+    /// The procedure's source name (design.md "Procedure Source Names"):
+    /// the name of the nearest enclosing procedure that has a name of its
+    /// own, a dot, and then the binder a local function is declared with or,
+    /// for a lambda bound to no name, `lambda@<line>:<column>` of the lambda.
+    /// A site a defaulted field's expression owns has no enclosing procedure,
+    /// so its name is the part after the dot alone. `fromTemplates` names
+    /// every site it records.
+    source_name: collections.OptionalId(canonical.ExportNameId) = .none,
 };
 
 comptime {
     std.debug.assert(@sizeOf(CheckedExhaustivenessSite) == 84);
-    std.debug.assert(@sizeOf(NestedProcSite) == 84);
+    std.debug.assert(@sizeOf(NestedProcSite) == 88);
 }
 
 /// Public `NestedProcSiteTable` declaration.
@@ -19020,6 +19028,7 @@ pub const NestedProcSiteTable = struct {
     pub fn fromTemplates(
         allocator: Allocator,
         owner_artifact: canonical.ArtifactRef,
+        names: *canonical.CanonicalNameStore,
         bodies: *const CheckedBodies,
         default_exprs: []const CIR.Expr.Idx,
         compile_time_roots: *const CompileTimeRootTable,
@@ -19081,6 +19090,8 @@ pub const NestedProcSiteTable = struct {
             builder.beginScan();
             try builder.scanExpr(default, .{ .default_root = default }, false);
         }
+
+        try builder.nameProcedures(names, templates);
 
         const sites = try builder.sites.toOwnedSlice(allocator);
         errdefer allocator.free(sites);
@@ -19640,6 +19651,31 @@ pub const CheckedProcedureTemplateTable = struct {
         return self.templates.items()[@backingInt(id)];
     }
 
+    /// The name the programmer gave template `id`'s procedure, if it has
+    /// one (design.md "Procedure Source Names"): a promoted local
+    /// procedure's from its entry in `promoted`, and any other template's
+    /// export name. `names` is the module's canonical name store.
+    pub fn sourceName(self: *const CheckedProcedureTemplateTable, names: anytype, id: canonical.CheckedProcedureTemplateId) ?canonical.ExportNameId {
+        const proc_base = names.procBase(self.get(id).proc_base);
+        return switch (proc_base.kind) {
+            .promoted_local => self.promotedEntry(id).source_name.get() orelse
+                checkedArtifactInvariant("a promoted local procedure had no source name", .{}),
+            .checked_source, .hosted_wrapper, .intrinsic_wrapper, .entry_wrapper => proc_base.export_name.get(),
+        };
+    }
+
+    /// Promoted template `id`'s entry in `promoted`, which lists templates
+    /// in ascending order.
+    fn promotedEntry(self: *const CheckedProcedureTemplateTable, id: canonical.CheckedProcedureTemplateId) PromotedProcedureTemplateEntry {
+        const entries = self.promoted.items();
+        const index = std.sort.binarySearch(PromotedProcedureTemplateEntry, entries, id, struct {
+            fn order(target: canonical.CheckedProcedureTemplateId, entry: PromotedProcedureTemplateEntry) std.math.Order {
+                return std.math.order(@backingInt(target), @backingInt(entry.template.template));
+            }
+        }.order) orelse checkedArtifactInvariant("a promoted local procedure's template had no promoted entry", .{});
+        return entries[index];
+    }
+
     pub fn view(self: *const CheckedProcedureTemplateTable) CheckedProcedureTemplateTableView {
         return .{ .templates = self.templates.items() };
     }
@@ -19917,6 +19953,20 @@ const NestedProcSiteBuilder = struct {
     /// Expressions whose whole subtree records nothing
     /// (`skippableInertExprs`), so their subtrees are not scanned.
     inert: ?*const std.DynamicBitSetUnmanaged = null,
+    /// Each lambda or closure a declaration binds to a plain name, by the
+    /// expression, with that binder: the procedure's source name ends in it.
+    named_procs: std.AutoHashMapUnmanaged(CIR.Expr.Idx, CIR.Pattern.Idx) = .empty,
+    /// Each promoted local procedure's binder, with the procedure whose body
+    /// declares it: the procedure's source name begins with that one's.
+    promoted_parents: std.AutoHashMapUnmanaged(CIR.Pattern.Idx, SourceNameParent) = .empty,
+
+    /// The procedure whose source name a nested procedure's begins with.
+    const SourceNameParent = union(enum) {
+        template: canonical.CheckedProcedureTemplateId,
+        site: u32,
+        /// A defaulted field's expression, which no procedure encloses.
+        none,
+    };
 
     const LocalProcUse = struct {
         binder: CIR.Pattern.Idx,
@@ -19970,6 +20020,8 @@ const NestedProcSiteBuilder = struct {
         self.selected_procs.deinit(self.allocator);
         self.callee_lookups.deinit(self.allocator);
         self.local_proc_uses.deinit(self.allocator);
+        self.named_procs.deinit(self.allocator);
+        self.promoted_parents.deinit(self.allocator);
         self.work.deinit(self.allocator);
     }
 
@@ -20360,11 +20412,20 @@ const NestedProcSiteBuilder = struct {
         const children = self.beginChildren();
         switch (self.bodies.statementData(statement_id)) {
             .decl => |decl| {
+                const value_kind = self.bodies.exprDataKind(decl.expr);
+                if (self.bodies.patternDataKind(decl.pattern) == .assign and (value_kind == .lambda or value_kind == .closure)) {
+                    try self.named_procs.put(self.allocator, decl.expr, decl.pattern);
+                }
                 try self.pushPattern(decl.pattern, owner);
                 try self.pushExpr(decl.expr, owner);
             },
             // The promoted procedure's sites belong to its own template.
-            .promoted_proc => {},
+            .promoted_proc => |promoted| try self.promoted_parents.put(self.allocator, promoted.pattern, if (self.open_sites.getLastOrNull()) |site|
+                .{ .site = @backingInt(site) }
+            else switch (owner) {
+                .template => |template| .{ .template = template.template },
+                .default_root => .none,
+            }),
             .var_ => |var_| {
                 try self.pushPattern(var_.pattern, owner);
                 try self.pushExpr(var_.expr, owner);
@@ -20408,6 +20469,153 @@ const NestedProcSiteBuilder = struct {
             => {},
         }
         self.endChildren(children);
+    }
+
+    /// A procedure `nameProcedures` names: a site, or a template.
+    const NamedProc = union(enum) {
+        site: u32,
+        template: u32,
+    };
+
+    /// Give every recorded site, and every promoted local procedure's
+    /// template, its source name (`NestedProcSite.source_name`,
+    /// `PromotedProcedureTemplateEntry.source_name`). A name begins with its
+    /// parent's: a site's parent is the nearest enclosing site a declaration
+    /// binds to a name, or else its owner's template, and a promoted
+    /// procedure's is the procedure whose body declares it. Each unnamed
+    /// chain is walked up to a named procedure, then named back down, so
+    /// every parent is named before its children.
+    fn nameProcedures(
+        self: *NestedProcSiteBuilder,
+        names: *canonical.CanonicalNameStore,
+        templates: *CheckedProcedureTemplateTable,
+    ) Allocator.Error!void {
+        const template_items = templates.templates.items();
+        const site_names = try self.allocator.alloc(?canonical.ExportNameId, self.sites.items.len);
+        defer self.allocator.free(site_names);
+        @memset(site_names, null);
+        const template_names = try self.allocator.alloc(?canonical.ExportNameId, template_items.len);
+        defer self.allocator.free(template_names);
+        var named_template_set = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, template_items.len);
+        defer named_template_set.deinit(self.allocator);
+        var promoted_patterns = std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx).empty;
+        defer promoted_patterns.deinit(self.allocator);
+        for (templates.promoted.items()) |entry| try promoted_patterns.put(self.allocator, @backingInt(entry.template.template), entry.pattern);
+        for (template_items, 0..) |template, index| {
+            if (promoted_patterns.contains(@intCast(index))) continue;
+            template_names[index] = names.procBase(template.proc_base).export_name.get();
+            named_template_set.set(index);
+        }
+
+        var chain = std.ArrayList(NamedProc).empty;
+        defer chain.deinit(self.allocator);
+        var text = std.ArrayList(u8).empty;
+        defer text.deinit(self.allocator);
+        const all_sites = self.sites.items.len;
+        for (0..all_sites + template_items.len) |index| {
+            const start: NamedProc = if (index < all_sites) .{ .site = @intCast(index) } else .{ .template = @intCast(index - all_sites) };
+            chain.clearRetainingCapacity();
+            var current: ?NamedProc = start;
+            while (current) |proc| {
+                const named = switch (proc) {
+                    .site => |site| site_names[site] != null,
+                    .template => |template| named_template_set.isSet(template),
+                };
+                if (named) break;
+                try chain.append(self.allocator, proc);
+                current = self.sourceNameParent(proc, &promoted_patterns);
+            }
+            while (chain.pop()) |proc| {
+                text.clearRetainingCapacity();
+                const parent_name: ?canonical.ExportNameId = if (self.sourceNameParent(proc, &promoted_patterns)) |parent| switch (parent) {
+                    .site => |site| site_names[site].?,
+                    .template => |template| template_names[template],
+                } else null;
+                if (parent_name) |parent| {
+                    try text.appendSlice(self.allocator, names.exportNameText(parent));
+                    try text.append(self.allocator, '.');
+                }
+                switch (proc) {
+                    .site => |site| {
+                        const expr = self.sites.items[site].checked_expr.get() orelse
+                            checkedArtifactInvariant("a nested procedure site had no expression", .{});
+                        if (self.named_procs.get(expr)) |binder| {
+                            try text.appendSlice(self.allocator, self.binderText(binder));
+                        } else {
+                            try self.appendLambdaPosition(&text, expr);
+                        }
+                        site_names[site] = try names.internExportName(text.items);
+                    },
+                    .template => |template| {
+                        const binder = promoted_patterns.get(template) orelse
+                            checkedArtifactInvariant("an unnamed procedure template was not a promoted local procedure", .{});
+                        try text.appendSlice(self.allocator, self.binderText(binder));
+                        template_names[template] = try names.internExportName(text.items);
+                        named_template_set.set(template);
+                    },
+                }
+            }
+        }
+
+        for (self.sites.items, site_names) |*site, name| site.source_name = .of(name.?);
+        for (templates.promoted.items()) |*entry| entry.source_name = .of(template_names[@backingInt(entry.template.template)].?);
+    }
+
+    /// The procedure whose source name `proc`'s begins with, or null when
+    /// none does: `nameProcedures` describes which.
+    fn sourceNameParent(
+        self: *const NestedProcSiteBuilder,
+        proc: NamedProc,
+        promoted_patterns: *const std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx),
+    ) ?NamedProc {
+        switch (proc) {
+            .site => |site| {
+                var enclosing = self.site_parents.items[site].get();
+                while (enclosing) |parent| {
+                    const parent_expr = self.sites.items[@backingInt(parent)].checked_expr.get() orelse
+                        checkedArtifactInvariant("a nested procedure site had no expression", .{});
+                    if (self.named_procs.contains(parent_expr)) return .{ .site = @backingInt(parent) };
+                    enclosing = self.site_parents.items[@backingInt(parent)].get();
+                }
+                return switch (self.sites.items[site].owner) {
+                    .template => |template| .{ .template = @backingInt(template.template) },
+                    .default_root => null,
+                };
+            },
+            .template => |template| {
+                const binder = promoted_patterns.get(template) orelse return null;
+                const parent = self.promoted_parents.get(binder) orelse
+                    checkedArtifactInvariant("a promoted local procedure's declaration was never scanned", .{});
+                return switch (parent) {
+                    .site => |site| .{ .site = site },
+                    .template => |owner| .{ .template = @backingInt(owner) },
+                    .none => null,
+                };
+            },
+        }
+    }
+
+    fn binderText(self: *const NestedProcSiteBuilder, binder: CIR.Pattern.Idx) []const u8 {
+        const pattern = self.bodies.env.store.getPattern(binder);
+        if (pattern != .assign) checkedArtifactInvariant("a named procedure's binder was not a plain name", .{});
+        return self.bodies.env.common.idents.getText(pattern.assign.ident);
+    }
+
+    /// Append `lambda@<line>:<column>` (both counted from 1) for the lambda
+    /// at `expr`, or `lambda` alone when it is in staged wiring rather than
+    /// the user's source.
+    fn appendLambdaPosition(self: *const NestedProcSiteBuilder, text: *std.ArrayList(u8), expr: CIR.Expr.Idx) Allocator.Error!void {
+        try text.appendSlice(self.allocator, "lambda");
+        const env = self.bodies.env;
+        const line_starts = env.common.getLineStartsAll();
+        const region = self.bodies.exprRegion(expr);
+        if (line_starts.len == 0 or region.isEmpty()) return;
+        const offset = region.start.offset;
+        const line = base.RegionInfo.lineIdx(line_starts, offset);
+        const column = base.RegionInfo.columnIdx(line_starts, line, offset) catch
+            checkedArtifactInvariant("a lambda's region resolved to an invalid line and column", .{});
+        const user_line = if (env.staged_source_map) |map| map.userLineIdx(line, offset) orelse return else line;
+        try text.print(self.allocator, "@{d}:{d}", .{ user_line + 1, column + 1 });
     }
 
     /// Enter the body of the site `addSite` just recorded.
@@ -39049,6 +39257,7 @@ pub fn publishFromTypedModule(
     var nested_proc_sites = try NestedProcSiteTable.fromTemplates(
         allocator,
         owner_artifact,
+        &canonical_names,
         &publicationBodies(module_env, &canonical_names, &checked_type_publication, analyses, resolved_tables),
         default_exprs,
         &compile_time_roots,

@@ -5168,18 +5168,25 @@ pub fn run(allocator: Allocator, input: Input) Allocator.Error!Output {
             },
             .template => |key| blk: {
                 const view = program.module(key.module);
-                const template = view.view.checked_procedure_templates.templates.items()[@backingInt(key.template)];
                 const names = view.nameStore();
-                const export_name = names.procBase(template.proc_base).export_name.get() orelse break :blk switch (key.binding) {
+                const source_name = view.view.checked_procedure_templates.sourceName(names, key.template) orelse break :blk switch (key.binding) {
                     .generic => "boxy.template",
                     .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "boxy.template{s}", .{item.nameSuffix()}),
                 };
                 break :blk switch (key.binding) {
-                    .generic => names.exportNameText(export_name),
-                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(export_name), item.nameSuffix() }),
+                    .generic => names.exportNameText(source_name),
+                    .list_int => |item| try std.fmt.allocPrint(program.arena.allocator(), "{s}{s}", .{ names.exportNameText(source_name), item.nameSuffix() }),
                 };
             },
-            inline .adapter, .default, .lambda, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
+            // A lambda's worker carries its nested procedure site's source name.
+            .lambda => |key| blk: {
+                const site_index = (try program.nestedProcSite(key.module, key.expr)) orelse
+                    invariant("a lambda or closure has no nested procedure site");
+                const view = program.module(key.module);
+                const site = view.view.nested_proc_sites.sites.items()[site_index];
+                break :blk view.nameStore().exportNameText(site.source_name.get() orelse invariant("a checked nested procedure site had no source name"));
+            },
+            inline .adapter, .default, .method_entry, .structural, .structural_map, .root, .static_data, .inline_literal, .crash_dictionary, .convert, .literal_thunk, .root_slot, .root_restore, .callable_eval_entry => |_, kind| "boxy." ++ @tagName(kind),
         };
         try program.result.store.setProcDebugName(worker.proc, name);
     }
