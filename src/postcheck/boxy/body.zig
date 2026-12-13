@@ -8052,9 +8052,14 @@ pub const Builder = struct {
         if (recorded and subst.len != first_node) invariant("a call's checked substitution differs from its target's scheme");
         const bound = try self.allocator.alloc(TypeId, target.scheme_vars.len);
         errdefer self.allocator.free(bound);
-        // A row variable takes its open row's remainder of the call's row
-        // representative, whose layout the caller's values have (design.md
-        // "Row Joins").
+        // A variable takes the type the checker recorded for it at this use.
+        // One variable can extend several rows of the signature that name
+        // different tags, and at a use it can hold a tag a row it extends
+        // already names (a `?` composition's tail, design.md "Row Union
+        // Normalization"), so no remainder of one row of the call's type
+        // stands for it. Without a recorded instantiation, a row variable
+        // takes its open row's remainder of the call's row representative,
+        // whose layout the caller's values have (design.md "Row Joins").
         const row_vars = try self.allocator.alloc(bool, target.scheme_vars.len);
         defer self.allocator.free(row_vars);
         @memset(row_vars, false);
@@ -8071,16 +8076,16 @@ pub const Builder = struct {
         if (!recorded and related.len != 0) try self.program.relateThroughTargetRequirements(callee, related);
         for (bound, 0..) |*slot, index| {
             const ty = if (index < related.len) related[index].get() else null;
+            if (index < first_node and recorded and self.view.types().payloadTag(subst[index]) != .err) {
+                slot.* = try self.convert(subst[index]);
+                continue;
+            }
             if (row_vars[index] and ty != null) {
                 slot.* = ty.?;
                 continue;
             }
             if (index >= first_node) {
                 slot.* = try self.program.store.emptyRecord();
-                continue;
-            }
-            if (recorded and self.view.types().payloadTag(subst[index]) != .err) {
-                slot.* = try self.convert(subst[index]);
                 continue;
             }
             slot.* = ty orelse try self.program.converter().sealedScheme(target.module, target.scheme_vars[index]);
