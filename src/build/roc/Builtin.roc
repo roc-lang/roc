@@ -16695,8 +16695,13 @@ Builtin :: [].{
 				}
 			}
 
+			# A Dec range has exactly the members of the I128 range of its attos,
+			# so its length is counted there: the distance between the bounds always
+			# fits in a U128 even when `upper - lower` overflows a Dec, and
+			# dividing whole attos never truncates a fraction away.
 			range_len_if_known : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-			range_len_if_known = range_len_dec
+			range_len_if_known = |lower, upper, step, upper_bound|
+				I128.range_len_if_known(Dec.to_attos(lower), Dec.to_attos(upper), Dec.to_attos(step), upper_bound)
 
 			range_iter : Dec, Dec, Dec, [Exclusive, Inclusive], [To, From], Try(U64, [Unknown]) -> Iter(Dec)
 			range_iter = range_iter_standard
@@ -27577,34 +27582,6 @@ range_len_u128 = |distance, step, upper_bound|
 			}
 		}
 	}
-
-range_len_dec : Dec, Dec, Dec, [Exclusive, Inclusive] -> Try(U64, [Unknown])
-range_len_dec = |lower, upper, step, upper_bound| {
-	has_members = step > 0 and match upper_bound {
-		Exclusive => lower < upper
-		Inclusive => lower <= upper
-	}
-	if !has_members {
-		Ok(0)
-	} else {
-		match upper.minus_try(lower) {
-			Err(Overflow) => Err(Unknown)
-			Ok(distance) => {
-				count_try = match upper_bound {
-					Exclusive => (distance / step).ceiling_to_u64_try()
-					Inclusive => match (distance / step).floor_to_u64_try() {
-						Err(OutOfRange) => Err(OutOfRange)
-						Ok(base) => base.plus_try(1)
-					}
-				}
-				match count_try {
-					Ok(len) => Ok(len)
-					Err(_) => Err(Unknown)
-				}
-			}
-		}
-	}
-}
 
 # Return `value mod step` normalized into `[0, step)`. The explicit checked
 # arithmetic is shared by signed integers and Dec; unsigned remainders simply

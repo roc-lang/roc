@@ -8062,6 +8062,31 @@ const core_tests = [_]TestCase{
         .expected = .{ .inspect_str = "(Ok(5), Ok(0), Ok(0), Ok(1), Ok(5), Ok(0), Ok(100), Err(Unknown), Err(Unknown), Err(Unknown), Ok(4))" },
     },
     .{
+        // Dec range lengths are exact counts of attos: a quotient whose
+        // fraction lies beyond 18 places still counts its last member, a tiny
+        // step over a wide range reports Err(Unknown) instead of overflowing
+        // the Dec quotient, and bounds whose difference overflows a Dec still
+        // report a length that fits in a U64.
+        .name = "inspect: Dec range lengths are exact in attos",
+        .source =
+        \\{
+        \\    just_over_two = Dec.from_attos(2_000_000_000_000_000_001)
+        \\    huge_step = Dec.from_attos(10_000_000_000_000_000_000_000_000_000_000_000_000)
+        \\    (
+        \\        Dec.range_len_if_known(0.0, just_over_two, 2.0, Exclusive),
+        \\        Range.len_if_known(Dec.range_exclusive_to(0.0, just_over_two).step_by(2.0)),
+        \\        List.from_iter(Dec.range_exclusive_to(0.0, just_over_two).step_by(2.0).iter()),
+        \\        Dec.range_len_if_known(0.0, 1000.0, Dec.from_attos(1), Inclusive),
+        \\        Range.len_if_known(Dec.range_inclusive_to(0.0, 1000.0).step_by(Dec.from_attos(1))),
+        \\        Dec.range_len_if_known(Dec.lowest, Dec.highest, huge_step, Inclusive),
+        \\        List.len(List.from_iter(Dec.range_inclusive_to(Dec.lowest, Dec.highest).step_by(huge_step).iter())),
+        \\        Dec.range_len_if_known(Dec.lowest, Dec.highest, Dec.from_attos(1), Inclusive),
+        \\    )
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(Ok(2), Ok(2), [0.0, 2.0], Err(Unknown), Err(Unknown), Ok(35), 35, Err(Unknown))" },
+    },
+    .{
         .name = "inspect: collect over a Dec range uses its exact hint",
         .source_kind = .module,
         .source =
