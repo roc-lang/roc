@@ -163,3 +163,5 @@ fdF32Pow targets/floatdec/fdF32Pow.roc 00412000001f00412000001f00000000000000000
 fdF64PowDefects targets/floatdec/fdF64PowDefects.roc 40100000000000001fbfe00000000000001f
 heSha256 targets/hashenc/heSha256.roc 616263373805040302010040
 heBlake3 targets/hashenc/heBlake3.roc 0102030405060708090a0b0c0d0e0f1011121314150a0a0a0a
+heHashWriters targets/hashenc/heHashWriters.roc 0b0c0e0f03021f000000800000000000007f80
+heHashCompound targets/hashenc/heHashCompound.roc 0302010003060609c3a90a0b0c0d0e
