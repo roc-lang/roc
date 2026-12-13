@@ -165,3 +165,8 @@ heSha256 targets/hashenc/heSha256.roc 616263373805040302010040
 heBlake3 targets/hashenc/heBlake3.roc 0102030405060708090a0b0c0d0e0f1011121314150a0a0a0a
 heHashWriters targets/hashenc/heHashWriters.roc 0b0c0e0f03021f000000800000000000007f80
 heHashCompound targets/hashenc/heHashCompound.roc 0302010003060609c3a90a0b0c0d0e
+heJsonDoc targets/hashenc/heJsonDoc.roc 7b2261223a5b312c2278225d7d0a
+heJsonScalars targets/hashenc/heJsonScalars.roc 2d302e3565330a5c7530303166
+heHttpHeader targets/hashenc/heHttpHeader.roc 486f73743a206578616d706c650d0a
+heCodecDispatch targets/hashenc/heCodecDispatch.roc 75383a3235350a737472
+heFieldNames targets/hashenc/heFieldNames.roc 616c7068613d34320a63
