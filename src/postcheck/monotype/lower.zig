@@ -9015,7 +9015,7 @@ const Builder = struct {
             .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "procedure-use-root", .extra = procedureUseRootIdentity(request, try procedureUseSourceFnKey(view, procedure), source_module) },
-            .decl_loc = body_draft.exprLoc(body),
+            .decl_loc = body_draft.expr_locs.items[@backingInt(body)],
             .args = try body_draft.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = ret_cell,
@@ -20741,10 +20741,6 @@ const BodyDraftStore = struct {
         return id;
     }
 
-    fn exprLoc(self: *const BodyDraftStore, id: DraftExprId) base.SourceLoc {
-        return self.expr_locs.items[@backingInt(id)];
-    }
-
     fn addExprWithSource(
         self: *BodyDraftStore,
         expr: DraftExpr,
@@ -27740,7 +27736,7 @@ const BodyContext = struct {
                     .symbol = self.builder.symbols.fresh(),
                     .fn_def = null,
                     .identity_seed = .{ .kind = "inspect-helper", .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(str_ty), null, null } },
-                    .decl_loc = self.draft.exprLoc(input.?.expr),
+                    .decl_loc = self.exprLoc(input.?.expr),
                     .args = args,
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(str_ty),
@@ -46019,7 +46015,7 @@ const BodyContext = struct {
             .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "parse-shape-helper", .cells = .{ DraftTypeCell.fromSealed(shape_ty), DraftTypeCell.fromSealed(encoding_ty), DraftTypeCell.fromSealed(state_ty), DraftTypeCell.fromSealed(ret_ty) } },
-            .decl_loc = self.draft.exprLoc(body),
+            .decl_loc = self.exprLoc(body),
             .args = try self.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(ret_ty),
@@ -55357,7 +55353,7 @@ const BodyContext = struct {
             .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "literal-root", .extra = literalRootIdentity(self.view.key, expr_id) },
-            .decl_loc = self.draft.exprLoc(value),
+            .decl_loc = self.exprLoc(value),
             .args = try self.addTypedLocalSpan(&.{}),
             .body = .{ .roc = value },
             .ret = value_cell,
@@ -61406,7 +61402,7 @@ const BodyContext = struct {
             .fn_def = null,
             .fn_id = null,
             .identity_seed = .{ .kind = "encode-shape-helper", .cells = .{ DraftTypeCell.fromSealed(task.value_ty), DraftTypeCell.fromSealed(task.inputs.encoding_ty), DraftTypeCell.fromSealed(task.state_ty), DraftTypeCell.fromSealed(task.ret_ty) } },
-            .decl_loc = self.draft.exprLoc(body),
+            .decl_loc = self.exprLoc(body),
             .args = try self.addTypedLocalSpan(args),
             .body = .{ .roc = body },
             .ret = try self.draftTypeCell(task.ret_ty),
@@ -66460,7 +66456,7 @@ const BodyContext = struct {
                     .symbol = self.builder.symbols.fresh(),
                     .fn_def = null,
                     .identity_seed = .{ .kind = @typeName(D), .cells = .{ DraftTypeCell.fromSealed(def.value_ty), DraftTypeCell.fromSealed(ctx.result_ty), null, null } },
-                    .decl_loc = self.draft.exprLoc(input.?.expr),
+                    .decl_loc = self.exprLoc(input.?.expr),
                     .args = args,
                     .body = .{ .roc = input.?.expr },
                     .ret = try self.draftTypeCell(ctx.result_ty),

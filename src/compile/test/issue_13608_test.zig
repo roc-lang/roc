@@ -76,7 +76,7 @@ test "issue 13608: a function's DWARF decl_line is the line it is defined on" {
             for (expected) |want| {
                 var found = false;
                 for (store.getProcSpecs(), 0..) |spec, index| {
-                    const id: lir.LIR.LirProcSpecId = @enumFromInt(index);
+                    const id: lir.LIR.LirProcSpecId = @fromBackingInt(@intCast(index));
                     const debug_name = store.procDebugName(id) orelse continue;
                     if (!endsWithName(debug_name, want.name)) continue;
                     var symbol_buffer: [lir.ProcIdentity.symbol_name_len]u8 = undefined;
@@ -125,13 +125,13 @@ const nested_body =
 /// names when `nested_body` lowers with `strategy`. `outer` and its local
 /// `inner` are named at their lambdas (`|n|` and `|m|`), never at their bodies
 /// (`{` and `m * 7 + n`), whether or not they were inlined.
-fn expectNestedLocatedAtDefinitions(strategy: @import("base").SpecializationStrategy) !void {
+fn expectNestedLocatedAtDefinitions(strategy: @import("base").SpecializationStrategy) harness.LowerToLirHarnessError!void {
     try harness.expectLirInspectionWithOptions(nested_body, .{ .specialization_strategy = strategy }, struct {
         fn inspect(store: *const lir.LirStore, _: *const layout.Store) harness.LowerToLirHarnessError!void {
             var locs: std.ArrayList(@import("base").SourceLoc) = .empty;
             defer locs.deinit(std.testing.allocator);
             for (0..store.getProcSpecs().len) |index| {
-                try locs.append(std.testing.allocator, store.procLoc(@enumFromInt(index)));
+                try locs.append(std.testing.allocator, store.procLoc(@fromBackingInt(@intCast(index))));
             }
             for (0..store.bodyOwnedInlineScopeCount()) |index| {
                 try locs.append(std.testing.allocator, store.inlineScope(.fromRow(@intCast(index))).source_loc);
