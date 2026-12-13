@@ -224,10 +224,34 @@ test! = |{ initial, ops }| {
 	# One last stress: insert every model key again into a dict that is still
 	# aliased by the retained snapshots, then re-verify every alias.
 	reinserted = List.fold(final.model, final.dict, |d, (k, v)| Dict.insert(d, k, v.plus_wrap(1)))
-	if Dict.len(reinserted) != Dict.len(final.dict) {
-		crash "re-inserting existing keys changed the dictionary's length"
+	bumped = final.model.map(|(k, v)| (k, v.plus_wrap(1)))
+	if DictProbe.inspect(reinserted, bumped) != Valid {
+		crash "re-inserting existing keys lost a key or kept a stale value"
 	}
 	check_aliases(final.aliases)
+	if !final.model.is_empty() {
+		if DictProbe.inspect(final.dict, bumped) != Value {
+			crash "ignored re-inserts survived"
+		}
+		Star.mark!("mutant:ignored reinsert")
+	}
+
+	# Replay with a reserve that loses the oldest entry. The final comparison
+	# must notice whenever no later write restores that key.
+	lossy = List.fold(
+		steps,
+		{ dict: Dict.empty(), model: [], aliases: [] },
+		|state, step| {
+			next = apply(state, step)
+			match (step, state.model.first()) {
+				(Reserve(_), Ok((k, _))) => { ..next, dict: Dict.remove(next.dict, k) }
+				_ => next
+			}
+		},
+	)
+	if DictProbe.inspect(lossy.dict, final.model) != Valid {
+		Star.mark!("mutant:reserve lost entry")
+	}
 
 	check_alloc_invariants!(U64.min(64, steps.len()))
 	DictProbe.check_growth!(steps.len())
@@ -255,6 +279,7 @@ cases = [
 	("shared-overwrite", 0, [Put(0, 1), Snapshot, Reserve(24), Put(0, 9), Snapshot, Put(0, 3), DropOldestAlias]),
 	("presized", 64, []),
 	("growth", 256, [Snapshot, Put(256, 9)]),
+	("reserve-keeps", 0, [Put(0, 1), Put(300, 2), Reserve(24), Snapshot, Put(5, 5)]),
 ]
 
 property = Fuzz.target_with!({
@@ -263,7 +288,7 @@ property = Fuzz.target_with!({
 	generator: { initial: Fuzz.u16_in(0, 256), ops: steps_gen }.Fuzz,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "mutant:ignored reinsert", "mutant:reserve lost entry"]))
 
 target = Star.suite([
 	property,

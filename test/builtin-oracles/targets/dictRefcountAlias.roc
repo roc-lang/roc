@@ -273,10 +273,32 @@ test! = |steps| {
 	# shared-backing decref: every write replaces a refcounted payload an alias
 	# still points at.
 	churned = List.fold(final.model, final.dict, |d, (k, v)| Dict.insert(d, k, List.concat(v, [0])))
-	if Dict.len(churned) != Dict.len(final.dict) {
-		crash "overwriting existing keys changed the dictionary's length"
+	extended = final.model.map(|(k, v)| (k, v.append(0)))
+	if DictProbe.inspect(churned, extended) != Valid {
+		crash "overwriting existing keys lost a key or kept a stale value"
 	}
 	check_aliases(final.aliases)
+	if !final.model.is_empty() {
+		if DictProbe.inspect(final.dict, extended) != Value {
+			crash "ignored overwrites survived"
+		}
+		Star.mark!("mutant:ignored overwrite")
+	}
+
+	# Replay with removals that do nothing. The final comparison must notice
+	# whenever no later write restores the removed key.
+	kept = List.fold(
+		steps,
+		{ dict: Dict.empty(), model: [], aliases: [] },
+		|state, step|
+			match step {
+				Drop(_) => { ..apply(state, step), dict: state.dict }
+				_ => apply(state, step)
+			},
+	)
+	if DictProbe.inspect(kept.dict, final.model) != Valid {
+		Star.mark!("mutant:ignored remove")
+	}
 
 	check_alloc_invariants!(U64.min(24, steps.len()))
 	DictProbe.check_growth!(steps.len())
@@ -300,6 +322,7 @@ cases = [
 	("empty", []),
 	("overwrite", [Put(1, 2), Snapshot, Overwrite(1, 5), Snapshot, Drop(1), Put(1, 3), DropOldestAlias]),
 	("churn", List.repeat(0.U8, 64).map_with_index(|_, i| Put((i % 24).to_u16_wrap(), i.to_u8_wrap()))),
+	("drops", [Put(1, 2), Drop(1), Put(2, 3), Put(3, 4), Snapshot, Drop(2)]),
 ]
 
 property = Fuzz.target_with!({
@@ -308,7 +331,7 @@ property = Fuzz.target_with!({
 	generator: steps_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release", "mutant:ignored overwrite", "mutant:ignored remove"]))
 
 target = Star.suite([
 	property,

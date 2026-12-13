@@ -194,10 +194,22 @@ assert_agree = |dict, model| {
 	if fold_sum != fold_until_sum {
 		crash "Dict.fold and Dict.fold_until (never breaking) disagreed"
 	}
+	if Dict.fold_until(dict, 0.U64, break_halfway(Dict.len(dict))) != expected_break(Dict.len(dict)) {
+		crash "Dict.fold_until did not stop at its first Break"
+	}
 
 	rebuilt = Dict.from_list(Dict.to_list(dict))
 	if !Dict.is_eq(dict, rebuilt) {
 		crash "Dict.is_eq was not reflexive against a structurally rebuilt copy"
+	}
+	match model.first() {
+		Ok((k, v)) => {
+			# Same length, one different value or one different key.
+			if Dict.is_eq(dict, rebuilt.insert(k, v.plus_wrap(1))) or Dict.is_eq(dict, rebuilt.remove(k).insert(64, v)) {
+				crash "Dict.is_eq accepted a dictionary with a different entry"
+			}
+		}
+		Err(_) => {}
 	}
 
 	if Dict.capacity(dict) < Dict.len(dict) {
@@ -206,6 +218,14 @@ assert_agree = |dict, model| {
 
 	{}
 }
+
+## Count visited entries and break, with a distinct result, once half have
+## been seen. Ignoring the Break would keep counting past it.
+break_halfway : U64 -> (U64, U8, U8 -> [Continue(U64), Break(U64)])
+break_halfway = |len| |n, _k, _v| if n == len // 2 Break(n + 1000) else Continue(n + 1)
+
+expected_break : U64 -> U64
+expected_break = |len| if len == 0 0 else len // 2 + 1000
 
 Snapshot_ : { dict : Dict(U8, U8), expected : List((U8, U8)) }
 
@@ -341,6 +361,14 @@ test! = |ops| {
 			next = apply_op(state, op)
 			assert_agree(next.dict, next.model)
 			assert_snapshots(next.snapshots)
+			match op {
+				Reserve(extra) => {
+					if Dict.capacity(next.dict) < Dict.len(next.dict) + extra.to_u64() {
+						crash "Dict.reserve left less room than it was asked for"
+					}
+				}
+				_ => {}
+			}
 			next
 		},
 	)
@@ -351,6 +379,41 @@ test! = |ops| {
 	check_alloc_invariants!(U64.min(64, ops.len()))
 	DictProbe.check_growth!(ops.len() * 2)
 	DictProbe.check!(final.dict, final.model, |v| v.plus_wrap(1))
+	len = Dict.len(final.dict)
+	# A fold that ignores Break keeps counting after the halfway entry.
+	if len >= 2 {
+		ignored = Dict.fold(final.dict, 0.U64, |n, k, v| match break_halfway(len)(n, k, v) {
+			Continue(next) | Break(next) => next
+		})
+		if ignored == expected_break(len) {
+			crash "an ignored Break survived"
+		}
+		Star.mark!("mutant:ignored break")
+	}
+	match final.model.first() {
+		Ok((k, v)) => {
+			# A comparison of lengths alone would call these equal.
+			changed = final.dict.insert(k, v.plus_wrap(1))
+			if Dict.len(changed) != len or Dict.is_eq(final.dict, changed) {
+				crash "a length-only equality survived"
+			}
+			Star.mark!("mutant:length-only equality")
+		}
+		Err(_) => {}
+	}
+	# Check every reserve against the dictionary it started from.
+	var $reserving = Dict.empty()
+	for op in ops {
+		match op {
+			Reserve(extra) => {
+				if Dict.capacity($reserving) < Dict.len($reserving) + extra.to_u64() {
+					Star.mark!("mutant:ignored reserve")
+				}
+			}
+			_ => {}
+		}
+		$reserving = apply_op({ dict: $reserving, model: [], snapshots: [] }, op).dict
+	}
 	if !final.snapshots.is_empty() {
 		Star.mark!("retained")
 	}
@@ -375,6 +438,8 @@ cases = [
 	("combine", [Insert(1, 0), InsertAll([(1, 7), (1, 8), (2, 9), (3, 10)]), Snapshot, KeepSharedWith([(1, 8), (2, 0), (3, 10)]), RemoveAllKeys([3])]),
 	("map-filter", [Insert(1, 255), Insert(2, 9), MapAddWrap(2), KeepIfGe(1), Snapshot, DropIfGe(10), Clear]),
 	("growth", List.repeat(0.U8, 32).map_with_index(|_, i| Insert(i.to_u8_wrap(), i.to_u8_wrap()))),
+	("remove-neighbors", [Insert(1, 1), Insert(2, 2), Insert(3, 3), Remove(2), Reserve(0), Insert(4, 4), RemoveAllKeys([1, 4]), Reserve(200)]),
+	("keep-last", [Insert(1, 200), Insert(2, 3), KeepIfGe(100), Insert(3, 50), DropIfGe(100)]),
 ]
 
 property = Fuzz.target_with!({
@@ -383,7 +448,7 @@ property = Fuzz.target_with!({
 	generator: ops_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve"]))
 
 target = Star.suite([
 	property,
