@@ -1,48 +1,144 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
+import pf.Bench
 import pf.Fuzz
 import pf.Star
 
-import pf.Arbitrary
+Input : { left : List(U8), right : List(U8) }
 
-## Allocation invariant: `List.concat` allocates at most once (a single
-## backing buffer sized for the combined length).
-main! : List(U8) => U8
-main! = |data| {
-	first = Arbitrary.new(data)
-	{ value: bytes1, state: second } = first.arbitrary_list_u8()
-	{ value: bytes2, state: choices } = second.arbitrary_list_u8()
-	{ value: retain1, state: last_choice } = choices.ratio(1, 2)
-	{ value: retain2, .. } = last_choice.ratio(1, 2)
-	tmp1 = if (retain1) bytes1 else []
-	tmp2 = if (retain2) bytes2 else []
+Verdict : [Correct, WrongLength, WrongItem]
 
-	out = Star.expect_allocs_at_most!(
-		1,
-		|| List.concat(bytes1, bytes2),
-	)
-	if List.len(out) != List.len(bytes1) + List.len(bytes2) {
-		crash "concatenated list has the wrong length"
+## Compute every position independently, including the entire suffix.
+check : List(a), List(a), List(a) -> Verdict where [a.is_eq : a, a -> Bool]
+check = |left, right, actual| {
+	if actual.len() != left.len() + right.len() {
+		return WrongLength
 	}
-
-	x = match List.first(tmp1) {
-		Ok(value) => value
-		Err(_) => 0
+	var $i = 0
+	while $i < actual.len() {
+		expected = if ($i < left.len()) left.get($i) else right.get($i - left.len())
+		if actual.get($i) != expected {
+			return WrongItem
+		}
+		$i = $i + 1
 	}
-	y = match List.first(tmp2) {
-		Ok(value) => value
-		Err(_) => 0
-	}
-	x.plus_wrap(y)
+	Correct
 }
 
-target = Fuzz.target_with!({
-	examples: [],
+## Allow one amortized buffer plus a fixed allowance for the allocation header
+## and minimum capacity. A fresh buffer per copied element exceeds both bounds.
+in_budget : U64, Star.Stats -> Bool
+in_budget = |length, stats| stats.allocs + stats.reallocs <= 1 and stats.requested_bytes <= 128 + 2 * length
+
+copy : List(U8) -> List(U8)
+copy = |bytes| bytes.fold(List.with_capacity(bytes.len()), |out, byte| out.append(byte))
+
+test! : Input => Fuzz.Outcome
+test! = |{ left, right }| {
+	if left.len() > 256 or right.len() > 256 {
+		return Fuzz.reject
+	}
+	a = copy(left)
+	b = copy(right)
+	shared = Star.measure!("shared", || left.concat(right))
+	if !in_budget(a.len() + b.len(), shared.stats) {
+		crash "shared concat used excess storage"
+	}
+	if check(a, b, shared.value) != Correct {
+		crash "wrong concat result"
+	}
+	if left != a or right != b {
+		crash "concat changed a retained operand"
+	}
+	if a.is_empty() {
+		Star.mark!("empty left")
+	}
+	if b.is_empty() {
+		Star.mark!("empty right")
+	}
+
+	reserved = copy(a).reserve(b.len())
+	copy_of_right = copy(b)
+	unique = Star.expect_allocs_at_most!(0, || reserved.concat(copy_of_right))
+	if check(a, b, unique) != Correct {
+		crash "unique concat returned the wrong items"
+	}
+
+	tight = copy(a).release_excess_capacity()
+	grown = Star.measure!("growth", || tight.concat(right))
+	if !in_budget(a.len() + b.len(), grown.stats) or check(a, b, grown.value) != Correct {
+		crash "concat with no spare capacity failed"
+	}
+
+	if a.len() >= 3 {
+		# Both windows refer to the same buffer and overlap at the middle.
+		x = left.drop_first(1)
+		y = left.drop_last(1)
+		overlap = Star.expect_allocs_at_most!(1, || x.concat(y))
+		if check(a.drop_first(1), a.drop_last(1), overlap) != Correct or left != a {
+			crash "concat corrupted overlapping windows"
+		}
+		Star.mark!("overlap")
+	}
+
+	# Nest a heap string and the original list to exercise element ownership.
+	l = [("heap string retained on the left: ${a.len().to_str()}", left)]
+	r = [("heap string retained on the right: ${b.len().to_str()}", right)]
+	nested = Star.expect_allocs_at_most!(1, || l.concat(r))
+	if check(l, r, nested) != Correct or left != a or right != b {
+		crash "nested concat changed a value"
+	}
+
+	if !a.is_empty() and !b.is_empty() and a.first() != b.first() {
+		if check(a, b, b.concat(a)) != WrongItem {
+			crash "swapped operands survived"
+		}
+		Star.mark!("mutant:reversed")
+		if check(a, b, shared.value.drop_last(1)) != WrongLength {
+			crash "truncation survived"
+		}
+		Star.mark!("mutant:truncated")
+		if check(a, b, shared.value.set(a.len(), a.first() ?? crash "empty left") ?? crash "no suffix") != WrongItem {
+			crash "corrupted suffix survived"
+		}
+		Star.mark!("mutant:wrong suffix")
+	}
+	if a.len() >= 32 {
+		# Plant a growing sequence of full copies. Observe the result as well
+		# as the cost to distinguish an invalid computation from wasted work.
+		slow = Star.measure!("repeated copies", || a.fold([], |out, byte| copy(out).append(byte)))
+		if slow.value != a or in_budget(a.len(), slow.stats) {
+			crash "copy per item survived"
+		}
+		Star.mark!("mutant:quadratic copies")
+	}
+	Fuzz.keep
+}
+
+cases : List(Input)
+cases = [
+	{ left: [], right: [] },
+	{ left: [1], right: [] },
+	{ left: [], right: [2, 3] },
+	{ left: [1, 2, 3], right: [4, 5] },
+	{ left: List.repeat(17, 256), right: List.repeat(31, 129) },
+]
+
+property = Fuzz.target_with!({
 	name: "listConcat",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
+	generator: { left: Fuzz.list(Fuzz.u8, 256), right: Fuzz.list(Fuzz.u8, 256) }.Fuzz,
+	test!,
 	show: Str.inspect,
-})
+	examples: cases.map_with_index(|input, i| Fuzz.example({ name: "pair-${i.to_str()}", revision: "1", make: || input })),
+}).with_goals(["shared", "growth", "overlap", "empty left", "empty right", "mutant:reversed", "mutant:truncated", "mutant:wrong suffix", "mutant:quadratic copies"])
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "concat halves",
+		cases: [256, 1024, 4096, 16384, 65536, 262144],
+		setup: |n| (List.repeat(1.U8, n), List.repeat(2.U8, n)),
+		run: |(a, b)| a.concat(b),
+		max_growth: Linear,
+	}),
+])

@@ -37,26 +37,67 @@ copy_range = |items, start, end| {
 	$out
 }
 
+## A shared append may request one buffer. A fold may grow repeatedly,
+## but geometric growth keeps cumulative traffic linear in the length.
+append_budget : U64, Star.Stats -> Bool
+append_budget = |n, stats| stats.allocs + stats.reallocs <= 1 and stats.requested_bytes <= 128 + 32 * n
+
+valid : List(U64), List(U64), List(U64), List(U64) -> [ChangedAlias, WrongResult, Correct]
+valid = |input, snapshot, actual, expected|
+	if input != snapshot {
+		ChangedAlias
+	} else if actual != expected {
+		WrongResult
+	} else {
+		Correct
+	}
+
 test! : List(U64) => Fuzz.Outcome
 test! = |items| {
+	if items.len() > 512 {
+		return Fuzz.reject
+	}
 	snapshot = copy_range(items, 0, items.len())
-	width = snapshot.len() // 2
+	n = snapshot.len()
+	width = n // 2
+	if n == 0 {
+		Star.mark!("empty")
+	}
+	if n == 2 {
+		Star.mark!("clamped")
+	}
+	if n >= 8 {
+		Star.mark!("overlapping windows")
+	}
 
-	# The input stays live across both appends. Each can allocate one buffer
-	# for the result, including when a range is clamped to the source length.
-	combined = Star.expect_allocs_at_most!(1, || append_offset(items))
-	if combined != snapshot.concat(copy_range(snapshot, 2, 1 + width)) {
-		crash "offset append disagreed with the indexed copy"
+	combined = Star.measure!("offset", || append_offset(items))
+	expected = snapshot.concat(copy_range(snapshot, 2, 1 + width))
+	if valid(items, snapshot, combined.value, expected) != Correct or !append_budget(n, combined.stats) {
+		crash "offset append changed a value or exceeded one linear buffer"
 	}
-	siblings = Star.expect_allocs_at_most!(1, || append_sibling(items))
-	if siblings != copy_range(snapshot, 2, 2 + width).concat(copy_range(snapshot, 1, snapshot.len())) {
-		crash "sibling append disagreed with the indexed copy"
+	siblings = Star.measure!("siblings", || append_sibling(items))
+	sibling_expected = copy_range(snapshot, 2, 2 + width).concat(copy_range(snapshot, 1, n))
+	if valid(items, snapshot, siblings.value, sibling_expected) != Correct or !append_budget(n, siblings.stats) {
+		crash "sibling append changed a value or exceeded one linear buffer"
 	}
-	if double_items(items) != snapshot.concat(snapshot) {
-		crash "fold disagreed with concatenation"
+	folded = Star.measure!("fold", || double_items(items))
+	if valid(items, snapshot, folded.value, snapshot.concat(snapshot)) != Correct {
+		crash "fold changed the input or failed to double it"
 	}
-	if items != snapshot {
-		crash "a list operation changed its shared input"
+	if folded.stats.requested_bytes > 512 + 128 * n {
+		crash "fold copied the input repeatedly"
+	}
+
+	if width >= 2 and snapshot.get(1) != snapshot.get(2) {
+		wrong = snapshot.concat(copy_range(snapshot, 1, width))
+		if valid(items, snapshot, wrong, expected) != WrongResult {
+			crash "ignored window offset survived"
+		}
+		Star.mark!("mutant:offset")
+		if valid(items.drop_last(1), snapshot, combined.value, expected) != ChangedAlias {
+			crash "changed alias survived"
+		}
+		Star.mark!("mutant:alias")
 	}
 	Fuzz.keep
 }
@@ -71,7 +112,7 @@ aliases = Fuzz.target_with!({
 	show: Str.inspect,
 	examples: [0.U64, 1, 2, 3, 4, 5, 8, 31, 32, 63, 128, 257, 512].map(|n|
 		Fuzz.example({ name: "length-${n.to_str()}", revision: "1", make: || sample(n) })),
-})
+}).with_goals(["empty", "clamped", "overlapping windows", "offset", "siblings", "fold", "mutant:offset", "mutant:alias"])
 
 sizes : List(U64)
 sizes = [256, 512, 1024, 2048, 4096, 8192]
