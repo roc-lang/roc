@@ -10487,9 +10487,9 @@ specialization's body through the same call-site body generator, over the
 specialization's parameters (`lowerCallsiteIntrinsicWrapperAtNode`); Boxy
 lowers the wrapper's worker through `Codec.lowerIntrinsic`. The
 specialization's request is the callable request, so the body defers exactly
-as a call's does, and a `ParseTagUnionSpec.parse` body generates its payload
-parsers under the codec contract the specialization inherits from the use that
-requested it.
+as a call's does. A `ParseTagUnionSpec.parse` body reads its payload parsers
+from the spec value, so it lowers the same in any specialization, with or
+without a codec contract.
 Direct-call result queries apply the intrinsic's declared result source to the
 same callable request used by call-site lowering. They do not draft the wrapper's
 placeholder body to obtain a result type.
@@ -11084,10 +11084,9 @@ of the procedure that built it, which Monotype restores it against.
 
 A `ParseTagUnionSpec` describes exactly one union. A payload that is itself a
 tag union is parsed with that union's own spec, never with the enclosing
-union's. Inside a payload parser the record field names come from the
-enclosing union's spec, which carries them for every record type its contract
-parses, including the records of a nested union and the values of record
-fields within the payload.
+union's. The derived parser that builds a spec builds its payload parsers too,
+under its own contract and with its own renamed field names, and stores them
+in the spec; `ParseTagUnionSpec.parse` calls them.
 
 The evidence schema of a binding includes its explicitly captured codec
 requirements as well as constraints attached to variables in its callable.
@@ -11305,8 +11304,7 @@ grounding call index remains only activation and debug metadata. A structural
 edge that resolves to a nested derivation (a derived nominal inside a derived
 shape) is selected through the same role slots as every other generated call,
 and activates that derivation's own contract inside the enclosing boundary,
-and its calls keep their own checker roles and anchors, because a callee such as
-`parse_tag_union` prepares its payload calls from its anchored contract. Phase B
+and its calls keep their own checker roles and anchors. Phase B
 emits the whole boundary through one shape-addressed plan, so the root and a
 nested contract preparing one exact shape must reach one callee. Static dispatch
 for a request type has exactly one resolution, so every contract that prepares a
@@ -11325,10 +11323,7 @@ addressed by the exact content of their result type: each nesting level builds
 its result from its parent's, so a recursive shape reaches the helper already
 reserved for it through a distinct but equal result type and calls it. The
 structural support checks answer a type already on their current path from
-the rest of the cycle, and the precomputed-plan walks visit each type once. A
-generated tag-union spec with no record shapes
-precomputes nothing and passes that empty plan to its payloads, whose nested
-tag unions build their own specs from it.
+the rest of the cycle, and the precomputed-plan walks visit each type once.
 
 Backed named applications keep independent main union-find classes so each
 request retains its own representation witness. An explicit checked/request or
@@ -11379,13 +11374,12 @@ code does not construct or pattern match on them. The compiler specializes every
 use with the concrete tag-union type, so opaque spec operations lower to direct
 tag code.
 
-A tag-union spec's generated backing holds one `Str` per distinct field label
-of the record shapes its payload parsers reach: that label's renamed field
-name. A renamed name depends only on its label, so every payload record reads
-each of its fields' names from the spec by label. The spec therefore carries
-no record identity or record order, and the payload records reaching one
-record type through different paths (directly and through an imported nominal's
-backing, say) share its entries.
+A tag-union spec's generated backing holds one payload parser per payload of
+each tag, of type `state, encoding -> Try({ value : payload, rest : state },
+err)`, in a field named for the tag and the payload's index. The derived parser
+builds each one as a lambda that calls its structural helper for the payload,
+capturing the renamed field names that helper reads. The backing is therefore a
+function of the spec's type arguments alone.
 
 Userspace format code operates through safe Roc values, opaque specs, opaque
 field values, iterators, and slice-returning string/list APIs. The compiler does
@@ -12331,25 +12325,39 @@ A codec representation is the generated-private `FieldNames`, `FieldName` or
 `ParseTagUnionSpec` value a derived parser builds for a format's methods. It
 is the only runtime representation of its named type at its arguments: no
 value of the type has the declared public backing as its layout, and a
-`FieldNames` or `ParseTagUnionSpec` consumer reads the renamed field names
-from the generated backing.
+`FieldNames` consumer reads the renamed field names, and a
+`ParseTagUnionSpec` consumer the payload parsers, from the generated backing.
 
-**A closed `FieldNames` or `FieldName` type has one Monotype.** A
-`FieldNames(S)` or `FieldName(S)` whose shape `S` is a closed record (or the
-empty record) is the generated representation, which is a function of `S`
-alone: `FieldName(S)` keeps its declared `{ index : U64, name : Str, name_len
-: U64 }` backing with generated-private authority, and `FieldNames(S)` is
-backed by one `FieldName(S)` item per field of `S` followed by the shortest
-and longest renamed name lengths (`BodyContext.generatedFieldNamesBackingNode`,
-the constructor a derived parser's `parse_record_field` call uses too).
+**A closed codec type has one Monotype.** A codec type whose shape is decided
+is the generated representation, which is a function of its type arguments
+alone:
+
+- `FieldName(S)` with `S` a closed record (or the empty record) keeps its
+  declared `{ index : U64, name : Str, name_len : U64 }` backing with
+  generated-private authority.
+- `FieldNames(S)` with `S` a closed record (or the empty record) is backed by
+  one `FieldName(S)` item per field of `S` followed by the shortest and
+  longest renamed name lengths (`BodyContext.generatedFieldNamesBackingNode`,
+  the constructor a derived parser's `parse_record_field` call uses too).
+- `ParseTagUnionSpec(S, encoding, state, err)` with `S` a closed tag union (or
+  the empty tag union) is backed by one payload parser `state, encoding ->
+  Try({ value : payload, rest : state }, err)` per payload of each tag of `S`
+  (`BodyContext.generatedParseTagUnionSpecBackingNode`, which a derived
+  parser's `parse_tag_union` call uses too). The derived parser fills each
+  with a lambda that parses the payload under the derived parser's own codec
+  contract, so `ParseTagUnionSpec.parse` calls the parsers it finds in the
+  spec and needs no contract of its own.
+
 Monotype builds the representation wherever it makes such a type:
 
 - lowering a checked type into the type store
   (`Builder.lowerNominalBackingType`): a compile-time root's type, a sealed
   request, a stored constant's type;
 - instantiating a checked type into a graph (`stepInstNominal`);
-- relation freeze, for a type whose shape became a closed record only after
-  it was instantiated (`Builder.materializePendingCodecViews`).
+- relation freeze, for a type whose shape was decided only after it was
+  instantiated (`Builder.materializePendingCodecViews`). A
+  `ParseTagUnionSpec` shape still unresolved there finalizes to the empty tag
+  union, so it is decided too.
 
 Every specialization that meets a value of such a type therefore names the
 same Monotype, however the value got there: a function value carried in a
@@ -12364,13 +12372,12 @@ for record shapes, so no value of that type exists anywhere, and a
 `FieldNames` operation on such a subject lowers as the zero-branch match on it
 (`fieldNamesShapeHasNoProducer`), as a body consuming any proven-uninhabited
 value does. `fns = [FieldNames.shortest_name]` read only by `fns.len()` is one:
-no use fixes the shape, so it is decided.
+no use fixes the shape, so it is decided. Likewise derived parsers build a
+`ParseTagUnionSpec` only over a tag union, and `ParseTagUnionSpec.parse` over
+any other closed shape lowers as the zero-branch match on its spec.
 
-**`ParseTagUnionSpec`, and a shape that is still open.** A
-`ParseTagUnionSpec`'s generated backing holds the field labels of the record
-shapes its payload parsers reach under the active codec contract, so it is not
-built from its type alone. It, and a `FieldNames` or `FieldName` type while
-its shape is still open, takes the representation through relations instead:
+**A shape that is still open.** A codec type whose shape is still open takes
+the representation through relations:
 
 - A checked type variable carries no public structure of its own, so one
   related to a codec representation (such as a codec method's unannotated

@@ -5920,6 +5920,33 @@ pub const InstGraph = struct {
         Common.invariant("instantiation " ++ noun ++ " requested an absent field");
     }
 
+    /// The tags of a `ParseTagUnionSpec` shape whose generated representation
+    /// is decided from the shape alone (design.md "Codec Representations"):
+    /// present exactly when the shape is a tag union whose row is closed, or
+    /// the empty tag union. Null while the shape is unresolved or its row is
+    /// open, and for every shape that is no tag union.
+    pub fn codecShapeTagRow(self: *InstGraph, shape: NodeId) Allocator.Error!?[]const InstTag {
+        var node = shape;
+        while (true) {
+            switch (try self.content(node)) {
+                .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                .named => |named| {
+                    node = (named.backing.get() orelse return null).node;
+                },
+                .tag_union => {
+                    const row = try self.flattenTagRow(node);
+                    return switch (try self.content(row.ext)) {
+                        .empty_tag_union => row.tags,
+                        .redirect, .leaf => unreachable, // content reads a class root and expands its leaf
+                        .unresolved, .primitive, .list, .box, .tuple, .func, .tag_union, .record, .empty_record, .erased, .zst, .hole, .named => null,
+                    };
+                },
+                .empty_tag_union => return &.{},
+                .unresolved, .primitive, .list, .box, .tuple, .func, .record, .empty_record, .erased, .zst, .hole => return null,
+            }
+        }
+    }
+
     /// The fields of the record a codec representation's shape argument
     /// denotes, read through named backings (design.md "Codec
     /// Representations"): present exactly when the shape is a record whose row
