@@ -133,3 +133,4 @@ convLeBytes targets/numconv/convLeBytes.roc 040001020304050601000000000000000000
 convHash targets/numconv/convHash.roc 0100000000000000000000000000000000000000000000000000
 convDigits targets/numconv/convDigits.roc 0003010203000000
 convNumeral targets/numconv/convNumeral.roc 03
+listMutPoint targets/listmut/listMutPoint.roc 0003020107040506020301000502
