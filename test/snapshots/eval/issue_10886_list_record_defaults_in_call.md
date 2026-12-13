@@ -33,9 +33,54 @@ expect List.fold(updated.items, 0, |sum, foo| sum + foo.b) == 799
 expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - issue_10886_list_record_defaults_in_call.md:6:11:6:15
+DUPLICATE DEFINITION - issue_10886_list_record_defaults_in_call.md:9:19:9:26
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 6 11) (end 6 15))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "foos")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "issue_10886_list_record_defaults_in_call.md") (start 6 11) (end 6 15) (annotation error) (line-text "accept = |foos| foos"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "foos")
+			(reflow " was already defined in ")
+			(source-location
+				(file "issue_10886_list_record_defaults_in_call.md")
+				(line 11)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "issue_10886_list_record_defaults_in_call.md") (start 11 1) (end 11 5) (annotation dim) (line-text "foos = accept([Foo.{ a: 123 }, Foo.{ a: 456, b: 789 }])"))))
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 9 19) (end 9 26))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "wrapped")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "issue_10886_list_record_defaults_in_call.md") (start 9 19) (end 9 26) (annotation error) (line-text "accept_wrapped = |wrapped| wrapped"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "wrapped")
+			(reflow " was already defined in ")
+			(source-location
+				(file "issue_10886_list_record_defaults_in_call.md")
+				(line 12)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "issue_10886_list_record_defaults_in_call.md") (start 12 1) (end 12 8) (annotation dim) (line-text "wrapped = accept_wrapped({")))))
+~~~
 # TOKENS
 ~~~zig
 UpperIdent,OpColonEqual,OpenCurly,LowerIdent,OpColon,UpperIdent,Comma,LowerIdent,OpColon,UpperIdent,OpDoubleQuestion,Int,CloseCurly,
@@ -332,7 +377,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 				(ty-lookup (name "Wrapped") (local)))))
 	(d-let
 		(p-assign (ident "foos"))
-		(e-call (constraint-fn-var 439)
+		(e-call (constraint-fn-var 441)
 			(e-lookup-local
 				(p-assign (ident "accept")))
 			(e-list
@@ -351,7 +396,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 									(e-num (value "789"))))))))))
 	(d-let
 		(p-assign (ident "wrapped"))
-		(e-call (constraint-fn-var 452)
+		(e-call (constraint-fn-var 454)
 			(e-lookup-local
 				(p-assign (ident "accept_wrapped")))
 			(e-record
@@ -435,7 +480,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 495)
+				(e-call (constraint-fn-var 497)
 					(e-lookup-external
 						(builtin))
 					(e-lookup-local
@@ -445,7 +490,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 493)
+						(e-dispatch-call (method "plus") (constraint-fn-var 495)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))
@@ -461,7 +506,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 503)
+				(e-call (constraint-fn-var 505)
 					(e-lookup-external
 						(builtin))
 					(e-field-access
@@ -475,7 +520,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 493)
+						(e-dispatch-call (method "plus") (constraint-fn-var 495)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))
@@ -491,7 +536,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 508)
+				(e-call (constraint-fn-var 510)
 					(e-lookup-external
 						(builtin))
 					(e-field-access
@@ -505,7 +550,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 493)
+						(e-dispatch-call (method "plus") (constraint-fn-var 495)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))
@@ -521,7 +566,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 	(s-expect
 		(e-method-eq (negated "false")
 			(lhs
-				(e-call (constraint-fn-var 517)
+				(e-call (constraint-fn-var 519)
 					(e-lookup-external
 						(builtin))
 					(e-field-access
@@ -535,7 +580,7 @@ expect List.fold(nominal.items, 0, |sum, foo| sum + foo.b) == 799
 						(args
 							(p-assign (ident "sum"))
 							(p-assign (ident "foo")))
-						(e-dispatch-call (method "plus") (constraint-fn-var 493)
+						(e-dispatch-call (method "plus") (constraint-fn-var 495)
 							(receiver
 								(e-lookup-local
 									(p-assign (ident "sum"))))

@@ -39,7 +39,7 @@ fn expectRefusal(comptime source: []const u8, kind: Refusal.Kind, taken_apart: b
 const counter =
     \\Counter := { count : U64 }.{
     \\    describe : Counter -> Str
-    \\    describe = |c| c.count.to_str()
+    \\    describe = |value| value.count.to_str()
     \\}
     \\
 ;
@@ -215,7 +215,7 @@ test "a record only a static dispatch constraint holds lifts at the call" {
         \\    take : Sink, Counter -> U64
         \\    take = |_, c| c.count
         \\}
-        \\make = |sink, n| sink.take({ count: n })
+        \\make = |target, amount| target.take({ count: amount })
         \\sink : Sink
         \\sink = {}
         \\n = make(sink, 1)

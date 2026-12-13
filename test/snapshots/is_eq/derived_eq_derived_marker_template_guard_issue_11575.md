@@ -23,9 +23,32 @@ x = { inner: NotNull("a") }
 y = x == x
 ~~~
 # EXPECTED
-NIL
+DUPLICATE DEFINITION - derived_eq_derived_marker_template_guard_issue_11575.md:3:14:3:15
 # PROBLEMS
-NIL
+~~~clojure
+(reports
+	(report
+		(severity warning)
+		(title "Duplicate Definition")
+		(region (start 3 14) (end 3 15))
+		(headline
+			(reflow "The name ")
+			(annotated symbol-unqualified "x")
+			(reflow " is being redeclared here."))
+		(document
+			(source-region (file "derived_eq_derived_marker_template_guard_issue_11575.md") (start 3 14) (end 3 15) (annotation error) (line-text "    is_eq = |x, _y| match x {"))
+			(line-break)
+			(reflow "In this scope, ")
+			(annotated symbol-unqualified "x")
+			(reflow " was already defined in ")
+			(source-location
+				(file "derived_eq_derived_marker_template_guard_issue_11575.md")
+				(line 14)
+				(column 1))
+			(reflow ".")
+			(line-break)
+			(source-region (file "derived_eq_derived_marker_template_guard_issue_11575.md") (start 14 1) (end 14 2) (annotation dim) (line-text "x = { inner: NotNull(\"a\") }")))))
+~~~
 # TOKENS
 ~~~zig
 UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,OpColonEqual,OpenSquare,UpperIdent,Comma,UpperIdent,NoSpaceOpenRound,LowerIdent,CloseRound,CloseSquare,Dot,OpenCurly,

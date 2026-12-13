@@ -769,6 +769,7 @@ test "NodeStore round trip - Diagnostics" {
     try diagnostics.append(gpa, CIR.Diagnostic{
         .ident_not_in_scope = .{
             .ident = rand_ident_idx(),
+            .suggestion = rand_ident_idx(),
             .region = rand_region(),
         },
     });
