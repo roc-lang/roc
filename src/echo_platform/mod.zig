@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const builtins = @import("builtins");
+const host_alloc = @import("host_alloc");
 const roc_args = @import("roc_args");
 
 /// Shared MinGW runtime inventory and default-platform link inputs.
@@ -199,68 +200,30 @@ fn handleStdoutError(err: std.Io.File.Writer.Error) noreturn {
 /// Create a minimal RocOps struct for default_app execution.
 pub fn makeDefaultRocOps(env: *EchoEnv, hosted_fns: []host_abi.HostedFn) host_abi.RocOps {
     const fns = struct {
-        const size_prefix = @sizeOf(usize);
+        fn backing() std.mem.Allocator {
+            return if (comptime is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
+        }
 
-        /// Allocate with a size prefix so realloc/dealloc can recover the old length.
+        fn allocFailed(comptime callback: []const u8) noreturn {
+            if (comptime is_wasm) @trap() else {
+                std.debug.print(callback ++ " failed: OOM\n", .{});
+                std.process.exit(1);
+            }
+        }
+
+        /// Allocate with a size prefix so realloc/dealloc can recover the
+        /// old length. The prefix is as wide as the alignment, so the user
+        /// data keeps it.
         fn rocAlloc(_: *host_abi.RocOps, length: usize, alignment: usize) callconv(.c) *anyopaque {
-            const alloc = if (comptime is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
-            const total = length + size_prefix;
-            const align_enum = std.mem.Alignment.fromByteUnits(@max(alignment, @alignOf(usize)));
-            const raw = alloc.rawAlloc(total, align_enum, @returnAddress()) orelse {
-                if (comptime is_wasm) @trap() else {
-                    std.debug.print("roc_alloc failed: OOM\n", .{});
-                    std.process.exit(1);
-                }
-            };
-            // Store the allocation length in the prefix
-            const size_slot: *usize = @ptrCast(@alignCast(raw));
-            size_slot.* = length;
-            return @ptrCast(raw + size_prefix);
+            return host_alloc.alloc(backing(), length, alignment) orelse allocFailed("roc_alloc");
         }
 
         fn rocDealloc(_: *host_abi.RocOps, ptr: *anyopaque, alignment: usize) callconv(.c) void {
-            const alloc = if (comptime is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
-            // Recover the length rocAlloc stored in the prefix, then free the whole block.
-            const user_ptr: [*]u8 = @ptrCast(ptr);
-            const raw = user_ptr - size_prefix;
-            const length = @as(*const usize, @ptrCast(@alignCast(raw))).*;
-            const align_enum = std.mem.Alignment.fromByteUnits(@max(alignment, @alignOf(usize)));
-            alloc.rawFree(raw[0 .. length + size_prefix], align_enum, @returnAddress());
+            host_alloc.dealloc(backing(), ptr, alignment);
         }
 
         fn rocRealloc(_: *host_abi.RocOps, ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c) *anyopaque {
-            const alloc = if (comptime is_wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
-            const align_enum = std.mem.Alignment.fromByteUnits(@max(alignment, @alignOf(usize)));
-
-            // Read old size from prefix
-            const old_ptr: [*]u8 = @ptrCast(ptr);
-            const old_raw = old_ptr - size_prefix;
-            const old_size: usize = @as(*const usize, @ptrCast(@alignCast(old_raw))).*;
-
-            // Allocate new block with size prefix
-            const new_total = new_length + size_prefix;
-            const new_raw = alloc.rawAlloc(new_total, align_enum, @returnAddress()) orelse {
-                if (comptime is_wasm) @trap() else {
-                    std.debug.print("roc_realloc failed: OOM\n", .{});
-                    std.process.exit(1);
-                }
-            };
-
-            // Write new size prefix
-            const new_size_slot: *usize = @ptrCast(@alignCast(new_raw));
-            new_size_slot.* = new_length;
-            const new_ptr = new_raw + size_prefix;
-
-            // Copy old data (only up to the smaller of old/new sizes)
-            const copy_len = @min(old_size, new_length);
-            if (copy_len > 0) {
-                @memcpy(new_ptr[0..copy_len], old_ptr[0..copy_len]);
-            }
-
-            // Free the old block now that its contents have been copied.
-            alloc.rawFree(old_raw[0 .. old_size + size_prefix], align_enum, @returnAddress());
-
-            return @ptrCast(new_ptr);
+            return host_alloc.realloc(backing(), ptr, new_length, alignment) orelse allocFailed("roc_realloc");
         }
 
         fn rocDbg(ops: *host_abi.RocOps, bytes: [*]const u8, len: usize) callconv(.c) void {
