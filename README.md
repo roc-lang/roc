@@ -1,12 +1,16 @@
-# Work in progress!
+# Roc
 
-[Roc](https://www.roc-lang.org) is not ready for a 0.1 release yet, but we do have:
+[Roc](https://roc-lang.org) is a fast, friendly, functional language.
 
-- [**installation** guide](https://www.roc-lang.org/install)
-- [**tutorial**](docs/mini-tutorial-new-compiler.md)
+**New!** Roc 0.1.0 is out ([read announcement](https://rtfeldman.com/roc-0.1.0)), give it a try!
+
+## Getting started
+
+- [**installation** guide](https://roc-lang.org/install)
+- [**tutorial**](https://roc-lang.org/tutorial)
 - [**docs** for the standard library](https://roc-lang.org/docs/main/)
-- [**examples**](test/echo/all_syntax_test.roc)
-- [**faq**: frequently asked questions](https://www.roc-lang.org/faq)
+- [**examples**](https://roc-lang.org/examples)
+- [**faq**: frequently asked questions](https://roc-lang.org/faq)
 - [**group chat**](https://roc.zulipchat.com) for help, questions and discussions
 
 If you'd like to contribute, [get started here](CONTRIBUTING/README.md). Don't hesitate to ask for help on our [group chat](https://roc.zulipchat.com), we're friendly!
