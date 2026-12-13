@@ -20480,18 +20480,19 @@ const NestedProcSiteBuilder = struct {
     /// Give every recorded site, and every promoted local procedure's
     /// template, its source name (`NestedProcSite.source_name`,
     /// `PromotedProcedureTemplateEntry.source_name`). A name begins with its
-    /// parent's: a site's parent is the nearest enclosing site a declaration
-    /// binds to a name, or else its owner's template, and a promoted
-    /// procedure's is the procedure whose body declares it. Each unnamed
-    /// chain is walked up to a named procedure, then named back down, so
-    /// every parent is named before its children.
+    /// parent's: the nearest procedure enclosing it that a declaration binds
+    /// to a name, or else its owner's template. A site's parent is found from
+    /// its enclosing site's, which is recorded before it. Names are then
+    /// given by walking each unnamed chain up to a named procedure and naming
+    /// it back down, so every parent is named before its children.
     fn nameProcedures(
         self: *NestedProcSiteBuilder,
         names: *canonical.CanonicalNameStore,
         templates: *CheckedProcedureTemplateTable,
     ) Allocator.Error!void {
         const template_items = templates.templates.items();
-        const site_names = try self.allocator.alloc(?canonical.ExportNameId, self.sites.items.len);
+        const sites = self.sites.items;
+        const site_names = try self.allocator.alloc(?canonical.ExportNameId, sites.len);
         defer self.allocator.free(site_names);
         @memset(site_names, null);
         const template_names = try self.allocator.alloc(?canonical.ExportNameId, template_items.len);
@@ -20507,15 +20508,31 @@ const NestedProcSiteBuilder = struct {
             named_template_set.set(index);
         }
 
+        // Each site's binder, when a declaration binds it to a name, and its
+        // parent.
+        const site_binders = try self.allocator.alloc(?CIR.Pattern.Idx, sites.len);
+        defer self.allocator.free(site_binders);
+        const site_parents = try self.allocator.alloc(?NamedProc, sites.len);
+        defer self.allocator.free(site_parents);
+        for (sites, site_binders, site_parents, 0..) |site, *binder, *parent, index| {
+            const expr = site.checked_expr.get() orelse
+                checkedArtifactInvariant("a nested procedure site had no expression", .{});
+            binder.* = self.named_procs.get(expr);
+            parent.* = if (self.site_parents.items[index].get()) |enclosing|
+                self.namedParentOfSite(@backingInt(enclosing), site_binders, site_parents)
+            else switch (site.owner) {
+                .template => |template| .{ .template = @backingInt(template.template) },
+                .default_root => null,
+            };
+        }
+
         var chain = std.ArrayList(NamedProc).empty;
         defer chain.deinit(self.allocator);
         var text = std.ArrayList(u8).empty;
         defer text.deinit(self.allocator);
-        const all_sites = self.sites.items.len;
-        for (0..all_sites + template_items.len) |index| {
-            const start: NamedProc = if (index < all_sites) .{ .site = @intCast(index) } else .{ .template = @intCast(index - all_sites) };
+        for (0..sites.len + template_items.len) |index| {
             chain.clearRetainingCapacity();
-            var current: ?NamedProc = start;
+            var current: ?NamedProc = if (index < sites.len) .{ .site = @intCast(index) } else .{ .template = @intCast(index - sites.len) };
             while (current) |proc| {
                 const named = switch (proc) {
                     .site => |site| site_names[site] != null,
@@ -20523,33 +20540,31 @@ const NestedProcSiteBuilder = struct {
                 };
                 if (named) break;
                 try chain.append(self.allocator, proc);
-                current = self.sourceNameParent(proc, &promoted_patterns);
+                current = self.namedParent(proc, &promoted_patterns, site_binders, site_parents);
             }
             while (chain.pop()) |proc| {
                 text.clearRetainingCapacity();
-                const parent_name: ?canonical.ExportNameId = if (self.sourceNameParent(proc, &promoted_patterns)) |parent| switch (parent) {
-                    .site => |site| site_names[site].?,
-                    .template => |template| template_names[template],
-                } else null;
-                if (parent_name) |parent| {
-                    try text.appendSlice(self.allocator, names.exportNameText(parent));
-                    try text.append(self.allocator, '.');
+                if (self.namedParent(proc, &promoted_patterns, site_binders, site_parents)) |parent| {
+                    const parent_name = switch (parent) {
+                        .site => |site| site_names[site],
+                        .template => |template| template_names[template],
+                    };
+                    if (parent_name) |name| {
+                        try text.appendSlice(self.allocator, names.exportNameText(name));
+                        try text.append(self.allocator, '.');
+                    }
                 }
                 switch (proc) {
                     .site => |site| {
-                        const expr = self.sites.items[site].checked_expr.get() orelse
-                            checkedArtifactInvariant("a nested procedure site had no expression", .{});
-                        if (self.named_procs.get(expr)) |binder| {
+                        if (site_binders[site]) |binder| {
                             try text.appendSlice(self.allocator, self.binderText(binder));
                         } else {
-                            try self.appendLambdaPosition(&text, expr);
+                            try self.appendLambdaPosition(&text, sites[site].checked_expr.get().?);
                         }
                         site_names[site] = try names.internExportName(text.items);
                     },
                     .template => |template| {
-                        const binder = promoted_patterns.get(template) orelse
-                            checkedArtifactInvariant("an unnamed procedure template was not a promoted local procedure", .{});
-                        try text.appendSlice(self.allocator, self.binderText(binder));
+                        try text.appendSlice(self.allocator, self.binderText(promoted_patterns.get(template).?));
                         template_names[template] = try names.internExportName(text.items);
                         named_template_set.set(template);
                     },
@@ -20557,42 +20572,40 @@ const NestedProcSiteBuilder = struct {
             }
         }
 
-        for (self.sites.items, site_names) |*site, name| site.source_name = .of(name.?);
+        for (sites, site_names) |*site, name| site.source_name = .of(name.?);
         for (templates.promoted.items()) |*entry| entry.source_name = .of(template_names[@backingInt(entry.template.template)].?);
     }
 
-    /// The procedure whose source name `proc`'s begins with, or null when
-    /// none does: `nameProcedures` describes which.
-    fn sourceNameParent(
+    /// The parent (`nameProcedures`) of a procedure whose nearest enclosing
+    /// site is `site`: that site when a declaration binds it to a name, and
+    /// otherwise that site's own parent.
+    fn namedParentOfSite(_: *const NestedProcSiteBuilder, site: u32, site_binders: []const ?CIR.Pattern.Idx, site_parents: []const ?NamedProc) ?NamedProc {
+        return if (site_binders[site] != null) .{ .site = site } else site_parents[site];
+    }
+
+    /// `proc`'s parent (`nameProcedures`), or null when no procedure
+    /// encloses it. Of templates, only a promoted local procedure's has a
+    /// parent.
+    fn namedParent(
         self: *const NestedProcSiteBuilder,
         proc: NamedProc,
         promoted_patterns: *const std.AutoHashMapUnmanaged(u32, CIR.Pattern.Idx),
+        site_binders: []const ?CIR.Pattern.Idx,
+        site_parents: []const ?NamedProc,
     ) ?NamedProc {
-        switch (proc) {
-            .site => |site| {
-                var enclosing = self.site_parents.items[site].get();
-                while (enclosing) |parent| {
-                    const parent_expr = self.sites.items[@backingInt(parent)].checked_expr.get() orelse
-                        checkedArtifactInvariant("a nested procedure site had no expression", .{});
-                    if (self.named_procs.contains(parent_expr)) return .{ .site = @backingInt(parent) };
-                    enclosing = self.site_parents.items[@backingInt(parent)].get();
-                }
-                return switch (self.sites.items[site].owner) {
-                    .template => |template| .{ .template = @backingInt(template.template) },
-                    .default_root => null,
-                };
-            },
+        return switch (proc) {
+            .site => |site| site_parents[site],
             .template => |template| {
                 const binder = promoted_patterns.get(template) orelse return null;
-                const parent = self.promoted_parents.get(binder) orelse
+                const declared_in = self.promoted_parents.get(binder) orelse
                     checkedArtifactInvariant("a promoted local procedure's declaration was never scanned", .{});
-                return switch (parent) {
-                    .site => |site| .{ .site = site },
+                return switch (declared_in) {
+                    .site => |site| self.namedParentOfSite(site, site_binders, site_parents),
                     .template => |owner| .{ .template = @backingInt(owner) },
                     .none => null,
                 };
             },
-        }
+        };
     }
 
     fn binderText(self: *const NestedProcSiteBuilder, binder: CIR.Pattern.Idx) []const u8 {
