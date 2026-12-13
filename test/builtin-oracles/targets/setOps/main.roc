@@ -2,6 +2,7 @@ app [target] { model: "../../set-model/main.roc", pf: platform "https://github.c
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import model.Model
 
 generator : Fuzz.Generator(Model.Input)
@@ -13,21 +14,43 @@ generator = {
 	ops: Fuzz.list(Fuzz.map({ kind: Fuzz.u8_in(0, 12), value: Fuzz.u8, capacity: Fuzz.u64_in(0, 100), items: Fuzz.list(Fuzz.u8, 32) }.Fuzz, |op| Model.operation(op.kind, op.value, op.capacity, op.items)), 32),
 }.Fuzz
 
-## The generator caps the initial list at 64 items and the operation sequence at
-## 32 steps, with at most 32 items in each nested operation. Keep the complete
-## model comparison within a fixed allocation budget for that bounded input.
-## Observed fuzz inputs remain well below this conservative ceiling.
-target = Fuzz.target_with!({
-	examples: [],
+make : U8 -> U8
+make = |raw| raw % 32
+
+check! : Model.Input => {}
+check! = |input| {
+	Model.run!(input, make, |k| k, |k| k, make, measure!, Star.mark!)
+}
+
+measure! : Str, (() -> Set(U8)) => Model.Cost(U8)
+measure! = |label, action| {
+	{ value, stats } = Star.measure!(label, || action())
+	{ value, allocs: stats.allocs + stats.reallocs, bytes: stats.requested_bytes }
+}
+
+property = Fuzz.target_with!({
+	examples: Model.examples.map(|(name, input)| Fuzz.example({ name, revision: "1", make: || input })),
 	name: "setOps",
 	generator,
 	test!: |input| {
 		if !Model.valid(input) {
 			return Fuzz.reject
 		}
-
-		Star.expect_allocs_at_most!(20000, || Model.run(input, |raw| raw % 32, |item| item))
+		# Keep the original whole-property guard in addition to the
+		# operation-level measurements used for regression detection.
+		Star.expect_no_leaks!(|| Star.expect_allocs_at_most!(20000, || check!(input)))
 		Fuzz.keep
 	},
 	show: Str.inspect,
-})
+}).with_goals(Model.goals)
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "setOps bounded keys",
+		cases: Model.sizes,
+		setup: |n| Model.inputs(n, make),
+		run: |xs| xs.fold(Set.empty(), Set.insert),
+		max_growth: Linear,
+	}),
+])

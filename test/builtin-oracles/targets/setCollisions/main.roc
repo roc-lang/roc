@@ -2,6 +2,7 @@ app [target] { model: "../../set-model/main.roc", pf: platform "https://github.c
 
 import pf.Fuzz
 import pf.Star
+import pf.Bench
 import model.Model
 
 # Equality ignores payload; every key deliberately hashes to the same bucket.
@@ -29,33 +30,74 @@ generator = {
 	ops: Fuzz.list(Fuzz.map({ kind: Fuzz.u8_in(0, 12), value: Fuzz.u8, capacity: Fuzz.u64_in(0, 100), items: Fuzz.list(Fuzz.u8, 32) }.Fuzz, |op| Model.operation(op.kind, op.value, op.capacity, op.items)), 32),
 }.Fuzz
 
-## Refcounted keys allocate while they are constructed for Set operations and
-## verification. The generator bounds the operation sequence and all nested
-## lists, so the complete model comparison has a fixed conservative ceiling.
-target = Fuzz.target_with!({
-	examples: [],
+check_key : Key -> [CorruptPayload, Correct]
+check_key = |item| {
+	if item.payload != "a heap allocated Set key representative: ${item.raw.to_str()}" or item.nested != [item.payload, item.payload] {
+		return CorruptPayload
+	}
+	Correct
+}
+
+token : Key -> U8
+token = |item| {
+	if check_key(item) != Correct {
+		crash "Set corrupted a refcounted key payload"
+	}
+	item.raw
+}
+
+check! : Model.Input => {}
+check! = |input| {
+	# Prepare all possible representatives before measuring Set calls.
+	# Rotate by a runtime input byte, so the table and its payloads
+	# must be built on the heap on this run. A constant table would
+	# let the compiler lift every refcounted key into static storage.
+	shift = input.initial.first() ?? input.capacity.to_u8_wrap()
+	keys = Model.inputs(256, |i| make(i.plus_wrap(shift)))
+	lookup = |k| keys.get(k.minus_wrap(shift).to_u64()) ?? crash "missing representative"
+	Model.run!(input, lookup, |k| k.raw, token, |k| k, measure!, Star.mark!)
+	match input.initial.first() {
+		Ok(k) => {
+			key = lookup(k)
+			changed = Key.{ raw: key.raw, payload: key.payload, nested: key.nested.drop_last(1) }
+			if check_key(key) != Correct or check_key(changed) != CorruptPayload {
+				crash "lost nested payload went undetected"
+			}
+			Star.mark!("mutant:lost payload")
+		}
+		Err(_) => {}
+	}
+}
+
+measure! : Str, (() -> Set(Key)) => Model.Cost(Key)
+measure! = |label, action| {
+	{ value, stats } = Star.measure!(label, || action())
+	{ value, allocs: stats.allocs + stats.reallocs, bytes: stats.requested_bytes }
+}
+
+property = Fuzz.target_with!({
+	examples: Model.examples.map(|(name, input)| Fuzz.example({ name, revision: "1", make: || input })),
 	name: "setCollisions",
 	generator,
 	test!: |input| {
 		if !Model.valid(input) {
 			return Fuzz.reject
 		}
-
-		Star.expect_allocs_at_most!(
-			100000,
-			||
-				Model.run(
-					input,
-					make,
-					|item| {
-						if item.payload != "a heap allocated Set key representative: ${item.raw.to_str()}" or item.nested != [item.payload, item.payload] {
-							crash "Set corrupted a refcounted key payload"
-						}
-						item.raw
-					},
-				),
-		)
+		# Keep the original whole-property guard in addition to the
+		# operation-level measurements used for regression detection.
+		Star.expect_no_leaks!(|| Star.expect_allocs_at_most!(100000, || check!(input)))
 		Fuzz.keep
 	},
 	show: Str.inspect,
-})
+}).with_goals(Model.goals.append("mutant:replace representative").append("mutant:lost payload"))
+
+target = Star.suite([
+	property,
+	Bench.workload({
+		name: "setCollisions bounded keys",
+		cases: Model.sizes,
+		setup: |n| Model.inputs(n, make),
+		run: |xs| xs.fold(Set.empty(), Set.insert),
+		max_growth: Linear,
+	}),
+])
