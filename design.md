@@ -31050,6 +31050,16 @@ definitions: each definition, parameter write or assignment, sets the
 value's one shared limit local and one shared flag local. The promoted
 loop's own parameter is always a parameter in full, because loop versioning
 dispatches on its flag.
+
+An ownership flag of one states that the list is the only reference to the
+items in its window: nothing else holds its allocation, if it has one. It
+does not state that the list owns a whole allocation. A checked operation
+that needs no new allocation works on a unique list in place and hands it
+back, a unique seamless slice included (a set, a reserve of nothing, a copy
+of a range onto itself, an append of no items), so a flag established after
+one may describe a unique seamless slice or a list with no allocation. The
+entry measurement, `list_owned_unique`, is stricter: it answers one only for
+a uniquely owned non-slice allocation. A flag of zero states nothing.
 A loop-parameter write that brings an outside list into the chain also prevents
 slack-based loop versioning: its new allocation may have less spare capacity
 than the loop head measured, even when that write measures fresh metadata.
@@ -31112,15 +31122,15 @@ it keeps its flag-dispatched sets instead.
 The chain also follows the operations of an update that moves an item out
 of its slot and back in (`List.update`, below). `list_map_prepare_reuse`
 returns the list it consumed, so the limit and the flag pass through it;
-`list_move_out_unsafe` is a read; `list_map_write_unsafe` stores into the
-allocation it was given, and its contract is a uniquely owned non-slice
-list, so it leaves the flag at one and the limit unchanged. A transfer
+`list_move_out_unsafe` is a read; `list_map_write_unsafe` stores into a
+slot of the window it was given, which only the sole reference to those
+items may do, so it leaves the flag at one and the limit unchanged. A transfer
 whose result has a use the pass does not model is itself an unmodeled use
 of its input: the chain ends at the input. A transfer through which a list
 entered a promoted chain is followed by that list's measurement and bounds
 the chain; no later chain of the same procedure flows through it.
 
-A `list_owned_unique` query on a carried value asks exactly what the
+A `list_owned_unique` query on a carried value asks about what the
 value's ownership flag records, so it is a promotion site like an item
 overwrite: its chain threads the flag. The promoted body keeps the query
 as written. In the unique-only copy of a versioned loop, a query whose
@@ -31133,6 +31143,21 @@ soundness argument is the one for overwrites: the flag is consulted only
 for the value it was computed for. A query on a value that a consuming use
 can split from another live use is not answered, and a query whose flag is
 measured inside the copy (a list entering the chain there) still asks.
+
+The query asks more than the flag states: it answers zero for a unique
+seamless slice and for a list with no allocation, where the copy answers
+one. That changes only which arm runs, and it is sound only while every
+in-place arm it can select is also correct for such a list. Every query in
+the builtins asks about the result of `list_map_prepare_reuse`, and a
+transfer joins a chain only when its result has no use but modeled ones
+(`list_len`, `list_get_unsafe`, `list_move_out_unsafe`,
+`list_map_write_unsafe`, `list_set`, the query), which touch only slots in
+the visible window. The values those uses lead to, through aliases and join
+parameters, can still reach an unmodeled use that ends the chain, and the
+pass does not check what that use assumes. `List.keep_if` cuts its length
+with `list_set_len_unsafe`, which a seamless slice does not support; it is
+safe only because its copying arm reads the prepared list as a source, which
+is not a modeled use, so its transfer never joins a chain.
 The pass recognizes these LIR operations wherever they occur; it never
 identifies a builtin by name.
 

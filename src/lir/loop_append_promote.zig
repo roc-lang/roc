@@ -53,8 +53,16 @@
 //! of forwarding a uniqueness observation made before that split.
 //!
 //! Element overwrites on a carried list thread an owned flag beside the
-//! limit: one once the list uniquely owns a non-slice allocation, measured on
-//! entry and re-established by every recognized operation. A set guarded by
+//! limit. A flag of one states that the list is the only reference to the
+//! items in its window: nothing else holds its allocation, if it has one.
+//! Such a list may still be a seamless slice, or hold no allocation at all,
+//! because a checked operation that needs no new allocation works on a
+//! unique list in place and hands it back (`RocList.makeUnique` keeps a
+//! unique slice): a set, a reserve of nothing, a copy of a range onto
+//! itself, an append of no items. A flag of zero states nothing. The flag is
+//! measured on entry by `list_owned_unique`, which is stricter (one only for
+//! a unique non-slice allocation), and re-established by every recognized
+//! operation. A set guarded by
 //! that flag still costs a branch per element and keeps a checked call in the
 //! loop body, which is enough to stop the backend from vectorizing the loop.
 //! Once the flag reaches one it never drops back, so a loop whose flags are
@@ -84,25 +92,42 @@
 //! same flag through other operations, and the chain follows them. The
 //! ownership transfer `list_map_prepare_reuse` returns the list it consumed,
 //! so the limit and the flag pass through it. `list_move_out_unsafe` is a
-//! read. `list_map_write_unsafe` stores into the allocation it was given;
-//! its contract is a uniquely owned non-slice list, so having run it leaves
-//! the flag at one and the limit unchanged. A transfer whose result has a
-//! use the pass does not model stays an unmodeled use of its input, so the
-//! chain ends there rather than flowing into operations it cannot follow.
+//! read. `list_map_write_unsafe` stores into a slot of the window it was
+//! given, which only the sole reference to those items may do, so having run
+//! it leaves the flag at one and the limit unchanged. A transfer whose result
+//! has a use the pass does not model stays an unmodeled use of its input, so
+//! the chain ends there rather than flowing into operations it cannot follow.
 //!
 //! Such an update asks `list_owned_unique` before choosing between the
 //! in-place arm and the copying one. That query is a read of a carried
-//! value, and it asks exactly what the value's flag records, so it is a
+//! value, and it asks about what the value's flag records, so it is a
 //! site like a set: its chain threads the flag, and in the unique-only copy
 //! a query whose flag is known one becomes the constant, with the switch on
 //! its result reduced to the arm the constant selects. The cold body keeps
 //! the query as written. The argument is the one for sets. The flag is
 //! consulted only for the value it was computed for: a query on a value
 //! that a consuming use can split from another live use is left alone, as
-//! is one whose flag was measured inside the copy. A flag of one states
-//! that the value held the only reference to a non-slice allocation when
-//! the flag was established, and an unsplit value has had no second
-//! reference made since, so the query would answer one.
+//! is one whose flag was measured inside the copy. An unsplit value has had
+//! no second reference made since its flag was established, so a flag of
+//! one still states that the value is the only reference to its items.
+//!
+//! The query itself asks more: it answers zero for a unique seamless slice
+//! and for a list that holds no allocation, where the copy answers one. That
+//! changes only which arm runs, and it is sound only while every in-place
+//! arm it can select is correct for such a list too. Every query in the
+//! builtins asks about the result of a transfer, and a transfer joins a
+//! chain only when its result has no use but modeled ones
+//! (`dropUnmodeledTransfers`). Those (`list_len`, `list_get_unsafe`,
+//! `list_move_out_unsafe`, `list_map_write_unsafe`, `list_set`, the query)
+//! touch only slots in the visible window. `List.update` is such an update.
+//! The values those uses lead to, through aliases and join parameters, may
+//! still reach an unmodeled use that ends the chain, and nothing here checks
+//! what that use assumes. `List.keep_if` cuts its length with
+//! `list_set_len_unsafe`, which a seamless slice does not support, and is
+//! safe only because its copying arm reads the prepared list as a source,
+//! which is not a modeled use, so its transfer never joins a chain.
+//! `list_map_can_reuse`, which guards retyping a buffer, is never answered
+//! from a flag.
 
 const std = @import("std");
 const builtins = @import("builtins");
@@ -318,9 +343,9 @@ const EdgeKind = enum {
     /// through.
     transfer,
     /// `target = list_map_write_unsafe(source, index, elem)`: a store into a
-    /// slot of the list's own allocation. Its contract is a uniquely owned
-    /// non-slice list, so the owned flag comes out one; the capacity is
-    /// unchanged, so the limit passes through.
+    /// slot of the list's window, which only the sole reference to its items
+    /// may make, so the owned flag comes out one; the capacity is unchanged,
+    /// so the limit passes through.
     write_in_place,
     /// `set param := source` with initialize-join-param mode.
     param_write,
@@ -337,8 +362,10 @@ const OwnedQuery = struct {
     preserves_metadata: bool = true,
 };
 
-/// A query on a carried list whose answer the owned flag `flag` implies:
-/// wherever the flag is one, the query answers one.
+/// A query on a carried list that the owned flag `flag` answers: wherever
+/// the flag is one, the unique-only copy takes the query's answer as one.
+/// The query itself would answer zero there for a unique seamless slice or
+/// a list with no allocation (see the module documentation).
 const AnsweredQuery = struct {
     flag: LocalId,
     target: LocalId,
@@ -1842,8 +1869,8 @@ const Pass = struct {
 
         // One slack parameter per chain join; chains containing element
         // overwrites or ownership queries also carry an owned flag (one
-        // when the list uniquely owns a non-slice allocation, so a set may
-        // run in place and a query answers one).
+        // when the list is the only reference to its items, so a set may
+        // run in place and the unique-only copy answers a query one).
         var slack_params = collections.DenseMap(LocalId, LocalId).init(allocator);
         defer slack_params.deinit();
         var owned_params = collections.DenseMap(LocalId, LocalId).init(allocator);
@@ -2134,7 +2161,7 @@ const Pass = struct {
                         var next = assign.next;
                         if (try self.ownedOutFor(edge.target, threads_owned, &shared_owned, new_locals)) |flag| {
                             // The store ran, so its contract held: the list
-                            // uniquely owns a non-slice allocation.
+                            // is the only reference to its items.
                             try self.noteOwnedDef(flag, .one);
                             next = try self.store.addCFStmt(.{ .assign_literal = .{
                                 .target = flag,
@@ -2161,8 +2188,10 @@ const Pass = struct {
                         const slack_out = shared_slack.get(edge.target) orelse try self.freshLocal(.u64, new_locals);
                         var next = assign.next;
                         if (try self.ownedOutFor(edge.target, threads_owned, &shared_owned, new_locals)) |flag| {
-                            // Every kept list operation returns a uniquely
-                            // owned non-slice result.
+                            // Every kept list operation returns the only
+                            // reference to its items: a fresh copy, or its
+                            // unique input as it was, which may be a
+                            // seamless slice or hold no allocation.
                             try self.noteOwnedDef(flag, .one);
                             next = try self.store.addCFStmt(.{ .assign_literal = .{
                                 .target = flag,
@@ -2198,11 +2227,14 @@ const Pass = struct {
             }
         }
 
-        // A query on a carried value asks what that value's flag records.
-        // The flag was computed for exactly this value, and no other live
-        // use can have split the value since, so a flag of one means the
-        // query answers one. Loop versioning uses that where it knows the
-        // flag.
+        // A query on a carried value asks about what that value's flag
+        // records. The flag was computed for exactly this value, and no
+        // other live use can have split the value since, so a flag of one
+        // means the value is the only reference to its items, and loop
+        // versioning answers the query one where it knows the flag. The
+        // module documentation says why that answer is sound for a unique
+        // seamless slice or a list with no allocation, where the query
+        // itself would answer zero.
         if (threads_owned) {
             for (scan.queries.items) |query| {
                 if (!query.preserves_metadata) continue;
@@ -2530,9 +2562,11 @@ const Pass = struct {
     /// checked append takes its own in-place path; the cold path keeps the
     /// checked call (which uniquifies and grows) and measures the slack
     /// fresh. The limit names the capacity rather than the spare, so it
-    /// passes through the hot path unchanged, and a word under the limit
-    /// means the list was uniquely owned and not a slice when measured, so
-    /// the owned flag is one on both sides.
+    /// passes through the hot path unchanged. A word under the limit means
+    /// the list was uniquely owned and not a slice when measured, and the
+    /// checked call returns the only reference to its items: a grown copy,
+    /// or, for a count of zero, its unique input as it was, which may be a
+    /// seamless slice. The owned flag is one on both sides.
     fn rewriteLeBytesAppendSite(
         self: *Pass,
         edge: Edge,
@@ -2855,7 +2889,10 @@ const Pass = struct {
         // The call statement becomes the whole construct in place.
         var body = call.next;
         if (owned_out) |flag| {
-            // Both sides guarantee a uniquely owned non-slice list.
+            // Both sides leave the only reference to the list's items. The
+            // hot side ran on a measured non-slice allocation; the checked
+            // call copies, or for a count of zero hands its unique input
+            // back as it was, which may be a seamless slice.
             try self.noteOwnedDef(flag, .one);
             body = try self.store.addCFStmt(.{ .assign_literal = .{
                 .target = flag,
