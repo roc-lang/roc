@@ -7071,10 +7071,18 @@ pub const Interpreter = struct {
                 .w128,
                 => |w| val.write(SInt(w), try self.intBinOp(SInt(w), a.read(SInt(w)), b.read(SInt(w)), op, checked_op)),
             },
-            .float => |width| switch (width) {
-                inline .w32,
-                .w64,
-                => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+            .float => |width| {
+                // CheckedArithmetic.checkedOp never yields a checked op for F32/F64: float
+                // arithmetic follows IEEE 754 and cannot overflow or trap.
+                if (checked_op) |checked| return self.invariantFailedError(
+                    "LIR/interpreter invariant violated: checked op {s} used float layout {d}",
+                    .{ @tagName(checked), @backingInt(arg_layout) },
+                );
+                switch (width) {
+                    inline .w32,
+                    .w64,
+                    => |w| val.write(Float(w), floatBinOp(Float(w), a.read(Float(w)), b.read(Float(w)), op)),
+                }
             },
             .dec => val.write(i128, try self.decBinOp(a.read(i128), b.read(i128), op, checked_op)),
         }
