@@ -746,6 +746,11 @@ pub const LowLevel = enum(u16) {
     /// - `result_unique`: the result's outermost allocation has count 1 on
     ///   return, so ARC records a birth. A result that shares an argument's
     ///   outer allocation is never unique; interior sharing is irrelevant.
+    ///   The claim covers every path, including arguments that ask for no
+    ///   change (equal indices, a zero count, a list too short to reorder):
+    ///   such a path still makes a shared input unique before handing it
+    ///   back. The list and string builtins check their results against the
+    ///   claim in debug builds (`RocList.uniqueResult`).
     /// - `args_stored_into`: the op stores its consumed arguments into the
     ///   memory those arguments hold or address. Host-visibility analysis links
     ///   each to every argument stored.
