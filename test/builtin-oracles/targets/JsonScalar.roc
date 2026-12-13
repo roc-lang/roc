@@ -141,8 +141,15 @@ JsonScalar :: {}.{
 		crash "final scalar wider than four bytes"
 	}
 
-	suite : Str, List((Str, Str)), Fuzz.Generator(Str), (Str -> Result), (Str -> Try(a, [InvalidJson(Str)])), (a -> Str), (a -> Str), (U64 -> Str) -> Target
-	suite = |name, fixtures, generator, reference, parse, render, encode, setup| {
+	## A fault for one named input: the faulty result and the failure the
+	## judge must report for it.
+	Witness : (Str, Result, Failure, Str)
+
+	suite : Str, List((Str, Str)), List(Witness), Fuzz.Generator(Str), (Str -> Result), (Str -> Try(a, [InvalidJson(Str)])), (a -> Str), (a -> Str), (U64 -> Str) -> Target
+	suite = |name, fixtures, own_witnesses, generator, reference, parse, render, encode, setup| {
+		# A form feed is whitespace to many trimming routines but not to JSON.
+		form_feed = "\u(0C)".concat(setup(0))
+		witnesses = own_witnesses.append((form_feed, reference(setup(0)), AcceptedInvalid, "mutant:non-JSON whitespace"))
 		property = Fuzz.target_with!({
 			name,
 			generator,
@@ -152,6 +159,7 @@ JsonScalar :: {}.{
 					("wrong type", "null"),
 					("long valid", setup(256)),
 					("trailing data", setup(16).concat(" x")),
+					("form feed", form_feed),
 				]),
 			),
 			test!: |input| {
@@ -174,6 +182,14 @@ JsonScalar :: {}.{
 					crash "${name}(${Str.inspect(input)}): ${Str.inspect(failure)}, expected ${Str.inspect(expected)}, got ${Str.inspect(actual)}"
 				}
 
+				for (text, fault, reason, label) in witnesses {
+					if input == text {
+						if judge(expected, fault, n, 0, 0) != reason {
+							crash "${label} went undetected for ${Str.inspect(input)}"
+						}
+						Star.mark!(label)
+					}
+				}
 				match value {
 					Ok(decoded) => {
 						{ value: encoded, stats: cost } = Star.measure!("encode", || encode(decoded))
@@ -224,7 +240,7 @@ JsonScalar :: {}.{
 				Fuzz.keep
 			},
 			show: Str.inspect,
-		}).with_goals(["decode", "encode", "invalid", "mutant:reject valid", "mutant:truncate value", "mutant:ignore trailing data", "mutant:quadratic copies"])
+		}).with_goals(["decode", "encode", "invalid", "mutant:reject valid", "mutant:truncate value", "mutant:ignore trailing data", "mutant:quadratic copies"].concat(witnesses.map(|(_, _, _, label)| label)))
 		Star.suite([
 			property,
 			Bench.workload({ name: "decode JSON scalar", cases: WholeNumber.sizes, setup, run: parse, max_growth: Linear }),

@@ -26,6 +26,13 @@ target = JsonScalar.suite(
 		("plus sign", "+1"),
 		("separator", "1_0"),
 		("dangling exponent", "1e-"),
+		("negative fraction", "-0.5"),
+		("largest power of ten", "1e20"),
+		("power of ten overflow", "1e21"),
+	],
+	[
+		("-0.5", Decoded("500000000000000000"), CorruptValue, "mutant:drop fraction sign"),
+		("1e21", Decoded("0"), AcceptedInvalid, "mutant:wrap scaled exponent"),
 	],
 	WholeNumber.generator,
 	JsonScalar.decimal,

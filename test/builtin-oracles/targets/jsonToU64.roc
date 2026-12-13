@@ -23,6 +23,7 @@ target = JsonScalar.suite(
 		("surrounding whitespace", "\t 12\r\n"),
 		("non-JSON space", "\u(A0)1"),
 	],
+	[],
 	WholeNumber.generator,
 	JsonScalar.unsigned,
 	parse,
