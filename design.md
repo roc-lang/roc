@@ -28203,9 +28203,13 @@ generates constraints per statement:
 - `assign_call`: instantiate the callee's `RcSig`. A borrowed param position
   constrains the argument to be live across the call and emits nothing. An
   owned param position consumes the argument occurrence: a move when the
-  occurrence is final, an `incref` otherwise. A borrowed return position
-  constrains the result's lifetime to the join of the lifetimes of the
-  arguments it may borrow from; an owned return is a fresh owned resource.
+  occurrence is final, an `incref` otherwise. A borrowed argument keeps its
+  ownership place live across the call, including when a different local
+  borrows from that place. Each owned occurrence of the same place takes
+  an `incref` so the caller's unit lasts until the call returns. Independently
+  owned aliases have separate units. A borrowed return position constrains
+  the result's lifetime to the join of the lifetimes of the arguments it
+  may borrow from. An owned return is a fresh owned resource.
 - `assign_call_erased`: the erased-callable ABI is a pinned all-owned
   `RcSig` for refcounted args and the result. Inference does not flow modes
   through erased callable values. The call demands its closure's unit (the
@@ -30558,7 +30562,8 @@ against the borrow typing rules:
   conditions never survive an edge that has proved them true, so independent
   tests do not accumulate stale mode dimensions at later joins
 - every call site satisfies the callee variant's signature, and every pinned
-  signature holds
+  signature holds. The certifier checks borrowed arguments again after all
+  owned arguments have transferred their units and before binding the result.
 
 Frame callables (Frame Callables) are rewritten after certification, so the
 certifier checks the heap placement they replace. A Debug compiler then

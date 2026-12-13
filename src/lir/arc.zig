@@ -6288,6 +6288,29 @@ const Inserter = struct {
         return .{ .mask = lent, .target_lends = target_lends };
     }
 
+    /// The callee reads a borrowed argument until it returns, so an owned
+    /// position of the same call cannot take the caller's only unit of that
+    /// argument's place, even at its last use. Two owned positions alone need
+    /// a unit each, but no extra unit backing a borrow.
+    fn ownedPositionLentAtCall(
+        self: *const Inserter,
+        span: LIR.LocalSpan,
+        callee_sig: arc_sig.RcSig,
+        tail_call: ?*const arc_solve.TailCallLifetime,
+        position: usize,
+    ) bool {
+        if (tail_call != null or callee_sig.borrowed_params == 0) return false;
+        const locals = self.store.getLocalSpan(span);
+        const place = self.ownershipPlaceLeader(GuardedList.at(locals, position));
+        for (0..@min(GuardedList.borrowLen(locals), arc_sig.tracked_param_count)) |other| {
+            if (other == position or callee_sig.paramMode(other) != .borrowed) continue;
+            const borrower = GuardedList.at(locals, other);
+            if (!self.localContainsRefcounted(borrower)) continue;
+            if (self.ownershipPlaceLeader(borrower) == place) return true;
+        }
+        return false;
+    }
+
     fn preserveConsumedArgMask(
         self: *Inserter,
         span: LIR.LocalSpan,
@@ -7373,7 +7396,8 @@ const Inserter = struct {
                 try self.groupSharesOtherOperand(span, position);
             const can_transfer = owned.contains(owner) and
                 (!used_after_call or restitution != null) and
-                !projected_alias_conflict;
+                !projected_alias_conflict and
+                !self.ownedPositionLentAtCall(span, callee_sig, tail_call, position);
             if (used_after_call and restitution != null) outcome_required = true;
             if (restitution == null or !can_transfer) outcome_admissible = false;
         }
@@ -7501,7 +7525,8 @@ const Inserter = struct {
                 null;
             const projected_alias_conflict = self.ownership.isProjection(local) and
                 try self.groupSharesOtherOperand(span, position);
-            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict;
+            const can_transfer = owned.contains(owner) and (!used_after_call or restitution != null) and !projected_alias_conflict and
+                !self.ownedPositionLentAtCall(span, callee_sig, tail_call, position);
             if (restitution) |claim| try self.setOutcomeRestoration(claim, can_transfer);
 
             if (can_transfer) {
@@ -18288,6 +18313,64 @@ test "RC outcome restitution rejects duplicate and alias-equivalent argument pla
     try testing.expect(f.countRc(alias_input, .incref) >= 1);
 }
 
+test "RC outcome restitution refuses an argument the same call also lends to a borrowed position" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const outcome_layout = try f.layouts.putTagUnion(&[_]layout_mod.Idx{
+        try f.layouts.ensureZstLayout(),
+        f.list_i64,
+    });
+
+    const reader = try f.local(f.list_i64);
+    const param = try f.local(f.list_i64);
+    const choose = try f.local(.i64);
+    const changed = try f.local(f.list_i64);
+    const result = try f.local(outcome_layout);
+    const success_ret = try f.ret(result);
+    const success_tag = try f.assignTag(result, 1, changed, success_ret);
+    const mutate = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = changed,
+        .op = .list_reverse,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.RcEffect.runtimeUniqueness(1)),
+        .args = try f.span(&.{param}),
+        .next = success_tag,
+    } }, .test_fixture);
+    const failure_ret = try f.ret(result);
+    const failure_tag = try f.assignTag(result, 0, null, failure_ret);
+    const callee_body = try f.expectStmt(reader, try f.switchStmt(choose, mutate, failure_tag, null));
+    const callee = try f.addProc(&.{ reader, param, choose }, callee_body, outcome_layout);
+
+    const input = try f.local(f.list_i64);
+    const caller_choose = try f.local(.i64);
+    const call_result = try f.local(outcome_layout);
+    const discriminant = try f.local(.u8);
+    const done = try f.local(.i64);
+    const success_body = try f.assignI64(done, 1, try f.ret(done));
+    const failure_body = try f.expectStmt(input, try f.assignI64(done, 0, try f.ret(done)));
+    const refine = try f.switchStmt(discriminant, success_body, failure_body, null);
+    const read_discriminant = try f.assignDiscriminant(discriminant, call_result, refine);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = callee,
+        .args = try f.span(&.{ input, input, caller_choose }),
+        .next = read_discriminant,
+    } }, .test_fixture);
+    const choose_assign = try f.assignI64(caller_choose, 1, call);
+    const caller_body = try f.assignList(input, &.{}, choose_assign);
+    _ = try f.addProc(&.{}, caller_body, .i64);
+
+    const base_proc_count = f.store.procSpecCount();
+    _ = try insert(&f.store, &f.layouts, .{ .specialize = true });
+
+    const solved: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(callee).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.borrowed, solved.paramMode(0));
+    try testing.expectEqual(arc_sig.Mode.owned, solved.paramMode(1));
+    try testing.expectEqual(base_proc_count, f.store.procSpecCount());
+    try testing.expectEqual(@as(usize, 1), f.countRc(input, .incref));
+}
+
 test "RC outcome restitution intersects every outcome represented by the default arm" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -20253,6 +20336,56 @@ test "RC interprocedural: borrowed parameter passed through emits no RC statemen
     try f.expectRc(outer_param, 0, 0, 0);
 }
 
+test "RC interprocedural: two owned arguments retain an extra unit only when the call borrows their place" {
+    for ([_]bool{ true, false }) |same_place| {
+        var f = try ArcTest.init(testing.allocator);
+        defer f.deinit();
+
+        const first = try f.local(.str);
+        const reader = try f.local(.str);
+        const last = try f.local(.str);
+        const answer = try f.local(.i64);
+        const read = try f.expectStmt(reader, try f.ret(answer));
+        const consume = try f.assignCall(answer, &.{ first, last }, read);
+        const callee = try f.addProc(&.{ first, reader, last }, consume, .i64);
+
+        const value = try f.local(.str);
+        const view = try f.local(.str);
+        const result = try f.local(.i64);
+        const call = try f.store.addCFStmt(.{ .assign_call = .{
+            .target = result,
+            .proc = callee,
+            .args = try f.span(&.{ value, view, value }),
+            .next = try f.ret(result),
+        } }, .test_fixture);
+        const bind = if (same_place)
+            try f.assignRefLocal(view, value, call)
+        else
+            try f.assignStr(view, "independent", call);
+        const caller = try f.addProc(&.{}, try f.assignStr(value, "shared", bind), .i64);
+        try f.run();
+
+        const emitted_call = f.walkToDirectCall(f.store.getProcSpecImmediate(caller).body.get().?);
+        const sig: arc_sig.RcSig = .{
+            .borrowed_params = @intCast(f.store.getProcSpecImmediate(emitted_call.proc).rc_borrowed_params),
+        };
+        try testing.expectEqual(arc_sig.Mode.owned, sig.paramMode(0));
+        try testing.expectEqual(arc_sig.Mode.borrowed, sig.paramMode(1));
+        try testing.expectEqual(arc_sig.Mode.owned, sig.paramMode(2));
+
+        // Both owned positions need a unit. The caller can supply one of
+        // them by moving its own unit only when the borrow is independent.
+        if (same_place) {
+            try f.expectRc(value, 2, 1, 0);
+            try f.expectRc(view, 0, 0, 0);
+        } else {
+            try f.expectRc(value, 1, 0, 0);
+            try f.expectRc(view, 0, 1, 0);
+        }
+        try f.expectReachableRcBefore(emitted_call.next, .decref, if (same_place) value else view, .ret);
+    }
+}
+
 test "RC interprocedural: borrowed return borrows the argument in the caller" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();
@@ -20432,6 +20565,71 @@ test "RC interprocedural: tail self-call transfers an SCC-local argument" {
     try f.expectRc(next_text, 2, 0, 0);
     try f.expectRc(local_lender, 0, 2, 0);
     try f.expectRc(value, 0, 1, 0);
+}
+
+test "RC interprocedural: tail self-call passes one SCC-local value to a borrowed and an owned position" {
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+
+    const text = try f.local(.str);
+    const acc = try f.local(.str);
+    const counter = try f.local(.i64);
+    const base_result = try f.local(.i64);
+    const fresh = try f.local(.str);
+    const next_counter = try f.local(.i64);
+    const tail_result = try f.local(.i64);
+    const recurse = try f.addProcPendingBody(&.{ text, acc, counter }, .i64);
+
+    const consume_acc = try f.assignCall(base_result, &.{acc}, try f.ret(base_result));
+    const base_body = try f.expectStmt(text, consume_acc);
+    const tail_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = tail_result,
+        .proc = recurse,
+        .args = try f.span(&.{ fresh, fresh, next_counter }),
+        .next = try f.ret(tail_result),
+    } }, .test_fixture);
+    const make_fresh = try f.assignStr(fresh, "inside-the-scc", tail_call);
+    const recursive_body = try f.assignI64(next_counter, 0, make_fresh);
+    f.store.setProcSpecBody(recurse, try f.switchStmt(counter, base_body, recursive_body, null));
+
+    const value = try f.local(.str);
+    const seed = try f.local(.str);
+    const start = try f.local(.i64);
+    const call_result = try f.local(.i64);
+    const use_after_call = try f.expectStmt(value, try f.ret(call_result));
+    const caller_call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = call_result,
+        .proc = recurse,
+        .args = try f.span(&.{ value, seed, start }),
+        .next = use_after_call,
+    } }, .test_fixture);
+    const start_assign = try f.assignI64(start, 1, caller_call);
+    const seed_assign = try f.assignStr(seed, "seed", start_assign);
+    const caller_body = try f.assignStr(value, "outside-the-scc", seed_assign);
+    _ = try f.addProc(&.{}, caller_body, .i64);
+
+    const base_proc_count = f.store.procSpecCount();
+    try f.run();
+
+    const solved: arc_sig.RcSig = .{
+        .borrowed_params = @intCast(f.store.getProcSpecImmediate(recurse).rc_borrowed_params),
+    };
+    try testing.expectEqual(arc_sig.Mode.borrowed, solved.paramMode(0));
+    try testing.expectEqual(arc_sig.Mode.owned, solved.paramMode(1));
+    // The frame is replaced, so the borrowed position cannot keep borrowing
+    // an SCC-local value: the edge targets a variant that owns both
+    // positions. One unit moves, the other is retained, and nothing is
+    // released after the call.
+    try testing.expectEqual(base_proc_count + 1, f.store.procSpecCount());
+    const owned_variant: LIR.LirProcSpecId = @fromBackingInt(@intCast(@as(u32, @intCast(base_proc_count))));
+    for ([_]LIR.LirProcSpecId{ recurse, owned_variant }) |proc| {
+        const proc_switch = f.walkToSwitch(f.store.getProcSpecImmediate(proc).body.get().?);
+        const edge = f.walkToDirectCall(proc_switch.default_branch);
+        try testing.expectEqual(owned_variant, edge.proc);
+        const after_edge = f.store.getCFStmt(edge.next);
+        try testing.expect(after_edge == .ret and after_edge.ret.value == edge.target);
+    }
+    try f.expectRc(fresh, 2, 0, 0);
 }
 
 test "RC interprocedural: mutual tail calls preserve an SCC-entry borrow" {
