@@ -3674,8 +3674,12 @@ plan records. The builtin reads the parts before it returns, so every
 concatenation in the procedure reuses the same frame bytes.
 
 A speed build marks two kinds of procedure `alwaysinline`: a wrapper, a
-loop-free body of a few statements, and a leaf, a moderate loop-free body
-that emits no calls. Both are judged by the body LLVM emits, with always-inline
+loop-free body of a few statements around at most one call (refcount helper
+calls aside), and a leaf, a moderate loop-free body that emits no calls. A
+small body that makes several calls, such as one that calls a function
+value, renders a value and joins strings, does work that outweighs a call
+into it; it stays an `inlinehint` call, so LLVM's cost model, which sees how
+many sites call it, decides whether to copy it into each. Both are judged by the body LLVM emits, with always-inline
 callees expanded, so a chain of small procedures that each call the next
 several times is not a chain of wrappers: each call site of a wrapper
 duplicates at most a few expanded statements. A leaf emits no calls only when
