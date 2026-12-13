@@ -1896,7 +1896,7 @@ pub const Def = struct {
 };
 
 comptime {
-    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 536);
+    if (@sizeOf(usize) == 8) std.debug.assert(@sizeOf(Def) == 548);
 }
 
 /// Body availability for a top-level or generated Monotype definition.
