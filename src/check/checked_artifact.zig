@@ -20610,8 +20610,13 @@ const NestedProcSiteBuilder = struct {
 
     fn binderText(self: *const NestedProcSiteBuilder, binder: CIR.Pattern.Idx) []const u8 {
         const pattern = self.bodies.env.store.getPattern(binder);
-        if (pattern != .assign) checkedArtifactInvariant("a named procedure's binder was not a plain name", .{});
-        return self.bodies.env.common.idents.getText(pattern.assign.ident);
+        const ident = if (pattern == .assign)
+            pattern.assign.ident
+        else if (pattern == .var_assign)
+            pattern.var_assign.ident
+        else
+            checkedArtifactInvariant("a named procedure's binder was not a plain name", .{});
+        return self.bodies.env.common.idents.getText(ident);
     }
 
     /// Append `lambda@<line>:<column>` (both counted from 1) for the lambda
@@ -41408,8 +41413,8 @@ test "SERIALIZED_VERSION_HASH golden value" {
     // `serialized_layout_version` only for semantic changes the structural hash
     // cannot observe, as documented at that discriminant.
     const golden: [32]u8 = .{
-        0xDD, 0x18, 0x32, 0xF9, 0x05, 0x92, 0x4C, 0xCC, 0xE3, 0xAF, 0xA6, 0xED, 0x2B, 0x0B, 0xA7, 0x9D,
-        0x0A, 0xF4, 0x2E, 0xA1, 0x8B, 0x8E, 0xA7, 0xAE, 0xC8, 0x95, 0xE6, 0x07, 0x27, 0xD5, 0xB1, 0xE7,
+        0x72, 0xFF, 0x92, 0xD6, 0xE8, 0x36, 0x8B, 0xF1, 0x78, 0xF2, 0x2A, 0xF2, 0x91, 0x45, 0x1C, 0x59,
+        0xD3, 0x87, 0xB6, 0xFC, 0xB6, 0xEE, 0xA0, 0xC8, 0x5C, 0x87, 0x07, 0xC7, 0x57, 0xDD, 0xCB, 0xD2,
     };
     try std.testing.expectEqualSlices(u8, &golden, &CheckedModuleArtifact.SERIALIZED_VERSION_HASH);
 }

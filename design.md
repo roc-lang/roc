@@ -868,10 +868,17 @@ lambda is named by checking, beside its nested procedure site
 (`PromotedProcedureTemplateEntry.source_name`): the source name of the
 nearest enclosing procedure that has a name of its own, a dot, and then the
 name a declaration binds it to or, for a lambda bound to no name,
-`lambda@<line>:<column>` of the lambda, both counted from 1. So in
-`scaled = |xs, k| { f = |x| x * k; xs.map(|x| f(x) + 1) }` the local function
-is `scaled.f` and the lambda `scaled.lambda@1:39`. Every consumer reads these
-names; none derives one.
+`lambda@<line>:<column>` of the lambda, both counted from 1. So when
+
+```roc
+scaled = |xs, k| {
+    f = |x| x * k
+    xs.map(|x| f(x) + 1)
+}
+```
+
+begins a module, the local function is `scaled.f` and the lambda
+`scaled.lambda@3:12`. Every consumer reads these names; none derives one.
 
 Both native backends put the name in debug information as the subprogram's
 name, with the procedure's symbol as its linkage name; a procedure with no
