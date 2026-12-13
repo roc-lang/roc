@@ -853,6 +853,11 @@ pub const TypeMismatch = struct {
     /// How the report suggests turning the actual value into the expected
     /// builtin `Str`.
     str_conversion: StrConversion = .none,
+    /// Set while `str_conversion` waits for the solved type of a `to_str`
+    /// method of the module being checked; the checker decides
+    /// `str_conversion` from it and clears it once every binding group is
+    /// checked, before any report is built.
+    pending_to_str: ?PendingToStr = null,
     /// Set when the relation failed because a tag row a `match` closed by
     /// inference refused a tag (design.md "Uncommitted Tag Tails"): the
     /// report shows that match as the reason the row has only its tags.
@@ -884,6 +889,15 @@ pub const MethodConflict = struct {
     /// Display text of each required method type.
     first_type: ExtraStringIdx,
     second_type: ExtraStringIdx,
+};
+
+/// A `to_str` method whose solved type decides a type mismatch's
+/// `str_conversion`.
+pub const PendingToStr = struct {
+    /// The method's type.
+    method_var: Var,
+    /// Whether the value is handed over to be shown as a `Str`.
+    shows_value: bool,
 };
 
 /// The way a report suggests turning a value into a `Str` when it is used
