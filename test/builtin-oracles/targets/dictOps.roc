@@ -273,12 +273,19 @@ assert_snapshots = |shape, snapshots| {
 
 State(k, v) : { dict : Dict(k, v), model : List((U8, U8)), snapshots : List(Snapshot_(k, v)) }
 
-apply_op : DictProbe.Shape(k, v), State(k, v), Op -> State(k, v)
+apply_op! : DictProbe.Shape(k, v), State(k, v), Op => State(k, v)
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
-apply_op = |shape, state, op|
+apply_op! = |shape, state, op|
 	match op {
-		Insert(k, v) => { dict: Dict.insert(state.dict, key_of(shape, k), (shape.value)(v)), model: model_insert(state.model, k, v), snapshots: state.snapshots }
-		Remove(k) => { dict: Dict.remove(state.dict, key_of(shape, k)), model: model_remove(state.model, k), snapshots: state.snapshots }
+		Insert(k, v) => {
+			key = key_of(shape, k)
+			value = (shape.value)(v)
+			{ dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)), model: model_insert(state.model, k, v), snapshots: state.snapshots }
+		}
+		Remove(k) => {
+			key = key_of(shape, k)
+			{ dict: DictProbe.written!("remove", Bool.False, state.dict, |d| Dict.remove(d, key)), model: model_remove(state.model, k), snapshots: state.snapshots }
+		}
 		Clear => { dict: Dict.clear(state.dict), model: [], snapshots: state.snapshots }
 		KeepIfGe(t) => {
 			dict: Dict.keep_if(state.dict, |(_, v)| (shape.value_raw)(v) >= t),
@@ -396,24 +403,22 @@ unique_overwrites! = |shape, count, owned| {
 run! : DictProbe.Shape(k, v), List(Op) => {}
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
 run! = |shape, ops| {
-	final = List.fold(
-		ops,
-		{ dict: Dict.empty(), model: [], snapshots: [] },
-		|state, op| {
-			next = apply_op(shape, state, op)
-			assert_agree(shape, next.dict, next.model)
-			assert_snapshots(shape, next.snapshots)
-			match op {
-				Reserve(extra) => {
-					if Dict.capacity(next.dict) < Dict.len(next.dict) + extra.to_u64() {
-						crash "Dict.reserve (${shape.name}) left less room than it was asked for"
-					}
+	var $state = { dict: Dict.empty(), model: [], snapshots: [] }
+	for op in ops {
+		next = apply_op!(shape, $state, op)
+		assert_agree(shape, next.dict, next.model)
+		assert_snapshots(shape, next.snapshots)
+		match op {
+			Reserve(extra) => {
+				if Dict.capacity(next.dict) < Dict.len(next.dict) + extra.to_u64() {
+					crash "Dict.reserve (${shape.name}) left less room than it was asked for"
 				}
-				_ => {}
 			}
-			next
-		},
-	)
+			_ => {}
+		}
+		$state = next
+	}
+	final = $state
 
 	assert_agree(shape, final.dict, final.model)
 	assert_snapshots(shape, final.snapshots)
@@ -490,7 +495,7 @@ test! = |ops| {
 		if $before.model.any(|(k, _)| k == 63) {
 			Star.mark!("highest key")
 		}
-		$before = { ..apply_op(DictProbe.numbers, $before, op), snapshots: [] }
+		$before = { ..apply_op!(DictProbe.numbers, $before, op), snapshots: [] }
 	}
 	for op in ops {
 		match op {
@@ -524,7 +529,7 @@ property = Fuzz.target_with!({
 	generator: ops_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "highest key", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve", "mutant:exclusive cutoff", "mutant:empty intersection"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "union", "intersection", "difference", "map", "filter", "clear", "highest key", "mutant:ignored break", "mutant:length-only equality", "mutant:ignored reserve", "mutant:exclusive cutoff", "mutant:empty intersection", "mutant:rebuilt table", "mutant:grew with room"]))
 
 target = Star.suite([
 	property,

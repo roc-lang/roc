@@ -130,6 +130,49 @@ DictProbe :: {}.{
 			Exact
 		}
 
+	## One insert or remove applied to a replayed table makes at most one
+	## copy of the entry list and the bucket table, and leaves the capacity
+	## unchanged while the table has room (a remove never changes it). The
+	## key and value are built before the write. Replays run hundreds of
+	## writes, so the allocator counters are read directly instead of
+	## opening a measured region per write.
+	written! : Str, Bool, Dict(k, v), (Dict(k, v) -> Dict(k, v)) => Dict(k, v)
+	written! = |label, grows, dict, write| {
+		before = dict.capacity()
+		room = !grows or dict.len() < before
+		start = Star.alloc_count!() + Star.realloc_count!()
+		out = write(dict)
+		traffic = Star.alloc_count!() + Star.realloc_count!() - start
+		after = out.capacity()
+		match write_cost(traffic, room, before, after) {
+			Fits => {}
+			reason => crash "Dict.${label} on a replayed table ${Str.inspect(reason)}: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations"
+		}
+		if write_cost(traffic + 3, room, before, after) != Copied {
+			crash "a rebuilt table went undetected"
+		}
+		Star.mark!("mutant:rebuilt table")
+		if room {
+			if write_cost(traffic, room, before, before + 1) != Grew {
+				crash "a write that grew a table with room went undetected"
+			}
+			Star.mark!("mutant:grew with room")
+		}
+		out
+	}
+
+	WriteCost : [Fits, Copied, Grew]
+
+	write_cost : U64, Bool, U64, U64 -> WriteCost
+	write_cost = |traffic, room, before, after|
+		if traffic > 2 {
+			Copied
+		} else if room and after != before {
+			Grew
+		} else {
+			Fits
+		}
+
 	no_traffic : Star.Stats -> Bool
 	no_traffic = |stats| stats.allocs == 0 and stats.reallocs == 0 and stats.requested_bytes == 0
 

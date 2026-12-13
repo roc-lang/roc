@@ -118,14 +118,18 @@ model_put = |model, key, value| {
 	}
 }
 
-apply : DictProbe.Shape(k, v), State(k, v), Step -> State(k, v)
+apply! : DictProbe.Shape(k, v), State(k, v), Step => State(k, v)
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
-apply = |shape, state, step|
+apply! = |shape, state, step|
 	match step {
 		Put(k, v) => {
-			dict: Dict.insert(state.dict, (shape.key)(k), (shape.value)(v)),
-			model: model_put(state.model, k, v),
-			aliases: state.aliases,
+			key = (shape.key)(k)
+			value = (shape.value)(v)
+			{
+				dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)),
+				model: model_put(state.model, k, v),
+				aliases: state.aliases,
+			}
 		}
 		Reserve(extra) => {
 			dict: Dict.reserve(state.dict, U8.to_u64(extra)),
@@ -244,15 +248,13 @@ Input : { initial : U16, ops : List(Step) }
 run! : DictProbe.Shape(k, v), List(Step) => {}
 	where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, v.is_eq : v, v -> Bool]
 run! = |shape, steps| {
-	final = List.fold(
-		steps,
-		{ dict: Dict.empty(), model: [], aliases: [] },
-		|state, step| {
-			next = apply(shape, state, step)
-			check_aliases(shape, next.aliases)
-			next
-		},
-	)
+	var $state = { dict: Dict.empty(), model: [], aliases: [] }
+	for step in steps {
+		next = apply!(shape, $state, step)
+		check_aliases(shape, next.aliases)
+		$state = next
+	}
+	final = $state
 
 	assert_live(shape, final)
 	check_aliases(shape, final.aliases)
@@ -274,17 +276,16 @@ run! = |shape, steps| {
 
 	# Replay with a reserve that loses the oldest entry. The final comparison
 	# must notice whenever no later write restores that key.
-	lossy = List.fold(
-		steps,
-		{ dict: Dict.empty(), model: [], aliases: [] },
-		|state, step| {
-			next = apply(shape, state, step)
-			match (step, state.model.first()) {
-				(Reserve(_), Ok((k, _))) => { ..next, dict: Dict.remove(next.dict, (shape.key)(k)) }
-				_ => next
-			}
-		},
-	)
+	var $lossy = { dict: Dict.empty(), model: [], aliases: [] }
+	for step in steps {
+		first = $lossy.model.first()
+		next = apply!(shape, $lossy, step)
+		$lossy = match (step, first) {
+			(Reserve(_), Ok((k, _))) => { ..next, dict: Dict.remove(next.dict, (shape.key)(k)) }
+			_ => next
+		}
+	}
+	lossy = $lossy
 	if DictProbe.inspect(lossy.dict, shaped(shape, final.model)) != Valid {
 		Star.mark!("mutant:reserve lost entry")
 	}
@@ -339,7 +340,7 @@ property = Fuzz.target_with!({
 	generator: { initial: Fuzz.u16_in(0, 256), ops: steps_gen }.Fuzz,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "numbers", "strings", "lists", "nested", "mutant:ignored reinsert", "mutant:reserve lost entry"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "growth", "reserve", "release", "numbers", "strings", "lists", "nested", "mutant:ignored reinsert", "mutant:reserve lost entry", "mutant:rebuilt table", "mutant:grew with room"]))
 
 target = Star.suite([
 	property,

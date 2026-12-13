@@ -165,19 +165,22 @@ model_put = |model, key, value| {
 	}
 }
 
-apply : DictProbe.Shape(Str, v), State(v), Step -> State(v)
-apply = |shape, state, step|
+apply! : DictProbe.Shape(Str, v), State(v), Step => State(v)
+apply! = |shape, state, step|
 	match step {
 		Put(n, size) | Overwrite(n, size) => {
+			key = (shape.key)(n)
+			value = (shape.value)(size)
 			{
-				dict: Dict.insert(state.dict, (shape.key)(n), (shape.value)(size)),
+				dict: DictProbe.written!("insert", Bool.True, state.dict, |d| Dict.insert(d, key, value)),
 				model: model_put(state.model, n, size),
 				aliases: state.aliases,
 			}
 		}
 		Drop(n) => {
+			key = (shape.key)(n)
 			{
-				dict: Dict.remove(state.dict, (shape.key)(n)),
+				dict: DictProbe.written!("remove", Bool.False, state.dict, |d| Dict.remove(d, key)),
 				model: List.drop_if(state.model, |(k, _)| k == n),
 				aliases: state.aliases,
 			}
@@ -295,15 +298,13 @@ unique_overwrites! = |shape, count, owned| {
 run! : DictProbe.Shape(Str, v), List(Step) => {}
 	where [v.is_eq : v, v -> Bool]
 run! = |shape, steps| {
-	final = List.fold(
-		steps,
-		{ dict: Dict.empty(), model: [], aliases: [] },
-		|state, step| {
-			next = apply(shape, state, step)
-			check_aliases(shape, next.aliases)
-			next
-		},
-	)
+	var $state = { dict: Dict.empty(), model: [], aliases: [] }
+	for step in steps {
+		next = apply!(shape, $state, step)
+		check_aliases(shape, next.aliases)
+		$state = next
+	}
+	final = $state
 
 	assert_live(shape, final)
 	check_aliases(shape, final.aliases)
@@ -327,15 +328,16 @@ run! = |shape, steps| {
 
 	# Replay with removals that do nothing. The final comparison must notice
 	# whenever no later write restores the removed key.
-	kept = List.fold(
-		steps,
-		{ dict: Dict.empty(), model: [], aliases: [] },
-		|state, step|
-			match step {
-				Drop(_) => { ..apply(shape, state, step), dict: state.dict }
-				_ => apply(shape, state, step)
-			},
-	)
+	var $kept = { dict: Dict.empty(), model: [], aliases: [] }
+	for step in steps {
+		previous = $kept.dict
+		next = apply!(shape, $kept, step)
+		$kept = match step {
+			Drop(_) => { ..next, dict: previous }
+			_ => next
+		}
+	}
+	kept = $kept
 	if DictProbe.inspect(kept.dict, shaped(shape, final.model)) != Valid {
 		Star.mark!("mutant:ignored remove")
 	}
@@ -383,7 +385,7 @@ property = Fuzz.target_with!({
 	generator: steps_gen,
 	test!,
 	show: Str.inspect,
-}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release", "byte lists", "strings", "lists", "nested", "mutant:ignored overwrite", "mutant:ignored remove"]))
+}).with_goals(DictProbe.goals.concat(["unique overwrites", "retained", "replace", "remove", "release", "byte lists", "strings", "lists", "nested", "mutant:ignored overwrite", "mutant:ignored remove", "mutant:rebuilt table", "mutant:grew with room"]))
 
 target = Star.suite([
 	property,
