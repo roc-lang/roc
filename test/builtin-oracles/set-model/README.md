@@ -21,7 +21,8 @@ an iterator containing Skip steps. Every intermediate state checks:
 - Forward/reverse iteration, exact iterator size hints, and from_iter round trips.
 - Fold order, fold_until without breaks, and a generated stopping position,
   including checking that callbacks stop after Break.
-- Equality and hashing across reversed insertion order using nested sets.
+- Equality and hashing across reversed insertion order using nested sets, and
+  inequality with a set of the same length that has one different member.
 - Capacity lower bounds, additional reservation, clearing without shrinking,
   and release of excess or empty storage.
 

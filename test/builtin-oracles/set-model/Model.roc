@@ -67,6 +67,7 @@ Model :: {}.{
 		("transform", { initial: keys, capacity: 0, stop: 32, shared: Bool.False, ops: [Map(7), JoinMap(1), JoinMap(255), Map(0)] }),
 		("iterator skips", { initial: [], capacity: 0, stop: 1, shared: Bool.True, ops: [FromIter([31, 1, 9, 2, 34, 30, 3], 4), FromIter([1, 2], 0), FromIter(keys, 32)] }),
 		("long cluster", { initial: keys.concat(keys.rev()), capacity: 0, stop: 35, shared: Bool.True, ops: keys.map(|k| Remove(k + 32)) }),
+		("operand order", { initial: [1, 2, 3, 4], capacity: 0, stop: 0, shared: Bool.False, ops: [Intersection([36, 3, 34, 9])] }),
 	]
 
 	label : Op -> Str
@@ -114,6 +115,8 @@ Model :: {}.{
 		"mutant:changed snapshot",
 		"mutant:short reserve",
 		"mutant:repeated copying",
+		"mutant:swapped operands",
+		"mutant:length-only equality",
 	]
 
 	## Reference operations work on the original raw bytes. Each keeps the
@@ -276,6 +279,17 @@ Model :: {}.{
 		if !Set.single(set).contains(reversed) {
 			crash "Equal sets have incompatible hashes"
 		}
+		# Replace one member with an absent key: same length, different set.
+		match (model.first(), keys.find_first(|key| !contains(model, key))) {
+			(Ok(present), Ok(absent)) => {
+				changed = set.remove(make(present)).insert(make(absent))
+				if changed.len() != set.len() or set == changed {
+					crash "Set equality accepted a set with a different member"
+				}
+				mark!("mutant:length-only equality")
+			}
+			_ => {}
+		}
 		{}
 	}
 
@@ -375,6 +389,19 @@ Model :: {}.{
 						crash "insufficient reservation went undetected"
 					}
 					mark!("mutant:short reserve")
+				}
+				Intersection(raws) => {
+					# The members in the right operand's order and with its
+					# representatives, as an intersection driven by the wrong
+					# operand returns them.
+					swapped = from_list(raws).keep_if(|r| contains(before_model, r)).map(canonical)
+					if swapped != $model.map(canonical) {
+						reason = judge($model.map(canonical), swapped, input.stop, swapped)
+						if reason != WrongOrder and reason != WrongRepresentative {
+							crash "an intersection in the right operand's order went undetected"
+						}
+						mark!("mutant:swapped operands")
+					}
 				}
 				Insert(k) if canonical(k) == k and k >= 32 and contains(before_model, k) => {
 					expected = before_model.map(canonical)
