@@ -15279,15 +15279,16 @@ variable it made `.err` (`Check.retireCodeReachingRejectedTypes`), with no
 report of its own: a definition whose type reaches one is rejected with the
 definitions the check rejected itself; a statement that binds a pattern whose
 type reaches one binds nothing, and the value it binds from becomes a runtime
-error; and an expression whose own type, call or dispatch callable type, or
-bound pattern (a lambda parameter, a `match` branch pattern, a `for`
-pattern) reaches one becomes a runtime error. The walk descends only into
-code it keeps and memoizes reachability per variable, so it is linear in the
-types it reads, and it runs only in a module that has an infinite type.
-A use of a generalized binding whose type reaches a rejected cycle copies
-the cycle with the binding's scheme. The copy is the binding's cycle, which
-its root has reported, so it is broken without a report of its own and the
-use is retired with the binding. Pinned by
+error; and an expression other than a lookup whose own type or bound
+pattern (a lambda parameter, a `match` branch pattern, a `for` pattern)
+reaches one becomes a runtime error. A lookup is retired through its binder
+by the erroneous-use sweep, and a lookup of a generalized binding is an
+instance whose type reaches a rejected variable only through the operands it
+is called with. Those operands are retired where evaluation reaches them, so
+a call still evaluates the operands before its first retired one. The walk
+descends only into code it keeps and memoizes reachability per variable, so
+it is linear in the types it reads, and it runs only in a module that has an
+infinite type. Pinned by
 `test/snapshots/infinite_type_use_of_rejected_constant.md`,
 `test/snapshots/infinite_type_local_binding_in_constant.md`, and
 `src/compile/test/issue_13640_test.zig`.
@@ -18136,11 +18137,10 @@ Other solved-graph mutations:
   for immediate rejection while the expression frame owns the result;
   deferred rejection follows the expression replacement described under Module
   Completion Boundary and never poisons either shared solved class.
-- `rejectSettledInfiniteTypes` (`checkForInfiniteType`'s, a copied cycle's,
-  and `retireCodeReachingRejectedTypes`'s `setVarContent(.err)`)—mechanism:
+- `rejectSettledInfiniteTypes` (`checkForInfiniteType`'s and
+  `retireCodeReachingRejectedTypes`'s `setVarContent(.err)`)—mechanism:
   diagnostic recovery after an infinite or anonymously recursive type is
-  reported. It breaks each cycle the settled walk found, including the copy a
-  use of a generalized binding makes of its binding's cycle, and rejects a
+  reported. It breaks each cycle the settled walk found, and rejects a
   definition whose type reaches a broken cycle with the definitions whose
   types hold one. An error-free program has no cycle, so nothing runs.
 - `retireCallLikeExprWithErroneousOperands` / statement-owned iterator plan

@@ -15,6 +15,7 @@ n = d.len()
 # EXPECTED
 TYPE MISMATCH - infinite_type_local_binding_in_constant.md:2:26:2:27
 INFINITE TYPE - infinite_type_local_binding_in_constant.md:2:5:2:11
+INFINITE TYPE - infinite_type_local_binding_in_constant.md:6:5:6:6
 # PROBLEMS
 ~~~clojure
 (reports
@@ -46,6 +47,27 @@ INFINITE TYPE - infinite_type_local_binding_in_constant.md:2:5:2:11
 			(reflow "I am inferring a weird self-referential type."))
 		(document
 			(source-region (file "infinite_type_local_binding_in_constant.md") (start 2 5) (end 2 11) (annotation error) (line-text "    before = value.ok_or(0)"))
+			(line-break)
+			(reflow "Here is my best effort at writing down the type. You will see")
+			(reflow " ")
+			(annotated code "<RecursiveType>")
+			(reflow " ")
+			(reflow "for parts of the type that repeat infinitely.")
+			(line-break)
+			(line-break)
+			(annotation-start code-block)
+			(indent 1)
+			(text "Try(<RecursiveType>, [Missing])")
+			(annotation-end)
+			(line-break)))
+	(report
+		(severity runtime_error)
+		(title "Infinite Type")
+		(region (start 6 5) (end 6 6))
+		(headline
+			(reflow "I am inferring a weird self-referential type."))
+		(document
+			(source-region (file "infinite_type_local_binding_in_constant.md") (start 6 5) (end 6 6) (annotation error) (line-text "n = d.len()"))
 			(line-break)
 			(reflow "Here is my best effort at writing down the type. You will see")
 			(reflow " ")
@@ -138,7 +160,10 @@ n = d.len()
 							(e-runtime-error (tag "erroneous_value_expr"))))))))
 	(d-let
 		(p-assign (ident "n"))
-		(e-runtime-error (tag "erroneous_value_expr"))))
+		(e-dispatch-call (method "len") (constraint-fn-var 291)
+			(receiver
+				(e-runtime-error (tag "erroneous_value_use")))
+			(args))))
 ~~~
 # TYPES
 ~~~clojure

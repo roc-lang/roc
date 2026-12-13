@@ -10867,22 +10867,6 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
     defer rejected_defs.deinit();
     try self.checkBindingRootsForInfiniteTypes(&reported, &rejected_defs, &rejected);
 
-    // A use of a generalized binding copies its scheme, so a binding whose
-    // type reaches a rejected cycle gives each use a copy of the cycle. The
-    // binding's root has reported it; each copy is broken without a report
-    // of its own, and the use is retired with the binding.
-    var copied = collections.DenseMap(Var, void).init(self.gpa);
-    defer copied.deinit();
-    if (rejected.items.len != 0) {
-        var reach = RejectedTypeReach.init(self.gpa);
-        defer reach.deinit(self.gpa);
-        for (rejected.items) |var_| try reach.memo.put(self.types.resolveVar(var_).var_, true);
-        for (self.value_lookup_tracking.items) |entry| {
-            if (!try reach.reaches(self, ModuleEnv.varFrom(entry.pattern_idx))) continue;
-            try occurs.collectReachable(self.types, &self.occurs_scratch, ModuleEnv.varFrom(entry.expr_idx), &copied);
-        }
-    }
-
     const rejected_roots_len = rejected.items.len;
     for (cycles) |cycle| {
         if (reported.contains(self.types.resolveVar(cycle.head).var_)) continue;
@@ -10890,11 +10874,6 @@ fn rejectSettledInfiniteTypes(self: *Self, cycles: []const SettledCycle, repl_ro
         const occurs_result = try occurs.occurs(self.types, &self.occurs_scratch, cycle.head);
         if (occurs_result == .valid) continue;
         const err_var = self.occurs_scratch.err_var.?;
-        if (copied.contains(self.types.resolveVar(cycle.head).var_)) {
-            try occurs.collectReachable(self.types, &self.occurs_scratch, cycle.head, &reported);
-            try rejected.append(self.gpa, err_var);
-            continue;
-        }
         const source_var = self.infiniteTypeSourceVar(cycle, err_var);
         const data: problem.VarWithSnapshot = .{
             .var_ = source_var,
@@ -11469,7 +11448,11 @@ const RejectedTypeSweep = struct {
         const checker = self.checker;
         if (checker.cir.store.exprKind(expr_idx) == .e_runtime_error) return;
         if (checker.erroneous_value_exprs.contains(expr_idx)) return;
-        if (try self.exprReaches(expr_idx)) return checker.markErroneousValueExpr(expr_idx);
+        if (!exprIsLookup(checker.cir.store.exprKind(expr_idx)) and
+            try self.reach.reaches(checker, ModuleEnv.varFrom(expr_idx)))
+        {
+            return checker.markErroneousValueExpr(expr_idx);
+        }
         if (checker.cir.store.exprAs(expr_idx, .e_block)) |block| {
             for (checker.cir.store.sliceStatements(block.stmts)) |stmt_idx| try self.statement(stmt_idx);
             return self.work.append(checker.gpa, block.final_expr);
@@ -11486,18 +11469,16 @@ const RejectedTypeSweep = struct {
         }
     }
 
-    /// Whether an expression's own type, or a call's or dispatch's own
-    /// callable type, reaches a rejected type.
-    fn exprReaches(self: *RejectedTypeSweep, expr_idx: CIR.Expr.Idx) Allocator.Error!bool {
-        const checker = self.checker;
-        if (try self.reach.reaches(checker, ModuleEnv.varFrom(expr_idx))) return true;
-        var roots = OwnTypeRoots{ .sweep = self };
-        switch (output_type_roots.nodeTypeRoots(checker.cir.store.nodes.get(ModuleEnv.nodeIdxFrom(expr_idx)).tag)) {
-            .none => {},
-            .call => try output_type_roots.forEachCallTypeRoot(checker.cir, expr_idx, &roots),
-            .static_dispatch => try output_type_roots.forEachStaticDispatchTypeRoot(checker.cir, expr_idx, &roots),
-        }
-        return roots.found;
+    /// A lookup is retired through its binder: a binder whose type reaches a
+    /// rejected type binds nothing, and the erroneous-use sweep retires each
+    /// use of it. A lookup of a generalized binding is its own instance, whose
+    /// type holds a rejected type only through the operands it is called with,
+    /// and those are retired where evaluation reaches them.
+    fn exprIsLookup(kind: CIR.Expr.Kind) bool {
+        return switch (kind) {
+            .e_lookup_local, .e_lookup_external, .e_deferred_import_ref, .e_lookup_associated_local, .e_lookup_associated, .e_lookup_associated_resolved, .e_lookup_required => true,
+            .e_num, .e_frac_f32, .e_frac_f64, .e_dec, .e_dec_small, .e_num_from_numeral, .e_typed_int, .e_typed_frac, .e_typed_num_from_numeral, .e_str_segment, .e_str, .e_bytes_literal, .e_list, .e_empty_list, .e_tuple, .e_match, .e_if, .e_call, .e_record, .e_empty_record, .e_block, .e_tag, .e_nominal, .e_nominal_external, .e_zero_argument_tag, .e_closure, .e_lambda, .e_binop, .e_unary_minus, .e_field_access, .e_method_call, .e_dispatch_call, .e_interpolation, .e_structural_eq, .e_structural_hash, .e_method_eq, .e_type_method_call, .e_type_dispatch_call, .e_tuple_access, .e_runtime_error, .e_crash, .e_dbg, .e_expect_err, .e_expect, .e_ellipsis, .e_anno_only, .e_derived_method, .e_return, .e_break, .e_for, .e_hosted_lambda, .e_run_low_level => false,
+        };
     }
 
     fn statement(self: *RejectedTypeSweep, stmt_idx: CIR.Statement.Idx) Allocator.Error!void {
@@ -11527,19 +11508,6 @@ const RejectedTypeSweep = struct {
             try checker.erroneous_statements.put(checker.gpa, stmt_idx, .none);
         }
     }
-
-    const OwnTypeRoots = struct {
-        sweep: *RejectedTypeSweep,
-        found: bool = false,
-
-        pub fn visit(self: *OwnTypeRoots, var_: Var) Allocator.Error!void {
-            if (!self.found) self.found = try self.sweep.reach.reaches(self.sweep.checker, var_);
-        }
-
-        pub fn visitRequired(self: *OwnTypeRoots, var_: ?Var, comptime message: []const u8) Allocator.Error!void {
-            try self.visit(var_ orelse base.invariant("type checker invariant violated: " ++ message, .{}));
-        }
-    };
 };
 
 /// The children of one construct, for `RejectedTypeSweep`: child expressions
