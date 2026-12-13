@@ -16629,6 +16629,8 @@ test "lambda set instances: identity members read the instance of their own grou
 // Call-pattern cloning leaves every original function unreferenced: each
 // generalized group is instantiated nowhere, its identity row is its only
 // instance, and its members read its own types in the global environment.
+// The first-order `inc` and `double` are left unsolved and have no scheme
+// (design.md "First-Order Functions"), so `apply` is the generalized group.
 test "lambda set instances: a generalized group nothing instantiated reads its own types" {
     const observed = try inspectSolved(poly_functions ++
         \\main : I64
@@ -16639,8 +16641,8 @@ test "lambda set instances: a generalized group nothing instantiated reads its o
         \\}
     , IdentityReadings, identityReadings, .wrappers);
     try std.testing.expectEqual(IdentityReadings{
-        .generalized_groups = 3,
-        .uninstantiated_groups = 3,
+        .generalized_groups = 1,
+        .uninstantiated_groups = 1,
         .own_further_readings = 0,
         .other_further_readings = 0,
     }, observed);
@@ -16665,7 +16667,7 @@ test "lambda set generalization: mutually recursive capturing closures" {
         \\    dbg total
         \\    total
         \\}
-    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 6 });
+    , "122", .{ .multi_member_sets = 0, .instance_fns = 2, .instances = 4 });
 }
 
 // The definer joins the captured local's set with another closure after the
@@ -16684,7 +16686,7 @@ test "lambda set generalization: a capture stays tied to the local its definer j
         \\    dbg total
         \\    total
         \\}
-    , "34", .{ .multi_member_sets = 1, .instance_fns = 1, .instances = 10 });
+    , "34", .{ .multi_member_sets = 1, .instance_fns = 0, .instances = 2 });
 }
 
 // A closure that captures a callable escapes its definer and is called

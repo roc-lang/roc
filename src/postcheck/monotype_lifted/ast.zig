@@ -1762,7 +1762,7 @@ pub const Program = struct {
         if (classes) |known| if (@import("builtin").mode == .debug) {
             var first_order_fns = first_order.iterator(.{});
             while (first_order_fns.next()) |raw| {
-                var checker: FirstOrderLocals = .{ .program = self, .classes = known, .row_free = row_free.isSet(raw) };
+                var checker: FirstOrderLocals = .{ .program = self, .contains_callable = known.contains_callable };
                 try self.visitFnLocals(allocator, @fromBackingInt(@intCast(raw)), &checker);
             }
         };
@@ -1779,19 +1779,18 @@ pub const Program = struct {
     }
 
     /// Debug builds: every local a first-order function names holds no
-    /// function type, and no tag row when the function is row-free. A local
-    /// holding a tag row of a function that is not row-free holds a part of
-    /// the type of an expression that produces or reads it, which the walk
-    /// recorded.
+    /// function type. A local may hold a tag row even in a row-free
+    /// function: a local that any expression or pattern relates has a type
+    /// the walk recorded, and one nothing relates (an uninitialized `var`
+    /// whose only reassignment is erroneous) keeps the type it is given
+    /// before any body is solved, whether or not its body is solved.
     const FirstOrderLocals = struct {
         program: *const Program,
-        classes: TypeClasses,
-        row_free: bool,
+        contains_callable: *const std.DynamicBitSetUnmanaged,
 
         pub fn bindLocal(self: *FirstOrderLocals, local: LocalId) std.mem.Allocator.Error!void {
             const ty = @backingInt(self.program.getLocal(local).ty);
-            if (self.classes.contains_callable.isSet(ty)) Common.invariant("a first-order function names a local holding a function");
-            if (self.row_free and self.classes.contains_tag_row.isSet(ty)) Common.invariant("a row-free first-order function names a local holding a tag row");
+            if (self.contains_callable.isSet(ty)) Common.invariant("a first-order function names a local holding a function");
         }
     };
 

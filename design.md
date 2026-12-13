@@ -25974,11 +25974,13 @@ row-bearing types (`BindingGroups.rowTypes`), and a row-free function needs
 no check at all.
 
 Debug builds check, for every first-order function, that each local it
-binds or reads holds no function type, and no tag row when the function is
-row-free (`Lifted.Program.FirstOrderLocals`). A local of a function that is
-not row-free may hold a tag row: it holds a part of the type of an
-expression that produces or reads it, and a join marks every type containing
-a joined one. The developer-only
+binds or reads holds no function type (`Lifted.Program.FirstOrderLocals`).
+A local may hold a tag row, even in a row-free function: a local that an
+expression or pattern relates holds a part of a type the walk recorded, and
+a join marks every type containing a joined one; a local nothing relates,
+such as an uninitialized `var` whose only reassignment is erroneous, keeps
+the type it is given before any body is solved, whether or not its body is
+solved. The developer-only
 `ROC_LAMBDA_SOLVE_STATS` diagnostic counts the unsolved groups
 (`bypassed_groups`).
 
