@@ -617,12 +617,20 @@ const EmbeddedTargetObjects = struct {
     default_runtime_digest: ?[32]u8 = null,
     /// The default platform's compiler-rt carrier: compiler-rt and the C math
     /// and memory routines code generation calls, for the targets whose
-    /// default platform is freestanding and so has no platform runtime library
-    /// to provide them. Every other default platform links its target's C
-    /// runtime, which does, and has no carrier.
+    /// default platform is freestanding, or links only the libc stub below,
+    /// and so has no platform runtime library to provide them. Every other
+    /// default platform links its target's C runtime, which does, and has no
+    /// carrier.
     default_compiler_rt: ?[]const u8 = null,
     default_compiler_rt_digest: ?[32]u8 = null,
     default_compiler_rt_link_digest: ?[32]u8 = null,
+    /// OpenBSD's process startup object and stub `libc.so`, which stand in
+    /// for a sysroot: the executable names `libc.so` as needed, and ld.so
+    /// binds it to the installed libc (src/default_platform/openbsd_libc_stub.zig).
+    default_crt0: ?[]const u8 = null,
+    default_crt0_link_digest: ?[32]u8 = null,
+    default_libc: ?[]const u8 = null,
+    default_libc_link_digest: ?[32]u8 = null,
     /// A wasm target's builtins and boxy runtime for platforms that reserve
     /// low memory, whose runtime functions check the stack bounds wherever
     /// they recurse (`builtins.stack_guard`).
@@ -633,7 +641,15 @@ const EmbeddedTargetObjects = struct {
     /// for the targets a fast dev link serves.
     support_image: ?[]const u8 = null,
 
-    const DefaultPlatform = enum { none, runtime, runtime_and_compiler_rt };
+    const DefaultPlatform = enum {
+        none,
+        /// Links its target's C runtime.
+        runtime,
+        /// Freestanding, with the compiler-rt carrier.
+        runtime_and_compiler_rt,
+        /// Links roc's own startup object and libc stub, and the carrier.
+        runtime_libc_stub_and_compiler_rt,
+    };
 
     fn embedded(comptime path: []const u8) []const u8 {
         return if (builtin.is_test) &[_]u8{} else @import("embedded_assets").file(path);
@@ -665,7 +681,7 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none => {},
-            .runtime, .runtime_and_compiler_rt => {
+            .runtime, .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_runtime = embedded(dir ++ "roc_default_runtime" ++ ext);
                 objects.default_platform = embedded(dir ++ "roc_default_platform" ++ ext);
                 objects.default_platform_link_digest = embeddedBlake3("default_platform_" ++ name);
@@ -674,10 +690,19 @@ const EmbeddedTargetObjects = struct {
         }
         switch (default_platform) {
             .none, .runtime => {},
-            .runtime_and_compiler_rt => {
+            .runtime_and_compiler_rt, .runtime_libc_stub_and_compiler_rt => {
                 objects.default_compiler_rt = embedded(dir ++ "roc_default_compiler_rt.o");
                 objects.default_compiler_rt_digest = embeddedDigest("default_compiler_rt_" ++ name);
                 objects.default_compiler_rt_link_digest = embeddedBlake3("default_compiler_rt_" ++ name);
+            },
+        }
+        switch (default_platform) {
+            .none, .runtime, .runtime_and_compiler_rt => {},
+            .runtime_libc_stub_and_compiler_rt => {
+                objects.default_crt0 = embedded(dir ++ "crt0.o");
+                objects.default_crt0_link_digest = embeddedBlake3("default_crt0_" ++ name);
+                objects.default_libc = embedded(dir ++ "libc.so");
+                objects.default_libc_link_digest = embeddedBlake3("default_libc_" ++ name);
             },
         }
         return objects;
@@ -729,9 +754,10 @@ const EmbeddedTargetObjects = struct {
             .arm64v1win,
             .arm64mingw,
             .arm64v1mingw,
-            .x64openbsd,
-            .x64v1openbsd,
             => |target| comptime cross(target, .runtime),
+            inline .x64openbsd,
+            .x64v1openbsd,
+            => |target| comptime cross(target, .runtime_libc_stub_and_compiler_rt),
             inline .wasm32, .wasm32v1 => |target| comptime cross(target, .none),
             .x64linux => comptime cross(.x64glibc, .runtime_and_compiler_rt),
             .x64v1linux => comptime cross(.x64v1glibc, .runtime_and_compiler_rt),
@@ -2903,6 +2929,7 @@ fn rocRunSharedMemoryShim(ctx: *CliCtx, args: cli_args.RunArgs, arg0: []const u8
         try runHotReloadDevShim(
             ctx,
             arg0,
+            temp_dir_path,
             exe_path,
             shm_handle,
             args,
@@ -4072,6 +4099,7 @@ fn buildHotReloadChildArgv(
 fn spawnHotReloadRebuild(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     args: cli_args.RunArgs,
     selected_target: RocTarget,
     shm_handle: SharedMemoryHandle,
@@ -4082,7 +4110,7 @@ fn spawnHotReloadRebuild(
 ) CliMainError!HotReloadRebuild {
     try makeSharedMemoryHandleInheritable(ctx, shm_handle);
 
-    const inputs_path = try createWatchInputsPath(ctx);
+    const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
     errdefer ctx.gpa.free(inputs_path);
     errdefer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -4678,6 +4706,7 @@ fn hotReloadChooseImageAllocation(
 fn runHotReloadDevShim(
     ctx: *CliCtx,
     arg0: []const u8,
+    scratch_dir: []const u8,
     exe_path: []const u8,
     shm_handle: SharedMemoryHandle,
     args: cli_args.RunArgs,
@@ -4783,6 +4812,7 @@ fn runHotReloadDevShim(
             active_rebuild = spawnHotReloadRebuild(
                 ctx,
                 arg0,
+                scratch_dir,
                 args,
                 selected_target,
                 shm_handle,
@@ -8422,12 +8452,6 @@ test "default app output keeps the target's default extension" {
 fn rocBuildDefaultApp(ctx: *CliCtx, args: cli_args.BuildArgs, staged: *default_app.Staged) CliMainError!BuildResult {
     defer staged.deinit(ctx.gpa);
 
-    if (defaultBuildTarget(args).toOsTag() == .openbsd) {
-        return ctx.fail(.{ .unsupported_default_platform_target = .{
-            .target = "x64openbsd",
-        } });
-    }
-
     const temp_dir = createUniqueTempDir(ctx) catch |err| {
         return ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
     };
@@ -8505,13 +8529,6 @@ fn defaultBuildPlatformSource(args: cli_args.BuildArgs) []const u8 {
         }
     }
     return echo_platform.platform_main_source;
-}
-
-fn defaultBuildTarget(args: cli_args.BuildArgs) RocTarget {
-    if (args.target) |target_str| {
-        if (RocTarget.fromString(target_str)) |requested| return requested.defaultCpuTarget();
-    }
-    return RocTarget.detectNative().defaultCpuTarget();
 }
 
 fn nativeBuildEntrypoints(
@@ -8647,6 +8664,7 @@ fn requireLinkedWasmExports(
         "Missing Wasm Exports",
         "Linked WebAssembly targets must explicitly declare their host-visible function exports.",
         .runtime_error,
+        .build,
     );
     defer report.deinit();
 
@@ -8908,9 +8926,19 @@ fn writeDefaultPlatformExecutableObject(ctx: *CliCtx, artifact_dir: []const u8, 
     return runtime_path;
 }
 
-/// Add the default platform's own inputs to a standalone link: its process
-/// startup object and, where the platform is freestanding, its compiler-rt
-/// carrier.
+fn writeDefaultPlatformInput(ctx: *CliCtx, artifact_dir: []const u8, filename: []const u8, bytes: []const u8) CliMainError![]const u8 {
+    const path = try std.fs.path.join(ctx.arena, &.{ artifact_dir, filename });
+    backend.writeFileWindowsAvSafe(ctx.io.std_io, path, bytes) catch |err| {
+        std.log.err("Failed to write default platform input {s}: {}", .{ path, err });
+        return err;
+    };
+    return path;
+}
+
+/// Add the default platform's own inputs to a standalone link, in order: its
+/// process startup object; on OpenBSD, roc's `crt0.o`; where the platform is
+/// freestanding or links only roc's libc stub, its compiler-rt carrier; and
+/// on OpenBSD, that libc stub.
 ///
 /// The carrier defines the routines code generation calls for operations the
 /// target has no instruction for (`fmod` for a float remainder, `floor` on a
@@ -8929,11 +8957,18 @@ fn appendDefaultPlatformLinkInputs(
     artifact_dir: []const u8,
     target: RocTarget,
 ) CliMainError!void {
+    const embedded = EmbeddedTargetObjects.forTarget(target);
     const runtime_path = (try writeDefaultPlatformExecutableObject(ctx, artifact_dir, target)) orelse
         return error.UnsupportedTarget;
     try object_files.append(runtime_path);
+    if (embedded.default_crt0) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "crt0.o", bytes));
+    }
     if (try writeDefaultPlatformCompilerRtObject(ctx, artifact_dir, target)) |compiler_rt_path| {
         try object_files.append(compiler_rt_path);
+    }
+    if (embedded.default_libc) |bytes| {
+        try object_files.append(try writeDefaultPlatformInput(ctx, artifact_dir, "libc.so", bytes));
     }
 }
 
@@ -8959,6 +8994,7 @@ fn linkerOutputKind(output: roc_target.OutputKind) linker.OutputKind {
 
 /// The ABI a `roc build` executable links with. The default platform makes no
 /// libc calls, so Linux default apps link statically for every libc target.
+/// OpenBSD default apps call libc, and link it dynamically like any other.
 fn buildLinkAbi(target: RocTarget, synthetic_default_platform: bool) linker.TargetAbi {
     if (synthetic_default_platform) {
         const os = target.toOsTag();
@@ -11368,7 +11404,7 @@ fn reportKeptTempDir(ctx: *CliCtx, dir: []const u8) Allocator.Error!void {
     }
     const config = ctx.reportConfig(.stderr);
     const palette = reporting.ColorUtils.getPaletteForConfig(config);
-    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning);
+    var report = try reporting.Report.initWithPath(ctx.arena, "Kept Temporary Directory", "Kept temporary directory: ", dir, ".", .warning, .build);
     defer report.deinit();
     reporting.renderReportToTerminal(&report, ctx.io.stderr(), palette, config) catch {};
 }
@@ -11609,12 +11645,18 @@ fn rocBuildLlvm(ctx: *CliCtx, args: cli_args.BuildArgs) CliMainError!BuildResult
 /// compiler embeds.
 fn fastDevLinkFormat(target: RocTarget) ?fast_dev_link.Format {
     return switch (target) {
-        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64openbsd, .x64netbsd => .elf,
-        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1openbsd, .x64v1netbsd => .elf,
+        .x64musl, .x64glibc, .x64linux, .x64elf, .x64freebsd, .x64netbsd => .elf,
+        .x64v1musl, .x64v1glibc, .x64v1linux, .x64v1elf, .x64v1freebsd, .x64v1netbsd => .elf,
         .arm64musl, .arm64glibc, .arm64linux, .arm64v1musl, .arm64v1glibc, .arm64v1linux => .elf,
         .arm64mac, .x64mac, .x64v1mac => .macho,
         .x64win, .x64mingw, .arm64win, .arm64mingw, .x64v1win, .x64v1mingw, .arm64v1win, .arm64v1mingw => .coff,
         .arm32linux, .arm32musl, .wasm32, .wasm32v1 => null,
+        // Zig links libc into everything it builds for OpenBSD
+        // (`std.os.targetRequiresLibC`), so the builtins' compiler-rt imports
+        // libc's pthread functions for emulated thread-local storage, and a
+        // prelinked host exports only the symbols it defines, not those of
+        // the libc it links.
+        .x64openbsd, .x64v1openbsd => null,
     };
 }
 
@@ -12150,8 +12192,8 @@ const FastDevLink = struct {
             .win_gui => {},
         };
         // The synthetic default platform's host is the compiler's own
-        // startup object before the app and, where the platform is
-        // freestanding, its compiler-rt carrier after it
+        // startup object before the app and the rest of its inputs, such as
+        // the compiler-rt carrier, after it
         // (`appendDefaultPlatformLinkInputs`); the host's key names them
         // as link items and digests their contents like any input.
         var platform_files_pre: std.ArrayList([]const u8) = .empty;
@@ -12820,9 +12862,12 @@ fn linkNativeBuild(
         try object_files.append(objects.materializeKnown(boxy_runtime, .{ .digest = embedded.boxy_runtime_digest.?, .size = boxy_runtime.len }) catch return error.BuiltinsExtractionFailed);
     }
     if (args.synthetic_default_platform) {
+        // The same inputs, in the same order, as `appendDefaultPlatformLinkInputs`.
         const startup = embedded.default_platform orelse return error.UnsupportedTarget;
         try object_files.append(objects.materializeKnown(startup, .{ .digest = embedded.default_platform_link_digest.?, .size = startup.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_crt0) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_crt0_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
         if (embedded.default_compiler_rt) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_compiler_rt_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
+        if (embedded.default_libc) |bytes| try object_files.append(objects.materializeKnown(bytes, .{ .digest = embedded.default_libc_link_digest.?, .size = bytes.len }) catch return error.NativeCompilationFailed);
     }
     try object_files.appendSlice(extra_objects);
     const objects_ns: u64 = @intCast(std.Io.Timestamp.now(ctx.io.std_io, .awake).nanoseconds - objects_started.nanoseconds);
@@ -16414,7 +16459,7 @@ const WatchReadInputsError = WatchCollectPathsError || WatchSnapshotError || err
 const WatcherStartError = std.Thread.SpawnError || error{ AlreadyStarted, UnsupportedWatchMode, WatchBackendFailed };
 const WatchRefreshError = WatchSnapshotError || WatcherStartError;
 const WatchChangeError = WatchRefreshError;
-const WatchInputsPathError = Allocator.Error || std.Io.Dir.CreateDirPathError;
+const WatchInputsPathError = Allocator.Error || CliError;
 const WatchSpawnChildError = Allocator.Error || std.process.SpawnError || std.Thread.SpawnError;
 const CliOutputWriteError = error{WriteFailed};
 const WatchChildOutputError = std.Io.File.MultiReader.UnendingError || std.Io.Timeout.Error || std.process.Child.WaitError;
@@ -17143,14 +17188,21 @@ fn waitForWatchChange(ctx: *CliCtx, signal: *WatchEventSignal, state: *WatchStat
     }
 }
 
-fn createWatchInputsPath(ctx: *CliCtx) WatchInputsPathError![]const u8 {
-    try std.Io.Dir.cwd().createDirPath(ctx.io.std_io, ".zig-cache");
+/// Creates the invocation's scratch directory under Roc's cache, which holds
+/// the inputs files a watcher's child builds write.
+fn createWatchScratchDir(ctx: *CliCtx) CliError![]const u8 {
+    return createUniqueTempDir(ctx) catch |err| ctx.fail(.{ .temp_dir_failed = .{ .err = err } });
+}
 
+/// A fresh path, inside `scratch_dir`, for one child build's inputs file.
+fn createWatchInputsPath(ctx: *CliCtx, scratch_dir: []const u8) Allocator.Error![]const u8 {
     var random: [16]u8 = undefined;
     ctx.io.std_io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
+    const file_name = try std.fmt.allocPrint(ctx.gpa, "roc-watch-{s}.inputs", .{hex[0..]});
+    defer ctx.gpa.free(file_name);
 
-    return std.fmt.allocPrint(ctx.gpa, ".zig-cache/roc-watch-{s}.inputs", .{hex[0..]});
+    return std.fs.path.join(ctx.gpa, &.{ scratch_dir, file_name });
 }
 
 fn watchExtraPaths(command: WatchCommand) [2]?[]const u8 {
@@ -17449,9 +17501,11 @@ fn runWatchCommand(ctx: *CliCtx, arg0: []const u8, command: WatchCommand) WatchC
     var extra_buf: [2][]const u8 = undefined;
     const extra_paths = appendExtraWatchPaths(command, &extra_buf);
 
+    const scratch_dir = try createWatchScratchDir(ctx);
+
     var first_run = true;
     while (true) {
-        const inputs_path = try createWatchInputsPath(ctx);
+        const inputs_path = try createWatchInputsPath(ctx, scratch_dir);
         defer ctx.gpa.free(inputs_path);
         defer std.Io.Dir.cwd().deleteFile(ctx.io.std_io, inputs_path) catch {};
 
@@ -18798,7 +18852,7 @@ fn printTestProblem(
     }
     defer if (headline_owned) allocator.free(headline);
 
-    var report = try reporting.Report.init(allocator, label, headline, severity);
+    var report = try reporting.Report.init(allocator, label, headline, severity, .build);
     defer report.deinit();
 
     try report.addSourceContext(region_info, path, src, env.getLineStartsAll());
@@ -19628,7 +19682,7 @@ fn recordLoweringDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipel
     {
         const Lss = lir.CheckedPipeline.LssStep;
         const rows = [_]progress.SubTiming{
-            .{ .name = "Analysis Solve", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_analysis_solve)] },
+            .{ .name = "Row-Joined Types", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_row_joins)] },
             .{ .name = "Solver Setup", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solver_setup)] },
             .{ .name = "Solve + Finish", .ns = snapshot.lss_steps_ns[@backingInt(Lss.lambda_solve)] },
         };
@@ -19690,6 +19744,7 @@ fn passStepLabel(step: lir.CheckedPipeline.PassStep) []const u8 {
         .erased_owner => "Erased Owner",
         .return_slot => "Return Slot",
         .str_append => "Str Append",
+        .constant_operands => "Constant Operands",
         .tag_reachability => "Tag Reachability",
         .reachable_procs_before_arc => "Reachable Procs",
         .scoped_gvn => "Scoped GVN",
@@ -19766,7 +19821,7 @@ fn recordLirPassDetail(reporter: *progress.Reporter, snapshot: lir.CheckedPipeli
                 after_len += 1;
                 after_total +|= ns;
             },
-            .erased_owner, .return_slot, .str_append, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
+            .erased_owner, .return_slot, .str_append, .constant_operands, .tag_reachability, .reachable_procs_before_arc, .scoped_gvn, .sink_pure => {
                 before[before_len] = .{ .name = passStepLabel(step), .ns = ns };
                 before_len += 1;
             },
@@ -21179,9 +21234,9 @@ fn drainedReportsCarryError(drained: []const BuildEnv.DrainedModuleReports) bool
 
 test "a check failure is carried only by a report of error severity" {
     const gpa = std.testing.allocator;
-    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning)};
+    var warnings = [_]reporting.Report{try reporting.Report.init(gpa, "Unused Value", "unused", .warning, .source)};
     defer warnings[0].deinit();
-    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error)};
+    var errors = [_]reporting.Report{try reporting.Report.init(gpa, "Type Mismatch", "mismatch", .runtime_error, .source)};
     defer errors[0].deinit();
     try std.testing.expect(!drainedReportsCarryError(&.{}));
     try std.testing.expect(!drainedReportsCarryError(&.{.{ .abs_path = "App.roc", .reports = &warnings }}));
@@ -21948,20 +22003,91 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         .roc_ctx = ctx.coreCtx(),
     };
 
-    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, "old");
-    defer old_result.deinit(ctx.gpa);
-    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, "new");
+    // The new package is checked first, and every problem in it fails the
+    // command, whatever happens with the old package.
+    var new_result = try bumpCheckSide(ctx, args.path, args.root_source_url, cache_config, args, .new);
     defer new_result.deinit(ctx.gpa);
-
-    var old_api = try bumpExtractApi(ctx, &old_result.build_env, "old");
-    defer old_api.deinit();
     var new_api = try bumpExtractApi(ctx, &new_result.build_env, "new");
     defer new_api.deinit();
 
-    var result = try bump.diff.diff(ctx.gpa, &old_api, &new_api);
-    defer result.deinit();
+    var old_result = try bumpCheckSide(ctx, old_path, null, cache_config, args, .old);
+    defer old_result.deinit(ctx.gpa);
 
     stdout.print("Comparing {s} (old, {f}) with {s} (new)...\n", .{ try ctx.displayPath(args.old), old_version_value, try ctx.displayPath(args.path) }) catch {};
+
+    const magnitude: bump.diff.Magnitude = if (old_result.check_result.error_count > 0) blk: {
+        // bumpCheckSide returns an old package with errors only when every
+        // error is a rejection of its source text. Its API cannot be
+        // compared, so compatibility is unknown and only a major bump is safe.
+        try bumpRequireOldPackage(ctx, &old_result.build_env);
+        stdout.print(
+            "\nThe old package does not compile with this compiler, so its public API could\n" ++
+                "not be compared with the new one. Whether the new version is compatible is\n" ++
+                "unknown, so roc bump requires a MAJOR bump to be safe. The errors above may\n" ++
+                "come from language changes since the old release or from problems that were\n" ++
+                "already in it; roc bump cannot tell which.\n",
+            .{},
+        ) catch {};
+        break :blk .major;
+    } else try bumpPrintApiDiff(ctx, &old_result.build_env, &new_api);
+
+    const next = bump.diff.nextVersion(old_version_value, magnitude);
+    stdout.print("\nThis is a {s} change.\n", .{magnitude.name()}) catch {};
+    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
+    if (old_version_value.major == 0) {
+        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
+    }
+
+    // With --expect, fail unless the declared version bumps at least as far
+    // as required. Bumping further than required is allowed.
+    if (expect_version) |expected| {
+        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
+            } });
+        };
+        if (@backingInt(declared) < @backingInt(magnitude)) {
+            return ctx.fail(.{ .bump_failed = .{
+                .title = "Insufficient Version Bump",
+                .message = try std.fmt.allocPrint(
+                    ctx.arena,
+                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
+                    .{ magnitude.name(), next, expected },
+                ),
+            } });
+        }
+        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, magnitude.name() }) catch {};
+    }
+}
+
+/// Fail unless the old side's root module is a package or platform. An old
+/// side whose header could not be read has no root package, and its syntax
+/// errors are the rejection that requires a major bump.
+fn bumpRequireOldPackage(ctx: *CliCtx, build_env: *compile.BuildEnv) CliMainError!void {
+    const root_name = build_env.discovered_pkg_name orelse return;
+    const root_pkg = build_env.packages.getPtr(root_name) orelse return;
+    if (root_pkg.kind != .package and root_pkg.kind != .platform) {
+        return ctx.fail(.{ .bump_failed = .{
+            .title = "Not A Package",
+            .message = try std.fmt.allocPrint(
+                ctx.arena,
+                "roc bump compares package APIs, but the old module ({s}) has neither a package nor a platform header.",
+                .{try ctx.displayPath(root_pkg.root_file)},
+            ),
+        } });
+    }
+}
+
+/// Print the changes between the old package's public API and `new_api`, and
+/// return the bump they require.
+fn bumpPrintApiDiff(ctx: *CliCtx, old_build_env: *compile.BuildEnv, new_api: *const bump.PackageApi) CliMainError!bump.diff.Magnitude {
+    const stdout = ctx.io.stdout();
+    var old_api = try bumpExtractApi(ctx, old_build_env, "old");
+    defer old_api.deinit();
+
+    var result = try bump.diff.diff(ctx.gpa, &old_api, new_api);
+    defer result.deinit();
 
     if (result.changes.len == 0) {
         stdout.print("\nNo API changes detected.\n", .{}) catch {};
@@ -21993,45 +22119,27 @@ fn rocBump(ctx: *CliCtx, args_in: cli_args.BumpArgs) CliMainError!void {
         }
     }
 
-    const next = bump.diff.nextVersion(old_version_value, result.magnitude);
-    stdout.print("\nThis is a {s} change.\n", .{result.magnitude.name()}) catch {};
-    stdout.print("\n{f} -> {f}\n", .{ old_version_value, next }) catch {};
-    if (old_version_value.major == 0) {
-        stdout.print("\n(Pre-1.0.0 versions are 0.X.Y: breaking changes bump X, everything else bumps Y.)\n", .{}) catch {};
-    }
-
-    // With --expect, fail unless the declared version bumps at least as far
-    // as the API diff requires. Bumping further than required is allowed.
-    if (expect_version) |expected| {
-        const declared = bump.diff.declaredMagnitude(old_version_value, expected) orelse {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(ctx.arena, "The expected version {f} does not move forward from {f}.", .{ expected, old_version_value }),
-            } });
-        };
-        if (@backingInt(declared) < @backingInt(result.magnitude)) {
-            return ctx.fail(.{ .bump_failed = .{
-                .title = "Insufficient Version Bump",
-                .message = try std.fmt.allocPrint(
-                    ctx.arena,
-                    "This is a {s} change, so the next version must be at least {f}, but --expect was {f}.",
-                    .{ result.magnitude.name(), next, expected },
-                ),
-            } });
-        }
-        stdout.print("\n{f} satisfies the required {s} bump.\n", .{ expected, result.magnitude.name() }) catch {};
-    }
+    return result.magnitude;
 }
+
+/// Which package of a bump comparison is being checked.
+const BumpSide = enum {
+    old,
+    new,
+};
 
 /// Check one side of a bump comparison, keeping its BuildEnv alive so the
 /// public API can be extracted from the checked artifacts afterwards.
+///
+/// Any error fails the command, except that the old package is returned with
+/// its errors when every one of them is a rejection of its source text.
 fn bumpCheckSide(
     ctx: *CliCtx,
     path: []const u8,
     root_source_url: ?[]const u8,
     cache_config: CacheConfig,
     args: cli_args.BumpArgs,
-    side: []const u8,
+    side: BumpSide,
 ) CliMainError!CheckResultWithBuildEnv {
     const stderr = ctx.io.stderr();
     const report_config = ctx.reportConfig(.stderr);
@@ -22061,17 +22169,27 @@ fn bumpCheckSide(
             reporting.renderReportToTerminal(report, stderr, reporting.ColorUtils.getPaletteForConfig(report_config), report_config) catch {};
         }
     }
-    if (result.check_result.error_count > 0) {
+    if (result.check_result.error_count > 0 and !(side == .old and onlySourceRejections(result.check_result.reports))) {
         return ctx.fail(.{ .bump_failed = .{
             .title = "Package Does Not Compile",
             .message = try std.fmt.allocPrint(
                 ctx.arena,
                 "The {s} package ({s}) does not compile with this compiler. roc bump needs both packages to compile so their public APIs can be compared.",
-                .{ side, path },
+                .{ @tagName(side), try ctx.displayPath(path) },
             ),
         } });
     }
     return result;
+}
+
+/// Whether every error among `reports` is a rejection of source text.
+fn onlySourceRejections(reports: []const DrainedReport) bool {
+    for (reports) |module| {
+        for (module.reports) |report| {
+            if (report.severity.isError() and report.cause != .source) return false;
+        }
+    }
+    return true;
 }
 
 /// Extract a local .tar.zst bundle into the content-addressed package cache

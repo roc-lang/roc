@@ -1,5 +1,5 @@
-//! The pre-linked host of a fast dev link of an ELF executable: Linux or a
-//! BSD, x86_64 or AArch64.
+//! The pre-linked host of a fast dev link of an ELF executable: Linux,
+//! FreeBSD or NetBSD, x86_64 or AArch64.
 //!
 //! A platform's host is linked once, with the existing embedded LLD flags,
 //! from the platform's link inputs plus one generated object, and filed in

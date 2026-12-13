@@ -1616,50 +1616,146 @@ fn outcomeLessThan(_: void, lhs: arc_sig.Outcome, rhs: arc_sig.Outcome) bool {
     return lhs.discriminant < rhs.discriminant;
 }
 
-fn outcomeLocalIsParam(
+/// The same-value origins the outcome walk resolves for one procedure
+/// (design.md "Outcome-Conditioned Argument Restitution"). A same-value
+/// binding holds a unit of its source's own value: a pure alias, a list
+/// reinterpretation, a nominal wrap, a dynamic copy, or a string-pattern
+/// capture view, whose unit retains through the match source. The solver's
+/// `alias_source` names the pure aliases with one definition; `view_source`
+/// names each capture view with one definition; and `ambiguous` gives each
+/// binding with more than one definition the entry parameters some
+/// definition may carry, since its origin differs by path.
+const OutcomeOrigins = struct {
     solution: *const Solution,
-    param: LIR.LocalId,
-    local: LIR.LocalId,
-) bool {
-    // Outcome solving asks which exact entry value a pure same-value alias can
-    // move on this path, before emission chooses retain versus move. Follow
-    // the producer-authored alias relation even when the path-insensitive base
-    // binding is owned; the outcome mask then makes that path's final-use
-    // decision explicit to emission.
-    var index = @backingInt(local);
-    var steps: usize = 0;
-    while (index < solution.alias_source.len) {
-        index = solution.alias_source[index].get() orelse break;
-        steps += 1;
-        if (steps > solution.alias_source.len) solveInvariant("ARC outcome alias-source chain contained a cycle");
+    view_source: *const collections.DenseMap(LIR.LocalId, LIR.LocalId),
+    ambiguous: *const collections.DenseMap(LIR.LocalId, arc_sig.ParamMask),
+
+    fn originOf(self: *const OutcomeOrigins, local: LIR.LocalId) LIR.LocalId {
+        // Outcome solving asks which exact entry value a same-value binding
+        // can move on this path, before emission chooses retain versus move.
+        // Follow the producer-authored relation even when the
+        // path-insensitive base binding is owned; the outcome mask then makes
+        // that path's final-use decision explicit to emission.
+        const alias_source = self.solution.alias_source;
+        var cursor = local;
+        var steps: usize = 0;
+        while (true) {
+            const index = @backingInt(cursor);
+            const source: LIR.LocalId = if (index < alias_source.len and alias_source[index] != .none)
+                @fromBackingInt(alias_source[index].get().?)
+            else
+                self.view_source.get(cursor) orelse return cursor;
+            cursor = source;
+            steps += 1;
+            if (steps > alias_source.len + self.view_source.count()) solveInvariant("ARC outcome same-value origin chain contained a cycle");
+        }
     }
-    return index == @backingInt(param);
-}
 
-fn consumeOutcomeLocal(
-    solution: *const Solution,
-    param: LIR.LocalId,
-    present: *bool,
+    /// The entry parameters, as a mask over `params`, whose unit an
+    /// occurrence of `local` may move.
+    fn carriedParams(self: *const OutcomeOrigins, params: anytype, local: LIR.LocalId) arc_sig.ParamMask {
+        const origin = self.originOf(local);
+        for (0..GuardedList.borrowLen(params)) |position| {
+            const bit = arc_sig.paramBit(position) orelse break;
+            if (GuardedList.at(params, position) == origin) return bit;
+        }
+        return self.ambiguous.get(origin) orelse 0;
+    }
+};
+
+/// One entry parameter's view of an outcome walk's consumptions.
+const OutcomeParam = struct {
+    origins: *const OutcomeOrigins,
     local: LIR.LocalId,
-) bool {
-    if (!outcomeLocalIsParam(solution, param, local)) return true;
-    if (!present.*) return false;
-    present.* = false;
-    return true;
-}
+    bit: arc_sig.ParamMask,
 
-fn consumeOutcomeSpan(
+    /// Applies a consumption of `local` to the parameter's presence row.
+    /// False rejects the capability: the parameter was already spent on this
+    /// path, or `local`'s same-value origin is ambiguous and may be the
+    /// parameter.
+    fn consume(self: *const OutcomeParam, present: *bool, local: LIR.LocalId) bool {
+        const origin = self.origins.originOf(local);
+        if (origin != self.local) {
+            const carried = self.origins.ambiguous.get(origin) orelse 0;
+            return (carried & self.bit) == 0;
+        }
+        if (!present.*) return false;
+        present.* = false;
+        return true;
+    }
+
+    fn consumeSpan(self: *const OutcomeParam, store: *const LirStore, present: *bool, span: LIR.LocalSpan) bool {
+        const locals = store.getLocalSpan(span);
+        for (0..GuardedList.borrowLen(locals)) |index| {
+            if (!self.consume(present, GuardedList.at(locals, index))) return false;
+        }
+        return true;
+    }
+};
+
+const SameValueBinding = struct {
+    target: LIR.LocalId,
+    source: LIR.LocalId,
+};
+
+/// Collects a procedure's same-value bindings into `OutcomeOrigins`'s
+/// columns.
+const SameValueCollect = struct {
+    allocator: Allocator,
+    solution: *const Solution,
+    view_source: *collections.DenseMap(LIR.LocalId, LIR.LocalId),
+    ambiguous_bindings: *std.ArrayList(SameValueBinding),
+
+    fn visit(self: *const SameValueCollect, target: LIR.LocalId, source: LIR.LocalId, is_view: bool) Allocator.Error!void {
+        const index = @backingInt(target);
+        const definitions = &self.solution.multiple_definitions;
+        if (index < definitions.bit_length and definitions.isSet(index)) {
+            try self.ambiguous_bindings.append(self.allocator, .{ .target = target, .source = source });
+        } else if (is_view) {
+            try self.view_source.put(target, source);
+        }
+    }
+};
+
+/// Calls `visit(context, target, source)` for each same-value binding `stmt`
+/// defines (`OutcomeOrigins`); `is_view` marks string-pattern capture views.
+fn forEachSameValueBinding(
     store: *const LirStore,
-    solution: *const Solution,
-    param: LIR.LocalId,
-    present: *bool,
-    span: LIR.LocalSpan,
-) bool {
-    const locals = store.getLocalSpan(span);
-    for (0..GuardedList.borrowLen(locals)) |index| {
-        if (!consumeOutcomeLocal(solution, param, present, GuardedList.at(locals, index))) return false;
+    stmt: LIR.CFStmt,
+    context: anytype,
+    comptime visit: fn (@TypeOf(context), LIR.LocalId, LIR.LocalId, bool) Allocator.Error!void,
+) Allocator.Error!void {
+    switch (stmt) {
+        .assign_ref => |assign| switch (assign.op.kind) {
+            .local => if (assign.target != assign.op.source) try visit(context, assign.target, assign.op.source, false),
+            .list_reinterpret, .nominal => try visit(context, assign.target, assign.op.source, false),
+            .discriminant, .field, .tag_payload, .tag_payload_struct => {},
+        },
+        .dyn => |dyn_stmt| switch (DynOps.ownership(store.stmtRow(dyn_stmt.data))) {
+            .alias => |source| if (dyn_stmt.target) |target| {
+                if (target != source) try visit(context, target, source, false);
+            },
+            .none, .borrow_component, .borrow_operands, .construct, .call_erased => {},
+        },
+        .str_match => |str_match_stmt| {
+            const steps = store.getStrMatchSteps(store.stmtRow(str_match_stmt.data).steps);
+            for (0..GuardedList.borrowLen(steps)) |step_index| switch (GuardedList.at(steps, step_index).capture) {
+                .discard => {},
+                .view => |local| try visit(context, local, str_match_stmt.source, true),
+            };
+        },
+        .str_match_set => |str_match_set| {
+            const arms = store.getStrMatchArms(str_match_set.arms);
+            for (0..GuardedList.borrowLen(arms)) |arm_index| {
+                const steps = store.getStrMatchSteps(GuardedList.at(arms, arm_index).steps);
+                for (0..GuardedList.borrowLen(steps)) |step_index| switch (GuardedList.at(steps, step_index).capture) {
+                    .discard => {},
+                    .view => |local| try visit(context, local, str_match_set.source, true),
+                };
+            }
+        },
+        .init_uninitialized, .assign_call, .assign_call_erased, .assign_packed_erased_fn, .assign_low_level, .assign_list, .assign_struct, .store_struct, .assign_tag, .store_tag, .set_local, .incref, .decref, .decref_if_initialized, .free, .jump, .ret, .assign_literal, .debug, .expect, .switch_stmt, .switch_initialized_payload, .join, .expect_err, .runtime_error, .comptime_exhaustiveness_failed, .crash => {},
     }
-    return true;
 }
 
 /// Derive the initial closed outcome-conditioned calling convention declared
@@ -1693,6 +1789,12 @@ fn computeOutcomeRestitution(
     defer bit_present_buffer.deinit(allocator);
     var joins = collections.DenseMap(LIR.JoinPointId, LIR.CFStmtId).init(allocator);
     defer joins.deinit();
+    var view_source = collections.DenseMap(LIR.LocalId, LIR.LocalId).init(allocator);
+    defer view_source.deinit();
+    var ambiguous = collections.DenseMap(LIR.LocalId, arc_sig.ParamMask).init(allocator);
+    defer ambiguous.deinit();
+    var ambiguous_bindings = std.ArrayList(SameValueBinding).empty;
+    defer ambiguous_bindings.deinit(allocator);
     var accum = std.AutoHashMap(u32, OutcomeAccum).init(allocator);
     defer accum.deinit();
     var bit_accum = std.AutoHashMap(u32, OutcomeBitAccum).init(allocator);
@@ -1775,13 +1877,40 @@ fn computeOutcomeRestitution(
         if (@import("builtin").mode == .debug) outcome_scratch_entries += proc_stmts.len + escape_discriminants.len + escape_masks.len;
 
         joins.clearRetainingCapacity();
+        view_source.clearRetainingCapacity();
+        ambiguous.clearRetainingCapacity();
+        ambiguous_bindings.clearRetainingCapacity();
+        const collect: SameValueCollect = .{
+            .allocator = allocator,
+            .solution = solution,
+            .view_source = &view_source,
+            .ambiguous_bindings = &ambiguous_bindings,
+        };
         for (proc_stmts) |stmt_id| {
             const stmt = store.getCFStmtImmediate(stmt_id);
+            try forEachSameValueBinding(store, stmt.*, &collect, SameValueCollect.visit);
             if (stmt.* != .join) continue;
             const join_point = stmt.join;
             const entry = try joins.getOrPut(join_point.id);
             if (entry.found_existing) solveInvariant("ARC outcome solve saw duplicate join ids");
             entry.value_ptr.* = join_point.body;
+        }
+        const origins: OutcomeOrigins = .{ .solution = solution, .view_source = &view_source, .ambiguous = &ambiguous };
+        // A binding with more than one definition carries every entry
+        // parameter some definition's source may carry, through chains of
+        // such bindings; each pass only adds bits.
+        var carried_changed = ambiguous_bindings.items.len != 0;
+        while (carried_changed) {
+            carried_changed = false;
+            for (ambiguous_bindings.items) |binding| {
+                const carried = origins.carriedParams(params, binding.source) & initial;
+                if (carried == 0) continue;
+                const entry = try ambiguous.getOrPut(binding.target);
+                const previous = if (entry.found_existing) entry.value_ptr.* else 0;
+                if ((carried & ~previous) == 0) continue;
+                entry.value_ptr.* = previous | carried;
+                carried_changed = true;
+            }
         }
 
         accum.clearRetainingCapacity();
@@ -1791,6 +1920,7 @@ fn computeOutcomeRestitution(
             const param_bit = arc_sig.paramBit(param_position) orelse break;
             if ((initial & param_bit) == 0) continue;
             const active_param = GuardedList.at(params, param_position);
+            const active: OutcomeParam = .{ .origins = &origins, .local = active_param, .bit = param_bit };
             @memset(bit_escape_discriminants, .none);
             @memset(bit_escape_present, false);
             if (@import("builtin").mode == .debug) outcome_scratch_entries += bit_escape_discriminants.len + bit_escape_present.len;
@@ -1837,7 +1967,7 @@ fn computeOutcomeRestitution(
                         const args = store.getLocalSpan(assign.args);
                         for (0..GuardedList.borrowLen(args)) |position| {
                             if (callee_sig.paramMode(position) != .owned) continue;
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
@@ -1851,13 +1981,13 @@ fn computeOutcomeRestitution(
                     .assign_packed_erased_fn => |assign_stmt| {
                         const assign = store.stmtRow(assign_stmt.data);
                         if (assign.capture.get()) |capture| {
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, capture)) {
+                            if (!active.consume(&next_state.present, capture)) {
                                 valid = false;
                                 break;
                             }
                         }
                         if (assign.reuse.get()) |reuse| {
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, reuse)) {
+                            if (!active.consume(&next_state.present, reuse)) {
                                 valid = false;
                                 break;
                             }
@@ -1880,7 +2010,7 @@ fn computeOutcomeRestitution(
                             }
                             const bit = @as(u64, 1) << @as(u6, @intCast(position));
                             if ((transferred_args & bit) == 0) continue;
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, GuardedList.at(args, position))) {
+                            if (!active.consume(&next_state.present, GuardedList.at(args, position))) {
                                 valid = false;
                                 break;
                             }
@@ -1888,20 +2018,20 @@ fn computeOutcomeRestitution(
                         if (!valid) break;
                     },
                     .assign_list => |assign| {
-                        if (!consumeOutcomeSpan(store, solution, active_param, &next_state.present, assign.elems)) {
+                        if (!active.consumeSpan(store, &next_state.present, assign.elems)) {
                             valid = false;
                             break;
                         }
                     },
                     inline .assign_struct, .store_struct => |assign| {
-                        if (!consumeOutcomeSpan(store, solution, active_param, &next_state.present, assign.fields)) {
+                        if (!active.consumeSpan(store, &next_state.present, assign.fields)) {
                             valid = false;
                             break;
                         }
                     },
                     .assign_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, payload)) {
+                            if (!active.consume(&next_state.present, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -1913,7 +2043,7 @@ fn computeOutcomeRestitution(
                     },
                     .store_tag => |assign| {
                         if (assign.payload) |payload| {
-                            if (!consumeOutcomeLocal(solution, active_param, &next_state.present, payload)) {
+                            if (!active.consume(&next_state.present, payload)) {
                                 valid = false;
                                 break;
                             }
@@ -1921,7 +2051,7 @@ fn computeOutcomeRestitution(
                     },
                     .set_local => |assign| {
                         if (assign.target != assign.value and
-                            !consumeOutcomeLocal(solution, active_param, &next_state.present, assign.value))
+                            !active.consume(&next_state.present, assign.value))
                         {
                             valid = false;
                             break;
@@ -1947,16 +2077,15 @@ fn computeOutcomeRestitution(
                             // the result, which cannot promise restitution.
                             .construct => {
                                 const Consume = struct {
-                                    solution: *Solution,
-                                    active_param: LIR.LocalId,
+                                    active: *const OutcomeParam,
                                     present: *bool,
                                     valid: bool = true,
 
                                     fn visit(self: *@This(), value: LIR.LocalId) error{}!void {
-                                        if (!consumeOutcomeLocal(self.solution, self.active_param, self.present, value)) self.valid = false;
+                                        if (!self.active.consume(self.present, value)) self.valid = false;
                                     }
                                 };
-                                var consume: Consume = .{ .solution = solution, .active_param = active_param, .present = &next_state.present };
+                                var consume: Consume = .{ .active = &active, .present = &next_state.present };
                                 DynOps.Operands.of(op).each(store, &consume, Consume.visit) catch |err| switch (err) {};
                                 if (!consume.valid) {
                                     valid = false;
@@ -2746,17 +2875,18 @@ fn bindingOwnershipFlow(solver: *const Solver, fact: BindingFact) ?OwnershipFlow
     };
 }
 
-/// One write of a pure same-value alias into a join parameter, as dense
-/// indices: the parameter and the value the write names.
-const JoinParamWrite = struct { target: u32, source: u32 };
+/// One write of a pure same-value alias into a local bound more than once (a
+/// join parameter, or a result local each branch writes before returning
+/// it), as dense indices: the local and the value the write names.
+const MultiDefWrite = struct { target: u32, source: u32 };
 
-fn joinParamWrite(solver: *const Solver, fact: BindingFact) ?JoinParamWrite {
+fn multiDefWrite(solver: *const Solver, fact: BindingFact) ?MultiDefWrite {
     const edge = switch (fact) {
         .alias => |edge| edge,
         .fresh, .multi, .borrow, .demand, .consuming_result, .complete_projection => return null,
     };
     const target = solver.domain.indexOf(edge.target) orelse return null;
-    if (!solver.join_param.isSet(target)) return null;
+    if (solver.defs[target] != .multi) return null;
     const source = solver.domain.indexOf(edge.source) orelse return null;
     return .{ .target = target, .source = source };
 }
@@ -2816,25 +2946,27 @@ fn solveParameterModes(solver: *Solver) SolveError!void {
     // A returned truncation must transfer ownership too: lending its input
     // and retaining at the return would discard a unique buffer's capacity.
     // The returned value reaches the truncation through pure same-value
-    // aliases and through the join parameters a value join writes them
-    // into, each write naming one alias source of the parameter. Ordinary
-    // payload reads and same-value returns retain their borrow rules.
-    const join_offsets = try solver.allocator.alloc(u32, local_count + 1);
-    defer solver.allocator.free(join_offsets);
-    @memset(join_offsets, 0);
+    // aliases and through the locals bound more than once that they are
+    // written into (a value join's parameters, and a result local each
+    // branch writes before returning it), each write naming one alias
+    // source of the local. Ordinary payload reads and same-value returns
+    // retain their borrow rules.
+    const def_offsets = try solver.allocator.alloc(u32, local_count + 1);
+    defer solver.allocator.free(def_offsets);
+    @memset(def_offsets, 0);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_offsets[edge.target + 1] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_offsets[edge.target + 1] += 1;
     }
-    for (1..join_offsets.len) |index| join_offsets[index] += join_offsets[index - 1];
-    const join_sources = try solver.allocator.alloc(u32, join_offsets[local_count]);
-    defer solver.allocator.free(join_sources);
-    const join_fill = try solver.allocator.dupe(u32, join_offsets[0..local_count]);
-    defer solver.allocator.free(join_fill);
+    for (1..def_offsets.len) |index| def_offsets[index] += def_offsets[index - 1];
+    const def_sources = try solver.allocator.alloc(u32, def_offsets[local_count]);
+    defer solver.allocator.free(def_sources);
+    const def_fill = try solver.allocator.dupe(u32, def_offsets[0..local_count]);
+    defer solver.allocator.free(def_fill);
     for (solver.binding_facts.items) |fact| {
-        const edge = joinParamWrite(solver, fact) orelse continue;
-        join_sources[join_fill[edge.target]] = edge.source;
-        join_fill[edge.target] += 1;
+        const edge = multiDefWrite(solver, fact) orelse continue;
+        def_sources[def_fill[edge.target]] = edge.source;
+        def_fill[edge.target] += 1;
     }
     var returned_aliases = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(solver.allocator, local_count);
     defer returned_aliases.deinit(solver.allocator);
@@ -2853,7 +2985,7 @@ fn solveParameterModes(solver: *Solver) SolveError!void {
                 break;
             }
             if (solver.defs[cursor] == .multi) {
-                try returned_work.appendSlice(solver.allocator, join_sources[join_offsets[cursor]..join_offsets[cursor + 1]]);
+                try returned_work.appendSlice(solver.allocator, def_sources[def_offsets[cursor]..def_offsets[cursor + 1]]);
                 break;
             }
             cursor = solver.alias_source[cursor].get() orelse break;
@@ -6179,6 +6311,8 @@ fn computeUniquenessDetailed(
     defer join_incoming_stmts.deinit(allocator);
     var join_targets = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
     defer join_targets.deinit(allocator);
+    var returned = try std.bit_set.DynamicBitSetUnmanaged.initEmpty(allocator, local_count);
+    defer returned.deinit(allocator);
     var field_stores = std.ArrayList(FieldStoreEdge).empty;
     defer field_stores.deinit(allocator);
     var mask_aliases = std.ArrayList(MaskAliasEdge).empty;
@@ -6683,7 +6817,10 @@ fn computeUniquenessDetailed(
             },
             // Returning is the value's consuming use: the unit moves to the
             // caller, which feeds the per-proc unique-return solve.
-            .ret => |ret_stmt| try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index)),
+            .ret => |ret_stmt| {
+                try marks.consumeAt(allocator, &consumes, ret_stmt.value, @intCast(stmt_index));
+                if (marks.indexOf(ret_stmt.value)) |value| returned.set(value);
+            },
             .crash => |crash_stmt| if (crash_stmt.msg.localId()) |message| {
                 try marks.consumeAt(allocator, &consumes, message, @intCast(stmt_index));
             },
@@ -6807,6 +6944,12 @@ fn computeUniquenessDetailed(
     // definitions aliasing one source bind the same value whichever runs --
     // emission unshares a statement suffix that several paths reach into one
     // copy per path -- so each is its own transfer edge from that source.
+    // A returned local bound more than once is the result cell of the
+    // conditional whose arms each assign it and return it, exactly as a join
+    // result cell is the parameter its arms assign before jumping.
+    returned.setIntersection(multi_def);
+    join_targets.setUnion(returned);
+
     const cell_edge_counts = try allocator.alloc(u32, local_count);
     defer allocator.free(cell_edge_counts);
     @memset(cell_edge_counts, 0);
@@ -8108,6 +8251,96 @@ test "uniqueness seed masks compose through direct calls" {
     var metrics: UniquenessMetrics = .{};
     try UniquenessOracleState.compare(&f, rc, &solution, .none, &metrics);
     try std.testing.expectEqual(@as(arc_sig.ParamMask, 0b01), solution.unique_seed_masks[@backingInt(top)]);
+}
+
+test "uniqueness keeps the origin of a result each branch assigns and returns" {
+    // An `if` whose value the procedure returns assigns its result in each
+    // branch and returns it there: one branch aliases a fresh list, the
+    // other builds one. Whichever branch ran, the returned value is fresh.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const flag = try f.local(.u8);
+    const fresh = try f.local(f.list);
+    const result = try f.local(f.list);
+    const aliased = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = fresh,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_ref = .{ .target = result, .op = .local(fresh), .next = try f.ret(result) } }, .test_fixture),
+    } }, .test_fixture);
+    const built = try f.store.addCFStmt(.{ .assign_list = .{ .target = result, .elems = try f.store.addLocalSpan(&.{}), .next = try f.ret(result) } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = aliased }}),
+        .default_branch = built,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.list);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+}
+
+test "uniqueness keeps the fields of a record each branch assigns and returns" {
+    // One branch returns a callee's fresh pair and the other builds a fresh
+    // pair, each assigning the returned result directly: both fields are
+    // fresh on either branch.
+    const allocator = std.testing.allocator;
+    var f = try UniquenessTest.init();
+    defer f.deinit();
+    const callee_first = try f.local(f.list);
+    const callee_second = try f.local(f.list);
+    const callee_pair = try f.local(f.pair);
+    const callee_body = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = callee_first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = callee_second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = callee_pair, .fields = try f.store.addLocalSpan(&.{ callee_first, callee_second }), .next = try f.ret(callee_pair) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const callee = try f.proc(&.{}, callee_body, f.pair);
+
+    const flag = try f.local(.u8);
+    const first = try f.local(f.list);
+    const second = try f.local(f.list);
+    const result = try f.local(f.pair);
+    const from_call = try f.call(result, callee, &.{}, try f.ret(result));
+    const built = try f.store.addCFStmt(.{ .assign_list = .{
+        .target = first,
+        .elems = try f.store.addLocalSpan(&.{}),
+        .next = try f.store.addCFStmt(.{ .assign_list = .{
+            .target = second,
+            .elems = try f.store.addLocalSpan(&.{}),
+            .next = try f.store.addCFStmt(.{ .assign_struct = .{ .target = result, .fields = try f.store.addLocalSpan(&.{ first, second }), .next = try f.ret(result) } }, .test_fixture),
+        } }, .test_fixture),
+    } }, .test_fixture);
+    const choose = try f.store.addCFStmt(.{ .switch_stmt = .{
+        .cond = flag,
+        .branches = try f.store.addCFSwitchBranches(&.{.{ .value = 1, .body = built }}),
+        .default_branch = from_call,
+        .continuation = null,
+    } }, .test_fixture);
+    const proc = try f.proc(&.{flag}, choose, f.pair);
+
+    const rc = try allocator.alloc(bool, f.store.localCount());
+    defer allocator.free(rc);
+    @memset(rc, true);
+    rc[@backingInt(flag)] = false;
+    var solution = try solve(allocator, &f.store, &f.layouts, rc, &.{}, true);
+    defer solution.deinit();
+    try settleUniquenessWithOptions(allocator, &f.store, &f.layouts, rc, &solution, .stamped, true, .{});
+    try std.testing.expect(solution.sigOf(callee).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(callee).ret_unique_fields);
+    try std.testing.expect(solution.sigOf(proc).ret_unique);
+    try std.testing.expectEqual(@as(u64, 0b11), solution.sigOf(proc).ret_unique_fields);
 }
 
 test "uniqueness vetoes a join cell's field that a call definition does not vouch for" {

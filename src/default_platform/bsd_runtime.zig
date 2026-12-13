@@ -218,7 +218,8 @@ fn outOfMemory() noreturn {
 fn rocAlloc(length: usize, alignment: usize) callconv(.c) *anyopaque {
     const byte_alignment = normalizedAlignment(alignment);
     const prefix = alignForward(allocation_header_size, byte_alignment);
-    const raw_len = prefix + length;
+    // A length whose header prefix overflows `usize` cannot be allocated.
+    const raw_len = std.math.add(usize, prefix, length) catch outOfMemory();
     const raw = heapAlloc(raw_len) orelse outOfMemory();
     const user = raw + prefix;
     storeAllocationHeader(user, prefix, raw_len);
@@ -229,7 +230,7 @@ fn rocRealloc(ptr: *anyopaque, new_length: usize, alignment: usize) callconv(.c)
     const old_user: [*]u8 = @ptrCast(ptr);
     const prefix = allocationHeaderValue(old_user, 0);
     const old_raw_len = allocationHeaderValue(old_user, 1);
-    const new_raw_len = prefix + new_length;
+    const new_raw_len = std.math.add(usize, prefix, new_length) catch outOfMemory();
     if (heapResizeInPlace(old_raw_len, new_raw_len)) {
         allocationHeaderPtr(old_user, 1).* = new_raw_len;
         return ptr;
@@ -312,6 +313,10 @@ fn heapFree(raw: [*]u8, raw_len: usize) void {
     slot_free_lists[class] = raw;
 }
 
+// Besides `%rax`, an x86-64 `syscall` changes `%rcx` and `%r11`, and on
+// FreeBSD it zeroes `%r8`-`%r10` while on NetBSD it returns a second value in
+// `%rdx`. Both report failure in the carry flag, which Zig's inline assembly
+// always clobbers.
 fn rawSyscall1(number: usize, arg1: usize) usize {
     return asm volatile (
         \\syscall
@@ -321,21 +326,24 @@ fn rawSyscall1(number: usize, arg1: usize) usize {
         : [ret] "={rax}" (-> usize),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
 }
 
 fn rawSyscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) usize {
-    return asm volatile (
+    var rdx: usize = undefined;
+    const ret = asm volatile (
         \\syscall
         \\jnc 1f
         \\negq %%rax
         \\1:
         : [ret] "={rax}" (-> usize),
+          [rdx] "={rdx}" (rdx),
         : [number] "{rax}" (number),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+        : .{ .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .memory = true });
+    return ret;
 }
 
 fn rawExit(code: usize) noreturn {
