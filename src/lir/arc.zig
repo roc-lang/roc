@@ -16187,6 +16187,53 @@ test "RC item borrow read after a call whose callee checks its list retains the 
     try f.expectRc(fixture.elem, 1, 1, 0);
 }
 
+test "RC checked consume of a rebound alias does not mark the alias's first source checked" {
+    // `r` is first bound as a pure alias of the parameter and then rebound
+    // to a fresh list, so the unit the check consumes is never the
+    // parameter's: the parameter stays borrowed and its signature names no
+    // checked position.
+    var f = try ArcTest.init(testing.allocator);
+    defer f.deinit();
+    const param = try f.local(f.list_str);
+    const rebound = try f.local(f.list_str);
+    const spare = try f.local(.i64);
+    const reserved = try f.local(f.list_str);
+    const len = try f.local(.i64);
+    const callee_ret = try f.ret(reserved);
+    const reserve = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = reserved,
+        .op = .list_reserve,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_reserve.rcEffect()),
+        .args = try f.span(&.{ rebound, spare }),
+        .next = callee_ret,
+    } }, .test_fixture);
+    const spare_assign = try f.assignI64(spare, 1, reserve);
+    const fresh = try f.assignList(rebound, &.{}, spare_assign);
+    const read_alias = try f.store.addCFStmt(.{ .assign_low_level = .{
+        .target = len,
+        .op = .list_len,
+        .rc_effect = try f.store.addRcEffect(LIR.LowLevel.list_len.rcEffect()),
+        .args = try f.span(&.{rebound}),
+        .next = fresh,
+    } }, .test_fixture);
+    const callee_body = try f.assignRefLocal(rebound, param, read_alias);
+    const callee = try f.addProc(&.{param}, callee_body, f.list_str);
+    const list = try f.local(f.list_str);
+    const result = try f.local(f.list_str);
+    const caller_ret = try f.ret(result);
+    const call = try f.store.addCFStmt(.{ .assign_call = .{
+        .target = result,
+        .proc = callee,
+        .args = try f.span(&.{list}),
+        .next = caller_ret,
+    } }, .test_fixture);
+    const caller_body = try f.assignList(list, &.{}, call);
+    const caller = try f.addProc(&.{}, caller_body, f.list_str);
+    _ = try insert(&f.store, &f.layouts, .{ .roots = &.{caller} });
+    try testing.expectEqual(@as(u16, 0), f.store.getProcSpecImmediate(callee).rc_checked_params);
+    try testing.expectEqual(@as(u64, 1), f.store.getProcSpecImmediate(callee).rc_borrowed_params);
+}
+
 test "RC borrow: reassigned lender forces the read to stay owned" {
     var f = try ArcTest.init(testing.allocator);
     defer f.deinit();

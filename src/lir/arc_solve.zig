@@ -3052,12 +3052,21 @@ fn lenderReadAfter(solver: *const Solver, order: *UseOrder, lender_members: []co
     return false;
 }
 
+/// The source whose unit the local `index` carries as a pure same-value
+/// alias: the ownership-flow edge `bindingOwnershipFlow` follows, which a
+/// local bound more than once does not have, whatever alias it was first
+/// bound to.
+fn unitAliasSource(solver: *const Solver, index: u32) ?u32 {
+    if (solver.defs[index] == .multi) return null;
+    return solver.alias_source[index].get();
+}
+
 /// The tracked parameter bit of `proc` whose unit `local` carries: the root
 /// of `local`'s chain of pure same-value aliases, when that root is one of
 /// the procedure's tracked parameters.
 fn paramBitOfUnit(solver: *const Solver, proc: u32, local: LIR.LocalId) ?arc_sig.ParamMask {
     var cursor = solver.domain.indexOf(local) orelse return null;
-    while (solver.alias_source[cursor].get()) |source| cursor = source;
+    while (unitAliasSource(solver, cursor)) |source| cursor = source;
     const root = solver.domain.localAt(cursor);
     const params = solver.store.getLocalSpan(solver.store.getProcSpecImmediate(@fromBackingInt(proc)).args);
     for (0..@min(GuardedList.borrowLen(params), arc_sig.tracked_param_count)) |position| {
@@ -3216,7 +3225,7 @@ fn demandMutationCrossingBorrows(solver: *Solver, binding: *BindingResult) Solve
                         try pinned_members.append(allocator, member);
                     }
                 }
-                lender = solver.alias_source[lender].get() orelse break;
+                lender = unitAliasSource(solver, lender) orelse break;
                 if (binding.borrowed.isSet(lender)) break;
             }
             if (detachable.items.len == 0) continue;
@@ -3249,7 +3258,7 @@ fn anchoredAlongChain(solver: *const Solver, binding: *const BindingResult, anch
     var lender = consumed;
     while (!binding.borrowed.isSet(lender)) {
         if (anchors.isSet(lender)) return true;
-        lender = solver.alias_source[lender].get() orelse return false;
+        lender = unitAliasSource(solver, lender) orelse return false;
     }
     return false;
 }
