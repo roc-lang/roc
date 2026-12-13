@@ -7,7 +7,7 @@ PullTrace :: {}.{
 	Hint : Try(U64, [Unknown])
 	Item : { index : U64, value : Str }
 	Case : { items : List(Str), hint : Hint }
-	Failure : [Correct, WrongLength, WrongIndex, WrongValue, WrongHint, OverBudget]
+	Failure : [Correct, WrongLength, WrongIndex, WrongValue, WrongHint, OverBudget, Regrown]
 
 	## Keep a deep snapshot and the original alive across the exercise.
 	## Taking a fresh byte copy makes writes through an alias visible.
@@ -67,7 +67,7 @@ PullTrace :: {}.{
 	]
 
 	goals : List(Str)
-	goals = ["collect", "unknown", "exact", "empty", "repeated Done", "mutant:lost tail", "mutant:wrong value", "mutant:duplicate pull", "mutant:stale hint", "mutant:quadratic copying"]
+	goals = ["collect", "unknown", "exact", "empty", "repeated Done", "mutant:lost tail", "mutant:wrong value", "mutant:duplicate pull", "mutant:stale hint", "mutant:quadratic copying", "mutant:ignored hint"]
 
 	hint_verdict : Hint, U64, Hint -> Failure
 	hint_verdict = |start, k, observed| {
@@ -123,6 +123,14 @@ PullTrace :: {}.{
 		Correct
 	}
 
+	# A hint that bounds the item count lets collection reserve once. Step
+	# closures may allocate, but the result buffer must never grow.
+	regrowth : Hint, U64, U64 -> Failure
+	regrowth = |hint, n, reallocs| match hint {
+		Ok(k) if k >= n and reallocs > 0 => Regrown
+		_ => Correct
+	}
+
 	check! : Case, List(Item), Star.Stats => {}
 	check! = |case, got, stats| {
 		xs = case.items
@@ -131,6 +139,18 @@ PullTrace :: {}.{
 		verdict = judge(xs, hint, got, stats.allocs + stats.reallocs, stats.requested_bytes)
 		if verdict != Correct {
 			crash "collect ${Str.inspect(case)}: ${Str.inspect(verdict)} got ${Str.inspect(got)}, ${Str.inspect(stats)}"
+		}
+		if regrowth(hint, n, stats.reallocs) != Correct {
+			crash "collect ${Str.inspect(case)} grew its result despite an upper-bound hint: ${Str.inspect(stats)}"
+		}
+		match hint {
+			Ok(k) if k >= n and n >= 2 => {
+				if regrowth(hint, n, 1) != Regrown {
+					crash "growth past an upper-bound hint went undetected"
+				}
+				Star.mark!("mutant:ignored hint")
+			}
+			_ => {}
 		}
 		match hint {
 			Err(Unknown) => Star.mark!("unknown")
