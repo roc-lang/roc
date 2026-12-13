@@ -2711,6 +2711,52 @@ pub const tests = [_]TestCase{
         .expected = .{ .inspect_str = "True" },
     },
     .{
+        // RFC 8259 `ws` is space, tab, LF and CR only; a vertical tab, form
+        // feed, no-break space or line separator is not JSON whitespace
+        // anywhere around a tag object, including after an empty payload.
+        .name = "low_level - Json tag objects reject non-JSON whitespace around an empty payload",
+        .source =
+        \\{
+        \\    p : Str -> Try([Empty, One(Str)], [InvalidJson(Str)])
+        \\    p = |s| Json.parse(s)
+        \\    ok = p("{\"Empty\":{}}") == Ok(Empty) and p(" \t\r\n{ \"Empty\" : { \t\r\n} \t\r\n} \t\r\n") == Ok(Empty) and p("{\"One\":\"x\" \t\r\n}") == Ok(One("x"))
+        \\    rejected = ["\u(0B)", "\u(0C)", "\u(A0)", "\u(2028)"].map(|ws| [
+        \\        p("{\"Empty\":{}${ws}}").is_err(),
+        \\        p("{\"Empty\":{} ${ws} }").is_err(),
+        \\        p("{\"Empty\":{${ws}}}").is_err(),
+        \\        p("{\"Empty\":${ws}{}}").is_err(),
+        \\        p("{\"Empty\":{}}${ws}").is_err(),
+        \\        p("{\"One\":\"x\"${ws}}").is_err(),
+        \\    ])
+        \\    (ok, rejected)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [[True, True, True, True, True, True], [True, True, True, True, True, True], [True, True, True, True, True, True], [True, True, True, True, True, True]])" },
+    },
+    .{
+        // Header values drop surrounding optional whitespace (RFC 9110 OWS:
+        // spaces and horizontal tabs) and keep every other character.
+        .name = "low_level - HttpHeader values trim only spaces and tabs",
+        .source =
+        \\{
+        \\    h : Str -> Try({ content_length : U64, host : Str }, [BadHeader, MissingHeader(Str)])
+        \\    h = |s| Encoding.HttpHeader.parse(s)
+        \\    line : Str -> Try(Str, [BadHeader, MissingHeader(Str)])
+        \\    line = |s| Encoding.HttpHeader.parse(s)
+        \\    ok = h("Content-Length: \t 12 \t\r\nHost:\t x y \r\n\r\n") == Ok({ content_length: 12, host: "x y" }) and line(" \t x \t\r\n") == Ok("x")
+        \\    kept = ["\u(0B)", "\u(0C)", "\u(A0)", "\u(2028)"].map(|ws| [
+        \\        h("Content-Length: 1\r\nHost: ${ws}x\r\n") == Ok({ content_length: 1, host: "${ws}x" }),
+        \\        h("Content-Length: 1\r\nHost: x${ws} \r\n") == Ok({ content_length: 1, host: "x${ws}" }),
+        \\        h("Content-Length: ${ws}1\r\nHost: x\r\n") == Err(BadHeader),
+        \\        h("Content-Length: 1${ws}\r\nHost: x\r\n") == Err(BadHeader),
+        \\        line(" ${ws}x${ws} ") == Ok("${ws}x${ws}"),
+        \\    ])
+        \\    (ok, kept)
+        \\}
+        ,
+        .expected = .{ .inspect_str = "(True, [[True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True], [True, True, True, True, True]])" },
+    },
+    .{
         .name = "low_level - from_str_prefix issue 7010 expects",
         .source =
         \\{
