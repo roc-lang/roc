@@ -325,6 +325,20 @@ test "F64 power special cases" {
     try std.testing.expect(std.math.isNan(pow(-1.0, 0.5)));
 }
 
+test "F64 power to -0.5 stays within one ULP" {
+    // 1 / sqrt(base) rounds twice and lands one step below these intervals.
+    const Case = struct { base: u64, low: u64 };
+    const cases = [_]Case{
+        .{ .base = 0x3F97_F42F_2784_DEA4, .low = 4619047447777401761 },
+        .{ .base = 0x3A32_FEDA_9BCC_B054, .low = 4813607349255986832 },
+        .{ .base = 0x3A12_5C17_7873_7C88, .low = 4818252864294597822 },
+    };
+    for (cases) |case| {
+        const actual: u64 = @bitCast(pow(@as(f64, @bitCast(case.base)), -0.5));
+        try std.testing.expect(actual >= case.low and actual <= case.low + 1);
+    }
+}
+
 test "F64 power approximations" {
     try std.testing.expectApproxEqRel(@as(f64, 0.004936270901760079), pow(0.2, 3.3), 0x1p-48);
     try std.testing.expectApproxEqRel(@as(f64, 13530.513990233081), pow(17.54697502703452, 3.3204523365293763), 0x1p-48);

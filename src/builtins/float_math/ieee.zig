@@ -71,9 +71,10 @@ pub fn isOddInteger(comptime F: type, value: F) bool {
 }
 
 /// Returns the IEEE `pow` function for `F`: it resolves every special case
-/// (zeros, infinities, NaNs, and the exponents 1, -1, 2, 0.5, and -0.5) and
-/// delegates to `finitePowerMagnitude` for a positive, finite, nonzero base
-/// and a finite, nonzero exponent.
+/// (zeros, infinities, NaNs, and the exponents 1, -1, 2, and 0.5, each of
+/// which a single correctly rounded operation computes) and delegates to
+/// `finitePowerMagnitude` for a positive, finite, nonzero base and a finite,
+/// nonzero exponent.
 pub fn powFn(
     comptime F: type,
     comptime finitePowerMagnitude: fn (F, F) F,
@@ -118,8 +119,9 @@ pub fn powFn(
                     }
                     return if (e < 0.0) 0.0 else positiveInfinity(F);
                 }
+                // The exponent -0.5 takes the kernel too: `1.0 / @sqrt(b)`
+                // rounds twice and can land outside the kernel's one-ULP bound.
                 if (e == 0.5) return @sqrt(b);
-                if (e == -0.5) return 1.0 / @sqrt(b);
 
                 const exponent_is_integer = @trunc(e) == e;
                 if (b < 0.0 and !exponent_is_integer) return canonicalNan(F);

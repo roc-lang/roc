@@ -11,7 +11,7 @@ import PowCheck
 ## correctly rounded bits. That is at most one step beyond the one-ULP
 ## interval, hence a slack of 1.
 width : PowCheck.Width
-width = { name: "F32", format: HighFloat.binary32, slack: 1, minus_one_defect: Bool.False, reciprocal_root_slack: 0, exact_exponent: 0x41200000 }
+width = { name: "F32", format: HighFloat.binary32, slack: 1, minus_one_defect: Bool.False, exact_exponent: 0x41200000 }
 
 ## pow(x, y) must meet the IEEE special values exactly and otherwise lie
 ## within one ULP of the exact power, equal it when it is representable,

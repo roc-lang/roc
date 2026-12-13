@@ -147,9 +147,7 @@ PowCheck :: {}.{
 		}
 	}
 
-	## `reciprocal_root_slack` is extra slack for the exponent -0.5 alone, a
-	## known defect isolated in its own target.
-	Width : { name : Str, format : HighFloat.Format, slack : I64, reciprocal_root_slack : I64, minus_one_defect : Bool, exact_exponent : U64 }
+	Width : { name : Str, format : HighFloat.Format, slack : I64, minus_one_defect : Bool, exact_exponent : U64 }
 
 	## A known F64 defect, isolated in fdF64PowDefects: with a base of
 	## magnitude one, the fdlibm kernel's "|y| > 2^64 must overflow" branch
@@ -165,18 +163,11 @@ PowCheck :: {}.{
 		width.minus_one_defect and magnitude_one and y_magnitude < format.infinity and y_magnitude.shr_zf_wrap(32) > 0x43F00000
 	}
 
-	## The slack for one exponent.
-	slack_for : Width, U64 -> I64
-	slack_for = |width, y| {
-		minus_half = HighFloat.round(width.format, HighFloat.negate(HighFloat.scale(HighFloat.one, -1)), Nearest)
-		if (y == minus_half) width.slack + width.reciprocal_root_slack else width.slack
-	}
-
 	Case : { x : U64, y : U64 }
 
 	mutant! : Width, Str, Case, PowRef.Expected, Observed, Failure => {}
 	mutant! = |width, goal, { x, y }, e, faulty, failure| {
-		if judge(width.format, slack_for(width, y), x, y, e, faulty, 0) != failure {
+		if judge(width.format, width.slack, x, y, e, faulty, 0) != failure {
 			crash "${width.name} ${goal} went undetected"
 		}
 		Star.mark!(goal)
@@ -186,7 +177,7 @@ PowCheck :: {}.{
 	verify! = |width, x, y, o, stats| {
 		format = width.format
 		e = PowRef.expected(format, x, y)
-		failure = judge(format, slack_for(width, y), x, y, e, o, stats.allocs + stats.reallocs + stats.requested_bytes)
+		failure = judge(format, width.slack, x, y, e, o, stats.allocs + stats.reallocs + stats.requested_bytes)
 		if failure != Correct {
 			crash "${width.name} pow ${Str.inspect(failure)} at bits ${Str.inspect((x, y))}: ${Str.inspect(o)}"
 		}
@@ -195,7 +186,7 @@ PowCheck :: {}.{
 		int = |n| f(HighFloat.from_i64(n))
 		one = int(1)
 		nan = format.infinity.bitwise_or((1.U64).shl_wrap(format.precision - 2))
-		far = 2 + slack_for(width, y)
+		far = 2 + width.slack
 		match e {
 			Value(_) => Star.mark!("computed")
 			Bits(_) => Star.mark!("special")
@@ -236,7 +227,7 @@ PowCheck :: {}.{
 		}
 		if x == int(10) and y == width.exact_exponent {
 			Star.mark!("exact power")
-			mutant!(width, "mutant:pow-inexact", case, e, { ..o, pow: step(format, o.pow, 1 + slack_for(width, y)) }, WrongPow)
+			mutant!(width, "mutant:pow-inexact", case, e, { ..o, pow: step(format, o.pow, 1 + width.slack) }, WrongPow)
 		}
 		if x == int(2) and o.pow == 1 {
 			Star.mark!("least subnormal")
@@ -265,7 +256,7 @@ PowCheck :: {}.{
 			mutant!(width, "mutant:pow-half-of-negative-infinity", case, e, { ..o, pow: nan }, WrongPow)
 		}
 		mutant!(width, "mutant:allocates", case, e, o, Correct)
-		if judge(format, slack_for(width, y), x, y, e, o, 1) != Allocated {
+		if judge(format, width.slack, x, y, e, o, 1) != Allocated {
 			crash "an allocation went undetected"
 		}
 	}

@@ -6,12 +6,12 @@ import HighFloat
 import PowCheck
 import PowRef
 
-## Known F64.pow defects, isolated so fdF64Pow stays green. This target
-## holds them to the strict contract and fails on its named examples until
-## the builtin is fixed:
+## F64.pow defects under the strict one-ULP contract, pinned on named
+## examples. A known one is isolated here so fdF64Pow stays green; this
+## target fails on its examples until the builtin is fixed:
 ##
-## - ieee.zig returns pow(x, -0.5) as 1.0 / @sqrt(x). The root and the
-##   division each round, so the result can land one step outside the
+## - Fixed: ieee.zig returned pow(x, -0.5) as 1.0 / @sqrt(x). The root and
+##   the division each round, so the result could land one step outside the
 ##   one-ULP interval that fdlibm's "nearly rounded" pow and every other
 ##   exponent meet.
 ## - With a base of magnitude one and |y| above 2^64 (high word over

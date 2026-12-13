@@ -7,13 +7,10 @@ import PowCheck
 
 ## The F64 power kernel ports fdlibm's e_pow.c, documented as "nearly rounded"
 ## and exact for representable integer powers: the one-ULP interval, no slack.
-## The one exception is a known defect. ieee.zig computes pow(x, -0.5) as
-## 1 / sqrt(x), which rounds twice and lands one step outside the interval
-## for about 1.6% of bases. That exponent alone gets one step of slack here;
-## fdF64PowDefects keeps the strict assertion. A second known defect,
-## pow(-1, y) for huge even y, is rejected; see PowCheck.known_defect.
+## One known defect, pow(-1, y) for huge even y, is rejected; see
+## PowCheck.known_defect.
 width : PowCheck.Width
-width = { name: "F64", format: HighFloat.binary64, slack: 0, minus_one_defect: Bool.True, reciprocal_root_slack: 1, exact_exponent: 0x4036000000000000 }
+width = { name: "F64", format: HighFloat.binary64, slack: 0, minus_one_defect: Bool.True, exact_exponent: 0x4036000000000000 }
 
 ## pow(x, y) must meet the IEEE special values exactly and otherwise lie
 ## within one ULP of the exact power, equal it when it is representable,
