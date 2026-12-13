@@ -3297,10 +3297,11 @@ pub const MonoLlvmCodeGen = struct {
         /// A register-passing function whose result does not fit in
         /// registers writes it through the leading result pointer, which
         /// names the caller's storage and no argument (it is `noalias`), so
-        /// a local in the result's layout can be defined there.
+        /// a local in the result's layout can be defined there. A dynamic
+        /// result is returned through its own descriptor copy instead.
         pub fn resultStorage(self: PlanOps, local: LocalId) bool {
             const sig = self.fast_sig orelse return false;
-            if (sig.lowered.ret != .indirect) return false;
+            if (sig.lowered.ret != .indirect or self.proc.dyn_result != .none) return false;
             const codegen = self.codegen;
             return codegen.localDyn(local) == null and codegen.localLayout(local) == self.proc.ret_layout;
         }
