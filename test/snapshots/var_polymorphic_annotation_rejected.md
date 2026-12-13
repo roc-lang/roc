@@ -51,9 +51,9 @@ POLYMORPHIC VAR - var_polymorphic_annotation_rejected.md:4:5:4:17
 			(annotated symbol-unqualified "xs")
 			(reflow " is defined here and then never used."))
 		(document
-			(reflow "If you don't need this variable, prefix it with an underscore like ")
+			(reflow "If this variable is intentionally unused, rename it to ")
 			(annotated symbol-unqualified "_xs")
-			(reflow " to suppress this warning.")
+			(reflow ".")
 			(line-break)
 			(source-region (file "var_polymorphic_annotation_rejected.md") (start 5 9) (end 5 11) (annotation error) (line-text "    var xs = []"))))
 	(report

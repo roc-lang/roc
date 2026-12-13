@@ -87,6 +87,8 @@ pub const Diagnostic = union(enum) {
     },
     ident_not_in_scope: struct {
         ident: Ident.Idx,
+        /// The resolvable name `ident` most likely misspells, or `NONE`.
+        suggestion: Ident.Idx,
         region: Region,
     },
     read_uninitialized_var: struct {
@@ -644,7 +646,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Shadowed", "", .warning);
+        var report = try Report.init(allocator, "Type Shadowed", "", .warning, .source);
         const owned_type_name = try report.addOwnedString(type_name);
 
         try report.headline.addText("The type ");
@@ -687,7 +689,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Builtin Type Shadowed", "", .warning);
+        var report = try Report.init(allocator, "Builtin Type Shadowed", "", .warning, .source);
         const owned_type_name = try report.addOwnedString(type_name);
 
         try report.headline.addText("The type ");
@@ -711,7 +713,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Reserved Type Name", "", .runtime_error);
+        var report = try Report.init(allocator, "Reserved Type Name", "", .runtime_error, .source);
         errdefer report.deinit();
         const owned_name = try report.addOwnedString(type_name);
         try report.headline.addText("This import cannot bind ");
@@ -734,7 +736,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Parameter Conflict", "", .runtime_error);
+        var report = try Report.init(allocator, "Type Parameter Conflict", "", .runtime_error, .source);
         const owned_type_name = try report.addOwnedString(type_name);
         const owned_parameter_name = try report.addOwnedString(parameter_name);
 
@@ -782,7 +784,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Duplicate Tag", "", .runtime_error);
+        var report = try Report.init(allocator, "Duplicate Tag", "", .runtime_error, .source);
         const owned_tag_name = try report.addOwnedString(tag_name);
 
         try report.headline.addReflowingText("The tag ");
@@ -828,7 +830,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Not Found", "", .runtime_error);
+        var report = try Report.init(allocator, "File Not Found", "", .runtime_error, .build);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("The file ");
@@ -852,7 +854,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Import Error", "", .runtime_error);
+        var report = try Report.init(allocator, "File Import Error", "", .runtime_error, .build);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("Could not read the file ");
@@ -876,7 +878,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Absolute File Import", "", .runtime_error);
+        var report = try Report.init(allocator, "Absolute File Import", "", .runtime_error, .source);
 
         const owned_path = try report.addOwnedString(path);
         try report.document.addReflowingText("File imports must use a relative path, but this import uses ");
@@ -900,7 +902,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "File Not UTF-8", "", .runtime_error);
+        var report = try Report.init(allocator, "File Not UTF-8", "", .runtime_error, .source);
 
         const owned_path = try report.addOwnedString(path);
         try report.headline.addReflowingText("The file ");
@@ -925,7 +927,7 @@ pub const Diagnostic = union(enum) {
         source: []const u8,
         line_starts: []const u32,
     ) Allocator.Error!Report {
-        var report = try Report.init(allocator, "Type Variable Starting With Dollar", "", .warning);
+        var report = try Report.init(allocator, "Type Variable Starting With Dollar", "", .warning, .source);
         const owned_type_var_name = try report.addOwnedString(type_var_name);
         const owned_suggested_name = try report.addOwnedString(suggested_name);
 

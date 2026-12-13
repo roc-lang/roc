@@ -4,8 +4,8 @@
 Handlers(s, e) : { on_open : s -> Try(s, [Closed, ..e]) }
 
 opened : s, Handlers(s, e) -> Try({}, [Handler([Closed, ..e])])
-opened = |state, handlers| {
-	_ = (handlers.on_open)(state).map_err(|e| Handler(e))?
+opened = |state, callbacks| {
+	_ = (callbacks.on_open)(state).map_err(|e| Handler(e))?
 	Ok({})
 }
 

@@ -26,6 +26,7 @@ DUPLICATE ROC VERSION - app_header__duplicate_roc_version_reported_once.md:1:78:
 			(line-break)
 			(text "For example:")
 			(line-break)
+			(line-break)
 			(annotation-start code-block)
 			(indent 1)
 			(text "roc: \"nightly-2026-08-05-24f0b47\"")
