@@ -171,8 +171,13 @@ generator = Fuzz.map2(
 	make,
 )
 
-all_keys : List((U8, U8))
-all_keys = List.from_iter((0.U8).until(32).iter()).map(|k| (k, k))
+## The 24 highest keys. roc-star decodes an example under a budget of 128
+## containers, and an `Input` of `n` distinct keys from `p` pairs holds
+## `6 + p + 3n` (the record, the pair list and each pair, the order list,
+## the three dictionaries, each heap value's list and each nested value's
+## dictionary and list), so every key at once would be rejected.
+high_keys : List((U8, U8))
+high_keys = List.from_iter((8.U8).until(32).iter()).map(|k| (k, k))
 
 cases : List((Str, List((U8, U8)), List(U8)))
 cases = [
@@ -181,7 +186,7 @@ cases = [
 	("duplicate keys", [(1, 1), (2, 2), (1, 3)], [2, 1]),
 	("same values", [(1, 7), (2, 7), (3, 7)], [3]),
 	("value boundaries", [(31, 255), (0, 0), (16, 128)], [16, 31, 0]),
-	("full table", all_keys, [5, 9, 31, 0]),
+	("large table", high_keys, [9, 31, 8, 20]),
 ]
 
 property = Fuzz.target_with!({
