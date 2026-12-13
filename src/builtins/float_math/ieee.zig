@@ -71,10 +71,10 @@ pub fn isOddInteger(comptime F: type, value: F) bool {
 }
 
 /// Returns the IEEE `pow` function for `F`: it resolves every special case
-/// (zeros, infinities, NaNs, and the exponents 1, -1, 2, and 0.5, each of
-/// which a single correctly rounded operation computes) and delegates to
-/// `finitePowerMagnitude` for a positive, finite, nonzero base and a finite,
-/// nonzero exponent.
+/// (zeros, infinities, NaNs, a base of magnitude one, and the exponents 1,
+/// -1, 2, and 0.5, each of which a single correctly rounded operation
+/// computes) and delegates to `finitePowerMagnitude` for a positive, finite,
+/// nonzero base other than one and a finite, nonzero exponent.
 pub fn powFn(
     comptime F: type,
     comptime finitePowerMagnitude: fn (F, F) F,
@@ -126,7 +126,11 @@ pub fn powFn(
                 const exponent_is_integer = @trunc(e) == e;
                 if (b < 0.0 and !exponent_is_integer) return canonicalNan(F);
 
-                var result = finitePowerMagnitude(@abs(b), e);
+                // fdlibm resolves |base| = 1 before its kernel: a base of -1
+                // with an integer exponent has magnitude exactly 1. The F64
+                // kernel would instead treat every |exponent| > 2^64 as
+                // overflowing or underflowing.
+                var result = if (b == -1.0) 1.0 else finitePowerMagnitude(@abs(b), e);
                 if (b < 0.0 and isOddInteger(F, e)) result = -result;
                 return result;
             }

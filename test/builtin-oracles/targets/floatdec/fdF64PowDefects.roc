@@ -6,18 +6,17 @@ import HighFloat
 import PowCheck
 import PowRef
 
-## F64.pow defects under the strict one-ULP contract, pinned on named
-## examples. A known one is isolated here so fdF64Pow stays green; this
-## target fails on its examples until the builtin is fixed:
+## Two former F64.pow defects, pinned on their named examples under the
+## strict one-ULP contract:
 ##
-## - Fixed: ieee.zig returned pow(x, -0.5) as 1.0 / @sqrt(x). The root and
-##   the division each round, so the result could land one step outside the
+## - ieee.zig returned pow(x, -0.5) as 1.0 / @sqrt(x). The root and the
+##   division each round, so the result could land one step outside the
 ##   one-ULP interval that fdlibm's "nearly rounded" pow and every other
 ##   exponent meet.
 ## - With a base of magnitude one and |y| above 2^64 (high word over
-##   0x43F00000), the ported kernel takes fdlibm's "must overflow" branch,
-##   because ieee.zig dropped fdlibm's |x| = 1 special case. pow(-1, y)
-##   then returns inf or 0 for these even y instead of 1.
+##   0x43F00000), the ported kernel took fdlibm's "must overflow" branch,
+##   because ieee.zig had dropped fdlibm's |x| = 1 special case. pow(-1, y)
+##   then returned inf or 0 for these even y instead of 1.
 format : HighFloat.Format
 format = HighFloat.binary64
 

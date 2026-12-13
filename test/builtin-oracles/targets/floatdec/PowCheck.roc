@@ -147,21 +147,7 @@ PowCheck :: {}.{
 		}
 	}
 
-	Width : { name : Str, format : HighFloat.Format, slack : I64, minus_one_defect : Bool, exact_exponent : U64 }
-
-	## A known F64 defect, isolated in fdF64PowDefects: with a base of
-	## magnitude one, the fdlibm kernel's "|y| > 2^64 must overflow" branch
-	## (high word of |y| above 0x43F00000) is reached because ieee.zig drops
-	## fdlibm's |x| = 1 special case, so pow(-1, y) returns inf or 0 for
-	## those even integers y instead of 1. With `minus_one_defect` set, the
-	## targets reject such inputs, the mirrored call included.
-	known_defect : Width, U64, U64 -> Bool
-	known_defect = |width, x, y| {
-		format = width.format
-		magnitude_one = x.bitwise_and(format.sign_bit - 1) == HighFloat.round(format, HighFloat.one, Nearest)
-		y_magnitude = y.bitwise_and(format.sign_bit - 1)
-		width.minus_one_defect and magnitude_one and y_magnitude < format.infinity and y_magnitude.shr_zf_wrap(32) > 0x43F00000
-	}
+	Width : { name : Str, format : HighFloat.Format, slack : I64, exact_exponent : U64 }
 
 	Case : { x : U64, y : U64 }
 

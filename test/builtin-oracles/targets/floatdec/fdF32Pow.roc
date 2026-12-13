@@ -11,7 +11,7 @@ import PowCheck
 ## correctly rounded bits. That is at most one step beyond the one-ULP
 ## interval, hence a slack of 1.
 width : PowCheck.Width
-width = { name: "F32", format: HighFloat.binary32, slack: 1, minus_one_defect: Bool.False, exact_exponent: 0x41200000 }
+width = { name: "F32", format: HighFloat.binary32, slack: 1, exact_exponent: 0x41200000 }
 
 ## pow(x, y) must meet the IEEE special values exactly and otherwise lie
 ## within one ULP of the exact power, equal it when it is representable,
@@ -22,9 +22,6 @@ test! = |input| {
 	y_bits = PowCheck.exponent(width.format, x_bits, input)
 	x = F32.from_bits(x_bits.to_u32_wrap())
 	y = F32.from_bits(y_bits.to_u32_wrap())
-	if PowCheck.known_defect(width, x_bits, y_bits) {
-		return Fuzz.reject
-	}
 	m = F32.negate(x)
 	live = Star.live_alloc_count!()
 	{ value: r, stats } = Star.measure!("pow", || { pow: F32.pow(x, y), mirrored: F32.pow(m, y) })
