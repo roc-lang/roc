@@ -286,7 +286,7 @@ apply_op! = |shape, state, op|
 			key = key_of(shape, k)
 			{ dict: DictProbe.written!("remove", Bool.False, state.dict, |d| Dict.remove(d, key)), model: model_remove(state.model, k), snapshots: state.snapshots }
 		}
-		Clear => { dict: Dict.clear(state.dict), model: [], snapshots: state.snapshots }
+		Clear => { dict: DictProbe.cleared!(state.dict), model: [], snapshots: state.snapshots }
 		KeepIfGe(t) => {
 			dict: Dict.keep_if(state.dict, |(_, v)| (shape.value_raw)(v) >= t),
 			model: List.keep_if(state.model, |(_, v)| v >= t),

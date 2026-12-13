@@ -198,16 +198,20 @@ Model :: {}.{
 		if (folded == expected.take_first(limit + 1)) Correct else WrongFold
 	}
 
-	check_capacity : Op, U64, U64, U64 -> Failure
-	check_capacity = |op, before, after, len| {
+	## A reserve on a unique set keeps the room it had; one that has to copy
+	## a shared set sizes the copy for what was asked, as `List.reserve`
+	## does. A clear keeps a unique set's capacity and leaves a shared one
+	## with none, as `List.clear` does.
+	check_capacity : Op, Bool, U64, U64, U64 -> Failure
+	check_capacity = |op, shared, before, after, len| {
 		if after < len {
 			return TooSmall
 		}
 		match op {
-			Reserve(extra) if after < len + extra or after < before => TooSmall
+			Reserve(extra) if after < len + extra or (!shared and after < before) => TooSmall
 			Release if after > before => Grew
 			Release if len == 0 and after != 0 => Retained
-			Clear if before != after => LostCapacity
+			Clear if after != (if (shared) 0 else before) => LostCapacity
 			_ => Correct
 		}
 	}
@@ -360,9 +364,21 @@ Model :: {}.{
 			}
 			$set = observed.value
 			$model = reference(before_model, op)
-			cap = check_capacity(op, before_capacity, $set.capacity(), $model.len())
+			cap = check_capacity(op, input.shared, before_capacity, $set.capacity(), $model.len())
 			if cap != Correct {
 				crash "Set.${label(op)} capacity: ${Str.inspect(cap)}"
+			}
+			match op {
+				Clear => {
+					if observed.allocs > 0 or observed.bytes > 0 {
+						crash "Set.clear allocated: ${observed.allocs.to_str()} allocations, ${observed.bytes.to_str()} bytes"
+					}
+					confused = if (input.shared) before_capacity else 0
+					if before_capacity > 0 and check_capacity(op, input.shared, before_capacity, confused, 0) != LostCapacity {
+						crash "a clear that confused shared and unique sets went undetected"
+					}
+				}
+				_ => {}
 			}
 			verify!($set, $model, make, token, canonical, input.stop, mark!)
 			mark!(label(op))
@@ -395,7 +411,7 @@ Model :: {}.{
 			}
 			match op {
 				Reserve(extra) if extra > 0 => {
-					if check_capacity(op, before_capacity, $model.len() + extra - 1, $model.len()) != TooSmall {
+					if check_capacity(op, input.shared, before_capacity, $model.len() + extra - 1, $model.len()) != TooSmall {
 						crash "insufficient reservation went undetected"
 					}
 					mark!("mutant:short reserve")

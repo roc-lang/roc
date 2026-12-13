@@ -292,17 +292,20 @@ apply = |shape, model, dict, p, op|
 
 Capacity : [Correct, TooSmall, Grew, Retained, LostCapacity]
 
-check_capacity : Op, U64, U64, U64 -> Capacity
-check_capacity = |op, before, after, len| {
+## A reserve on a unique table keeps the room it had; a reserve that has to
+## copy a shared table sizes the copy for what was asked, as `List.reserve`
+## does, so only the request bounds it.
+check_capacity : Op, Bool, U64, U64, U64 -> Capacity
+check_capacity = |op, shared, before, after, len| {
 	if after < len {
 		return TooSmall
 	}
 	match op {
-		Reserve(extra) if after < len + extra.to_u64() or after < before => TooSmall
+		Reserve(extra) if after < len + extra.to_u64() or (!shared and after < before) => TooSmall
 		WithCapacity(n) if after < n.to_u64() => TooSmall
 		Release if after > before => Grew
 		Release if len == 0 and after != 0 => Retained
-		Clear if before != after => LostCapacity
+		Clear if after != cleared_capacity(shared, before) => LostCapacity
 		_ => Correct
 	}
 }
@@ -494,6 +497,7 @@ isolate! = |shape, model, op, shared, owned| {
 	alias = if (shared) dict else Dict.empty()
 	prepared = prepare(shape, op)
 	inputs = held(shape, prepared)
+	room = dict.capacity()
 	out = Star.measure!("isolated", || apply(shape, model, dict, prepared, op))
 	expected = reference(model, op)
 	if DictModel.observe(shape, out.value) != expected {
@@ -529,7 +533,35 @@ isolate! = |shape, model, op, shared, owned| {
 			}
 		Err(NotInPlace) => {}
 	}
+	match op {
+		Clear => {
+			# A unique table is cleared in place, keeping its capacity and
+			# releasing exactly its entries. A shared one clears to an empty
+			# table with a capacity of 0, leaving the alias's entries alone.
+			# Neither allocates.
+			if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 {
+				crash "Dict.clear (${shape.name}, shared ${Str.inspect(shared)}) allocated: ${Str.inspect(stats)}"
+			}
+			if out.value.capacity() != cleared_capacity(shared, room) {
+				crash "Dict.clear (${shape.name}, shared ${Str.inspect(shared)}) left capacity ${out.value.capacity().to_str()} from ${room.to_str()}"
+			}
+			freed = if (shared) 0 else model.len() * (owned.key + owned.value)
+			if delta(stats.entry_live_allocs, stats.exit_live_allocs) != 0 - freed.to_i64_wrap() {
+				crash "Dict.clear (${shape.name}, shared ${Str.inspect(shared)}) released ${Str.inspect(delta(stats.entry_live_allocs, stats.exit_live_allocs))} allocations, expected exactly -${freed.to_str()}"
+			}
+			if room > 0 and cleared_capacity(!shared, room) == cleared_capacity(shared, room) {
+				crash "a clear that confused shared and unique tables went undetected"
+			}
+			Star.mark!(if (shared) "shared clear" else "unique clear")
+		}
+		_ => {}
+	}
 }
+
+## The capacity `Dict.clear` leaves: a unique table keeps its room, a
+## shared one has none.
+cleared_capacity : Bool, U64 -> U64
+cleared_capacity = |shared, room| if (shared) 0 else room
 
 typed : DictModel.Shape(k, v), U64 -> Dict(k, v)
 typed = |_, n| Dict.with_capacity(n)
@@ -560,7 +592,7 @@ run! = |shape, input| {
 		}
 		$dict = observed.value
 		$model = reference(before_model, op)
-		match check_capacity(op, before_capacity, $dict.capacity(), $model.len()) {
+		match check_capacity(op, input.shared, before_capacity, $dict.capacity(), $model.len()) {
 			Correct => {}
 			reason => crash "Dict.${label(op)} (${shape.name}) capacity ${Str.inspect(reason)}"
 		}
@@ -628,7 +660,7 @@ run! = |shape, input| {
 				}
 			}
 			Reserve(extra) if extra > 0 => {
-				if check_capacity(op, before_capacity, $model.len() + extra.to_u64() - 1, $model.len()) != TooSmall {
+				if check_capacity(op, input.shared, before_capacity, $model.len() + extra.to_u64() - 1, $model.len()) != TooSmall {
 					crash "a short reservation went undetected"
 				}
 				Star.mark!("mutant:short reserve")

@@ -301,6 +301,30 @@ empty_statement! = |shape, requested| {
 	}
 }
 
+## `Set.clear`: a unique set is cleared in place and keeps its capacity; a
+## shared one clears to an empty set with a capacity of 0 and leaves the
+## other reference's members alone. Neither allocates.
+clear_statement! : Shape(item), List(U8), Bool => {}
+	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
+clear_statement! = |shape, keys, shared| {
+	set = keys.fold(Set.with_capacity(keys.len() + 1), |acc, k| acc.insert((shape.fresh)(k)))
+	room = set.capacity()
+	keeper = if (shared) set else Set.empty()
+	cleared = Star.measure!("clear", || set.clear())
+	stats = cleared.stats
+	want = if (shared) 0 else room
+	if stats.allocs + stats.reallocs > 0 or stats.requested_bytes > 0 or !cleared.value.is_empty() or cleared.value.capacity() != want {
+		crash "Set.clear (shared: ${Str.inspect(shared)}) left capacity ${cleared.value.capacity().to_str()} from ${room.to_str()}: ${Str.inspect(stats)}"
+	}
+	if keeper.to_list().map(shape.token) != (if (shared) first_seen(keys) else []) {
+		crash "Set.clear changed a retained alias"
+	}
+	if (if (shared) room else 0) == want and room > 0 {
+		crash "a shared clear that kept its room went undetected"
+	}
+	Star.mark!(if (shared) "clear shared" else "clear unique")
+}
+
 check_shape! : Shape(item), Input => {}
 	where [item.is_eq : item, item -> Bool, item.to_hash : item, Hasher -> Hasher]
 check_shape! = |shape, { keys, form, removal }| {
@@ -309,6 +333,8 @@ check_shape! = |shape, { keys, form, removal }| {
 	balanced!("single", || single_statement!(shape, k, Bool.False))
 	balanced!("single shared", || single_statement!(shape, k, Bool.True))
 	balanced!("empty", || empty_statement!(shape, keys.len()))
+	balanced!("clear", || clear_statement!(shape, keys, Bool.False))
+	balanced!("clear shared", || clear_statement!(shape, keys, Bool.True))
 }
 
 check! : Input => {}
@@ -353,7 +379,7 @@ property = Fuzz.target_with!({
 		Fuzz.keep
 	},
 	show: Str.inspect,
-}).with_goals(["unique list", "shared list", "unique slice", "shared slice", "spare capacity", "single unique", "single shared", "empty", "duplicates", "shape U8", "shape Str", "shape List(Str)", "to_inspect", "with_capacity", "mutant:reversed order", "mutant:last occurrence", "mutant:retained duplicate", "mutant:lost member", "mutant:growth copy", "mutant:reversed rendering", "mutant:wrong prefix"])
+}).with_goals(["unique list", "shared list", "unique slice", "shared slice", "spare capacity", "single unique", "single shared", "empty", "duplicates", "shape U8", "shape Str", "shape List(Str)", "to_inspect", "with_capacity", "clear unique", "clear shared", "mutant:reversed order", "mutant:last occurrence", "mutant:retained duplicate", "mutant:lost member", "mutant:growth copy", "mutant:reversed rendering", "mutant:wrong prefix"])
 
 target = Star.suite([
 	property,

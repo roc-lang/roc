@@ -131,11 +131,14 @@ DictProbe :: {}.{
 		}
 
 	## One insert or remove applied to a replayed table makes at most one
-	## copy of the entry list and the bucket table, and leaves the capacity
-	## unchanged while the table has room (a remove never changes it). The
-	## key and value are built before the write. Replays run hundreds of
-	## writes, so the allocator counters are read directly instead of
-	## opening a measured region per write.
+	## copy of the entry list and the bucket table. A write with room that
+	## works in place (no allocator traffic) leaves the capacity unchanged,
+	## and a remove always has room. A write that copies a shared table sizes
+	## the copy's entry list from its contents, as `List` does, so its
+	## capacity only has to cover the entries. The key and value are built
+	## before the write. Replays run hundreds of writes, so the allocator
+	## counters are read directly instead of opening a measured region per
+	## write.
 	written! : Str, Bool, Dict(k, v), (Dict(k, v) -> Dict(k, v)) => Dict(k, v)
 	written! = |label, grows, dict, write| {
 		before = dict.capacity()
@@ -144,16 +147,22 @@ DictProbe :: {}.{
 		out = write(dict)
 		traffic = Star.alloc_count!() + Star.realloc_count!() - start
 		after = out.capacity()
-		match write_cost(traffic, room, before, after) {
+		len = out.len()
+		match write_cost(traffic, room, before, after, len) {
 			Fits => {}
 			reason => crash "Dict.${label} on a replayed table ${Str.inspect(reason)}: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations"
 		}
-		if write_cost(traffic + 3, room, before, after) != Copied {
+		if write_cost(traffic + 3, room, before, after, len) != Copied {
 			crash "a rebuilt table went undetected"
 		}
 		Star.mark!("mutant:rebuilt table")
-		if room {
-			if write_cost(traffic, room, before, before + 1) != Grew {
+		if len > 0 {
+			if write_cost(traffic, room, before, len - 1, len) != Short {
+				crash "a capacity below the length went undetected"
+			}
+		}
+		if room and traffic == 0 {
+			if write_cost(traffic, room, before, before + 1, len) != Grew {
 				crash "a write that grew a table with room went undetected"
 			}
 			Star.mark!("mutant:grew with room")
@@ -161,13 +170,32 @@ DictProbe :: {}.{
 		out
 	}
 
-	WriteCost : [Fits, Copied, Grew]
+	## `Dict.clear` on a replayed table, whose sharing the replay does not
+	## track. A unique table keeps its capacity and a shared one clears to a
+	## capacity of 0, so the result is empty with one of those two
+	## capacities, and neither case allocates.
+	cleared! : Dict(k, v) => Dict(k, v)
+	cleared! = |dict| {
+		before = dict.capacity()
+		start = Star.alloc_count!() + Star.realloc_count!() + Star.requested_bytes!()
+		out = Dict.clear(dict)
+		traffic = Star.alloc_count!() + Star.realloc_count!() + Star.requested_bytes!() - start
+		after = out.capacity()
+		if traffic != 0 or !out.is_empty() or (after != before and after != 0) {
+			crash "Dict.clear on a replayed table: capacity ${before.to_str()} -> ${after.to_str()}, ${traffic.to_str()} allocations or bytes"
+		}
+		out
+	}
 
-	write_cost : U64, Bool, U64, U64 -> WriteCost
-	write_cost = |traffic, room, before, after|
+	WriteCost : [Fits, Copied, Grew, Short]
+
+	write_cost : U64, Bool, U64, U64, U64 -> WriteCost
+	write_cost = |traffic, room, before, after, len|
 		if traffic > 2 {
 			Copied
-		} else if room and after != before {
+		} else if after < len {
+			Short
+		} else if room and traffic == 0 and after != before {
 			Grew
 		} else {
 			Fits
