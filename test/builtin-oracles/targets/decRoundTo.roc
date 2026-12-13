@@ -193,6 +193,14 @@ test! = |input| {
 		}
 		Star.mark!("mutant:spurious-overflow")
 	}
+	# A value below one step can still round away from zero.
+	if x == 0.7 and step == 1 and result == Ok(1) {
+		Star.mark!("within one step")
+		if check(x_attos, step_attos, ties, Ok(0)) != WrongMultiple {
+			crash "accepted a value within one step collapsing to zero"
+		}
+		Star.mark!("mutant:collapse-to-zero")
+	}
 	if x == Dec.highest and step == 1000 and result == Err(Overflow) {
 		Star.mark!("overflow")
 		if check(x_attos, step_attos, ties, Ok(Dec.highest)) != MissedOverflow {
@@ -254,6 +262,7 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "odd-step", revision: "1", make: || Input.{ hi: 0, lo: 1, value_mode: 2, offset_mode: 0, step_raw: 2, step_exp: 0, step_mode: 3, even: False } }),
 		Fuzz.example({ name: "minimum-step", revision: "1", make: || sample(Dec.lowest, 0, True) }),
 		Fuzz.example({ name: "overflow", revision: "1", make: || sample(Dec.highest, 21, True) }),
+		Fuzz.example({ name: "within-one-step", revision: "1", make: || sample(0.7, 18, False) }),
 	],
 	name: "decRoundTo",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
@@ -275,4 +284,6 @@ target = Fuzz.target_with!({
 	"mutant:ties-up",
 	"mutant:saturate",
 	"mutant:spurious-overflow",
+	"within one step",
+	"mutant:collapse-to-zero",
 ])

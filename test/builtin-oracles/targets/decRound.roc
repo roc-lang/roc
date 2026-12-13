@@ -92,6 +92,11 @@ check = |attos, observed| {
 	}
 }
 
+## The largest magnitude whose fraction rounds down but exceeds the
+## headroom left above it.
+near_highest : Dec
+near_highest = 170141183460469231731.4
+
 sample : Dec -> Input
 sample = |x| {
 	raw = x.to_attos()
@@ -172,6 +177,28 @@ test! = |input| {
 	if x == Dec.lowest and rounded == Err(Overflow) and floored == Err(Overflow) {
 		Star.mark!("negative overflow")
 	}
+	# Adding a half before truncating overflows here although the
+	# rounded value fits.
+	if x == near_highest and rounded == Ok(170141183460469231731) and ceiled == Err(Overflow) {
+		Star.mark!("near highest")
+		if check(x_attos, { ..observed, rounded: Err(Overflow) }) != WrongRound {
+			crash "accepted overflow before rounding"
+		}
+		Star.mark!("mutant:overflow-before-rounding")
+	}
+	if x == -near_highest and rounded == Ok(-170141183460469231731) and floored == Err(Overflow) {
+		Star.mark!("near lowest")
+	}
+	if x == 3 and ceiled == Ok(3) {
+		Star.mark!("positive whole")
+		if check(x_attos, { ..observed, ceiled: Ok(4) }) != WrongCeiling {
+			crash "accepted a ceiling that moved a whole number"
+		}
+		Star.mark!("mutant:ceiling-moves-whole")
+	}
+	if x == -3 and floored == Ok(-3) {
+		Star.mark!("negative whole")
+	}
 
 	if rounded != Dec.round_to_try(x, { step: 1.0, ties: AwayFromZero }) {
 		crash "Dec.round_try disagreed with Dec.round_to_try at step 1"
@@ -204,6 +231,9 @@ test! = |input| {
 			}
 			if c < x {
 				crash "Dec.ceiling returned a value below its input"
+			}
+			if Dec.ceiling_try(c) != Ok(c) {
+				crash "Dec.ceiling did not fix a whole number"
 			}
 		}
 		Err(_) => {}
@@ -251,6 +281,10 @@ target = Fuzz.target_with!({
 		Fuzz.example({ name: "above-half", revision: "1", make: || sample(0.500000000000000001) }),
 		Fuzz.example({ name: "lowest", revision: "1", make: || sample(Dec.lowest) }),
 		Fuzz.example({ name: "highest", revision: "1", make: || sample(Dec.highest) }),
+		Fuzz.example({ name: "near-highest", revision: "1", make: || sample(near_highest) }),
+		Fuzz.example({ name: "near-lowest", revision: "1", make: || sample(-near_highest) }),
+		Fuzz.example({ name: "positive-whole", revision: "1", make: || sample(3) }),
+		Fuzz.example({ name: "negative-whole", revision: "1", make: || sample(-3) }),
 	],
 	name: "decRound",
 	generator: Input.generator_for(Fuzz.FuzzEncoding.Default),
@@ -269,4 +303,10 @@ target = Fuzz.target_with!({
 	"mutant:trunc-as-floor",
 	"mutant:ceiling-as-trunc",
 	"mutant:saturating-round",
+	"near highest",
+	"near lowest",
+	"positive whole",
+	"negative whole",
+	"mutant:overflow-before-rounding",
+	"mutant:ceiling-moves-whole",
 ])
