@@ -618,6 +618,7 @@ const CustomCase = enum {
     watch_inputs_reject_absolute_import,
     absolute_platform_path_check_build_reject,
     watch_completed_run_refresh_reruns,
+    issue_13420_watch_leaves_no_zig_cache_in_cwd,
     hot_reload_dev_shim,
     hot_reload_dev_shim_boxy_unit_images,
     hot_reload_model_boundary,
@@ -1542,6 +1543,9 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "echo platform: uninhabited slots unify exactly in Lambda Solved (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/uninhabited_slots_unify_exactly.roc", .stdout_exact = "<function>\n{ op: <function>, unused: [] }\n0 2\n0 7\n[]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: shared higher-order function dispatches each closure it is given (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/lambda_set_dispatch_matrix.roc", .stdout_exact = "11 3\n21 9\n6 14 12\n4 15\nseven 21\n[14, 12, 9]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: shared higher-order function dispatches each closure it is given (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/lambda_set_dispatch_matrix.roc", .stdout_exact = "11 3\n21 9\n6 14 12\n4 15\nseven 21\n[14, 12, 9]\n", .not_contains = &.{.{ .stream = .stderr, .text = "invariant violated" }} } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a match mixing bare and qualified tags of a nominal union tests the tag once (issue 13427, interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/issue_13427_bare_and_qualified_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "2" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a match mixing bare and qualified tags of a nominal union tests the tag once (issue 13427, dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13427_bare_and_qualified_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "2" } } },
+    .{ .id = 0, .suite = .echo, .name = "echo platform: a qualified tag row catches the bare tag rows after it (issue 13427, dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_13427_qualified_then_guarded_bare_tag_match.roc", .exit = .{ .code = 2 }, .stdout_exact = "0" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
     .{ .id = 0, .suite = .echo, .name = "echo platform: a generic body reads a direct dispatch in its own scope (speed, --specialize=no)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--specialize=no", "--no-cache" }, .roc_file = "test/echo/boxy_dispatch_callable_scope.roc", .stdout_exact = "long payload that does not fit in a small string, so it is on the heapemptyshort 65emptylong payload that does not fit in a small string, so it is on the heapempty16xn:7" } } },
@@ -1994,6 +1998,11 @@ const echo_cases = [_]CliCase{
     .{ .id = 0, .suite = .echo, .name = "issue 12021: a local nominal method that ignores its receiver (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12021_local_nominal_method_ignoring_receiver.roc", .stdout_exact = "0.0\n" } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12037: a method interpolating mismatched receiver fields crashes once called (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12037_interpolated_method_receiver_field.roc", .exit = .{ .code = 1 }, .stdout_exact = "before", .occurrences = &.{.{ .stream = .stderr, .text = "runtime error", .count = 1 }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 12038: a constant list too large to allocate is a compile-time crash (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/issue_12038_constant_list_too_large.roc", .exit = .{ .code = 1 }, .contains = &.{.{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" }}, .not_contains = &.{ .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=yes)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (interpreter, specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=interpreter", "--specialize=no" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (dev, specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=yes" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (dev, specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=dev", "--specialize=no" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
+    .{ .id = 0, .suite = .echo, .name = "a list of zero-sized items grown past the largest list crashes (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--no-cache", "--opt=speed" }, .roc_file = "test/echo/zero_sized_list_length_limit.roc", .exit = .{ .code = 1 }, .contains = &.{ .{ .stream = .stdout, .text = "4611686018427387904" }, .{ .stream = .stderr, .text = "Attempted to allocate a collection larger than the platform address space" } }, .not_contains = &.{ .{ .stream = .stdout, .text = "9223372036854775808" }, .{ .stream = .stderr, .text = "panic" }, .{ .stream = .stderr, .text = "invariant violated" } } } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (interpreter)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (dev)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
     .{ .id = 0, .suite = .echo, .name = "issue 11130: record versions and eager effects (speed)", .backend = .speed, .body = .{ .command = .{ .args = &.{ "--opt=speed", "--no-cache" }, .roc_file = "test/echo/issue_11130_record_versions.roc", .stdout_exact = issue_11130_expected_stdout } } },
@@ -2898,6 +2907,8 @@ const echo_cases = [_]CliCase{
     // anchor on the shallowest unit-carrying lender, which a join body can
     // release); re-enable the dev entry when that lands.
 
+    .{ .id = 0, .suite = .echo, .name = "issue 13428: a string-pattern capture returned in a tag passes ARC certification (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13428_string_capture_in_tag.roc", .stdout_exact = "bad\n", .not_contains = &no_panic_or_invariant_needles } } },
+    .{ .id = 0, .suite = .echo, .name = "issue 13428: a guarded or-pattern binding returned in a tag passes ARC certification (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13428_guarded_alternative_in_tag.roc", .stdout_exact = "ok\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (dev, --specialize=no)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (dev, --specialize=yes)", .backend = .dev, .body = .{ .command = .{ .args = &.{ "--opt=dev", "--no-cache", "--specialize=yes" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
     .{ .id = 0, .suite = .echo, .name = "issue 13340: a call from another module to a generic function in a cycle of tail calls passes every parameter it reads (interpreter, --specialize=no)", .backend = .interpreter, .body = .{ .command = .{ .args = &.{ "--opt=interpreter", "--no-cache", "--specialize=no" }, .roc_file = "test/echo/issue_13340_imported_tail_group_call.roc", .stdout_exact = "even 36 0\n", .not_contains = &no_panic_or_invariant_needles } } },
@@ -3216,6 +3227,7 @@ const subcommand_cases = [_]CliCase{
     // `roc run` reports, instead of accepting the app.
     .{ .id = 0, .suite = .subcommands, .name = "issue 11714: check and build reject an absolute platform path", .body = .{ .custom = .absolute_platform_path_check_build_reject } },
     .{ .id = 0, .suite = .subcommands, .name = "roc check --watch reruns when completed child snapshot is stale", .skip = .{ .windows = "watch refresh race test uses a POSIX wrapper script" }, .body = .{ .custom = .watch_completed_run_refresh_reruns } },
+    .{ .id = 0, .suite = .subcommands, .name = "issue 13420: roc check --watch leaves no .zig-cache in the working directory", .body = .{ .custom = .issue_13420_watch_leaves_no_zig_cache_in_cwd } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads dev shim code", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim } },
     .{ .id = 0, .suite = .subcommands, .name = "boxy roc --watch with a cache hot reloads dev shim code composed from unit images", .skip = .{ .windows = "generated hot-reload test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_dev_shim_boxy_unit_images } },
     .{ .id = 0, .suite = .subcommands, .name = "roc --watch hot reloads app-provided Model through Box", .skip = .{ .windows = "generated hot-reload model test platform uses POSIX host code" }, .body = .{ .custom = .hot_reload_model_boundary } },
@@ -7506,6 +7518,7 @@ fn runCustomCase(
         .watch_inputs_reject_absolute_import => customWatchInputsRejectAbsoluteImport(io, allocator, &env, &timer, timeout_ms),
         .absolute_platform_path_check_build_reject => customAbsolutePlatformPathCheckBuildReject(io, allocator, &env, &timer, timeout_ms),
         .watch_completed_run_refresh_reruns => customWatchCompletedRunRefreshReruns(io, allocator, &env, &timer, timeout_ms),
+        .issue_13420_watch_leaves_no_zig_cache_in_cwd => customIssue13420WatchLeavesNoZigCacheInCwd(io, allocator, &env, &timer, timeout_ms),
         .hot_reload_dev_shim => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .lss_no_cache),
         .hot_reload_dev_shim_boxy_unit_images => customHotReloadDevShim(io, allocator, &env, &timer, timeout_ms, .boxy_cache),
         .hot_reload_model_boundary => customHotReloadModelBoundary(io, allocator, &env, &timer, timeout_ms),
@@ -8204,6 +8217,54 @@ fn customWatchCompletedRunRefreshReruns(
     std.Io.Dir.cwd().access(io, marker_path, .{}) catch |err| {
         return customFailure(allocator, timer, "watch wrapper did not record the post-child source edit: {}", .{err});
     };
+
+    return null;
+}
+
+// Repro for https://github.com/roc-lang/roc/issues/13420
+// `roc check --watch` run from an app's directory must not create anything in
+// that working directory: the watch-inputs file belongs under Roc's cache or
+// the system temporary directory, so no `.zig-cache/` may appear there.
+fn customIssue13420WatchLeavesNoZigCacheInCwd(
+    io: std.Io,
+    allocator: Allocator,
+    env: *const CaseEnv,
+    timer: *harness.Timer,
+    timeout_ms: u64,
+) ?TestResult {
+    const app_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, "main.roc" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate watch app path: {}", .{err});
+    defer allocator.free(app_path);
+
+    const zig_cache_path = std.fs.path.join(allocator, &.{ env.dirs.work_dir, ".zig-cache" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to allocate .zig-cache path: {}", .{err});
+    defer allocator.free(zig_cache_path);
+
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = app_path, .data = "main! = |_| Ok({})\n" }) catch |err|
+        return customInfraFailure(allocator, timer, "failed to write watch app: {}", .{err});
+
+    const remaining_timeout_ms = childCommandTimeoutMs(timer, timeout_ms) orelse
+        return timeoutFailure(allocator, timer, .run, "case timeout exhausted before roc check --watch started");
+    const child_timeout_ms = @min(remaining_timeout_ms, 5_000);
+    const result = runRawInEnv(
+        io,
+        allocator,
+        env,
+        &.{ roc_binary_path, "check", "--watch", "--no-cache", "main.roc" },
+        env.dirs.work_dir,
+        null,
+        child_timeout_ms,
+    ) catch |err| return customInfraFailure(allocator, timer, "roc check --watch spawn error: {}", .{err});
+
+    if (!processTimedOut(result.stderr)) {
+        return customFailure(allocator, timer, "roc check --watch exited before timeout", .{});
+    }
+    if (std.mem.find(u8, result.stdout, "No errors found") == null) {
+        return customFailure(allocator, timer, "watch output did not contain a successful check run", .{});
+    }
+    if (std.Io.Dir.cwd().access(io, zig_cache_path, .{})) |_| {
+        return customFailure(allocator, timer, "roc check --watch created {s} in its working directory", .{zig_cache_path});
+    } else |_| {}
 
     return null;
 }
