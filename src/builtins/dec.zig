@@ -28,10 +28,19 @@ fn printI128Decimal(buf: []u8, val: i128) usize {
     return text.len;
 }
 
-/// Round the exact rational `scaled / 10^18` directly to IEEE binary32.
-/// This deliberately never converts through binary64, which would introduce a
-/// double-rounding boundary for Dec-to-F32 conversion.
-fn scaledI128ToF32(scaled: i128) f32 {
+/// Round the exact rational `scaled / 10^18` to the nearest `f32` or `f64`,
+/// ties to even, in one step. Converting the attos to a float first and then
+/// dividing by `10^18` rounds twice and can land one ULP off; converting to
+/// binary32 through binary64 has the same double-rounding problem.
+///
+/// Every nonzero Dec magnitude lies in [2^-60, 2^68), so the result is always
+/// a normal number of either width and the scaled numerator and denominator
+/// below stay under 2^114.
+fn scaledI128ToFloat(comptime F: type, scaled: i128) F {
+    const Bits = @Int(.unsigned, @bitSizeOf(F));
+    const mantissa_bits = math.floatMantissaBits(F);
+    const exponent_bias = (1 << (math.floatExponentBits(F) - 1)) - 1;
+
     if (scaled == 0) return 0.0;
 
     const negative = scaled < 0;
@@ -50,7 +59,7 @@ fn scaledI128ToF32(scaled: i128) f32 {
         if (i128h.shl(magnitude, @intCast(-exponent)) < scale) exponent -= 1;
     }
 
-    const significand_shift = 23 - exponent;
+    const significand_shift = mantissa_bits - exponent;
     const numerator: u128 = if (significand_shift >= 0)
         i128h.shl(magnitude, @intCast(significand_shift))
     else
@@ -60,22 +69,22 @@ fn scaledI128ToF32(scaled: i128) f32 {
     else
         i128h.shl(scale, @intCast(-significand_shift));
 
-    var significand: u32 = @intCast(i128h.divTrunc_u128(numerator, denominator));
+    var significand: Bits = @intCast(i128h.divTrunc_u128(numerator, denominator));
     const remainder = i128h.rem_u128(numerator, denominator);
     const twice_remainder = i128h.shl(remainder, 1);
     if (twice_remainder > denominator or (twice_remainder == denominator and (significand & 1) != 0)) {
         significand += 1;
     }
 
-    if (significand == (@as(u32, 1) << 24)) {
+    if (significand == (@as(Bits, 1) << (mantissa_bits + 1))) {
         significand >>= 1;
         exponent += 1;
     }
 
-    const sign_bit: u32 = @intFromBool(negative);
-    const biased_exponent: u32 = @intCast(exponent + 127);
-    const fraction = significand & ((@as(u32, 1) << 23) - 1);
-    return @bitCast((sign_bit << 31) | (biased_exponent << 23) | fraction);
+    const sign_bit: Bits = @intFromBool(negative);
+    const biased_exponent: Bits = @intCast(exponent + exponent_bias);
+    const fraction = significand & ((@as(Bits, 1) << mantissa_bits) - 1);
+    return @bitCast((sign_bit << (@bitSizeOf(F) - 1)) | (biased_exponent << mantissa_bits) | fraction);
 }
 
 /// Roc's fixed-point decimal runtime representation.
@@ -127,7 +136,7 @@ pub const RocDec = extern struct {
     }
 
     pub fn toF64(dec: RocDec) f64 {
-        return i128h.i128_to_f64(dec.num) / comptime @as(f64, @floatFromInt(one_point_zero_i128));
+        return scaledI128ToFloat(f64, dec.num);
     }
 
     // All parse failures currently map to null; the Roc wrapper reports that as
@@ -1112,7 +1121,7 @@ pub fn toF64(arg: RocDec) callconv(.c) f64 {
 
 /// Convert Dec to F32 (lossy conversion)
 pub fn toF32(arg: RocDec) callconv(.c) f32 {
-    return scaledI128ToF32(arg.num);
+    return scaledI128ToFloat(f32, arg.num);
 }
 
 /// Convert Dec to F32 with range check - returns null if out of range
@@ -1288,6 +1297,27 @@ test "fromU64" {
     const dec = RocDec.fromU64(25);
 
     try std.testing.expectEqual(RocDec{ .num = 25000000000000000000 }, dec);
+}
+
+test "Dec converts to F64 with a single rounding" {
+    // Converting the attos to F64 and then dividing by 10^18 rounds twice and
+    // lands one ULP below these correctly rounded results.
+    try std.testing.expectEqual(
+        @as(u64, 4648384523032925649),
+        @as(u64, @bitCast(toF64(.{ .num = 588136937715748052072 }))),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 4651276074496769445),
+        @as(u64, @bitCast(toF64(.{ .num = 916868279749458966999 }))),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 4651276074496769445) | (@as(u64, 1) << 63),
+        @as(u64, @bitCast(toF64(.{ .num = -916868279749458966999 }))),
+    );
+    try std.testing.expectEqual(@as(f64, 0.0), toF64(.{ .num = 0 }));
+    try std.testing.expectEqual(@as(f64, 1.0), toF64(RocDec.one_point_zero));
+    try std.testing.expectEqual(@as(f64, 1e-18), toF64(.{ .num = 1 }));
+    try std.testing.expectEqual(@as(u64, 4909612291065004972) | (@as(u64, 1) << 63), @as(u64, @bitCast(toF64(RocDec.min))));
 }
 
 test "Dec converts to F32 directly without a binary64 intermediate" {
