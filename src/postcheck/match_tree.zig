@@ -1273,9 +1273,9 @@ pub fn Compiler(comptime Ctx: type) type {
         /// Work the emitter hands back to the host lowerer. Each request is
         /// answered by passing the lowered statement to `Emitter.advance`.
         pub const EmitRequest = union(enum) {
-            /// Lower a branch body into the host's result local, then jump
-            /// to `done` when the body falls through.
-            body: struct { body: ExprId, done: Ctx.JoinPointId },
+            /// Lower a branch body into the host's result local, then deliver
+            /// it to the match's continuation when the body falls through.
+            body: ExprId,
             /// Lower a branch's binding statements, then `next`.
             bindings: struct { bindings: BindingSpan, next: CtxStmt },
             /// Lower a guard expression into `cond`, then `next`.
@@ -1296,7 +1296,6 @@ pub fn Compiler(comptime Ctx: type) type {
             ctx: Ctx,
             occs: []const OccEntry,
             tree_stats: Stats,
-            done: Ctx.JoinPointId,
             uses: collections.DenseMap(OccId, OccUse),
             /// Each test's run of `scoped_use_items`, by the test's
             /// `scopeOwnerIndex`.
@@ -1415,14 +1414,13 @@ pub fn Compiler(comptime Ctx: type) type {
 
             /// Begin emitting `result`. `scrutinee` is the already-allocated
             /// local the caller evaluates the scrutinee into; bodies are
-            /// lowered into the caller's result local and jump to `done`.
-            /// Drive the emission with `advance`.
+            /// lowered into the caller's result local and delivered by the
+            /// caller. Drive the emission with `advance`.
             pub fn begin(
                 arena: std.mem.Allocator,
                 ctx: Ctx,
                 result: BuildResult,
                 scrutinee: CtxLocal,
-                done: Ctx.JoinPointId,
             ) Ctx.LowerError!*Emitter {
                 const self = try arena.create(Emitter);
                 self.* = .{
@@ -1430,7 +1428,6 @@ pub fn Compiler(comptime Ctx: type) type {
                     .ctx = ctx,
                     .occs = result.occs,
                     .tree_stats = result.stats,
-                    .done = done,
                     .uses = .init(arena),
                     .exit_joins = .init(arena),
                     .delegated_stmts = 0,
@@ -1797,7 +1794,7 @@ pub fn Compiler(comptime Ctx: type) type {
                     .leaf => |leaf| switch (frame.cursor) {
                         0 => {
                             frame.cursor = 1;
-                            return .{ .request = .{ .body = .{ .body = leaf.body, .done = self.done } } };
+                            return .{ .request = .{ .body = leaf.body } };
                         },
                         1 => {
                             frame.cursor = 2;
@@ -1808,7 +1805,7 @@ pub fn Compiler(comptime Ctx: type) type {
                     .guard => |g| switch (frame.cursor) {
                         0 => {
                             frame.cursor = 1;
-                            return .{ .request = .{ .body = .{ .body = g.body, .done = self.done } } };
+                            return .{ .request = .{ .body = g.body } };
                         },
                         1 => {
                             task.body = input.?;
