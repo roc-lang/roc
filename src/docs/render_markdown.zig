@@ -328,9 +328,12 @@ const RenderCtx = struct {
     /// `renderInline`'s stack of open links and emphasis, kept here so its
     /// capacity is reused across every inline run of the document.
     inline_frames: std.ArrayList(InlineFrame) = .empty,
+    /// `renderInline`'s bracket matches, kept here for the same reason.
+    brackets: BracketMatches = .{},
 
     fn deinit(self: *RenderCtx) void {
         self.inline_frames.deinit(self.gpa);
+        self.brackets.deinit(self.gpa);
     }
 
     /// Writes the block indent followed by `rest`, which carries both the
@@ -817,6 +820,7 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
     std.debug.assert(open.items.len == 0);
     // An error can leave frames open; the next run starts empty regardless.
     defer open.clearRetainingCapacity();
+    try rctx.brackets.compute(rctx.gpa, text);
 
     // Rendering is confined to `text[0..limit]`, the innermost open
     // construct's content.
@@ -859,7 +863,7 @@ fn renderInline(rctx: *RenderCtx, text: []const u8) RenderError!void {
                 }
             },
             '[' => {
-                if (parseLink(scope, i)) |link| {
+                if (rctx.brackets.parseLink(scope, i)) |link| {
                     try reporting.writeEscapedHtml(w, scope[plain_start..i]);
                     // A link whose URL has a disallowed scheme (such as
                     // `javascript:`) renders as its label alone.
@@ -957,45 +961,71 @@ fn parseCodeSpan(text: []const u8, start: usize) ?CodeSpan {
 
 const Link = struct { label_start: usize, label_end: usize, url: []const u8, end: usize };
 
-/// Parses a `[label](url)` link starting at `[`. Returns null when the pattern
-/// does not match (caller treats `[` as literal).
-fn parseLink(text: []const u8, start: usize) ?Link {
-    var j = start + 1;
-    var depth: usize = 0;
-    while (j < text.len) : (j += 1) {
-        const ch = text[j];
-        if (ch == '\n') return null;
-        if (ch == '[') {
-            depth += 1;
-        } else if (ch == ']') {
-            if (depth == 0) break;
-            depth -= 1;
-        }
-    }
-    if (j >= text.len) return null;
-    const label_end = j;
-    if (label_end + 1 >= text.len or text[label_end + 1] != '(') return null;
+/// For every `[` and `(` of an inline run, the `]` or `)` that closes it.
+///
+/// A `[label](url)` link's label ends at the `]` that balances its `[`, and its
+/// URL at the `)` that balances the `(` after that; brackets and parentheses
+/// are balanced independently, and neither crosses a line break. Matching them
+/// all in one pass up front lets each link parse in constant time, where
+/// scanning forward from every `[` would take time quadratic in the length of
+/// a line full of nested or unclosed brackets.
+const BracketMatches = struct {
+    /// Indexed by position in the run; meaningful only at a `[` or `(`.
+    closer: std.ArrayList(usize) = .empty,
+    open_brackets: std.ArrayList(usize) = .empty,
+    open_parens: std.ArrayList(usize) = .empty,
 
-    var k = label_end + 2;
-    var paren_depth: usize = 0;
-    while (k < text.len) : (k += 1) {
-        const ch = text[k];
-        if (ch == '\n') return null;
-        if (ch == '(') {
-            paren_depth += 1;
-        } else if (ch == ')') {
-            if (paren_depth == 0) break;
-            paren_depth -= 1;
+    const unmatched = std.math.maxInt(usize);
+
+    fn deinit(self: *BracketMatches, gpa: Allocator) void {
+        self.closer.deinit(gpa);
+        self.open_brackets.deinit(gpa);
+        self.open_parens.deinit(gpa);
+    }
+
+    fn compute(self: *BracketMatches, gpa: Allocator, text: []const u8) Allocator.Error!void {
+        self.closer.clearRetainingCapacity();
+        self.open_brackets.clearRetainingCapacity();
+        self.open_parens.clearRetainingCapacity();
+        try self.closer.appendNTimes(gpa, unmatched, text.len);
+        for (text, 0..) |c, i| {
+            switch (c) {
+                '\n' => {
+                    self.open_brackets.clearRetainingCapacity();
+                    self.open_parens.clearRetainingCapacity();
+                },
+                '[' => try self.open_brackets.append(gpa, i),
+                '(' => try self.open_parens.append(gpa, i),
+                ']' => if (self.open_brackets.pop()) |open| {
+                    self.closer.items[open] = i;
+                },
+                ')' => if (self.open_parens.pop()) |open| {
+                    self.closer.items[open] = i;
+                },
+                else => {},
+            }
         }
     }
-    if (k >= text.len) return null;
-    return .{
-        .label_start = start + 1,
-        .label_end = label_end,
-        .url = text[label_end + 2 .. k],
-        .end = k + 1,
-    };
-}
+
+    /// Parses a `[label](url)` link starting at the `[` at `start`, within
+    /// `scope`, a prefix of the run the matches were computed for. Returns null
+    /// when the pattern does not match (caller treats `[` as literal).
+    fn parseLink(self: *const BracketMatches, scope: []const u8, start: usize) ?Link {
+        std.debug.assert(scope[start] == '[');
+        const label_end = self.closer.items[start];
+        if (label_end >= scope.len) return null;
+        const url_start = label_end + 1;
+        if (url_start >= scope.len or scope[url_start] != '(') return null;
+        const url_end = self.closer.items[url_start];
+        if (url_end >= scope.len) return null;
+        return .{
+            .label_start = start + 1,
+            .label_end = label_end,
+            .url = scope[url_start + 1 .. url_end],
+            .end = url_end + 1,
+        };
+    }
+};
 
 const Emphasis = struct { content_start: usize, content_end: usize, strong: bool, end: usize };
 
@@ -1176,6 +1206,9 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
     const Frame = struct { content_end: usize, resume_at: usize };
     var resume_stack = std.ArrayList(Frame).empty;
     defer resume_stack.deinit(gpa);
+    var brackets: BracketMatches = .{};
+    defer brackets.deinit(gpa);
+    try brackets.compute(gpa, text);
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
@@ -1209,7 +1242,7 @@ fn plainText(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
                 }
             },
             '[' => {
-                if (parseLink(scope, i)) |link| {
+                if (brackets.parseLink(scope, i)) |link| {
                     try resume_stack.append(gpa, .{ .content_end = link.label_end, .resume_at = link.end });
                     i = link.label_start;
                     limit = link.label_end;
