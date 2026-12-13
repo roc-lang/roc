@@ -1,47 +1,36 @@
 app [target] { pf: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.10.0/HvZo5etN2kJru2755g1baLos2sRtLGWk4YAsX8k6Lokp.tar.zst" }
 
-import pf.Fuzz
-import pf.Star
+import JsonScalar
+import WholeNumber
 
-import pf.Arbitrary
+parse : Str -> Try(Dec, [InvalidJson(Str)])
+parse = |input| Json.parse(input)
 
-parse_dec : Str -> Try(Dec, _)
-parse_dec = |input| Json.parse(input)
-
-## Allocation invariant: parsing stays within a linear budget based on input
-## size. (`Dec` can render up to ~40 ASCII characters, so unlike the U64
-## target we cannot assume `Json.to_str` stays inline.)
-main! : List(U8) => U8
-main! = |data| {
-	input = Arbitrary.new(data).arbitrary_list_u8().value |> Str.from_utf8_lossy
-	limit = 4 * input.count_utf8_bytes() + 16
-	result = Star.expect_allocs_at_most!(limit, || parse_dec(input))
-
-	match result {
-		Ok(decoded) => {
-			redecoded : Dec
-			redecoded = match Json.parse(Json.to_str(decoded)) {
-				Ok(value) => value
-				Err(_) => {
-					crash "could not decode JSON after encoding it"
-				}
-			}
-			if decoded != redecoded {
-				crash "JSON value changed during round trip"
-			}
-			0
-		}
-		Err(_) => 1
-	}
-}
-
-target = Fuzz.target_with!({
-	examples: [],
-	name: "jsonToDec",
-	generator: Fuzz.raw_bytes,
-	test!: |input| {
-		_ = main!(input)
-		Fuzz.keep
-	},
-	show: Str.inspect,
-})
+target = JsonScalar.suite(
+	"jsonToDec",
+	[
+		("zero", "-0.0"),
+		("seed object", "{\"n\":1.5}"),
+		("maximum", "170141183460469231731.687303715884105727"),
+		("minimum", "-170141183460469231731.687303715884105728"),
+		("overflow", "170141183460469231731.687303715884105728"),
+		("atto", "1e-18"),
+		("inexact", "1e-19"),
+		("maximum exponent", "0e9223372036854775807"),
+		("exponent overflow", "0e9223372036854775808"),
+		("minimum exponent", "1e-9223372036854775808"),
+		("fraction and exponent", "\t-12.345E+2\r\n"),
+		("leading zero", "01"),
+		("missing integer", ".1"),
+		("missing fraction", "1."),
+		("plus sign", "+1"),
+		("separator", "1_0"),
+		("dangling exponent", "1e-"),
+	],
+	WholeNumber.generator,
+	JsonScalar.decimal,
+	parse,
+	|value| value.to_attos().to_str(),
+	Json.to_str,
+	|n| "0.".concat(Str.repeat("0", n)).concat("1e").concat(n.to_str()),
+)
