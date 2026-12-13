@@ -16,7 +16,8 @@ python3 ci/builtin_oracles.py --smoke                 # every target
 python3 ci/builtin_oracles.py --smoke listConcat      # selected targets
 python3 ci/builtin_oracles.py --replay input.bin strFromUtf8
 python3 ci/builtin_oracles.py --bench listConcat      # growth workloads, local only
-python3 ci/test_builtin_oracles.py                    # negative tests of the gate
+python3 ci/builtin_oracles.py --coverage              # the coverage listing
+python3 ci/test_builtin_oracles.py                    # negative tests of the gates
 ```
 
 `--roc` selects another compiler and `--jobs` limits how many targets build
@@ -37,6 +38,35 @@ from the inventory.
 
 Coverage-guided exploration and long campaigns are not part of PR CI. See
 [roc-lang/roc-compiler-fuzz#21](https://github.com/roc-lang/roc-compiler-fuzz/issues/21).
+
+## Coverage listing
+
+`coverage/*.txt` says how the suite covers every public builtin function,
+constants included. The files group functions by family, and a function may
+appear in several of them. Each line is one of:
+
+* `Qualified.name target1,target2`: these targets cover the function.
+* `Qualified.name - reason`: the file excludes the function for the concrete
+  reason given, such as another family's file covering it or no Roc code
+  being able to reach it.
+* `context:name target1,target2`: these targets compose the delivery context
+  `name`. It is not a function.
+* `# ...`: a comment.
+
+A name is the function's path below `Builtin`, such as `Str.concat`,
+`Encoding.Json.encode_bool` or `Crypto.BLAKE3.Digest.from_hex`. The types
+under `Num` (the number and SIMD types, `Numeral` and `Range`) are written
+without `Num.`, as Roc code names them: `U8.plus`, `Numeral.is_negative`.
+
+`--coverage` checks the listing against `roc docs --builtins` of the compiler
+under test. The public functions are exactly the values those docs document:
+internal types such as `Encoding.JsonEncoding`, and the helpers
+`Builtin.roc` declares outside the `Builtin` type, are absent and must not be
+listed. The check fails when a public function is listed in no file, a line
+names a function the docs do not document or a target missing from
+`inventory.txt`, a line has neither form, an exclusion has no reason, or a
+file lists a function twice. CI runs it before smoke. Adding a public builtin
+therefore needs a coverage line in the same change.
 
 ## What a target checks
 

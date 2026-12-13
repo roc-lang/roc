@@ -1,5 +1,7 @@
-"""Negative controls for the PR smoke gate."""
+"""Negative controls for the PR smoke gate and the coverage listing check."""
 
+import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +73,95 @@ class GateTests(unittest.TestCase):
                        {"inventory": goals["inventory"][:1], "declared": 1}]:
             with patch.dict(goals, change), self.assertRaises(ValueError):
                 runner.validate(self.report, "control", "check")
+
+
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / "targets").mkdir()
+        for name in ["alpha", "beta"]:
+            (self.root / f"targets/{name}.roc").write_text("app [target] {}")
+        (self.root / "inventory.txt").write_text("alpha targets/alpha.roc ff\nbeta targets/beta.roc ff\n")
+        (self.root / "coverage").mkdir()
+        self.public = {"Str.concat", "U8.plus", "Crypto.SHA256.Digest.to_hex", "Try.map_ok!"}
+        self.write("a.txt", "# A comment names Nothing.real and no-target.\n"
+                            "Str.concat alpha,beta\n"
+                            "U8.plus - a concrete reason\n"
+                            "context:loop alpha\n")
+        self.write("b.txt", "Crypto.SHA256.Digest.to_hex beta\n"
+                            "Try.map_ok! alpha\n"
+                            "Str.concat beta\n")
+
+    def write(self, name, text):
+        (self.root / "coverage" / name).write_text(text)
+
+    def problems(self):
+        return runner.coverage_problems(self.root, self.public)
+
+    def assert_problem(self, line, message):
+        self.write("c.txt", line + "\n")
+        problems = self.problems()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(message, problems[0])
+
+    def test_control(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_unlisted_public_function(self):
+        self.public.add("List.append")
+        self.assertEqual(self.problems(), ["List.append is listed in no coverage file"])
+
+    def test_unknown_target(self):
+        self.assert_problem("Str.concat alpha,gamma", "gamma is not a target in inventory.txt")
+        self.assert_problem("context:loop gamma", "gamma is not a target in inventory.txt")
+
+    def test_name_that_is_not_a_public_function(self):
+        for name in ["Str.concatt", "Num.U8.plus", "Encoding.JsonEncoding.parse_str", "Str"]:
+            with self.subTest(name=name):
+                self.assert_problem(f"{name} alpha", f"{name} is not a public builtin function")
+        self.assert_problem("Iter.step - a record field", "Iter.step is not a public builtin function")
+
+    def test_malformed_line(self):
+        for line in ["Str.concat", "Str.concat ", "", " Str.concat alpha", "Str.concat  alpha",
+                     "Str.concat alpha beta", "Str.concat alpha, beta", "Str.concat alpha,",
+                     "Str.concat ,alpha", "Str.concat alpha,,beta", "Str.concat\talpha"]:
+            with self.subTest(line=line):
+                self.assert_problem(line, runner.MALFORMED)
+
+    def test_exclusion_without_reason(self):
+        for line in ["U8.plus -", "U8.plus - ", "U8.plus -   "]:
+            with self.subTest(line=line):
+                self.assert_problem(line, "U8.plus is excluded without a reason")
+
+    def test_duplicate_in_one_file(self):
+        self.assert_problem("Str.concat alpha\nStr.concat - covered above", "listed twice in this file")
+
+    def test_public_builtins_from_docs(self):
+        roc = self.root / "roc"
+        roc.write_text(f"""#!{sys.executable}
+import pathlib, sys
+out = pathlib.Path(sys.argv[3].removeprefix("--output="))
+assert sys.argv[1:3] == ["docs", "--builtins"], sys.argv
+pages = {{
+    "Str": '<article class="entry entry-value" id="concat">'
+           '<article class="entry entry-type" id="Utf8Problem">'
+           '<article class="entry entry-value" id="Utf8Problem.is_eq">',
+    "Num": '<article class="entry entry-type" id="U8"><article class="entry entry-value" id="U8.plus">',
+    "Try": '<article class="entry entry-value" id="map_ok!">',
+}}
+for page, text in pages.items():
+    (out / page).mkdir(parents=True)
+    (out / page / "index.html").write_text(text)
+(out / "index.html").write_text('<article class="entry entry-value" id="stray">')
+""")
+        roc.chmod(roc.stat().st_mode | stat.S_IXUSR)
+        self.assertEqual(runner.public_builtins(roc, self.root / "docs"),
+                         {"Str.concat", "Str.Utf8Problem.is_eq", "U8.plus", "Try.map_ok!"})
+        roc.write_text(f"#!{sys.executable}\n")
+        with self.assertRaisesRegex(ValueError, "documented no values"):
+            runner.public_builtins(roc, self.root / "empty")
 
 
 if __name__ == "__main__":

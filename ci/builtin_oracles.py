@@ -4,9 +4,11 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import html
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -62,6 +64,78 @@ def inventory(root):
     return targets
 
 
+VALUE_ENTRY = re.compile(r'<article class="entry entry-value" id="([^"]+)">')
+MALFORMED = "expected `Qualified.name target1,target2` or `Qualified.name - reason`"
+
+
+def public_builtins(roc, directory):
+    """The public builtin values as the compiler documents them. `roc docs
+    --builtins` gives each public namespace a page and each value a value
+    entry whose id is its path within the page. Internal types and the
+    helpers declared outside the Builtin type get no entry. Roc code names
+    the types on the Num page without `Num.`, so the listing does too."""
+    subprocess.run([str(roc), "docs", "--builtins", f"--output={directory}"],
+                   check=True, stdout=subprocess.DEVNULL, timeout=120)
+    names = set()
+    for page in directory.glob("*/index.html"):
+        prefix = "" if page.parent.name == "Num" else page.parent.name + "."
+        names.update(prefix + html.unescape(path) for path in VALUE_ENTRY.findall(page.read_text()))
+    if not names:
+        raise ValueError(f"roc docs --builtins documented no values in {directory}")
+    return names
+
+
+def coverage_problems(root, public):
+    """Every way coverage/*.txt fails to list each public builtin function
+    exactly as `Qualified.name target1,target2` or `Qualified.name - reason`.
+    `#` lines are comments. A `context:name targets` line records the targets
+    that compose a delivery context, which is not a function."""
+    targets = inventory(root)
+    problems = []
+    listed = set()
+    for path in sorted((root / "coverage").glob("*.txt")):
+        seen = set()
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.startswith("#"):
+                continue
+            where = f"{path}:{number}"
+            name, _, rest = line.partition(" ")
+            if not name or not rest:
+                problems.append(f"{where}: {MALFORMED}: {line!r}")
+                continue
+            if name in seen:
+                problems.append(f"{where}: {name} is listed twice in this file")
+            seen.add(name)
+            if rest == "-" or rest.startswith("- "):
+                if not rest[2:].strip():
+                    problems.append(f"{where}: {name} is excluded without a reason")
+            elif " " in rest or "" in rest.split(","):
+                problems.append(f"{where}: {MALFORMED}: {line!r}")
+            else:
+                problems.extend(f"{where}: {target} is not a target in inventory.txt"
+                                for target in rest.split(",") if target not in targets)
+            if name.startswith("context:"):
+                if not name[len("context:"):].isidentifier():
+                    problems.append(f"{where}: invalid context name {name!r}")
+            elif name in public:
+                listed.add(name)
+            else:
+                problems.append(f"{where}: {name} is not a public builtin function")
+    problems.extend(f"{name} is listed in no coverage file" for name in sorted(public - listed))
+    return problems
+
+
+def check_coverage(roc):
+    with tempfile.TemporaryDirectory() as work:
+        public = public_builtins(roc, Path(work) / "docs")
+    problems = coverage_problems(ROOT, public)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if problems:
+        sys.exit(f"{len(problems)} coverage listing problems; see test/builtin-oracles/README.md")
+    print(f"coverage lists all {len(public)} public builtin functions")
+
+
 def validate(report, name, command):
     if (report["format"] != "roc-star-quality/2" or report["target"] != name
             or report["command"] != command or report["outcome"] != "passed"):
@@ -114,9 +188,15 @@ def main():
     mode.add_argument("--smoke", action="store_true", help="check all examples, goals and original seeds")
     mode.add_argument("--replay", type=Path, help="replay a saved input against one target")
     mode.add_argument("--bench", action="store_true", help="run a target's growth workloads locally")
+    mode.add_argument("--coverage", action="store_true", help="check coverage/*.txt lists every public builtin")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="targets to run concurrently")
     parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
+    if args.coverage:
+        if args.targets:
+            parser.error("--coverage takes no targets")
+        check_coverage(args.roc.resolve(strict=True))
+        return
     targets = inventory(ROOT)
     if args.replay and len(args.targets) != 1 or args.bench and not args.targets:
         parser.error("specify targets for --bench and exactly one for --replay")

@@ -699,9 +699,11 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  # Builds each roc-star application in test/builtin-oracles with the PR's
-  # release roc, then replays its declared examples, coverage goals, mutation
-  # witnesses and original seed. See test/builtin-oracles/README.md.
+  # Checks that test/builtin-oracles/coverage lists every public builtin the
+  # PR's release roc documents, then builds each roc-star application in
+  # test/builtin-oracles with that roc and replays its declared examples,
+  # coverage goals, mutation witnesses and original seed. See
+  # test/builtin-oracles/README.md.
   builtin-oracles:
     needs: [check-changes, bsd-build-all-syntax]
     if: needs.check-changes.outputs.heavy == 'true'
@@ -721,8 +723,11 @@ jobs:
       - name: Make roc executable
         run: chmod +x oracle-bin/roc
 
-      - name: Test the smoke gate
+      - name: Test the smoke gate and coverage check
         run: python3 ci/test_builtin_oracles.py
+
+      - name: Check the builtin coverage listing
+        run: python3 ci/builtin_oracles.py --roc oracle-bin/roc --coverage
 
       - name: Run builtin oracles
         run: python3 ci/builtin_oracles.py --roc oracle-bin/roc --out builtin-oracle-reports --smoke
