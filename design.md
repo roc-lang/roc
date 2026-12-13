@@ -3843,8 +3843,12 @@ Iteration maps the dictionary's entry iterator to its keys without materializing
 a key list. Folds traverse the entries directly. `from_iter` consumes the
 iterator's explicit length hint for initial capacity and inserts each yielded
 item, ignoring `Skip` steps. `reserve` takes an additional item count;
-`capacity` reports the hash table's growth threshold. `clear` preserves that
-capacity, while `release_excess_capacity` rebuilds for the live item count.
+`capacity` reports how many items the set holds before growing: the smaller of
+the entry list's room and the hash table's growth threshold, which rounds up to
+a power of two and so can exceed the room `with_capacity` or `reserve` gave the
+entries. `clear` keeps that capacity for a unique set; a shared one clears to an
+empty set with capacity 0 without allocating, as `List.clear` does.
+`release_excess_capacity` rebuilds for the live item count.
 
 ## Source Parsing Boundary
 
