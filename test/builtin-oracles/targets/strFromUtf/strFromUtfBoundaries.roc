@@ -100,6 +100,9 @@ test! = |case| {
 	if units >= 16 {
 		Star.mark!("tail ${(units % 16).to_str()}")
 	}
+	if case.marked {
+		Star.mark!("marked ${if (case.utf32) "utf32" else "utf16"} ${if (case.little) "le" else "be"}")
+	}
 	match Utf.offset(decoded.problem) {
 		At(i) => {
 			if i > 0 and i % 16 == 0 {
@@ -107,6 +110,15 @@ test! = |case| {
 			}
 			if decoded.problem == EndOfSequence(i) and i >= 16 * width {
 				Star.mark!("partial after chunk")
+			}
+			if decoded.problem == UnpairedHigh(i) and i + 3 == input.len() {
+				# The high surrogate is reported, not the partial unit after
+				# it that the input cuts short.
+				Star.mark!("high before partial")
+				if Wide.check(decoded, Invalid(EndOfSequence(i + 2)), decoded.bytes) != WrongStrict {
+					crash "accepted the partial unit after an unpaired high surrogate"
+				}
+				Star.mark!("mutant:partial-before-high")
 			}
 		}
 		None => {
@@ -162,6 +174,8 @@ property = Fuzz.target_with!({
 		Fuzz.example({ name: "ascii-too-large", revision: "1", make: || sample(True, False, True, 15, 13, 8, 0) }),
 		Fuzz.example({ name: "incomplete", revision: "1", make: || sample(True, True, True, 15, 0, 0, 3) }),
 		Fuzz.example({ name: "marked heap utf16", revision: "1", make: || sample(False, False, True, 40, 3, 0, 0) }),
+		Fuzz.example({ name: "marked heap utf16 le", revision: "1", make: || sample(False, True, True, 40, 3, 0, 0) }),
+		Fuzz.example({ name: "high before partial", revision: "1", make: || sample(False, True, False, 15, 11, 0, 1) }),
 		Fuzz.example({ name: "invalid first", revision: "1", make: || sample(True, True, False, 0, 13, 4, 0) }),
 		Fuzz.example({ name: "invalid last", revision: "1", make: || sample(False, False, False, 30, 12, 0, 0) }),
 	]
@@ -175,6 +189,7 @@ property = Fuzz.target_with!({
 	Wide.goals
 		.concat(Utf.position_goals)
 		.concat(["last inline byte", "first heap byte", "pair across eight units", "ASCII then dense", "probe starts a chunk", "probe ends a chunk", "invalid at block edge", "partial after chunk"])
+		.concat(["marked utf16 le", "marked utf16 be", "marked utf32 le", "marked utf32 be", "high before partial", "mutant:partial-before-high"])
 		.concat(List.from_iter((0.U64).until(16)).map(|k| "tail ${k.to_str()}")),
 )
 

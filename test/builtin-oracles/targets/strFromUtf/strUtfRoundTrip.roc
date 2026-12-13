@@ -95,6 +95,18 @@ test! = |original| {
 	if original.count_utf8_bytes() > 23 {
 		Star.mark!("grown heap string")
 	}
+	# A supplementary scalar whose UTF-16 pair straddles an eight-unit block:
+	# a decoder that sizes each block alone reports its high surrogate.
+	units = List.join(scalars.map(Utf.scalar_utf16))
+	for i in (0.U64).until(units.len()) {
+		if i % 8 == 7 and Utf.is_high(units.get(i) ?? 0) {
+			Star.mark!("pair across eight units")
+			if check(original.to_utf8(), Invalid(UnpairedHigh(2 * i)), original) != WrongStrict {
+				crash "accepted a pair split at an eight-unit block edge"
+			}
+			Star.mark!("mutant:pair-split-at-block")
+		}
+	}
 	Fuzz.keep
 }
 
@@ -133,6 +145,7 @@ property = Fuzz.target_with!({
 		Fuzz.example({ name: "heap", revision: "1", make: || "long enough for the heap and another 🐦" }),
 		Fuzz.example({ name: "edges", revision: "1", make: || text([0, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFD, 0xFFFE, 0xFFFF, 0x10000, 0x10FFFF]) }),
 		Fuzz.example({ name: "chunk then astral", revision: "1", make: || "x".repeat(32).concat("🐦") }),
+		Fuzz.example({ name: "astral across eight units", revision: "1", make: || "x".repeat(7).concat("🐦").concat("y".repeat(9)) }),
 		# Read in the other byte order, U+00D8 and U+00DC become surrogates.
 		Fuzz.example({ name: "swapped surrogate bytes", revision: "1", make: || text([0xD8, 0xDC, 0x41]) }),
 	],
@@ -140,7 +153,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: Str.inspect,
-}).with_goals(Wide.goals.concat(["empty", "all widths", "leading U+FEFF", "grown heap string", "mutant:replace-astral"]))
+}).with_goals(Wide.goals.concat(["empty", "all widths", "leading U+FEFF", "grown heap string", "mutant:replace-astral", "pair across eight units", "mutant:pair-split-at-block"]))
 
 sizes : List(U64)
 sizes = [256, 1024, 4096, 16384]

@@ -142,7 +142,7 @@ Wide :: {}.{
 		"mutant:wrong-endian", "mutant:dropped-last-scalar", "mutant:error-offset",
 		"mutant:wrong-problem", "mutant:accept-invalid", "mutant:lossy-dropped-scalar",
 		"mutant:invent-marker", "mutant:keep-marker", "mutant:extra-allocation",
-		"mutant:ignored-offset",
+		"mutant:ignored-offset", "mutant:over-capacity",
 	]
 
 	order_name : Bool -> Str
@@ -237,6 +237,16 @@ Wide :: {}.{
 			crash "an extra allocation went undetected"
 		}
 		Star.mark!("mutant:extra-allocation")
+
+		# A decode that reserves the input length instead of the exact output
+		# exceeds the byte ceiling, even in a single allocation.
+		if expected.problem == NoProblem and length > 23 and bytes.len() > length {
+			reserved = Star.measure!("over-capacity control", || Str.with_capacity(bytes.len()))
+			if over(count, length, reserved.stats) != ExcessBytes {
+				crash "an over-capacity allocation went undetected"
+			}
+			Star.mark!("mutant:over-capacity")
+		}
 
 		match strict.value {
 			Ok(s) => {

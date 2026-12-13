@@ -29,7 +29,11 @@ test! = |case| {
 	bytes = Utf.case32_bytes(case)
 	Wide.check!(Wide.utf32, bytes)
 	for little in [Bool.True, Bool.False] {
-		Utf.position!(Utf.decode32(bytes, little).problem, 4, bytes.len())
+		decoded = Utf.decode32(bytes, little)
+		Utf.position!(decoded.problem, 4, bytes.len())
+		if decoded.problem == NoProblem and decoded.bytes.len() > 23 {
+			Star.mark!("heap ${if (little) "le" else "be"}")
+		}
 	}
 	match Utf.bom32(bytes) {
 		HasBom(_, decoded) => {
@@ -111,6 +115,7 @@ property = Fuzz.target_with!({
 		Fuzz.example({ name: "out-of-range", revision: "1", make: || Utf.sample(False, 2, [0x41, 0x110000], []) }),
 		Fuzz.example({ name: "inline limit", revision: "1", make: || marked(ascii(6, 19).concat([0x1F426]), []) }),
 		Fuzz.example({ name: "heap limit", revision: "1", make: || marked(ascii(6, 20).concat([0x1F426]), []) }),
+		Fuzz.example({ name: "big-endian heap", revision: "1", make: || Utf.sample(False, 0, ascii(7, 20).concat([0x1F426]), []) }),
 	]
 		.concat(placed)
 		.concat(edges)
@@ -119,7 +124,7 @@ property = Fuzz.target_with!({
 	generator,
 	test!,
 	show: |case| Str.inspect(Utf.case32_bytes(case)),
-}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["no marker", "largest scalar", "preserved second marker", "partial unit", "surrogate", "out of range"]))
+}).with_goals(Wide.goals.concat(Utf.position_goals).concat(["heap le", "heap be", "no marker", "largest scalar", "preserved second marker", "partial unit", "surrogate", "out of range"]))
 
 sizes : List(U64)
 sizes = [1024, 4096, 16384, 65536]
