@@ -153,3 +153,6 @@ ctxStr targets/ctx/ctxStr.roc 041b0c1d1e07002b0361625a20e9
 listHoMap targets/listho/listHoMap.roc 0004050801ff0c07030a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
 listHoKeep targets/listho/listHoKeep.roc 0102040608090c0d1011141516ff0503
 listHoPrefix targets/listho/listHoPrefix.roc 0102030405060708090a0b0c0d0e0f1011121314150d03
+listHoEq targets/listho/listHoEq.roc 01020304050607080102030405060708
+listHoIter targets/listho/listHoIter.roc 0102030405060708090a0b0c0d0e0f1004
+listHoCodec targets/listho/listHoCodec.roc 000102037f80fffe0a0b0c0d0e0f0302
