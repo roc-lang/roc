@@ -1,4 +1,5 @@
 import pf.Fuzz
+import pf.Star
 
 Utf :: {}.{
 	# Independent reference oracle for the byte-based wide-UTF decoders
@@ -65,7 +66,7 @@ Utf :: {}.{
 	is_low = |u| u >= 0xDC00 and u <= 0xDFFF
 
 	byte : List(U8), U64 -> U32
-	byte = |bytes, i| (bytes.get(i) ?? 0).to_u32()
+	byte = |bytes, i| (bytes.get(i) ?? crash "reference read past the end").to_u32()
 
 	## The UTF-16 code unit at byte offset `i`; the caller checks it is complete.
 	read16 : List(U8), U64, Bool -> U16
@@ -165,11 +166,12 @@ Utf :: {}.{
 	## A `_bom` decode: the marker's byte order and the payload after it.
 	bom16 : List(U8) -> Bom
 	bom16 = |bytes| {
+		if bytes.len() < 2 {
+			return MissingBom
+		}
 		b0 = byte(bytes, 0)
 		b1 = byte(bytes, 1)
-		if bytes.len() < 2 {
-			MissingBom
-		} else if b0 == 0xFF and b1 == 0xFE {
+		if b0 == 0xFF and b1 == 0xFE {
 			HasBom(Bool.True, decode16_from(bytes, 2, Bool.True))
 		} else if b0 == 0xFE and b1 == 0xFF {
 			HasBom(Bool.False, decode16_from(bytes, 2, Bool.False))
@@ -189,6 +191,26 @@ Utf :: {}.{
 		} else {
 			MissingBom
 		}
+	}
+
+	## The byte offset of a problem, if there is one.
+	offset : Problem -> [None, At(U64)]
+	offset = |problem| match problem {
+		NoProblem => None
+		UnpairedHigh(i) | UnpairedLow(i) | TooLarge(i) | Surrogate(i) | EndOfSequence(i) => At(i)
+	}
+
+	position_goals : List(Str)
+	position_goals = ["malformation at start", "malformation in middle", "malformation at end"]
+
+	## Where the first problem sits among the `unit`-byte code units of an
+	## input of `len` bytes: the first unit, the last (or a partial final
+	## unit), or one between them.
+	position! : Problem, U64, U64 => {}
+	position! = |problem, unit, len| match offset(problem) {
+		None => {}
+		At(0) => Star.mark!("malformation at start")
+		At(i) => Star.mark!(if (i + unit >= len) "malformation at end" else "malformation in middle")
 	}
 
 	expected_strict : Decoded -> Strict
@@ -214,12 +236,11 @@ Utf :: {}.{
 		}
 	}
 
-	## Allocations for one decode that produces `output` (any lossy decode, or
-	## a successful strict one), measured on the nightly that the targets run
-	## on: output of at most 23 bytes is a small string built without
-	## allocating, and longer output is one exact-capacity list. A strict
-	## decode that fails, and a `_bom` decode without a marker, allocate
-	## nothing.
+	## The allocation ceiling for one decode that produces `output` (any lossy
+	## decode, or a successful strict one). On the 64-bit smoke host, output of
+	## at most 23 bytes is a small string built without allocating, and longer
+	## output is one exact-capacity list. A strict decode that fails, and a
+	## `_bom` decode without a marker, allocate nothing.
 	allocs_for : List(U8) -> U64
 	allocs_for = |output| if (output.len() <= 23) 0 else 1
 
@@ -241,20 +262,17 @@ Utf :: {}.{
 		var $i = 0
 		while $i < n {
 			b0 = byte(bytes, $i)
-			b1 = (bytes.get($i + 1) ?? 0x80).to_u32() % 0x40
-			b2 = (bytes.get($i + 2) ?? 0x80).to_u32() % 0x40
-			b3 = (bytes.get($i + 3) ?? 0x80).to_u32() % 0x40
 			if b0 < 0x80 {
 				$out = $out.append(b0)
 				$i = $i + 1
 			} else if b0 < 0xE0 {
-				$out = $out.append((b0 % 0x20) * 0x40 + b1)
+				$out = $out.append((b0 % 0x20) * 0x40 + byte(bytes, $i + 1) % 0x40)
 				$i = $i + 2
 			} else if b0 < 0xF0 {
-				$out = $out.append((b0 % 0x10) * 0x1000 + b1 * 0x40 + b2)
+				$out = $out.append((b0 % 0x10) * 0x1000 + (byte(bytes, $i + 1) % 0x40) * 0x40 + byte(bytes, $i + 2) % 0x40)
 				$i = $i + 3
 			} else {
-				$out = $out.append((b0 % 0x08) * 0x40000 + b1 * 0x1000 + b2 * 0x40 + b3)
+				$out = $out.append((b0 % 0x08) * 0x40000 + (byte(bytes, $i + 1) % 0x40) * 0x1000 + (byte(bytes, $i + 2) % 0x40) * 0x40 + byte(bytes, $i + 3) % 0x40)
 				$i = $i + 4
 			}
 		}
@@ -313,7 +331,7 @@ Utf :: {}.{
 	width_scalar = |n| {
 		samples : List(U32)
 		samples = [0x41, 0xE9, 0x20AC, 0x1F426, 0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF]
-		samples.get(n % samples.len()) ?? 0x41
+		samples.get(n % samples.len()) ?? crash "scalar index outside the sample"
 	}
 
 	## Runs long enough to cross the decoders' ASCII chunks (16 units, so 32
@@ -350,7 +368,7 @@ Utf :: {}.{
 			4 => {
 				specials : List(U16)
 				specials = [0, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFEFF, 0xFFFD, 0xFFFE, 0xFFFF, 0xFEFF, 0xFFFE]
-				[specials.get(n % specials.len()) ?? 0]
+				[specials.get(n % specials.len()) ?? crash "unit index outside the sample"]
 			}
 			5 => [u]
 			6 => [(0xD800 + n % 0x400).to_u16_wrap(), (0xDC00 + (n // 0x400) % 0x400).to_u16_wrap()]
@@ -370,7 +388,7 @@ Utf :: {}.{
 			5 => {
 				specials : List(U32)
 				specials = [0, 0x7F, 0x80, 0x7FF, 0x800, 0xFFFF, 0x10000, 0x10FFFF, 0x110000, 0xD7FF, 0xD800, 0xDFFF, 0xE000, 0xFFFD, 0xFEFF, 0xFFFE, 0xFFFE0000, 0xFEFF0000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF]
-				[specials.get(n % specials.len()) ?? 0]
+				[specials.get(n % specials.len()) ?? crash "unit index outside the sample"]
 			}
 			6 => [n.to_u32_wrap()]
 			7 | 8 => ascii_run(n)
@@ -396,9 +414,19 @@ Utf :: {}.{
 		lead: Fuzz.u8_in(0, 5),
 		units: units,
 		tail: Fuzz.list(Fuzz.map2(Fuzz.u8_in(0, 3), Fuzz.u8, tail_byte), max_tail),
-		raw: Fuzz.bytes,
+		raw: Fuzz.map(Fuzz.bytes, |bytes| bytes.take_first(65536)),
 		use_raw: Fuzz.map(Fuzz.u8_in(0, 7), |n| n == 0),
 	}.Fuzz
+
+	# Each generated chunk expands to at most 128 units, including pairs.
+	in_bounds : Case(unit), U64, U64 -> Bool
+	in_bounds = |value, chunks, tail| value.lead <= 5 and value.units.len() <= 128 * chunks and value.tail.len() <= tail and value.raw.len() <= 65536
+
+	sample : Bool, U8, List(unit), List(U8) -> Case(unit)
+	sample = |little, lead, units, tail| { little, lead, units, tail, raw: [], use_raw: False }
+
+	copy : List(U8) -> List(U8)
+	copy = |bytes| bytes.fold(List.with_capacity(bytes.len()), |out, item| out.append(item))
 
 	## Trailing bytes are weighted toward marker and surrogate bytes.
 	tail_byte : U8, U8 -> U8
